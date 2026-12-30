@@ -3303,3 +3303,103 @@ int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, ui
 | `target` | [`handle:entity`](README.md#handles) | 同じワールドにいる対象候補のエンティティです。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_objective
+
+メインのスコアボードから目的を一つ読み取ります。スコアは列挙しません。目的がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+
+結果: `bytes`. `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` と任意の `format` を含む無名の NBT 複合タグ。型と上限はライブインスタンスのガイドにあります。後のバージョンでフィールド、スロット、形式が増えることがあります。
+
+## live_objective_edit
+
+目的のタイトル、表示方法、自動更新設定、数値形式を編集します。変更があれば true を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | 今回のサーバー起動後に `live_objective` が返したシリアル番号。目的が置き換わっていれば `conflict` を返します。 |
+| `changes` | `bytes` | `title`、`hearts`、`auto_update`、`format`、`clear_format` のうち変更する項目を含む無名の NBT 複合タグ。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score
+
+一つのエントリーのスコアを読み取ります。スコアがなくても作成しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+
+結果: `bytes`. スコアがなければ 0 バイト。あれば `value`、`locked` と任意の `label`、`format` を含む無名の NBT 複合タグ。
+
+## live_score_edit
+
+値が引き続き一致する場合にスコアを編集します。変更があれば true を返します。値が異なる場合や読み取り専用の値に書き込む場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+| `changes` | `bytes` | 現在の値を示す `expected` と、`value`、`label`、`clear_label`、`format`、`clear_format` のうち変更する項目を含む無名の NBT 複合タグ。スコアがない場合に作成するには、`expected` を省略して `value` を指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_reset
+
+値が引き続き一致する場合に、読み取り専用のものも含めてスコアを一つ削除します。スコアがなければ false、値が異なれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+| `expected` | `i32` | 照合するスコアの値。ロック状態、ラベル、数値形式は比較しません。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

@@ -596,6 +596,8 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_score_triggerable`、`live_score_set_triggerable` | `/trigger` を 1 回使えるか確認したり、使用を許可したりします。ロックを解除すると、スコアがなければ 0 で作成します。既存の値、表示名、数値の書式は変わりません。コマンドが成功すると再びロックされます。 |
 | `live_team`、`live_team_of`、`live_team_entry` | 名前やエントリーからチームを調べたり、エンティティのエントリーを取得したりします。 |
 | `live_team_members`、`live_team_edit`、`live_team_move` | メンバーの一覧の取得、設定の変更、エントリーの一括移動を行います。 |
+| `live_objective`、`live_objective_edit` | メインのスコアボード上の目的を一つ読み取り、編集します。 |
+| `live_score`、`live_score_edit`、`live_score_reset` | 一つのエントリーのスコアを読み取り、編集、削除します。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
 
@@ -648,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。どちらも音が鳴ります。骨粉のパーティクルは、クライアント側で `pos` にあるブロックによって決まり、水か骨粉を使えるブロックでなければ表示されません。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
+
+### 目的とスコア {#objectives-and-scores}
+
+永続化されるメインのスコアボードには、`live` 権限のあるネイティブの `LiveCtx` から `calcite.live_scores` でアクセスします。`LiveObjective.named` はスナップショットを返し、その `key` で目的とスコアを読み書きします。`score` は一つのエントリーだけを読み取り、スコアがなければ `none` を返します。変更後は読み直してください。正の整数 `serial` は今回のサーバー起動中だけ有効です。目的がなければ `not_found`、同名の別の目的に置き換わっていれば `conflict` を返します。
+
+この例は書き込み可能な目的 `points` の数値を非表示にします。`edit_score` は先に数値を比較し、`create_score` はスコアが存在しないことを条件に新規作成します。すでに空欄なら false を返します。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` は `ObjectiveEdit` を、`edit_score` と `create_score` は `ScoreEdit` を受け取ります。どちらも先に編集内容全体を検証し、変更があった場合だけ true を返します。変更は直ちに反映され、同じコールバックの後続処理でエラーが起きても残ります。省略したフィールドの値は変わりません。追跡中の目的やスコアの編集では、更新通知は 1 回につき最大 1 件です。`reset` はスコアを一つ削除し、なければ false を返します。`expected` と比較するのは数値だけです。値が一致しない場合や、読み取り専用の値を書き換える場合は `conflict` を返します。読み取り専用のスコアも `/scoreboard players reset` と同じように削除できます。新しいスコアには、指定しない限りラベルがありません。`auto_update` が有効な目的では、コマンド、トリガー、基準によってスコアが変わると、ラベルが対象の表示名になります。既存のスコアのラベルと数値形式は編集できます。新しいスコアはロックされています。表示を編集しても `/trigger` のロック状態は変わりません。
+
+低レベルの呼び出しでは無名の NBT 複合タグを使います。スコアがなければ 0 バイトを返します。`serial`、`value`、`expected` は `Int` です。`criterion` は文字列です。`slots` は表示スロット名を ID 順に並べたリストです。`hearts`、`auto_update`、`read_only`、`locked` は 0 または 1 の `Byte` フラグです。`title` と `label` は保存形式のテキストコンポーネントです。`format` の `type` は `minecraft:blank`、`value` にコンポーネントを持つ `minecraft:fixed`、またはスタイルのフィールドを持つ `minecraft:styled` です。後のバージョンでフィールド、スロット、形式が増えることがあります。SDK が知らない形式は `other_format` で受け取れます。
+
+`clear_label` または `clear_format` に `Byte` の 1 を指定し、対応する設定フィールドは省略します。空の編集、未知または重複したキー、矛盾するフィールド、型の誤りは `bad_argument` になります。目的とエントリーの名前はそれぞれ空にできず、UTF-16 で 32,767 符号単位、修正 UTF-8 で 65,535 バイトまでです。NBT の応答や編集が 256 KiB を超えるか、64 階層より深くなると `budget_exceeded` になります。
 
 ### 地図の印 {#marks-on-maps}
 

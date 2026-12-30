@@ -3303,3 +3303,103 @@ int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, ui
 | `target` | [`handle:entity`](README.md#handles) | Den aktuelle målentiteten i samme verden. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_objective
+
+Leser ett mål på hovedresultattavlen uten å liste poengsummer. Et manglende mål gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` og eventuelt `format`. Guiden for live-instansen har typene og grensene. Senere versjoner kan legge til felter, plasser og formater.
+
+## live_objective_edit
+
+Endrer tittelen, visningen, automatisk oppdatering eller tallformatet for et mål. Returnerer true hvis noe ble endret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `serial` | `i32` | Serienummeret som `live_objective` returnerte etter siste serverstart. Hvis målet er erstattet, får du `conflict`. |
+| `changes` | `bytes` | En navnløs NBT-sammensetning med en kombinasjon av `title`, `hearts`, `auto_update`, `format` og `clear_format`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score
+
+Leser poengsummen for én oppføring. En manglende poengsum blir ikke opprettet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `serial` | `i32` | Serienummeret fra `live_objective`. |
+| `holder` | `str` | Det nøyaktige navnet på oppføringen. |
+
+Resultat: `bytes`. Null byte hvis poengsummen mangler. Ellers en navnløs NBT-sammensetning med `value`, `locked` og eventuelt `label` og `format`.
+
+## live_score_edit
+
+Endrer en poengsum hvis verdien fortsatt stemmer. Returnerer true ved endring. En annen verdi eller et forsøk på å skrive til en skrivebeskyttet verdi gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `serial` | `i32` | Serienummeret fra `live_objective`. |
+| `holder` | `str` | Det nøyaktige navnet på oppføringen. |
+| `changes` | `bytes` | En navnløs NBT-sammensetning med nåværende verdi i `expected` og en kombinasjon av `value`, `label`, `clear_label`, `format` og `clear_format`. Utelat `expected` og oppgi `value` for å opprette en manglende poengsum. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_reset
+
+Fjerner én poengsum hvis verdien fortsatt stemmer, også en skrivebeskyttet. Returnerer false hvis poengsummen mangler og gir `conflict` hvis verdien er en annen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `serial` | `i32` | Serienummeret fra `live_objective`. |
+| `holder` | `str` | Det nøyaktige navnet på oppføringen. |
+| `expected` | `i32` | Poengsummen som må stemme. Lås, etikett og tallformat holdes utenfor sammenligningen. |
+
+Returnerer 1 for ja og 0 for nei.

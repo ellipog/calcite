@@ -596,6 +596,8 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | `live_score_triggerable`, `live_score_set_triggerable` | Consulte ou permita um uso de `/trigger`. O desbloqueio cria a pontuação com valor zero se ela não existir. Uma pontuação existente mantém o valor, o nome de exibição e o formato numérico. Quando o comando é executado com sucesso, a pontuação volta a ser bloqueada. |
 | `live_team`, `live_team_of`, `live_team_entry` | Consulta uma equipe pelo nome ou por uma entrada, ou obtém a entrada de uma entidade. |
 | `live_team_members`, `live_team_edit`, `live_team_move` | Lista os membros, altera as configurações ou move várias entradas de uma vez. |
+| `live_objective`, `live_objective_edit` | Lê ou edita um objetivo do placar principal. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Lê, edita ou remove a pontuação de uma entrada. |
 | `live_text_resolve` | Preenche as pontuações, os seletores e o NBT em um texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | O lugar e a escala de um mapa, e as marcas do plugin nele. |
 
@@ -648,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Os jogadores no mesmo mundo a menos de 64 blocos de distância veem as partículas de quebra, exceto `player`. Omita `silent` para reproduzir o som também. Omita `some(player)` para incluir todos os jogadores próximos. Envie `BlockCue.brush_complete(state)` e `BlockCue.bone_meal()` da mesma forma. Ambos também têm som. As partículas da farinha de osso dependem do bloco que o cliente tem em `pos`: precisa ser água ou um bloco em que a farinha de osso funcione. O pacote aceita valores de `pos.y` de -2048 a 2047.
+
+### Objetivos e pontuações {#objectives-and-scores}
+
+Use `calcite.live_scores` em um `LiveCtx` nativo com a capacidade `live` para acessar o placar principal persistente. `LiveObjective.named` retorna um instantâneo, cuja `key` lê e altera o objetivo e as pontuações dele. `score` lê uma única entrada e retorna `none` se a pontuação não existir. Leia de novo para ver as alterações. O número positivo `serial` só vale durante a execução atual do servidor. Um objetivo ausente gera `not_found`. Se outro objetivo de mesmo nome tomar o lugar dele, a chamada retorna `conflict`.
+
+Este exemplo oculta o número no objetivo `points`, que permite gravação. `edit_score` compara o valor antes e `create_score` exige que a pontuação ainda não exista. Se o número já estiver em branco, o exemplo retorna false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` recebe um `ObjectiveEdit`. `edit_score` e `create_score` recebem um `ScoreEdit`. Todos validam a edição inteira antes de aplicá-la e só retornam true se algo mudou. As alterações são imediatas e persistem mesmo que ocorra um erro mais adiante no mesmo callback. Campos omitidos mantêm seus valores. Cada edição de um objetivo ou pontuação em acompanhamento envia no máximo uma atualização. `reset` remove uma pontuação e retorna false se ela não existir. Só o valor é comparado com `expected`. Um valor diferente ou a tentativa de gravar um valor somente para leitura gera `conflict`. Uma pontuação somente para leitura pode ser removida, como faz `/scoreboard players reset`. Uma pontuação nova não tem rótulo se você não der um. Em um objetivo com `auto_update`, quando um comando, gatilho ou critério muda a pontuação, o rótulo passa a ser o nome de exibição do dono dela. Ainda é possível editar o rótulo e o formato numérico de uma pontuação existente. Novas pontuações começam bloqueadas. Alterações de exibição preservam o bloqueio de `/trigger`.
+
+As chamadas diretas usam compostos NBT sem nome. Uma pontuação ausente retorna zero bytes. `serial`, `value` e `expected` são campos `Int`. `criterion` é uma string. `slots` lista os nomes das posições de exibição em ordem de ID. `hearts`, `auto_update`, `read_only` e `locked` são indicadores `Byte` com valor 0 ou 1. `title` e `label` são componentes de texto no formato usado para salvá-los. O campo `type` de `format` aceita `minecraft:blank`, `minecraft:fixed` com um componente em `value` ou `minecraft:styled` com campos de estilo. Versões posteriores podem adicionar campos, posições e formatos. O SDK entrega em `other_format` um formato que não conhece.
+
+Defina `clear_label` ou `clear_format` como `Byte` 1 e omita o campo correspondente. Edições vazias, chaves desconhecidas ou repetidas, campos contraditórios e tipos incorretos geram `bad_argument`. Os nomes do objetivo e da entrada precisam ter conteúdo e respeitar os dois limites por nome, 32.767 unidades UTF-16 e 65.535 bytes em UTF-8 modificado. Uma resposta ou edição NBT acima de 256 KiB ou com mais de 64 níveis de aninhamento gera `budget_exceeded`.
 
 ### Marcas em mapas {#marks-on-maps}
 

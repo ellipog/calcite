@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 162u
-#define CALCITE_V1_ABI_VERSION 0x100a2u
-#define CALCITE_V1_FN_COUNT 565u
+#define CALCITE_V1_ABI_MINOR 163u
+#define CALCITE_V1_ABI_VERSION 0x100a3u
+#define CALCITE_V1_FN_COUNT 570u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2780,6 +2780,11 @@ typedef struct CalciteHostV1 {
     int32_t (*live_projectile_state)(void* host, uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_arrow_edit)(void* host, uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
     int32_t (*live_projectile_can_hit)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target);
+    int32_t (*live_objective)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_objective_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_score_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score_reset)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5599,6 +5604,24 @@ CALCITE_V1_IMPORT("live_arrow_edit") int32_t calcite_v1_live_arrow_edit(uint64_t
  * 564)
  */
 CALCITE_V1_IMPORT("live_projectile_can_hit") int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+/* Read one objective on the main scoreboard, without listing any scores. A missing objective gives
+ * `not_found`. (ID 565)
+ */
+CALCITE_V1_IMPORT("live_objective") int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit the title, rendering, automatic updates or number format of one objective. Returns true if
+ * it changed. (ID 566)
+ */
+CALCITE_V1_IMPORT("live_objective_edit") int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+/* Read one holder's score. A missing score stays missing. (ID 567) */
+CALCITE_V1_IMPORT("live_score") int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit one score if its value still matches. Returns true for a change. A different value or
+ * writing a read-only value gives `conflict`. (ID 568)
+ */
+CALCITE_V1_IMPORT("live_score_edit") int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+/* Remove one score if its value still matches, a read-only one too. Returns false for a missing
+ * score and gives `conflict` for a different value. (ID 569)
+ */
+CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

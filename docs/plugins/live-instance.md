@@ -596,6 +596,8 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_score_triggerable`, `live_score_set_triggerable` | Check or allow one use of `/trigger`. Unlocking creates a missing score at zero. The value, display name and number format of an existing score stay the same. A successful command locks the score again. |
 | `live_team`, `live_team_of`, `live_team_entry` | Read a team by name or entry, or get an entity's scoreboard entry. |
 | `live_team_members`, `live_team_edit`, `live_team_move` | List members, edit settings or move entries together. |
+| `live_objective`, `live_objective_edit` | Read or edit one objective on the main scoreboard. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Read, edit or remove one holder’s score. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
@@ -648,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. Both have a sound too. Bone meal's particles depend on the block the client has at `pos`: it must be water or a block that bone meal works on. The packet can represent `pos.y` from -2048 to 2047.
+
+### Objectives and scores
+
+Use `calcite.live_scores` in a native `LiveCtx` with `live` for the persistent main scoreboard. `LiveObjective.named` takes a snapshot, whose `key` reads and changes the objective and its scores. `score` reads just one entry and returns `none` if it is missing. Read again to see changes. The positive `serial` lasts only for this server run. A missing objective gives `not_found` and a replacement under the same name gives `conflict`.
+
+This hides the number on a writable `points` objective. `edit_score` compares the value first and `create_score` requires the score to be absent. If the number is already blank, the example returns false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` takes an `ObjectiveEdit`. `edit_score` and `create_score` take a `ScoreEdit`. Both validate the whole edit first and return true only for a change. Changes take effect immediately and survive a later error in the same callback. Omitted fields keep their values. Each edit to a tracked objective or score sends at most one update. `reset` removes one score and returns false if absent. Only the value is compared with `expected`. A mismatch or writing a read-only value gives `conflict`. A read-only score can be removed, as `/scoreboard players reset` does. A new score has no label unless you give it one. On an objective with `auto_update`, a command, trigger or criterion that changes the score sets the label to the holder's display name. You can still edit an existing score’s label and number format. New scores start locked. Display edits leave the `/trigger` lock alone.
+
+The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields. Later versions can add fields, slots and formats. The SDK gives you a format it doesn't know in `other_format`.
+
+Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB or nested more than 64 levels deep gives `budget_exceeded`.
 
 ### Marks on maps
 

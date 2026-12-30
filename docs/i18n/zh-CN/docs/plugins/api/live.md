@@ -3303,3 +3303,103 @@ int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, ui
 | `target` | [`handle:entity`](README.md#handles) | 同一世界中的候选目标实体。 |
 
 是则返回 1，否则返回 0。
+
+## live_objective
+
+读取主记分板上的一个目标，不列出分数。找不到目标时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` 和可选的 `format`。类型和上限见 live 实例指南。以后的版本可能新增字段、显示槽和格式。
+
+## live_objective_edit
+
+修改目标的标题、显示方式、自动更新设置或数字格式。发生变化时返回 true。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `serial` | `i32` | `live_objective` 在本次服务器运行期间返回的序列号。目标被替换时返回 `conflict`。 |
+| `changes` | `bytes` | 未命名的 NBT 复合标签，可包含 `title`、`hearts`、`auto_update`、`format` 和 `clear_format` 中的任意项。 |
+
+是则返回 1，否则返回 0。
+
+## live_score
+
+读取一个条目的分数。没有分数时不会创建。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `serial` | `i32` | `live_objective` 返回的序列号。 |
+| `holder` | `str` | 分数所属条目的准确名称。 |
+
+结果： `bytes`. 分数不存在时返回零字节。否则返回未命名的 NBT 复合标签，包含 `value`、`locked` 和可选的 `label`、`format`。
+
+## live_score_edit
+
+仅在分数值仍匹配时修改分数。发生变化时返回 true。值不符或尝试写入只读值时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `serial` | `i32` | `live_objective` 返回的序列号。 |
+| `holder` | `str` | 分数所属条目的准确名称。 |
+| `changes` | `bytes` | 未命名的 NBT 复合标签，包含当前值 `expected` 和 `value`、`label`、`clear_label`、`format`、`clear_format` 中的任意项。要创建缺失的分数，请省略 `expected` 并提供 `value`。 |
+
+是则返回 1，否则返回 0。
+
+## live_score_reset
+
+仅在值仍匹配时移除一个分数，只读分数也可以移除。分数不存在时返回 false。值不符时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `serial` | `i32` | `live_objective` 返回的序列号。 |
+| `holder` | `str` | 分数所属条目的准确名称。 |
+| `expected` | `i32` | 要匹配的分数值。锁定状态、标签和数字格式不参与比较。 |
+
+是则返回 1，否则返回 0。

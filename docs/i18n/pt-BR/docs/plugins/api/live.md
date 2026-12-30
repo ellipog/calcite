@@ -3303,3 +3303,103 @@ int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, ui
 | `target` | [`handle:entity`](README.md#handles) | A entidade candidata no mesmo mundo. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_objective
+
+Lê um objetivo do placar principal sem listar pontuações. Se o objetivo não existir, retorna `not_found`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+
+Resultado: `bytes`. Um composto NBT sem nome com `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` e o campo opcional `format`. O guia da instância live traz os tipos e limites. Versões posteriores podem adicionar campos, posições e formatos.
+
+## live_objective_edit
+
+Edita o título, a exibição, a atualização automática ou o formato numérico de um objetivo. Retorna true se algo mudou.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `serial` | `i32` | O número de série retornado por `live_objective` na execução atual do servidor. Se o objetivo foi substituído, retorna `conflict`. |
+| `changes` | `bytes` | Um composto NBT sem nome com qualquer combinação de `title`, `hearts`, `auto_update`, `format` e `clear_format`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_score
+
+Lê a pontuação de uma entrada. Se ela não existir, a leitura não a cria.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `serial` | `i32` | O número de série de `live_objective`. |
+| `holder` | `str` | O nome exato da entrada do placar. |
+
+Resultado: `bytes`. Zero bytes se a pontuação não existir. Caso exista, um composto NBT sem nome com `value`, `locked` e os campos opcionais `label` e `format`.
+
+## live_score_edit
+
+Edita uma pontuação se o valor ainda corresponder ao esperado. Retorna true se algo mudou. Se o valor for diferente ou houver uma tentativa de gravar um valor somente para leitura, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `serial` | `i32` | O número de série de `live_objective`. |
+| `holder` | `str` | O nome exato da entrada do placar. |
+| `changes` | `bytes` | Um composto NBT sem nome com o valor atual em `expected` e qualquer combinação de `value`, `label`, `clear_label`, `format` e `clear_format`. Omita `expected` e forneça `value` para criar uma pontuação ausente. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_score_reset
+
+Remove uma pontuação se o valor ainda corresponder ao esperado, mesmo que seja somente para leitura. Retorna false se a pontuação não existir e `conflict` se o valor for diferente.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `serial` | `i32` | O número de série de `live_objective`. |
+| `holder` | `str` | O nome exato da entrada do placar. |
+| `expected` | `i32` | O valor da pontuação a conferir. O bloqueio, o rótulo e o formato numérico ficam fora da comparação. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

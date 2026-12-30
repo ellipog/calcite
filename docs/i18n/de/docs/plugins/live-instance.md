@@ -596,6 +596,8 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_score_triggerable`, `live_score_set_triggerable` | Prüfe oder erlaube die einmalige Nutzung von `/trigger`. Beim Freigeben wird ein fehlender Punktestand mit 0 angelegt. Wert, Anzeigename und Zahlenformat eines bestehenden Punktestands bleiben erhalten. Ein erfolgreicher Befehl sperrt ihn wieder. |
 | `live_team`, `live_team_of`, `live_team_entry` | Ein Team nach Name oder Eintrag suchen oder den Scoreboard-Eintrag einer Entität ermitteln. |
 | `live_team_members`, `live_team_edit`, `live_team_move` | Mitglieder auflisten, Einstellungen ändern oder mehrere Einträge gemeinsam verschieben. |
+| `live_objective`, `live_objective_edit` | Liest oder ändert ein Ziel der Hauptanzeigetafel. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Liest, ändert oder entfernt den Punktestand eines Eintrags. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 
@@ -648,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Beide spielen auch ein Geräusch ab. Die Partikel des Knochenmehls hängen vom Block ab, den der Client an `pos` hat: Es muss Wasser oder ein Block sein, auf den Knochenmehl wirkt. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
+
+### Ziele und Punktestände {#objectives-and-scores}
+
+Greife in einem nativen Plugin mit der Berechtigung `live` über `LiveCtx` und `calcite.live_scores` auf die dauerhaft gespeicherte Hauptanzeigetafel zu. `LiveObjective.named` liefert eine Momentaufnahme, deren `key` das Ziel und seine Punktestände liest und ändert. `score` liest einen einzelnen Eintrag und liefert `none`, wenn der Punktestand fehlt. Lies nach Änderungen erneut. Die positive Seriennummer `serial` gilt nur bis zum nächsten Serverstart. Fehlt das Ziel, erhältst du `not_found`. Wurde es durch ein gleichnamiges Ziel ersetzt, erhältst du `conflict`.
+
+Dieses Beispiel blendet die Zahl für das beschreibbare Ziel `points` aus. `edit_score` vergleicht zuerst den Wert, und `create_score` setzt voraus, dass der Punktestand fehlt. Ist die Zahl bereits ausgeblendet, gibt das Beispiel false zurück.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` erwartet ein `ObjectiveEdit`. `edit_score` und `create_score` erwarten ein `ScoreEdit`. Alle prüfen die ganze Änderung vorab und geben nur bei einer Änderung true zurück. Änderungen gelten sofort und bleiben bei einem späteren Fehler im selben Rückruf bestehen. Ausgelassene Felder behalten ihre Werte. Bei einem verfolgten Ziel oder Punktestand sendet jede Änderung höchstens eine Aktualisierung. `reset` entfernt einen Punktestand und gibt false zurück, wenn er fehlt. Nur der Wert wird mit `expected` verglichen. Ein anderer Wert oder der Versuch, einen schreibgeschützten Wert zu setzen, ergibt `conflict`. Ein schreibgeschützter Punktestand lässt sich entfernen, wie es `/scoreboard players reset` tut. Ein neuer Punktestand hat keine Beschriftung, wenn du ihm keine gibst. Bei einem Ziel mit `auto_update` wird die Beschriftung zum Anzeigenamen, sobald ein Befehl, ein Auslöser oder ein Kriterium den Punktestand ändert. Bei einem vorhandenen Punktestand kannst du weiterhin Beschriftung und Zahlenformat ändern. Neue Punktestände sind anfangs gesperrt. Änderungen der Darstellung lassen die Sperre für `/trigger` unberührt.
+
+Die direkten Aufrufe verwenden namenlose NBT-Verbunde. Ein fehlender Punktestand ergibt null Byte. `serial`, `value` und `expected` haben den Typ `Int`. `criterion` ist eine Zeichenkette. `slots` listet die Namen der Anzeigeplätze nach ID auf. `hearts`, `auto_update`, `read_only` und `locked` sind `Byte`-Felder mit dem Wert 0 oder 1. `title` und `label` sind Textkomponenten im Speicherformat. Für `type` in `format` gibt es `minecraft:blank`, `minecraft:fixed` mit einer Komponente in `value` oder `minecraft:styled` mit Stilfeldern. Spätere Versionen können Felder, Plätze und Formate hinzufügen. Ein Format, das das SDK nicht kennt, steht in `other_format`.
+
+Setze `clear_label` oder `clear_format` auf `Byte` 1 und lass das zugehörige Feld weg. Leere Änderungen, unbekannte oder doppelte Schlüssel, widersprüchliche Felder und falsche Typen ergeben `bad_argument`. Die Namen von Ziel und Eintrag müssen jeweils mindestens ein Zeichen enthalten und dürfen weder 32.767 UTF-16-Codeeinheiten noch 65.535 Byte in modifiziertem UTF-8 überschreiten. Eine NBT-Antwort oder Änderung über 256 KiB oder mit mehr als 64 Ebenen ergibt `budget_exceeded`.
 
 ### Markierungen auf Karten {#marks-on-maps}
 
