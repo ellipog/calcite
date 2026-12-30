@@ -1,0 +1,186 @@
+/// Ask the server to load or generate chunks and read their outcomes in terrain_result.
+module terrain
+
+import abi
+import calcite.{AbiError, EVENT_TERRAIN_RESULT, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, World}
+import kit.{Event, TickCtx, checked, to_bytes}
+import std.bytes.{put_i32_le}
+import std.nbt.{Tag, parse_snbt}
+
+/// Chunk coordinates, from -1875000 through 1874999 on each axis.
+pub struct TerrainChunk {
+    pub x: i32
+    pub z: i32
+}
+
+fn in_bounds(x: i32, z: i32) -> bool {
+    return x >= -1875000 and x <= 1874999 and z >= -1875000 and z <= 1874999
+}
+
+fn pairs(chunks: List<TerrainChunk>) -> List<u8> ! AbiError {
+    if chunks.is_empty() or chunks.len() > 16 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var bytes = List<u8>()
+    for chunk in chunks {
+        if not in_bounds(chunk.x, chunk.z) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        put_i32_le(mut bytes, chunk.x)
+        put_i32_le(mut bytes, chunk.z)
+    }
+    return bytes
+}
+
+/// Subscribe to terrain_result first. Request 1 to 16 chunks and keep the returned
+/// number to match the event. Duplicates each occupy a slot and get their own row.
+/// These temporary tickets share the server's limit with terrain_request.
+pub fn request<C: TickCtx>(ctx: C, world: World, chunks: List<TerrainChunk>) -> i64 ! AbiError {
+    let bytes = try pairs(chunks)
+    var number = 0i64
+    _ = try checked(abi.terrain_request_batch(ctx.tick_token(), world.raw, bytes, 0, mut number))
+    if number <= 0 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    return number
+}
+
+fn rectangle(min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> List<TerrainChunk> ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    if min_x > max_x or min_z > max_z or not in_bounds(min_x, min_z) or not in_bounds(max_x, max_z) { fail bad }
+    let width = i64(max_x) - i64(min_x) + 1
+    let depth = i64(max_z) - i64(min_z) + 1
+    if width * depth > 16 { fail bad }
+    var chunks = List<TerrainChunk>()
+    for z in min_z..max_z + 1 {
+        for x in min_x..max_x + 1 {
+            chunks.push(TerrainChunk { x: x, z: z })
+        }
+    }
+    return chunks
+}
+
+/// Like request, for an inclusive rectangle of up to 16 chunks.
+/// X increases within each row, starting at the lowest Z.
+pub fn request_area<C: TickCtx>(ctx: C, world: World, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> i64 ! AbiError {
+    return try request(ctx, world, try rectangle(min_x, min_z, max_x, max_z))
+}
+
+/// A later server can report more than these three.
+pub enum TerrainStatus {
+    Ready
+    Expired
+    Closed
+    Other(String)
+}
+
+pub struct TerrainReport {
+    pub x: i32
+    pub z: i32
+    /// When the server checked, in the time server_tick gives.
+    pub tick: i64
+    pub status: TerrainStatus
+}
+
+/// A ready row records an observation. Check again before using the chunk.
+pub struct TerrainResult {
+    pub request: i64
+    /// The original handle, which may already be stale.
+    pub world: World
+    /// One row per requested pair, in order.
+    pub chunks: List<TerrainReport>
+}
+
+impl TerrainResult {
+    /// Read the whole terrain_result event or fail on a malformed row.
+    pub fn read(e: Event) -> TerrainResult ! AbiError {
+        if e.id != EVENT_TERRAIN_RESULT { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Long(number) = e.fields.find("request") else fail bad
+        let Tag.Long(raw) = e.fields.find("world") else fail bad
+        let Tag.List(rows) = e.fields.find("chunks") else fail bad
+        if number <= 0 or rows.is_empty() or rows.len() > 16 { fail bad }
+        var chunks = List<TerrainReport>()
+        for row in rows {
+            let Tag.Compound(fields) = row else fail bad
+            let Tag.Int(x) = fields.find("x") else fail bad
+            let Tag.Int(z) = fields.find("z") else fail bad
+            let Tag.Long(tick) = fields.find("tick") else fail bad
+            let Tag.String(name) = fields.find("status") else fail bad
+            if not in_bounds(x, z) { fail bad }
+            let status = match name {
+                "ready" => TerrainStatus.Ready,
+                "expired" => TerrainStatus.Expired,
+                "closed" => TerrainStatus.Closed,
+                _ => TerrainStatus.Other(name.copy()),
+            }
+            chunks.push(TerrainReport { x: x, z: z, tick: tick, status: status })
+        }
+        return TerrainResult { request: number, world: World { raw: u64.wrap(raw) }, chunks: chunks }
+    }
+}
+
+@test
+fn terrain_pairs_keep_signed_coordinates_and_duplicates() {
+    let point = TerrainChunk { x: -2, z: 257 }
+    assert(pairs([point, point])! == [254, 255, 255, 255, 1, 1, 0, 0, 254, 255, 255, 255, 1, 1, 0, 0])
+    let refused = |chunks: List<TerrainChunk>| match pairs(chunks) { ok(_) => false, err(e) => e.code == STATUS_BAD_ARGUMENT }
+    assert(refused([]))
+    assert(refused([point, TerrainChunk { x: 1875000, z: 0 }]))
+    assert(refused([TerrainChunk { x: 0, z: -1875001 }]))
+    var full = rectangle(-1875000, 1874996, -1874997, 1874999)!
+    assert(pairs(full)!.len() == 128)
+    full.push(point)
+    assert(refused(full))
+}
+
+@test
+fn terrain_rectangles_run_west_to_east_then_south() {
+    let area = rectangle(-1, 4, 0, 5)!
+    assert(area.len() == 4)
+    assert(area[0].x == -1 and area[0].z == 4)
+    assert(area[1].x == 0 and area[1].z == 4)
+    assert(area[2].x == -1 and area[2].z == 5)
+    assert(area[3].x == 0 and area[3].z == 5)
+    for (x, z, end_x, end_z) in [
+        (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 16, 0), (0, 0, 3, 4),
+        (i32.MIN, i32.MIN, i32.MAX, i32.MAX), (i32.MAX, 0, i32.MAX, 0),
+        (-1875000, -1875000, 1874999, 1874999),
+    ] {
+        let err(e) = rectangle(x, z, end_x, end_z) else panic("accepted a bad rectangle")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn terrain_results_preserve_order_and_world_bits() {
+    let data = parse_snbt("\{request:1L,world:-1L,chunks:[\{x:4,z:-3,tick:9L,status:ready\},\{x:2,z:0,tick:10L,status:expired\},\{x:4,z:-3,tick:9L,status:ready\}]\}")!
+    var e = Event.read(EVENT_TERRAIN_RESULT, to_bytes(data))!
+    let result = TerrainResult.read(e)!
+    assert(result.request == 1 and result.world.raw == u64.MAX)
+    assert(result.chunks.len() == 3 and result.chunks[0].tick == 9)
+    assert(result.chunks[0].x == 4 and result.chunks[0].z == -3 and result.chunks[0].status == TerrainStatus.Ready)
+    assert(result.chunks[1].x == 2 and result.chunks[1].status == TerrainStatus.Expired)
+    assert(result.chunks[2].x == 4 and result.chunks[2].z == -3 and result.chunks[2].status == TerrainStatus.Ready)
+    e.fields.insert("chunks", parse_snbt("[\{x:2,z:3,tick:42L,status:closed\}]")!)
+    let closed = TerrainResult.read(e)!
+    assert(closed.chunks[0].status == TerrainStatus.Closed)
+    e.fields.insert("chunks", parse_snbt("[\{x:2,z:3,tick:42L,status:queued\}]")!)
+    let later = TerrainResult.read(e)!
+    assert(later.chunks[0].status == TerrainStatus.Other(String("queued")))
+    e.id = 0
+    let err(wrong) = TerrainResult.read(e) else panic("read the wrong event")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn terrain_results_reject_malformed_rows() {
+    for text in [
+        "\{request:0L,world:1L,chunks:[\{x:0,z:0,tick:1L,status:ready\}]\}",
+        "\{request:1,world:1L,chunks:[\{x:0,z:0,tick:1L,status:ready\}]\}",
+        "\{request:1L,world:1,chunks:[\{x:0,z:0,tick:1L,status:ready\}]\}",
+        "\{request:1L,world:1L,chunks:[]\}",
+        "\{request:1L,world:1L,chunks:[1]\}",
+        "\{request:1L,world:1L,chunks:[\{x:1875000,z:0,tick:1L,status:ready\}]\}",
+        "\{request:1L,world:1L,chunks:[\{x:1,z:0,tick:1,status:ready\}]\}",
+        "\{request:1L,world:1L,chunks:[\{x:0,z:0,tick:1L,status:ready\},\{x:1,z:0,tick:1L,status:3\}]\}",
+    ] {
+        let e = Event.read(EVENT_TERRAIN_RESULT, to_bytes(parse_snbt(String(text))!))!
+        let err(bad) = TerrainResult.read(e) else panic("accepted {text}")
+        assert(bad.code == STATUS_BAD_LAYOUT)
+    }
+}

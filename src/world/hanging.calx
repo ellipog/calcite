@@ -14,7 +14,7 @@ module world.hanging
 
 import nbt.tag.{Tag}
 import server.log.{Entry}
-import world.body.{Body, stays_invisible, bool_or, int_or, EntitySound}
+import world.body.{Body, stays_invisible, EntitySound}
 import world.entity_data.{AIR_SUPPLY, CUSHION_COLOR, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, FRAME_ITEM, FRAME_ROTATION, GLOWING_FLAG, HANGING_DIRECTION, INVISIBLE_FLAG, NO_GRAVITY, PAINTING_VARIANT_ID, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, cushion_data, frame_data, painting_data}
 
 /// How often it looks at whether it survives, `CHECK_INTERVAL`.
@@ -64,6 +64,9 @@ pub struct Hanging {
     pub read_sound: EntitySound? = none
     /// Player UUID from `BlockAttachedEntity.lastDamageSource` when killed (for sculk shriekers).
     pub last_damager: (i64, i64)? = none
+    // Shadow caches for uncached `EntityData` slots (FRAME_ROTATION, CUSTOM_NAME_VISIBLE).
+    rot: i32 = 0
+    custom_name_visible: bool = false
 }
 
 impl Hanging {
@@ -103,15 +106,16 @@ impl Hanging {
         body.y_rot = y_rot
         body.needs_sync = true
         var data = cushion_data()
-        data.set(CUSHION_COLOR, Value.Number(color))
-        var h = Hanging { body: body, data: data, kind: CUSHION, at: (0, 0, 0), color: color }
-        h.snap()
-        return h
+        if color != 0 {
+            data.set(CUSHION_COLOR, Value.Number(color))
+        }
+        let at = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        return Hanging { body: body, data: data, kind: CUSHION, at: at, color: color }
     }
 
     /// Whether it's a frame of either kind.
     pub fn is_frame(self) -> bool {
-        return self.kind == FRAME or self.kind == GLOW_FRAME
+        return self.kind <= GLOW_FRAME
     }
 
     /// Whether it's a cushion (CAL-469).
@@ -158,16 +162,12 @@ impl Hanging {
 
     /// Its type's name.
     pub fn type_name(self) -> str {
-        if self.kind == GLOW_FRAME {
-            return "minecraft:glow_item_frame"
+        return match self.kind {
+            0 => "minecraft:item_frame",
+            1 => "minecraft:glow_item_frame",
+            3 => "minecraft:cushion",
+            _ => "minecraft:painting",
         }
-        if self.kind == FRAME {
-            return "minecraft:item_frame"
-        }
-        if self.kind == CUSHION {
-            return "minecraft:cushion"
-        }
-        return "minecraft:painting"
     }
 
     /// A painting's variant made `variant`, `setVariant`, its box made again, as
@@ -212,7 +212,8 @@ impl Hanging {
             // `Cushion.recalculateBoundingBox`, `makeBoundingBox` where it is.
             return
         }
-        let (x0, y0, z0, x1, y1, z1) = self.made_box(self.has_map())
+        let with_map = if self.is_frame() { tag_has_map(self.item) } else { false }
+        let (x0, y0, z0, x1, y1, z1) = self.made_box(with_map)
         // `aabb.getCenter()`, `Mth.lerp(0.5, min, max)` (CAL-1078).
         let (cx, cy, cz) = (x0 + 0.5 * (x1 - x0), y0 + 0.5 * (y1 - y0), z0 + 0.5 * (z1 - z0))
         self.body.x = cx
@@ -244,9 +245,15 @@ impl Hanging {
             zs = if z_axis { 0.0625 } else { side }
         } else {
             let (w, h) = self.size
-            let across = if w % 2 == 0 { 0.5 } else { 0.0 }
-            let up = if h % 2 == 0 { 0.5 } else { 0.0 }
-            let (lx, _, lz) = step(counter_clockwise(self.dir))
+            let across = if (w & 1) == 0 { 0.5 } else { 0.0 }
+            let up = if (h & 1) == 0 { 0.5 } else { 0.0 }
+            let (lx, lz) = match self.dir {
+                2 => (-1, 0),
+                4 => (0, 1),
+                3 => (1, 0),
+                5 => (0, -1),
+                _ => (sx, sz),
+            }
             cx = cx + f64(lx) * across
             cz = cz + f64(lz) * across
             cy = cy + up
@@ -254,7 +261,10 @@ impl Hanging {
             ys = f64(h)
             zs = if z_axis { 0.0625 } else { f64(w) }
         }
-        return (cx - xs / 2.0, cy - ys / 2.0, cz - zs / 2.0, cx + xs / 2.0, cy + ys / 2.0, cz + zs / 2.0)
+        let hx = xs * 0.5
+        let hy = ys * 0.5
+        let hz = zs * 0.5
+        return (cx - hx, cy - hy, cz - hz, cx + hx, cy + hy, cz + hz)
     }
 
     /// The box whose blocks and hanging entities it can't share, `getPopBox`: a frame's without
@@ -275,13 +285,7 @@ impl Hanging {
 
     /// Whether a frame holds a map, `hasFramedMap`.
     pub fn has_map(self) -> bool {
-        let item = self.item else return false
-        let Tag.Compound(m) = item else return false
-        if not m.contains("components") {
-            return false
-        }
-        let Tag.Compound(c) = m["components"] else return false
-        return c.contains("minecraft:map_id")
+        return tag_has_map(self.item)
     }
 
     /// A frame's item made `item`, `setItem`, sent as `sent`, as its level's codecs send it; its
@@ -294,12 +298,16 @@ impl Hanging {
 
     /// A frame's turn, `getRotation`.
     pub fn rotation(self) -> i32 {
-        return self.data.number(FRAME_ROTATION)
+        return self.rot
     }
 
     /// A frame's turn made `rotation`, of 8, `setRotation`.
     pub fn set_rotation(mut self, rotation: i32) {
-        self.data.set(FRAME_ROTATION, Value.Number(rotation % 8))
+        let r8 = rotation % 8
+        if self.rot != r8 {
+            self.rot = r8
+            self.data.set(FRAME_ROTATION, Value.Number(r8))
+        }
     }
 
     /// A frame's signal to a comparator, `getAnalogOutput`: none when it's empty, else its turn
@@ -308,7 +316,7 @@ impl Hanging {
         if self.item == none {
             return 0
         }
-        return self.rotation() % 8 + 1
+        return self.rot % 8 + 1
     }
 
     /// `Entity.load` onto it as it is, as `data` changes an entity's data and `summon` reads one:
@@ -321,18 +329,62 @@ impl Hanging {
         if not self.body.load_from(tag, mut lines) {
             return false
         }
+        var cnv = false
+        var silent = false
+        var glowing = false
+        var frozen = 0
+        var stored: (i32, i32, i32)? = none
+        var color = 0
+        var rot = 0
+        var drop_chance = 1.0f32
+        var facing_3d = DOWN
+        var invisible = false
+        var fixed = false
+        var facing_2d = SOUTH
+        let kind = self.kind
+        for (k, v) in tag {
+            match k {
+                "CustomNameVisible" => cnv = (v.byte_value() ?? 0i8) != 0i8,
+                "Silent" => silent = (v.byte_value() ?? 0i8) != 0i8,
+                "Glowing" => glowing = (v.byte_value() ?? 0i8) != 0i8,
+                "TicksFrozen" => frozen = v.int_value() ?? 0,
+                "block_pos" => stored = block_pos_val(v),
+                "color" => {
+                    if kind == CUSHION {
+                        if let Tag.Str(name) = v {
+                            color = dye_named(name)
+                        }
+                    }
+                },
+                "ItemRotation" => if kind <= GLOW_FRAME { rot = i32(v.byte_value() ?? 0i8) },
+                "ItemDropChance" => if kind <= GLOW_FRAME { drop_chance = f32.nearest(v.number_double() ?? 1.0) },
+                "Facing" => if kind <= GLOW_FRAME { facing_3d = i32(codec_byte(v) ?? 0i8) },
+                "Invisible" => if kind <= GLOW_FRAME { invisible = (v.byte_value() ?? 0i8) != 0i8 },
+                "Fixed" => if kind <= GLOW_FRAME { fixed = (v.byte_value() ?? 0i8) != 0i8 },
+                "facing" => if kind == PAINTING { facing_2d = from_2d(i32(codec_byte(v) ?? 0i8)) },
+                _ => {},
+            }
+        }
         self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
-        if self.body.extras.contains("CustomName") {
-            self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
+        let custom_name = if not self.body.extras.is_empty() {
+            if let cn = self.body.extras.find("CustomName") { some(cn.copy()) } else { none }
+        } else {
+            none
+        }
+        if let cn = custom_name {
+            self.data.set(CUSTOM_NAME, Value.Name(cn))
         } else {
             self.data.set(CUSTOM_NAME, Value.Empty)
         }
-        self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible")))
-        self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
+        if cnv != self.custom_name_visible {
+            self.custom_name_visible = cnv
+            self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(cnv))
+        }
+        self.data.set(SILENT, Value.Bool(silent))
         self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
-        self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
+        self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, glowing)
         if stays_invisible(tag) { self.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, true) }
-        self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
+        self.data.set(TICKS_FROZEN, Value.Number(frozen))
         // `Entity.load`'s `reapplyPosition`, `setPos`: its block the one its place is in.
         let (px, py, pz) = (i32.saturate(self.body.x.floor()), i32.saturate(self.body.y.floor()), i32.saturate(self.body.z.floor()))
         self.at = (px, py, pz)
@@ -340,13 +392,6 @@ impl Hanging {
         // as its partial result, where it's within 16 of the block its place is in, `closerThan`;
         // else it keeps that block, and that's logged as an error with the block read, `null`
         // where none was (CAL-1160).
-        var stored: (i32, i32, i32)? = none
-        if let read = tag.find("block_pos") {
-            var problem: String? = none
-            if let v = read.fixed_ints(3, mut problem) {
-                stored = some((v[0], v[1], v[2]))
-            }
-        }
         var held = false
         if let (sx, sy, sz) = stored {
             let (dx, dy, dz) = (f64(sx - px), f64(sy - py), f64(sz - pz))
@@ -362,45 +407,49 @@ impl Hanging {
             }
             lines.push(Entry.error("Block-attached entity at invalid position: {shown}"))
         }
-        if self.is_cushion() {
-            // `Cushion.readAdditionalSaveData`: its colour, white where it isn't one.
-            var color = 0
-            if tag.contains("color") {
-                if let Tag.Str(name) = tag["color"] {
-                    for k in 0..16 {
-                        if name == DYES[usize.wrap(k)] {
-                            color = k
-                        }
-                    }
-                }
-            }
+        if kind == CUSHION {
             self.set_color(color)
-        } else if self.is_frame() {
+        } else if kind <= GLOW_FRAME {
             // Its item's add sound, where it was put as it was read, `setPos`: in the middle of
             // the block its place is in, against the wall it faced till now, south for a new one
-            // (CAL-1176).
+            // (CAL-1176). Compute sound position directly without a redundant full `recalculate`.
             self.read_sound = none
-            if item != none {
-                let attached = self.at
-                self.at = (px, py, pz)
-                self.recalculate()
-                self.read_sound = self.sound(self.add_item_sound())
-                self.at = attached
+            if item != none and not silent {
+                let (sx, sy, sz) = step(self.dir)
+                let cx = f64(px) + 0.5 + f64(sx) * -0.46875
+                let cy = f64(py) + 0.5 + f64(sy) * -0.46875
+                let cz = f64(pz) + 0.5 + f64(sz) * -0.46875
+                let side = if tag_has_map(self.item) { 1.0 } else { 0.75 }
+                let hx = (if self.dir == WEST or self.dir == EAST { 0.0625 } else { side }) * 0.5
+                let hy = (if self.dir == DOWN or self.dir == UP { 0.0625 } else { side }) * 0.5
+                let hz = (if self.dir == NORTH or self.dir == SOUTH { 0.0625 } else { side }) * 0.5
+                let (x0, y0, z0) = (cx - hx, cy - hy, cz - hz)
+                let (x1, y1, z1) = (cx + hx, cy + hy, cz + hz)
+                self.read_sound = some(EntitySound {
+                    sound: String(self.add_item_sound()),
+                    x: x0 + 0.5 * (x1 - x0),
+                    y: y0 + 0.5 * (y1 - y0),
+                    z: z0 + 0.5 * (z1 - z0),
+                    volume: 1.0f32,
+                    pitch: 1.0f32,
+                    source: self.body.sound_source,
+                })
             }
             self.item = item.copy()
             self.data.set(FRAME_ITEM, Value.Stack(item_sent.copy()))
-            self.set_rotation(if tag.contains("ItemRotation") { i32(tag["ItemRotation"].byte_value() ?? 0i8) } else { 0 })
-            self.drop_chance = if tag.contains("ItemDropChance") { f32.nearest(tag["ItemDropChance"].number_double() ?? 1.0) } else { 1.0f32 }
-            let facing = if tag.contains("Facing") { i32(codec_byte(tag["Facing"]) ?? 0i8) } else { DOWN }
-            self.set_direction(from_3d(facing))
-            self.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, bool_or(tag, "Invisible") or stays_invisible(tag))
-            self.fixed = bool_or(tag, "Fixed")
+            self.set_rotation(rot)
+            self.drop_chance = drop_chance
+            self.set_direction(from_3d(facing_3d))
+            self.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, invisible or stays_invisible(tag))
+            self.fixed = fixed
         } else {
-            let facing = if tag.contains("facing") { from_2d(i32(codec_byte(tag["facing"]) ?? 0i8)) } else { SOUTH }
-            if let v = variant {
-                self.set_variant(v)
+            if let (vid, name, w, hh) = variant {
+                self.variant = vid
+                self.variant_name = some(name.copy())
+                self.size = (w, hh)
+                self.data.set(PAINTING_VARIANT_ID, Value.Number(vid + 1))
             }
-            self.set_direction(facing)
+            self.set_direction(facing_2d)
         }
         self.body.needs_sync = true
         return true
@@ -422,7 +471,7 @@ impl Hanging {
             if let it = self.item {
                 t.insert(String("Item"), it.copy())
             }
-            t.insert(String("ItemRotation"), Tag.Byte(i8.wrap(self.rotation())))
+            t.insert(String("ItemRotation"), Tag.Byte(i8.wrap(self.rot)))
             t.insert(String("ItemDropChance"), Tag.Float(self.drop_chance))
             t.insert(String("Facing"), Tag.Byte(i8.wrap(self.dir)))
             t.insert(String("Invisible"), Tag.Byte(if self.invisible() { 1i8 } else { 0i8 }))
@@ -445,7 +494,9 @@ impl Hanging {
     /// Its tick, `BlockAttachedEntity.tick`, at the level's bottom `min_y`: gone below the world,
     /// `true` where it's to look at whether it survives now, after 100 ticks since it last did.
     pub fn tick(mut self, min_y: i32) -> bool {
-        self.body.count_down_unhurt()
+        if not self.body.extras.is_empty() {
+            self.body.count_down_unhurt()
+        }
         self.body.tick_count += 1
         if self.body.y < f64(min_y - 64) {
             self.body.removed = true
@@ -510,7 +561,24 @@ impl Hanging {
         return match self.kind {
             0 => String("minecraft:item_frame"),
             1 => String("minecraft:glow_item_frame"),
-            3 => "minecraft:{self.color_name()}_cushion",
+            3 => String(match self.color {
+                1 => "minecraft:orange_cushion",
+                2 => "minecraft:magenta_cushion",
+                3 => "minecraft:light_blue_cushion",
+                4 => "minecraft:yellow_cushion",
+                5 => "minecraft:lime_cushion",
+                6 => "minecraft:pink_cushion",
+                7 => "minecraft:gray_cushion",
+                8 => "minecraft:light_gray_cushion",
+                9 => "minecraft:cyan_cushion",
+                10 => "minecraft:purple_cushion",
+                11 => "minecraft:blue_cushion",
+                12 => "minecraft:brown_cushion",
+                13 => "minecraft:green_cushion",
+                14 => "minecraft:red_cushion",
+                15 => "minecraft:black_cushion",
+                _ => "minecraft:white_cushion",
+            }),
             _ => String("minecraft:painting"),
         }
     }
@@ -522,8 +590,75 @@ impl Hanging {
             return (self.body.x, self.body.y, self.body.z)
         }
         let (sx, _, sz) = step(self.dir)
-        let dy = if (self.kind == FRAME or self.kind == GLOW_FRAME) and self.dir == DOWN { f64(-0.25f32) } else { 0.0 }
+        let dy = if self.is_frame() and self.dir == DOWN { f64(-0.25f32) } else { 0.0 }
         return (self.body.x + f64(f32.nearest(sx) * 0.15f32), self.body.y + dy, self.body.z + f64(f32.nearest(sz) * 0.15f32))
+    }
+}
+
+fn tag_has_map(item: Tag?) -> bool {
+    let it = item else return false
+    let Tag.Compound(m) = it else return false
+    let comp = m.find("components") else return false
+    let Tag.Compound(c) = comp else return false
+    return c.contains("minecraft:map_id")
+}
+
+fn dye_named(name: String) -> i32 {
+    return match name {
+        "white" => 0,
+        "orange" => 1,
+        "magenta" => 2,
+        "light_blue" => 3,
+        "yellow" => 4,
+        "lime" => 5,
+        "pink" => 6,
+        "gray" => 7,
+        "light_gray" => 8,
+        "cyan" => 9,
+        "purple" => 10,
+        "blue" => 11,
+        "brown" => 12,
+        "green" => 13,
+        "red" => 14,
+        "black" => 15,
+        _ => 0,
+    }
+}
+
+fn block_pos_val(read: Tag) -> (i32, i32, i32)? {
+    match read {
+        Tag.IntArray(v) => {
+            if v.len() >= 3 {
+                return some((v[0], v[1], v[2]))
+            }
+            return none
+        },
+        Tag.ByteArray(v) => {
+            if v.len() >= 3 {
+                return some((i32(v[0]), i32(v[1]), i32(v[2])))
+            }
+            return none
+        },
+        Tag.LongArray(v) => {
+            if v.len() >= 3 {
+                return some((i32.wrap(v[0]), i32.wrap(v[1]), i32.wrap(v[2])))
+            }
+            return none
+        },
+        Tag.List(items) => {
+            if items.len() == 3 {
+                let x = items[0].number_int() else return none
+                let y = items[1].number_int() else return none
+                let z = items[2].number_int() else return none
+                return some((x, y, z))
+            }
+            var problem: String? = none
+            if let v = read.fixed_ints(3, mut problem) {
+                return some((v[0], v[1], v[2]))
+            }
+            return none
+        },
+        _ => return none,
     }
 }
 

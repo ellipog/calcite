@@ -108,6 +108,8 @@ pub enum Input {
     Tick(u64)
     Sweep(u64)
     GateSettle
+    /// With `rig-gate`, whether a dimension's light steps are held from here on (CAL-3674).
+    LightHeld(usize, bool)
     Clock(Timestamp)
     Command(String)
     /// A command that came over RCON (CAL-508).
@@ -422,6 +424,11 @@ const AGENT: u8 = 87
 
 // An AI agent's player joined (CAL-3710): the connection, whose it is, and when.
 const AGENT_PLAYER: u8 = 88
+// What `server_build` told the plugins of the server that recorded, once as they load.
+const SERVER_BUILD: u8 = 89
+// With `rig-gate`, that a dimension's light steps came to be held, or no longer are (CAL-3674). A log
+// without any was made before they were kept, and its replay holds none.
+const LIGHT_HELD: u8 = 90
 
 // The time zone of the server's machine, which plugins ask for. A log without one is of a server in UTC, or
 // one made before it was kept (D2951).
@@ -545,6 +552,7 @@ pub fn kind_name(tag: u8) -> String {
         TICK => String("ticked"),
         SWEEP => String("swept stale connections"),
         GATE_SETTLE => String("settled chunk work at the Rig gate"),
+        LIGHT_HELD => String("held steps of light, or stopped holding them"),
         COMMAND => String("ran a console command"),
         HALT => String("was asked to stop"),
         RCON => String("ran a command from RCON"),
@@ -600,6 +608,7 @@ pub fn kind_name(tag: u8) -> String {
         STARTUP_PARALLEL_REGIONS => String("started with regions ticked in parallel"),
         STARTUP_TIME_ZONE => String("started in a time zone to tell plugins"),
         PLUGIN_ROSTER => String("listed the plugins it started with"),
+        SERVER_BUILD => String("told its plugins which build it is"),
         BOOT_PLUGINS_HELD => String("held its plugins back as it started"),
         ADOPTION => String("took over a server"),
         ADOPTED => String("took over a connection"),
@@ -746,6 +755,9 @@ pub struct Link {
     recorded_chunk_epochs: bool = false
     old_save_order: bool = false
     plugin_roster: List<ReplayPlugin>? = none
+    // Recording: whether the log has the build. Replaying: the log's, none in one from before it was kept.
+    build_kept: bool = false
+    recorded_build: List<u8>? = none
     recorded_game_port: u16 = 0
     // Replaying: whether the recording ran natural spawning and random ticks by region.
     recorded_parallel_regions: bool = false
@@ -857,6 +869,10 @@ impl Link {
                 let ok(value) = name.string(MAX_ZONE_NAME) else fail "the log has an invalid time zone"
                 if value.is_empty() or name.left() != 0 { fail "the log has an invalid time zone" }
                 link.zone = some(value)
+            } else if tag == SERVER_BUILD {
+                if link.recorded_build != none { fail "the log has more than one server build" }
+                if body.is_empty() { fail "the log has an invalid server build" }
+                link.recorded_build = some(body)
             } else if tag == PLUGIN_ROSTER {
                 if link.plugin_roster != none { fail "the log has more than one startup plugin roster" }
                 link.plugin_roster = some(match read_plugin_roster(body) {
@@ -949,6 +965,22 @@ impl Link {
             self.zone = some(found.copy())
         }
         return found.copy()
+    }
+
+    /// What plugins are told of the server's build: `running`, or replaying, what the recording told
+    /// them. A log from before it was kept has none, so there it's this build's too.
+    pub fn server_build(mut self, running: own List<u8>) -> List<u8> {
+        if self.replaying() {
+            if let kept = self.recorded_build { return kept.copy() }
+            return running
+        }
+        if self.recording() and not self.build_kept {
+            self.build_kept = true
+            var w = Writer.new()
+            w.raw(running)
+            self.put(SERVER_BUILD, w)
+        }
+        return running
     }
 
     pub fn keep_plugin_roster(mut self, plugins: List<ReplayPlugin>) {
@@ -1078,6 +1110,17 @@ impl Link {
     pub fn gate_settle(mut self) {
         if self.recording() {
             self.put(GATE_SETTLE, Writer.new())
+        }
+    }
+
+    /// Records whether dimension `dim`'s light steps are held from here on, which a replay, whose
+    /// light runs step by step as they were recorded, couldn't tell (CAL-3674).
+    pub fn light_held(mut self, dim: usize, held: bool) {
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(dim))
+            w.bool(held)
+            self.put(LIGHT_HELD, w)
         }
     }
 
@@ -3144,6 +3187,12 @@ fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
         GATE_SETTLE => {
             if r.left() != 0 { fail DecodeError { message: String("trailing Rig gate settlement bytes") } }
             return some(Input.GateSettle)
+        },
+        LIGHT_HELD => {
+            let dim = try read_dim(mut r)
+            let held = try r.bool()
+            if r.left() != 0 { fail DecodeError { message: String("trailing held light bytes") } }
+            return some(Input.LightHeld(dim, held))
         },
         CLOCK => return some(Input.Clock(Timestamp { unix_ms: try r.varlong() })),
         COMMAND => {

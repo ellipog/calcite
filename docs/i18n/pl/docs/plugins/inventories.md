@@ -117,6 +117,10 @@ W jednym wywołaniu regionalnej funkcji zwrotnej odczytaj bieżącą zawartość
 
 Funkcja `change` sprawdza, jakie zmiany wprowadzono w komponencie, a `component` odczytuje jego aktualną wartość z uwzględnieniem wartości domyślnej. Funkcja `unset` ukrywa wartość domyślną, `reset` ją przywraca, a `copy_component` kopiuje pojedynczą wartość po uwzględnieniu zmian. Za pomocą `set` możesz ustawić dowolny zapisywany komponent, o ile jego kodek akceptuje podaną wartość. Reguły `Tool` są rozpatrywane po kolei, osobno dla szybkości wydobycia i dla przedmiotów wypadających z bloku. Funkcja `modifier` zastępuje jedną parę złożoną z atrybutu i identyfikatora, a `on_consume` dodaje efekt na końcu listy.
 
+Od wersji API 1.142 `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) zwraca wszystkie bieżące wartości, w tym odziedziczone. `item_defaults` zwraca `wrong_phase` w `on_load` zarówno przy pierwszym, jak i ponownym wczytaniu wtyczki. `changed_keys()` wylicza tylko zmiany, w tym usunięcia. `overridden` sprawdza, czy wartość różni się od domyślnej.
+
+`with_changes` kopiuje wybrane zmiany do nowego stosu i sprawdza cały wynik. Filtr otrzymuje pełne identyfikatory. Jeśli wybierzesz `minecraft:enchantments` lub `minecraft:stored_enchantments`, skopiowane zostaną też nieaktywne zaklęcia odpowiadające temu komponentowi. `matches_without` pomija podane komponenty, a gdy ostatni argument to `true`, również liczbę sztuk. Jeśli lista zawiera nieznany komponent, `matches_without` zwraca `not_found`. Typ przedmiotu i nieaktywne zaklęcia zawsze mają znaczenie.
+
 `parry` ustawia maksymalny zasięg zwykłego ataku na cztery bloki i podczas blokowania zmniejsza o połowę obrażenia od trafień spełniających warunki. Przedmiot bez `attack_range` korzysta z `entity_interaction_range` gracza. Po `parry` obowiązują wartości komponentu, z marginesem 0.3 wokół bytu i zasięgiem 5 w trybie kreatywnym. `read` uwzględnia odziedziczone wartości i zwraca `none`, gdy brakuje komponentu. `set` zastępuje tylko ten komponent. Wszystkie pasujące reguły z `damage_reductions` są stosowane po kolei. Pusta lista nie blokuje żadnych obrażeń. W polach `types` i `bypassed_by` użyj `RegistrySet` z rejestrem `REGISTRY_DAMAGE_TYPE`. Zużycie przedmiotu określa `BlockingWear`, a dźwięki `SoundEvent`.
 
 Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw wtyczki. Klient je widzi, więc nigdy nie ustalaj na ich podstawie liczby ładunków ani właściciela przedmiotu. Komponent prywatny pozostaje na serwerze i mogą go odczytać inne wtyczki serwerowe.
@@ -124,6 +128,26 @@ Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw w
 Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to UUID gracza. Odczytaj powiązanie przez `edit.bound_to(ctx)` lub usuń je przez `edit.unbind(ctx)`. Zapisz zmieniony stos. UUID jest widoczny w `minecraft:custom_data` pod kluczem `calcite:soulbound`. Starsze serwery bez tej funkcji traktują go jak zwykłe dane.
 
 Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Przypisaną łódkę, wagonik, stojak na zbroję lub obraz można, a po zniszczeniu zostaje z nich zwykły przedmiot. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
+
+### Podpowiedzi i dane modelu {#tooltips-and-model-data}
+
+Ten przykład ukrywa zaklęcia w podpowiedzi i zastępuje `strings` listą, która zawiera tylko `reward`. Aby wygląd przedmiotu się zmienił, pakiet zasobów musi korzystać z tej wartości. Funkcja `mark_reward` zwraca osobny stos bez zmiany ekwipunku.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Wywołaj `item.current_tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` odczytuje obowiązujące dane modelu. Zastępowane są tylko podane listy. Użyj `[]`, aby opróżnić jeden kanał. Pozostałe kanały zachowują wartości i ich kolejność. Nowe kolory podawaj w formacie 24-bitowego RGB. Jeśli żadna wartość się nie zmieni, brakujące, usunięte i odziedziczone komponenty zachowają dotychczasowy stan.
 
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
@@ -136,6 +160,14 @@ Dla klucza z innej przestrzeni nazw funkcja zwraca `denied`. Błąd `bad_argumen
 ### Zdolności przedmiotów {#item-abilities}
 
 Moduł `calcite.item_abilities` przypisuje jedną akcję do kliknięcia z przedmiotem w ręce. Za pomocą `@on` wybierz zdarzenia, które uruchamiają zdolność. Może to być `"player_use_item"` (kliknięcie prawym przyciskiem myszy), `"player_interact_block"`, `"player_interact_entity"` lub `"player_swing"`. Funkcja `ability_input(ctx, e)` odczytuje zdarzenie i zwraca `none`, jeśli ręka jest pusta lub inna funkcja już obsłużyła kliknięcie. Funkcja `claim(ctx, rule)` sprawdza przedmiot, rękę i to, czy gracz się skrada. Następnie ponownie sprawdza slot i oznacza kliknięcie jako obsłużone, dlatego wywołaj ją przed wykonaniem jakiejkolwiek akcji.
+
+W zdarzeniu `player_interact_block` odczytaj kliknięcie przez `BlockClick.read(e)` z `calcite.item_abilities`. Wywołaj `set_block(ctx, false)`, aby pominąć działanie bloku i pozwolić zadziałać przedmiotowi, na przykład postawić blok przy beczce. Dzięki `set_item(ctx, false)` główna ręka może nadal wykonać zwykłą czynność, jak otwarcie beczki, ale blok nie pobierze przedmiotu i przedmiot nie zostanie postawiony.
+
+Po wyłączeniu użycia przedmiotu blok wykona domyślną czynność głównej ręki tylko wtedy, gdy pierwotny stos normalnie dałby `TRY_WITH_EMPTY_HAND`. Drugi kwiat nie zmienia zawartości pełnej doniczki. Patyk nie wysadzi naładowanej kotwicy odrodzenia, gdy w drugiej ręce jest jasnogłaz. Jeśli można by postawić świecę na torcie, gracz ani jej nie postawi, ani nie zje tortu.
+
+Po wyłączeniu bloku aktywna instancja nadal otrzymuje kliknięcie i może otworzyć swoje menu. Na starszych serwerach `BlockClick.read` przyjmuje `true` dla każdej brakującej opcji.
+
+Oba ustawienia zaczynają od `true` dla każdej ręki. Kolejna procedura obsługi może je zmienić. Nadal obowiązują zwykłe kontrole skradania, uprawnień i czasu odnowienia. Anulowanie zatrzymuje obie czynności. Osobne żądanie `player_use_item` ma własną decyzję.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -247,6 +279,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkShape`. Listy `colors` i `fade_colors` zachowują liczby całkowite ze znakiem, powtórzenia i kolejność. Opcje `has_trail` i `has_twinkle` ustawiaj niezależnie. Rakieta może mieć do 256 efektów. Parametr `flight_duration` przyjmuje wartości od 0 do 255. Zwykła rakieta dziedziczy wartość 1. Pusty komponent `Fireworks` używa wartości 0.
 
+## Zapisywanie miejsc w pojemniku {#saving-container-slots}
+
+Przekaż listę `Items` pojedynczej encji bloku do `ItemSlots.read_items`. Kodek zamienia liczbowe indeksy miejsc na liczby całkowite. Jeśli brakuje pola `Slot`, przyjmuje wartość 0. Liczy się tylko 8 najmniej znaczących bitów, więc `-1b` oznacza miejsce 255. Dla `minecraft:container` funkcja `ItemSlots.read_container` wymaga liczbowego pola `slot` i zagnieżdżonego pola `item`. Za każdym razem podaj pojemność (0–256), aby zachować puste miejsca na końcu. Obie funkcje odrzucają błędne wpisy, powtórzone miejsca i indeksy spoza zakresu. Cała lista musi mieścić się w limitach 2 MiB dla danych NBT przedmiotu.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Zacznij od `ItemSlots.empty(size)` lub zapisanej listy. `get(slot)` zwraca kopię albo `none`. Obie funkcje zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu dla tego typu przedmiotu jest niższy. Przed zapisem sprawdź stos za pomocą `build(ctx)`. `set(ctx, slot, stack)` sprawdza nowy stos przed zastąpieniem starego. Przekaż `none`, aby opróżnić miejsce. `items(ctx)` i `container(ctx)` sprawdzają każdy stos i zwracają tylko zajęte miejsca w kolejności rosnącej, bez zapisu do ekwipunku.
+
+`edit.with_type(ctx, "iron_pickaxe")` tworzy sprawdzoną kopię z tą samą liczbą przedmiotów, jawnie ustawionymi wartościami i oznaczeniami usunięcia. Pozostałe komponenty dziedziczą wartości domyślne nowego typu. Oryginał pozostaje bez zmian, nawet jeśli liczba przedmiotów przekracza nowy limit.
+
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 
 | Wywołanie | Działanie | Możliwe błędy |
@@ -279,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## Bieżące menu {#the-current-menu}
+
+W wywołaniu regionu lub serwera z dostępem do ekwipunku funkcja `current_menu` odczytuje zatwierdzoną zawartość górnych pól w `slots` i stos na kursorze w `carried`. Puste pola zachowują pozycję. Gdy nie otwarto pojemnika, `inventory` zawiera wynik wytwarzania w polu 0 i składniki w polach od 1 do 4. Użyj `item` do edycji niezależnej kopii. Oczekujące zmiany są widoczne po zatwierdzeniu. SDK wywołuje `player_menu_view` raz na każdy odczyt stanu menu.
+
+`menu` zawiera identyfikator menu. Ekwipunek wierzchowca ma nazwę `mount`, a siatka wytwarzania gracza `inventory`. Dla wytwarzacza `slots` zawiera tylko dziewięć pól wejściowych bez pola wyniku.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` wylicza receptury przecinarki lub wzory krosna w kolejności przycisków. Jeśli żaden wiersz nie pasuje, `choice` zwraca `none`. Podczas handlu `hint` to żądany wiersz, a `active` to oferta odpowiadająca zapłacie lub -1. `Furnace` podaje pozostały czas spalania i dotychczasowy czas obróbki. `Brewing` podaje pozostały czas i paliwo. Przed dzieleniem sprawdź każdą wartość całkowitą.
+
+`MenuDetails.Plain` nie udostępnia dodatkowych danych. Dotyczy to kosztów zaklinania i kowadła, strony na pulpicie, ustawień magicznej latarni i wyłączonych pól wytwarzacza. W późniejszych wersjach mogą pojawić się nowe warianty. `Brewing` zwraca `ticks_left`, `total_ticks`, `fuel` i `total_fuel`. Handlarz może mieć do 4096 ofert, jeśli odpowiedź mieści się w 1 MiB. Surowsze ograniczenia kosztów, liczby użyć i doświadczenia dla dostawcy ofert nie mają tu zastosowania.
+
+Klient może ponownie użyć `window`, a licznik `state` może zacząć od początku. Używaj `same_opening` w ramach jednego uruchomienia serwera. Po zastąpieniu menu `refresh` zgłasza `conflict`. Tylko instancja wtyczki będąca właścicielem widoku uzyskuje jego identyfikator i numer wersji z `Tracked`. Widoki bez śledzenia i ekrany aktywnych instancji są niedostępne.
+
+Po otrzymaniu `wrong_phase` spróbuj ponownie przy kolejnym wywołaniu regionu. Ten błąd może wystąpić podczas tury moba, gdy serwer przetwarza kliknięcie lub recepturę albo gdy encje potrzebne do menu są niedostępne. Wywołania usług, dostawców oraz `mob_ai` nie mogą odczytywać śledzonych widoków, nawet własnych. Jeśli otwarty pojemnik otrzyma `LootTable`, odczyt zwróci `conflict`.
 
 ## Wirtualne pojemniki {#virtual-containers}
 
@@ -410,6 +487,27 @@ Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowani
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
 
+### Wyposażenie gracza {#player-equipment}
+
+`PlayerEquipment.read` odczytuje wybrane pole paska szybkiego dostępu, drugą rękę i cztery pola zbroi. Zmień jedno pole albo wywołaj `replace_armor` z `ArmorContents`. Pominięte części znikną. `clear_armor` zachowuje przedmioty w obu rękach. `clear_hands_and_armor` usuwa wszystkie sześć stosów. Pozostałe pola pozostają bez zmian. Przed wymianą sprawdź, co pasuje do pola.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Wywołaj `stage` w tej samej funkcji zwrotnej z `world_write` i dodatnim numerem sekwencji. Użyj tego przykładu w poleceniu gracza. Jeśli dostosujesz go do akcji użycia obsługiwanej przez wtyczkę, ustaw `handled` na true, a przed wywołaniem `stage` zmień też zawartość użytej ręki w tej samej transakcji. Przykład wypełnia dwa puste pola naraz. Bez zmian funkcja zwraca `false`. Po przyjęciu żądania sprawdź `player_item_sequence` w kolejnym wywołaniu, by potwierdzić transakcję.
+
 ### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
 
 Przekaż do `StoragePlan.of` niezmienione wyniki `inventory_get` dla jednego gracza. Wybierz różne sloty od 0 do 35 w kolejności użycia. Pomiń zarezerwowane sloty. Przykład próbuje umieścić 80 jabłek w zaledwie trzech slotach.
@@ -438,7 +536,7 @@ Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`.
 
 ### Sprawdzanie wymiany {#checking-a-trade}
 
-Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli próbka zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
+Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli wzorzec zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
 
 Wymiana kosztuje siedem szmaragdów i jedno jabłko. `quote` sprawdza kolejno do 36 pozycji kosztów, a potem próbuje rozmieścić do 36 nagród. Każda para określa liczbę przedmiotów. Zero pomija pozycję.
 

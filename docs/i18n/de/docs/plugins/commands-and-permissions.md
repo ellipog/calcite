@@ -61,6 +61,8 @@ Mit `@command("name")` kennzeichnest du eine Funktion, die beim Laden des Plugin
 - Danach kannst du mit `src: Source` abfragen, wer den Befehl ausgeführt hat. Mögliche Werte sind `Source.Player(p)`, `Source.Console` und `Source.Rcon`. Kam der Befehl von einem Spieler, liefert `src.player()` diesen Spieler.
 - Die übrigen Parameter entsprechen der Reihe nach den Befehlsargumenten. Ein Argument mit optionalem Typ (`Player?`) oder einem Standardwert kannst du weglassen. Alle nachfolgenden Argumente müssen dann ebenfalls optional sein.
 - Mit `requires: "node"` gibst du den erforderlichen Berechtigungsknoten an. Mit `aliases: "a, b"` registrierst du denselben Befehl unter weiteren Namen.
+- Ein Name oder Alias darf aus bis zu acht Wörtern bestehen. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registriert drei Pfade mit derselben Funktion, denselben Argumenten, Vorschlägen und Berechtigungen. `/help trip show` zeigt den Text nur an, wenn der Absender den Befehl ausführen darf.
+- `@command` prüft den Hilfetext beim Kompilieren. Der Host prüft ihn beim Registrieren des Befehls.
 
 Die Funktion gibt entweder nichts zurück oder einen `Text`, den der Absender als Antwort erhält. Schlägt die Funktion fehl, erscheint der zurückgegebene `Text` beim Absender in Rot. Reichst du einen fehlgeschlagenen Host-Aufruf mit `try` weiter, erscheint die Meldung „the server refused it“ mit dem Namen des Status.
 
@@ -98,12 +100,13 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 | `reply(ctx, text, failure)` | Sendet `text` an den Absender. Ist `failure` wahr, erscheint der Text in Rot. |
 | `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 1000 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. Ein Vorschlag kann dort auch selbst ein Compound sein, mit seinem `text`, einem `tooltip` als Textkomponente und einer `number`, nach der er sortiert wird. |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
 
 ### Befehlsspezifikation {#the-spec}
 
-Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen mehrteiligen Befehlspfad oder einen Zahlenbereich. Die Spezifikation ist ein NBT-Compound mit den folgenden Schlüsseln.
+Verwende einen NBT-Verbund für genauere Regeln für Argumente, etwa Zahlenbereiche.
 
 | Schlüssel | Inhalt |
 | --- | --- |
@@ -118,6 +121,7 @@ Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen 
 | `alias` | Boolescher Wert. Der Name ist nur ein weiterer Name eines Befehls. Heißt der Befehl eines anderen Plugins so, bekommt dieser `/<name>`, egal welcher zuerst kommt. |
 | `qualified_only` | Boolescher Wert. Der Befehl ist nur `/<plugin>:<name>`. `/<name>` bleibt bei dem, was sonst so heißt, oder ist ein unbekannter Befehl. Mit `replace` ist der Vanilla-Befehl dieses Namens nur `/minecraft:<name>`. |
 | `namespace` | Einer der [Datenordner](data-and-config.md) des Plugins in Kleinbuchstaben, etwa `shop`: Der Befehl heißt dann `/shop:<name>` statt `/<plugin>:<name>`. Befehle mit gleichem Pfad und verschiedenen Namensräumen sind verschiedene Befehle, und der erste bekommt den bloßen Namen. Erfordert die Berechtigung `data_folder`. Mit `whole_world` ist auch jedes andere Wort möglich, aber nicht `minecraft`, `calcite` oder die ID oder der Ordner eines anderen Plugins. |
+| `help` | Optionaler Klartext für `/help` mit höchstens acht Zeilen und 2048 UTF-8-Bytes. Von den C0- und C1-Steuerzeichen ist nur der Zeilenvorschub LF erlaubt. Tabulatoren, DEL und das Paragrafenzeichen (`U+00A7`) für Farbcodes sind verboten. |
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 

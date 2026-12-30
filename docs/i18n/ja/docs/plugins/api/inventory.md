@@ -373,6 +373,105 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 
 結果: `bytes`. 保存された `contents`、リスト `base_effects`、32 ビット整数 `color` を含む NBT コンパウンド。各効果には `id` があります。`duration`（ティック単位、-1 は無期限）と `amplifier` がなければ 0、`ambient` がなければ false、`show_particles` がなければ true、`show_icon` がなければ `show_particles` と同じです。`amplifier` は符号なしとして読む 1 バイトで、0 から 255 です。コンポーネントがない場合やスタックが空の場合は 0 バイトです。
 
+## trade_price
+
+取引画面と同じ規則で最初の支払い個数を計算します。取引、在庫、プレイヤーは変更しません。読み込み中やアイテムレジストリの準備前は `wrong_phase`、取引や顧客の指定が不正な場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `offer` | `bytes` | 取引プロバイダーの無名 NBT リスト。取引は 1 件のみで、上限は 1 MiB です。 |
+| `villager` | `bool` | 村人が顧客に提示する特別価格を計算し直します。false の場合は保存値を使います。 |
+| `reputation` | `i32` | この村人からの評判。保存価格を使う場合は 0 です。 |
+| `hero` | `i32` | 村の英雄の増幅度は 0 から 255、効果がなければ -1 です。保存価格の場合は -1 を指定します。 |
+
+結果: `i32`. 最初の支払い個数。1 からスタック上限までです。
+
+## enchantment_conflicts
+
+同じエンチャントか、一方が他方を排除するかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | 1 つ目のエンチャント。 |
+| `second` | [`handle:registry_entry`](README.md#handles) | 2 つ目のエンチャント。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## enchantment_supports
+
+現在のルールでこの種類のアイテムに付与できるかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 調べるエンチャント。 |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+| `primary` | `bool` | レベルに応じた抽選で優先対象になるアイテムであることも求めます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## item_enchantment_preview
+
+エンチャントを抽選します。結果は適用せず、プレイヤーのシードも使いません。既存のレベルは無視します。ロード中は `wrong_phase`、タグが存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | `enchantable` の変更を含む、空でないアイテムスタックの NBT。 |
+| `cost` | `i32` | ランダムな調整を加える前のコスト。1 ～ 238609311 レベルです。 |
+| `seed` | `i64` | 新しい従来方式の乱数生成器に渡すシード。 |
+| `tag` | `str` | `#` を除いたエンチャントタグ。空文字列ならすべてのエンチャントが対象です。 |
+
+結果: `bytes`. 選択順に並んだ NBT リスト。各コンパウンドには文字列の `id` と Int 型の `level` が入ります。該当するものがなければリストは空です。
+
+## item_defaults
+
+スタックによる上書きや削除を適用する前の、アイテムの種類ごとに登録された既定値。エラー `wrong_phase` は、プラグインの再ロード時も含め、`on_load` 内で呼び出すと返されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+
+結果: `bytes`. 完全なコンポーネント ID をキーとするバイナリ NBT の複合タグ。
+
 ## item_parse
 
 コマンドと同じ書き方のアイテムを読み取ります。例: `minecraft:stick[max_stack_size=5]`。その後ろは読みません。

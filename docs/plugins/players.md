@@ -67,6 +67,52 @@ Most calls work only on a player in the calling region, and fail with `out_of_re
 
 A handle for a player who is offline but has been seen before works only with `player_name`, `player_uuid` and `player_online`.
 
+## Account profiles
+
+In API 1.160, queue `player_profile_by_name` or `player_profile_by_uuid` only from `GlobalCtx` or from `ServerCtx` with `whole_world`. Request `events` and `net_http` and subscribe to `"player_profile_result"` first. Use 1 to 16 ASCII letters, digits or underscores for a name.
+
+Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload. If a command replies with an error, the server drops the lookups it queued.
+
+Each accepted request returns a positive `i64` that matches `request` in the event. The server takes up to 4 requests from the queue per tick and sends at most 1 to the account services. Each request counts toward the limits of 8 per plugin and 64 across the server until delivery finishes. A full queue returns `budget_exceeded`.
+
+Reloading or disabling the plugin stops delivery. Pending service calls keep their slots until the server collects the replies.
+
+Lookups share a bounded profile cache with `/fetchprofile`. A name lookup can read an unexpired UUID mapping. It creates no offline identities and leaves saved users and their last-use order unchanged. Set `cache_only: true` to prevent network requests.
+
+Use `ProfileResult.read(e)`. On `ok`, `profile` contains the UUID, name and properties with optional signatures. Properties follow the event order, which may differ from the service response. `cached` includes cached misses. `not_found` means that no account matches, or with `cache_only` that the cache has none. `io_error` means that the account services failed, which says nothing about the account. When they refuse a request because there were too many, the server sends them no lookups for 60 seconds, and after three failures in a row for 30 seconds. A lookup that needs them gets `io_error` at once during that time. In the event, `budget_exceeded` means the profile was too large to send.
+
+This example also needs `commands`. The sender gets the request number. The server logs the property count or the result status.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Reading a player
 
 | Call | Returns | Fails with |
@@ -103,6 +149,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 bits and Z in the high 32. Use `rewind()` to start over. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
 
+## Recipe book
+
+Use `RecipeBook.read(ctx, player)` in a region, server or live call that can read the player's entity. It reads the whole compound once, subject to the 1 MiB limit of `entity_nbt_read`. If you already have it, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+A missing `recipeBook` gives `none`. An empty book has two empty sets. `known` holds the recipes the player has learned and `highlighted` those still marked for display. Each keeps the saved order of namespaced IDs. A reload can leave IDs for removed recipes in either set. Knowing a recipe doesn't mean the player can craft it.
+
+The `open` and `filtering` flags on `crafting`, `furnace`, `blast_furnace` and `smoker` tell you whether each tab is open and whether the player selected the filter for craftable recipes.
+
 ## Changing a player
 
 | Call | Does | Fails with |
@@ -126,6 +190,7 @@ Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 
 | `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
 | `player_kick(player, reason)` | Disconnects the player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `"player_kick"` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `"player_kick"` handler. Needs `player_admin`. | `bad_argument` or `bad_layout` for a reason that isn't an NBT text component. `denied` in a `"player_kick"` or `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
+| `player_change_server(player, server)` | Sends the player to another server of the [network](../guide/network.md), by its ID in `network.toml`, on the connection they have. The send is queued: once the handler or callback that made the call returns, `"player_change_server"` fires, and a cancel drops the send. The player plays on here until the other server has a place for them. If it has none, they stay and are told why in chat. Needs `player_admin`. | `not_found` for a server that isn't in the network. `bad_argument` for this one. `denied` in a `"player_change_server"` or `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
 | `connection_player(connection)` | The reverse, on the network thread: the player on the connection the current call is about, such as who sent a custom payload. | `wrong_phase` outside a net call, or before the connection is in play. |
 
@@ -307,6 +372,26 @@ These need an API 1.1 manifest and work on a player in the calling region.
 | `player_food(player)` | A `FoodStatus`: `food` (0 to 20) and `saturation` (0 up to `food`), with changes made earlier in this call. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Sets both and tells the client. Exhaustion stays. Needs `world_write`. | `bad_argument` outside those ranges. |
 | `player_open_book(player, book)` | Opens a written book on the player's screen without giving it to them. `book` is an NBT item stack. The client doesn't say when a page is turned or the book is closed, so use a [dialog](virtual-objects.md) to confirm something. Needs `virtual`. | `bad_argument` unless the stack is a `minecraft:written_book` with `written_book_content`, or over 1 MiB. |
+
+Use `WritableBook` and `WrittenBook` from `calcite.books` to edit a separate copy. Here `.signed` makes a signed copy. The draft keeps one page and the player sees two. Opening the book requires `virtual`. The client doesn’t report page turns.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Both types use `.read(ctx, item)` to copy book data from an `ItemEdit`. `.write(ctx, mut item)` validates the book before changing the editor. `.build(ctx)` makes a new book stack. To sign a player’s own book and quill, call `.sign(ctx, mut item)` on the `WrittenBook`. The item becomes a written book and keeps its name, lore and other data. `.write` on a book and quill returns `bad_argument`. Page numbers for `.set_page` start at 1.
+
+`BookText` holds a `raw` string and an optional `filtered` string. `BookPage` uses NBT text components for both. A writable book allows up to 100 pages, each with at most 1024 UTF-16 code units. A signed book’s title can use up to 32 units and `generation` ranges from 0 to 3. The server validates formatted pages in signed books.
 
 `player_post_effects` reads the ordered list of shaders a client applies to the world. To change it, use `player_set_post_effects` with a list of IDs or `player_change_post_effect` with a single ID and a flag. Both return whether the list changed. Send an empty list to clear it. Changes normally reach the client at the end of the tick. `player_resend_post_effects` requests a fresh packet when the call succeeds. Changing or resending requires `world_write`.
 

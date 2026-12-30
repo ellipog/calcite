@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 成功时返回 0。
 
+## net_payload_kind
+
+标识当前 `config_task` 或 `message` 回调的输入类型。目标和输入字节保持不变。在本插件自己的载荷或任务回调之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。
+
 ## channel_open
 
 随时打开一个游戏阶段的自定义数据通道，在调用结束后生效。与 `channel_register` 的通道不同，任意数量的插件都可以打开它。当前在游戏中的客户端和之后加入的客户端都会通过 `minecraft:register` 得知，它们在该通道上发送的内容会触发 `client_payload`。插件被禁用或重新加载时会释放其通道。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 以及 Velocity 的通道，返回 `conflict`。

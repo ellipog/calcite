@@ -759,6 +759,148 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returnerar 1 för ja och 0 för nej.
 
+## world_game_features
+
+Listar spelfunktionerna som är aktiverade i en inläst värld.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. En NBT-lista med funktions-ID:n som strängar. Ordningen kan ändras.
+
+## world_void_damage
+
+Läser regeln med ändringar som köats i det här anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: [`layout:WorldVoid`](types.md#worldvoid). Skada från tomrummet för levande varelser i en inläst värld.
+
+## world_set_void_damage
+
+Köar regeln till tickgränsen. Den gäller tills världen läses ur. Negativ skada och icke-ändliga värden ger `bad_argument`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `enabled` | `bool` | Om tomrummet ska orsaka skada. |
+| `amount` | `f32` | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+
+Returnerar 0 vid framgång.
+
+## world_sound_with
+
+Som `world_sound` med valfria inställningar. En fast räckvidd, eller den som en plugin registrerade ljudet med, ersätter den volymbaserade radien. Bara spelare med ett avstånd mindre än radien får ljudet, och klienten tonar fortfarande ut det efter volymen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen, den här regionens. |
+| `sound` | `str` | Ljudets ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var. |
+| `volume` | `f32` | Volym, 1 för normal. Över 1 hörs det längre bort. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. |
+
+Returnerar 0 vid framgång.
+
+## world_clock
+
+Läs en klocka i den här världen, oavsett om den går eller är pausad. Ändringar av tiden som köats i detta anrop ingår. En ogiltig nyckel ger `bad_argument` och en okänd nyckel ger `not_found`. `paused` är klockans egen paus och förblir falskt medan `/tick freeze` håller klockorna stilla. En värld som är borta ger `stale_handle` och en som fortfarande öppnas ger `pending`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `name` | `str` | En nyckel i `world_clock` eller en tom sträng för standardklockan. |
+
+Resultat: `bytes`. En NBT-sammansättning med `name` (sträng), `ticks` (long), `fraction` och inställd `rate` (float) samt byteflaggorna `paused`, `advance_time`, `is_default` och `own_clocks`. Tom om ingen klocka angetts och världen saknar standardklocka.
+
+## terrain_request_batch
+
+Begär tillfälliga laddningsbiljetter för alla chunkar eller inga. Laddningen kan generera terräng. Prenumerera först på `terrain_result`. Delar biljettgräns med `terrain_request`. Gränsen gäller hela servern. En klar chunk förblir inläst tills resultatet har levererats. Om pluginen laddas om försvinner resultatet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målvärlden. |
+| `chunks` | `bytes` | Ett till sexton par chunkkoordinater. Varje par är X följt av Z som `i32` i little-endian-ordning från och med -1875000 till och med 1874999. |
+| `flags` | `u32` | 0. Andra bitar ger `bad_argument`. |
+
+Resultat: `i64`. Ett positivt nummer för denna begäran, som även står i dess `terrain_result`.
+
+## region_owns_chunks
+
+Kontrollerar om anropet råder över en rektangel av chunkar, med båda hörnen. Gränserna ska vara ordnade, rymmas i 32-bitars blockkoordinater med tecken och omfatta högst 1 024 chunkar. Inga chunkar läses in eller reserveras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `min_x` | `i32` | Minsta X för chunkarna. |
+| `min_z` | `i32` | Minsta Z för chunkarna. |
+| `max_x` | `i32` | Största X för chunkarna. |
+| `max_z` | `i32` | Största Z för chunkarna. |
+
+Resultat: `bool`. Sant i serveromfånget eller när regionen råder över alla chunkar, även tillfälligt lånade. Falskt i globala anrop och liveanrop.
+
 ## world_look
 
 Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, och `bright` där himlen är så ljus att ingen kan sova. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, `weather`, som är 1 där det kan regna, och `made` och `without` så som `world_open` fick dem, eller 0. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. Båda har en `bar`, bossmätaren på spelarnas skärmar: `title`, `color` och `style`, var och en ett tal, `flags`, 1 för mörk himmel, 2 för musik och 4 för dimma, sammanlagt, `visible`, `progress` och UUID:n för spelarna som ser den, `players`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `generator` har `stem`, som är världens `type` och `generator` så som en dimension i ett datapaket har dem, `seed`, `structures` och `server`, som är 1 för en värld som servern gör själv. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.

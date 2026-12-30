@@ -61,6 +61,8 @@ O plugin solicita a capacidade `commands` em `plugin.toml`, que é concedida med
 - Um `src: Source` opcional em seguida diz quem a executou: `Source.Player(p)`, `Source.Console` ou `Source.Rcon`. `src.player()` dá o jogador, se foi um jogador que a executou.
 - Os demais são os argumentos do comando, em ordem. Um argumento de tipo opcional (`Player?`) ou com valor padrão pode ser omitido, e todo argumento depois dele também precisa ser opcional.
 - `requires: "node"` nomeia o nó de permissão de que ela precisa, e `aliases: "a, b"` registra o mesmo comando com outros nomes.
+- O nome e cada alias podem ter até oito palavras. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registra três caminhos com o mesmo tratador, argumentos, sugestões e permissão. `/help trip show` só mostra o texto se o remetente puder executar o comando.
+- `@command` verifica o texto de ajuda durante a compilação. O servidor o verifica ao registrar o comando.
 
 A função não retorna nada ou retorna um `Text`, que quem enviou o comando vê como resposta. Ela falha com um `Text`, que quem enviou vê em vermelho. Uma chamada ao host que falha dentro dela, repassada com `try`, aparece como "the server refused it" com o nome do status.
 
@@ -98,12 +100,13 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
 | `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 1000 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. Ali, uma opção pode ser ela mesma um compound com seu `text`, um `tooltip`, que é um componente de texto, e um `number` pelo qual ela é ordenada. |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.
 
 ### A especificação {#the-spec}
 
-Uma especificação dá aos comandos mais do que `@command` consegue, como um caminho de várias palavras ou um número com limites. É um composto NBT:
+Use um composto NBT para definir regras mais precisas para os argumentos, como limites numéricos.
 
 | Chave | Contém |
 | --- | --- |
@@ -118,6 +121,7 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `alias` | Um bool: o nome é só outro nome de um comando. Se o comando de outro plugin se chama assim, ele fica com `/<name>`, não importa qual vem primeiro. |
 | `qualified_only` | Um bool: o comando é só `/<plugin>:<name>`. `/<name>` continua com o que mais se chamar assim, ou é um comando desconhecido. Com `replace`, o comando do vanilla com esse nome é só `/minecraft:<name>`. |
 | `namespace` | Uma das [pastas de dados](data-and-config.md) do plugin em minúsculas, como `shop`: o comando é então `/shop:<name>` no lugar de `/<plugin>:<name>`. Comandos com o mesmo `path` e `namespace` diferentes são comandos diferentes, e o primeiro fica com o nome curto. Exige a capacidade `data_folder`. Com `whole_world` também pode ser qualquer outra palavra, mas não `minecraft`, `calcite` nem o ID ou a pasta de outro plugin. |
+| `help` | Texto simples opcional para `/help`, com até oito linhas e 2048 bytes em UTF-8. O único caractere de controle dos grupos C0 e C1 permitido é LF. Não use tabulações, DEL nem o sinal de parágrafo (`U+00A7`) que inicia os códigos de cor. |
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 

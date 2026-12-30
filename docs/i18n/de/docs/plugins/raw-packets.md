@@ -9,14 +9,15 @@ Mit diesen Aufrufen greifst du vor und außerhalb des Ticks auf die Verbindung e
 
 ## Beispiel {#example}
 
-Eine Mod meldet den Kanal `hello_mod:version` an. Clients mit dieser Mod erhalten während der Konfiguration die Versionsnummer der Mod auf dem Server.
+Ein Client, der `hello_mod:version` meldet, muss das Versionsbyte des Servers auf demselben Kanal zurücksenden. Andere Clients können sofort beitreten.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-Das Plugin fordert in `plugin.toml` die Berechtigung `modded_clients` an. Bei `require-trusted-plugins=true` muss der Betreiber sie zusätzlich in `plugins/capabilities.toml` gewähren. Clients mit der Mod erhalten deren serverseitige Versionsnummer als einzelnes Byte. Anschließend gelangen alle Clients ins Spiel. Da das SDK noch kein Attribut für Netzwerkaufrufe bietet, implementiert dieser Teil des Plugins `Part` von Hand.
+Das Plugin fordert in `plugin.toml` die Berechtigung `modded_clients` an. Bei `require-trusted-plugins=true` muss der Betreiber sie zusätzlich in `plugins/capabilities.toml` gewähren.
+
+Übergib die ursprünglichen Bytes aus `Part.part_call` an `NetPayload.from_input(ctx, data)` oder lies sie mit `NetPayload.read(ctx)` vom Host. Dieselben Bytes können eine Kanalliste oder eine Antwort darstellen. Verwende `current_connection()` nur während des Netzwerkaufrufs.
 
 ## Der Netzwerk-Scope {#the-net-scope}
 
@@ -81,6 +83,7 @@ Für jedes vom Client gesendete Paket erfolgt ein Netzwerkaufruf. Dieser belaste
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` benötigt keine Berechtigung. Die [Referenz](api/net.md) nennt für jeden Verbindungs- und Frame-Aufruf eines Protokollübersetzers die erforderliche Berechtigung.
@@ -250,12 +253,13 @@ Ein Canvas bleibt nur in einer Live-Instanz oder in einem `Global` eines Wasm-Pl
 
 Sendet der Client Nutzdaten auf einem im aktuellen Zustand offenen Kanal des Plugins, erhält das Plugin im Netzwerk-Scope einen Aufruf vom Typ `CALL_KIND_MESSAGE` mit diesen Daten als Eingabe. Während einer eigenen Konfigurationsaufgabe erhält stattdessen die Aufgabe die Daten (siehe unten). Daten auf nicht registrierten Kanälen verwirft Calcite wie Vanilla.
 
-Beim Login sendet das Plugin seine Nutzdaten als Login-Abfrage. Die Antwort des Clients kommt als Nachrichtenaufruf auf demselben Kanal zurück. Hat der Client die Abfrage nicht verstanden, ist die Eingabe leer.
+Beim Anmelden sendet der Server Nutzdaten als Anfrage. Lehnt der Client ab, erhältst du `NetPayload.LoginDeclined`. Auch eine Antwort mit null Bytes ergibt `NetPayload.LoginReply`. Beide enthalten den Kanalnamen.
 
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registriert beim Laden einen Kanal. Namen ohne Namensraum erhalten das Präfix `minecraft:`. Eine erneute Registrierung mit denselben Zuständen bleibt wirkungslos. | `bad_argument` bei ungültiger ID mit Namensraum, fehlenden Zuständen oder anderen Zuständen als Login, Konfiguration und Spiel. `conflict` bei Kanälen anderer Plugins, abweichenden Zuständen desselben Kanals sowie bei `minecraft:register`, `minecraft:unregister`, `minecraft:brand` und `velocity:player_info`. `wrong_phase` nach dem Laden. |
 | `custom_payload_channel()` | Liest den vollständigen Kanalnamen der eingehenden Nutzdaten. Die numerische Zielkennung und die Bytes bleiben unverändert. | `wrong_phase` außerhalb einer Netzwerknachricht auf einem eigenen Kanal des Plugins. |
+| `net_payload_kind()` | Erkennt Aufgabenstart, Aufgabenantwort, Anmeldeantwort oder Nachricht in der Konfiguration oder im Spiel. Die Eingabe bleibt unverändert. | `wrong_phase` außerhalb einer eigenen Aufgabe oder Nachricht. |
 | `custom_payload_send(connection, channel, payload)` | Sendet Nutzdaten auf einem Kanal des Plugins. Im Netzwerk-Scope erfolgt der Versand nach Rückkehr aus dem Aufruf. | `bad_argument` bei mehr als 1 MiB. `not_found` bei nicht registriertem Kanal. `denied` bei einem Kanal eines anderen Plugins. Im Netzwerkaufruf außerdem `wrong_phase`, wenn der Kanal im aktuellen Zustand geschlossen ist, sowie `stale_handle` bei einer anderen Verbindung. |
 | `connection_player(connection)` | Liefert im Spiel den Spieler der aktuellen Verbindung, etwa den Absender von Nutzdaten. | `wrong_phase` außerhalb des Spiels. `stale_handle` bei einer anderen Verbindung. |
 | `channel_open(channel)` | Öffnet jederzeit einen Kanal im Spiel, wie die Plugin-Nachrichten von Bukkit. Beliebig viele Plugins können denselben offen haben. Clients erfahren davon, und was sie senden, löst `"client_payload"` in der Region des Spielers aus. Ein deaktiviertes oder neu geladenes Plugin gibt seine Kanäle frei. | `bad_argument` für einen Namen, der keine ID ist. `conflict` für einen Kanal, den ein Plugin beim Laden registriert hat, für `minecraft:register`, `minecraft:unregister` und `velocity:player_info`. |

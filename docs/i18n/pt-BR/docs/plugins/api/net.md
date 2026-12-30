@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 Retorna 0 se a operação for bem-sucedida.
 
+## net_payload_kind
+
+Identifica a entrada da chamada atual de `config_task` ou `message`. Mantém o destino e os bytes de entrada. Retorna `wrong_phase` fora de chamadas dos canais ou das tarefas do próprio plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: [`enum:NetPayloadKind`](types.md#netpayloadkind). O tipo de entrada desta chamada.
+
 ## channel_open
 
 Abre um canal de dados personalizados em jogo, a qualquer momento, quando a chamada termina. Ao contrário de um de `channel_register`, qualquer número de plugins pode tê-lo aberto. Os clientes são avisados em `minecraft:register`, tanto os que estão no jogo quanto os que entrarem, e o que enviam por ele dispara `client_payload`. Um plugin desativado ou recarregado solta seus canais. `conflict` para um canal que um plugin registrou no carregamento, `minecraft:register`, `minecraft:unregister` e o do Velocity.

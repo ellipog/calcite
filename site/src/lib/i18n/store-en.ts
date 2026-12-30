@@ -580,6 +580,7 @@ export const STORE_EN: StoreDict = {
 		web: 'Puts web pages from a program on this machine on the server’s address',
 		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
 		ore_settings: 'Changes the server’s ore hiding settings for the next start',
+		broadcast_filter: 'Reads and filters plugin broadcasts and their recipients',
 		pause_hold: 'Keeps an empty server ticking',
 		tcp_listen: 'Opens network ports of its own, for a web page or other programs to connect to',
 		world_files: 'Reads the files of every world, and so every player\'s inventory, ender chest and position',

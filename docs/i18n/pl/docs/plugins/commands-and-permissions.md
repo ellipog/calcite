@@ -61,6 +61,8 @@ Oznacz funkcję atrybutem `@command("name")`, aby podczas wczytywania wtyczki za
 - Opcjonalny drugi parametr `src: Source` wskazuje, kto wydał polecenie. Może to być `Source.Player(p)`, `Source.Console` lub `Source.Rcon`. Jeśli polecenie wydał gracz, `src.player()` zwraca jego uchwyt.
 - Pozostałe parametry to kolejne argumenty polecenia. Argument typu opcjonalnego (`Player?`) lub z wartością domyślną można pominąć. Wszystkie następne argumenty też muszą być opcjonalne.
 - Parametr `requires: "node"` wskazuje wymagany węzeł uprawnień, a `aliases: "a, b"` rejestruje to samo polecenie pod dodatkowymi nazwami.
+- Nazwa lub alias może zawierać do ośmiu słów. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` rejestruje trzy ścieżki z tą samą funkcją, argumentami, podpowiedziami i uprawnieniem. `/help trip show` wyświetla tekst tylko wtedy, gdy nadawca może wykonać polecenie.
+- `@command` sprawdza tekst pomocy podczas kompilacji. Serwer sprawdza go przy rejestracji polecenia.
 
 Funkcja może nie zwracać żadnej wartości lub zwrócić `Text`, który nadawca zobaczy jako odpowiedź. W razie błędu funkcja zwraca `Text` wyświetlany na czerwono. Jeśli wywołanie funkcji hosta się nie powiedzie i przekażesz błąd dalej za pomocą `try`, nadawca zobaczy komunikat „the server refused it” wraz z nazwą statusu.
 
@@ -98,12 +100,13 @@ Atrybut `@command` generuje kod odczytujący argumenty. Jeśli wtyczka sama reje
 | `reply(ctx, text, failure)` | Wysyła `text` do nadawcy. Jeśli flaga `failure` jest ustawiona, tekst jest czerwony. |
 | `suggest(ctx, options)` | Odpowiada na prośbę o podpowiedzi. Wysyła pierwsze 1000 propozycji. Wybrana propozycja zastępuje cały argument. Aby uzupełnić kolejne słowo argumentu typu `greedy`, zwróć znacznik złożony z polami `options` i `from`. W drugim polu podaj liczbę jednostek kodowych UTF-16 przed tym słowem. Propozycja może tam też być osobnym złożonym tagiem z `text`, `tooltip`, czyli komponentem tekstowym, i `number`, według której jest sortowana. |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | Tworzy specyfikację dla funkcji `command_register`. Parametr `replace` jest opcjonalny i po ustawieniu na true przejmuje `/<name>` od Vanilla, jak klucz specyfikacji poniżej. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Tworzy specyfikację dla funkcji `command_register`. Parametr `replace` jest opcjonalny i po ustawieniu na true przejmuje `/<name>` od Vanilla, jak klucz specyfikacji poniżej. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
 
 Jeśli pominięto argument, funkcje pomocnicze z prefiksem `arg_` zwracają `none`. Jeśli nie da się odczytać argumentu jako wartości oczekiwanego typu, zgłaszają błąd typu `Text`.
 
 ### Specyfikacja polecenia {#the-spec}
 
-Specyfikacja daje więcej możliwości niż atrybut `@command`. Pozwala na przykład zdefiniować ścieżkę złożoną z kilku słów lub określić zakres dopuszczalnych wartości liczbowych. Ma postać znacznika złożonego NBT.
+Użyj złożonego znacznika NBT, aby precyzyjnie określić reguły argumentów, takie jak zakres liczb.
 
 | Klucz | Zawartość |
 | --- | --- |
@@ -118,6 +121,7 @@ Specyfikacja daje więcej możliwości niż atrybut `@command`. Pozwala na przyk
 | `alias` | Wartość logiczna. Nazwa jest tylko inną nazwą polecenia. Jeśli tak nazywa się polecenie innej wtyczki, to ono otrzymuje `/<name>`, niezależnie od kolejności. |
 | `qualified_only` | Wartość logiczna. Polecenie to tylko `/<plugin>:<name>`. `/<name>` pozostaje przy innym poleceniu o tej nazwie albo jest nieznanym poleceniem. Z `replace` polecenie vanilla o tej nazwie to tylko `/minecraft:<name>`. |
 | `namespace` | Jeden z [folderów danych](data-and-config.md) wtyczki małymi literami, np. `shop`: polecenie to wtedy `/shop:<name>` zamiast `/<plugin>:<name>`. Polecenia o tej samej ścieżce i różnych przestrzeniach nazw to różne polecenia, a samą nazwę otrzymuje pierwsze. Wymaga uprawnienia `data_folder`. Z `whole_world` może to być też dowolne inne słowo, ale nie `minecraft`, `calcite` ani identyfikator lub folder innej wtyczki. |
+| `help` | Opcjonalny zwykły tekst dla `/help`, do ośmiu wierszy i 2048 bajtów w UTF-8. Spośród znaków sterujących C0 i C1 dozwolony jest tylko znak nowego wiersza LF. Znaki tabulacji, DEL i znak paragrafu (`U+00A7`) rozpoczynający kody kolorów są niedozwolone. |
 
 Jeśli wywołanie polecenia zwróci `COMMAND_ANSWER_UNKNOWN`, oznacza to, że dla nadawcy takie polecenie nie istnieje. Otrzyma on standardową odpowiedź serwera na nieznane polecenie.
 

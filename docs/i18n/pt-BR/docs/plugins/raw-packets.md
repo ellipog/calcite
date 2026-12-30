@@ -9,14 +9,15 @@ Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os
 
 ## Exemplo {#example}
 
-Um mod anuncia o canal `hello_mod:version`. Os clientes que o têm recebem a versão do mod do servidor durante a configuração.
+Um cliente que anuncia `hello_mod:version` deve devolver o byte de versão do servidor no mesmo canal. Os outros podem entrar diretamente.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`. Um cliente com o mod recebe um byte, a versão do mod no servidor, e todo cliente segue para o jogo. O SDK ainda não tem atributo para chamadas net, então a parte implementa `Part` à mão.
+O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`.
+
+Passe os bytes originais de `Part.part_call` para `NetPayload.from_input(ctx, data)` ou leia os dados do host com `NetPayload.read(ctx)`. Os mesmos bytes podem representar uma lista de canais ou uma resposta. Use `current_connection()` apenas durante a chamada de rede.
 
 ## O escopo net {#the-net-scope}
 
@@ -81,6 +83,7 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
@@ -250,12 +253,13 @@ Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` 
 
 Um payload que o cliente envia no canal do plugin, em um estado em que o canal está aberto, chega como uma chamada `CALL_KIND_MESSAGE` no escopo net, com o payload como entrada. Enquanto a própria tarefa de configuração do plugin roda, ele vai para a tarefa (veja abaixo). Os payloads em canais que ninguém registrou são descartados, como o vanilla os descarta.
 
-No login, um payload que o plugin envia sai como uma consulta de login. A resposta do cliente chega como uma chamada de mensagem no mesmo canal, com uma entrada vazia quando o cliente não entendeu a consulta.
+No login, o servidor envia os dados como consulta. Se o cliente recusar, você recebe `NetPayload.LoginDeclined`. Uma resposta, mesmo com zero bytes, gera `NetPayload.LoginReply`. Ambos contêm o nome do canal.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra um canal, no carregamento. Um nome sem namespace recebe `minecraft:`. Registrar o mesmo canal de novo com os mesmos estados não faz nada. | `bad_argument` para um nome que não é um ID com namespace, nenhum estado, ou um estado que não seja login, configuração ou jogo. `conflict` para o canal de outro plugin, o mesmo canal com outros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` e `velocity:player_info`. `wrong_phase` depois do carregamento. |
 | `custom_payload_channel()` | Lê o nome completo do canal da mensagem recebida. O destino numérico e os bytes continuam iguais. | `wrong_phase` fora de uma mensagem de rede do próprio canal do plugin. |
+| `net_payload_kind()` | Identifica início ou resposta de tarefa, resultado de consulta de login ou mensagem de configuração ou jogo sem alterar a entrada. | `wrong_phase` fora de uma tarefa ou mensagem do próprio plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envia um payload em um dos canais do plugin. Em uma chamada net, ele sai quando a chamada retorna. | `bad_argument` acima de 1 MiB. `not_found` para um canal que nenhum plugin registrou. `denied` para o canal de outro plugin. Em uma chamada net, `wrong_phase` para um canal que não está aberto no estado da conexão, e `stale_handle` para outra conexão. |
 | `connection_player(connection)` | Retorna o jogador da conexão atual durante o jogo, como quem enviou um payload. | `wrong_phase` fora do jogo. `stale_handle` para outra conexão. |
 | `channel_open(channel)` | Abre um canal em jogo a qualquer momento, como fazem as mensagens de plugins do Bukkit. Qualquer número de plugins pode ter o mesmo aberto. Os clientes são avisados, e o que enviam dispara `"client_payload"` na região do jogador. Um plugin desativado ou recarregado solta seus canais. | `bad_argument` para um nome que não é um ID. `conflict` para um canal que um plugin registrou no carregamento, `minecraft:register`, `minecraft:unregister` e `velocity:player_info`. |

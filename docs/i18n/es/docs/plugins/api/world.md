@@ -759,6 +759,148 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
+## world_game_features
+
+Enumera las funciones del juego activadas en un mundo cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Una lista NBT de los ID de las funciones como cadenas. El orden puede cambiar.
+
+## world_void_damage
+
+Lee la regla con los cambios encolados durante esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldVoid`](types.md#worldvoid). Daño del vacío a los seres vivos de un mundo cargado.
+
+## world_set_void_damage
+
+Encola la regla para la barrera del tick. Dura hasta que se descarga el mundo. El daño negativo y los valores no finitos dan `bad_argument`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si se aplica el daño del vacío. |
+| `amount` | `f32` | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `offset` | `f64` | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_sound_with
+
+Como `world_sound` con ajustes opcionales. Un alcance fijo, o el que registró el plugin para ese sonido, sustituye al radio basado en el volumen. Solo los jugadores a una distancia menor que ese radio reciben el sonido, y el cliente lo sigue atenuando según el volumen.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo, el de esta región. |
+| `sound` | `str` | El ID del sonido. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | El control de volumen con el que suena. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Dónde. |
+| `volume` | `f32` | Volumen, 1 para el normal. Por encima de 1 llega más lejos. |
+| `pitch` | `f32` | Tono, 1 para el normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero los campos que no uses. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_clock
+
+Lee un reloj en marcha o en pausa en este mundo. Incluye los cambios de hora pendientes de esta llamada. Una clave inválida da `bad_argument` y una desconocida da `not_found`. `paused` es la pausa del propio reloj y sigue siendo falso mientras `/tick freeze` detiene los relojes. Un mundo eliminado da `stale_handle` y uno que aún se está abriendo da `pending`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `name` | `str` | Una clave de `world_clock` o la cadena vacía para el reloj predeterminado. |
+
+Resultado: `bytes`. Un compuesto NBT con `name` (cadena), `ticks` (long), `fraction` y la `rate` configurada (float), y los indicadores de un byte `paused`, `advance_time`, `is_default` y `own_clocks`. Vacío si no se indicó un reloj y el mundo carece de reloj predeterminado.
+
+## terrain_request_batch
+
+Solicita tickets de carga temporales para todos los chunks o ninguno. La carga puede generar terreno. Suscríbete primero a `terrain_result`. Comparte el límite de tickets con `terrain_request`. El límite es de todo el servidor. Un chunk listo sigue cargado hasta que se entrega el resultado. Si el plugin se recarga, el resultado se pierde.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo de destino. |
+| `chunks` | `bytes` | De uno a dieciséis pares de coordenadas de chunk. Cada par contiene X y luego Z como `i32` en orden little-endian entre -1875000 y 1874999, ambos incluidos. |
+| `flags` | `u32` | 0. Otros bits dan `bad_argument`. |
+
+Resultado: `i64`. Un número positivo para esta petición, que su `terrain_result` repite.
+
+## region_owns_chunks
+
+Comprueba si la llamada actual controla un rectángulo de chunks, incluidas ambas esquinas. Los límites deben estar ordenados, caber en coordenadas de bloque de 32 bits con signo y abarcar como máximo 1024 chunks. No carga ni reserva chunks.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `min_x` | `i32` | X mínima de chunk. |
+| `min_z` | `i32` | Z mínima de chunk. |
+| `max_x` | `i32` | X máxima de chunk. |
+| `max_z` | `i32` | Z máxima de chunk. |
+
+Resultado: `bool`. Verdadero en el ámbito del servidor o si la región controla todos los chunks, incluidos los prestados temporalmente. Falso en llamadas globales y en vivo.
+
 ## world_look
 
 Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, `weather`, que es 1 donde puede llover, y `made` y `without` tal como los recibió `world_open`, o 0. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `generator` tiene `stem`, el `type` y el `generator` del mundo como los tiene una dimensión en un paquete de datos, `seed`, `structures` y `server`, que es 1 para un mundo que el servidor crea por sí mismo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.

@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` and `pause_hold` even to a trusted plugin. For both capabilities `deny` wins over `grant`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 39 capabilities are granted on request, and the other 30 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 40 capabilities are granted on request, and the other 31 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
@@ -98,11 +98,12 @@ Once a plugin's calls in a tick have spent its tick budget, its later calls in t
 
 The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point. On a server that can't keep up, plugins still have the first tenth of each tick, 5 ms at 20 ticks a second. A handler of an event it can cancel isn't held to the deadline and is asked in a late tick too, but an `Observe` handler isn't. The plugin's own budget still counts: once it's spent, its handlers are skipped, and what they could have cancelled happens, unless a player's packet caused it.
 
-The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000, and `worldgen-budget-ms` and `load-budget-ms` up to 600000:
+The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000), `plugin-call-wait-ms` (50 to 10000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000, `wait-ms` from 50 to 10000, and `worldgen-budget-ms` and `load-budget-ms` up to 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 load-budget-ms = 20000
 heap-mb = 512
@@ -126,7 +127,7 @@ With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted p
 
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least its wait allowance, is over budget whatever its CPU time. So one that sleeps or waits on a lock or I/O can hold the tick up for up to its wait allowance, and no longer. The wait allowance is one second by default: the server sets it with `plugin-call-wait-ms` (50 to 10000 ms) and `wait-ms` under `[plugins.<id>]` in `plugins/capabilities.toml` sets it for one plugin. The wait allowance can be longer than `crash-hang-seconds` or `max-tick-time`; the hang restart still stops the server first. A plugin that may hold the tick up, and a live instance, keep their longer allowance of one and a half times the budget. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
 
 A storage plugin's call for the world it keeps has at least 10 seconds of real time, since it waits for the disk. For `plugin-fault-window-seconds` after a fault of the plugin that's four times the budget again, so one that hangs each time doesn't hold up `save-all flush` for long.
 

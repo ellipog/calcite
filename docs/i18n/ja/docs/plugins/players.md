@@ -67,6 +67,52 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 オフラインでも以前に見たことのあるプレイヤーのハンドルは、`player_name`、`player_uuid`、`player_online` でのみ使えます。
 
+## アカウントのプロフィール {#account-profiles}
+
+API 1.160 以降、`player_profile_by_name` と `player_profile_by_uuid` で照会をキューに入れられるのは、`GlobalCtx` または `ServerCtx` からだけです。後者には `whole_world` が必要です。先に `events` と `net_http` を要求し、`"player_profile_result"` を購読してください。名前には ASCII の英数字とアンダースコアを 1～16 文字使えます。
+
+プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。コマンドがエラーを返すと、そのコマンドがキューに入れた照会は破棄されます。
+
+受け付けた照会ごとに正の `i64` が返り、イベントの `request` と一致します。サーバーは 1 ティックに最大 4 件をキューから取り出し、アカウントサービスには最大 1 件を送ります。照会は結果の配信が終わるまで、プラグインごとに 8 件、サーバー全体で 64 件の上限に数えられます。キューが満杯の場合は `budget_exceeded` が返ります。
+
+プラグインを再読み込みまたは無効化すると、結果の配信が止まります。開始済みのサービス呼び出しは、サーバーが応答を回収するまで枠を使います。
+
+照会では `/fetchprofile` と同じ容量制限付きのプロフィールキャッシュを使います。名前による照会では、有効期限内の UUID との対応を読み取れます。オフライン用のユーザーは作成せず、保存済みのユーザーや最終使用順も変更しません。`cache_only: true` を指定するとネットワークへの問い合わせは発生しません。
+
+イベントは `ProfileResult.read(e)` で読み取ります。`ok` の場合、`profile` には UUID、名前、プロパティと、提供された署名が入ります。プロパティはイベント内の順序で並び、サービスからの応答順と異なる場合があります。該当なしの結果がキャッシュにある場合も `cached` は真です。`not_found` は一致するアカウントがないこと、`cache_only` の場合はキャッシュにないことを示します。`io_error` はアカウントサービスの失敗を示し、アカウントの有無はわかりません。要求が多すぎるとしてサービスに拒否されると、サーバーは 60 秒間、3 回続けて失敗した場合は 30 秒間、照会を送りません。その間、サービスが必要な照会にはすぐに `io_error` が返ります。イベントの `budget_exceeded` はプロフィールが大きすぎて送信できなかったことを示します。
+
+この例では `commands` も必要です。コマンドを実行した人に照会番号を返し、プロパティの数または結果のステータスをサーバーのログに記録します。
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## プレイヤーの読み取り {#reading-a-player}
 
 | 呼び出し | 戻り値 | 失敗するステータス |
@@ -103,6 +149,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
+## レシピブック {#recipe-book}
+
+プレイヤーのエンティティを読み取れるリージョン、サーバー、ライブの各呼び出しで `RecipeBook.read(ctx, player)` を使えます。複合タグ全体を一度に読み取るので、`entity_nbt_read` の上限である 1 MiB が適用されます。すでにタグがある場合は `RecipeBook.from_nbt(tag)` を使います。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+`recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
+
+`crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -126,6 +190,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。`player_admin` が必要です。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
+| `player_change_server(player, server)` | プレイヤーを今の接続のまま、[ネットワーク](../guide/network.md)内の別のサーバーに、`network.toml` での ID で送ります。移動はキューに入ります。呼び出したハンドラーやコールバックが戻ると `"player_change_server"` が発火し、キャンセルされると移動は取りやめになります。移動先に空きができるまで、プレイヤーはここで遊び続けます。空きがなければここに残り、理由がチャットで伝えられます。`player_admin` が必要です。 | ネットワークにないサーバーには `not_found`。このサーバー自身には `bad_argument`。`"player_change_server"` または `"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
 
@@ -307,6 +372,26 @@ API 1.900 のマニフェストが必要です。変更は呼び出しが終わ�
 | `player_food(player)` | `FoodStatus`：満腹度 `food`（0 から 20）と隠し満腹度 `saturation`（0 から `food`）。この呼び出しでそれまでに行った変更も反映します。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
 | `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |
+
+`calcite.books` の `WritableBook` と `WrittenBook` では、独立したコピーを編集できます。この例では `.signed` で署名済みのコピーを作ります。下書きは 1 ページのままで、プレイヤーには 2 ページの本が開きます。本を開くには `virtual` が必要です。ページをめくってもクライアントからの通知はありません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+どちらの型も `.read(ctx, item)` で `ItemEdit` から本のデータをコピーします。`.write(ctx, mut item)` は本を検証してからエディターを更新します。`.build(ctx)` は本のアイテムスタックを新しく作ります。プレイヤーが持つ本と羽根ペンに署名するときは、`WrittenBook` の `.sign(ctx, mut item)` を呼びます。アイテムは記入済みの本になり、名前、説明文、その他のデータは残ります。本と羽根ペンに `.write` を使うと `bad_argument` が返ります。`.set_page` のページ番号は 1 から始まります。
+
+`BookText` は元の文字列 `raw` と省略可能なフィルター済みの文字列 `filtered` を持ちます。`BookPage` ではどちらも NBT テキストコンポーネントです。署名前の本は最大 100 ページで、各ページは UTF-16 で 1024 コード単位までです。署名済みの本のタイトルは 32 コード単位まで、`generation` は 0～3 です。書式付きのページは署名済みの本を扱う際にサーバーが検証します。
 
 `player_post_effects` はクライアントがワールドに適用するシェーダーを順に読み取る。`player_set_post_effects` には ID のリストを、`player_change_post_effect` には ID とフラグを渡す。どちらもリストが変わったかを返す。空のリストで全解除できる。通常、変更はティックの最後にクライアントへ届く。`player_resend_post_effects` は呼び出し成功時に再送を要求する。変更と再送には `world_write` が必要。
 

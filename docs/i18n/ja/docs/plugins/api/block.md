@@ -429,6 +429,43 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 
 結果: `bytes`. `type`（名前空間付き文字列）、`max_tickets`（Int、種類ごとの定員）、`valid_range`（Int、モブが到達したとみなす距離、単位はブロック）を持つ無名の NBT コンパウンド。今後のバージョンでキーや未知の種類が増えることがあります。
 
+## chunk_structure_starts
+
+完全に読み込まれたチャンク自身のインデックスにある構造物の開始データを保存順にコピーします。ピースの境界ボックスがない開始データは省きます。参照先をたどらず、チャンクを読み込みません。チャンクが完全な状態でなくなると `not_found` を、65536 バイトを超えると `budget_exceeded` を返し、部分的な結果は返しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | `chunk_at` または現在の `chunk_load` イベントで取得した、このリージョンのチャンク。 |
+
+結果: `bytes`. チャンクの X と Z をリトルエンディアンの `i32` で格納し、その後に末尾まで開始データが続きます。各開始データと各ピースの先頭には、長さフィールド自体を除いたペイロードの長さが `u32` で入ります。開始データは UTF-8 の ID の長さ（`u32`）、参照数（`i32`）、ピース数（`u32`）、ID、保存順に並んだピースで構成されます。各ピースには UTF-8 の種類名の長さ（`u32`）、両端を含む `BlockBox`、種類名が入ります。種類が不明な場合、種類名は空です。各レコードの末尾に残ったバイトは読み飛ばしてください。
+
+## block_conditions
+
+地形の読み込みや生成を行わず、読み込みが完了したチャンクを参照する。建築可能な高さの範囲外では `bad_argument`、ブロック、バイオーム、気候のデータが欠けている場合は `not_found`、呼び出し元のリージョン外では `out_of_region`、サーバー側の呼び出しから未反映のブロック変更が見える場合は `conflict` を返す。権限の判定中や `mob_ai` の呼び出しでは `wrong_phase`、ワールドにアクセスできない呼び出しでは `unsupported` を返す。ワールドのハンドルが無効な場合は `stale_handle` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 参照するワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内のブロックの位置。 |
+
+結果: [`layout:BlockConditions`](types.md#blockconditions). このブロックの状態と環境。
+
 ## block_look
 
 ブロックのバイオーム、明るさ、レッドストーン信号、気候と、ある状態がそこに置けるかどうか。呼び出し中のワールドの様子なので、その呼び出し自身がブロックに加えた変更は含みません。ブロックを読めないときは `block_get` と同じ値を返し、ワールドの上下の範囲外でも同様です。

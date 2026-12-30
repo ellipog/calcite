@@ -61,6 +61,8 @@ Sett `@command("name")` på en funksjon for å registrere den som `/name` når p
 - Deretter kan du ta med `src: Source` for å se hvem som kjørte kommandoen. Verdien er `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` gir deg spilleren hvis det var en spiller.
 - Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
 - `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
+- Et navn eller alias kan ha opptil åtte ord. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registrerer tre stier med samme funksjon, argumenter, forslag og tillatelse. `/help trip show` viser teksten bare hvis avsenderen kan kjøre kommandoen.
+- `@command` sjekker hjelpeteksten når pluginen bygges. Verten sjekker den når kommandoen registreres.
 
 Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
 
@@ -98,12 +100,13 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 | `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
 | `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 1000 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. Et forslag der kan selv være en compound med sin `text`, et `tooltip`, som er en tekstkomponent, og et `number` det sorteres etter. |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
 
 ### Spesifikasjonen {#the-spec}
 
-En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller et tall med grenser. Den er en sammensatt NBT-tagg:
+Bruk en sammensatt NBT-tagg for mer presise regler for argumenter, for eksempel tallgrenser.
 
 | Nøkkel | Innhold |
 | --- | --- |
@@ -118,6 +121,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `alias` | En bool: navnet er bare et annet navn på en kommando. Heter kommandoen til en annen plugin det, får den `/<name>`, uansett hvem som kommer først. |
 | `qualified_only` | En bool: kommandoen er bare `/<plugin>:<name>`. `/<name>` blir hos det andre som heter det, eller er en ukjent kommando. Med `replace` er vanilla-kommandoen med det navnet bare `/minecraft:<name>`. |
 | `namespace` | En av pluginens [datamapper](data-and-config.md) med små bokstaver, for eksempel `shop`: Kommandoen er da `/shop:<name>` i stedet for `/<plugin>:<name>`. Kommandoer med samme `path` og ulike `namespace` er ulike kommandoer, og den første får det korte navnet. Krever rettigheten `data_folder`. Med `whole_world` kan det også være et hvilket som helst annet ord, men ikke `minecraft`, `calcite` eller ID-en eller mappen til en annen plugin. |
+| `help` | Valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte i UTF-8. Av kontrolltegnene i C0 og C1 er bare linjeskiftet LF tillatt. Tabulatortegn, DEL og paragraftegnet (`U+00A7`) som innleder fargekoder, er forbudt. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 

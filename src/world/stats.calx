@@ -105,6 +105,22 @@ pub struct Counted {
     pub count: i32
 }
 
+/// A direct change to a counter. Awards and resets from play are separate.
+pub enum StatEdit {
+    Set(i32)
+    Debit(i32)
+    Credit(i32)
+}
+
+pub enum StatEditError {
+    /// Invalid input or a result outside 0 through 2147483647.
+    Invalid
+    /// The expected count differs from the current one.
+    Conflict
+    /// A dotted stat name would address another counter.
+    Collision
+}
+
 /// A player's statistics.
 pub struct PlayerStats {
     /// The file they were read from and are saved to, as `locateStatsFile` found it, `file`;
@@ -122,6 +138,9 @@ pub struct PlayerStats {
     pub telling: bool = false
     /// Each with how much it went up by and what it was then.
     pub told: List<(String, String, i32, i32)> = []
+    /// Whether a plugin has corrected a count since the last recovery batch, which then takes the
+    /// statistics along with the inventory.
+    pub edited: bool = false
     // What's been awarded or reset since it was last taken, as the scoreboard's to have it: each
     // stat's name, with how many more, or none where it was reset.
     scored: List<(String, i32?)> = List<(String, i32?)>()
@@ -345,6 +364,46 @@ impl PlayerStats {
             return clamp_stat(self.since_rest_base, self.fast_since_rest)
         }
         return self.value_key("minecraft.custom:minecraft.time_since_rest")
+    }
+
+    /// Edit a statistic by its whole IDs, already resolved by the caller.
+    /// Include pending gameplay in the comparison and leave scoreboard changes alone.
+    pub fn edit(mut self, kind: String, value: String, change: StatEdit, expected: i32? = none) -> i32 ! StatEditError {
+        // A dot in a namespace can put two different IDs under the same stat
+        // name. Check both the name's interpretation and the saved owner.
+        let ok(read_kind) = by_dot(dotted(kind)) else fail StatEditError.Invalid
+        let ok(read_value) = by_dot(dotted(value)) else fail StatEditError.Invalid
+        if read_kind != kind or read_value != value { fail StatEditError.Collision }
+        let name = stat_name(kind, value)
+        var before = 0
+        if let stored = self.stats.find(name) {
+            if stored.kind != kind or stored.value != value { fail StatEditError.Collision }
+            before = clamp_stat(stored.count, self.fast_delta_for_string(name))
+        }
+        // A negative count, from a raw award or the file, reads as 0, so it's 0 here too.
+        let read = before.max(0)
+        if let wanted = expected {
+            if wanted < 0 { fail StatEditError.Invalid }
+            if wanted != read { fail StatEditError.Conflict }
+        }
+        let after = match change {
+            StatEdit.Set(count) => i64(count),
+            StatEdit.Debit(by) => {
+                if by <= 0 { fail StatEditError.Invalid }
+                i64(read) - i64(by)
+            },
+            StatEdit.Credit(by) => {
+                if by <= 0 { fail StatEditError.Invalid }
+                i64(read) + i64(by)
+            },
+        }
+        if after < 0 or after > MOST { fail StatEditError.Invalid }
+        let count = i32.wrap(after)
+        if count != before {
+            self.set(kind, value, count)
+            self.edited = true
+        }
+        return count
     }
 
     /// `ServerStatsCounter.setValue`: the stat's count set to `count`, and it marked to be sent.
@@ -751,4 +810,105 @@ fn read_values(kind: String, registry: StatRegistry, value: Json) -> (List<Count
         out.push(Counted { kind: kind.copy(), value: id, count: count })
     }
     return (some(out), missed.error())
+}
+
+@test
+fn exact_edits_reject_bad_counts_without_dirtying_a_stat() {
+    var stats = PlayerStats {}
+    let kind = String("minecraft:used")
+    let item = String("minecraft:stick")
+    assert(stats.edit(kind, item, StatEdit.Set(0), some(0))! == 0)
+    assert(stats.stats.is_empty() and stats.take_dirty().is_empty())
+    assert(stats.edit(kind, item, StatEdit.Credit(2), some(0))! == 2)
+    let sent = stats.take_dirty()
+    assert(sent.len() == 1 and sent[0].kind == kind and sent[0].value == item and sent[0].count == 2)
+    for change in [
+        StatEdit.Set(-1), StatEdit.Debit(0), StatEdit.Debit(-1), StatEdit.Credit(0),
+        StatEdit.Credit(-1), StatEdit.Debit(3), StatEdit.Credit(2147483647),
+    ] {
+        let err(e) = stats.edit(kind, item, change) else panic("accepted an invalid change")
+        assert(e == StatEditError.Invalid)
+    }
+    let err(negative) = stats.edit(kind, item, StatEdit.Set(3), some(-1)) else panic("negative expectation")
+    assert(negative == StatEditError.Invalid)
+    assert(stats.edit(kind, item, StatEdit.Set(2), some(2))! == 2)
+    assert(stats.take_dirty().is_empty())
+    assert(stats.edit(kind, item, StatEdit.Set(2147483647))! == 2147483647)
+    let err(full) = stats.edit(kind, item, StatEdit.Credit(1)) else panic("saturated an exact credit")
+    assert(full == StatEditError.Invalid)
+    assert(stats.edit(kind, item, StatEdit.Debit(2147483647), some(2147483647))! == 0)
+    let cleared = stats.take_dirty()
+    assert(cleared.len() == 1 and cleared[0].count == 0 and stats.take_dirty().is_empty())
+}
+
+@test
+fn exact_edits_see_pending_movement_and_rest_time() {
+    var stats = PlayerStats {}
+    let kind = String("minecraft:custom")
+    let rest = String("minecraft:time_since_rest")
+    for _ in 0..2 {
+        stats.award_tick_stats(true, true, true)
+        stats.award_walk_cm(4)
+        stats.award_sprint_cm(3)
+    }
+    let pending = stats.fast_dirty
+    assert(pending != 0u8 and stats.fast_since_rest == 1 and stats.time_since_rest() == 2)
+    let err(stale) = stats.edit(kind, rest, StatEdit.Set(5), some(1)) else panic("missed a pending tick")
+    assert(stale == StatEditError.Conflict)
+    let err(short) = stats.edit(kind, rest, StatEdit.Debit(3)) else panic("spent unavailable ticks")
+    assert(short == StatEditError.Invalid)
+    assert(stats.edit(kind, rest, StatEdit.Set(2), some(2))! == 2)
+    assert(stats.fast_dirty == pending and stats.fast_since_rest == 1 and stats.fast_walk_cm == 4)
+    assert(stats.edit(kind, rest, StatEdit.Debit(2), some(2))! == 0)
+    assert(stats.time_since_rest() == 0 and stats.value(kind, "minecraft:play_time") == 2)
+    assert(stats.value(kind, "minecraft:sprint_one_cm") == 6)
+    stats.award_tick_stats(true, true, true)
+    stats.award_walk_cm(1)
+    assert(stats.edit(kind, "minecraft:walk_one_cm", StatEdit.Credit(2), some(9))! == 11)
+    assert(stats.time_since_rest() == 1 and stats.value(kind, "minecraft:walk_one_cm") == 11)
+    assert(stats.take_dirty().len() == 7 and not stats.has_scored())
+}
+
+@test
+fn exact_edits_keep_pending_scores_and_take_a_negative_count_as_zero() {
+    var stats = PlayerStats { scoring: true }
+    let kind = String("minecraft:custom")
+    let jump = String("minecraft:jump")
+    stats.award_custom("jump", 7)
+    stats.reset_custom("jump")
+    assert(stats.edit(kind, jump, StatEdit.Credit(4))! == 4)
+    assert(stats.edit(kind, jump, StatEdit.Debit(1))! == 3)
+    assert(stats.edit(kind, jump, StatEdit.Set(0))! == 0)
+    let scores = stats.take_scored()
+    assert(scores.len() == 2 and scores[0].0 == stat_name(kind, jump) and scores[0].1 == some(7))
+    assert(scores[1].0 == scores[0].0 and scores[1].1 == none and not stats.has_scored())
+    stats.set(kind, jump, -2)
+    let err(short) = stats.edit(kind, jump, StatEdit.Debit(1)) else panic("took from a negative count")
+    assert(short == StatEditError.Invalid and stats.value(kind, jump) == -2)
+    stats.edited = false
+    assert(stats.edit(kind, jump, StatEdit.Set(0), some(0))! == 0 and stats.edited)
+    stats.set(kind, jump, -2)
+    assert(stats.edit(kind, jump, StatEdit.Credit(5), some(0))! == 5 and not stats.has_scored())
+}
+
+@test
+fn exact_edits_refuse_ambiguous_and_mismatched_stat_names() {
+    var stats = PlayerStats {}
+    let kind = String("minecraft:killed")
+    let a = String("pack:boss.one")
+    let b = String("pack.boss:one")
+    assert(stat_name(kind, a) == stat_name(kind, b))
+    let err(ambiguous) = stats.edit(kind, b, StatEdit.Set(4)) else panic("accepted an ambiguous namespace")
+    assert(ambiguous == StatEditError.Collision and stats.stats.is_empty())
+    stats.set(kind, b, 3)
+    _ = stats.take_dirty()
+    let err(other) = stats.edit(kind, a, StatEdit.Credit(1), some(3)) else panic("changed a different ID")
+    assert(other == StatEditError.Collision and stats.value(kind, b) == 3 and stats.take_dirty().is_empty())
+    var fresh = PlayerStats {}
+    assert(fresh.edit(kind, a, StatEdit.Set(4))! == 4)
+    let sent = fresh.take_dirty()
+    assert(sent.len() == 1 and sent[0].value == a)
+    fresh.stats[stat_name(kind, a)].kind = String("minecraft:killed_by")
+    let err(mismatch) = fresh.edit(kind, a, StatEdit.Set(0)) else panic("changed a different kind")
+    assert(mismatch == StatEditError.Collision and fresh.take_dirty().is_empty())
 }

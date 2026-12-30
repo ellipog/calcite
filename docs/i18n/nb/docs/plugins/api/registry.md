@@ -104,6 +104,45 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.
 
+## data_pack_file
+
+Legger til en fil i denne pluginens egen datapack, `plugin/<id>`, som om pluginen hadde den med seg. Bruk den til filer som avhenger av pluginens konfigurasjon. Den går foran en fil pluginen har med seg på samme sti, og et nytt kall for en sti erstatter det første. Filene gjelder bare denne oppstarten, så legg dem til hver gang pluginen lastes. Bare for en plugin som kjører native, som med `data/` i en pakke. En WASM-plugin får `unsupported`. Med `require-trusted-plugins=true` utelates de med mindre pluginen er klarert. En plugin som legger til filer, kan ikke lastes på nytt mens serveren kjører. `data_pack_put` lager i stedet en datapakke nummer to, og den kan WASM-plugins også bruke.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filens sti i pakken, `data/<namespace>/` og mer, for eksempel `data/kettle/recipe/infusion.json`, på opptil 200 byte. Hver del har bare små bokstaver, sifre, `_`, `-` og `.`, høyst 100 av dem, starter eller slutter ikke med `.` og er ikke et navn Windows åpner som en enhet, for eksempel `con`. Alt annet gir `bad_argument`, og det gjør også en fil der en annen fil du har lagt til, trenger en mappe. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerer 0 når kallet lykkes.
+
+## loot_table_add
+
+Legger puljer til en loot-tabell ved lasting. De trekkes etter tabellens egne, i rekkefølgen pluginene lastes inn, og legges til på nytt hver gang datapakkene lastes. Ingen pluginkode kjøres når tabellen trekkes. Serveren logger et tillegg den ikke kan bruke, og laster tabellen uten det. Som standard krever endringer omstart. Med `plugin-reload-registry-policy=reconfigure` erstatter en ny innlasting hele listen til denne pluginen, og tabellene følger etter ved neste `/reload`. Grensen er 256 tillegg per plugin og 1024 totalt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `table` | `str` | ID-en til tabellen, for eksempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, opptil 256 byte. |
+| `definition` | `str` | Datapakke-JSON på opptil 8192 byte: et objekt som bare inneholder `pools`, en ikke-tom liste med loot-puljer. |
+| `flags` | `u32` | `LootAdd`-flagg. 0 lar en tabell fra en av verdenens datapakker være i fred, og `data_packs` legger til puljene også der. |
+
+Returnerer 0 når kallet lykkes.
+
 ## advancement_list
 
 Alle advancements som finnes, også de som bare gir oppskrifter.
@@ -332,16 +371,16 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 Returnerer 0 når kallet lykkes.
 
-## data_pack_file
+## data_pack_put
 
-Legger en fil i pluginens egen datapakke, som lastes etter verdenens pakker og pluginens `data`-mappe. Den kan legge til i alle registre og tagger i alle navnerom, og endre det spillet har. Pakken lages på nytt hver gang pluginen lastes, så gi alle filene hver gang. Mens serveren kjører, kan pluginen bare lastes på nytt hvis den gir de samme filene. `bad_argument` hvis banen eller JSON-en er feil, med grunnen i `last_error`. `denied` uten rettigheten `console` for det som kan kjøre kommandoer: `function`, `structure`, `worldgen`, `trial_spawner` og tagger for funksjoner. Hvis pakken ikke kan leses når serveren starter, slår serveren av pluginen og starter uten den.
+Legger en fil i en datapakke nummer to for pluginen, `plugin/<id>/made`, som lastes etter verdenens pakker og pluginens `data`-mappe. Både native plugins og WASM-plugins kan bruke den, i motsetning til `data_pack_file`, som legger filer i pakken pluginen har med seg. Den kan legge til i alle registre og tagger i alle navnerom, og endre det spillet har. Pakken lages på nytt hver gang pluginen lastes, så gi alle filene hver gang. Mens serveren kjører, kan pluginen bare lastes på nytt hvis den gir de samme filene. `bad_argument` hvis banen eller JSON-en er feil, med grunnen i `last_error`. `denied` uten rettigheten `console` for det som kan kjøre kommandoer: `function`, `structure`, `worldgen`, `trial_spawner` og tagger for funksjoner. Hvis pakken ikke kan leses når serveren starter, slår serveren av pluginen og starter uten den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 1703 | 1.900 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 ```
 
 | Parameter | Type | Beskrivelse |

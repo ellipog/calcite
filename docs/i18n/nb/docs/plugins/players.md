@@ -67,6 +67,52 @@ De fleste kall virker bare på spillere i regionen kallet kommer fra. For andre 
 
 Et handle for en frakoblet spiller som serveren har sett før, virker bare med `player_name`, `player_uuid` og `player_online`.
 
+## Kontoprofiler {#account-profiles}
+
+Fra API 1.160 kan du bare legge oppslag med `player_profile_by_name` eller `player_profile_by_uuid` i kø fra `GlobalCtx` eller fra `ServerCtx` med `whole_world`. Be først om `events` og `net_http` og abonner på `"player_profile_result"`. Navn kan bestå av 1 til 16 ASCII-bokstaver, sifre eller understreker.
+
+Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø.
+
+Hvert oppslag som blir godkjent, gir en positiv `i64`-verdi som svarer til `request` i hendelsen. Serveren tar høyst 4 forespørsler fra køen per tick og sender høyst 1 til kontotjenestene. Hver forespørsel teller med i grensene på 8 per plugin og 64 for hele serveren frem til resultatet er ferdig levert. En full kø gir `budget_exceeded`.
+
+Leveringen stopper når pluginen lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+
+Oppslagene deler et mellomlager for profiler med `/fetchprofile`. Det har begrenset plass. Et navneoppslag kan lese en gyldig kobling til en UUID. Det oppretter ingen frakoblede identiteter og endrer verken lagrede brukere eller rekkefølgen etter siste bruk. Bruk `cache_only: true` for å unngå nettverkskall.
+
+Les hendelsen med `ProfileResult.read(e)`. Ved `ok` inneholder `profile` UUID, navn og egenskaper med eventuelle signaturer. Egenskapene følger rekkefølgen i hendelsen, som kan avvike fra svaret fra tjenesten. `cached` gjelder også for lagrede negative svar. `not_found` betyr at ingen konto passer, eller med `cache_only` at mellomlageret ikke har noe. `io_error` betyr at kontotjenestene sviktet, og det sier ingenting om kontoen. Når de avviser en forespørsel fordi det var for mange, sender serveren dem ingen oppslag på 60 sekunder, og etter tre feil på rad ingen på 30 sekunder. Et oppslag som trenger dem, får `io_error` med en gang i den tiden. I hendelsen betyr `budget_exceeded` at profilen var for stor til å sendes.
+
+Dette eksemplet trenger også `commands`. Den som kjører kommandoen, får nummeret på forespørselen. Serveren logger antall egenskaper eller statusen for resultatet.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Les spillerdata {#reading-a-player}
 
 | Kall | Resultat | Mulige feil |
@@ -103,6 +149,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Hvert resultat av `next()` har verden, X og Z. `key()` legger X i de 32 laveste bitene og Z i de 32 høyeste. Bruk `rewind()` for å begynne på nytt. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
 
+## Oppskriftsbok {#recipe-book}
+
+Bruk `RecipeBook.read(ctx, player)` i et region-, server- eller live-kall som kan lese spillerens entitet. Kallet leser hele den sammensatte taggen én gang, med grensen på 1 MiB fra `entity_nbt_read`. Har du allerede taggen, kan du bruke `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Mangler `recipeBook`, får du `none`. En tom bok har to tomme mengder. `known` inneholder oppskriftene spilleren har lært, og `highlighted` inneholder dem som fortsatt er merket for visning. Begge beholder den lagrede rekkefølgen på ID-ene med navnerom. Etter en ny innlasting kan begge fortsatt inneholde ID-er for fjernede oppskrifter. Selv om spilleren kjenner en oppskrift, er det ikke sikkert at spilleren kan lage gjenstanden.
+
+For `crafting`, `furnace`, `blast_furnace` og `smoker` viser `open` og `filtering` om fanen er åpen og om spilleren har valgt å vise bare oppskrifter som kan brukes nå.
+
 ## Endre en spiller {#changing-a-player}
 
 | Kall | Hva det gjør | Mulige feil |
@@ -126,6 +190,7 @@ Hvert resultat av `next()` har verden, X og Z. `key()` legger X i de 32 laveste 
 | `player_set_abilities(player, abilities)` | Endrer evnene og sender dem til klienten. Krever `player_admin`. | `bad_argument` for flagg over 15, flyging uten flygetillatelse eller hastighet utenfor 0 til 1. |
 | `player_kick(player, reason)` | Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer. Krever `player_admin`. | `bad_argument` eller `bad_layout` hvis grunnen ikke er en NBT-tekstkomponent. `denied` i en håndterer for `"player_kick"` eller `"player_transfer"`. `stale_handle` hvis spilleren er på vei ut. |
 | `player_transfer(player, server, port)` | Sender spilleren til en annen server som med `/transfer`. Overføringen legges i kø. Når håndtereren eller callbacken som ba om overføringen, returnerer, utløses `"player_transfer"` som ved `/transfer`. En avbrytelse stopper overføringen. Den som kaller, ser resultatet i sin egen håndterer for `"player_transfer"`. Krever `player_admin`. | `bad_argument` for tom `server`, lengde over 32 767 byte eller port utenfor 1 til 65 535. `denied` i en håndterer for `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
+| `player_change_server(player, server)` | Sender spilleren til en annen server i [nettverket](../guide/network.md), angitt med ID-en i `network.toml`, på forbindelsen spilleren allerede har. Flyttingen legges i kø. Når håndtereren eller callbacken som ba om den, returnerer, utløses `"player_change_server"`. En avbrytelse stopper flyttingen. Spilleren spiller videre her til den andre serveren har plass. Har den ikke det, blir spilleren her og får vite hvorfor i chatten. Krever `player_admin`. | `not_found` for en server som ikke er med i nettverket. `bad_argument` for denne serveren. `denied` i en håndterer for `"player_change_server"` eller `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
 | `player_connection(player)` | Henter spillerens tilkobling for [egendefinerte nyttelaster og råpakker](raw-packets.md). I håndterere for `player_login` og `configuration_start` virker det også for spilleren hendelsen gjelder, selv om spilleren ennå ikke er pålogget. | `stale_handle` når spilleren er frakoblet eller på vei ut. |
 | `connection_player(connection)` | Det motsatte, på nettverkstråden: spilleren på tilkoblingen kallet gjelder, for eksempel den som sendte en egendefinert nyttelast. | `wrong_phase` utenfor et nettverkskall, eller før tilkoblingen er i spill. |
 
@@ -307,6 +372,26 @@ Disse krever et manifest for API 1.1 og virker på spillere i regionen kallet ko
 | `player_food(player)` | En `FoodStatus` med `food` (0 til 20) og `saturation` (0 til `food`), inkludert endringer gjort tidligere i dette kallet. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Setter begge verdiene og sier fra til klienten. Utmattelsen endres ikke. Krever `world_write`. | `bad_argument` utenfor disse grensene. |
 | `player_open_book(player, book)` | Åpner en ferdigskrevet bok på skjermen uten at spilleren får boken. `book` er en stabel i NBT-format. Klienten sier ikke fra når spilleren blar eller lukker boken, så bruk en [dialog](virtual-objects.md) hvis du trenger en bekreftelse. Krever `virtual`. | `bad_argument` hvis stabelen ikke er en `minecraft:written_book` med `written_book_content`, eller hvis den er over 1 MiB. |
+
+Med `WritableBook` og `WrittenBook` fra `calcite.books` redigerer du en egen kopi. Her lager `.signed` en signert kopi. Utkastet har fortsatt én side, og spilleren ser to. Å åpne boken krever `virtual`. Klienten sier ikke fra når spilleren blar.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Begge typene bruker `.read(ctx, item)` for å kopiere bokdata fra en `ItemEdit`. `.write(ctx, mut item)` sjekker boken før den endrer innholdet i redigereren. `.build(ctx)` lager en ny bokstabel. Vil du signere spillerens egen bok og fjærpenn, kaller du `.sign(ctx, mut item)` på `WrittenBook`. Gjenstanden blir en skrevet bok og beholder navnet, beskrivelsen og andre data. `.write` på en bok og fjærpenn gir `bad_argument`. Sidetallene for `.set_page` begynner på 1.
+
+`BookText` har en opprinnelig streng `raw` og en valgfri filtrert streng `filtered`. `BookPage` bruker NBT-tekstkomponenter i begge feltene. En usignert bok kan ha opptil 100 sider med inntil 1024 UTF-16-kodeenheter per side. Tittelen på en signert bok kan ha opptil 32 kodeenheter, og `generation` går fra 0 til 3. Serveren sjekker formaterte sider i signerte bøker.
 
 `player_post_effects` leser den ordnede listen over shadere klienten bruker på verden. `player_set_post_effects` tar en liste med ID-er og `player_change_post_effect` tar én ID og et flagg. Begge sier om listen ble endret. En tom liste fjerner alle effektene. Endringene når vanligvis klienten ved slutten av tikket. `player_resend_post_effects` ber om en ny pakke når kallet lykkes. Endring og ny sending krever `world_write`.
 

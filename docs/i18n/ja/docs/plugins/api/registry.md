@@ -104,6 +104,45 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 結果: `bytes`. 種類数と種類のレジストリ ID を VarInt で書き、レシピ数の VarInt が続きます。各レシピには識別子、シリアライザーのレジストリ ID の VarInt、バニラの通信コーデック本体が含まれます。
 
+## data_pack_file
+
+このプラグイン自身のデータパック `plugin/<id>` に、プラグインが同梱したものと同じようにファイルを追加します。プラグインの設定によって内容が変わるファイルに使います。同じパスに同梱されたファイルより優先され、同じパスへの2回目の呼び出しは1回目を置き換えます。ファイルは今回の起動だけのものなので、プラグインを読み込むたびに追加してください。バンドルの `data/` と同じく、ネイティブで実行されるプラグインだけが使えます。WASM プラグインには `unsupported` を返します。`require-trusted-plugins=true` の場合、信頼されていないプラグインのファイルは除かれます。ファイルを追加するプラグインは、サーバーの稼働中に再読み込みできません。`data_pack_put` は代わりに2つ目のパックを作り、WASM プラグインからも使えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パック内のファイルのパスです。`data/<namespace>/` で始まり、200 バイトまでです。例: `data/kettle/recipe/infusion.json`。各部分に使えるのは小文字、数字、`_`、`-`、`.` だけで、100 文字までです。`.` で始まる名前や終わる名前、`con` のように Windows がデバイスとして開く名前は使えません。それ以外は `bad_argument` になります。追加した別のファイルがフォルダーを必要とする場所のファイルも同じです。 |
+| `contents` | `bytes` | ファイルのバイト列です。 |
+
+成功時は 0 を返します。
+
+## loot_table_add
+
+読み込み時にルートテーブルへプールを追加します。テーブル自身のプールの後に、プラグインの読み込み順で抽選され、データパックを読み込むたびに追加し直されます。抽選時にプラグインのコードは実行されません。使えない追加はログに記録され、テーブルはそれを除いて読み込まれます。既定では変更に再起動が必要です。`plugin-reload-registry-policy=reconfigure` の場合、リロードするとこのプラグインの一覧が丸ごと置き換わり、テーブルは次の `/reload` で変わります。上限はプラグインごとに256件、全体で1024件です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `table` | `str` | テーブルの ID。`minecraft:chests/simple_dungeon` や `minecraft:blocks/stone` など、最大 256 バイト。 |
+| `definition` | `str` | 最大 8192 バイトのデータパックの JSON。`pools`（空でないルートプールのリスト）だけを含むオブジェクト。 |
+| `flags` | `u32` | `LootAdd` のフラグ。0 ではワールドのデータパックが提供するテーブルをそのままにし、`data_packs` ではそこにも追加します。 |
+
+成功時は 0 を返します。
+
 ## advancement_list
 
 存在するすべての進捗。レシピを与えるだけのものも含みます。
@@ -332,16 +371,16 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 成功時は 0 を返します。
 
-## data_pack_file
+## data_pack_put
 
-プラグイン自身のデータパックにファイルを入れます。このパックは、ワールドのパックとプラグインの `data` フォルダーの後に読み込まれます。どの名前空間のどのレジストリやタグにも追加でき、ゲームにあるものを変えることもできます。パックはプラグインのロードごとに作り直されるので、毎回すべてのファイルを渡してください。サーバーの実行中は、同じファイルを渡す場合にだけプラグインを再読み込みできます。パスまたは JSON に誤りがあると `bad_argument` を返し、理由は `last_error` で分かります。コマンドを実行できるもの（`function`、`structure`、`worldgen`、`trial_spawner`、関数のタグ）は、`console` 権限がないと `denied` を返します。サーバーの起動時にパックを読み込めない場合、サーバーはそのプラグインを無効にし、プラグインなしで起動します。
+プラグインの2つ目のデータパック `plugin/<id>/made` にファイルを入れます。プラグインに同梱のパックへ追加する `data_pack_file` と違い、ネイティブと WASM のどちらのプラグインでも使えます。このパックは、ワールドのパックとプラグインの `data` フォルダーの後に読み込まれます。どの名前空間のどのレジストリやタグにも追加でき、ゲームにあるものを変えることもできます。パックはプラグインのロードごとに作り直されるので、毎回すべてのファイルを渡してください。サーバーの実行中は、同じファイルを渡す場合にだけプラグインを再読み込みできます。パスまたは JSON に誤りがあると `bad_argument` を返し、理由は `last_error` で分かります。コマンドを実行できるもの（`function`、`structure`、`worldgen`、`trial_spawner`、関数のタグ）は、`console` 権限がないと `denied` を返します。サーバーの起動時にパックを読み込めない場合、サーバーはそのプラグインを無効にし、プラグインなしで起動します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 1703 | 1.900 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 ```
 
 | 引数 | 型 | 説明 |

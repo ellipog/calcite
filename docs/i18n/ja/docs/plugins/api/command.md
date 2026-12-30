@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`（最初の語は、それ自体を `/` で始められます）、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`、両方で使えてプラグインの live インスタンスが実行するなら `live`）。ほかに `replace`（バニラが持つ名前を引き継ぐ bool）、`replace_calcite`（Calcite 自身の名前を引き継ぐ bool。どちらも `whole_world` が必要）、`namespace`（プラグイン ID の代わりに名前の前に付く、プラグインのデータフォルダーの小文字の名前）。 1.900 からは `joins`（bool）もあり、バニラやほかのプラグインのコマンドの一部を登録します。パスが `team` と `shop` なら、`/team shop` はプラグインのものになり、`/team` の残りは、使える人も含めてそのままです。これにも `whole_world` が必要です。 |
+| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`（最初の語は、それ自体を `/` で始められます）、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`、両方で使えてプラグインの live インスタンスが実行するなら `live`）。ほかに `replace`（バニラが持つ名前を引き継ぐ bool）、`replace_calcite`（Calcite 自身の名前を引き継ぐ bool。どちらも `whole_world` が必要）、`namespace`（プラグイン ID の代わりに名前の前に付く、プラグインのデータフォルダーの小文字の名前）。 1.900 からは `joins`（bool）もあり、バニラやほかのプラグインのコマンドの一部を登録します。パスが `team` と `shop` なら、`/team shop` はプラグインのものになり、`/team` の残りは、使える人も含めてそのままです。これにも `whole_world` が必要です。 任意で `help`、つまり `/help` に表示するプレーンテキストも指定できます。最大 8 行、UTF-8 で 2048 バイトまでです。C0 と C1 の制御文字のうち、使えるのは改行文字 LF だけです。タブ、DEL、色コードの先頭に使うセクション記号（`U+00A7`）は使えません。ビルド時に `@command` が、コマンドの登録時にホストがヘルプの内容を検査します。 |
 
 結果: [`handle:command`](README.md#handles). コマンド。
 

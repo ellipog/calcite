@@ -66,12 +66,14 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_now_millis` | Unix エポックからのミリ秒。ティックの開始時に 1 回読み取って記録するため、そのティック内のすべての呼び出し元が同じ時刻を得ます。ワールド生成では使えません。 | |
 | `server_time_zone` | サーバーのマシンのタイムゾーン。`Europe/Oslo` のような tz データベースの名前です。マシンから分からない場合は `UTC` です。 | |
 | `server_players` | ティック開始時点でオンラインの各プレイヤーの `PlayerInfo`。順序は固定です。ワールド生成では使えません。 | 読み込み中など、ホストにプレイヤーディレクトリがない場合は `wrong_phase`。 |
-| `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。 |
+| `server_broadcast` | オンラインの全プレイヤー、または指定の権限を持つプレイヤー宛てのシステムメッセージをキューに入れます。既定ではコンソールにも送信します。region、global、server スコープで使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。`plugin_broadcast` の処理中はハンドラーが呼び出したサービス内でも `denied`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
+| `server_build` | サーバーのリリースチャンネル、バージョン、任意のビルド情報を取得します。 | |
 | `server_plugins` | 有効なプラグインを読み込み順に 1 行 1 組の `id version` で返します。ビルドメタデータは省きます。ワールド生成中は使えません。`messaging` が必要です。 | 1 MiB を超えると `budget_exceeded`。 |
 | `server_data_version` | ゲームが保存データの形式に付けている番号。バージョンごとに増え、26.4.1 では 5141 です。 | |
 | `server_data_packs` | サーバーが見つけたデータパックと、そのうち有効なもの。NBTです。`refresh`を指定すると先に探し直します。それができるのはサーバースコープだけです。 | ほかのスコープで`refresh`を指定すると`wrong_scope`、サーバーの準備ができていない間は`wrong_phase`。 |
+| `plugin_description` | `messaging` で宣言された API バージョン、表示名、依存関係を読みます。 | 無効な ID には `bad_argument`、プラグインが存在しないか無効な場合には `not_found` を返します。 |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
 | `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
 
@@ -88,6 +90,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` は互換性のあるプラグインが存在するときに読み込み順を決めます。一覧にあるプラグインがサービスを提供するとは限りません。バージョンの確認には `plugin_services` を使います。サービスを利用するときは `service_lookup` でハンドルを取得します。
+
+`PluginDescription.lookup` はスナップショットを返します。`reloadable` はマニフェストの設定です。依存先は不在、バージョン不一致、一致のいずれかです。一致してもサービスのハンドルは取得できません。変更後は説明を再度取得します。`on_load` の中では、プラグインにはまだ以前の自分の説明が見え、初回の読み込みでは何も見えません。今後のバージョンで依存関係の状態が増えることがあり、その場合は `DependencyState.Other` として届きます。
+
+`ServerBuild.read` に権限は不要です。`commit_time` はビルド元のコミットの日時、`base_time` は含まれる main の最新コミットの日時です。`pins_match` は宣言された API のメジャーバージョンと、指定があれば Minecraft のバージョンを照合します。権限と各呼び出しの対応状況は個別に確認してください。`channel` は `release`、`nightly`、`maintenance`、`custom`、`dev` のいずれかで、今後のバージョンで増えることがあります。ソースからビルドしたサーバーは `dev` で、タグ、コミット、日時はありません。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+依存関係は 128 件、バージョン比較は 512 回までです。調べるテキストと結果はそれぞれ 64 KiB が上限です。上限を超えると `budget_exceeded` を返します。`server_plugins` は引き続き使えます。
 
 ## ID とテキスト {#ids-and-text}
 
@@ -172,7 +193,31 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョン、グローバル、net のスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
+| `player_sound_with`、`world_sound_with` | 対応するサウンド呼び出しの末尾に `SoundOptions` を追加します。`RegionCtx`、`ServerCtx`、`LiveCtx` で使えます。 | フラグ、範囲、未使用フィールドの値が無効な場合は `bad_argument`。 |
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョン、グローバル、net のスコープでも使えます。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。6 を超える既定値は `bad_argument`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョン、グローバル、net のスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `network_servers` | このサーバーが属する[ネットワーク](../guide/network.md)のサーバーの NBT リスト。このサーバー自身も含みます。SDK の `servers(ctx)` で読めます。ネットワークに属さないサーバーでは空です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+
+## 位置を指定したサウンド {#positional-sounds}
+
+`RegionCtx` または `ServerCtx` で `calcite.sounds.SoundEvent` を使います。`play_to` はサーバー側で距離を判定せず、指定したプレイヤーだけに試聴用の音を送ります。`at` はそのプレイヤーのワールド内の位置です。`play_at` は `world` 内で音源から 24 ブロック未満の距離にいるプレイヤーに鐘の音を送ります。範囲は音を送る相手を決めます。クライアントは、パックが別の `attenuation_distance` を指定していなければ、`16 × max(1, volume)` ブロックかけて音を小さくします。そのため、この距離でも聞こえるように鐘の音量を 1.5 にしています。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+`SoundEvent.Named` と範囲を固定していないインラインサウンドの半径は `16 × max(1, volume)` ブロックです。プラグインが範囲を指定して登録した音には、その範囲を使います。`SoundEvent.Inline` を使うと、組み込みの音でも半径を固定できます。音量とピッチの既定値は 1 です。ゼロを含む `i64` のシードを指定すると、ワールドの乱数を消費せずにクライアントが同じバリエーションを選べます。省略するとサーバーが音ごとに乱数を一つ取得します。
+
+直接呼び出す場合は `SoundOptions.flags`（`u32`）に `SoundFlag` のビットを組み合わせます。`seed` を指定する場合は `1`、音をインラインで定義する場合は `2`、`range` をブロック単位で固定する場合は `4` を設定します。距離は有限で非負の `f32` です。`4` には `2` も必要です。未使用のフィールドとビットはゼロにします。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

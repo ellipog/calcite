@@ -362,10 +362,12 @@ These print their results, or write them where they're told. None is recorded in
 | [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
-| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 50 to 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`crafter_volley_bench.calx`](../src/rig/crafter_volley_bench.calx) | The slowest tick as 50 to 250 crafters on one signal throw what they make, and as many dispensers shoot arrows |
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
+| [`unload_scan_bench.calx`](../src/rig/unload_scan_bench.calx) | The slowest tick as 480 empty chunks unload while up to 2,000 furnaces cook elsewhere in the level |
 | [`entity_save_bench.calx`](../src/rig/entity_save_bench.calx) | Time for `save-all flush` with a crowded chunk and a digest of the entities read back from disk |
-| [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
+| [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel or, with `--chat`, intercepts chat |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
 | [`hopper_shulker_bench.calx`](../src/rig/hopper_shulker_bench.calx) | Server ticks as 64 hoppers pull from 64 double chests filled with plain stone stacks or full shulker boxes |
 | [`bone_meal_chests_bench.calx`](../src/rig/bone_meal_chests_bench.calx) | The slowest tick of one bone meal on grass, alone and beside 1,344 full chests, as they were placed and once loaded again |
@@ -382,7 +384,8 @@ These print their results, or write them where they're told. None is recorded in
 | [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
 | [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
-| [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players |
+| [`mob_pen_bench.calx`](../src/rig/mob_pen_bench.calx) | The tick with 100 to 300 cows, piglins, zombified piglins, villagers, axolotls or hoglins crowded in a small pen |
+| [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players, with empty or full inventories |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
 | [`packet_cache_bench.calx`](../src/rig/packet_cache_bench.calx) | Cached chunk packet hits when 20 players teleport into chunks holding 256 and 1,024 signs |
 | [`clone_bench.calx`](../src/rig/clone_bench.calx) | `/clone` of 4,096 and 16,384 block volumes with 0 and 100 wandering mobs loaded |

@@ -166,6 +166,7 @@ export const STORE_ES: StoreDict = {
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
+		broadcast_filter: 'Lee y filtra los anuncios de plugins y sus destinatarios',
 		pause_hold: 'Mantiene los ticks del servidor cuando no hay jugadores',
 		tcp_listen: 'Abre puertos de red propios, para una página web o para que se conecten otros programas',
 		world_files: 'Lee los archivos de todos los mundos, y con ellos el inventario, el cofre de ender y la posición de cada jugador',

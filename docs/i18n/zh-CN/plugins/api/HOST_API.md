@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下，插件会获得它申请的能力，但 `ore_settings` 和 `plugins/capabilities.toml` 中 `deny` 列出的能力除外。即使是受信任的插件，也必须由服主显式授予 `ore_settings`。对此能力，`deny` 优先于 `grant`。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，39 种能力中只有 9 种在申请后即授予，例如 `files`。另外 30 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 时，40 种能力中只有 9 种在申请后即授予，例如 `files`。另外 31 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]

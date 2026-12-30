@@ -36,6 +36,14 @@ Wie unter [Provider](providers.md) beschrieben, brauchst du für die Registrieru
 
 Mit der Bitmaske `stages:` wählst du die Phasen aus. Verwende `1 << stage` für jede [`WorldgenStage`](api/types.md#worldgenstage), 128 für die Spawnposition und 256 für die Struktursuche. `stages: 36` umfasst `terrain` und `features`. Lass `replace: true` weg, um die Chunk-Phasen mit einem Wrapper zu umschließen. Wenn du `stages:` angibst, verwendet `@override` für die Registrierung `worldgen_claim` anstelle von `provider_claim`. `worldgen_claim` meldet `bad_argument` bei einer leeren Maske, einem unbekannten Bit oder einem Ziel, das weder `*` noch eine ID mit Namensraum ist. Hat das Plugin für dieses Ziel bereits eine der Phasen registriert, erhältst du `conflict`, nach Abschluss des Ladevorgangs `wrong_phase`.
 
+**`complete` (1.132)**. Nur `--render-generator` und `--check-generator` mit einem Plugin bieten diese Stufe an. Auf einem Server ist sie nicht verfügbar. Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Ansprüche auf andere Chunk-Phasen in dieser Dimension, auch mit Platzhalter, und auf Feature-Typen führen zu `conflict`. Spawnposition (128) und Struktursuche (256) lassen sich daneben jeweils mit einem eigenen Anspruch registrieren.
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+Auf einem Live-Server schlägt dieser Anspruch mit `unsupported` fehl und das Plugin lädt nicht. Verwende ihn also in einem Plugin für die Werkzeuge. Für eine Vorschau des Plugins, das du veröffentlichst, registriere es von Hand wie unter [Wann er läuft](#when-it-runs): Beanspruche 512, wenn `has_feature(FEATURE_COMPLETE_WORLDGEN)` wahr ist, und sonst deine üblichen Phasen.
+
+Für ausgelassene Luftabschnitte `calcite.complete_chunk.biome_plane(columns)` mit 16 registrierten Biom-IDs in der Reihenfolge `4 * quart_z + quart_x` zurückgeben. Geschriebene Abschnitte haben 64 eigene IDs. Bei einem Fehler oder einer ungültigen Ebene werden alle Änderungen verworfen. Wiederholungen und die Reihenfolge dürfen das Ergebnis nicht ändern. Schreibe nie über Chunkgrenzen hinweg. Der ganze Chunk hat das Zeitbudget einer Phase, standardmäßig 500 ms.
+
 ## Wann der Server den Provider aufruft {#when-it-runs}
 
 Native Bibliotheken können Gelände erzeugen, egal ob du sie kompilierst oder der Server. Für eine vorkompilierte gilt dasselbe wie für jede andere: Mit `require-trusted-plugins=true` muss ihre ID in `trusted-plugins` stehen. Soll der Server sie aus dem Quellcode kompilieren, setze `compile-source-plugins=true` und trage die ID in `trusted-source-plugins` ein. Für WASM-Provider brauchst du keine dieser Einstellungen. Unter Calcite 1.0 und 1.1 kann eine vorkompilierte native Bibliothek kein Gelände erzeugen. Aufzeichnungen enthalten die übernommenen Geländedaten. Bei der Wiedergabe liest der Server diese Daten, ohne den Provider aufzurufen.
@@ -51,6 +59,41 @@ Auch Superflach- und Debug-Welten durchlaufen diese Phasen. Unter einem `terrain
 Die Bestimmung der Spawnposition und die Struktursuche kannst du derzeit nur ersetzen. Enthält die Maske eines Wrappers eine dieser Operationen, erhältst du `bad_argument`.
 
 Wenn du `structure_starts` ersetzt, gibst du über `invocation_output` eine NBT-Liste mit den Startdaten der Strukturen im Speicherformat der Welt zurück. Ist ein Eintrag ungültig, verwirft der Server das gesamte Ergebnis und gibt eine Warnung aus. Er greift nur auf ausdrückliche Anforderung auf Vanilla zurück. Bei der Wiedergabe verwendet er die aufgezeichnete Ausgabe, ohne den Provider aufzurufen. Beim erneuten Laden der Welt bleiben die gespeicherten Startdaten unverändert.
+
+Um vor dem Platzieren einzelne Starts zu entfernen, umschließe nur diesen Schritt mit `stages: 1`. Dieses Beispiel fragt die Starts der nächsten Ebene über `Prune.call_next` ab und behält alle Strukturen außer Minenschächten. Ein Start beschreibt die Planung für diesen Chunk. Er bestätigt nicht, dass bereits Blöcke platziert wurden.
+
+`/locate`, Entdeckerkarten, Enderaugen und Delfine ignorieren diesen Filter. Sie können auf einen Strukturstart verweisen, der nie generiert wird.
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` erwartet eigenständige NBT-Daten mit IDs samt Namensraum, den Koordinaten des aktuellen Chunks und einer nicht leeren Liste von Teilen. Jedes Teil braucht im Array `BB` sechs ganzzahlige Koordinaten in der richtigen Reihenfolge. Der Filter weist fehlerhafte und doppelte Einträge sowie mehr als 64 ineinander verschachtelte Container zurück. Sowohl für die kodierte Größe als auch für die NBT-Größenberechnung des Servers gilt eine Obergrenze von 2 MiB. Der Server prüft weiterhin Verweise auf Registereinträge und Vorlagen.
+
+Übersteigt die kodierte Größe oder die vom Server berechnete NBT-Größe 2 MiB, gibt das SDK `STATUS_BUDGET_EXCEEDED` zurück. Derselbe Status gilt bei mehr als 64 ineinander verschachtelten Containern. Das Beispiel überspringt dann die Filterung für den gesamten Chunk und gibt die Bytes der nächsten Schicht unverändert zurück. So bleiben alle Starts erhalten und die Generierung geht weiter. Bei anderen Fehlern schlägt der Anbieteraufruf weiterhin fehl.
+
+Mit `len` und `get` liest du die Struktur-ID, die Chunk-Koordinaten, die Anzahl der Verweise und die Teile mit ihren IDs und Grenzen inklusive beider Endpunkte aus. `retain` erhält die Reihenfolge und jedes Byte der beibehaltenen Starts, auch unbekannte Felder. Behältst du alles, bekommst du die ursprünglichen Bytes zurück. Entfernst du alles, bekommst du eine kodierte leere Liste. Bei einem leeren Bytepuffer würde das Ergebnis der nächsten Ebene gelten.
 
 Da mehrere Worker-Threads den Provider gleichzeitig aufrufen, darf er zwischen den Aufrufen keinen Zustand speichern. Alles, was du für einen Chunk brauchst, liefern die Phase, der Seed und die Abschnitte des Chunks selbst. Fehlgeschlagene Aufrufe und Laufzeitfehler zählen zum Fehlerlimit des Plugins. Der betroffene Chunk wird weder gesendet noch gespeichert, und der Server fordert ihn erneut an. Das gilt auch, wenn ein Wrapper einen fehlgeschlagenen Aufruf unter sich ignoriert.
 
@@ -146,7 +189,7 @@ Diese Funktionen stehen nur in einem `WorldgenCtx` zur Verfügung. Rufst du sie 
 | `worldgen_config()` | Die Konfiguration des Plugins für die gerade generierte Welt: die von der Welt behaltene oder die aus `worldgen_config_offer`. | Leer, wenn es keine gibt. |
 | `worldgen_section_read(section_y)` | Ein `ChunkSection` mit 4096 Blockzustands-IDs am jeweiligen Index `(y * 16 + z) * 16 + x`, 64 Biom-IDs und der Anzahl der Blöcke, die keine Luft sind. Der Abschnittsindex `section_y` ergibt sich aus der Y-Koordinate des Blocks geteilt durch 16. | `bad_argument` für einen Abschnitt außerhalb der Welt. |
 | `worldgen_section_write(section_y, section)` | Kein Rückgabewert. Der Host berechnet `non_air` neu. | `bad_argument` für einen Abschnitt außerhalb der Welt oder eine unbekannte Zustands- oder Biom-ID. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. `wrong_phase` in `initial_mobs`. |
-| `worldgen_heightmap_write(heightmap, heights)` | Kein Rückgabewert. | 256 Werte vom Typ `i32` im Little-Endian-Format für die jeweils erste freie Höhe, geordnet nach `z * 16 + x`. Beide Grenzen des Bereichs von `min_y` bis `min_y + height` sind eingeschlossen. `bad_argument` bei unbekannter Höhenkarte oder einer Höhe außerhalb dieses Bereichs. `bad_layout`, wenn `heights` nicht 1024 Byte lang ist. `wrong_phase` in `initial_mobs`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Kein Rückgabewert. | 256 Werte vom Typ `i32` im Little-Endian-Format für die jeweils erste freie Höhe, geordnet nach `z * 16 + x`. Beide Grenzen des Bereichs von `min_y` bis `min_y + height` sind eingeschlossen. `bad_argument` bei unbekannter Höhenkarte oder einer Höhe außerhalb dieses Bereichs. `bad_layout`, wenn `heights` nicht 1024 Byte lang ist. `wrong_phase` in `initial_mobs`, `complete`. |
 | `worldgen_add_entity(kind, at, nbt)` | Kein Rückgabewert. | Die Position muss im Chunk liegen. Die zusätzlichen NBT-Daten sind entweder leer oder bestehen aus einem unbenannten Compound ohne Passagiere. Der Host legt Typ und Position fest. `bad_argument`, wenn eine Koordinate nicht endlich ist oder die Grenzen der Welt überschreitet, nicht leere NBT-Daten kein einzelnes Compound sind oder die NBT-Daten `Passengers` enthalten; `out_of_region` außerhalb des Chunks oder über oder unter der Welt; `bad_handle` für ein Handle, das kein Entitätstyp ist; `bad_layout` bei fehlerhaften NBT-Daten. |
 | `worldgen_add_block_entity(pos, nbt)` | Kein Rückgabewert. | Ein unbenanntes Compound mit einer bekannten `id` für die Blockentität. Der Host verwendet die angegebene Position und übernimmt das Ergebnis nur, wenn dort im fertigen Gelände ein passender Block steht. `bad_layout` bei fehlerhaften NBT-Daten; `bad_argument`, wenn die NBT-Daten kein einzelnes Compound sind oder `id` fehlt, kein Identifier ist oder keine Blockentität benennt; `out_of_region` außerhalb des Chunks oder über oder unter der Welt; `wrong_phase` in `initial_mobs`. |
 | `worldgen_density(function, x, y, z)` | Die Dichte an einer Blockposition. | Löse die Funktion während der Phase in `REGISTRY_DENSITY_FUNCTION` mit `id_resolve` auf. Die Berechnung nutzt den Seed und die Datenpakete der Dimension, die gerade generiert wird. Sie verbraucht keine Zufallszahlen der Phase. `bad_handle` für ein Handle, das kein Eintrag im Dichte-Funktionsregister ist. `wrong_phase`, wenn die Phase keine Dichtequelle hat. `bad_argument`, wenn die Berechnung fehlschlägt. |

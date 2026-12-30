@@ -426,7 +426,7 @@ Die Tabelle nennt für jeden Provider das erforderliche Feature. Mit `has_featur
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Die älteren Speicheroperationen für ganze Chunks lassen sich nicht übernehmen. Stelle den Speicher einer Welt stattdessen mit `storage_claim` bereit. Für die Speicherdateien stehen `storage_file_read_at`, `storage_file_write_at` und `storage_file_size` zur Verfügung. Bei jedem Speicheraufruf liefert `storage_current_handle` das Speicher-Handle. Siehe [Chunk-Speicher](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | KI eines Mob-Typs mit einer Lese- und einer Änderungsphase sowie von Plugins hinzugefügte KI-Ziele. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wegsuche und Knotenkosten für Mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natürliches Spawnen und besondere Spawnmechanismen. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Natürliches Spawnen und besondere Spawnmechanismen. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Schaden, Rüstung, Verzauberungen, Rückstoß, Rundumschläge, Schilde und Schadensabklingzeit. Siehe [Kampf](#combat). |
 | `"physics"` | `providers` | 0 `move` | Bewegung der registrierten servergesteuerten Mobs vor der Kollisionsprüfung. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Verhalten eigener Blöcke und Vanilla-Blöcke. Siehe [Blockregeln](#block-rules). |
@@ -443,7 +443,9 @@ Die [Provider-Referenz](api/providers.md) beschreibt das Byteformat der Ein- und
 
 Derzeit weitergeleitet: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"recipes"`, `"spawning"`, `"trades"`, `"worldgen"`. Die Registrierung für einen anderen Provider ergibt `unsupported`. Ein Plugin mit einem entsprechenden `@override` wird daher nicht geladen. Für die aufgeführten Provider ruft der Host alle Operationen auf. Eine Registrierung für `"worldgen"` ohne `stages:` umfasst nur den Schritt `terrain`.
 
-Registriere `spawning` für eine Mob-Kategorie mit Namensraum wie `minecraft:monster`, um `natural` zu nutzen. Für `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` oder `minecraft:wandering_trader` verwendest du `special`. Beide Operationen liefern eine binäre NBT-Liste (leer zum Unterdrücken des Spawnens) oder das Byte `0` für Vanilla. Mit `provider_claim_ops` aktivierst du `caps` für eine Kategorie und überschreibst ihr globales, regionales oder lokales Limit. Registriere `minecraft:spawner` oder `minecraft:trial_spawner`, um einen fälligen Zyklus oder Versuch weiterzureichen, zu überspringen oder die SpawnData zu ersetzen. Spawnen aus Loren und während der Chunk-Generierung wird nicht weitergeleitet.
+Registriere `spawning` für eine Mob-Kategorie mit Namensraum wie `minecraft:monster`, um `natural` zu nutzen. Für `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` oder `minecraft:wandering_trader` verwendest du `special`. Beide Operationen liefern eine binäre NBT-Liste (leer zum Unterdrücken des Spawnens) oder das Byte `0` für Vanilla. Mit `provider_claim_ops` aktivierst du `caps` für eine Kategorie und überschreibst ihr globales, regionales oder lokales Limit. Registriere `minecraft:spawner` oder `minecraft:trial_spawner`, um einen fälligen Zyklus oder Versuch weiterzureichen, zu überspringen oder die SpawnData zu ersetzen. Die Chunk-Generierung bleibt davon ausgenommen.
+
+Registriere `minecraft:spawner_minecart` separat für `spawner_minecart` (Operation 6, API 1.126). Der Server fragt einmal vor den `SpawnCount` Versuchen eines fälligen Zyklus. Mit `cart` lassen sich selbst zwei Loren im selben Block während des Aufrufs unterscheiden. Das Handle gewährt keinen Zugriff auf die Entität. Speichere es nicht. `world` bezeichnet die Dimension und `pos` den Block, in dem sich die Lore befindet. Byte `0` übernimmt `spawn_data`, Byte `1` überspringt alle Versuche, ohne die Wartezeit zurückzusetzen. Ein neues SpawnData-Compound gilt nur für diesen Zyklus. Bei einer fehlerhaften Antwort, einem unbekannten Entitätstyp oder dem Spielertyp bleiben die ursprünglichen Daten in Kraft.
 
 Registriere `minecraft:raid` für `raid_wave`. Der Server ruft die Operation einmal auf, nachdem er den Block für die Welle gewählt hat und bevor er die Zusammensetzung auswürfelt. Beim Weiterreichen erhältst du die Vanilla-Markierung und keine ausgewürfelten Mobs. Beim Überspringen rückt der Überfall um eine Welle vor. Der übliche Countdown bleibt erhalten. Der Server prüft die vollständige Ersatzwelle einschließlich der automatisch hinzugefügten Reiter und Reittiere gegen die Vanilla-Höchstwerte für Typ, Schwierigkeitsgrad, Welle und Bonusstatus. Die Positionen bleiben innerhalb des gewählten Blocks auf Vanilla-Höhe. Der Host verwaltet weiterhin den Zustand des Überfalls, die Bossleiste, das Omen, die Hauptleute, die Zuordnung der Angreifer und den Wellenzähler.
 
@@ -487,6 +489,8 @@ In den folgenden Fällen entfällt die Abfrage.
 - Tabellen innerhalb anderer Tabellen. Registriere die äußere Tabelle.
 - Direkt eingebettete Tabellen und der im Tresor angezeigte Gegenstand.
 - Ziehungen und Tötungen durch eigene Aufrufe einer [Live-Instanz](live-instance.md).
+
+Mit [`loot_table_add`](registries.md#loot-tables) kannst du Tabellen Pools hinzufügen, auch den hier genannten.
 
 Die Registrierung von Vanilla-Tabellen unter `blocks/`, `chests/`, `barrels/`, `dispensers/` oder `pots/` ergibt `unsupported`. Ausnahmen sind die Tresorbelohnungen `minecraft:chests/trial_chambers/reward` und `minecraft:chests/trial_chambers/reward_ominous`. Der Server kann nicht erkennen, wo ein Datenpaket seine eigenen Tabellen auswertet. Eine solche Registrierung wird daher auch geladen, wenn der Server die Tabelle nie abfragt.
 
@@ -547,5 +551,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
+
+Hier zahlt der Kunde vier Smaragde für einen Kompass mit eigenem Namen und Verzauberungsschimmer.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Bei der Zahlung muss jede ausdrücklich gesetzte Komponente übereinstimmen, auch wenn ihr Wert dem Standardwert des Gegenstands entspricht. Mit `reset` nimmst du diese Komponente aus den Zahlungsbedingungen heraus. Mit `item.edit(ctx)` wandelst du die Zahlung oder das Ergebnis wieder in ein `ItemEdit` um. Bei einer Zahlung über der Stapelgrenze schlägt das fehl. Eine Zahlung darf keine Komponenten entfernen. Rufe nach `remove_data` auch `reset("custom_data")` auf. Die Umwandlung lehnt `calcite:inactive_enchantments` auf der obersten Ebene und zusätzliche gespeicherte Felder ab.
+
+`TradeCosts.new()` beginnt mit einer leeren Liste. `offer.costs()` übernimmt die Zahlungen eines Angebots. `add` hängt eine Zahlung an und `replace` ersetzt die Liste. `items()` liefert eine Kopie in derselben Reihenfolge. `remove(0)` entfernt die erste Zahlung und gibt sie zurück. `costs.offer(sell)` und `offer.with_costs(costs)` benötigen eine oder zwei Zahlungen.
+
+`offer.adjust_item(ctx, item)` kopiert einen gültigen Stapel und ändert nur die Anzahl. Dafür gelten die gespeicherten Konditionen des Angebots und die Obergrenze dieses Stapels. Vorrat und Kundendaten bleiben unverändert. Der Aufruf nutzt `trade_price` ab API 1.140.
+
+`offer.adjusted_buy(ctx)` liefert die erste Zahlung mit dem gespeicherten Auf- oder Abschlag. `offer.villager_buy(ctx, 10, some(0))` rechnet für einen Kunden mit Ruf 10 und Held des Dorfes I. Ohne Effekt entfällt das letzte Argument. Beide liefern eine Kopie unter Berücksichtigung von Nachfrage und Stapelgrenze. Die zweite Zahlung bleibt gleich. Sie prüfen keinen Vorrat und öffnen kein Menü. Beide rufen `trade_price` mit einem Angebot auf.
+
+Mit `offer.keep_special_price = true` bleibt `special_price` bei Kundenwechsel und Auffüllung erhalten. Ruf und Held des Dorfes bewirken dann weder Aufschläge noch Rabatte. Die Nachfrage kann den Preis weiterhin ändern. Mit einem Multiplikator von null entfällt auch das.
+
+Bevor du dich auf `keep_special_price` oder `trade_price` verlässt, prüfe, ob `ctx.abi_version()` mindestens `0x1008c` (API `1.140`) zurückgibt. Ältere Server akzeptieren eine `api_version` mit derselben Hauptversion. Sie verwerfen das Flag schon beim Ziehen des Angebots. Dadurch kann der nächste Kunde den Sonderpreis unbemerkt ändern. Auch Vanilla ignoriert das Flag.
+
+Für eine Preisabfrage in einer Region übergibst du den `i64`-Wert von `weighted()` direkt an `villager_buy`. Dieses Beispiel geht davon aus, dass der Kunde den Effekt „Held des Dorfes“ nicht hat. Gibt es keinen Dorfklatsch oder keinen Eintrag für den Kunden, ist der Ruf null. Lesefehler werden weitergegeben.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).

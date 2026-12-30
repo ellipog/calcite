@@ -492,6 +492,120 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 Retorna 0 se a operação for bem-sucedida.
 
+## entity_damage_with
+
+Enfileira um golpe com uma origem e dados do plugin. O servidor determina as regras do dano. O golpe vale mesmo que `direct` ou `attacker` já não exista, como uma bola de neve depois do próprio impacto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade que recebe o dano. |
+| `amount` | `f32` | Dano finito e não negativo antes da armadura. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Só aceita o sinalizador 512 para a posição. O atacante requer uma entidade direta. Nenhum dos dois pode ser um jogador ou animal com dono. |
+| `context` | `bytes` | Um composto NBT de rede de até 4096 bytes. O decodificador tem uma cota de 16384 bytes. Bytes vazios contam como um composto vazio. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## entity_weapon
+
+Lê a pilha de itens do ataque atual. Outros tipos de entidade retornam `bad_argument`. Uma visão restrita pode retornar `unsupported` ou `wrong_phase`. Respostas acima de 1 MiB retornam `budget_exceeded`. A chamada retorna `conflict` se outra thread estiver responsável pela entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Uma entidade desta região ou, com `whole_world`, qualquer entidade carregada. |
+
+Resultado: `bytes`. Um composto NBT sem nome com a string `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` ou `ice_ball`) e a pilha opcional `item`. `AttackWeapon.read` valida a pilha.
+
+## entities_in_box_filtered
+
+Lê as mesmas posições na mesma ordem de `entities_in_box`, mantendo apenas as entidades que passam por um filtro registrado. O filtro é aplicado aos próprios instantâneos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Os limites dos blocos, inclusive. |
+| `filter` | [`handle:filter`](README.md#handles) | Um filtro registrado por este plugin. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Instantâneos correspondentes, na ordem da consulta.
+
+## entity_active_item
+
+Lê o item em uso na última atualização. O callback precisa ter acesso à entidade local. Mudanças de slot pendentes não afetam a leitura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Fica vazio se nenhum item estiver em uso ou se não houver uma pilha utilizável. Caso contrário, contém `hand` (Int, 0 para a mão principal ou 1 para a secundária), `item` (Compound), `duration` e `remaining` (Int) e, às vezes, `block_delay` (Int, só para jogadores). Os tempos são ticks com sinal. `remaining` pode ser negativo.
+
+## entity_display_update
+
+Altera as configurações de uma entidade de exibição existente sem recarregar o conteúdo. A interpolação só reinicia quando o atraso inicial é informado explicitamente. Sem ele, mudar a transformação, a orientação, o brilho, os ajustes de sombra ou a duração da interpolação faz uma animação em andamento dar um salto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+| `nbt` | `bytes` | As configurações em um composto NBT. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## entity_display_delay
+
+Lê o atraso inicial registrado pela entidade de exibição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+
+Resultado: `i32`. O atraso em ticks, com sinal.
+
 ## entity_body
 
 O que uma entidade é agora e os dados salvos dela não dizem, inclusive um jogador, como um compound NBT: `number`, o ID que vai nos pacotes; `box`, a caixa de colisão em seis números decimais; `eyes`, a que altura ficam os olhos; `pose`; `vehicle` e `passengers`, por UUID; `flags`, uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` e `blocking`; `ticks`, há quanto tempo ela vive; e, quando houver, `target`, `killer`, `hand` e `using` do item em uso, e `last_damage`. O guia de entidades lista todas as chaves.

@@ -426,7 +426,7 @@ W tabeli znajdziesz funkcję wymaganą przez każdego dostawcę. Zanim z niej sk
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Starsze operacje zapisu i odczytu całych chunków, których nie można przejąć. Do obsługi przechowywania danych świata użyj `storage_claim`. Pliki magazynu obsługują `storage_file_read_at`, `storage_file_write_at` i `storage_file_size`. Funkcja `storage_current_handle` zwraca uchwyt magazynu przy każdym wywołaniu dotyczącym przechowywania danych. Zobacz [Przechowywanie chunków](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | Sztuczna inteligencja danego typu moba z fazą tylko do odczytu i fazą wprowadzania zmian oraz cele dodawane przez wtyczki. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wyznaczanie ścieżek i koszty węzłów dla mobów. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturalne i specjalne mechanizmy pojawiania się mobów. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturalne i specjalne mechanizmy pojawiania się mobów. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Obrażenia, zbroja, zaklęcia, odrzut, ataki zamaszyste, tarcze i okres niewrażliwości na obrażenia. Zobacz [Walka](#combat). |
 | `"physics"` | `providers` | 0 `move` | Ruch mobów objętych rejestracją i sterowanych przez serwer przed uwzględnieniem kolizji. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Zachowanie bloków dodanych przez wtyczki i bloków z wersji Vanilla. Zobacz [Reguły bloków](#block-rules). |
@@ -443,7 +443,9 @@ W [dokumentacji dostawców](api/providers.md) znajdziesz format bajtowy danych w
 
 Obecnie obsługiwane: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"recipes"`, `"spawning"`, `"trades"`, `"worldgen"`. Próba zarejestrowania innego dostawcy zwraca `unsupported`, więc wtyczka z odpowiadającym mu atrybutem `@override` się nie załaduje. Serwer wywołuje wszystkie operacje wymienionych dostawców. Rejestracja `"worldgen"` bez `stages:` obejmuje tylko etap `terrain`.
 
-Zarejestruj dostawcę `spawning` dla kategorii mobów z przestrzenią nazw, np. `minecraft:monster`, aby obsłużyć operację `natural`. W przypadku mechanizmów specjalnych wybierz `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` lub `minecraft:wandering_trader` i użyj `special`. Obie operacje zwracają binarną listę NBT (pustą, aby zablokować pojawienie się mobów) lub bajt `0` dla logiki Vanilla. Użyj `provider_claim_ops`, aby włączyć `caps` dla danej kategorii i zmienić jej limit globalny, regionalny lub lokalny. Zarejestruj się dla `minecraft:spawner` lub `minecraft:trial_spawner`, aby w bieżącym cyklu lub przy bieżącej próbie przekazać obsługę danych SpawnData dalej, pominąć je lub zastąpić. Dostawca nie obsługuje wagoników ani pojawiania się mobów podczas generowania chunków.
+Zarejestruj dostawcę `spawning` dla kategorii mobów z przestrzenią nazw, np. `minecraft:monster`, aby obsłużyć operację `natural`. W przypadku mechanizmów specjalnych wybierz `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` lub `minecraft:wandering_trader` i użyj `special`. Obie operacje zwracają binarną listę NBT (pustą, aby zablokować pojawienie się mobów) lub bajt `0` dla logiki Vanilla. Użyj `provider_claim_ops`, aby włączyć `caps` dla danej kategorii i zmienić jej limit globalny, regionalny lub lokalny. Zarejestruj się dla `minecraft:spawner` lub `minecraft:trial_spawner`, aby w bieżącym cyklu lub przy bieżącej próbie przekazać obsługę danych SpawnData dalej, pominąć je lub zastąpić. Dostawca nie obsługuje pojawiania się mobów podczas generowania chunków.
+
+Zarejestruj osobno `minecraft:spawner_minecart` dla operacji `spawner_minecart` (6, API 1.126). Serwer pyta raz przed rozpoczęciem prób określonych przez `SpawnCount` w danym cyklu. Użyj `cart`, aby podczas wywołania rozróżnić wagoniki, nawet gdy zajmują ten sam blok. Uchwyt nie daje dostępu do bytu. Nie zapisuj go. `world` wskazuje wymiar, a `pos` blok zajmowany przez wagonik. Zwróć bajt `0`, aby użyć `spawn_data`, bajt `1`, aby pominąć wszystkie próby bez ponownego ustawiania czasu oczekiwania, albo nowy tag złożony SpawnData na ten cykl. Jeśli odpowiedź jest błędna lub typ bytu jest nieznany albo wskazuje gracza, serwer używa pierwotnych danych.
 
 Zarejestruj się dla `minecraft:raid`, aby obsłużyć `raid_wave`. Serwer wywołuje tę operację raz, po wybraniu bloku, w którym pojawi się fala, a przed wylosowaniem jej składu. Przekazanie operacji dalej zwraca znacznik wersji Vanilla bez listy wylosowanych mobów. Pominięcie fali przesuwa licznik o jedną falę i zachowuje zwykłe odliczanie. Serwer sprawdza cały proponowany skład względem limitów wersji Vanilla dla każdego typu, poziomu trudności i numeru fali, z uwzględnieniem tego, czy jest to fala dodatkowa. Wlicza też jeźdźców, których standardowo dodaje i umieszcza na wierzchowcach. Pozycje pozostają w obrębie wybranego bloku na wysokości ustalonej przez grę. Host nadal zarządza stanem najazdu, paskiem bossa, efektem omenu i kapitanami, śledzi najeźdźców i zlicza fale.
 
@@ -487,6 +489,8 @@ W poniższych przypadkach serwer nie wywołuje dostawcy.
 - Tabela zagnieżdżona w innej tabeli. Zarejestruj się dla tabeli zewnętrznej.
 - Tabela zdefiniowana bezpośrednio w miejscu użycia i przedmiot wyświetlany przez skarbiec.
 - Łupy wylosowane przez [instancję live](live-instance.md) lub pochodzące z bytów, które zabiła w ramach własnych wywołań.
+
+Aby dodać pule do tabeli, także jednej z powyższych, użyj [`loot_table_add`](registries.md#loot-tables).
 
 Próba rejestracji dla tabeli z wersji Vanilla w `blocks/`, `chests/`, `barrels/`, `dispensers/` lub `pots/` zwraca `unsupported`. Wyjątkiem są nagrody ze skarbców `minecraft:chests/trial_chambers/reward` i `minecraft:chests/trial_chambers/reward_ominous`. Serwer nie wie, gdzie paczka danych korzysta z własnych tabel, więc rejestracja dla takiej tabeli powiedzie się, nawet jeśli serwer nigdy nie zapyta o nią dostawcy.
 
@@ -547,5 +551,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
+
+W tej ofercie klient płaci cztery szmaragdy za kompas z własną nazwą i połyskiem zaklęcia.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Przy zapłacie musi się zgadzać wartość każdego jawnie ustawionego składnika, nawet jeśli jest to domyślna wartość przedmiotu. Użyj `reset`, aby pominąć ten składnik w cenie. Użyj `item.edit(ctx)`, aby zamienić przedmiot użyty do zapłaty lub wynik z powrotem w `ItemEdit`. Nie uda się to dla kosztu, którego liczba przekracza limit stosu. Koszt nie może usuwać składników. Po `remove_data` wywołaj też `reset("custom_data")`. Konwersja odrzuca `calcite:inactive_enchantments` na najwyższym poziomie oraz dodatkowe pola zapisanych danych.
+
+`TradeCosts.new()` zaczyna od pustej listy. `offer.costs()` pobiera koszty z oferty. `add` dopisuje koszt na końcu, a `replace` zastępuje listę. `items()` zwraca kopię w tej samej kolejności. `remove(0)` usuwa pierwszy koszt i go zwraca. `costs.offer(sell)` i `offer.with_costs(costs)` wymagają jednego lub dwóch kosztów.
+
+`offer.adjust_item(ctx, item)` kopiuje prawidłowy stos i zmienia tylko liczbę przedmiotów zgodnie z zapisanymi warunkami oferty i limitem tego stosu. Zapasy i dane klienta pozostają bez zmian. Wywołuje `trade_price`, dostępne od API 1.140.
+
+`offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
+
+Ustaw `offer.keep_special_price = true`, aby zachować `special_price` przy zmianie klienta i uzupełnianiu zapasów. Reputacja i efekt Bohater wioski nie dadzą wtedy zniżek ani dopłat. Popyt nadal może zmienić cenę. Ustaw mnożnik na zero, aby go też pominąć.
+
+Zanim użyjesz `keep_special_price` lub `trade_price`, sprawdź, czy `ctx.abi_version()` zwraca co najmniej `0x1008c` (API `1.140`). Starsze serwery akceptują `api_version` z tym samym numerem wersji głównej. Odrzucają flagę już podczas losowania oferty, więc następny klient może zmienić cenę specjalną bez ostrzeżenia. Vanilla również ignoruje tę flagę.
+
+Aby obliczyć cenę w regionie, przekaż wartość `i64` z `weighted()` bezpośrednio do `villager_buy`. Ten przykład zakłada, że klient nie ma efektu Bohater wioski. Jeśli brakuje plotek lub wpisu dla klienta, reputacja wynosi zero. Błędy odczytu są przekazywane dalej.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).

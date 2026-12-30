@@ -96,6 +96,9 @@ pub const CLOCK_CELLS: usize = 6
 /// than three of the 15.6 ms steps Windows's scheduler takes, so a thread that waits a few of them
 /// to run again isn't at fault (CAL-1967).
 pub const BACKSTOP_MIN_NS: u64 = 50000000
+/// The default least wall time any call may take before it's over whatever its CPU time: one
+/// second, as translator frames had (CAL-1967).
+pub const CALL_WAIT_NS: u64 = 1000000000
 /// How many budgets of wall time a call may take before it's over whatever its CPU time.
 pub const BACKSTOP_BUDGETS: u64 = 4
 pub const NATIVE_ROUTED_WALL_MIN_NS: u64 = 250000000
@@ -121,25 +124,25 @@ pub fn clock_past(ns: u64) -> bool {
 }
 
 /// The wall time past which a call on a budget of `limit_ns` is over, however little of the
-/// thread's CPU it took: `BACKSTOP_BUDGETS` budgets, and no less than `BACKSTOP_MIN_NS`. It holds
-/// up a plugin that waits without working, on a sleep, a lock or I/O, which the CPU clock doesn't
-/// count (CAL-1967).
-pub fn backstop_ns(limit_ns: u64) -> u64 {
+/// thread's CPU it took: `BACKSTOP_BUDGETS` budgets, no less than `BACKSTOP_MIN_NS`, and no less
+/// than the wait allowance `wait_ns`. It holds up a plugin that waits without working, on a sleep,
+/// a lock or I/O, which the CPU clock doesn't count (CAL-1967).
+pub fn backstop_for(limit_ns: u64, wait_ns: u64) -> u64 {
     let budgets = if limit_ns > u64.MAX / BACKSTOP_BUDGETS { u64.MAX } else { limit_ns * BACKSTOP_BUDGETS }
-    return if budgets < BACKSTOP_MIN_NS { BACKSTOP_MIN_NS } else { budgets }
+    let base = if budgets < BACKSTOP_MIN_NS { BACKSTOP_MIN_NS } else { budgets }
+    return if base < wait_ns { wait_ns } else { base }
 }
 
-/// The least wall time a translator frame may take before it's over whatever its CPU time. Each
-/// frame over its budget disconnects a player, so one that only waited for a busy machine to run
-/// it gets more room than a tick's calls. A translator that hangs is still stopped.
-pub const FRAME_BACKSTOP_NS: u64 = 1000000000
-
-/// `backstop_ns` for a call on `budget`.
-fn backstop_of(budget: Budget, limit_ns: u64) -> u64 {
-    let ns = backstop_ns(limit_ns)
-    let frame = budget == Budget.Frame or budget == Budget.InboundFrame
-    return if frame and ns < FRAME_BACKSTOP_NS { FRAME_BACKSTOP_NS } else { ns }
+/// The wall time past which a call on a budget of `limit_ns` is over with the default wait
+/// allowance, `CALL_WAIT_NS`.
+pub fn backstop_ns(limit_ns: u64) -> u64 {
+    return backstop_for(limit_ns, CALL_WAIT_NS)
 }
+
+/// The default least wall time a translator frame may take before it's over whatever its CPU
+/// time. Each frame over its budget disconnects a player, so one that only waited for a busy
+/// machine to run it gets a whole second by default. A translator that hangs is still stopped.
+pub const FRAME_BACKSTOP_NS: u64 = CALL_WAIT_NS
 
 /// How long a plugin with `hold_tick` may take over a tick, in milliseconds, where the hang restart
 /// leaves room for it: as long as a load (CAL-2839).
@@ -2045,13 +2048,22 @@ impl Guard {
         return self.tick.spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
-    // The wall time a call given `limit_ns` on `budget` may take: `backstop_of`, or for the calls of a
-    // plugin that may hold the tick up, half as long again, as the hang restart comes on the same clock
-    // where the machine holds nothing back (CAL-2839). Its loads have a minute or more, so they do too. It's never
-    // less than `least_wall_ns`.
+    // The wall time a call given `limit_ns` on `budget` may take: `backstop_for` with the owner's
+    // wait allowance, or for the calls of a plugin that may hold the tick up, half as long again,
+    // as the hang restart comes on the same clock where the machine holds nothing back (CAL-2839).
+    // Its loads have a minute or more, so they do too. It's never less than `least_wall_ns`.
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        let holds = self.may_hold(budget) or (budget == Budget.Load and self.budgets.holds)
-        return (if holds { (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS) } else { backstop_of(budget, limit_ns) }).max(self.least_wall_ns)
+        if self.may_hold(budget) or (budget == Budget.Load and self.budgets.holds) { return (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS).max(self.least_wall_ns) }
+        let floor = if budget == Budget.Frame or budget == Budget.InboundFrame { FRAME_BACKSTOP_NS } else { 0 }
+        let wait = (u64.wrap(self.budgets.wait_ms.max(0)) * 1000000).max(floor)
+        return backstop_for(limit_ns, wait).max(self.least_wall_ns)
+    }
+
+    /// The wall time past which a call of this plugin that takes `limit_ns` of its budget is over,
+    /// with the plugin's wait allowance.
+    pub fn wait_backstop_ns(self, limit_ns: u64) -> u64 {
+        let wait = u64.wrap(self.budgets.wait_ms.max(0)) * 1000000
+        return backstop_for(limit_ns, wait)
     }
 
     // Whether a call on `budget` may hold the tick up. A plugin's frames, loads and world generation
@@ -3313,11 +3325,11 @@ fn translator_default_is_separate_from_tick_work() {
 fn a_stopped_call_names_the_limit_it_hit() {
     var g = Guard.new(String("stopped"), Budgets {}, 5, 60, native: false)!
     g.defer_report = true
-    // Held up for 62 ms while it used next to no CPU time.
+    // Held up for over a second while it used next to no CPU time.
     let start = g.begin_call(Budget.Packet)
-    let held = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 62000000, some(start), 7)
+    let held = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 1000000001, some(start), 7)
     let waited = held.fault!.message.copy()
-    assert(waited.starts_with("62.000000 ms on the wall clock / 50 ms, ") and waited.ends_with(" ms on the CPU"), "held up: {waited}")
+    assert(waited.starts_with("1000.000001 ms on the wall clock / 1000 ms, ") and waited.ends_with(" ms on the CPU"), "held up: {waited}")
     // With no start, all of its time counts as CPU time.
     let slow = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 11500000, none, 7)
     let worked = slow.fault!.message.copy()
@@ -3330,9 +3342,9 @@ fn a_stopped_call_names_the_limit_it_hit() {
     let report = g.take_report()!
     assert(epoch.fault!.message == worked and report.message == worked and report.panic!.message == worked, "stopped at an epoch: {epoch.fault!.message}")
     let began = g.begin_call(Budget.Packet)
-    let slept = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 62000000, some(began), epoch: true)
+    let slept = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 1000000001, some(began), epoch: true)
     let paused = slept.fault!.message.copy()
-    assert(paused.starts_with("62.000000 ms on the wall clock / 50 ms, ") and paused.ends_with(" ms on the CPU"), "held up at an epoch: {paused}")
+    assert(paused.starts_with("1000.000001 ms on the wall clock / 1000 ms, ") and paused.ends_with(" ms on the CPU"), "held up at an epoch: {paused}")
     // One stopped short of both, as a service is on what its caller has left, has its times all the same.
     let short = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 7000000, none, epoch: true)
     assert(short.fault!.message == "ran past its 10 ms budget: 7.000000 ms on the CPU, 7.000000 ms on the wall clock", "stopped short: {short.fault!.message}")
@@ -3388,10 +3400,14 @@ fn a_translator_frame_that_only_waited_is_no_fault() {
         let slow = g.settle(String("net"), budget, true, 20, some(0), none, 21000000)
         assert(slow.fault != none, "a frame that worked for 21 ms")
     }
-    // Other calls keep theirs, and a longer frame budget still gives four times itself.
+    // Other calls have the same wait allowance, and a longer frame budget still gives four times
+    // itself.
     let began = g.begin_call(Budget.Packet)
-    let packet = g.settle(String("net"), Budget.Packet, true, 10, some(0), none, 60000000, some(began))
-    assert(packet.fault != none and g.backstop_left_ns(Budget.Packet) == BACKSTOP_MIN_NS)
+    let packet = g.settle(String("net"), Budget.Packet, true, 10, some(0), none, 250000000, some(began))
+    assert(packet.fault == none and g.backstop_left_ns(Budget.Packet) == CALL_WAIT_NS)
+    let lasted = g.begin_call(Budget.Packet)
+    let packet_over = g.settle(String("net"), Budget.Packet, true, 10, some(0), none, CALL_WAIT_NS + 1000000, some(lasted))
+    assert(packet_over.fault != none, "a packet call that waited over a second")
     let long = Guard.new(String("long"), Budgets { frame_ms: some(300) }, 5, 60, native: false)!
     assert(long.backstop_left_ns(Budget.Frame) == 1200000000)
 }

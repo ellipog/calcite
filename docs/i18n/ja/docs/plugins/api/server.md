@@ -53,7 +53,7 @@ int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 ## server_broadcast
 
-すべてのオンラインプレイヤー、または指定権限を持つオンラインプレイヤーにシステムメッセージを送ります。同じティックのバリアで配信します。
+すべてのオンラインプレイヤー、または指定権限を持つオンラインプレイヤーにシステムメッセージを送ります。同じティックのバリアで配信します。`plugin_broadcast` の処理中は、ハンドラーが呼び出したサービス内も含めて `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,6 +245,52 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## network_servers
+
+このサーバーが属するネットワークのサーバー。このサーバー自身も含み、`network.toml` での順に並びます。ネットワークに属さないサーバーでは空です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 無名の NBT リストで、サーバーごとに 1 つのコンパウンドがあります。文字列 `id` と `name`、バイト `entry` と `here` を持ち、それぞれ新しいプレイヤーが入るサーバーとこのサーバーで 1 になります。
+
+## plugin_description
+
+有効なプラグインの説明を読み、現在有効なバージョンに対して依存関係を確認します。再読み込み中は新しい版が引き継ぐまで以前の説明が見えます。 無効な ID には `bad_argument`、プラグインが存在しないか無効な場合には `not_found` を返します。 依存関係は 128 件、バージョン比較は 512 回までです。調べるテキストと結果はそれぞれ 64 KiB が上限です。上限を超えると `budget_exceeded` を返します。`server_plugins` は引き続き使えます。プラグインは `on_load` の中で自分自身の新しい説明をまだ読めません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `plugin` | `str` | プラグインの正確な ID。 |
+
+結果: `bytes`. 名前のない NBT コンパウンド 1 個。文字列 `id`, `name`, `version`。long 値 2 個 `api_major`, `api_minor`。任意の文字列 `mc_version`。バイト型のフラグ `reloadable`。ID 順のコンパウンドのリスト `dependencies` (`id`, `soft`, `state`)。`state` (次のいずれか `absent`, `mismatch`, `matched`)。今後のバージョンで状態が増えることがあります。
+
+## server_build
+
+実行中のサーバーのゲーム、プロトコル、API のバージョンと、ビルド時に埋め込まれた公開リリース情報を読み取ります。ローカルビルドには情報がない場合があります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 名前のない NBT コンパウンド。文字列 `channel` と `game_version`、int の `protocol`、long の `api_major` と `api_minor`、省略可能な文字列 `tag`、`commit`、`commit_time`、`base_time`。`channel` は `release`、`nightly`、`maintenance`、`custom`、`dev` のいずれかで、今後のバージョンで増えることがあります。`tag` は `v1.1.0` のようなリリースタグ、`commit` は完全なコミットハッシュです。日時は `2026-12-25T03:27:28Z` のような UTC です。
 
 ## scoreboard_read
 

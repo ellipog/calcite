@@ -759,6 +759,148 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returns 1 for yes and 0 for no.
 
+## world_game_features
+
+Lists the game features enabled in a loaded world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
+## world_void_damage
+
+Reads the rule with any changes queued by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldVoid`](types.md#worldvoid). Void damage for living entities in one loaded world.
+
+## world_set_void_damage
+
+Queues the rule at the tick barrier until this world unloads. Rejects negative damage and nonfinite values with `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether to apply void damage. |
+| `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+
+Returns 0 on success.
+
+## world_sound_with
+
+Like `world_sound` with optional playback settings. A fixed range, or the one a plugin registered the sound with, replaces the volume-based radius. Only players strictly inside it are sent the sound, and the client still fades it out by its volume.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.
+
+## world_clock
+
+Read a running or paused clock in this world. Includes time changes queued by this call. An invalid key gives `bad_argument` and an unknown key gives `not_found`. `paused` is the clock's own pause and stays false while `/tick freeze` holds the clocks. A world that's gone gives `stale_handle` and one still opening gives `pending`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `name` | `str` | A `world_clock` key or the empty string for the default. |
+
+Result: `bytes`. An NBT compound with `name` (string), `ticks` (long), `fraction` and configured `rate` (floats), and the byte flags `paused`, `advance_time`, `is_default` and `own_clocks`. Empty when the world has no default and none was named.
+
+## terrain_request_batch
+
+Requests temporary loading tickets for all the chunks or none. Loading can generate terrain. Subscribe to `terrain_result` first. Shares the ticket limit of the whole server with `terrain_request`. A ready chunk stays loaded until the result is delivered. A reload of the plugin drops the result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
+| `flags` | `u32` | 0. Other bits return `bad_argument`. |
+
+Result: `i64`. A positive number for this request, which its `terrain_result` repeats.
+
+## region_owns_chunks
+
+Check the current call’s ownership of a rectangle of chunks, including both corners. The bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks. This neither loads chunks nor reserves them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `min_x` | `i32` | Lowest chunk X. |
+| `min_z` | `i32` | Lowest chunk Z. |
+| `max_x` | `i32` | Highest chunk X. |
+| `max_z` | `i32` | Highest chunk Z. |
+
+Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.
+
 ## world_look
 
 Reads one part of a loaded world, with what this call and those before it did to it counted in. `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0 without one, `paused` where it stands still, `rate`, how fast it runs, `game_time`, `fixed` where the day stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, `weather`, which is 1 where it can rain, and `made` and `without` as `world_open` was given them, or 0. `spawning` has `monsters` and `animals`, 1 where they spawn by themselves, and `limits` and `every`, how many there can be for each player and every how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health` together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number, `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was given none. `spawn` also says with `first` whether players come to this world first. `generator` has `stem`, the world's `type` and `generator` as a dimension in a data pack has them, `seed`, `structures`, and `server`, 1 for a world the server makes by itself. `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part.

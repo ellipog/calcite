@@ -61,6 +61,8 @@ Pluginen begär behörigheten `commands` i `plugin.toml`, som beviljas på begä
 - En valfri `src: Source` därefter anger vem som körde den: `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` ger spelaren, om en spelare körde den.
 - Resten är kommandots argument, i ordning. Ett argument vars typ är valfri (`Player?`) eller som har ett standardvärde får utelämnas, och varje argument efter det måste också vara valfritt.
 - `requires: "node"` namnger behörighetsnoden som den kräver, och `aliases: "a, b"` registrerar samma kommando under andra namn.
+- Ett namn eller alias kan bestå av upp till åtta ord. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registrerar tre sökvägar med samma funktion, argument, förslag och behörighet. `/help trip show` visar bara texten om avsändaren får köra kommandot.
+- `@command` kontrollerar hjälptexten när pluginen byggs. Värden kontrollerar den när kommandot registreras.
 
 Funktionen returnerar ingenting eller en `Text`, som avsändaren ser som svaret. Den misslyckas med en `Text`, som avsändaren ser i rött. Ett misslyckat värdanrop inuti den, vidareskickat med `try`, visas som "the server refused it" med statusens namn.
 
@@ -98,12 +100,13 @@ En typ som pluginen själv har implementerar `Argument`: `READS` (`"word"`, `"ph
 | `reply(ctx, text, failure)` | Skickar `text` till avsändaren, i rött när `failure` är true. |
 | `suggest(ctx, options)` | Besvarar en kompletteringsbegäran. De första 1000 alternativen skickas och ersätter hela argumentet. För att komplettera ett senare ord i ett `greedy`-argument sätter du resultatet till ett compound med `options` och `from`, antalet UTF-16-enheter före det ordet. Ett alternativ där kan självt vara ett compound med sin `text`, ett `tooltip`, som är en textkomponent, och ett `number` som det sorteras efter. |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger specen som `command_register` tar; `replace` är valfri och tar, när den är true, `/<name>` från vanilla, som nyckeln nedan. `arg_spec` bygger varje argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Bygger specen som `command_register` tar; `replace` är valfri och tar, när den är true, `/<name>` från vanilla, som nyckeln nedan. `arg_spec` bygger varje argument. |
 
 `arg_`-hjälpfunktionerna returnerar `none` för ett argument som inte angavs, och misslyckas med en `Text` för ett som inte går att läsa som typen.
 
 ### Specen {#the-spec}
 
-En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord eller ett tal med gränser. Den är ett NBT-compound:
+Använd en sammansatt NBT-tagg för mer exakta argumentregler, till exempel gränser för tal.
 
 | Nyckel | Innehåller |
 | --- | --- |
@@ -118,6 +121,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `alias` | En bool: namnet är bara ett annat namn på ett kommando. Heter ett annat plugins kommando så får det `/<name>`, oavsett vilket som kommer först. |
 | `qualified_only` | En bool: kommandot är bara `/<plugin>:<name>`. `/<name>` stannar hos det andra som heter så, eller är ett okänt kommando. Med `replace` är vanilla-kommandot med det namnet bara `/minecraft:<name>`. |
 | `namespace` | En av pluginens [datamappar](data-and-config.md) med små bokstäver, till exempel `shop`: kommandot är då `/shop:<name>` i stället för `/<plugin>:<name>`. Kommandon med samma `path` och olika `namespace` är olika kommandon, och det första får det korta namnet. Kräver behörigheten `data_folder`. Med `whole_world` kan det också vara vilket annat ord som helst, men inte `minecraft`, `calcite` eller ett annat plugins ID eller mapp. |
+| `help` | Valfri oformaterad text för `/help` på upp till åtta rader och 2048 byte i UTF-8. Av styrtecknen i C0 och C1 är bara radmatningen LF tillåten. Tabbar, DEL och paragraftecknet (`U+00A7`) som inleder färgkoder är förbjudna. |
 
 Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
 

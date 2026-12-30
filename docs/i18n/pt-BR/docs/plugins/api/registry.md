@@ -104,6 +104,45 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 Resultado: `bytes`. Quantidade de tipos e seus IDs de registro em VarInt, seguidos da quantidade de receitas em VarInt. Cada receita contém seu identificador, o ID do serializador em VarInt e o corpo do codec de rede vanilla.
 
+## data_pack_file
+
+Adiciona um arquivo ao data pack deste plugin, `plugin/<id>`, como se o plugin o trouxesse. Use para arquivos que dependem da configuração do plugin. Ele vence um arquivo que o plugin traga no mesmo caminho, e uma segunda chamada para um caminho substitui a primeira. Os arquivos valem só para esta inicialização, então adicione-os toda vez que o plugin carregar. Só para um plugin que roda de forma nativa, como o `data/` de um pacote. Um plugin WASM recebe `unsupported`. Com `require-trusted-plugins=true` eles são deixados de fora, a menos que o plugin seja confiável. Um plugin que adiciona arquivos não pode ser recarregado com o servidor no ar. `data_pack_put` cria um segundo datapack, e plugins WASM também podem usá-lo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, somente durante o carregamento | `registries` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | O caminho do arquivo no pacote, `data/<namespace>/` e mais, como `data/kettle/recipe/infusion.json`, com até 200 bytes. Cada parte tem só letras minúsculas, dígitos, `_`, `-` e `.`, no máximo 100, não começa nem termina com `.` e não é um nome que o Windows abre como dispositivo, como `con`. Qualquer outra coisa retorna `bad_argument`, assim como um arquivo onde outro adicionado precisa de uma pasta. |
+| `contents` | `bytes` | Os bytes do arquivo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## loot_table_add
+
+Adiciona grupos a uma tabela de saque durante o carregamento. Eles são sorteados depois dos da tabela, na ordem de carregamento dos plugins, e adicionados de novo sempre que os pacotes de dados carregam. Nenhum código do plugin roda quando a tabela é sorteada. O servidor registra uma adição que não consegue usar e carrega a tabela sem ela. Por padrão, as alterações exigem reiniciar o servidor. Com `plugin-reload-registry-policy=reconfigure`, uma recarga substitui toda a lista deste plugin e as tabelas mudam no próximo `/reload`. O limite é de 256 adições por plugin e 1024 no total.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `table` | `str` | O ID da tabela, como `minecraft:chests/simple_dungeon` ou `minecraft:blocks/stone`, com até 256 bytes. |
+| `definition` | `str` | JSON de pacote de dados com até 8192 bytes: um objeto que contém só `pools`, uma lista não vazia de grupos de saque. |
+| `flags` | `u32` | Flags de `LootAdd`. Com 0, uma tabela que vem de um dos pacotes de dados do mundo não é alterada, e com `data_packs` os grupos são adicionados ali também. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## advancement_list
 
 Todos os progressos que existem, inclusive os que só dão receitas.
@@ -332,16 +371,16 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 Retorna 0 se a operação for bem-sucedida.
 
-## data_pack_file
+## data_pack_put
 
-Coloca um arquivo em um datapack do próprio plugin, que é carregado depois dos datapacks do mundo e da pasta `data` do plugin. Ele pode adicionar entradas a qualquer registro e tag de qualquer namespace, e mudar o que o jogo tem. O datapack é criado de novo a cada vez que o plugin é carregado, então dê todos os arquivos a cada vez. Com o servidor em execução, o plugin só pode ser recarregado se der os mesmos arquivos. Retorna `bad_argument` se o caminho ou o JSON estiver errado, com o motivo em `last_error`. Retorna `denied` sem a capacidade `console` para o que pode executar comandos: `function`, `structure`, `worldgen`, `trial_spawner` e as tags de funções. Se o datapack não puder ser lido quando o servidor iniciar, o servidor desativa o plugin e inicia sem ele.
+Coloca um arquivo em um segundo datapack do plugin, `plugin/<id>/made`, que é carregado depois dos datapacks do mundo e da pasta `data` do plugin. Plugins nativos e WASM podem usá-lo, ao contrário de `data_pack_file`, que adiciona arquivos ao datapack que o plugin traz. O datapack pode adicionar entradas a qualquer registro e tag de qualquer namespace, e mudar o que o jogo tem. O datapack é criado de novo a cada vez que o plugin é carregado, então dê todos os arquivos a cada vez. Com o servidor em execução, o plugin só pode ser recarregado se der os mesmos arquivos. Retorna `bad_argument` se o caminho ou o JSON estiver errado, com o motivo em `last_error`. Retorna `denied` sem a capacidade `console` para o que pode executar comandos: `function`, `structure`, `worldgen`, `trial_spawner` e as tags de funções. Se o datapack não puder ser lido quando o servidor iniciar, o servidor desativa o plugin e inicia sem ele.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 1703 | 1.900 | global, somente durante o carregamento | `registries` | `core` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 ```
 
 | Parâmetro | Tipo | Descrição |

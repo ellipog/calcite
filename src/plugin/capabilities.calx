@@ -14,6 +14,7 @@
 /// grant = ["console"]
 /// deny = ["files"]
 /// tick-budget-ms = 20
+/// wait-ms = 250
 /// worldgen-budget-ms = 1000
 /// load-budget-ms = 20000
 /// heap-mb = 512
@@ -35,7 +36,7 @@
 /// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
 /// in strict mode it's also granted every capability it asks for except `session_op`,
 /// `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mine_as_player`, `protect_mining`,
-/// `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings` and `pause_hold`.
+/// `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings` and `pause_hold`.
 module plugin.capabilities
 
 import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, CAP_SERVER_LOG, CAP_TCP_LISTEN, CAP_WORLD_FILES, PluginLimits}
@@ -49,12 +50,12 @@ import std.toml.{Toml}
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
 /// Each capability's name, at its bit but for the last ones, whose bits are in `FAR_BITS`.
-pub const CAPABILITY_NAMES: [str; 39] = [
+pub const CAPABILITY_NAMES: [str; 40] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
     "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "whole_world", "data_folder",
-    "hold_tick", "live", "web", "reserved_loot", "ore_settings", "pause_hold", "tcp_listen", "world_files", "server_log",
+    "hold_tick", "live", "web", "reserved_loot", "ore_settings", "pause_hold", "broadcast_filter", "tcp_listen", "world_files", "server_log",
 ]
 
 // The bits of the last names, at the far end so that what comes in between has room. A plugin that was built
@@ -63,6 +64,12 @@ const FAR_BITS: [u32; 3] = [CAP_TCP_LISTEN, CAP_WORLD_FILES, CAP_SERVER_LOG]
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
 pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
+/// The default least wall time a call may take before it's over whatever its CPU time.
+pub const DEFAULT_CALL_WAIT_MS: i32 = 1000
+/// The least `plugin-call-wait-ms` or `wait-ms` can be set to.
+pub const LEAST_CALL_WAIT_MS: i64 = 50
+/// The most `plugin-call-wait-ms` or `wait-ms` can be set to.
+pub const MOST_CALL_WAIT_MS: i64 = 10000
 /// One translator frame may have to convert an entire registry or chunk before it can return.
 pub const DEFAULT_FRAME_BUDGET_MS: i32 = 20
 /// The most `tick-budget-ms` grants, so the most a call on the tick is ever given.
@@ -138,6 +145,8 @@ pub fn capability_names(set: u64) -> List<String> {
 pub struct Budgets {
     /// Milliseconds a tick's call may take.
     pub tick_ms: i32 = DEFAULT_TICK_BUDGET_MS
+    /// The least milliseconds a call may take on the wall clock, including one that only waited.
+    pub wait_ms: i32 = DEFAULT_CALL_WAIT_MS
     /// Explicit per-frame limit, or the prior per-plugin tick setting for older policies.
     pub frame_ms: i32? = none
     /// Milliseconds a worldgen chunk stage's call may take.
@@ -153,7 +162,7 @@ pub struct Budgets {
     /// under the hang restart.
     pub hold_ms: i32 = 0
     /// With `holds`, how many milliseconds of a tick it may wait for the web, a database or another server.
-    pub wait_ms: i32 = 0
+    pub hold_wait_ms: i32 = 0
     /// Milliseconds each call of its live instance may take, which fit under the hang restart too,
     /// or its tick budget where the operator gave it more by name (CAL-2676).
     pub live_ms: i32 = 5000
@@ -180,6 +189,7 @@ pub struct Grant {
     pub deny: List<String> = List<String>()
     pub tick_ms: i32? = none
     pub frame_ms: i32? = none
+    pub wait_ms: i32? = none
     pub worldgen_ms: i32? = none
     pub load_ms: i32? = none
     pub heap_mb: i32? = none
@@ -312,6 +322,8 @@ impl Policy {
                     g.tick_ms = some(try positive(v, id.copy(), key.copy(), MOST_TICK_BUDGET_MS))
                 } else if key == "frame-budget-ms" {
                     g.frame_ms = some(try positive(v, id.copy(), key.copy(), MOST_TICK_BUDGET_MS))
+                } else if key == "wait-ms" {
+                    g.wait_ms = some(try whole(v, id.copy(), key.copy(), LEAST_CALL_WAIT_MS, MOST_CALL_WAIT_MS))
                 } else if key == "worldgen-budget-ms" {
                     g.worldgen_ms = some(try positive(v, id.copy(), key.copy(), 600000))
                 } else if key == "load-budget-ms" {
@@ -321,7 +333,7 @@ impl Policy {
                 } else if key == "fault-limit" {
                     g.faults = some(try whole(v, id.copy(), key.copy(), 0, i64(MOST_FAULT_LIMIT)))
                 } else {
-                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, listen, certificates, mining-origin-radius, tick-budget-ms, frame-budget-ms, worldgen-budget-ms, load-budget-ms, heap-mb and fault-limit"
+                    fail "[plugins.{id}]: there's no `{key}`; there's grant, deny, listen, certificates, mining-origin-radius, tick-budget-ms, frame-budget-ms, wait-ms, worldgen-budget-ms, load-budget-ms, heap-mb and fault-limit"
                 }
             }
             p.grants.push((id.copy(), g))
@@ -375,7 +387,7 @@ impl Policy {
                 continue
             }
             let mask = 1u64 << u64(bit)
-            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "tcp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot" or name == "ore_settings" or name == "pause_hold"
+            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "tcp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot" or name == "ore_settings" or name == "pause_hold" or name == "broadcast_filter"
             let strict_allowed = if explicit_only {
                 g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
             } else {
@@ -413,6 +425,7 @@ impl Policy {
                 b.frame_ms = some(ms)
             }
             if let ms = g.frame_ms { b.frame_ms = some(ms) }
+            b.wait_ms = g.wait_ms ?? b.wait_ms
             b.worldgen_ms = g.worldgen_ms ?? b.worldgen_ms
             b.load_ms = g.load_ms ?? b.load_ms
             b.heap_mb = g.heap_mb ?? b.heap_mb
@@ -439,8 +452,8 @@ impl Policy {
         b.holds = true
         b.hold_ms = hold_ms
         b.frame_ms = some(b.frame_limit_ms())
-        b.wait_ms = if named { b.tick_ms } else { hold_ms.max(b.tick_ms) }
-        if not named { b.tick_ms = b.wait_ms.max(paper_ms) }
+        b.hold_wait_ms = if named { b.tick_ms } else { hold_ms.max(b.tick_ms) }
+        if not named { b.tick_ms = b.hold_wait_ms.max(paper_ms) }
         let more = if paper_ms == 0 { 0 } else { i32.wrap(plugins.max(1).min(100) - 1) }
         if not sized { b.heap_mb = (HOLD_HEAP_MB + more * MORE_HEAP_MB).min(MOST_HOLD_HEAP_MB) }
         if not timed { b.load_ms = HOLD_LOAD_MS * i32.wrap(plugins.max(1).min(usize.wrap(HOLD_LOADS_MS / HOLD_LOAD_MS))) }

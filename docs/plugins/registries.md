@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Calls
 
-These calls work only in the global instance while the plugin loads. `recipe_register` has a [section of its own](#recipes).
+These calls work only in the global instance while the plugin loads. `recipe_register` and `loot_table_add` have sections of their own: [recipes](#recipes) and [loot tables](#loot-tables).
 
 | Call | Does | Fails with |
 | --- | --- | --- |
@@ -99,6 +99,24 @@ import calcite.registry_sets.{RegistrySet}
 fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
     let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
     return try logs.contains(ctx, block)
+}
+```
+
+In a native live instance, `set.snapshot(ctx)` expands a tag in pack order or checks an explicit list in insertion order. The resulting `RegistrySnapshot` keeps each name once. An empty tag succeeds, a missing tag gives `not_found`, and loot tables and dimensions give `unsupported`. A tag snapshot skips retired items and keeps the remaining entries in order. For explicit lists, `set.explicit_snapshot(ctx)` works in any scope, including WebAssembly.
+
+Use `len()` to count the names, iterate over `names()` or test a saved name with `contains_name`. Use `contains(ctx, entry)` to check a current handle and `entries(ctx)` to resolve every name again. If one fails, you get no partial list. A snapshot stored in the live instance keeps its names across `/reload`. Take a new snapshot of the original set to see changes. `/plugin reload` replaces the live instance and discards its snapshots.
+
+`intersection` and `difference` keep the left side's order. `union` appends new names in the order they appear on the right. Mixing registries gives `bad_argument`, even for empty snapshots.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
 }
 ```
 
@@ -139,6 +157,10 @@ A `radius` of 16 is enough for every listener in the game. A sculk sensor hears 
 
 Earlier API versions and definitions without `notification` keep a name only. Reading its settings returns `unsupported` and sending it returns `not_found`.
 
+## Effects and potions
+
+Use `calcite.status_effects` in any scope. `EffectType.read(ctx, speed, 1)` (`effect_info`) gives the color and category of Speed II. Its `modifiers` list tells you how much it changes movement speed. `potion_effects(ctx, potion, 0.5f32)` returns a `List<ItemEffect>` with durations halved and rounded down to at least one tick. Read a dose’s definition at its own strength with `effect(ctx, dose)`. These calls use registry handles. They do not apply effects or include a bottle’s custom doses.
+
 ## Tag files
 
 Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
 
+## Dialog lists
+
+Use `calcite.dialog_lists` to write a data pack menu. Save the returned JSON at `data/garden/dialog/guide.json` and define the tag at `data/garden/tags/dialog/trails.json`. For a prompt whose answer goes back to your plugin, see [virtual dialogs](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` takes the whole list's tag ID without `#`. `Dialogs.Entries` keeps the order and repeats of named and inline dialogs. `DialogList.read` accepts an empty list or a single destination too. `json` writes a single destination on its own. Omitted namespaces on names and tags become `minecraft`.
+
+`columns` defaults to 2 and must be positive. `button_width` defaults to 150 and ranges from 1 to 1024. To use `after_action` set to `none`, set `pause` to false. `DialogList.live` reads the selected pack file by ID. The server resolves IDs and tags and checks rich text, actions, body elements and inputs when it loads the packs.
+
+`/reload` rereads tags and keeps the dialog definitions loaded at startup. After you edit a dialog file, `DialogList.live` can read the new version while players still receive the old one until the server restarts.
+
+To show a list with [`dialog_show`](virtual-objects.md#pause-screen-dialogs) or open it from the Esc screen, turn its JSON into NBT with `to_bytes(parse_snbt("{json}")!)`. `to_bytes` is in `calcite.kit` and `parse_snbt` in `std.nbt`. Both calls accept up to 64 levels of nesting. A data pack file can have more.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`; `modifiers`, a list of what it changes while it lasts, each with `attribute`, one of vanilla's and in the list once, `amount`, how much for each level, and `operation`, `add_value` (default), `add_multiplied_base` or `add_multiplied_total`. Anything else it does is up to the plugin. Players and mobs keep it when they're saved, and `/effect` gives it by its ID. A client is only told of it where a remapping gives it. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
@@ -251,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Try `/enchant @s runes:edge 2` with a sword in hand. `level_on` reads active levels, `stored_in` reads stored levels and `book` makes an enchanted book. `Levels.of` chooses the right component for an `ItemEdit`. With `Levels.set`, zero removes a level and 1 to 255 sets it directly, bypassing ordinary limits and conflicts. Use `Levels.put` before building the stack.
+
+After loading, use `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) from `calcite.enchantments` to check the item type. Add `primary: true` to test the primary item rule. Level-based selection skips this check for a plain book (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) checks both exclusions and treats the same enchantment as a conflict. Use `levels.conflicts(ctx, id)` for active or stored levels. A missing name is an error even if another entry already conflicts.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) returns a detached `List` of (full enchantment ID, level) pairs in pick order for cost 20 and seed 42. It uses the stack’s `enchantable` value and `minecraft:in_enchanting_table`. Pass `tag: ""` for all enchantments. A missing tag is an error. The list is empty if nothing qualifies. For a plain book, the picks are candidates for stored levels. Check existing levels separately before merging. The preview leaves the item, inventory, experience and player seed alone. The preview stops before the enchanting table’s final steps. For a plain book with more than one pick, the table removes one at random. It draws a clue if any picks remain.
 
 Vanilla clients receive the entry at configuration. Add its ID to `#minecraft:in_enchanting_table` in a data pack to offer it at the table. Keep the ID stable across restarts. A duplicate ID in a pack stops loading, and a reload cannot remove an enchantment.
 
@@ -504,6 +562,26 @@ The live calls read the file from the highest-priority selected pack and return 
 
 On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline entries, as do `set_banner_layers` and `banner_layers`. Inline trim descriptions use `Tag`. Use `TrimMaterialRef.set` for a smithing ingredient. `set_painting` and `set_pottery_pattern` take registry keys. Call `build` to check the references.
 
+### Placed banners and decorated pots
+
+Read loaded blocks in your region or use `whole_world` on the server. Read before queuing changes to the same block. `PlacedBanner.read` gets the base dye from the block state and keeps the styled name and ordered layers. `DecoratedPot.read` takes a snapshot without opening the pot. Both accept saved data through `decode(ctx, state, bytes)`.
+
+The pot's `back`, `left`, `right` and `front` follow its facing. Each side is an optional `ItemEdit` template. An absent side stays distinct from a brick. `pot_decorations(ctx, item)` reads the same sides on an item. Decorations retain inactive enchantments. Both the side templates and the stack inside the pot keep saved counts from 1 to 99 even when the current stack limit is lower. Check each stack with `build(ctx)` before writing.
+
+`PotContents.Empty`, `PotContents.Item` and `PotContents.Loot` distinguish an empty pot, a stored stack and a pending loot table with its seed. The reader rounds a numeric `LootTableSeed` down and uses 0 if it is missing. It ignores the seed when there is no `LootTable`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Recipes
 
 `recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
@@ -567,11 +645,84 @@ Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one sha
 
 With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
 
+`calcite.recipes` offers four optional helpers. Each has a `.json()` method that returns `Json`. Call `.register(ctx)` during load to pass the recipe to `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` takes a `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` or `Campfire`). Set `ticks` to 1–32767 and `experience` to 0–32767. Campfires require zero experience.
+
+Use `CraftingRecipe` with `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` or `Transmute(input, material, count)`. In shaped and shapeless recipes, `GridIngredient` can match an item tag or check components.
+
+Use `StonecuttingRecipe` for the stonecutter. `SmithingRecipe` takes `SmithingResult.Transform(RecipeResult)` or `SmithingResult.Trim(pattern)`. Trims require all three input sets, `template`, `base` and `addition`. For stations and transmuting, supply nonempty lists of ordinary Minecraft item names. Tags aren’t accepted there.
+
+`RecipeResult` holds `item`, `count` and optional `components` built from `IngredientPart` values. The server still checks registry entries, ownership, stack limits, patterns and recipe size. In `Transmute`, `count` is the number of material slots, 1 to 8. Its result needs a count of 1 and no components, and the input, material and result can’t share an item. `SmithingResult.Transform` also needs a count of 1. A list can’t name the same item twice.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
+
+## Loot tables
+
+`loot_table_add(table, definition, flags)` adds pools to a loot table while the plugin loads. The table can be vanilla's, a data pack's or the plugin's own. It needs `registries` and API 1.157.
+
+`definition` is JSON text with only `pools`, written as in a data pack's table. The pools roll after the table's own, in plugin load order. The server adds them when it loads the data packs, at start and at each `/reload`, so no plugin code runs when the table rolls.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+With `flags` 0, a table supplied by one of the world's data packs stays as that pack has it. Pass `LOOT_ADD_DATA_PACKS` to add the pools there too.
+
+The server leaves out an addition it can't use and logs why, with the plugin's name: the table doesn't exist, the pools don't read or nest so deep that the table would pass 512 levels, or they name something that isn't there. If a plugin's pools would stop the data packs from loading, such as a table that contains itself, all of that plugin's additions are left out.
+
+By default, a plugin reload must declare the same additions in the same order. With `plugin-reload-registry-policy=reconfigure`, the new list replaces the old one and the tables change at the next `/reload`. A disabled plugin's pools are gone after the next `/reload`.
+
+A server with additions doesn't use the boot cache, so it takes longer to start. A long chain of tables that each name the next one more than once can make loading very slow.
+
+It fails with `bad_argument` for a table that isn't an ID or is over 256 bytes, for a definition over 8192 bytes or with anything but a nonempty list of `pools`, and for other flags. It fails with `budget_exceeded` past 256 additions for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
 ## Instruments and jukebox songs
 
@@ -626,6 +777,10 @@ The files in a plugin's `data/`, and in any other data pack, can name the plugin
 
 A plugin's data pack loads after the world's packs, so its files win over theirs. To let a world's packs change or remove what the plugin ships, as with a Fabric mod, put a `pack.mcmeta` beside its `data/`, in `plugins/<id>/` or at the top of the `.calcite` bundle, with `"calcite": {"below_world": true}` next to `pack`. The pack then loads right after vanilla's.
 
+A file that depends on the plugin's config can be made as the plugin loads: `data_pack_file(path, contents)` adds it to the plugin's data pack for this start, over a file the plugin ships at the same path. For files that change how the world generates, build them from what `worldgen_config_offer` returns. That's the config the world keeps, so its new chunks fit the old ones after someone edits the settings.
+
+The world keeps a config offered for a dimension by its name, such as `minecraft:overworld`, but not one offered for `*`. The plugin then counts as one that generates that dimension: the server doesn't start with the world if the plugin is missing or an update doesn't name the older version in [`continues`](worldgen.md). Only a plugin running native can add files this way. If its own pack has a link in it, or a folder where the plugin adds a file, the log says so and the whole pack is left out. A world that keeps such a config then doesn't start either.
+
 A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. No recipe book shows the recipe, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`, from its [live instance](live-instance.md#data-packs).
 
 The server never makes such a recipe in a furnace or stonecutter. It makes it in a crafting table, a player's own grid and a crafter where the serializer's definition has `crafting: 1b`, as with Java's `CustomRecipe`. The plugin's live instance then says what a grid makes, in the live call `craft`:
@@ -640,7 +795,7 @@ Blocks and entities that keep state in memory and act every tick are in [Live in
 
 ## A data pack of its own
 
-A plugin can also make a data pack as it loads, with whatever a data pack can have: enchantments, damage types, tags, recipes, loot tables and the rest, in any namespace. It's read after the world's packs and the plugin's `data` folder. `/datapack list` shows it as `plugin/<id>/made`. It's made anew each time the plugin loads, so it can follow the plugin's settings.
+A plugin can also make a data pack as it loads, with whatever a data pack can have: enchantments, damage types, tags, recipes, loot tables and the rest, in any namespace. It's a second pack beside the one the plugin ships, and `data_pack_put` puts files in it. Native and WASM plugins can both use it, while `data_pack_file` adds to the shipped pack and works only in a native plugin. The second pack is read after the world's packs and the plugin's `data` folder. `/datapack list` shows it as `plugin/<id>/made`. It's made anew each time the plugin loads, so it can follow the plugin's settings.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -656,8 +811,8 @@ pub struct Glow {}
 
 impl Part for Glow {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
-        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
     }
 }
 ```
@@ -666,7 +821,7 @@ In a tag, what other packs have stays unless the file has `"replace": true`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `data_pack_file(path, contents)` | Puts a file in the pack, or replaces the one it gave for that path. JSON has to be JSON. What's in it is checked as the server reads its packs. | `missing_capability` without `registries`. `denied` without `console` for functions, structures, world generation, trial spawners and the tags of functions, which can run commands. `wrong_phase` after load. `bad_argument` for a path a pack can't have, text that isn't JSON or a pack that's too large, with the reason in `last_error`. |
+| `data_pack_put(path, contents)` | Puts a file in the pack, or replaces the one it gave for that path. JSON has to be JSON. What's in it is checked as the server reads its packs. | `missing_capability` without `registries`. `denied` without `console` for functions, structures, world generation, trial spawners and the tags of functions, which can run commands. `wrong_phase` after load. `bad_argument` for a path a pack can't have, text that isn't JSON or a pack that's too large, with the reason in `last_error`. |
 | `data_pack_read(folder)` | Gives the JSON files in a folder such as `tags/item`, with the folders in it: an NBT compound with a list for each file's ID, of the file as each pack has it, the lowest pack's first. It has Minecraft's packs, the world's and those of the plugins loaded before this one. | `missing_capability` without `registries`. `wrong_phase` after load. `bad_argument` for a folder a pack can't have. |
 
 If the pack can't be read as the server starts, the server logs why, turns the plugin off and starts without it. While the server runs, the plugin can only be reloaded if it gives the same files. Otherwise it takes a restart.

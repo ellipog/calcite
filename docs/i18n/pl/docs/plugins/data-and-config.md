@@ -186,7 +186,39 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
+Zachowaj `SectionPath` między przeładowaniami i przekaż bieżące ustawienia do `read` lub `defaults`. Zacznij od `SectionPath.root()` albo odczytaj ścieżkę TOML. `child` dodaje jeden dosłowny klucz, więc `north.east` jest tu nazwą jednej grupy. `parent` przechodzi o poziom wyżej, a `relative_to` podaje ścieżkę względem sekcji nadrzędnej. `install` umieszcza pod tą ścieżką tabelę z kopią jawnie ustawionych wartości i zastępuje każdą lokalną wartość w tym miejscu, nawet jeśli nie jest tabelą. Wartości domyślne w miejscu docelowym i plik pozostają bez zmian.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` odczytuje tablicę wartości logicznych, a `get_numbers` tablicę liczb całkowitych lub zmiennoprzecinkowych. Jedna wartość niewłaściwego typu przerywa odczyt. `fill_defaults` uzupełnia brakujące wartości domyślne również wewnątrz tabel. Istniejące tablice pozostają bez zmian. Aby nałożyć kilka warstw, wywołaj `set_defaults` z wartościami, które mają pierwszeństwo, a potem `fill_defaults` z następnymi. `get_defaults()` zwraca osobną kopię wartości domyślnych, również tych przesłoniętych przez bieżące ustawienia.
+
+Dla tablicy mieszanej `array(path)` wybiera całą tablicę z pliku, nawet gdy jest pusta. Jeśli brakuje klucza lub wartość ma inny typ, wybiera tablicę domyślną albo zwraca `none`, gdy takiej tablicy nie ma. `array_or(path, fallback)` używa podanej listy zamiast wartości domyślnych z konfiguracji. Pominięcie listy oznacza `[]`. `is_array(path)` sprawdza wartości domyślne tylko wtedy, gdy w pliku nie ma klucza. Nieprawidłowe ścieżki i ścieżki przechodzące przez skalar nadal powodują błąd.
+
+Ten przykład zachowuje rozmiary fal od 1 do 64. Dla `waves.sizes = [4, "8", false, 0, 4]` zwraca `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Metody `ConfigArray` pomijają niepasujące elementy, zachowują kolejność i powtórzenia oraz nie sięgają ponownie po wartości domyślne. `strings()` przyjmuje napisy, liczby i wartości logiczne. `bools()` przyjmuje wartości logiczne i dokładnie takie napisy jak `"true"` i `"false"`. `sections()` wybiera tylko tabele.
+
+`i8s()`, `i16s()`, `i32s()` i `i64s()` sprawdzają zakres liczb dziesiętnych zapisanych jako tekst, także z cyframi z podstawowej płaszczyzny wielojęzycznej Unicode (BMP). Przy zwężaniu liczby całkowitej pozostają najmłodsze bity. W `i8s()` liczba 128 daje −128, a napis `"128"` jest pomijany. Liczby zmiennoprzecinkowe są obcinane w kierunku zera i ograniczane do granic zakresu. NaN daje zero. Dla 8 i 16 bitów najpierw następuje zamiana liczby zmiennoprzecinkowej na `i32`, a potem wybór najmłodszych bitów. `f32s()` i `f64s()` przyjmują tekst liczbowy, NaN i nieskończoności. W razie potrzeby sprawdź, czy wartości są skończone.
+
+`utf16_units()` przyjmuje napisy zawierające dokładnie jedną jednostkę kodową UTF-16 i 16 najmłodszych bitów liczb po konwersji na `i32`. Wyniki mają typ `u16`. Zmień niezależną listę `items` i zapisz ją z powrotem w migawce za pomocą `settings.set(path, Toml.Array(values.items))`.
 
 Użyj `get_rgb`, aby odczytać 24-bitowy kolor jako liczbę całkowitą. W tabeli z polami `x`, `y` i `z` funkcja `get_block_pos` wymaga 32-bitowych liczb całkowitych ze znakiem, a `get_vector` przyjmuje liczby skończone. Funkcja `get_location` wymaga też nazwy świata w polu `world`. Kąty `yaw` i `pitch` są w stopniach i domyślnie wynoszą zero. Wartości domyślne mogą uzupełniać poszczególne pola. Brak ustawienia daje `none`. Niepełne ustawienie lub zły typ powoduje błąd.
 

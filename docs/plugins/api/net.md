@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 Returns 0 on success.
 
+## net_payload_kind
+
+Identifies the input of the current `config_task` or `message` callback. Leaves the target and input bytes unchanged. Returns `wrong_phase` outside the plugin's own payload or task callback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Result: [`enum:NetPayloadKind`](types.md#netpayloadkind). The kind of input for this invocation.
+
 ## channel_open
 
 Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.

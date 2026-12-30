@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 W razie powodzenia zwraca 0.
 
+## net_payload_kind
+
+Określa dane wejściowe bieżącego wywołania `config_task` lub `message`. Zachowuje cel i bajty wejściowe. Zwraca `wrong_phase` poza wywołaniami dla własnych kanałów lub zadań wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Wynik: [`enum:NetPayloadKind`](types.md#netpayloadkind). Rodzaj danych wejściowych tego wywołania.
+
 ## channel_open
 
 Otwiera w dowolnym momencie kanał niestandardowych danych w fazie gry, po zakończeniu wywołania. W odróżnieniu od kanału z `channel_register` może go mieć otwartego dowolna liczba wtyczek. Klienci, zarówno obecni w grze, jak i dołączający, dowiadują się o nim z `minecraft:register`, a to, co nim wyślą, wywołuje `client_payload`. Wyłączona lub przeładowana wtyczka zwalnia swoje kanały. Zwraca `conflict` dla kanału zarejestrowanego przez wtyczkę podczas wczytywania, `minecraft:register`, `minecraft:unregister` i kanałów Velocity.

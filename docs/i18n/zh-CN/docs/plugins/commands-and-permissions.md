@@ -61,6 +61,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 - 接下来可选的 `src: Source` 表示运行者：`Source.Player(p)`、`Source.Console` 或 `Source.Rcon`。如果是玩家运行的，`src.player()` 给出该玩家。
 - 其余参数按顺序是命令的参数。类型为可选（`Player?`）或带有默认值的参数可以省略，其后的每个参数也必须是可选的。
 - `requires: "node"` 指定所需的权限节点，`aliases: "a, b"` 以其他名称注册同一条命令。
+- 名称或别名最多可以包含八个词。`@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` 会注册三条路径。它们调用同一个处理函数，使用相同的参数、补全和权限。只有发送者能执行该命令时，`/help trip show` 才会显示说明。
+- `@command` 在构建时检查帮助文本，宿主在注册命令时检查。
 
 函数不返回任何内容，或返回一个 `Text`，发送者会看到它作为回复。函数以 `Text` 失败时，发送者会看到红色的该文本。函数内部用 `try` 向上传递的宿主调用失败，会显示为“the server refused it”，并附上状态的名称。
 
@@ -98,12 +100,13 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `reply(ctx, text, failure)` | 向发送者发送 `text`，`failure` 为 true 时显示为红色。 |
 | `suggest(ctx, options)` | 答复补全请求。只发送前 1000 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。其中的选项本身也可以是复合标签，包含它的 `text`、作为文本组件的 `tooltip`，以及用于排序的 `number`。 |
 | `command_spec(path, args, optional_from, permission, scope, replace)` | 构建 `command_register` 接受的规格；`replace` 可选，为 true 时像下文的规格键一样占用原版的 `/<name>`。每个参数由 `arg_spec` 构建。 |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | 构建 `command_register` 接受的规格；`replace` 可选，为 true 时像下文的规格键一样占用原版的 `/<name>`。每个参数由 `arg_spec` 构建。 |
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
 
 ### 规格 {#the-spec}
 
-规格能让命令做到 `@command` 做不到的事，例如由多个词组成的路径，或带范围限制的数字。它是一个 NBT 复合标签：
+可通过 NBT 复合标签为命令设置更精确的参数规则，例如数值范围。
 
 | 键 | 内容 |
 | --- | --- |
@@ -118,6 +121,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `alias` | 布尔值：该名称只是命令的别名。如果其他插件有叫这个名称的命令，则无论先后，`/<name>` 都归那个命令。 |
 | `qualified_only` | 布尔值：命令只能以 `/<plugin>:<name>` 使用。`/<name>` 仍归其他同名命令，没有时就是未知命令。同时设置 `replace` 时，原版的同名命令只能以 `/minecraft:<name>` 使用。 |
 | `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 有 `whole_world` 时也可以是任何其他单词，但不能是 `minecraft`、`calcite`，也不能是其他插件的 ID 或文件夹名。 |
+| `help` | 可选的 `/help` 纯文本，最多八行，按 UTF-8 编码计算不超过 2048 字节。C0 和 C1 控制字符中只允许换行符 LF。禁止使用制表符、DEL 和用作颜色代码前缀的分节号（`U+00A7`）。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
 

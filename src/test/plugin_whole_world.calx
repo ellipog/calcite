@@ -28,15 +28,18 @@ import test.support.kept_players.{keep}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes}
 
 const REACH: str = #"
-import calcite.{AbiError, BLOCK_ROTATION_CLOCKWISE_90, BlockBox, BlockPos, Entity, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
-import calcite.attrs.{command, every, on, plugin, task}
+import calcite.{Aabb, AbiError, BLOCK_ROTATION_CLOCKWISE_90, BlockBox, BlockPos, Entity, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, Location, Player, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Task, Uuid, VIRTUAL_MENU_PHASE_CLOSED, Vec3, World}
+import calcite.attrs.{command, entity_filter, every, on, plugin, task}
+import calcite.regions.{entities, nearest, owns_entity}
 import calcite.block_data.{BlockData}
 import calcite.chunk_view.{ChunkView}
-import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+import calcite.kit.{Event, Source, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "reach", api: "1.900")
 pub struct Reach {
+    herd_filter: HerdFilter
     locate: Locate
     go: Go
     jump: Jump
@@ -46,6 +49,7 @@ pub struct Reach {
     lower: Lower
     herd: Herd
     chart: Chart
+    panel: Panel
     wilt: Wilt
     worlds: Worlds
     seen: Seen
@@ -150,6 +154,21 @@ pub fn dig(ctx: ServerCtx, target: Player) -> Text ! Text {
     let row = try ctx.blocks_read(w, box)
     let first = u32(row[0]) | (u32(row[1]) << 8) | (u32(row[2]) << 16) | (u32(row[3]) << 24)
     let far = BlockPos { x: 400000, y: 0, z: 400000 }
+    // Server scope owns unloaded chunks too. The check must not load them.
+    assert(try ctx.region_owns_chunks(w, far.x >> 4, far.z >> 4, far.x >> 4, far.z >> 4))
+    let first_chunk = (-2147483647 - 1) >> 4
+    let last_chunk = i32.MAX >> 4
+    assert(try ctx.region_owns_chunks(w, first_chunk, last_chunk - 31, first_chunk + 31, last_chunk))
+    for (x0, z0, x1, z1) in [(0, 0, 1024, 0), (1, 0, 0, 0), (0, 1, 0, 0), (first_chunk - 1, 0, first_chunk, 0), (0, last_chunk, 0, last_chunk + 1)] {
+        let err(invalid) = ctx.region_owns_chunks(w, x0, z0, x1, z1) else fail Text.plain("accepted invalid chunk bounds")
+        assert(invalid.code == STATUS_BAD_ARGUMENT)
+    }
+    let expired = World { raw: w.raw ^ (1u64 << 32) }
+    let err(stale) = ctx.region_owns_chunks(expired, 0, 0, 0, 0) else fail Text.plain("owned a stale world")
+    assert(stale.code == STATUS_STALE_HANDLE)
+    assert(not (try ctx.chunk_loaded(w, far.x >> 4, far.z >> 4)))
+    let err(unloaded) = ctx.block_conditions(w, far) else fail Text.plain("sampled an unloaded chunk")
+    assert(unloaded.code == STATUS_NOT_FOUND and not (try ctx.chunk_loaded(w, far.x >> 4, far.z >> 4)))
     let err(missing) = ctx.block_get(w, far) else fail Text.plain("read an unloaded chunk")
     let err(miss) = ChunkView.capture(ctx, w, far.x >> 4, far.z >> 4) else fail Text.plain("captured an unloaded chunk")
     assert(miss.code == STATUS_NOT_FOUND)
@@ -174,8 +193,22 @@ pub fn heights(ctx: ServerCtx) -> Text ! Text {
     let at = BlockPos { x: 8, y: 80, z: 8 }
     let raised = BlockPos { x: 8, y: 82, z: 8 }
     let above = BlockPos { x: 8, y: 83, z: 8 }
+    // Two neighbours in one four-block cell. The view's corner sample can't answer both.
+    let dry = try ctx.block_conditions(w, at)
+    let next = try ctx.block_conditions(w, BlockPos { x: 9, y: 80, z: 8 })
+    assert((try ctx.id_name(RegistryEntry { raw: dry.biome })) == "minecraft:desert")
+    assert(dry.downfall == 0.0f32 and dry.state == stone and dry.suffocating == 1)
+    assert((try ctx.id_name(RegistryEntry { raw: next.biome })) == "minecraft:plains")
+    assert(next.downfall == 0.4f32 and next.state == air and next.suffocating == 0)
+    let high = try ctx.block_conditions(w, BlockPos { x: 9, y: 220, z: 8 })
+    assert(high.biome == next.biome and high.downfall == next.downfall and high.temperature < next.temperature)
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    let other = try ctx.block_conditions(nether, at)
+    assert(other.biome == next.biome and other.state == air and other.suffocating == 0)
     let before = try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)
     try ctx.block_set(w, at, air, 3)
+    let err(waiting) = ctx.block_conditions(w, at) else fail Text.plain("sampled a pending state")
+    assert(waiting.code == STATUS_CONFLICT)
     let below = try height(ctx, w, HEIGHTMAP_WORLD_SURFACE)
     try ctx.block_set(w, raised, stone, 3)
     try ctx.block_set(w, above, leaves, 3)
@@ -234,14 +267,24 @@ pub fn lower(ctx: ServerCtx, _captures: List<u8>) ! AbiError {
     for p in try others(ctx, 0) { try send(ctx, p, "tasks {before} {after}") }
 }
 
+@entity_filter(types: "pig")
+pub struct HerdFilter {}
+
+// Compare every projected pig with the ordinary query, in order, while
+// the two new pigs are spawned, moved between worlds and removed.
 fn pigs(ctx: ServerCtx, w: World, near: Location) -> usize ! AbiError {
     let kind = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:pig")).raw
     let x = i32.saturate(near.x.floor())
     let z = i32.saturate(near.z.floor())
+    let box = BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }
+    let found = try ctx.entities_in_box_filtered(w, box, try HerdFilter.filter(ctx))
     var n: usize = 0
-    for s in try ctx.entities_in_box(w, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }) {
-        if s.kind == kind { n += 1 }
+    for s in try ctx.entities_in_box(w, box) {
+        if s.kind != kind { continue }
+        assert(n < found.len() and found[n].encode() == s.encode())
+        n += 1
     }
+    assert(n == found.len())
     return n
 }
 
@@ -270,6 +313,17 @@ pub fn herd(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
     let made = try ctx.entity_snapshot(one)
     let found = try ctx.entity_by_uuid(Uuid { most: made.uuid_most, least: made.uuid_least })
     let spawned = try pigs(ctx, there, away)
+    let filter = some(try HerdFilter.filter(ctx))
+    var pen = Aabb { min_x: made.x, min_y: made.y, min_z: made.z, max_x: made.x + 1.0, max_y: made.y + 1.0, max_z: made.z + 1.0 }
+    let inside = try entities(ctx, there, pen, filter)
+    assert(inside.len() == 1 and inside[0].entity == one.raw)
+    pen.max_x += 1.0
+    let both = try entities(ctx, there, pen, filter)
+    assert(both.len() == 2)
+    let middle = Vec3 { x: made.x + 0.5, y: made.y, z: made.z }
+    let tied = (try nearest(ctx, there, pen, middle, filter)) else fail Text.plain("neither pig")
+    assert(tied.entity == both[0].entity)
+    assert(try owns_entity(ctx, one))
     try ctx.entity_teleport(one, Location { world: home.world, x: home.x + 1.0, y: home.y, z: home.z, yaw: 0.0f32, pitch: 0.0f32 })
     // Asked of it once it's on its way, and done before it goes.
     var name = LinkedMap<String, Tag>()
@@ -279,6 +333,12 @@ pub fn herd(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
     let moved = try ctx.entity_world(one)
     let err(gone) = ctx.entity_snapshot(two) else fail Text.plain("a removed pig is still there")
     let left = try pigs(ctx, there, away)
+    assert((try nearest(ctx, there, pen, middle, filter)) == none)
+    let err(removed) = owns_entity(ctx, two) else fail Text.plain("owned a removed pig")
+    assert(removed.code == gone.code)
+    pen.max_x = pen.min_x
+    let err(flat) = entities(ctx, there, pen, filter) else fail Text.plain("accepted an empty span")
+    assert(flat.code == STATUS_BAD_ARGUMENT)
     let came = try pigs(ctx, here, home)
     return Text.plain("herd {none_yet} {spawned} {left} {came} found {found.raw == one.raw} kind {made.kind == kind.raw} moved {moved.raw == home.world} gone {gone.code == STATUS_STALE_HANDLE}.")
 }
@@ -298,6 +358,33 @@ pub fn chart(ctx: ServerCtx, src: Source) -> Text ! Text {
         }
     }
     fail Text.plain("no pig")
+}
+
+// A display sent to another world is still in its source until the call commits.
+@command("panel")
+pub fn panel(ctx: ServerCtx, step: i32) -> Text ! Text {
+    let home = try ctx.world_by_name("minecraft:overworld")
+    let world = if step == 0 { try ctx.world_by_name("minecraft:the_nether") } else { home }
+    let y = if step == 0 { 121 } else { -59 }
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:text_display")
+    let rows = try ctx.entities_in_box(world, BlockBox { min_x: 5, min_y: y - 1, min_z: 3, max_x: 8, max_y: y + 1, max_z: 6 })
+    let found = rows.find(|s| s.kind == kind.raw) else fail Text.plain("missing panel")
+    let display = Entity { raw: found.entity }
+    if step == 0 {
+        try ctx.entity_teleport(display, Location { world: home.raw, x: 6.5, y: -59.0, z: 4.5, yaw: 0.0f32, pitch: 0.0f32 })
+        let moved = try ctx.entity_world(display)
+        let before = try interpolation_delay(ctx, display)
+        try DisplayEdit { width: some(3.5f32) }.update(ctx, display, some(11))
+        let after = try interpolation_delay(ctx, display)
+        return Text.plain("panel queued {moved.raw == home.raw} {before} {after}.")
+    }
+    let delay = try interpolation_delay(ctx, display)
+    let saved = try from_bytes(try ctx.entity_nbt_read(display))
+    let Tag.Compound(fields) = saved else fail Text.plain("missing panel data")
+    let changed = fields["width"] == Tag.Float(3.5f32)
+    let transient = not fields.contains("start_interpolation")
+    try ctx.entity_remove(display)
+    return Text.plain("panel arrived {changed} {delay} {transient}.")
 }
 
 @command("worlds")
@@ -724,6 +811,10 @@ fn exercise(dir: String, runtime: String, log: mut List<String>) {
     must(said(mut rig, ann, "reach:worlds", mut log), "minecraft:overworld -64 384 ")
 
     rig.console("setblock 8 80 8 minecraft:stone")
+    rig.console("fillbiome 8 80 8 8 80 8 minecraft:desert")
+    rig.console("fillbiome 9 80 8 9 220 8 minecraft:plains")
+    rig.console("execute in minecraft:the_nether run setblock 8 80 8 minecraft:air")
+    rig.console("execute in minecraft:the_nether run fillbiome 8 80 8 8 80 8 minecraft:plains")
     must(said(mut rig, ann, "reach:heights", mut log), "heights 81 -60 84 84 83 83.")
     rig.tick_n(5)
     let task_heights = told(mut rig, ann)
@@ -750,6 +841,10 @@ fn exercise(dir: String, runtime: String, log: mut List<String>) {
     rig.server.rcon("execute in minecraft:the_nether run execute positioned 4 120 4 if entity @e[type=pig,distance=..6]")
     let left = rig.server.rcon_reply()
     assert(came.contains("Count: 1") and left.contains("Test failed"), "the pigs: {came}, {left}")
+
+    rig.console(String(#"execute in minecraft:the_nether run summon text_display 6.5 121 4.5 {width:1.0f,start_interpolation:7}"#))
+    must(said(mut rig, bob, "reach:panel 0", mut log), "panel queued true 7 7.")
+    must(said(mut rig, bob, "reach:panel 1", mut log), "panel arrived true 0 true.")
 
     // Tasks and timers.
     _ = told(mut rig, bob)

@@ -138,6 +138,44 @@ int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, 
 
 結果: `str`. 完全な ID。例は `minecraft:black`。
 
+## effect_info
+
+効果の定義と、指定した強さでの属性修飾子を読み取ります。未知のエントリには `bad_handle` を返します。増幅値が 0 から 255 の範囲外なら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 組み込みまたはプラグインが登録した `mob_effect` エントリ。 |
+| `amplifier` | `i32` | 0 から 255 までの、0 始まりの増幅値。 |
+
+結果: `bytes`. `id` と `category`（文字列）、`color`（int）、`instant`（byte）、リスト `modifiers` を含む NBT コンパウンドです。各修飾子は `id`、`attribute`、`operation`（文字列）と `amount`（double）を持つコンパウンドです。修飾子がない場合、リストは空です。効果には `particle`（文字列）と `tinted`（byte）の組や `sound`（文字列）が含まれることもあります。今後のバージョンでキーが追加されることがあります。
+
+## potion_effects
+
+ベースポーションの効果を順に読み取ります。未知のエントリには `bad_handle` を返します。登録済みの名前に組み込みの定義がない場合は `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | `potion` エントリ。 |
+| `scale` | `f32` | 持続時間の倍率です。1 なら元の持続時間のままです。負の値、NaN、無限大を指定すると `bad_argument` を返します。0 を指定すると、正の持続時間はすべて 1 ティックになります。 |
+
+結果: `bytes`. リスト `effects` を含む NBT コンパウンドです。水の場合、リストは空です。各効果には `id` があります。`duration`（ティック単位、-1 は無期限）と `amplifier` がなければ 0、`ambient` がなければ false、`show_particles` がなければ true、`show_icon` がなければ `show_particles` と同じです。`amplifier` は符号なしとして読む 1 バイトで、0 から 255 です。今後のバージョンでキーが追加されることがあります。
+
 ## registry_names
 
 レジストリにあるID。データパックやプラグインのものも含みます。または、データパックが今定義しているタグのID。サーバーにそのレジストリがなければ`not_found`。レシピには`recipe_names`があります。

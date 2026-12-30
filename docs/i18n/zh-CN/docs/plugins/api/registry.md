@@ -104,6 +104,45 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。
 
+## data_pack_file
+
+把一个文件加入此插件自己的数据包 `plugin/<id>`，效果与插件自带该文件相同。用于取决于插件配置的文件。它优先于插件在同一路径自带的文件，对同一路径再次调用会替换前一次的内容。这些文件只在本次启动期间有效，因此每次加载插件时都要添加。与包中的 `data/` 一样，仅限以原生方式运行的插件。WASM 插件会得到 `unsupported`。当 `require-trusted-plugins=true` 时，除非插件受信任，否则这些文件会被忽略。添加了文件的插件不能在服务器运行时重新加载。`data_pack_put` 则会创建第二个数据包，WASM 插件也可以使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件在数据包中的路径，以 `data/<namespace>/` 开头，例如 `data/kettle/recipe/infusion.json`，最多 200 字节。每一部分只能包含小写字母、数字、`_`、`-` 和 `.`，最多 100 个字符，不能以 `.` 开头或结尾，也不能是 Windows 会当作设备打开的名称，例如 `con`。其他任何路径都返回 `bad_argument`；如果另一个已添加的文件需要在该位置有一个文件夹，也是如此。 |
+| `contents` | `bytes` | 文件的字节内容。 |
+
+成功时返回 0。
+
+## loot_table_add
+
+在加载时向战利品表添加随机池。它们在表自身的随机池之后抽取，顺序为插件的加载顺序，并在每次加载数据包时重新添加。抽取时不会运行插件代码。服务器会在日志中记录无法使用的添加项，并在略过它后加载该表。默认情况下，更改需要重启服务器。设置 `plugin-reload-registry-policy=reconfigure` 后，重载会替换此插件的整个列表，战利品表在下一次 `/reload` 时更新。每个插件最多 256 项，总共最多 1024 项。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `table` | `str` | 战利品表的 ID，例如 `minecraft:chests/simple_dungeon` 或 `minecraft:blocks/stone`，最多 256 字节。 |
+| `definition` | `str` | 最多 8192 字节的数据包 JSON：只包含 `pools` 的对象，其值为非空的随机池列表。 |
+| `flags` | `u32` | `LootAdd` 标志。0 表示不改动由世界的数据包提供的表，`data_packs` 表示也向这些表添加。 |
+
+成功时返回 0。
+
 ## advancement_list
 
 现有的所有进度，包括只给予配方的进度。
@@ -332,16 +371,16 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 成功时返回 0。
 
-## data_pack_file
+## data_pack_put
 
-将文件放入插件自己的数据包。该数据包在世界的数据包和插件的 `data` 文件夹之后加载。它可以向任意命名空间的任意注册表和标签添加内容，也可以更改游戏已有的内容。每次加载插件时都会重新创建数据包，因此每次都要提供所有文件。服务器运行期间，只有提供的文件相同时才能重新加载插件。如果路径或 JSON 有误，则返回 `bad_argument`，原因见 `last_error`。对于可以执行命令的内容（`function`、`structure`、`worldgen`、`trial_spawner` 和函数标签），没有 `console` 权限时返回 `denied`。如果服务器启动时无法读取该数据包，服务器会停用该插件，并在没有它的情况下启动。
+将文件放入插件的第二个数据包 `plugin/<id>/made`。原生插件和 WASM 插件都可以使用它，而 `data_pack_file` 是把文件加入插件自带的数据包。该数据包在世界的数据包和插件的 `data` 文件夹之后加载。它可以向任意命名空间的任意注册表和标签添加内容，也可以更改游戏已有的内容。每次加载插件时都会重新创建数据包，因此每次都要提供所有文件。服务器运行期间，只有提供的文件相同时才能重新加载插件。如果路径或 JSON 有误，则返回 `bad_argument`，原因见 `last_error`。对于可以执行命令的内容（`function`、`structure`、`worldgen`、`trial_spawner` 和函数标签），没有 `console` 权限时返回 `denied`。如果服务器启动时无法读取该数据包，服务器会停用该插件，并在没有它的情况下启动。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 1703 | 1.900 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 ```
 
 | 参数 | 类型 | 说明 |

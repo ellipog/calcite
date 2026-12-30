@@ -637,9 +637,9 @@ unsafe fn upscale_biome_section(
                         let s100 = s000 + 36usize
                         let sidx: [usize; 8] = [s000, s000 + 6usize, s000 + 1usize, s000 + 7usize, s100, s100 + 6usize, s100 + 1usize, s100 + 7usize]
                         let cb: [u32; 8] = [u32.wrap(b0), u32.wrap(b1), u32.wrap(b2), u32.wrap(b3), u32.wrap(b4), u32.wrap(b5), u32.wrap(b6), u32.wrap(b7)]
-                        var cfx: [f64; 8] = [0.0; 8]
-                        var cfy: [f64; 8] = [0.0; 8]
-                        var cfz: [f64; 8] = [0.0; 8]
+                        var cfx: [f64; 8] = uninit()
+                        var cfy: [f64; 8] = uninit()
+                        var cfz: [f64; 8] = uninit()
                         for ci in 0usize..8usize {
                             let idx = sidx[ci]
                             let fi = idx * 3usize
@@ -1524,16 +1524,16 @@ impl CachedChunkBiomes {
         var mz = 0
         var my = 0
         var diff_b = first_b
-        for x in 0..6 {
-            let qx = min_qx + x
-            let dx = (qx >> 2) - cx + 1
-            let qx_off = (qx & 3) << 4
-            for z in 0..6 {
-                let qz = min_qz + z
-                let dz = (qz >> 2) - cz + 1
-                let c = usize.wrap(dz * 3 + dx)
-                let xz_off = usize.wrap(qx_off | (qz & 3))
-                unsafe {
+        unsafe {
+            for x in 0..6 {
+                let qx = min_qx + x
+                let dx = (qx >> 2) - cx + 1
+                let qx_off = (qx & 3) << 4
+                for z in 0..6 {
+                    let qz = min_qz + z
+                    let dz = (qz >> 2) - cz + 1
+                    let c = usize.wrap(dz * 3 + dx)
+                    let xz_off = usize.wrap(qx_off | (qz & 3))
                     let cp = chunks[c].value.as_ptr().add(xz_off)
                     for sec in 0usize..usize.wrap(sections) {
                         let sb = sec << 6
@@ -1554,13 +1554,13 @@ impl CachedChunkBiomes {
                             chunk_uniform = false; mx = x; mz = z; my = i32.wrap(sec * 4usize) + 4; diff_b = v3; break
                         }
                     }
+                    if not chunk_uniform {
+                        break
+                    }
                 }
                 if not chunk_uniform {
                     break
                 }
-            }
-            if not chunk_uniform {
-                break
             }
         }
         if chunk_uniform {
@@ -1572,10 +1572,25 @@ impl CachedChunkBiomes {
             }
             return out
         }
-        // Stage 2: mixed chunk: populate the 6x6xY noise_biomes grid from the first mismatch onward.
+        // Stage 2: mixed chunk: populate the 6x6xY noise_biomes grid from the first mismatch onward,
+        // tracking per-section uniformity on the fly so Stage 3 avoids 24*216 strided `nb` reads.
         let total = usize.wrap(36 * y_size)
         if nb.len() < total {
             nb = [0; total]
+        }
+        let track_sec = sections <= 64
+        var sec_val: [i32; 64] = unsafe { uninit() }
+        var sec_bot: [i32; 64] = unsafe { uninit() }
+        var sec_top: [i32; 64] = unsafe { uninit() }
+        var sec_mix: [u8; 64] = unsafe { uninit() }
+        let n_secs_u = usize.wrap(sections)
+        if track_sec and (mx > 0 or mz > 0) {
+            for s in 0usize..n_secs_u {
+                sec_val[s] = first_b
+                sec_bot[s] = first_b
+                sec_top[s] = first_b
+                sec_mix[s] = 0u8
+            }
         }
         let prefix = usize.wrap((mx * 6 + mz) * y_size + my)
         unsafe {
@@ -1604,16 +1619,81 @@ impl CachedChunkBiomes {
                             let ci = usize.wrap((((cy >> 2) - min_sec) << 6) | ((cy & 3) << 2))
                             nbp.add(col_base + usize.wrap(y)).write(cp.add(ci).read())
                         }
+                        if track_sec {
+                            let dst = nbp.add(col_base)
+                            if mx == 0 and mz == 0 {
+                                for s in 0usize..n_secs_u {
+                                    let d = dst.add(1usize + s * 4usize)
+                                    let v0 = d.read()
+                                    let v1 = d.add(1usize).read()
+                                    let v2 = d.add(2usize).read()
+                                    let v3 = d.add(3usize).read()
+                                    sec_val[s] = v0
+                                    sec_bot[s] = v0
+                                    sec_top[s] = v3
+                                    sec_mix[s] = if ((v1 ^ v0) | (v2 ^ v0) | (v3 ^ v0)) != 0 { 4u8 } else { 0u8 }
+                                }
+                            } else {
+                                for s in 0usize..n_secs_u {
+                                    let d = dst.add(1usize + s * 4usize)
+                                    let v0 = d.read()
+                                    let v1 = d.add(1usize).read()
+                                    let v2 = d.add(2usize).read()
+                                    let v3 = d.add(3usize).read()
+                                    var m = sec_mix[s]
+                                    if (m & 4u8) == 0u8 {
+                                        let sv = sec_val[s]
+                                        if ((v0 ^ sv) | (v1 ^ sv) | (v2 ^ sv) | (v3 ^ sv)) != 0 {
+                                            m |= 4u8
+                                            if v0 != sv { m |= 1u8 }
+                                            if v3 != sv { m |= 2u8 }
+                                            sec_mix[s] = m
+                                        }
+                                    } else {
+                                        if (m & 1u8) == 0u8 and v0 != sec_bot[s] { m |= 1u8; sec_mix[s] = m }
+                                        if (m & 2u8) == 0u8 and v3 != sec_top[s] { m |= 2u8; sec_mix[s] = m }
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         let dst = nbp.add(col_base)
                         dst.write(cp.read())
-                        for sec in 0usize..usize.wrap(sections) {
-                            let sb = sec << 6
-                            let d = dst.add(1usize + sec * 4usize)
-                            d.write(cp.add(sb).read())
-                            d.add(1usize).write(cp.add(sb + 4usize).read())
-                            d.add(2usize).write(cp.add(sb + 8usize).read())
-                            d.add(3usize).write(cp.add(sb + 12usize).read())
+                        if track_sec {
+                            for sec in 0usize..n_secs_u {
+                                let sb = sec << 6
+                                let d = dst.add(1usize + sec * 4usize)
+                                let v0 = cp.add(sb).read()
+                                let v1 = cp.add(sb + 4usize).read()
+                                let v2 = cp.add(sb + 8usize).read()
+                                let v3 = cp.add(sb + 12usize).read()
+                                d.write(v0)
+                                d.add(1usize).write(v1)
+                                d.add(2usize).write(v2)
+                                d.add(3usize).write(v3)
+                                var m = sec_mix[sec]
+                                if (m & 4u8) == 0u8 {
+                                    let sv = sec_val[sec]
+                                    if ((v0 ^ sv) | (v1 ^ sv) | (v2 ^ sv) | (v3 ^ sv)) != 0 {
+                                        m |= 4u8
+                                        if v0 != sv { m |= 1u8 }
+                                        if v3 != sv { m |= 2u8 }
+                                        sec_mix[sec] = m
+                                    }
+                                } else {
+                                    if (m & 1u8) == 0u8 and v0 != sec_bot[sec] { m |= 1u8; sec_mix[sec] = m }
+                                    if (m & 2u8) == 0u8 and v3 != sec_top[sec] { m |= 2u8; sec_mix[sec] = m }
+                                }
+                            }
+                        } else {
+                            for sec in 0usize..n_secs_u {
+                                let sb = sec << 6
+                                let d = dst.add(1usize + sec * 4usize)
+                                d.write(cp.add(sb).read())
+                                d.add(1usize).write(cp.add(sb + 4usize).read())
+                                d.add(2usize).write(cp.add(sb + 8usize).read())
+                                d.add(3usize).write(cp.add(sb + 12usize).read())
+                            }
                         }
                         dst.add(n_inner + 1usize).write(dst.add(n_inner).read())
                     }
@@ -1623,7 +1703,7 @@ impl CachedChunkBiomes {
         var pal_buf: [u32; 16] = unsafe { uninit() }
         var longs_buf: [i64; 256] = unsafe { uninit() }
         var fid_buf: [f64; 648] = unsafe { uninit() }
-        var ok_buf = [0u8; 216]
+        var ok_buf: [u8; 216] = unsafe { uninit() }
         var last_sec = -2
         let ys_u = usize.wrap(y_size)
         var out = List<BiomeContainer>()
@@ -1631,22 +1711,43 @@ impl CachedChunkBiomes {
         for s in 0..sections {
             let min_qy_in_sec = (s << 2) + 1
             let min_qy_below = min_qy_in_sec - 1
-            let first_i = nb[usize.wrap((6 + 1) * y_size + min_qy_in_sec)]
-            let first = u32.wrap(first_i)
-            // Per-section uniform check over the 6x6x6 quart neighborhood.
+            let su = usize.wrap(s)
             var sec_uniform = true
-            unsafe {
-                let nbp = nb.as_ptr()
-                for x in 0..6usize {
-                    for z in 0..6usize {
-                        let base = (x * 6usize + z) * ys_u + usize.wrap(min_qy_below)
-                        if nbp.add(base).read() != first_i or nbp.add(base + 1usize).read() != first_i or nbp.add(base + 2usize).read() != first_i or nbp.add(base + 3usize).read() != first_i or nbp.add(base + 4usize).read() != first_i or nbp.add(base + 5usize).read() != first_i {
-                            sec_uniform = false
+            var first = 0u32
+            if track_sec {
+                if (sec_mix[su] & 4u8) == 0u8 {
+                    let sv = sec_val[su]
+                    if s > 0 and ((sec_mix[su - 1usize] & 2u8) != 0u8 or sec_top[su - 1usize] != sv) {
+                        sec_uniform = false
+                    }
+                    if sec_uniform and s + 1 < sections and ((sec_mix[su + 1usize] & 1u8) != 0u8 or sec_bot[su + 1usize] != sv) {
+                        sec_uniform = false
+                    }
+                    if sec_uniform {
+                        first = u32.wrap(sv)
+                    }
+                } else {
+                    sec_uniform = false
+                }
+                if not sec_uniform {
+                    first = u32.wrap(nb[usize.wrap((6 + 1) * y_size + min_qy_in_sec)])
+                }
+            } else {
+                let first_i = nb[usize.wrap((6 + 1) * y_size + min_qy_in_sec)]
+                first = u32.wrap(first_i)
+                unsafe {
+                    let nbp = nb.as_ptr()
+                    for x in 0..6usize {
+                        for z in 0..6usize {
+                            let base = (x * 6usize + z) * ys_u + usize.wrap(min_qy_below)
+                            if nbp.add(base).read() != first_i or nbp.add(base + 1usize).read() != first_i or nbp.add(base + 2usize).read() != first_i or nbp.add(base + 3usize).read() != first_i or nbp.add(base + 4usize).read() != first_i or nbp.add(base + 5usize).read() != first_i {
+                                sec_uniform = false
+                                break
+                            }
+                        }
+                        if not sec_uniform {
                             break
                         }
-                    }
-                    if not sec_uniform {
-                        break
                     }
                 }
             }

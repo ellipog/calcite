@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 Returnerar 0 vid framgång.
 
+## net_payload_kind
+
+Anger vad indata i det aktuella anropet till `config_task` eller `message` avser. Mål och indatabyte förblir oförändrade. Ger `wrong_phase` utanför anrop för pluginens egna kanaler eller uppgifter.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen av indata för det här anropet.
+
 ## channel_open
 
 Öppnar en kanal för egna datapaket i spel, när som helst, när anropet är över. Till skillnad från en från `channel_register` kan hur många plugins som helst ha den öppen. Klienterna får veta om den i `minecraft:register`, både de som är i spelet nu och de som ansluter senare, och det de skickar på den utlöser `client_payload`. En plugin som inaktiveras eller laddas om släpper sina kanaler. `conflict` för en kanal som en plugin registrerade vid inläsningen, `minecraft:register`, `minecraft:unregister` och Velocitys.

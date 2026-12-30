@@ -596,7 +596,7 @@ Para mover um mundo, pare o servidor, faça um backup e inicie-o uma vez com `--
 
 ## Sono profundo {#deep-sleep}
 
-Com `deep-sleep=true` no `calcite.properties`, o servidor desliga enquanto ninguém está online e inicia de novo quando alguém entra. Vem desativado por padrão. Foi feito para máquinas que rodam muitos servidores: em um mundo novo, um servidor apenas pausado (`pause-when-empty-seconds`) ocupava 120 MB de memória, e um dormindo no Linux, menos de 0,1 MB. No Linux, um servidor dormindo não usa nada de processador até alguém se conectar. No macOS, ou quando o sistema proíbe `execveat` ou `memfd_create`, o supervisor inteiro continua na memória, o que no Linux ocupa cerca de 11 MB.
+Com `deep-sleep=true` no `calcite.properties`, o servidor desliga enquanto ninguém está online e inicia de novo quando alguém entra. Vem desativado por padrão. Foi feito para máquinas que rodam muitos servidores: em um mundo novo, um servidor apenas pausado (`pause-when-empty-seconds`) ocupava 120 MB de memória, e um dormindo no Linux, menos de 0,1 MB. No Linux, um servidor dormindo não usa nada de processador até alguém se conectar. Se `execveat` não estiver disponível, o Calcite tenta reiniciar por meio de `/proc/self/exe`. No macOS, ou quando o sistema impede a reinicialização ou o uso de `memfd_create`, o supervisor inteiro continua na memória, o que no Linux ocupa cerca de 11 MB.
 
 Quando ninguém fica online por `deep-sleep-after-seconds`, o servidor salva e para, como o `stop` faz. O [supervisor](#when-the-server-crashes) continua rodando com o mesmo ID de processo, então um painel de hospedagem ou um contêiner ainda vê o servidor como em execução. Enquanto o servidor dorme, o supervisor:
 

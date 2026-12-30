@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 [`ore_settings`](data-and-config.md#server-ore-settings)、`pause_hold` 和 `plugins/capabilities.toml` 的 `deny` 中列出的能力除外。即使是受信任的插件，也必须由服主显式授予 `ore_settings` 和 `pause_hold`。对这两项能力，`deny` 优先于 `grant`。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，39 项能力中有 9 项申请即授予，其余 30 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，40 项能力中有 9 项申请即授予，其余 31 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`pause_hold`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`ore_settings`、`pause_hold`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
 
@@ -98,11 +98,12 @@ certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0
 
 服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
 
-管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 和 `load-budget-ms` 最高为 600000：
+管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）、`plugin-call-wait-ms`（50 到 10000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`wait-ms` 为 50 到 10000，`worldgen-budget-ms` 和 `load-budget-ms` 最高为 600000：
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 load-budget-ms = 20000
 heap-mb = 512
@@ -126,7 +127,7 @@ heap-mb = 512
 
 ### 预算计量的是什么 {#what-a-budget-measures}
 
-预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。在 Linux 和 Windows 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。由于系统不提供这段时间的长短，在 Windows 上，如果线程在差不多同一时间也休眠过或等待过别的东西，这段时间会计入；在 macOS 上则始终计入。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。[数据文件夹](data-and-config.md#the-data-folder)调用花费的时间不计入上述任何一项。
+预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少达到等待限额的调用，无论 CPU 时间多少都算超出预算。因此，休眠或等待锁或 I/O 的调用最多可以拖住 tick 到其等待限额，但不能更久。等待限额默认为 1 秒，由 `calcite.properties` 中的 `plugin-call-wait-ms`（50 至 10000 毫秒）和 `plugins/capabilities.toml` 中 `[plugins.<id>]` 下的 `wait-ms` 设置。等待限额可以长于 `crash-hang-seconds` 或 `max-tick-time`，但挂起重启仍会先停止服务器。可占用 tick 的插件和 live 实例保留其预算 1.5 倍的较长限额。在 Linux 和 Windows 上，实际耗时不包括机器让线程等待的时间，例如所有处理器都在忙或容器的 CPU 限额已用完时。由于系统不提供这段时间的长短，在 Windows 上，如果线程在差不多同一时间也休眠过或等待过别的东西，这段时间会计入；在 macOS 上则始终计入。协议转换插件的每个帧至少有 1 秒的实际时间，因为每次超出预算都会断开一名玩家的连接。[数据文件夹](data-and-config.md#the-data-folder)调用花费的时间不计入上述任何一项。
 
 针对存储插件所保存世界的调用至少有 10 秒的实际时间，因为它要等待磁盘。插件发生故障后的 `plugin-fault-window-seconds` 秒内，上限恢复为预算的四倍，因此每次都卡住的插件不会长时间拖住 `save-all flush`。
 

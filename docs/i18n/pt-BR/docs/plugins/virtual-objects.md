@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Diálogos na tela de pausa {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` coloca na tela do Esc dos jogadores um botão que abre um diálogo do seu plugin, e `dialog_show(player, dialog)` mostra um a um jogador na hora. As duas recebem o diálogo como ele fica em um pacote de dados, em NBT, e precisam de `virtual`. O cliente faz sozinho o que os botões dizem, como executar um comando como o jogador, então nenhum handler `@on_dialog` é chamado.
+
+- `pause_dialog_set` vale para jogadores que entrarem dali em diante. Chame-a em `"server_started"`, antes que alguém possa entrar, e em `@on_reload`, já que uma recarga ao vivo remove o diálogo. Um valor vazio também o remove.
+- O texto do botão é o `external_title` do diálogo. O `title` fica sobre o diálogo.
+- As duas retornam `bad_argument` para um diálogo que o vanilla não consegue ler. `pause_dialog_set` retorna `wrong_phase` enquanto o servidor inicia.
+
+O [exemplo Servers](../../plugins/samples/README.md#servers) usa as duas.
+
 ## Câmera e borda {#camera-and-border}
 
 A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em ticks). Com `target` (double) e `ticks` (inteiro não negativo) ela vai de `size` a `target` nesse tempo. Uma mudança posterior sem eles a deixa onde ia terminar. Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.
@@ -133,7 +143,7 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam de 0 a 6, de 0 a 4 e de 0 a 7, respectivamente.
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou de 0 a 15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
-- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
+- Ao criar uma entrada (`mode: entry`) de `VIRTUAL_KIND_TAB_LIST`, o campo `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. Entradas com `order` maior vêm primeiro. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
 
 `mode: sidebar` também aceita até 15 `entries` no lugar de `lines`. Cada composto tem um `label` de texto, um `score` inteiro NBT (que pode ser negativo) e um `number_format` opcional: `{mode:"blank"}` oculta o número, `{mode:"styled",style:{bold:1b}}` aplica um estilo e `{mode:"fixed",text:"Pontos"}` substitui o número por texto. Sem formato, o inteiro aparece sem estilo. Uma atualização que define `entries` substitui `lines`, e vice-versa.
 
@@ -166,6 +176,35 @@ Ao atualizar a barra, os campos omitidos mantêm seus valores. `progress` deve s
 Use `calcite.scoreboards` para montar um placar. Escolha `Sidebar.plain` para linhas simples ou `SidebarRows.Entries` para definir a pontuação e o formato numérico de cada entrada. Use `ScoreView` com `ScoreSlot.PlayerList` ou `ScoreSlot.BelowName` para exibir pontuações junto aos nomes dos jogadores.
 
 Para criar uma equipe, comece com `var team = TeamView.named("Blue")` e defina `team.members = some(["Alex"])`. Passe `VIRTUAL_KIND_SCOREBOARD` e `try team.spec()` para `virtual_create`. Mostre a equipe a um jogador com `virtual_show`. Para ocultar as etiquetas de nome, defina `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` e passe o identificador e `try patch.spec()` para `virtual_update`. Se você omitir `members`, Alex continua na equipe. Use `members: some(List<String>())` para remover todos os membros da equipe virtual.
+
+Com a permissão `virtual`, use `calcite.tab_list` para personalizar a lista que um jogador vê. Crie um objeto para cada modo com `VIRTUAL_KIND_TAB_LIST` e `.spec()`. Use `TabEntry` para uma entrada, `TabHeader` para o cabeçalho e o rodapé e `HiddenPlayers` para os jogadores que deseja ocultar. O modo deve ser mantido nas atualizações.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Passe o identificador de um objeto `TabHeader` para `clear_tab_footer`. Omitir `header` mantém o cabeçalho. Defina o campo que deseja limpar como `some(Tag.String(""))`. Passe para `set_hidden_players` o identificador de um objeto `HiddenPlayers` e até 64 valores distintos de `calcite.Uuid` (`most` e `least`). Cada atualização substitui a lista inteira. Uma lista vazia volta a exibir os jogadores que somente esse objeto ocultava. `hidden.spec()` grava cada UUID como texto.
 
 `mode: hidden_players` recebe `players`, uma lista de até 64 UUIDs distintos de jogadores em formato de texto. Cada UUID fica fora da lista desse jogador enquanto algum objeto visível o ocultar, mesmo se o jogador ocultado se reconectar. Isso não remove o perfil nem afeta a entidade ou a skin. A entrada volta ao ocultar ou destruir o último objeto que a esconde, ou ao recarregar seu plugin. Uma reinicialização a quente mantém as ocultações dos plugins carregados e restaura as entradas ocultas apenas por plugins que não foram carregados.
 

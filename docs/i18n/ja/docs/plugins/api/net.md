@@ -648,6 +648,20 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 成功時は 0 を返します。
 
+## net_payload_kind
+
+現在の `config_task` または `message` の入力の種類を返す。ターゲットと入力バイト列は変わらない。プラグイン自身のペイロードまたはタスクのコールバック以外では `wrong_phase` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+結果: [`enum:NetPayloadKind`](types.md#netpayloadkind). この呼び出しの入力の種類。
+
 ## channel_open
 
 プレイ中のカスタムペイロードチャンネルを、呼び出しが終わったあとにいつでも開きます。`channel_register` のものと違い、いくつのプラグインでも同時に開けます。今ゲームにいるクライアントにも、あとから参加するクライアントにも `minecraft:register` で知らせ、クライアントがそこに送ったものは `client_payload` を発火します。無効化または再読み込みされたプラグインのチャンネルは手放されます。読み込み時にプラグインが登録したチャンネル、`minecraft:register`、`minecraft:unregister`、Velocity のものは `conflict` です。

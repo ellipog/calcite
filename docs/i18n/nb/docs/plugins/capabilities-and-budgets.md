@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` og `pause_hold` uttrykkelig, også til betrodde plugins. For begge rettighetene går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 39 rettigheter på forespørsel, mens de andre 30 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 40 rettigheter på forespørsel, mens de andre 31 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 
@@ -98,11 +98,12 @@ Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme t
 
 Serverens tick-frist er uavhengig av pluginens budsjett. Den gjelder ikke for en kommando gitt i konsollen eller over RCON, som kjører selv i en forsinket tick. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet. På en server som ikke henger med, har plugins fortsatt den første tidelen av hver tick, 5 ms ved 20 ticks i sekundet. Fristen gjelder ikke for en håndterer av en hendelse den kan avbryte. Den kalles også i en forsinket tick, men det gjør ikke en `Observe`-håndterer. Pluginens eget budsjett teller fortsatt: Når det er brukt opp, hoppes håndtererne over, og det de kunne ha avbrutt, skjer, med mindre en pakke fra en spiller forårsaket det.
 
-Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000, og `worldgen-budget-ms` og `load-budget-ms` opptil 600 000.
+Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000), `plugin-call-wait-ms` (50 til 10 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000, `wait-ms` fra 50 til 10 000, og `worldgen-budget-ms` og `load-budget-ms` opptil 600 000.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 load-budget-ms = 20000
 heap-mb = 512
@@ -126,7 +127,7 @@ Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må væ
 
 ### Hva budsjettet måler {#what-a-budget-measures}
 
-Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. På Linux og Windows regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. På Windows regnes den med hvis tråden også sov eller ventet på noe omtrent samtidig, og på macOS regnes den alltid med, fordi de ikke oppgir hvor lenge det varte. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
+Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst ventetidsgrensen, regnes det likevel som en overskridelse uansett CPU-tid. Kall som sover eller venter på en lås eller I/O, kan derfor holde igjen ticken til ventetidsgrensen, men ikke lenger. Ventetidsgrensen er ett sekund som standard: `plugin-call-wait-ms` (50 til 10000 ms) i `calcite.properties` og `wait-ms` under `[plugins.<id>]` i `plugins/capabilities.toml` setter den. Ventetidsgrensen kan være lengre enn `crash-hang-seconds` eller `max-tick-time`; hang-restarten stopper likevel serveren først. Plugins som kan holde ticken igjen, og live-instanser, beholder den lengre grensen på halvannen gang budsjettet. På Linux og Windows regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. På Windows regnes den med hvis tråden også sov eller ventet på noe omtrent samtidig, og på macOS regnes den alltid med, fordi de ikke oppgir hvor lenge det varte. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
 
 Et kall til en lagringsplugin om verdenen den har, får minst 10 sekunder i faktisk tid, siden det venter på disken. De første `plugin-fault-window-seconds` sekundene etter en feil i pluginen er grensen fire ganger budsjettet igjen, så en plugin som henger hver gang, ikke holder igjen `save-all flush` lenge.
 

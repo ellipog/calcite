@@ -9,14 +9,15 @@ These calls work on a client's connection before and outside the tick: the packe
 
 ## Example
 
-A mod announces the channel `hello_mod:version`. Clients that have it are sent the server's version of the mod while they configure.
+A client that announces `hello_mod:version` must reply with the server's version byte on the same channel. Other clients can join immediately.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-The plugin requests `modded_clients` in `plugin.toml`. With `require-trusted-plugins=true`, the operator also has to grant it in `plugins/capabilities.toml`. A client with the mod gets one byte, the server's version of it, and every client goes on into the game. The SDK has no attribute for net calls yet, so the part implements `Part` by hand.
+The plugin requests `modded_clients` in `plugin.toml`. With `require-trusted-plugins=true`, the operator also has to grant it in `plugins/capabilities.toml`.
+
+Call `NetPayload.from_input(ctx, data)` with the original bytes passed to `Part.part_call` or use `NetPayload.read(ctx)` to read them from the host. The same bytes can represent a list of channels or a reply. Use `current_connection()` only during the net call.
 
 ## The net scope
 
@@ -81,6 +83,7 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
@@ -250,12 +253,13 @@ A canvas stays in memory only in a live instance or in a Wasm plugin's `Global`.
 
 A payload the client sends on the plugin's channel, in a state the channel is open in, arrives as a `CALL_KIND_MESSAGE` call in the net scope with the payload as its input. While the plugin's own configuration task runs, it goes to the task instead (see below). Payloads on channels nobody registered are dropped, as vanilla drops them.
 
-In login, a payload the plugin sends goes out as a login query. The client's answer arrives as a message call on the same channel, with an empty input when the client didn't understand the query.
+In login, the server sends a payload as a query. A declined query gives `NetPayload.LoginDeclined`. An answer gives `NetPayload.LoginReply`, even if it contains zero bytes. Both carry the channel name.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
 | `custom_payload_channel()` | Read the full channel name of the current incoming payload. Its numeric target and bytes stay unchanged. | `wrong_phase` outside a network message on this plugin's own channel. |
+| `net_payload_kind()` | Identify a task start, task reply, login outcome, configuration message or play message without changing the input. | `wrong_phase` outside a task or message for the calling plugin. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 | `connection_player(connection)` | The player on the current connection, in play, such as the one who sent a payload. | `wrong_phase` outside play. `stale_handle` for another connection. |
 | `channel_open(channel)` | Opens a channel in play at any time, as Bukkit's plugin messaging does. Any number of plugins can have the same one open. Clients are told, and what they send fires `"client_payload"` in the player's region. A plugin that's disabled or reloaded lets go of its channels. | `bad_argument` for a name that isn't an ID. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and `velocity:player_info`. |

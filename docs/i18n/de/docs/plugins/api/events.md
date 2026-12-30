@@ -221,6 +221,8 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
+| `use_block` | `bool` | ja | Erlaubt dem angeklickten Block zu reagieren, etwa ein Menü zu öffnen. Vorgabe ist `true`. Wenn der Klick fortgesetzt wird, kann eine Live-Instanz ihn weiterhin verarbeiten und ihr Menü öffnen. |
+| `use_item` | `bool` | ja | Erlaubt dem Block, den gehaltenen Gegenstand zu verwenden, und dem Gegenstand, zu wirken oder platziert zu werden. Vorgabe ist `true`. |
 | `at` | `vec3` | nein | Die angeklickte Stelle des Blocks als Position in der Welt. Seit 1.900. |
 
 ## player_interact_entity
@@ -445,6 +447,8 @@ Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer voll
 | `attacker` | [`handle:entity`](README.md#handles) | nein | Die angreifende Entität, sofern vorhanden. Optional. |
 | `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
 | `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
+| `context_owner` | `str` | nein | ID des Plugins, das den Kontext geliefert hat. Optional. |
+| `context` | `nbt` | nein | Das vom Plugin für diesen Treffer gelieferte Compound. Optional. |
 | `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Hosts ab 1.900 senden es. Optional. |
 | `guards` | `nbt` | nein | Was die Entität schützt, jeweils als Double und ausgelassen, wenn es nichts bewirkt. Noch von `amount` abzuziehen sind in dieser Reihenfolge: `shield`, der Anteil eines erhobenen Schilds, `armor` und `toughness`, jeweils in Punkten, `resistance` und `enchantments`, jeweils als Anteil, und `absorption` in Punkten. In `amount` schon enthalten sind `last`, was der letzte Treffer abdeckt, `cold`, wie viel stärker Kälte schadet, und `hat`, der Anteil des Helms. Neu in Calcite 1.900. Optional. |
 | `final` | `f32` | ja | Wird nie gesendet. Setze es, damit genau so viel Schaden abgezogen wird, egal was die Entität schützt. Nur Absorption nimmt weiterhin zuerst ihren Teil. Endlich und mindestens 0. Neu in Calcite 1.900. Optional. |
@@ -584,6 +588,9 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
 | `to` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht. Sonst liefert die Änderung `denied`. Nur ein Spieler kann innerhalb seiner jetzigen Welt versetzt werden, eine andere Entität bleibt, wo sie ist. |
 | `entry` | `block_pos` | nein | Der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block. Seit 1.115. |
+| `gateway_exact` | `bool` | nein | Nur bei einem Endtransitportal. Gibt an, ob das Portal genau den verknüpften Block verwendet. Optional. |
+| `gateway_link` | `block_pos` | nein | Der gespeicherte Zielblock, falls vorhanden. Die Suche kann einen anderen Landeplatz ergeben. Optional. |
+| `gateway_destination` | `vec3` | ja | Genauer Landeplatz für diese Reise in derselben Welt. Erfordert `world_write`. Optional. |
 | `kind` | `str` | nein | Welche Art: `nether`, `end` oder `gateway`. Hosts ab 1.900 senden es. Optional. |
 | `at` | `vec3` | ja | Wohin es führt, bevor dort nach einem Ausgang gesucht wird. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht, das dann genau an diese Stelle führt. Hosts ab 1.900 senden es. Optional. |
 | `search_radius` | `i32` | ja | Wie weit dort nach einem Portal gesucht wird, in Blöcken, höchstens 256. Nur bei einem Netherportal, seit 1.900. Optional. |
@@ -1246,6 +1253,10 @@ Eine bereits ausgeführte Spielaktion. Über dieses Ereignis kannst du sie nur b
 | `slot` | `str` | nein | Der Ausrüstungsslot des reparierten Gegenstands. Optional. |
 | `amount` | `i32` | nein | Durch diese Reparatur wiederhergestellte Haltbarkeit in Punkten. Optional. |
 | `block` | `block_pos` | nein | Der Zielblock der Aktion, sofern vorhanden. Optional. |
+| `mend_slot` | `i32` | nein | Inventarindex des Gegenstands zum Zeitpunkt der Reparatur, außerhalb des Inventars -1. Nur für `mending`. Optional. |
+| `xp_spent` | `i32` | nein | In diesem Schritt von `mending` verbrauchte Erfahrung. Bei einer kostenlosen Reparatur steht hier null. Optional. |
+| `xp_left` | `i32` | nein | Verbleibende Erfahrung direkt nach diesem Schritt von `mending`, vor der nächsten Reparatur oder dem Ereignis für den Erfahrungsgewinn. Optional. |
+| `xp_source` | `str` | nein | Quelle der Erfahrung für `mending`, entweder `orb` oder `mining`. Optional. |
 
 ## block_placed
 
@@ -1852,6 +1863,217 @@ Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsst
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
+
+## thrown_egg_hatch
+
+Ein geworfenes Ei ist aufgetroffen. Bei einem Abbruch schlüpft aus diesem Ei nichts. Eier, die als Block schlüpfen, etwa Schildkröteneier, gehören nicht dazu.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Ei beim Aufprall. Sein Zustand kann während dieses Aufrufs gelesen werden. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der es auftraf. |
+| `item` | `item` | nein | Der Gegenstandsstapel des Eis. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Der lebende Werfer, falls in dieser Welt noch verfügbar. Optional. |
+| `rolled` | `i32` | nein | Wie viele Hühner für das Ei ausgelost wurden, von 0 bis 4. Bleibt gleich, wenn `count` geändert wird. |
+| `count` | `i32` | ja | Wie viele Mobs schlüpfen sollen, von 0 bis 4. Änderungen erfordern `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Der beschwörbare Mob-Typ, anfangs `minecraft:chicken`. Änderungen erfordern `world_write`. |
+
+## entity_construct
+
+Aus einem vollständigen Muster soll ein Golem oder ein Wither entstehen. Ein Abbruch lässt das Muster stehen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die vorgesehene Entität. Ihr Abbild ist während dieses Aufrufs lesbar. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Muster steht. |
+| `blocks` | `list:block_pos` | nein | Positionen des Musters in der Reihenfolge der Entfernung, einschließlich der Stellen, an denen Luft sein muss. |
+| `states` | `nbt` | nein | Ganzzahlarray der Laufzeit-IDs der Blockzustände in derselben Reihenfolge wie `blocks`. |
+
+## sulfur_cube_swallow
+
+Ein Schwefelwürfel hat einen Block aus der Hand eines Spielers angenommen. Bei Abbruch bleiben beide Stapel an ihrem Platz. Eine Änderung des vorgeschlagenen Gegenstands erfordert `world_write` und lässt den Stapel des Spielers unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Schwefelwürfel. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `old` | `item` | nein | Der Block, den der Würfel gegebenenfalls auswerfen würde. Optional. |
+| `item` | `item` | ja | Ein zu verschluckender Block. Der endgültige Block muss zulässig sein und einen anderen Typ als der bisherige haben. |
+
+## sulfur_launch
+
+Ein Geysir aus potentem Schwefel hat einer Entität Auftrieb gegeben. Jeder angewandte Impuls wird gemeldet, auch bei Spielern. Ein Filter wählt die hochgeschleuderte Entität aus. Der Aufruf entfällt, wenn Plugins in diesem Tick keine Zeit mehr haben.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block aus potentem Schwefel. |
+| `source` | `block_pos` | nein | Die Austrittsstelle des Geysirs über dem Wasser. |
+| `velocity` | `vec3` | nein | Die durch den Impuls hinzugefügte Geschwindigkeit in Blöcken pro Tick. |
+| `motion` | `vec3` | nein | Die Geschwindigkeit unmittelbar nach dem Impuls in Blöcken pro Tick. |
+
+## dragon_cloud
+
+Der Atem eines Drachen oder ein Drachenfeuerball erzeugt gleich eine Wolke. Abbrechen verhindert die Wolke und bei einem Feuerball auch den Partikeleffekt beim Aufprall. Das nachfolgende `entity_spawn` kann die Wolke noch ablehnen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die geplante Wolke. Lies ihren Mittelpunkt mit `entity_snapshot` aus. |
+| `source` | [`handle:entity`](README.md#handles) | nein | Der Drache oder der Feuerball. Gleiche den Feuerball auch nach seinem Verschwinden mit `projectile` aus `projectile_hit` ab. |
+| `cause` | `str` | nein | `breath` beim Atem eines sitzenden Drachen, `fireball` beim Aufprall eines Feuerballs. |
+| `radius` | `f32` | nein | Anfangsradius in Blöcken. |
+| `wait_ticks` | `i32` | nein | Anzahl der Ticks, bis die Wolke Effekte anwendet. |
+| `duration` | `i32` | nein | Aktive Ticks nach der Wartezeit, sofern die Wolke nicht früher entfernt wird. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nein | Bei einem Feuerball bis zu 1024 Kandidaten für den Mittelpunkt in Suchreihenfolge. Die Liste kann leer sein. Die Kandidaten werden nicht unbedingt getroffen. Optional. |
+| `more` | `bool` | nein | Bei einem Feuerball wahr, wenn Kandidaten fehlen. Optional. |
+
+## player_change_server
+
+Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `server` | `str` | ja | Die ID des anderen Servers. Ist es kein anderer Server des Netzwerks, bleibt die bisherige Angabe erhalten. |
+
+## mob_block_contact
+
+Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis ab, um die Wirkung dieses Blocks für diesen Durchgang zu überspringen. Andere Blöcke und Flüssigkeiten wirken weiterhin. Der Filter wählt den Mob aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## structure_placed
+
+Ein Befehl `/place structure` hat alle Chunks fehlerfrei bearbeitet. Das Ereignis tritt einmal in der Region der angegebenen Position auf. Natürliche Generierung und andere Platzierungsbefehle sind ausgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Befehls. |
+| `structure` | `str` | nein | Die ID der Struktur mit Namensraum. |
+| `pos` | `block_pos` | nein | Die angegebene Blockposition. |
+| `min` | `block_pos` | nein | Die kleinsten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `max` | `block_pos` | nein | Die größten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `piece_count` | `i32` | nein | Die Anzahl der Teile im fertigen Strukturstart. |
+
+## plugin_broadcast
+
+Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broadcast_filter`. Ein Abbruch verhindert die Zustellung an Spieler und Konsole.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | ID des sendenden Plugins. Ein Plugin erhält auch seine eigenen Ankündigungen. |
+| `message` | `text` | ja | Die zu sendende Textkomponente. |
+| `permission` | `str` | nein | Der ursprüngliche Berechtigungsknoten. Eine leere Zeichenfolge steht für alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Diese Spieler auslassen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Unbekannte oder doppelte Handles wirken sich nicht aus. Optional. |
+| `console` | `bool` | ja | Ob die Konsole eine Kopie erhält. Anfangs wahr. |
+
+## service_change
+
+Ein anderes Plugin hat einen Dienst bereitgestellt oder zurückgezogen. Erfordert `events` und `messaging`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nein | `services` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins, das den Dienst bereitstellt. |
+| `name` | `str` | nein | Der öffentliche Name des Dienstes ohne das Präfix `live:`. |
+| `version` | `str` | nein | Die exportierte Version ohne Build-Metadaten. |
+| `reason` | `str` | nein | `export` meldet eine Registrierung an. `reload`, `unload`, `faults` oder `budget` melden sie ab. |
+
+## terrain_result
+
+Meldet die Ergebnisse nur der anfragenden Plugin-Instanz. Jede Zeile beschreibt eine frühere Prüfung. Prüfe den Chunk vor der Verwendung erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die `terrain_request_batch` zurückgibt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die angefragte Welt. Ihr Handle kann abgelaufen sein. |
+| `chunks` | `nbt` | nein | In der Reihenfolge der Anfrage, einschließlich Duplikaten. Jeder Verbund enthält die Chunk-Koordinaten `x` und `z`, den Server-`tick` und den `status` `ready`, `expired` oder `closed`. `tick` ist die Zeit der Prüfung, wie `server_tick` sie angibt. Spätere Versionen können weitere Status ergänzen. |
+
+## player_profile_result
+
+Ergebnis für die anfragende Plugin-Instanz. Erfordert `net_http`. Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die die Abfrage zurückgibt. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen. |
+| `cached` | `bool` | nein | Treffer im gemeinsamen, größenbegrenzten Profilcache, auch bei einem gespeicherten negativen Ergebnis. |
+| `status` | `i32` | nein | `ok` bei Erfolg, `not_found`, wenn kein Konto passt oder eine reine Cacheabfrage nichts findet, `io_error`, wenn die Kontodienste ausfallen oder nach Fehlern pausieren, `budget_exceeded` bei einem zu großen Profil. |
+| `profile` | `nbt` | nein | UUID, Name und Eigenschaften mit optionalen Signaturen. Der Server kann Eigenschaften im Ereignis nach Namen gruppieren. Optional. |
+
+## portal_exit
+
+Wird einmal für die Entität ausgelöst, die das Portal durchquert. Nach `portal_use` und etwaigen Änderungen in `player_teleport` stehen Landepunkt und Geschwindigkeit fest. Ein Filter wählt diese Entität aus. Die Reise kann noch scheitern. Für das Setzen und Löschen von `velocity` ist `world_write` nötig. Das Ereignis lässt sich nicht abbrechen. Brich `portal_use` ab, um eine Reise zu stoppen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die reisende Entität in der Ausgangswelt. Alles außer Spielern liest du mit `entity_snapshot`. Die NBT-Daten sind hier nicht lesbar, und auf dem Weg in eine andere Welt liefern die übrigen Aufrufe `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
+| `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt nach etwaigen Änderungen. |
+| `portal` | `str` | nein | Der ursprüngliche Weg, `nether`, `end` oder `gateway`. |
+| `destination` | `vec3` | nein | Die endgültigen Landekoordinaten in `to`. |
+| `before` | `vec3` | nein | Die Bewegung, die in die Berechnung eingeht. Bei Spielern ist das die letzte dem Server bekannte Bewegung. Bei einem Fahrzeug kann es die des Fahrers sein. Sie kann von der gespeicherten Geschwindigkeit abweichen. |
+| `proposed` | `vec3` | nein | Die übliche absolute Geschwindigkeit nach einer Drehung oder einem Zurücksetzen, in Blöcken pro Tick. Sie kann außerhalb dessen liegen, was `velocity` annimmt. |
+| `velocity` | `vec3` | ja | Absolute Geschwindigkeit für diese Reise. Das Feld fehlt anfangs. Jede Komponente muss endlich sein und zwischen -10 und 10 Blöcken pro Tick liegen, beide Grenzen eingeschlossen. Auch beim Wert von `proposed` gilt die Geschwindigkeit als absolut. Entferne das Feld, um die üblichen relativen Flags beizubehalten. Optional. |
 
 ## entity_change_block
 

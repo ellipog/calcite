@@ -47,6 +47,7 @@ export const CAPABILITIES = {
 	web: 'trusted',
 	live: 'trusted',
 	ore_settings: 'owner',
+	broadcast_filter: 'owner',
 	pause_hold: 'owner',
 	tcp_listen: 'owner',
 	world_files: 'trusted',

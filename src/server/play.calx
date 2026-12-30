@@ -31,7 +31,7 @@ import server.flat_settings.{FlatSettings}
 import server.functions.{FunctionFiles}
 import server.properties.{ServerProperties}
 import server.log.{Entry}
-import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression}
@@ -600,6 +600,8 @@ pub struct World {
     /// The plugins' registries where they register entity types, which its levels make and keep
     /// (CAL-1592).
     pub custom_entities: Shared<PluginRegistries>? = none
+    /// The same where they register mob effects.
+    pub custom_effects: Shared<PluginRegistries>? = none
     spawn_templates: List<u32> = List<u32>()
     pub natural: Natural? = none
     pub mobs: List<Mobs> = List<Mobs>()
@@ -761,6 +763,7 @@ impl World {
             if r.value.custom_count(REGISTRY_ENTITY_TYPE) > 0 {
                 world.custom_entities = some(r.copy())
             }
+            if r.value.custom_count(REGISTRY_MOB_EFFECT) > 0 { world.custom_effects = some(r.copy()) }
         }
         if let r = registries.value.find(String("world_clock")) {
             world.clocks = Clocks.new(registries.value.synced[r].entries)
@@ -938,9 +941,7 @@ impl World {
                 return false
             },
         }
-        var climate = Temperatures.of(source.temperatures.copy(), source.frozen.copy(), source.precipitation.copy())
-        climate.downfalls = some(Shared(source.downfalls.copy()))
-        self.climate = some(Shared(climate))
+        self.climate = some(Shared(Temperatures.of(source.temperatures.copy(), source.frozen.copy(), source.precipitation.copy(), source.downfalls.copy())))
         self.natural_source = some(source)
         self.natural = some(natural)
         self.random_ticks = some(ticks)
@@ -1039,6 +1040,7 @@ impl World {
         self.natural_source = source
         self.custom_blocks = some(tables.custom.copy())
         self.custom_entities = if tables.custom.value.custom_count(REGISTRY_ENTITY_TYPE) > 0 { some(tables.custom.copy()) } else { none }
+        self.custom_effects = if tables.custom.value.custom_count(REGISTRY_MOB_EFFECT) > 0 { some(tables.custom.copy()) } else { none }
         self.learn_plugin_types()
         for d in mut self.dims {
             if let gen = d.gen.take() {
@@ -2001,8 +2003,8 @@ pub struct NaturalSource {
     pub temperatures: List<f32>
     pub frozen: List<bool>
     pub precipitation: List<bool>
-    /// And its downfall, which only plugins ask (CAL-2839).
-    pub downfalls: List<f32> = List<f32>()
+    /// The downfall of each biome with both climate values, by the same registry ID (D2859).
+    pub downfalls: List<f32?> = []
 }
 
 // The name of the attribute of what spawns at a place.
@@ -2025,12 +2027,15 @@ pub fn natural_source(registries: Registries, table: BlockStates) -> NaturalSour
     var temperatures = List<f32>()
     var frozen = List<bool>()
     var precipitation = List<bool>()
-    var downfalls = List<f32>()
+    var downfalls = List<f32?>()
     for i in 0..registries.synced[r].full.len() {
         let tag = try full_tag(registries.synced[r], i32.wrap(i))
         attributes.push(tag_field(tag, "attributes"))
-        temperatures.push(float_of(tag_field(tag, "temperature")))
-        frozen.push(match tag_field(tag, "temperature_modifier") {
+        let temperature = tag_field(tag, "temperature")
+        let modifier = tag_field(tag, "temperature_modifier")
+        downfalls.push(biome_downfall(temperature, modifier, tag_field(tag, "downfall")))
+        temperatures.push(float_of(temperature))
+        frozen.push(match modifier {
             Tag.Str(s) => s == "frozen",
             _ => false,
         })
@@ -2038,7 +2043,6 @@ pub fn natural_source(registries: Registries, table: BlockStates) -> NaturalSour
             Tag.Byte(v) => v != 0,
             _ => false,
         })
-        downfalls.push(float_of(tag_field(tag, "downfall")))
     }
     let reduced = registries.synced[r].tag_ids(Identifier { namespace: "minecraft", path: "reduce_water_ambient_spawns" })
     let slimes = registries.synced[r].tag_ids(Identifier { namespace: "minecraft", path: "allows_surface_slime_spawns" })
@@ -2106,6 +2110,20 @@ fn enemy(type_name: str, count: own Tag, weight: i32) -> Tag {
     m.insert(String("count"), count)
     m.insert(String("weight"), Tag.Int(weight))
     return Tag.Compound(m)
+}
+
+// Only expose a climate pair if both fields are numeric. An absent modifier is the default,
+// but an unknown modifier has no temperature rule we could apply (D2859).
+fn biome_downfall(temperature: Tag, modifier: Tag, downfall: Tag) -> f32? {
+    if temperature.int_value() == none or downfall.int_value() == none { return none }
+    match modifier {
+        Tag.End => {},
+        Tag.Str(s) => {
+            if s != "none" and s != "frozen" { return none }
+        },
+        _ => return none,
+    }
+    return some(float_of(downfall))
 }
 
 // A number of the registries' data as `Codec.FLOAT` reads it, `Number.floatValue`.

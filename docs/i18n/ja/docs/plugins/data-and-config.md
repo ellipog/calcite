@@ -186,7 +186,39 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
+再読み込み後も `SectionPath` を保持し、最新の設定を `read` または `defaults` に渡せます。`SectionPath.root()` から始めるか、TOML のパスを解析してください。`child` は文字列全体を 1 個のキーとして追加するため、この例では `north.east` が 1 つのグループ名になります。`parent` で 1 階層上に移動し、`relative_to` で上位セクションからの相対パスを取得できます。`install` は明示的に設定した値のコピーを持つテーブルをそのパスに置きます。そこにあるローカルの値は、テーブルでない場合も置き換えます。置き換え先の既定値とファイルは変更しません。
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。既定値を重ねるには、優先する値で `set_defaults` を呼び出してから、次の値で `fill_defaults` を呼び出します。`get_defaults()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
+
+混在する配列には `array(path)` を使います。ファイルの配列を空でも丸ごと選びます。キーがない場合や値の型が違う場合は既定の配列を選び、それもなければ `none` を返します。`array_or(path, fallback)` は設定の既定値の代わりに指定したリストを使い、省略時は `[]` を使います。`is_array(path)` が既定値を調べるのはファイルにキーがない場合だけです。不正なパスやスカラーを経由するパスは引き続きエラーになります。
+
+次の例では各ウェーブの個体数を 1 から 64 の範囲に絞ります。`waves.sizes = [4, "8", false, 0, 4]` なら `[4, 8, 4]` を返します。
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+`ConfigArray` の各メソッドは変換できない要素を飛ばし、順序と重複を保ちます。既定値で再試行しません。`strings()` は文字列、数値、真偽値を受け付けます。`bools()` は真偽値と、完全に一致する文字列 `"true"`、`"false"` を受け付けます。`sections()` はテーブルだけを選びます。
+
+`i8s()`、`i16s()`、`i32s()`、`i64s()` は、基本多言語面（BMP）の数字を含む 10 進文字列の範囲を確認します。整数の幅を狭めると下位ビットが残ります。`i8s()` では 128 は −128 になり、`"128"` は飛ばされます。浮動小数点数はゼロに向けて切り捨て、範囲外なら上限か下限、NaN ならゼロになります。8 ビットや 16 ビットに変換するときは、浮動小数点数をいったん `i32` にして下位ビットを取ります。`f32s()` と `f64s()` は数値文字列、NaN、無限大を受け付けます。有限値が必要なら確認してください。
+
+`utf16_units()` は UTF-16 の符号単位が一つだけの文字列と、数値を `i32` に変換した後の下位 16 ビットを `u16` として返します。独立した `items` リストを編集し、`settings.set(path, Toml.Array(values.items))` でスナップショットに書き戻します。
 
 24 ビットの整数の色は `get_rgb` で読みます。`x`、`y`、`z` を持つテーブルでは、`get_block_pos` は符号付き 32 ビット整数を要求し、`get_vector` は有限の数値を受け付けます。`get_location` には `world` にワールド名も必要です。角度 `yaw` と `pitch` の単位は度で、既定値はゼロです。個々のフィールドには既定値を適用できます。設定自体がなければ `none` が返ります。フィールドが不足していたり型が違ったりするとエラーになります。
 

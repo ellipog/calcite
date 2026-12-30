@@ -596,7 +596,7 @@ För att flytta en värld stoppar du servern, gör en säkerhetskopia och starta
 
 ## Viloläge {#deep-sleep}
 
-Med `deep-sleep=true` i `calcite.properties` stängs servern av när ingen är inloggad och startar igen när någon ansluter. Det är av som standard. Det är gjort för maskiner som kör många servrar: i en ny värld använde en server som bara var pausad (`pause-when-empty-seconds`) 120 MB minne, medan en i viloläge på Linux använde under 0,1 MB. På Linux använder en server i viloläge ingen processortid alls förrän någon ansluter. På macOS, eller där systemet inte tillåter `execveat` eller `memfd_create`, ligger hela supervisorn kvar i minnet, vilket tar omkring 11 MB på Linux.
+Med `deep-sleep=true` i `calcite.properties` stängs servern av när ingen är inloggad och startar igen när någon ansluter. Det är av som standard. Det är gjort för maskiner som kör många servrar: i en ny värld använde en server som bara var pausad (`pause-when-empty-seconds`) 120 MB minne, medan en i viloläge på Linux använde under 0,1 MB. På Linux använder en server i viloläge ingen processortid alls förrän någon ansluter. Om `execveat` inte är tillgängligt försöker Calcite starta om via `/proc/self/exe`. På macOS, eller om systemet blockerar omstarten eller användningen av `memfd_create`, ligger hela supervisorn kvar i minnet, vilket tar omkring 11 MB på Linux.
 
 När ingen har varit inloggad på `deep-sleep-after-seconds` sekunder sparar servern och stoppas, precis som med `stop`. [Supervisorn](#when-the-server-crashes) fortsätter köra med samma process-ID, så en hostingpanel eller en container ser fortfarande servern som igång. Medan servern är i viloläge gör supervisorn detta:
 

@@ -36,6 +36,14 @@ A reivindicação funciona como em [Provedores](providers.md): exige a capacidad
 
 `stages:` escolhe o que a reivindicação cobre, como uma máscara: `1 << stage` para cada [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 para o ponto de nascimento e 256 para a busca de estruturas. `stages: 36` cobre `terrain` e `features`. Omita `replace: true` para usar um wrapper nos estágios de chunk. Com `stages:`, `@override` se registra com `worldgen_claim` em vez de `provider_claim`. `worldgen_claim` falha com `bad_argument` para uma máscara vazia, um bit desconhecido ou um alvo que não é `*` nem um ID com namespace, com `conflict` quando o plugin já reivindica um dos estágios para o alvo, e com `wrong_phase` depois do carregamento.
 
+**`complete` (1.132)**. Apenas `--render-generator` e `--check-generator` com um único plugin oferecem esta etapa. Ela não está disponível no servidor. Gera um chunk independente a partir de ar, com biomas e elementos do terreno. O Calcite calcula os mapas de altura. As ferramentas pulam a geração inicial de mobs do vanilla e comparam as entidades fornecidas pelo gerador. `complete` exige `complete_worldgen`, o modo de substituição, uma dimensão específica e a máscara 512 sem outros bits. Reivindicações de outras etapas de chunk para a dimensão, inclusive com curingas, e de tipos de característica retornam `conflict`. A posição de spawn (128) e a busca de estruturas (256) podem ser reivindicadas ao lado, cada uma por conta própria.
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+Em um servidor em execução essa reivindicação falha com `unsupported` e o plugin não carrega, então use-a em um plugin feito para as ferramentas. Para ver uma prévia do plugin que você publica, registre-o à mão como em [Quando roda](#when-it-runs): reivindique 512 quando `has_feature(FEATURE_COMPLETE_WORLDGEN)` for verdadeiro e as suas etapas normais caso contrário.
+
+Retorne `calcite.complete_chunk.biome_plane(columns)` com 16 IDs de bioma registrados na ordem `4 * quart_z + quart_x` para as seções de ar omitidas. Seções gravadas usam 64 IDs próprios. Em caso de erro ou plano inválido, todas as gravações são descartadas. A ordem e as novas tentativas não devem alterar o resultado. Nunca escreva além dos limites do chunk. O chunk inteiro tem o orçamento de tempo de uma etapa, 500 ms por padrão.
+
 ## Quando roda {#when-it-runs}
 
 Bibliotecas nativas podem gerar terreno, tanto as que você compila quanto as que o servidor compila. Uma pré-compilada precisa do mesmo que qualquer outra: com `require-trusted-plugins=true`, o ID dela em `trusted-plugins`. Para o servidor compilar a partir do código-fonte, use `compile-source-plugins=true` e coloque o ID em `trusted-source-plugins`. Um provedor WASM não precisa de nenhuma dessas configurações. No Calcite 1.0 e 1.1, uma biblioteca nativa pré-compilada não consegue gerar terreno. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
@@ -51,6 +59,41 @@ Mundos superplanos e de depuração também executam esses estágios. Neles, um 
 Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
+
+Para remover alguns inícios antes de posicionar as estruturas, envolva apenas esta etapa com `stages: 1`. O exemplo solicita os inícios à próxima camada com `Prune.call_next` e mantém todas as estruturas exceto as minas abandonadas. Um início descreve o plano para este chunk. Ele não confirma que algum bloco já foi posicionado.
+
+`/locate`, mapas de exploração, olhos de ender e golfinhos ignoram esse filtro. Eles podem apontar para o início de uma estrutura que nunca será gerada.
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` espera NBT independente com IDs que incluam o namespace, as coordenadas do chunk atual e uma lista de peças com pelo menos um elemento. Cada peça precisa de seis coordenadas inteiras na ordem correta no array `BB`. O filtro rejeita entradas malformadas ou duplicadas, mais de 64 níveis de contêineres aninhados e dados que excedam 2 MiB no formato codificado ou no cálculo de tamanho do NBT pelo servidor. O servidor continua verificando as referências a registros e modelos.
+
+Se o tamanho codificado ou o tamanho do NBT calculado pelo servidor ultrapassar 2 MiB, o SDK retornará `STATUS_BUDGET_EXCEEDED`. O mesmo código é retornado se o aninhamento passar de 64 níveis de contêineres. Nesse caso, o exemplo pula a filtragem de todo o chunk e retorna os bytes da próxima camada sem alterações. Assim, todos os inícios são preservados e a geração continua. Outros erros ainda fazem a chamada ao provedor falhar.
+
+Com `len` e `get`, você pode ler o ID da estrutura, as coordenadas do chunk, o número de referências e as peças com seus IDs e limites inclusivos. `retain` preserva a ordem e todos os bytes de cada início mantido, inclusive os campos desconhecidos. Se você mantiver tudo, receberá os bytes originais. Se remover tudo, receberá uma lista vazia codificada. Um buffer de bytes vazio reutilizaria o resultado da próxima camada.
 
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin. O chunk dela não é enviado nem salvo, e o servidor o pede de novo. Isso também vale quando um wrapper ignora uma chamada que falhou abaixo dele.
 
@@ -146,7 +189,7 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_config()` | A configuração do plugin para o mundo em geração: a que o mundo guarda ou a de `worldgen_config_offer`. | Vazia se não houver nenhuma. |
 | `worldgen_section_read(section_y)` | Uma `ChunkSection`: 4096 IDs de estado de bloco no índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma e a contagem de blocos que não são ar. `section_y` é o índice da seção, o Y do bloco dividido por 16. | `bad_argument` para uma seção fora do mundo. |
 | `worldgen_section_write(section_y, section)` | Nada. O host recalcula `non_air`. | `bad_argument` para uma seção fora do mundo ou um ID de estado ou de bioma desconhecido. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. `wrong_phase` em `initial_mobs`. |
-| `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. `bad_argument` para um mapa de altura que não existe ou uma altura fora desse intervalo. `bad_layout` se `heights` não tiver 1024 bytes. `wrong_phase` em `initial_mobs`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. `bad_argument` para um mapa de altura que não existe ou uma altura fora desse intervalo. `bad_layout` se `heights` não tiver 1024 bytes. `wrong_phase` em `initial_mobs`, `complete`. |
 | `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. `bad_argument` se uma coordenada não for finita ou passar dos limites do mundo, o NBT não vazio não for um único composto ou o NBT tiver `Passengers`; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `bad_handle` para um handle que não é um tipo de entidade; `bad_layout` para NBT malformado. |
 | `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. `bad_layout` para NBT malformado; `bad_argument` se o NBT não for um único composto ou se `id` faltar, não for um identificador ou não nomear nenhuma entidade de bloco; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `wrong_phase` em `initial_mobs`. |
 | `worldgen_density(function, x, y, z)` | A densidade em um bloco. | Resolva a função em `REGISTRY_DENSITY_FUNCTION` com `id_resolve` durante a etapa. A amostragem usa a semente e os datapacks da dimensão em geração, sem consumir números aleatórios da etapa. `bad_handle` para um handle que não é uma entrada do registro de funções de densidade. `wrong_phase` quando a etapa não tem fonte de densidade. `bad_argument` se a amostragem falhar. |

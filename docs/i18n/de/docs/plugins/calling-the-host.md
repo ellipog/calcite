@@ -66,12 +66,14 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_now_millis` | Millisekunden seit Beginn der Unix-Epoche. Der Host liest und speichert den Wert einmal zu Beginn jedes Ticks, damit alle Aufrufer im selben Tick dieselbe Zeit erhalten. Bei der Weltgenerierung nicht verfügbar. | |
 | `server_time_zone` | Der Name der Zeitzone, in der der Rechner des Servers steht, laut tz-Datenbank, etwa `Europe/Oslo`. `UTC`, wenn der Rechner keinen angibt. | |
 | `server_players` | Je ein `PlayerInfo` für alle Spieler, die zu Beginn des Ticks online waren, in fester Reihenfolge. Bei der Weltgenerierung nicht verfügbar. | `wrong_phase`, wenn dem Host kein Spielerverzeichnis vorliegt, etwa beim Laden. |
-| `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
+| `server_broadcast` | Reiht eine Systemnachricht für alle angemeldeten Spieler oder nur für Spieler mit einer bestimmten Berechtigung ein. Die Konsole erhält standardmäßig eine Kopie. In den Scopes region, global und server verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. `denied` während `plugin_broadcast`, auch in Diensten, die der Handler aufruft. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
+| `server_build` | Lies den Veröffentlichungskanal, die Versionen und die verfügbaren Build-Angaben des Servers. | |
 | `server_plugins` | Aktivierte Plugins in Ladereihenfolge, pro Zeile ein Paar `id version` ohne Build-Metadaten. Außerhalb der Weltgenerierung. Benötigt `messaging`. | `budget_exceeded` bei mehr als 1 MiB. |
 | `server_data_version` | Die Zahl, die das Spiel dem Format seiner gespeicherten Daten gibt. Sie steigt mit jeder Version: 5141 für 26.4.1. | |
 | `server_data_packs` | Die vom Server gefundenen Datenpakete und welche davon aktiviert sind, als NBT. Mit `refresh` sucht er vorher neu danach, was nur im Server-Scope geht. | `wrong_scope` für `refresh` in einem anderen Scope, `wrong_phase`, solange der Server nicht bereit dafür ist. |
+| `plugin_description` | Mit `messaging` die deklarierte API-Version, den Anzeigenamen und die Abhängigkeiten lesen. | Eine ungültige ID ergibt `bad_argument`. Bei einem fehlenden oder deaktivierten Plugin ergibt sich `not_found`. |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
 | `random_bytes` | `len` Bytes aus demselben Zufallsdatenstrom. Im Netzwerk-Scope nicht verfügbar. | `bad_argument` bei mehr als 65.536 Bytes. |
 
@@ -88,6 +90,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` legt die Reihenfolge für vorhandene kompatible Plugins fest. Ein aufgeführtes Plugin muss keinen Dienst anbieten. `plugin_services` zeigt die Versionen. Zum Aufrufen eines Dienstes holst du dir das Handle mit `service_lookup`.
+
+`PluginDescription.lookup` liefert eine Momentaufnahme. `reloadable` ist die Angabe im Manifest. Eine Abhängigkeit kann fehlen, in einer inkompatiblen Version vorliegen oder passen. Eine passende Version liefert kein Service-Handle. Nach einer Änderung die Beschreibung erneut abfragen. In `on_load` sieht ein Plugin noch seine alte Beschreibung, beim ersten Laden keine. Spätere Versionen können weitere Zustände für Abhängigkeiten ergänzen. Sie kommen als `DependencyState.Other` an.
+
+`ServerBuild.read` erfordert keine Berechtigung. `commit_time` und `base_time` geben die Zeitpunkte des Build-Commits und des letzten enthaltenen Commits von main an. `pins_match` prüft die angegebene API-Hauptversion und eine eventuell vorgegebene Minecraft-Version. Prüfe Berechtigungen und die Unterstützung einzelner Aufrufe gesondert. `channel` ist `release`, `nightly`, `maintenance`, `custom` oder `dev`. Spätere Versionen können weitere ergänzen. Ein selbst kompilierter Server ist `dev` und hat weder Tag noch Commit noch Zeitangaben.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+Die Beschreibung erlaubt bis zu 128 Abhängigkeiten und 512 Versionsvergleiche. Für den geprüften Text und das Ergebnis gelten je 64 KiB. Eine Überschreitung ergibt `budget_exceeded`. `server_plugins` bleibt verfügbar.
 
 ## IDs und Text {#ids-and-text}
 
@@ -172,7 +193,31 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `world_uuid` | Die UUID der Welt bleibt bei einem Neustart erhalten. Ist Bukkits `uid.dat` im Weltordner vorhanden, stammt die UUID aus dieser Datei. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. `stale_handle` |
 | `player_op_level` | Die Operatorstufe zur angegebenen UUID, auch für abgemeldete Spieler. Für Spieler ohne Operatorrechte ist der Wert 0. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
 | `player_sound`, `world_sound` | Spielt einen Sound mit einem Namen wie bei `/playsound` ab. Die Lautstärke richtet sich nach dem Regler für die jeweilige Kategorie `SOUND_CATEGORY_*`. Auch im regionalen Scope verfügbar. | `bad_argument` bei einer ungültigen Sound-ID oder einem unbekannten Regler. |
+| `player_sound_with`, `world_sound_with` | Ergänze den jeweiligen Soundaufruf um `SoundOptions`. Verfügbar in `RegionCtx`, `ServerCtx` und `LiveCtx`. | `bad_argument` bei ungültigen Flags, ungültiger Reichweite oder falsch belegten ungenutzten Feldern. |
 | `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `bad_handle`, wenn das Handle nicht zu einem Spieler gehört. `stale_handle`, wenn der Server den Spieler nicht kennt. `bad_argument` bei einem Standardwert über 6. `denied` innerhalb der eigenen Prüfung eines Berechtigungsanbieters. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen, globalen und Netzwerk-Scope verfügbar. | `wrong_phase` beim Laden. |
+| `network_servers` | Die Server des [Netzwerks](../guide/network.md), zu dem dieser gehört, er selbst eingeschlossen, als NBT-Liste. `servers(ctx)` aus dem SDK liest sie. Leer für einen Server ohne Netzwerk. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+
+## Positionsabhängige Sounds {#positional-sounds}
+
+Verwende `calcite.sounds.SoundEvent` in `RegionCtx` oder `ServerCtx`. `play_to` sendet die Vorschau ohne serverseitige Entfernungsprüfung an einen Spieler. Die Position `at` liegt in seiner Welt. `play_at` sendet den Glockenton an Spieler in `world`, die weniger als 24 Blöcke entfernt sind. Die Reichweite bestimmt, wer den Sound erhält. Der Client blendet ihn dann über `16 × max(1, volume)` Blöcke aus, sofern das Paket keine andere `attenuation_distance` angibt. Deshalb hat die Glocke eine Lautstärke von 1,5, damit sie so weit zu hören ist.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+Der Standardradius für `SoundEvent.Named` und Inline-Sounds ohne feste Reichweite beträgt `16 × max(1, volume)` Blöcke. Für einen Sound, den dein Plugin mit einer Reichweite registriert hat, gilt diese Reichweite. Mit `SoundEvent.Inline` kannst du den Radius auch für einen eingebauten Sound festlegen. Lautstärke und Tonhöhe sind standardmäßig 1. Mit einem expliziten `i64`-Seed, auch null, kann der Client dieselbe Variante wählen, ohne dass der Server eine Zufallszahl aus der Welt zieht. Ohne Seed zieht er eine Zahl pro Sound.
+
+Kombiniere bei direkten Aufrufen die Bits von `SoundFlag` in `SoundOptions.flags` (`u32`). Setze `1` für einen vorgegebenen `seed`, `2` für einen Inline-Sound und `4` für eine feste Reichweite `range` in Blöcken (endlicher, nicht negativer `f32`-Wert). Bit `4` erfordert `2`. Lasse ungenutzte Felder und Bits auf null.
 
 Signaturen, Geltungsbereiche und Datenlayouts findest du in der Referenz unter [Grundfunktionen](api/core.md), [Server, Zeit und Zufallswerte](api/server.md), [IDs mit Namensraum](api/id.md) und [Text](api/text.md).
