@@ -51,7 +51,6 @@ pub enum Value {
 
 /// Which of the limits on what's followed were reached, after which some of it isn't told apart any more.
 pub struct Full {
-    pub texts: bool = false
     pub held: bool = false
     pub patterns: bool = false
     pub joins: bool = false
@@ -87,19 +86,7 @@ fn swaps(p: Program, how: CallKind, m: Member) -> (String, String)? {
 }
 
 impl Full {
-    /// What the report says of them, for a server's owner, with their names at the end.
-    pub fn said(self) -> String? {
-        var names: List<str> = []
-        for (is_full, name) in [(self.texts, "MOST_TEXTS"), (self.held, "MOST_HELD"), (self.patterns, "MOST_PATTERNS"), (self.joins, "MOST_JOINS")] {
-            if is_full {
-                names.push(name)
-            }
-        }
-        if names.is_empty() {
-            return none
-        }
-        return some("the converter couldn't follow everything this plugin looks up by name, so a part of it may be missing ({names.join(", ")})")
-    }
+    pub fn is_any(self) -> bool { return self.held or self.patterns or self.joins }
 }
 
 pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
@@ -109,10 +96,8 @@ pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
 const PLUGINS_WITHIN: [str; 4] = ["io/papermc/paper/plugin/manager/", "io/papermc/paper/plugin/storage/", "io/papermc/paper/plugin/entrypoint/Launch", "io/papermc/paper/plugin/provider/type/"]
 const GRAPH_ASKS: [str; 4] = ["getSubclasses", "getClassesImplementing", "getAllClassesImplementing", "getSubinterfaces"]
 
-/// The most texts a place has before it's any text, which plugins with many libraries get to: which ones
-/// come before the limit is luck. Then the most that a changed or a joined one can be, and how long one
-/// can be: a name is shorter.
-const MOST_TEXTS: usize = 2000
+/// The most that a changed or a joined text can be, and how long one can be: a name is shorter. How many texts a place has isn't
+/// limited: a few plugins have several thousand at one, and following them all takes them a second longer (CAL-2839).
 const MOST_CHANGED: usize = 200
 const MOST_JOINED: usize = 64
 /// The most values all places can have together, which is several times what the largest plugins come
@@ -341,7 +326,6 @@ struct Held {
     ids: List<i32> = []
     /// The same, once there are many.
     known: Ids = Ids {}
-    texts: usize = 0
     /// How many have gone on from here.
     sent: usize = 0
 }
@@ -393,6 +377,10 @@ impl Queue {
 pub struct Flow {
     /// Which of the limits were reached.
     pub full: Full = Full {}
+    /// Whether a limit left each node without some of its values, or one that goes on to it, and who asked for names past one. Empty
+    /// until there's one.
+    cut: List<bool> = []
+    cut_askers: List<Asker> = []
     values: List<Value> = []
     /// The kind of each.
     kinds: List<u8> = []
@@ -791,13 +779,6 @@ impl Flow {
         self.add_id(node, id)
     }
 
-    fn is_text(self, id: i32) -> bool {
-        return match self.values[usize.wrap(id)] {
-            Text(_) => true,
-            _ => false,
-        }
-    }
-
     // The kinds of values that matter at a node, once that's known.
     fn matter_at(self, node: usize) -> u8 {
         if self.needs.is_empty() {
@@ -828,17 +809,9 @@ impl Flow {
         }
         let set = usize.wrap(self.set_of[node])
         var new_id = id
-        if self.is_text(id) {
-            if self.sets[set].texts > MOST_TEXTS {
-                return
-            }
-            if self.sets[set].texts == MOST_TEXTS {
-                self.full.texts = true
-                new_id = self.value(Value.AnyText)
-            }
-        }
         if self.held_by_all >= MOST_HELD and self.sets[set].ids.len() >= FEW {
             self.full.held = true
+            self.cuts(node)
             new_id = self.any_like(new_id)
         }
         let many = self.sets[set].ids.len() > 16
@@ -847,9 +820,6 @@ impl Flow {
         }
         self.sets[set].ids.push(new_id)
         self.held_by_all += 1
-        if self.is_text(id) {
-            self.sets[set].texts += 1
-        }
         if self.sets[set].ids.len() == 17 {
             for had in self.sets[set].ids.copy() {
                 _ = self.sets[set].known.put(had)
@@ -1009,6 +979,32 @@ impl Flow {
     }
 
     /// What can be at a place.
+    fn is_cut(self, node: usize) -> bool { return node < self.cut.len() and self.cut[node] }
+
+    fn cuts(mut self, node: usize) {
+        while self.cut.len() <= node { self.cut.push(false) }
+        self.cut[node] = true
+    }
+
+    /// The plugin's own classes that look for something by a name which a limit may have kept from here, by their names in the code.
+    pub fn cut_off(self, p: Program) -> List<String> {
+        var out = Set<String>()
+        for a in self.cut_askers {
+            if not p.is_librarys(a.file) { out.insert(p.files[a.file].name.copy()) }
+        }
+        for (n, a) in self.asked_at {
+            if self.is_cut(self.one(n)) and not p.is_librarys(a.file) { out.insert(p.files[a.file].name.copy()) }
+        }
+        for s in self.sites {
+            let asked: List<usize?> = [some(s.class), s.name, s.takes]
+            if asked.any(|n| if let one = n { self.is_cut(self.one(one)) } else { false }) and not p.is_librarys(s.file) { out.insert(p.files[s.file].name.copy()) }
+        }
+        var all: List<String> = []
+        for name in out { all.push(name.copy()) }
+        all.sort()
+        return all
+    }
+
     pub fn at(self, for_node: usize) -> List<Value> {
         let node = self.one(for_node)
         if self.set_of[node] < 0 {
@@ -2801,6 +2797,7 @@ impl Flow {
     // Hands what's new at a node to the ones after it, and to the steps that read it.
     fn pass_on(mut self, p: mut Program, server: Names, n: usize) {
         self.is_waiting.remove(n)
+        let is_cut = self.is_cut(n)
         let set = usize.wrap(self.set_of[n])
         let had = self.sets[set].sent
         let matter = self.matter_at(n)
@@ -2811,6 +2808,7 @@ impl Flow {
             let to = self.edges[usize.wrap(e)].to
             let lets = self.edges[usize.wrap(e)].lets
             let node = self.one(to)
+            if is_cut { self.cuts(node) }
             let by = lets.kinds() & self.matter_at(node)
             for id in fresh {
                 let kind = self.kinds[usize.wrap(id)]
@@ -2828,6 +2826,10 @@ impl Flow {
             steps = all.copy()
         }
         for s in steps {
+            if is_cut {
+                let to = self.one(self.steps[s].to)
+                self.cuts(to)
+            }
             // These need all there is. Once it was too much to tell apart, more makes no difference.
             let enough = match self.steps[s].does {
                 Join => MOST_JOINED,
@@ -2855,6 +2857,8 @@ impl Flow {
         self.joins_done += 1
         if self.joins_done > MOST_JOINS {
             self.full.joins = true
+            let node = self.one(to)
+            self.cuts(node)
             self.add(to, Value.AnyText)
         } else if does == Does.Join {
             let pieces = self.steps[i].pieces.copy()
@@ -3272,6 +3276,7 @@ impl Flow {
                 self.patterns += 1
                 if self.patterns > MOST_PATTERNS {
                     self.full.patterns = true
+                    self.cut_askers.push(asker.copy())
                     self.find_class(mut p, server, Value.AnyText, from, to)
                     return
                 }
