@@ -390,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` tar emot en sparad sammansatt NBT-tagg av typen `minecraft:campfire` på högst 1 MiB. `Items` kan saknas eller innehålla enbart upptagna platser. Varje stapel måste ha ett eget `Slot` av typen byte från 0 till 3. Värden som saknas i `CookingTimes` och `CookingTotalTimes` börjar på noll. Bara de fyra första heltalen i varje array räknas. En annan typ av blockentitet ger `bad_argument`. Felaktigt formaterade platser eller tider ger `bad_layout`. Fel från blocket och föremålen skickas vidare.
 
+## Bryggställ {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` läser av menyns fyra räknare på en gång i den aktuella regionen eller på servern med `whole_world`. Det första paret visar återstående tid och total tid i tick. Det andra visar återstående laddningar och hur många den senaste påfyllningen gav. Det kan fortfarande finnas oanvänt bränsle i bränslefacket.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Vid `brew_start` har bryggstället redan använt en laddning. Ändringar av den föreslagna tiden får effekt när alla hanterare är klara. Vid `brew` återstår ett tick, före eventuell påfyllning under samma tick och innan ingrediensen förbrukas.
+
+`BrewingStand.decode(bytes)` tar emot en sparad sammansatt tagg för `minecraft:brewing_stand` på högst 1 MiB. Om värden för `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) och `total_fuel` saknas används 0, 400, 0 respektive 20. Ett nytt ställ sparar 0 för båda totalerna fram till den första brygden och påfyllningen, så kontrollera dem innan du dividerar. Ett värde som inte är ett tal ger `bad_layout`. En annan blockentitet ger `bad_argument`.
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.

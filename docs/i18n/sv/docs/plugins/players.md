@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
+## Receptbok {#recipe-book}
+
+Använd `RecipeBook.read(ctx, player)` i ett region-, server- eller liveanrop som kan läsa spelarens entitet. Anropet läser hela den sammansatta taggen på en gång. Gränsen på 1 MiB för `entity_nbt_read` gäller. Har du redan taggen kan du använda `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Om `recipeBook` saknas blir resultatet `none`. En tom bok har två tomma mängder. `known` innehåller recepten som spelaren har lärt sig och `highlighted` de som fortfarande är markerade för visning. Båda bevarar den sparade ordningen på ID:n med namnrymd. Efter en omladdning kan båda innehålla ID:n för borttagna recept. Att spelaren kan ett recept innebär inte att spelaren kan tillverka föremålet.
+
+För `crafting`, `furnace`, `blast_furnace` och `smoker` visar `open` och `filtering` om fliken är öppen och om spelaren har valt att bara visa recept som går att använda nu.
+
 ## Ändra en spelare {#changing-a-player}
 
 | Anrop | Gör | Misslyckas med |

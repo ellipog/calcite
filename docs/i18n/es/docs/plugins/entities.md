@@ -177,6 +177,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
 
+## Plantillas de entidades {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` lee hasta 64 KiB de SNBT con un máximo de 64 niveles de anidamiento. Si ya tienes un compuesto, usa `EntityTemplate.from_nbt(ctx, tag)`. Ambos métodos resuelven la cadena `id` como tipo de entidad. `id()` da el nombre completo y `nbt()` devuelve una copia nueva. Puedes conservar la plantilla entre llamadas.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Indica la posición al generar la entidad. Las plantillas rechazan `Pos`, `leash` y `RaidId` en la raíz y reservan `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` y `RootVehicle` a cualquier profundidad, incluso en datos personalizados. Otras referencias, como el dueño, el equipo o los recuerdos del cerebro, se copian tal cual.
+
+`spawn` vuelve a resolver el nombre y llama a `entity_spawn` en una región, o en el servidor con `whole_world`. Necesita `world_write`. Si solo das el ID, se usan los valores predeterminados. El análisis no comprueba si se puede invocar ese tipo. Cada solicitud aceptada reserva un identificador nuevo. El mundo aún puede rechazar la generación después de la llamada.
+
 ## Entidades de visualización e interacción {#displays-and-interactions}
 
 `calcite.displays` modifica entidades guardadas para todos los jugadores que las ven. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Crear y editar requiere `world_write` y los cambios se aplican al final del paso. Para que solo un jugador vea el objeto, usa uno virtual.

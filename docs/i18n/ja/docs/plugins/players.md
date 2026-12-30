@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
+## レシピブック {#recipe-book}
+
+プレイヤーのエンティティを読み取れるリージョン、サーバー、ライブの各呼び出しで `RecipeBook.read(ctx, player)` を使えます。複合タグ全体を一度に読み取るので、`entity_nbt_read` の上限である 1 MiB が適用されます。すでにタグがある場合は `RecipeBook.from_nbt(tag)` を使います。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+`recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
+
+`crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |

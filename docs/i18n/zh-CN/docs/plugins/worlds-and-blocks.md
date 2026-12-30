@@ -390,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` 接受单个已保存的 `minecraft:campfire` 复合标签，大小上限为 1 MiB。`Items` 可以省略，也可以只列出有物品的位置。每个物品堆的 `Slot` 必须是 0 到 3 之间互不重复的字节值。`CookingTimes` 和 `CookingTotalTimes` 中缺失的值按零计算，每个数组只取前四个整数。其他类型的方块实体会返回 `bad_argument`，位置或时间格式错误会返回 `bad_layout`。方块和物品的错误会原样返回。
 
+## 酿造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` 在当前区域内或具有 `whole_world` 权限的服务器上下文中一次读取菜单的四个计数器。下例中的第一组数值表示剩余时间和总时长，单位为游戏刻。第二组表示剩余燃料次数和上次补充燃料时获得的总次数。燃料槽中可能还有尚未使用的物品。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+触发 `brew_start` 时，酿造台已消耗一次燃料。对预计时长的修改会在各处理函数返回后生效。触发 `brew` 时还剩一个游戏刻，此刻可能发生的燃料补充和原料消耗都尚未执行。
+
+`BrewingStand.decode(bytes)` 接受一个已保存的 `minecraft:brewing_stand` 复合标签，大小上限为 1 MiB。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`) 和 `total_fuel` 对应的值缺失时，默认值依次为 0、400、0 和 20。新放置的酿造台在首次酿造和首次添加燃料之前，两个总量都保存为 0，因此做除法前请先检查。非数值计数器返回 `bad_layout`，其他方块实体返回 `bad_argument`。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。

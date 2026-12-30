@@ -177,6 +177,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Modelos de entidades {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` lê até 64 KiB de SNBT com no máximo 64 níveis de aninhamento. Se já tiver uma tag composta, use `EntityTemplate.from_nbt(ctx, tag)`. Ambos consultam a string `id` no registro de tipos de entidade. `id()` fornece o nome completo e `nbt()` retorna uma nova cópia. É possível guardar o modelo entre chamadas.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Informe a posição ao gerar a entidade. Os modelos rejeitam `Pos`, `leash` e `RaidId` na raiz e reservam `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` e `RootVehicle` em qualquer nível, inclusive nos dados personalizados. Outras referências, como o dono, a equipe ou as memórias do cérebro, são copiadas como estão.
+
+`spawn` consulta o nome novamente e usa `entity_spawn` em uma região, ou no servidor com `whole_world`. Ele precisa de `world_write`. Se informar apenas o ID, os valores padrão serão mantidos. A leitura não verifica se o tipo pode ser invocado. Cada solicitação aceita reserva um novo identificador. O mundo ainda pode recusar a geração depois da chamada.
+
 ## Entidades de exibição e interação {#displays-and-interactions}
 
 `calcite.displays` edita entidades salvas para todos os jogadores que as veem. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Criar e editar exige `world_write` e as mudanças entram em vigor no fim da etapa. Para mostrar o objeto a apenas um jogador, use um objeto virtual.

@@ -177,6 +177,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
 
+## Entitetsmallar {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` läser upp till 64 KiB SNBT med högst 64 nivåers nästling. Använd `EntityTemplate.from_nbt(ctx, tag)` om du redan har en sammansatt tagg. Båda slår upp strängen `id` som en entitetstyp. `id()` ger det fullständiga namnet och `nbt()` ger en ny kopia. Du kan spara mallen mellan anrop.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Ange positionen när entiteten skapas. Mallar avvisar `Pos`, `leash` och `RaidId` på rotnivå och reserverar `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` och `RootVehicle` på alla nivåer, även i egna data. Andra referenser, som en ägare, ett lag eller hjärnans minnen, kopieras som de är.
+
+`spawn` slår upp namnet på nytt och anropar `entity_spawn` i en region, eller på servern med `whole_world`. Det kräver `world_write`. Om du bara anger ett ID används de vanliga standardvärdena. Vid inläsningen kontrolleras inte om typen kan framkallas. Varje godkänd begäran reserverar ett nytt handtag. Världen kan fortfarande neka att entiteten skapas efter anropet.
+
 ## Visnings- och interaktionsentiteter {#displays-and-interactions}
 
 `calcite.displays` ändrar sparade entiteter för alla som ser dem. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Att skapa och ändra entiteter kräver `world_write` och ändringarna träder i kraft när steget tar slut. Använd ett virtuellt objekt om bara en spelare ska se det.
