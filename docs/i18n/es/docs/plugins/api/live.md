@@ -204,7 +204,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_block_entity_read
 
-Los datos guardados de la entidad de bloque de una posición. Da `not_found` si no hay ninguna.
+Los datos guardados de la entidad de bloque de una posición. Da `not_found` si no hay ninguna. Desde la 1.173, si es de otro plugin, antes se le pregunta con `block_entity_read`, así que incluye lo que solo tenía en memoria. No se pregunta a uno que está en mitad de una llamada o cuya instancia no está activa, ni a ninguno mientras otro plugin está preguntando a este: entonces da lo último que se escribió. Da `budget_exceeded` cuando otros plugins ya han ocupado en un tick todo lo que permite el watchdog.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Resultado: `bytes`. Un compuesto NBT binario sin nombre.
 
 ## live_block_entity_write
 
-Establece los datos de la entidad de bloque de una posición. Su tipo y su lugar no cambian. En una entidad de bloque del plugin, `client` es lo que reciben los clientes, ahora y con el chunk. En cualquier otra lo decide vanilla.
+Establece los datos de la entidad de bloque de una posición. Su tipo y su lugar no cambian. En una entidad de bloque del plugin, `client` es lo que reciben los clientes, ahora y con el chunk. En cualquier otra lo decide vanilla. Desde la 1.173, el plugin de una entidad de bloque ajena recibe el aviso con `block_entity_data`, después del `place` del bloque. Hasta entonces, las llamadas de contenedor y de almacenamiento sobre ese bloque dan `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

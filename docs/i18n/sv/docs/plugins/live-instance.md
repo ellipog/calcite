@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också.
+Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också. Sedan API 1.173 gäller det också en annan plugins `live_block_entity_write`, och dess `live_block_entity_read` frågar först med `block_entity_read`. Så tar en plugin som flyttar block med sig det du har i minnet.
 
 ### Monstergeneratorer {#spawners}
 
@@ -861,7 +861,7 @@ De flesta av de här dök upp när Create-modden gjordes om till en plugin.
 - **Vad klienter kan få pluginen att minnas.** En payload kan ange vilken position, spelare eller vilket tal som helst. Begränsa hur mycket som behålls för varje spelare, och kasta det vid `player_leave`.
 - **Ett gammalt handtag.** En entitet i en annan värld har ett annat handtag. Behåll UUID:n för det som måste vara, och slå upp dem med `live_entity_by_uuid`.
 - **Ett svar på `craft` som beror på mer än rutnätet.** Servern behåller varje svar.
-- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` och `block_entity_read` under ett anrop: `live_entity_read` ger det som senast behölls.
+- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` under ett anrop: `live_entity_read` ger det som senast behölls.
 - **Ett debugbygge i bruk.** Se [gränser](#limits).
 
 ## Testning {#testing}

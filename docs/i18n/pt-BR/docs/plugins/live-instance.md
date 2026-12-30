@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `block_entity_data` avisa isso, com os dados depois de 24 bytes de mundo, posição e estado. Ele vem depois de `place`, mas `/setblock` e `/fill` com `strict` deixam `place` de fora, então aceite ali também uma entidade de bloco que você não conhece.
+Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `block_entity_data` avisa isso, com os dados depois de 24 bytes de mundo, posição e estado. Ele vem depois de `place`, mas `/setblock` e `/fill` com `strict` deixam `place` de fora, então aceite ali também uma entidade de bloco que você não conhece. Desde a API 1.173, o `live_block_entity_write` de outro plugin também avisa, e seu `live_block_entity_read` pergunta antes com `block_entity_read`. Assim, um plugin que move blocos leva junto o que você guarda na memória.
 
 ### Geradores de criaturas {#spawners}
 
@@ -861,7 +861,7 @@ A maioria destas apareceu enquanto o mod Create era transformado em plugin.
 - **O que os clientes podem fazer o plugin lembrar.** Um payload pode citar qualquer posição, jogador ou número. Limite quanto é guardado para cada jogador, e descarte isso em `player_leave`.
 - **Um handle antigo.** Uma entidade em outro mundo tem outro handle. Guarde UUIDs para o que precisa durar, e procure-os com `live_entity_by_uuid`.
 - **Uma resposta a `craft` que depende de mais do que a grade.** O servidor guarda cada resposta.
-- **Receitas com um manipulador `craft`.** As duas chamadas usam as respostas guardadas pelo servidor. `live_craft` pula receitas sem resposta. `live_craft_preview` para na primeira delas e retorna `pending`. A fabricação normal obtém a resposta, então pode continuar em `pending` até alguém tentar essa grade. Uma chamada live não pode iniciar outra. Pelo mesmo motivo, `entity_save` e `block_entity_read` não vêm durante uma chamada: `live_entity_read` dá o que foi guardado por último.
+- **Receitas com um manipulador `craft`.** As duas chamadas usam as respostas guardadas pelo servidor. `live_craft` pula receitas sem resposta. `live_craft_preview` para na primeira delas e retorna `pending`. A fabricação normal obtém a resposta, então pode continuar em `pending` até alguém tentar essa grade. Uma chamada live não pode iniciar outra. Pelo mesmo motivo, `entity_save` não vem durante uma chamada: `live_entity_read` dá o que foi guardado por último.
 - **Uma compilação de depuração em uso.** Veja [limites](#limits).
 
 ## Testes {#testing}

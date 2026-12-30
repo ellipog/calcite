@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
+命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。自 API 1.173 起，其他插件的 `live_block_entity_write` 也会这样通知，而它的 `live_block_entity_read` 会先用 `block_entity_read` 询问。因此，移动方块的插件也能带走你保存在内存中的内容。
 
 ### 刷怪笼 {#spawners}
 
@@ -861,7 +861,7 @@ impl Notes {
 - **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
 - **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
 - **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
-- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
 - **正式使用调试构建。** 见[限制](#limits)。
 
 ## 测试 {#testing}

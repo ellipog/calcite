@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også.
+Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også. Fra og med API 1.173 gjelder det også en annen plugins `live_block_entity_write`, og dens `live_block_entity_read` spør først med `block_entity_read`. Slik tar en plugin som flytter blokker, med seg det du har i minnet.
 
 ### Skapningsgeneratorer {#spawners}
 
@@ -861,7 +861,7 @@ De fleste av disse dukket opp da Create-moden ble gjort om til en plugin.
 - **Det klienter kan få pluginen til å huske.** En payload kan oppgi en hvilken som helst posisjon, spiller eller et hvilket som helst tall. Begrens hvor mye som beholdes for hver spiller, og kast det ved `player_leave`.
 - **Et gammelt handle.** En entitet i en annen verden har et annet handle. Ta vare på UUID-er for det som skal vare, og slå dem opp med `live_entity_by_uuid`.
 - **Et svar på `craft` som avhenger av mer enn rutenettet.** Serveren beholder hvert svar.
-- **Oppskrifter med en `craft`-behandler.** Begge kallene bruker svar som serveren har lagret. `live_craft` hopper over ubesvarte oppskrifter. `live_craft_preview` stopper ved den første og gir `pending`. Vanlig crafting gir svaret, så det kan fortsette å være `pending` til noen prøver det rutenettet. Et live-kall kan ikke starte et annet. Av samme grunn kommer ikke `entity_save` og `block_entity_read` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
+- **Oppskrifter med en `craft`-behandler.** Begge kallene bruker svar som serveren har lagret. `live_craft` hopper over ubesvarte oppskrifter. `live_craft_preview` stopper ved den første og gir `pending`. Vanlig crafting gir svaret, så det kan fortsette å være `pending` til noen prøver det rutenettet. Et live-kall kan ikke starte et annet. Av samme grunn kommer ikke `entity_save` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
 - **Et debug-bygg i bruk.** Se [grenser](#limits).
 
 ## Testing {#testing}

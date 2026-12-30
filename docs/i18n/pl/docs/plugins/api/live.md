@@ -204,7 +204,7 @@ W razie powodzenia zwraca 0.
 
 ## live_block_entity_read
 
-Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`.
+Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`. Od wersji 1.173 inna wtyczka jest najpierw pytana przez `block_entity_read`, więc wynik obejmuje także to, co trzymała tylko w pamięci. Wtyczka w trakcie wywołania lub bez działającej instancji nie jest pytana. Żadna nie jest pytana, gdy inna wtyczka właśnie pyta tę: wtedy wynikiem jest to, co zapisano ostatnio. Gdy inne wtyczki zajęły w ticku tyle czasu, na ile pozwala watchdog, funkcja zwraca `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym.
 
 ## live_block_entity_write
 
-Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry.
+Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry. Od wersji 1.173 wtyczka będąca właścicielem cudzego bytu blokowego dowiaduje się o tym przez `block_entity_data`, po `place` bloku. Do tego czasu wywołania pojemnika i magazynu tego bloku zwracają `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

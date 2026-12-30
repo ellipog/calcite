@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
+Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna. Od API 1.173 dotyczy to też `live_block_entity_write` innej wtyczki, a jej `live_block_entity_read` najpierw pyta przez `block_entity_read`. Dzięki temu wtyczka przenosząca bloki zabiera też to, co trzymasz w pamięci.
 
 ### Generatory mobów {#spawners}
 
@@ -861,7 +861,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 - **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
 - **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
 - **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
-- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawia się `entity_save`, a `live_entity_read` zwraca ostatnio zachowane dane.
 - **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
 
 ## Testowanie {#testing}

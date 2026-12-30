@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too.
+Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too. Another plugin's `live_block_entity_write` says so too since API 1.173, and its `live_block_entity_read` asks with `block_entity_read` first. So a plugin that moves blocks takes along what you keep in memory.
 
 ### Spawners
 
@@ -861,7 +861,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
-- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
+- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` doesn't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing

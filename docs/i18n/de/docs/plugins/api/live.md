@@ -204,7 +204,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_block_entity_read
 
-Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`.
+Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`. Seit 1.173 wird das andere Plugin vorher mit `block_entity_read` gefragt, sodass auch enthalten ist, was es nur im Speicher hielt. Nicht gefragt wird ein Plugin, das mitten in einem Aufruf ist oder dessen Instanz nicht läuft. Solange ein anderes Plugin dieses hier fragt, wird keines gefragt: Dann kommt, was zuletzt geschrieben wurde. Hielten andere Plugins den Tick schon so lange auf, wie der Watchdog es zulässt, lautet das Ergebnis `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound.
 
 ## live_block_entity_write
 
-Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla.
+Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla. Seit 1.173 erfährt das Plugin einer fremden Blockentität davon durch `block_entity_data`, nach `place` des Blocks. Bis dahin ergeben Container- und Speicheraufrufe für diesen Block `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
