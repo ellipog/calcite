@@ -25,7 +25,7 @@ export interface GithubDict {
 	waitNote: string;
 	people: string;
 	peopleNote: string;
-	models: { title: string; lead: string; other: string; none: string };
+	models: { title: string; lead: string; other: string; none: string; merged: string; more: string; search: string; nothing: string };
 	days: { title: string };
 	speed: { title: string; lead: string; ci: string; merge: string; pass: string; passNote: string; typicalNote: string };
 	hours: { title: string; lead: string; less: string; more: string; cell: string };
@@ -54,6 +54,10 @@ const en: GithubDict = {
 		lead: 'Every pull request says which AI models were used for it. One that names several counts as an equal part of each.',
 		other: 'Other',
 		none: 'No AI',
+		merged: '{n} merged in the last 28 days',
+		more: 'Show more',
+		search: 'Find a model',
+		nothing: 'No models found',
 	},
 	days: { title: 'Merged per day' },
 	speed: {
@@ -91,6 +95,10 @@ const nb: GithubDict = {
 		lead: 'Hver pull request oppgir hvilke KI-modeller som ble brukt. En som nevner flere, teller like mye for hver av dem.',
 		other: 'Andre',
 		none: 'Uten KI',
+		merged: '{n} flettet de siste 28 dagene',
+		more: 'Vis flere',
+		search: 'Finn en modell',
+		nothing: 'Fant ingen modeller',
 	},
 	days: { title: 'Flettet per dag' },
 	speed: {
@@ -128,6 +136,10 @@ const sv: GithubDict = {
 		lead: 'Varje pull request anger vilka AI-modeller som använts. En som nämner flera räknas lika mycket för var och en.',
 		other: 'Övriga',
 		none: 'Utan AI',
+		merged: '{n} sammanslagna de senaste 28 dagarna',
+		more: 'Visa fler',
+		search: 'Hitta en modell',
+		nothing: 'Inga modeller hittades',
 	},
 	days: { title: 'Sammanslagna per dag' },
 	speed: {
@@ -165,6 +177,10 @@ const de: GithubDict = {
 		lead: 'Jeder Pull Request gibt an, welche KI-Modelle verwendet wurden. Nennt einer mehrere, zählt er für jedes zu gleichen Teilen.',
 		other: 'Andere',
 		none: 'Ohne KI',
+		merged: '{n} in den letzten 28 Tagen gemergt',
+		more: 'Mehr anzeigen',
+		search: 'Modell suchen',
+		nothing: 'Keine Modelle gefunden',
 	},
 	days: { title: 'Merges pro Tag' },
 	speed: {
@@ -202,6 +218,10 @@ const pl: GithubDict = {
 		lead: 'W każdym pull requeście podano, jakich modeli AI użyto. Jeśli jest ich kilka, każdy liczy się w równej części.',
 		other: 'Inne',
 		none: 'Bez AI',
+		merged: 'Scalone w ostatnich 28 dniach: {n}',
+		more: 'Pokaż więcej',
+		search: 'Znajdź model',
+		nothing: 'Nie znaleziono modeli',
 	},
 	days: { title: 'Scalone dziennie' },
 	speed: {
@@ -239,6 +259,10 @@ const es: GithubDict = {
 		lead: 'Cada pull request indica qué modelos de IA se usaron. Si nombra varios, cuenta a partes iguales para cada uno.',
 		other: 'Otros',
 		none: 'Sin IA',
+		merged: '{n} fusionados en los últimos 28 días',
+		more: 'Mostrar más',
+		search: 'Buscar un modelo',
+		nothing: 'No se encontraron modelos',
 	},
 	days: { title: 'Fusionados por día' },
 	speed: {
@@ -276,6 +300,10 @@ const pt: GithubDict = {
 		lead: 'Cada pull request informa quais modelos de IA foram usados. Se citar vários, conta em partes iguais para cada um.',
 		other: 'Outros',
 		none: 'Sem IA',
+		merged: '{n} mesclados nos últimos 28 dias',
+		more: 'Mostrar mais',
+		search: 'Buscar um modelo',
+		nothing: 'Nenhum modelo encontrado',
 	},
 	days: { title: 'Mesclados por dia' },
 	speed: {
@@ -313,6 +341,10 @@ const ja: GithubDict = {
 		lead: 'どのプルリクエストにも、使った AI モデルが書かれています。複数ある場合は、均等に分けて数えます。',
 		other: 'その他',
 		none: 'AI なし',
+		merged: '過去 28 日間に {n} 件マージ',
+		more: 'さらに表示',
+		search: 'モデルを検索',
+		nothing: 'モデルが見つかりません',
 	},
 	days: { title: '1 日のマージ数' },
 	speed: {
@@ -350,6 +382,10 @@ const zh: GithubDict = {
 		lead: '每个拉取请求都会注明使用了哪些 AI 模型。如果列出多个，则平均计入每个模型。',
 		other: '其他',
 		none: '未使用 AI',
+		merged: '最近 28 天合并 {n} 个',
+		more: '显示更多',
+		search: '查找模型',
+		nothing: '未找到模型',
 	},
 	days: { title: '每日合并数' },
 	speed: {
@@ -365,6 +401,47 @@ const zh: GithubDict = {
 	contributors: { title: '贡献者', how: '如何参与贡献' },
 };
 
-const DICTS: Record<Locale, GithubDict> = { en, zh, ja, es, pt, nb, sv, de, pl };
+const ru: GithubDict = {
+	title: 'GitHub',
+	full: 'Calcite на GitHub — пул-реквесты, участники и модели ИИ',
+	description: 'Сколько пул-реквестов принимают в Calcite за день, сколько времени это занимает, кто их создаёт и какие модели ИИ использует.',
+	lead: 'Статистика Calcite обновляется по мере принятия пул-реквестов.',
+	away: 'Сейчас не удаётся загрузить статистику. Повторите попытку через несколько минут.',
+	open: 'Открыть репозиторий',
+	nav: 'Статистика GitHub',
+	today: 'За сегодня',
+	merged: 'Принято пул-реквестов',
+	mergedNote: 'с {date}',
+	week: 'Принято за 7 дней',
+	weekNote: 'в среднем {n} в день',
+	wait: 'Время до слияния',
+	waitNote: 'медиана за последние 7 дней',
+	people: 'Участники',
+	peopleNote: 'с принятыми пул-реквестами',
+	models: {
+		title: 'Модели ИИ',
+		lead: 'В каждом пул-реквесте указано, какие модели ИИ использовал автор. Если моделей несколько, доля пул-реквеста делится между ними поровну.',
+		other: 'Другие',
+		none: 'Без ИИ',
+		merged: 'Принято за последние 28 дней: {n}',
+		more: 'Показать ещё',
+		search: 'Найти модель',
+		nothing: 'Модели не найдены',
+	},
+	days: { title: 'Принятые пул-реквесты по дням' },
+	speed: {
+		title: 'Скорость',
+		lead: 'Медианные значения за каждый день. Время CI включает полный прогон тестов и ожидание свободной машины.',
+		ci: 'Время CI',
+		merge: 'Время до слияния',
+		pass: 'Успешные запуски CI',
+		passNote: '{passed} из {all} за последние 7 дней',
+		typicalNote: 'медиана за последние 7 дней. В 10 % самых медленных запусков проверки занимают {slow} или дольше',
+	},
+	hours: { title: 'Часы пик', lead: 'В какое время за последние 28 дней принимали пул-реквесты (UTC).', less: 'Меньше', more: 'Больше', cell: '{weekday}, {hour}:00 — принято {n}' },
+	contributors: { title: 'Участники', how: 'Как внести вклад' },
+};
+
+const DICTS: Record<Locale, GithubDict> = { en, zh, ja, es, pt, nb, sv, de, pl, ru };
 
 export const getGithubDict = (locale: Locale): GithubDict => DICTS[locale];

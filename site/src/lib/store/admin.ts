@@ -9,7 +9,7 @@ import { readListings, readPublisher, type Get } from './api';
 import { catalogueOf, type Project } from './catalogue';
 import { creatorsOf, displayName, sameAccount } from './creators';
 import type { Entry } from './directory';
-import { isDay, type FeaturedTitle, type Shelf, type StoreEvent, type Translations } from './listing';
+import { DIRECTORY_LOCALES, isDay, type FeaturedTitle, type Shelf, type StoreEvent, type Translations } from './listing';
 import { httpsUrl } from './safe';
 import { normalize } from './search';
 
@@ -248,7 +248,14 @@ export interface Featuring {
 export const featured = () => api<Featuring>('GET', '/admin/featured');
 
 /** The title and the translations that say something. */
-const saidTitle = (t: FeaturedTitle) => Object.fromEntries(Object.entries(t).flatMap(([l, text]) => (text?.trim() ? [[l, text.trim()]] : []))) as FeaturedTitle;
+function saidTitle(t: FeaturedTitle): FeaturedTitle {
+	const title: FeaturedTitle = { en: t.en.trim() };
+	for (const l of DIRECTORY_LOCALES) {
+		const text = t[l]?.trim();
+		if (text) title[l] = text;
+	}
+	return title;
+}
 
 /** Saves what's featured, for when it was set. */
 export const saveFeatured = (token: string, { shelves, event, set_at }: Featuring) =>

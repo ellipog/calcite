@@ -67,6 +67,52 @@ De flesta anrop fungerar bara på en spelare i den anropande regionen, och missl
 
 Ett handtag för en spelare som är offline men har setts tidigare fungerar bara med `player_name`, `player_uuid` och `player_online`.
 
+## Kontoprofiler {#account-profiles}
+
+Från API 1.160 kan du bara köa uppslag med `player_profile_by_name` eller `player_profile_by_uuid` från `GlobalCtx` eller från `ServerCtx` med `whole_world`. Begär först `events` och `net_http` och prenumerera på `"player_profile_result"`. Namn får innehålla 1 till 16 ASCII-bokstäver, siffror eller understreck.
+
+Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade.
+
+Varje godkänd begäran ger ett positivt `i64`-värde som motsvarar `request` i händelsen. Servern tar upp till 4 förfrågningar ur kön per tick och skickar högst 1 till kontotjänsterna. Varje begäran räknas mot gränserna på 8 per plugin och 64 för hela servern tills resultatet har levererats. En full kö ger `budget_exceeded`.
+
+Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+
+Uppslagen och `/fetchprofile` använder samma profilcache med begränsat utrymme. Ett namnuppslag kan läsa en giltig koppling till ett UUID. Det skapar inga offlineidentiteter och ändrar varken sparade användare eller deras ordning efter senaste användning. Använd `cache_only: true` för att undvika nätverksanrop.
+
+Läs händelsen med `ProfileResult.read(e)`. Vid `ok` innehåller `profile` UUID, namn och egenskaper med eventuella signaturer. Egenskaperna följer ordningen i händelsen, som kan skilja sig från ordningen i tjänstens svar. `cached` gäller även för sparade negativa svar. `not_found` betyder att inget konto stämmer, eller med `cache_only` att cachen saknar det. `io_error` betyder att kontotjänsterna misslyckades, vilket inte säger något om kontot. När de avvisar en förfrågan för att det var för många skickar servern inga uppslag till dem på 60 sekunder, och efter tre fel i rad inga på 30 sekunder. Ett uppslag som behöver dem får `io_error` direkt under den tiden. I händelsen betyder `budget_exceeded` att profilen var för stor för att skickas.
+
+Exemplet behöver även `commands`. Den som kör kommandot får förfrågans nummer. Servern loggar antalet egenskaper eller resultatets status.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Läsa en spelare {#reading-a-player}
 
 | Anrop | Returnerar | Misslyckas med |
@@ -100,6 +146,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
+## Receptbok {#recipe-book}
+
+Använd `RecipeBook.read(ctx, player)` i ett region-, server- eller liveanrop som kan läsa spelarens entitet. Anropet läser hela den sammansatta taggen på en gång. Gränsen på 1 MiB för `entity_nbt_read` gäller. Har du redan taggen kan du använda `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Om `recipeBook` saknas blir resultatet `none`. En tom bok har två tomma mängder. `known` innehåller recepten som spelaren har lärt sig och `highlighted` de som fortfarande är markerade för visning. Båda bevarar den sparade ordningen på ID:n med namnrymd. Efter en omladdning kan båda innehålla ID:n för borttagna recept. Att spelaren kan ett recept innebär inte att spelaren kan tillverka föremålet.
+
+För `crafting`, `furnace`, `blast_furnace` och `smoker` visar `open` och `filtering` om fliken är öppen och om spelaren har valt att bara visa recept som går att använda nu.
+
 ## Ändra en spelare {#changing-a-player}
 
 | Anrop | Gör | Misslyckas med |
@@ -123,6 +187,7 @@ Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de läg
 | `player_set_abilities(player, abilities)` | Ändrar förmågorna och skickar dem till klienten. Kräver `player_admin`. | `bad_argument` för flaggor över 15, flygning utan får flyga, eller en hastighet utanför 0 till 1. |
 | `player_kick(player, reason)` | Kopplar från en spelare med en orsak, som `/kick` gör. Frånkopplingen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_kick` som för `/kick`, och ett avbrott behåller spelaren här. Anroparen ser utfallet i sin egen hanterare för `player_kick`. Kräver `player_admin`. | `bad_argument` eller `bad_layout` om orsaken inte är en NBT-textkomponent. `denied` i en hanterare för `"player_kick"` eller `"player_transfer"`. `stale_handle` om spelaren är på väg ut. |
 | `player_transfer(player, server, port)` | Skickar spelaren till en annan server, som `/transfer` gör. Sändningen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_transfer"` som för `/transfer`, och ett avbrott kastar sändningen. Anroparen ser utfallet i sin egen `"player_transfer"`-hanterare. Kräver `player_admin`. | `bad_argument` för en tom `server` eller en över 32767 byte, eller en port utanför 1 till 65535. `denied` i en `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
+| `player_change_server(player, server)` | Skickar spelaren till en annan server i [nätverket](../guide/network.md), med dess ID i `network.toml`, på anslutningen spelaren redan har. Flytten ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_change_server"`, och ett avbrott kastar flytten. Spelaren spelar vidare här tills den andra servern har plats. Har den inte det stannar spelaren och får veta varför i chatten. Kräver `player_admin`. | `not_found` för en server som inte ingår i nätverket. `bad_argument` för den här servern. `denied` i en `"player_change_server"`- eller `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
 | `player_connection(player)` | Spelarens anslutning, för [egna payloads och råa paket](raw-packets.md). I hanterare för `player_login` och `configuration_start` även spelaren som händelsen gäller, som inte är inloggad ännu. | `stale_handle` för en spelare som inte är inloggad eller håller på att lämna. |
 | `connection_player(connection)` | Det omvända, på nätverkstråden: spelaren på anslutningen som det aktuella anropet gäller, till exempel den som skickade en egen payload. | `wrong_phase` utanför ett nätanrop, eller innan anslutningen är i spelet. |
 
@@ -233,6 +298,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Tillfälliga allierade {#temporary-allies}
+
+Från API 1.112 kan en plugin med `world_write` ge en spelare i sin region vapenvila med ett lag på resultattavlan. Till exempel låter `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en besökare passera vakterna. Lagets varelser och rustningsställ räknas som allierade när spelet kontrollerar det, bland annat vid val av mål och svepattacker. De flesta mobbar som redan är ute efter spelaren ger upp. De slår inte tillbaka om spelaren skadar dem, och spelarens husdjur omfattas inte av vapenvilan. Spelarens lag, PvP och reglerna för direkt skada är oförändrade. Saknas laget får regeln effekt först när det finns ett lag med det namnet.
+
+Använd en nyckel på högst 128 byte i pluginens namnrymd. Samma nyckel ersätter regeln. En spelare kan ha fyra regler samtidigt, alla plugins inräknade. En femte ger `budget_exceeded`. Senare versioner kan tillåta fler. `player_ally_rules(player)` returnerar dina regler i en sammansatt NBT-tagg i nätverksformat, till exempel `{"camp:visit": {team: "keepers"}}`, inklusive väntande ändringar i anropet. Senare versioner kan lägga till fält. `player_remove_ally_rule(player, key)` tar bort en regel. Ett misslyckat anrop förlorar sina ändringar. Reglerna upphör när spelaren kopplar från, pluginen stoppas eller läses in på nytt eller servern startas om.
+
 ## Titlar, mat och böcker {#titles-food-and-books}
 
 Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropande regionen.
@@ -246,6 +317,26 @@ Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropa
 | `player_food(player)` | En `FoodStatus`: `food` (0 till 20) och `saturation` (0 upp till `food`), med ändringar som gjorts tidigare i det här anropet. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Sätter båda och meddelar klienten. Utmattningen ändras inte. Kräver `world_write`. | `bad_argument` utanför de intervallen. |
 | `player_open_book(player, book)` | Öppnar en skriven bok på spelarens skärm utan att ge den till hen. `book` är en NBT-föremålsstack. Klienten säger inte till när en sida vänds eller boken stängs, så använd en [dialog](virtual-objects.md) för att bekräfta något. Kräver `virtual`. | `bad_argument` om stacken inte är en `minecraft:written_book` med `written_book_content`, eller är över 1 MiB. |
+
+Med `WritableBook` och `WrittenBook` från `calcite.books` redigerar du en fristående kopia. Här skapar `.signed` en signerad kopia. Utkastet har fortfarande en sida och spelaren ser två. För att öppna boken krävs `virtual`. Klienten meddelar inte när spelaren bläddrar.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Båda typerna använder `.read(ctx, item)` för att kopiera bokdata från en `ItemEdit`. `.write(ctx, mut item)` kontrollerar boken innan den ändrar innehållet i redigeraren. `.build(ctx)` skapar en ny bokstapel. Om du vill signera spelarens egen bok och fjäderpenna anropar du `.sign(ctx, mut item)` på `WrittenBook`. Föremålet blir en skriven bok och behåller namnet, beskrivningen och andra data. `.write` på en bok och fjäderpenna ger `bad_argument`. Sidnumren för `.set_page` börjar på 1.
+
+`BookText` innehåller den ursprungliga strängen `raw` och den valfria filtrerade strängen `filtered`. `BookPage` använder NBT-textkomponenter i båda fälten. En osignerad bok kan ha högst 100 sidor med upp till 1024 UTF-16-kodenheter per sida. Titeln på en signerad bok får ha högst 32 kodenheter och `generation` går från 0 till 3. Servern kontrollerar formaterade sidor i signerade böcker.
 
 `player_post_effects` läser den ordnade listan över shaders som klienten använder på världen. `player_set_post_effects` tar en lista med ID:n och `player_change_post_effect` tar ett ID och en flagga. Båda anger om listan ändrades. En tom lista tar bort alla effekter. Ändringar når normalt klienten i slutet av tickningen. `player_resend_post_effects` begär ett nytt paket när anropet lyckas. Ändring eller omsändning kräver `world_write`.
 

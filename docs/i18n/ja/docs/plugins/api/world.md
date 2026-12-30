@@ -758,3 +758,166 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | チャンクの Z。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## world_game_features
+
+読み込んだワールドで有効なゲームの機能を列挙します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: `bytes`. 機能 ID の文字列を格納した NBT リスト。順序は変わることがあります。
+
+## world_void_damage
+
+この呼び出しで予約した変更を含めて設定を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+
+結果: [`layout:WorldVoid`](types.md#worldvoid). 読み込まれているワールドで生物が受ける奈落のダメージ。
+
+## world_set_void_damage
+
+ティック境界で設定を適用し、ワールドをアンロードするまで保持します。負のダメージや有限でない値には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+| `enabled` | `bool` | 奈落でダメージを与えるかどうか。 |
+| `amount` | `f32` | 通常のダメージ計算を行う前の 1 回分のダメージ。0 なら攻撃を省きます。 |
+| `offset` | `f64` | 建築できる最低高度からの差です。負の値でその高度より下に境界を設定します。既定値は -64 です。境界を下回ったときだけダメージを受けます。 |
+
+成功時は 0 を返します。
+
+## world_sound_with
+
+`world_sound` に再生オプションを追加します。固定距離、またはプラグインが音の登録時に指定した範囲が、音量に基づく半径の代わりになります。距離がその半径未満のプレイヤーにだけ送信します。クライアントは引き続き音量に応じて音を小さくします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | このリージョンのワールド。 |
+| `sound` | `str` | 音の ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 鳴らすときのスライダー。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量。通常は 1。1 より大きいと遠くまで届きます。 |
+| `pitch` | `f32` | 音の高さ。通常は 1。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
+
+成功時は 0 を返します。
+
+## world_clock
+
+このワールドで動作中または一時停止中の時計を読み取ります。この呼び出しで予約した時刻の変更も反映します。キーの形式が不正な場合は `bad_argument`、未知のキーの場合は `not_found` を返します。`paused` は時計自体の一時停止を示し、`/tick freeze` で時計が止まっている間は偽のままです。なくなったワールドでは `stale_handle`、まだ開いている途中のワールドでは `pending` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `name` | `str` | `world_clock` のキー。既定の時計を読むには空文字列を指定します。 |
+
+結果: `bytes`. `name`（文字列）、`ticks`（long）、`fraction` と設定値 `rate`（float）、バイトフラグ `paused`、`advance_time`、`is_default`、`own_clocks` を含む NBT コンパウンド。時計を指定せず、ワールドに既定の時計がない場合は空です。
+
+## terrain_request_batch
+
+すべてのチャンクの一時読み込みチケットをまとめて要求します。一部だけを受け付けることはありません。読み込み時に地形が生成される場合があります。先に `terrain_result` を購読してください。チケット上限は `terrain_request` と共通です。上限はサーバー全体のものです。準備ができたチャンクは、結果が届くまで読み込まれたままです。プラグインを再読み込みすると、結果は届きません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `chunks` | `bytes` | 1 ～ 16 組のチャンク座標。各組は X、Z の順で、それぞれ -1875000 以上 1874999 以下のリトルエンディアン `i32` です。 |
+| `flags` | `u32` | 0 を指定します。ほかのビットでは `bad_argument` を返します。 |
+
+結果: `i64`. この要求を表す正の番号。対応する `terrain_result` にも同じ番号が入ります。
+
+## region_owns_chunks
+
+現在の呼び出しが、両端を含む長方形の範囲のチャンクを所有しているか調べます。最小値は最大値以下とし、ブロック座標は符号付き32ビット整数の範囲内、チャンク数は最大1,024個です。チャンクの読み込みや予約は行いません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `min_x` | `i32` | チャンクの最小X座標。 |
+| `min_z` | `i32` | チャンクの最小Z座標。 |
+| `max_x` | `i32` | チャンクの最大X座標。 |
+| `max_z` | `i32` | チャンクの最大Z座標。 |
+
+結果: `bool`. サーバースコープの場合、または一時的に借りたものも含めてリージョンが全チャンクを所有している場合は真です。グローバル呼び出しとライブ呼び出しでは偽です。
+
+## world_drop_item
+
+渡したスタックをアイテムエンティティとして出現させる処理をキューに入れます。インベントリは変更しません。ID を予約する前に、スタックとその中身の紐付けを確認し、保存できるかを調べます。スコープ、保護、キャンセルの規則は `entity_spawn` と同じです。プレイヤーがアイテムを投げるイベントは発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 呼び出し元のリージョン内の位置。 |
+| `stack` | `bytes` | 空でないスタックの NBT。最大 262144 バイトです。 |
+| `settings` | `bytes` | 省略可能な NBT コンパウンド。最大 1024 バイトです。`Health`、`Age`、`PickupDelay` は short 型、`Owner` と `Thrower` は UUID で指定します。拾えるまでの待ち時間は既定で十ティックです。 |
+
+結果: [`handle:entity`](README.md#handles). 予約したエンティティです。後で出現が拒否されると、このハンドルは無効になることがあります。

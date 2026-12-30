@@ -186,7 +186,72 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
+Keep a `SectionPath` across reloads and pass the latest settings to `read` or `defaults`. Start at `SectionPath.root()` or parse a TOML path. `child` adds one literal key, so `north.east` names a single group here. Use `parent` to go up one level or `relative_to` to get the path below an ancestor. `install` puts a table with a copy of the explicit values at the path and replaces any local value there, even one that is not a table. It keeps the destination's defaults and leaves the file untouched.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
+A `SectionPath` also works on your settings directly. `section(settings, path)` finds a section below it, or gives `none`. `create` makes one with a copy of another section's values, or an empty one from `Section.new()`. `set` and `remove` change a setting in it, and `at` gives the setting's whole path for the other methods of `settings`, such as `get_int`, `set_typed` or `add_default`. The parent and every other path see a change at once. Each of these fails if the path no longer leads to a section. After `create` replaces one, older paths lead to the new one.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+For paths with another separator, such as `groups/north.east` from a command, `SectionPath.split(text, '/')` takes each name as it's written. `join('/')` puts them back together, and fails for a name with a `/` in it.
+
 `get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
+
+One bad value needn't cost you the rest. Set the defaults, then call `drop_mistyped()`. It removes each setting of another type than its default, so that the default applies, and returns a message about each. An integer is fine where the default is a float, and an array has to hold the same type as the default array. `set_vector` and `set_location` write floats, so give their defaults a decimal point, as in `y = 64.0`. [Typed settings](#typed-settings) aren't checked. Settings without a default stay, and the file isn't changed. A value can have the right type and still fail, such as a number out of range. `remove` it and read again to get the default.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
+
+For a mixed array, `array(path)` selects the file’s whole array, even if empty. A missing key or a value of another type selects a default array if present, otherwise `none`. `array_or(path, fallback)` uses the supplied list instead of configured defaults. Omitting the fallback gives `[]`. `is_array(path)` checks the file value first and consults defaults only for a missing key. Invalid paths and paths through scalars still fail.
+
+The following example keeps wave sizes from 1 to 64. With `waves.sizes = [4, "8", false, 0, 4]` it returns `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+The methods on `ConfigArray` skip incompatible entries, keep order and duplicates and never retry defaults. `strings()` takes strings, numbers and booleans. `bools()` accepts booleans and the exact strings `"true"` and `"false"`. `sections()` takes only tables.
+
+`i8s()`, `i16s()`, `i32s()` and `i64s()` range-check decimal text, including digits in Unicode’s Basic Multilingual Plane (BMP). Narrowing an integer keeps the low bits. For `i8s()`, 128 becomes −128 and `"128"` is skipped. Floats truncate toward zero and clamp to the integer range. NaN gives zero. For 8 and 16 bits, convert floats to `i32` first and keep the low bits. `f32s()` and `f64s()` accept numeric text, NaN and infinities. Check finiteness if required.
+
+`utf16_units()` takes strings of exactly one UTF-16 unit and the low 16 bits of numbers converted to `i32`. Results are `u16` values. Edit the detached `items` list and write it back to the snapshot with `settings.set(path, Toml.Array(values.items))`.
 
 Use `get_rgb` for a 24-bit integer color. For a table with `x`, `y` and `z`, `get_block_pos` requires signed 32-bit integers and `get_vector` accepts finite numbers. `get_location` also requires a `world` name. Angles `yaw` and `pitch` are in degrees and default to zero. Defaults can supply individual fields. A missing setting gives `none`. An incomplete or mistyped setting is an error.
 
@@ -214,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` reads a color with its opacity first, so `0x80ff0000` is a half-transparent red. `get_uuid` reads a UUID with or without hyphens. `get_timestamp` reads a date and time with an offset, such as `2027-01-05T18:00:00Z`, and gives milliseconds since 1970, as `now_millis` in `calcite.kit` does. Without an offset it's an error. `set_argb`, `set_uuid` and `set_timestamp` write them.
+
 Once the item registries are available, `settings.get_item(ctx, "reward")` reads a complete stack from one SNBT string. `settings.set_item(ctx, "reward", item)` checks that the stack survives a round trip before changing the snapshot. Both use the host's item checks and limit SNBT text to 2 MiB. Neither changes an inventory.
 
 A missing item gives `none`. Errors are `String` values naming the path and the parsing or validation problem. The limit of 64 nested containers counts the whole stack, including its root and components.
@@ -226,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` reads a text component from one SNBT string, written as for `/tellraw`. `set_text` stores a component in full, with its click and hover events. In both, the host checks that it's a component, and the limits are those of a stack. The result is NBT for calls such as `player_send`. Plain text needs quotes of its own, as `goodbye` shows. For [markup](calling-the-host.md#ids-and-text) such as `<gold>Hello`, read a string and pass it to `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` and `get_texts` read an array of such strings, and `set_items` and `set_texts` write one. One bad entry fails the whole call. The error names it, such as `starter[1]` for the second. `sections(path)` gives each table in an array of tables as a section, and `set_sections` writes them back without their defaults.
+
+`copy_to(mut target, replace)` merges a section's values into another's, table by table. With `false` the target keeps what it has, and with `true` the copied values win. A typed setting is always kept or replaced whole. Defaults stay behind. To make them explicit, copy the section `get_defaults()` gives.
+
+For a saved record or a message, `snapshot()` gives a `SectionSnapshot` of the values that were set. It fails if one wouldn't survive in TOML, such as February 30, and the record stays as it was. `section()` gives the values back to read and edit, without their defaults. Here each player's own choices go over the settings in the file.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Typed settings
+
+When one setting can hold different things, store the type with it. `set_typed` writes a table with the name of its type, and `typed` reads a value only as that type. If the file has another type there, or nothing, you get the default if that has the right type, and otherwise `none`. `typed_or(path, fallback)` uses the fallback instead of the configured default. A value is always taken whole, so defaults don't fill in single fields. `write_defaults` still does, since it adds every key the file lacks. The right `type` with a bad field is an error.
+
+| Type | `type` in the file | Fields |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` and `z`, and if needed `world`, `yaw` and `pitch` |
+| `Direction` | `direction` | `yaw` and `pitch` |
+| `Vec3` | `vector` | `x`, `y` and `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` makes a `SavedLocation`, `PlayerRef` or `SavedItem`, and `resolve(ctx)` finds the original again: a loaded world, a player the server has seen, or an item in the registries. If it isn't there, `resolve` fails. `Direction.toward(vector)` and `vector()` convert between vectors and directions. An empty `world` means there is none, so the location above resolves with a world of 0. Keep the line, since `write_defaults` fills in a missing `world` from the default. The example puts the location in the arena's world.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+For a type of your own, implement `Setting` with a name that starts with your plugin's ID. `@toml` from `std.toml` writes the conversion. `set_typed` reads the table back and fails if anything was lost.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

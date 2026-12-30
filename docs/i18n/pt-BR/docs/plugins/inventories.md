@@ -50,7 +50,7 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | `player_inventory(player)` | O inventário do jogador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. |
 | `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_drop_slot`, `player_drop_stack`, `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
 
 Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`. Os instantâneos de `reserved_loot` são somente leitura.
 
@@ -117,6 +117,10 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
 
+A partir da API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) retorna todos os valores efetivos, inclusive os herdados. `item_defaults` retorna `wrong_phase` em `on_load` tanto na primeira carga quanto ao recarregar o plugin. `changed_keys()` lista apenas as alterações, inclusive as remoções. `overridden` verifica se o valor difere do padrão.
+
+`with_changes` copia as alterações selecionadas para uma nova pilha e valida o resultado inteiro. O filtro recebe IDs completos. Ao selecionar `minecraft:enchantments` ou `minecraft:stored_enchantments`, você também copia os encantamentos inativos daquele componente. `matches_without` ignora os componentes listados e, se o último argumento for `true`, a quantidade. Se a lista contiver um componente desconhecido, `matches_without` retorna `not_found`. Sempre compara o tipo de item e os encantamentos inativos.
+
 `parry` define o alcance máximo normal em quatro blocos e reduz pela metade o dano dos golpes que atendem às condições durante o bloqueio. Um item sem `attack_range` usa o `entity_interaction_range` do jogador. Depois de `parry`, ele usa os valores do componente, com uma margem de 0.3 ao redor da entidade e alcance de 5 no modo criativo. `read` inclui os valores herdados e retorna `none` se o componente estiver ausente. `set` substitui apenas esse componente. Todas as regras aplicáveis em `damage_reductions` são executadas em ordem. Uma lista vazia não bloqueia nenhum dano. Use um `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` ou `bypassed_by`, `BlockingWear` para o desgaste do item e `SoundEvent` para os sons.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
@@ -124,6 +128,57 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 Vincule uma pilha com `edit.bind_to(ctx, owner)`, em que `owner` é o UUID do jogador. Consulte o vínculo com `edit.bound_to(ctx)` ou remova-o com `edit.unbind(ctx)`. Salve a pilha editada. O UUID fica visível em `minecraft:custom_data` na chave `calcite:soulbound`. Servidores antigos sem esse recurso o tratam como um dado comum.
 
 O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Um bloco vinculado não pode ser colocado. Um barco, carrinho, suporte de armadura ou quadro vinculado pode, e vira um item comum ao ser quebrado. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
+
+### Dicas de ferramenta e dados do modelo {#tooltips-and-model-data}
+
+Este exemplo oculta os encantamentos na dica de ferramenta e deixa apenas `reward` na lista `strings`. Para mudar a aparência do item, o pacote de recursos precisa usar esse valor. `mark_reward` retorna uma pilha separada sem alterar o inventário.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Chame `item.current_tooltip(ctx)` e use `.hides(name)` no resultado para saber se um componente está na lista de componentes ocultos, independentemente de `hide_tooltip`. Não inclua o mesmo componente em `hide` e `show`, mesmo com nomes diferentes como `enchantments` e `minecraft:enchantments`.
+
+`hide_groups` e `show_groups` aceitam valores de `TooltipGroup` e podem ficar na mesma edição que os nomes. `TooltipGroup.Details` é o que o item contém: 17 componentes, como `potion_contents`, `banner_patterns`, `map_id` e `written_book_content`. Ele não inclui `jukebox_playable`, `ominous_bottle_amplifier` nem `suspicious_stew_effects`, que você pode ocultar pelo nome. Cada um dos outros grupos é um único componente, e `components()` lista os IDs. Para trazer de volta uma linha de um grupo oculto, informe o nome dela em `show` em uma edição posterior. `hides_group(group)` e `hidden_groups()` só contam um grupo quando ele está totalmente oculto.
+
+Se uma edição citar um componente desconhecido ou pedir para ocultar e mostrar o mesmo, o item fica como estava. Ao mostrar algo que o item oculta por padrão, a alteração é salva na pilha. `item.reset("tooltip_display")` volta ao padrão. Uma linha oculta só some da dica de ferramenta. Os clientes continuam recebendo o componente, então guarde dados secretos em um componente privado.
+
+`item.current_model_data(ctx)` lê os dados do modelo em vigor. Só as listas que você informar serão substituídas. Use `[]` para esvaziar um canal. Os demais mantêm os valores na mesma ordem. Informe as novas cores em RGB de 24 bits. Se a edição não mudar nenhum valor, os componentes ausentes, removidos ou herdados ficam como estavam.
+
+### Nomes, raridade e lore {#names-rarity-and-lore}
+
+`calcite.item_names` fornece o nome que os jogadores veem. Este exemplo envia o nome de uma pilha entre colchetes, com a dica de ferramenta ao passar o cursor.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` é o nome personalizado, senão o título de um livro assinado, senão o nome do próprio item. Em poções, flechas com efeito, cabeças de jogador, bússolas com `lodestone_tracker` e escudos tingidos, ele depende do que está na pilha. Um item de plugin usa o seu `item_name` ou, se não tiver um, o ID. Se a `base` dele for um desses, os clientes podem mostrar outro nome, já que se guiam pelo que está na pilha.
+
+`styled()` acrescenta a cor da raridade e deixa em itálico um nome personalizado. `hover` é só a dica de ferramenta, para os seus próprios textos. Ela deixa de fora os componentes de plugins e os encantamentos inativos, inclusive os de pilhas dentro do item. `custom_data` permanece, pois os clientes já o recebem com o item.
+
+Cada cliente mostra os nomes traduzidos no próprio idioma. `translation_key()` fornece a chave do nome do próprio item. Para um texto em inglês, como em um log, chame `ctx.text_plain(to_bytes(name.text()))`. Assim como `components`, `ItemName.read` precisa da API 1.142 e retorna `wrong_phase` em `on_load`.
+
+`Rarity.read(ctx, item)` fornece a raridade salva, e `Rarity.Epic.set(mut item)` a altera. `name.rarity` também considera os encantamentos, como a cor do nome, mas não os inativos.
+
+Nomes personalizados e lore ficam em itálico, a menos que o texto diga o contrário. `upright(ctx, text)` transforma um `Text` em uma tag sem itálico, para `item.set("custom_name", tag)` ou `item.lore_line`. `shown_lore(ctx, item)` fornece a lore com a cor e o itálico da dica de ferramenta.
 
 ### Lore por jogador {#lore-per-viewer}
 
@@ -133,9 +188,80 @@ O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-
 
 A chamada falha com `denied` para uma chave em outro namespace, e com `bad_argument` acima de 32 chaves, 16 linhas por chave, 256 bytes por linha ou 8192 bytes no total.
 
+### Itens como texto {#items-as-text}
+
+`calcite.item_text` escreve um item como os comandos fazem, para guardá-lo em um arquivo de configuração ou mostrar a um administrador o que há nele.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+O texto tem o ID completo e as alterações da própria pilha, sem a quantidade nem os valores padrão do item. Ao contrário de `hover`, ele tem os componentes de plugins, até os privados, então não o mostre a jogadores que não devem vê-los.
+
+`parse_item` lê o mesmo que `/give`, como `iron_sword[damage=5,!tool]`, e verifica a pilha pronta. Retorna `not_found` para um item desconhecido e `bad_argument` para qualquer outra coisa que não consiga ler. `format_item` retorna `unsupported` se não for possível obter a mesma pilha a partir do texto. Isso acontece com encantamentos inativos, com um NaN nos dados ou com mais de 64 KiB de alterações.
+
+### Comida, bebidas e equipamento {#food-drinks-and-equipment}
+
+`calcite.consumables` define o que acontece quando um item é consumido. `tonic` cria uma bebida que leva meio segundo para tomar. Ela cura veneno, depois dá velocidade em metade das vezes e inicia um tempo de recarga de dez segundos.
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+Um item sem `Consumable` não pode ser comido nem bebido. `Food` define o quanto ele alimenta. Sem `can_always_eat`, jogadores que não estão com fome só podem usá-lo no modo criativo. Os `effects` acontecem em ordem no fim. `Apply` dá todas as suas doses ou nenhuma com um único sorteio, e os outros são `Remove`, `ClearAll`, `Teleport` e `PlaySound`. Sem `sound`, usar o item não faz som.
+
+`Equippable`, em `calcite.equipment`, é o componente `equippable` inteiro: o espaço, os sons, o `asset_id`, quem pode vestir o item e se ejetores e tesouras funcionam nele.
+
+`read` e `set` funcionam como em `AttackRange`. `item.food`, `item.cooldown` e `item.equip` são formas mais curtas de definir os campos mais comuns. Para os valores padrão de um item personalizado, insira `as_tag()` em `components`. `Consumable.read` retorna `unsupported` para um efeito com `hidden_effect`, pois não consegue preservá-lo. Leia uma pilha assim com `item.component`.
+
 ### Habilidades de itens {#item-abilities}
 
 `calcite.item_abilities` transforma um clique com um item em uma única ação. Inscreva-se com `@on` nos eventos que iniciam a habilidade: `"player_use_item"` (um clique com o botão direito), `"player_interact_block"`, `"player_interact_entity"` ou `"player_swing"`. `ability_input(ctx, e)` lê o evento, e retorna `none` para uma mão vazia ou um clique que outro handler já tratou. `claim(ctx, rule)` verifica o item, a mão e se o jogador está agachado, confere o slot de novo e marca o clique como tratado, então chame-o antes de fazer qualquer coisa.
+
+Em `player_interact_block`, use `BlockClick.read(e)` de `calcite.item_abilities`. Chame `set_block(ctx, false)` para pular a ação do bloco e deixar o item agir, por exemplo para colocar um bloco encostado num barril. Com `set_item(ctx, false)`, a ação normal da mão principal, como abrir o barril, continua disponível sem que o bloco receba o item ou que ele seja colocado.
+
+Com o item desativado, o bloco só executa a ação padrão da mão principal se a pilha original normalmente resultaria em `TRY_WITH_EMPTY_HAND`. Uma segunda flor deixa o vaso cheio como está. Um graveto não detona uma âncora de renascimento carregada se houver pedra luminosa na outra mão. Quando seria possível colocar uma vela em um bolo, o jogador não coloca a vela nem come o bolo.
+
+Mesmo com o bloco desativado, a instância ativa recebe o clique e pode abrir o próprio menu. Em servidores anteriores, `BlockClick.read` usa `true` para cada opção ausente.
+
+As duas opções começam em `true` para cada mão. Um manipulador posterior pode mudar qualquer uma delas. As verificações de agachamento, permissão e tempo de recarga continuam valendo. Cancelar interrompe ambas as ações. Um pedido separado de `player_use_item` tem sua própria decisão.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -159,7 +285,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. O balanço do braço não pode ser cancelado, então marcá-lo como tratado não impede o ataque.
+- `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. Assumir um movimento do braço mantém a animação. Use `Event.cancel` para ocultá-la dos outros jogadores. O ataque é tratado separadamente.
 - Para gastar uma carga ao iniciar a recarga, defina `after_use: some(try item.build(ctx))` na regra `Ability` enviada para `claim` em `player_use_item`. Isso propõe uma alteração. Não mexa no espaço até o fim do evento. Use `after_use: some([])` para esvaziar a mão. Omita o argumento para manter o item.
 - Um clique em um bloco também pode enviar um uso. `AbilityGate`, mantido por jogador, deixa uma habilidade rodar no máximo uma vez por tick.
 - Compare pelo ID do item ou por um componente privado, nunca pelo nome ou pela lore, que um jogador consegue copiar.
@@ -247,6 +373,52 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`. As listas `colors` e `fade_colors` preservam os números inteiros com sinal, as repetições e a ordem. Configure `has_trail` e `has_twinkle` separadamente. Um foguete aceita até 256 efeitos. O valor de `flight_duration` vai de 0 a 255. Um foguete comum herda o valor 1. Um componente `Fireworks` vazio usa 0.
 
+## Salvar os slots de um contêiner {#saving-container-slots}
+
+Passe a lista `Items` de uma única entidade de bloco para `ItemSlots.read_items`. O codec converte os valores numéricos dos slots em inteiros. Se `Slot` estiver ausente, o valor será 0. Só contam os 8 bits menos significativos, então `-1b` indica o slot 255. Para `minecraft:container`, `ItemSlots.read_container` exige um campo numérico `slot` e um `item` aninhado. Informe sempre a capacidade (0–256) para preservar os slots vazios no fim. Os dois leitores rejeitam entradas malformadas, slots duplicados e índices fora do intervalo. A lista inteira deve respeitar os limites de 2 MiB do NBT de itens.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Comece com `ItemSlots.empty(size)` ou uma lista salva. `get(slot)` retorna uma cópia ou `none`. Os dois leitores preservam as quantidades salvas de 1 a 99 mesmo quando o limite atual da pilha para o tipo de item é menor. Use `build(ctx)` para validar a pilha antes de gravá-la. `set(ctx, slot, stack)` valida a pilha antes da troca. Passe `none` para esvaziar o slot. `items(ctx)` e `container(ctx)` validam cada pilha e retornam apenas os slots ocupados em ordem crescente, sem gravar no inventário.
+
+`edit.with_type(ctx, "iron_pickaxe")` cria uma cópia validada com a mesma quantidade, os valores explícitos e as marcações de remoção. Os outros componentes herdam os valores padrão do novo tipo. O original fica intacto mesmo se a quantidade exceder o novo limite.
+
+### Itens nos seus próprios dados {#items-in-your-own-data}
+
+`calcite.item_records` transforma pilhas em bytes para um registro salvo ou um arquivo, e de volta. `save_items(ctx, items)` aceita até 256 slots, com `none` para os vazios. `load_items(ctx, bytes)` devolve a mesma lista, com a ordem, o tamanho e os slots vazios. `save_item` e `load_item` fazem isso com uma única pilha. Eles preservam todos os componentes, inclusive os privados, o que está dentro de contêineres e as quantidades de 1 a 99. Isso inclui uma quantidade acima do limite do item, que `build(ctx)` recusa, então divida a pilha antes de colocá-la em um slot.
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+Cada chamada funciona para todas as pilhas ou falha, então você nunca recebe só parte de uma lista. Salvar falha com `bad_argument` se uma pilha não for válida ou se o registro passar de 2 MiB ou de 64 contêineres aninhados. `data_write` aceita registros de até 1 MiB. Carregar falha com `bad_layout` se os bytes não forem uma única tag NBT, com `not_found` se um item não estiver registrado, como o de um plugin ausente, e com `bad_argument` em qualquer outro problema do registro. Guarde-o se o carregamento falhar. As duas operações falham com `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`.
+
+Um registro informa a versão do jogo que o salvou, e carregá-lo em outra falha com `unsupported`. Depois de uma atualização, passe `any_version: true` para tentar mesmo assim. Nada é convertido, então uma pilha cujo formato mudou pode falhar ou sair diferente. Um registro com campos adicionados por uma versão posterior do SDK sempre falha com `unsupported`. Confira o resultado antes de substituir o registro.
+
 ## Montar pilhas sem o SDK {#building-stacks-without-the-sdk}
 
 | Chamada | Faz | Falha com |
@@ -278,6 +450,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## O menu atual {#the-current-menu}
+
+Em uma chamada de região ou servidor com acesso ao inventário, `current_menu` lê os espaços superiores já confirmados em `slots` e a pilha do cursor em `carried`. Os espaços vazios mantêm a posição. Sem contêiner aberto, `inventory` traz o resultado da fabricação em 0 e os ingredientes de 1 a 4. Use `item` para editar uma cópia independente. As alterações pendentes aparecem após a confirmação. O SDK chama `player_menu_view` uma vez por captura.
+
+`menu` contém o ID do menu. O inventário de uma montaria usa `mount` e a grade de fabricação do jogador usa `inventory`. Para o fabricador, `slots` inclui apenas os nove espaços de entrada e omite o resultado.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` lista as receitas do cortador de pedras ou os padrões do tear na ordem dos botões. Se nenhuma linha corresponder, `choice` retorna `none`. No comércio, `hint` é a linha solicitada e `active` é a oferta que o pagamento cobre, ou -1. `Furnace` fornece o tempo de queima restante e o tempo de cozimento decorrido. `Brewing` fornece o tempo e o combustível restantes. Confira cada total antes de dividir.
+
+`MenuDetails.Plain` não fornece dados extras. Isso inclui os custos da mesa de encantamentos e da bigorna, a página do atril, as configurações do sinalizador e os espaços desativados do fabricador. Versões futuras podem adicionar mais variantes. `Brewing` fornece `ticks_left`, `total_ticks`, `fuel` e `total_fuel`. Um comerciante pode ter até 4.096 ofertas se a resposta couber em 1 MiB. Os limites mais rígidos do provedor de trocas para custos, usos e experiência não se aplicam aqui.
+
+O cliente pode reutilizar `window` e reiniciar o contador `state`. Use `same_opening` na mesma execução do servidor. Se o menu for substituído, `refresh` falha com `conflict`. Somente a instância proprietária do plugin recebe o ID da visualização e a revisão da edição em `Tracked`. Telas sem rastreamento e de instâncias ao vivo ficam indisponíveis.
+
+Se receber `wrong_phase`, tente de novo em uma chamada de região posterior. Isso pode ocorrer durante o turno de uma criatura, enquanto o servidor aplica um clique ou uma receita ou quando as entidades do menu estão indisponíveis. Chamadas de serviços, provedores e `mob_ai` não podem consultar telas rastreadas, nem mesmo as próprias. Se um contêiner aberto receber uma `LootTable`, a leitura retorna `conflict`.
 
 ## Contêineres virtuais {#virtual-containers}
 
@@ -409,6 +604,27 @@ O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for canc
 
 Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
 
+### Equipamento do jogador {#player-equipment}
+
+`PlayerEquipment.read` lê o espaço selecionado na barra rápida, a mão secundária e os quatro espaços de armadura. Altere um espaço ou chame `replace_armor` com `ArmorContents`. As peças omitidas são removidas. `clear_armor` preserva as mãos. `clear_hands_and_armor` descarta as seis pilhas. O restante do inventário fica intacto. Confira o que pode ocupar cada espaço antes da troca.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Chame `stage` na mesma função com `world_write` e uma sequência positiva. Use este exemplo em um comando do jogador. Ao adaptá-lo para uma ação de uso tratada pelo plugin, defina `handled` como true e altere também a mão usada na mesma transação antes de chamar `stage`. O exemplo preenche dois espaços vazios de uma vez. Sem alterações, o retorno é `false`. Se o pedido for aceito, confira `player_item_sequence` em uma chamada posterior para confirmar a transação.
+
 ### Planejar uma transferência parcial {#planning-a-partial-transfer}
 
 Passe a `StoragePlan.of` os dados exatos de `inventory_get` de um único jogador. Escolha espaços distintos de 0 a 35 na ordem de uso. Deixe os reservados de fora. Este exemplo tenta guardar 80 maçãs em apenas três espaços.
@@ -434,6 +650,49 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` completa as pilhas correspondentes antes de usar espaços vazios. Vale o menor valor entre `max_stack_size` do item e o limite opcional por espaço (de 1 a 99, padrão 99). `remove` retira os itens correspondentes na ordem indicada. Ambos usam a quantidade pedida, ignoram a quantidade da amostra e devolvem quanto moveram. Os dados privados, as quantidades dos itens internos e os encantamentos inativos precisam coincidir. `stack(slot)` lê o resultado planejado.
 
 O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`. Caso contrário, monte a solicitação e envie-a com `player_item_transaction` para o mesmo jogador. Só os espaços alterados são comparados com o estado inicial. Cada cópia do inventário selecionado admite até 262144 bytes. A solicitação completa continua sujeita ao limite acima.
+
+### Conferir uma troca {#checking-a-trade}
+
+Consulte o plano atual com `stock`. Para três pilhas correspondentes de 5, 2 e 5 esmeraldas, `slots` lista os números dos espaços e as quantidades na ordem escolhida. Com uma amostra de cinco, `exact` traz os números do primeiro e do terceiro espaço. `units` vale 12.
+
+A troca custa sete esmeraldas e uma maçã. `quote` simula até 36 cobranças em ordem antes de tentar acomodar até 36 recompensas. Cada par indica a quantidade. Zero pula a entrada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` informa quanto falta para cada cobrança, na ordem, e pula as recompensas. `StorageQuote.Overflow` informa quanto sobrou de cada recompensa, na ordem. Ambos mantêm os zeros. `StorageQuote.Fits` inclui as alterações anteriores e contém `none` se não houver mudança líquida.
+
+A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
+
+## Arremessar itens por comando {#dropping-items-from-a-command}
+
+Com `world_write`, um comando comum de jogador pode colocar na fila um único arremesso para quem o executa. `drop_selected` usa `player_drop_slot` no slot selecionado da hotbar (de 0 a 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Para outros slots, use `drop_slot` ou `drop_equipment`. Os slots de 9 a 35 correspondem ao restante do inventário, os de 36 a 39 aos pés, pernas, peito e cabeça, e o 40 à mão secundária. `drop_stack` usa `player_drop_stack` para arremessar uma pilha fornecida pelo plugin sem retirar nada do inventário. Não é possível arremessar itens vinculados nem caixas que os contenham.
+
+O sucesso da chamada apenas coloca o arremesso na fila. Se o comando falhar, retornar uma resposta de falha ou for desconhecido, o pedido será descartado. Tanto `item_drop` quanto `entity_spawn` precisam permitir o arremesso. Se algum deles o recusar ou o slot de origem mudar, o arremesso não retira nenhum item. O mesmo vale se, desde a chamada, quem executa o comando se moveu, mudou de mundo, de modo de jogo ou de slot selecionado, ou abriu ou fechou um menu, mesmo que pelo próprio comando. Quando o arremesso é recusado, essa pessoa vê que o comando falhou e nenhuma das respostas dele, mas as outras mudanças do comando permanecem. Editar a quantidade a arremessar só altera quantos itens aparecem no mundo.
+
+Assine `player_drop_result` na região com `events` e `world_write`. Use `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` e `.entity`. Use um número positivo em `request` para identificar o resultado. Se o plugin for recarregado ou a sessão do jogador terminar, o resultado pode não chegar. O servidor também pode omitir o aviso se o orçamento de eventos se esgotar. Tentar de novo com o mesmo número pode causar dois arremessos.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

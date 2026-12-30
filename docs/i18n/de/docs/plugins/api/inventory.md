@@ -48,7 +48,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem
 
 ## inventory_set
 
-Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen.
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_drop_slot`, `player_drop_stack`, `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -372,3 +372,145 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | Der Stapel als NBT. |
 
 Ergebnis: `bytes`. Ein NBT-Verbund mit den gespeicherten `contents`, der Liste `base_effects` und der 32-Bit-Ganzzahl `color`. Jeder Effekt hat eine `id`. Fehlt `duration`, in Ticks und mit -1 für unbegrenzt, oder `amplifier`, gilt 0. Fehlt `ambient`, gilt false, bei `show_particles` true und bei `show_icon` derselbe Wert wie bei `show_particles`. `amplifier` ist ein Byte ohne Vorzeichen von 0 bis 255. Leere Bytefolge bei fehlender Komponente oder leerem Stapel.
+
+## trade_price
+
+Berechnet die erste Zahlung nach den Regeln des Handelsmenüs. Ändert weder Angebot noch Vorrat oder Spieler. Liefert beim Laden oder vor dem Aufbau der Gegenstandsregister `wrong_phase`, bei ungültigem Angebot oder Kunden `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `offer` | `bytes` | Die unbenannte NBT-Liste eines Handelsanbieters mit genau einem Angebot, höchstens 1 MiB. |
+| `villager` | `bool` | Den Sonderpreis für den Kunden eines Dorfbewohners neu berechnen. Bei false gilt der gespeicherte Wert. |
+| `reputation` | `i32` | Ruf bei diesem Dorfbewohner. Für den gespeicherten Preis 0 verwenden. |
+| `hero` | `i32` | Verstärker von Held des Dorfes von 0 bis 255 oder -1 ohne Effekt. Für den gespeicherten Preis -1 verwenden. |
+
+Ergebnis: `i32`. Anzahl der Gegenstände der ersten Zahlung von 1 bis zur Stapelgrenze.
+
+## enchantment_conflicts
+
+Ob die Verzauberungen gleich sind oder eine die andere ausschließt. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Die erste Verzauberung. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Die zweite Verzauberung. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## enchantment_supports
+
+Ob die Verzauberung nach den aktuellen Regeln auf diesen Gegenstandstyp passt. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Die Verzauberung. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstandstyp. |
+| `primary` | `bool` | Verlangt zusätzlich, dass der Gegenstand bei der Auswahl nach Stufen zu den primären Gegenständen zählt. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## item_enchantment_preview
+
+Wählt Verzauberungen aus, ohne sie anzuwenden oder den Startwert des Spielers zu nutzen. Vorhandene Stufen werden ignoriert. Gibt beim Laden `wrong_phase` und bei fehlendem Tag `not_found` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Ein nicht leerer Gegenstandsstapel als NBT mit allen Änderungen an `enchantable`. |
+| `cost` | `i32` | Die Kosten in Stufen vor der zufälligen Anpassung, von 1 bis 238609311. |
+| `seed` | `i64` | Der Startwert für einen neuen Zufallszahlengenerator nach dem alten Verfahren. |
+| `tag` | `str` | Ein Verzauberungstag ohne `#` oder eine leere Zeichenfolge für alle Verzauberungen. |
+
+Ergebnis: `bytes`. Eine NBT-Liste in der Reihenfolge der Auswahl. Jedes Compound enthält `id` als Zeichenkette und `level` vom Typ Int. Die Liste ist leer, wenn keine Verzauberung infrage kommt.
+
+## item_defaults
+
+Die registrierten Standardwerte des Gegenstandstyps, bevor der Stapel Werte überschreibt oder entfernt. Der Aufruf liefert `wrong_phase` in `on_load`, auch beim erneuten Laden des Plugins.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstandstyp. |
+
+Ergebnis: `bytes`. Ein binäres NBT-Compound mit vollständigen Komponenten-IDs als Schlüsseln.
+
+## player_drop_slot
+
+Merkt einen Wurf aus dem Inventar des Befehlsabsenders vor. Bei einem leeren Slot gibt der Aufruf `not_found` zurück. Ein zweiter Wurf, eine Vergabe, eine Gegenstandstransaktion oder ein Schreibzugriff auf das Inventar des Absenders führt im selben Aufruf unabhängig von der Reihenfolge zu `conflict`. `denied` kommt bei jedem anderen als dem Befehlsabsender und bei einem gebundenen Gegenstand, `wrong_phase`, wenn der Befehl innerhalb eines anderen Wurfs oder einer Inventaränderung läuft, `stale_handle` bei einem Spieler, der gerade geht, und `budget_exceeded` bei einem für den Aufruf zu großen Stapel. Auch bei einem erfolgreichen Befehl müssen `item_drop` und `entity_spawn` den Wurf zulassen. Er wird mit `changed` abgelehnt, wenn der Absender seit dem Aufruf seine Position, die Welt, den Spielmodus oder den ausgewählten Slot gewechselt oder ein Menü geöffnet oder geschlossen hat, auch durch den Befehl selbst. Siehe `player_drop_result`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, der diesen Befehl ausführt. |
+| `request` | `i64` | Eine positive Zahl, die das Plugin wählt, um das Ergebnis zuzuordnen. Die erneute Verwendung derselben Zahl verhindert keinen weiteren Wurf. |
+| `slot` | `u32` | Ein Inventarslot von 0 bis 40, einschließlich der Rüstungsslots und der Nebenhand. |
+| `amount` | `i32` | Die zu entnehmende Anzahl. Gib mindestens einen Gegenstand an. Entnommen werden höchstens so viele, wie vorhanden sind. Änderungen am vorgesehenen Gegenstand ändern diese Anzahl nicht. |
+| `scatter` | `bool` | Bei true fliegt der Gegenstand in eine zufällige Richtung, bei false in Blickrichtung des Spielers. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_drop_stack
+
+Merkt einen neuen Stapel vor, den der Befehlsabsender wirft, ohne dass etwas aus seinem Inventar entnommen wird. Teilt sich das Limit mit `player_drop_slot` und verwendet dieselben Prüfungen. Ein erfolgreicher Aufruf stellt die Anfrage nur in die Warteschlange.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, der diesen Befehl ausführt. |
+| `request` | `i64` | Eine positive Zahl, die das Plugin wählt, um das Ergebnis zuzuordnen. Die erneute Verwendung derselben Zahl verhindert keinen weiteren Wurf. |
+| `stack` | `bytes` | Ein unbenanntes Compound-Tag für einen Gegenstand mit höchstens 262144 Byte. Die Menge darf die maximale Stapelgröße nicht überschreiten. |
+| `scatter` | `bool` | Bei true fliegt der Gegenstand in eine zufällige Richtung, bei false in Blickrichtung des Spielers. |
+
+Gibt bei Erfolg 0 zurück.

@@ -83,7 +83,7 @@ const HeatSwatch = ({ h }: { h: Heat }) => <i aria-hidden className={cn('inline-
 
 export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: number }) {
 	const { locale } = useLocale();
-	const { label, number, percent } = profileCharts(locale);
+	const { label, number, percent, milli } = profileCharts(locale);
 	const callsPerTick = (v: number) => number(v, v >= 10 ? 0 : 1);
 	const displayName = (name: string) => nodeName(locale, name);
 	const [zoomPath, setZoomPath] = useState<number[]>([]);
@@ -293,10 +293,10 @@ export function FlamegraphView({ tree, ticks }: { tree: ProfileTreeNode; ticks: 
 						<span className="ml-auto tabular-nums">{tpl(label.ofTick, { pct: percent((hover.rect.node.total_ns / tickTotal) * 100) })}</span>
 					</div>
 					<div className="grid gap-1">
-						<TipRow k={label.ownTime} v={`${number(hover.rect.node.self_ns / 1e6 / tickDiv, 2)} ms`} />
+						<TipRow k={label.ownTime} v={`${number(hover.rect.node.self_ns / 1e6 / tickDiv, 2)} ${milli}`} />
 						{zoomPath.length > 0 && <TipRow k={label.ofScope} v={percent((hover.rect.node.total_ns / scopeTotal) * 100)} />}
 						<TipRow k={label.callsTick} v={callsPerTick(hover.rect.node.calls / tickDiv)} />
-						{hover.rect.node.max_ns > 0 && <TipRow k={label.slowest} v={`${number(hover.rect.node.max_ns / 1e6, 2)} ms`} />}
+						{hover.rect.node.max_ns > 0 && <TipRow k={label.slowest} v={`${number(hover.rect.node.max_ns / 1e6, 2)} ${milli}`} />}
 					</div>
 				</FloatTip>
 			)}

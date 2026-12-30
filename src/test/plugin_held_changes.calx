@@ -38,7 +38,7 @@ import calcite.{AbiError, BlockBox, BlockPos, Entity, GlobalCtx, RegionCtx, Regi
 import calcite.abi
 import calcite.armor_stands.{ArmorStand, StandEdit, StandLock, StandRotation}
 import calcite.attrs.{command, on, plugin}
-import calcite.equipment.{Slot}
+import calcite.equipment.{DEFAULT_DROP_CHANCE, MobEquipment, Slot, WornEquipment}
 import calcite.kit.{Event, Source, Text, checked, one_tag, to_bytes}
 import calcite.world_tools.{CHANGE_ENTITY_GONE, CHANGE_ENTITY_PUT, CHANGE_HELD, Edit, HeldChange, ItemIds, read_changes, unwatch_changes, watch_changes}
 import std.nbt.{Tag, encode_any}
@@ -55,6 +55,7 @@ pub struct Ledger {
     ender: Ender
     digging: Digging
     stand_probe: StandProbe
+    mob_drops: MobDrops
 }
 
 fn overworld(ctx: RegionCtx) -> World ! AbiError { return try ctx.world_by_name(String("minecraft:overworld")) }
@@ -183,6 +184,90 @@ fn all_held(ctx: RegionCtx, x: i32) -> String ! AbiError {
 
 @command("holds")
 pub fn holds(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match all_held(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn in_row(ctx: RegionCtx, x: i32) -> Entity ! AbiError {
+    let box = BlockBox { min_x: x, min_y: -61, min_z: 8, max_x: x, max_y: -59, max_z: 8 }
+    let found = try ctx.entities_in_box(try overworld(ctx), box)
+    assert(found.len() == 1, "expected one entity at {x}")
+    return Entity { raw: found[0].entity }
+}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+
+fn check_drops(ctx: RegionCtx, step: i32) ! AbiError {
+    let mob = try in_row(ctx, 8)
+    var gear = try MobEquipment.read(ctx, mob)
+    assert(gear.occupied() == [Slot.MainHand, Slot.OffHand, Slot.Feet, Slot.Chest, Slot.Head])
+    let sword = try gear.item(ctx, Slot.MainHand) else panic("missing sword")
+    assert(sword.item_id() == "minecraft:iron_sword" and (try sword.component(ctx, "damage")) == some(Tag.Int(7)))
+    let side = try gear.item(ctx, Slot.OffHand) else panic("missing off hand")
+    assert(side.item_id() == "minecraft:diamond" and side.amount() == 3)
+    assert((try gear.item(ctx, Slot.Legs)) == none)
+    assert(gear.drop_chance(Slot.Body) == 0.375f32)
+    let worn = try WornEquipment.read(ctx, mob)
+    assert(worn.occupied() == gear.occupied())
+    let hand = try worn.item(ctx, Slot.MainHand) else panic("missing hand")
+    assert((try hand.component(ctx, "damage")) == some(Tag.Int(7)))
+    let armor = try worn.armor(ctx)
+    assert(armor.feet!.item_id() == "minecraft:iron_boots" and armor.legs == none)
+    assert(armor.chest!.item_id() == "minecraft:iron_chestplate" and armor.head!.item_id() == "minecraft:pumpkin")
+    assert((try worn.item(ctx, Slot.Body)) == none and (try worn.item(ctx, Slot.Saddle)) == none)
+    if step == 0 {
+        let player = try ctx.player_entity(try ctx.player_by_name("Steve"))
+        for x in [10, 12] {
+            let dressed = try WornEquipment.read(ctx, try in_row(ctx, x))
+            assert(dressed.occupied().is_empty())
+        }
+        for invalid in [player, try in_row(ctx, 14)] {
+            let err(reason) = WornEquipment.read(ctx, invalid) else panic("unexpected holder")
+            assert(reason.code == STATUS_BAD_ARGUMENT)
+        }
+        for other in [player, try in_row(ctx, 10), try in_row(ctx, 12), try in_row(ctx, 14)] {
+            let err(wrong) = MobEquipment.read(ctx, other) else panic("read drop chances from a non-mob")
+            assert(wrong.code == STATUS_BAD_ARGUMENT)
+        }
+        assert(gear.drop_chance(Slot.MainHand) == 0.0f32 and gear.drop_chance(Slot.OffHand) == 2.0f32)
+        assert(gear.drop_chance(Slot.Legs) == 0.25f32 and gear.drop_chance(Slot.Saddle) == DEFAULT_DROP_CHANCE)
+        for bad in [-0.1f32, f32.INFINITY, f32.NAN] {
+            let err(invalid) = gear.set_drop_chance(Slot.Head, bad) else panic("accepted a bad chance")
+            assert(invalid.code == STATUS_BAD_ARGUMENT)
+        }
+        let err(empty) = gear.apply(ctx) else panic("queued an empty change")
+        assert(empty.code == STATUS_BAD_ARGUMENT)
+        try keep_sword(ctx, mob)
+        // A separate merge from the same original snapshot must leave the sword alone.
+        try gear.set_drop_chance(Slot.OffHand, 0.0f32)
+        try gear.set_drop_chance(Slot.Feet, 0.0f32)
+        try gear.set_drop_chance(Slot.Legs)
+        try gear.set_drop_chance(Slot.Chest, 2.0f32)
+        try gear.set_drop_chance(Slot.Head, 0.0f32)
+        try gear.set_drop_chance(Slot.Head, 1.0f32)
+        try gear.set_drop_chance(Slot.Saddle, 0.625f32)
+        assert(gear.drop_chance(Slot.Legs) == DEFAULT_DROP_CHANCE and gear.drop_chance(Slot.Head) == 1.0f32)
+        try gear.apply(ctx)
+        let before = try MobEquipment.read(ctx, mob)
+        assert(before.drop_chance(Slot.MainHand) == 0.0f32 and before.drop_chance(Slot.Legs) == 0.25f32)
+        return
+    }
+    assert(gear.drop_chance(Slot.MainHand) == 2.0f32 and gear.drop_chance(Slot.OffHand) == 0.0f32)
+    assert(gear.drop_chance(Slot.Feet) == 0.0f32 and gear.drop_chance(Slot.Legs) == DEFAULT_DROP_CHANCE)
+    assert(gear.drop_chance(Slot.Chest) == 2.0f32 and gear.drop_chance(Slot.Head) == 1.0f32)
+    assert(gear.drop_chance(Slot.Saddle) == 0.625f32)
+    let Tag.Compound(saved) = try one_tag(try ctx.entity_nbt_read(mob)) else panic("no mob")
+    let Tag.Compound(chances) = saved.find("drop_chances") else panic("no chances")
+    assert(not chances.contains("legs") and saved["NoAI"] == Tag.Byte(1i8))
+}
+
+@command("mob-drops")
+pub fn mob_drops(ctx: RegionCtx, step: i32) -> Text {
+    return Text.plain(match check_drops(ctx, step) { ok => "gear {step}", err(e) => "failed {e.code}" })
+}
 
 fn check_stand(ctx: RegionCtx, step: i32) ! AbiError {
     let world = try overworld(ctx)
@@ -1294,6 +1379,9 @@ fn elder_scene(rig: mut Rig) {
 
 // A live plugin equips a stand in the call that Steve's use of a block sets off.
 const DRESS: str = #"
+import calcite.equipment.{DEFAULT_DROP_CHANCE, EquipmentEdit, MobEquipment, Slot, WornEquipment}
+import calcite.items.{new_item}
+
 struct Probe {}
 
 fn register(_ctx: GlobalCtx) ! AbiError {}
@@ -1306,10 +1394,52 @@ impl Probe {
 
     fn step(self, ctx: LiveCtx, _n: i32, world: World, _player: Player) ! AbiError {
         _ = self
+        if _n == 1 {
+            let bounds = Aabb { min_x: 8.0, min_y: -60.0, min_z: 4.0, max_x: 9.0, max_y: -58.0, max_z: 5.0 }
+            let found = try ctx.live_entities(world, bounds, LIVE_ENTITIES_LIVING)
+            assert(found.len() == 1)
+            let mob = Entity { raw: found[0].entity }
+            var gear = try MobEquipment.live(ctx, mob)
+            assert(gear.occupied().is_empty() and gear.drop_chance(Slot.Head) == DEFAULT_DROP_CHANCE)
+            try gear.set_drop_chance(Slot.Head, 2.0f32)
+            // A new sword in an unedited slot doesn't invalidate the head edit.
+            let iron = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword")
+            try ctx.live_entity_stack_set(mob, LIVE_SLOT_MAIN_HAND, stack(u32.wrap(iron.raw), 1, ""))
+            let dressed = try WornEquipment.live(ctx, mob)
+            assert(dressed.occupied() == [Slot.MainHand])
+            let sword = try dressed.item(ctx, Slot.MainHand) else panic("live hand")
+            assert(sword.item_id() == "minecraft:iron_sword")
+            try gear.apply_live(ctx)
+            var changed = try MobEquipment.live(ctx, mob)
+            assert(changed.drop_chance(Slot.Head) == 2.0f32 and changed.drop_chance(Slot.Body) == 0.25f32)
+            // Replacing an edited stack rejects the whole patch, including the head.
+            var old = changed.copy()
+            try old.set_drop_chance(Slot.Head, 0.0f32)
+            try old.set_drop_chance(Slot.MainHand, 0.0f32)
+            let diamond = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+            try ctx.live_entity_stack_set(mob, LIVE_SLOT_MAIN_HAND, stack(u32.wrap(diamond.raw), 1, ""))
+            let err(conflict) = old.apply_live(ctx) else panic("changed the drop chance of a new sword")
+            assert(conflict.code == STATUS_CONFLICT)
+            let after = try MobEquipment.live(ctx, mob)
+            assert(after.drop_chance(Slot.Head) == 2.0f32 and after.drop_chance(Slot.MainHand) != 0.0f32)
+            try changed.set_drop_chance(Slot.Head)
+            try changed.set_drop_chance(Slot.Body)
+            try changed.apply_live(ctx)
+            let reset = try MobEquipment.live(ctx, mob)
+            assert(reset.drop_chance(Slot.Head) == DEFAULT_DROP_CHANCE and reset.drop_chance(Slot.Body) == DEFAULT_DROP_CHANCE)
+            say(ctx, "mob drops")
+            return
+        }
         let box = Aabb { min_x: 5.0, min_y: -60.0, min_z: 4.0, max_x: 6.0, max_y: -58.0, max_z: 5.0 }
         let stand = (try ctx.live_entities(world, box, LIVE_ENTITIES_LIVING))[0]
         let helmet = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_helmet")
         try ctx.live_entity_stack_set(Entity { raw: stand.entity }, LIVE_SLOT_HEAD, stack(u32.wrap(helmet.raw), 1, ""))
+        // Two whole changes in a row are two rows, and neither is Steve's.
+        for id in ["minecraft:diamond_helmet", "minecraft:golden_helmet"] {
+            var edit = try EquipmentEdit.live(ctx, Entity { raw: stand.entity })
+            edit.set(Slot.Head, some(try new_item(id)))
+            assert(try edit.apply(ctx))
+        }
     }
 }
 "#
@@ -1327,8 +1457,10 @@ fn live_equipment(dir: String) {
     says(mut rig, steve, 0, [])
     var book = Book()
     let rows = entered(mut rig, mut book, "a live plugin").filter(|r| r.kind == "9")
-    assert(told_of(rows) == "5:->1xiron_helmet c2", "a live plugin: {told_of(rows)}")
+    assert(told_of(rows) == "5:->1xiron_helmet c2 5:1xiron_helmet>1xdiamond_helmet c2 5:1xdiamond_helmet>1xgolden_helmet c2", "a live plugin: {told_of(rows)}")
     all_by(rows, "2~~~dresser~", "a live plugin")
+    _ = summoned(mut rig, "pig 8.5 -60 4.5 \{NoAI:1b,drop_chances:\{body:0.25f\}\}")
+    says(mut rig, steve, 1, ["mob drops"])
     stopped(mut rig)
 }
 
@@ -1370,6 +1502,33 @@ fn started(dir: String, link: own Link, net: Net) -> Rig {
     return rig
 }
 
+// The same mob dies once to ordinary damage and once with player credit.
+fn mob_drops_scene(rig: mut Rig) {
+    rig.console("kill @e[type=item]")
+    rig.console("summon armor_stand 10.5 -60 8.5")
+    rig.console("summon mannequin 12.5 -60 8.5")
+    rig.console("summon chest_minecart 14.5 -60 8.5")
+    for player in [false, true] {
+        rig.console(#"summon pig 8.5 -60 8.5 {NoAI:1b,PersistenceRequired:1b,DeathLootTable:"minecraft:empty",Tags:["wearer"],equipment:{mainhand:{id:"minecraft:iron_sword",count:1,components:{"minecraft:damage":7}},offhand:{id:"minecraft:diamond",count:3},feet:{id:"minecraft:iron_boots",count:1},chest:{id:"minecraft:iron_chestplate",count:1,components:{"minecraft:enchantments":{"minecraft:vanishing_curse":1}}},head:{id:"minecraft:pumpkin",count:1}},drop_chances:{mainhand:0f,offhand:2f,legs:0.25f,body:0.375f}}"#)
+        rig.tick_n(3)
+        expect(mut rig, "mob-drops 0", "gear 0")
+        expect(mut rig, "mob-drops 1", "gear 1")
+        let cause = if player { "minecraft:player_attack by Steve" } else { "minecraft:generic" }
+        rig.console("damage @e[tag=wearer,limit=1] 100 {cause}")
+        rig.tick_n(3)
+        let sword = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:iron_sword",components:{"minecraft:damage":7}}}]"#)
+        assert(sword.contains("passed"), "missing sword or changed damage: {sword}")
+        let head = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:pumpkin"}}]"#)
+        assert(head.contains("passed") == player, "helmet with player credit {player}: {head}")
+        // No boots, off hand or cursed chestplate, even with player credit.
+        let count = answer(mut rig, "execute if entity @e[type=item]")
+        let expected = if player { 2 } else { 1 }
+        assert(count.contains("Count: {expected}"), count)
+        rig.console("kill @e[type=item]")
+        rig.tick_n(21)
+    }
+}
+
 fn run(dir: String) {
     let net = Net.new()!
     var rig = started(dir.copy(), Link.record(net), net)
@@ -1384,6 +1543,7 @@ fn run(dir: String) {
     }
     cleared(mut rig, mut book)
     elder_scene(mut rig)
+    mob_drops_scene(mut rig)
     notices(mut rig)
     stopped(mut rig)
     _ = rig.server.take_logs()
@@ -1419,7 +1579,8 @@ fn split(dir: String) {
         rig.console("setblock {x} -59 6 hopper[facing=down]")
         rig.console("summon hopper_minecart {x}.5 -60 6.5 \{NoGravity:1b\}")
         rig.console("summon armor_stand {x + 3}.5 -60 6.5 \{equipment:\{head:\{id:\"minecraft:pumpkin\",count:1\}\}\}")
-        rig.console("summon zombie {x + 3}.5 -60 9.5 \{PersistenceRequired:1b\}")
+        // It stays where it is: one that walks kills the player during a slow reload, and the chunks unload.
+        rig.console("summon zombie {x + 3}.5 -60 9.5 \{PersistenceRequired:1b,NoAI:1b\}")
     }
     rig.tick_n(40)
     unhoppered(mut rig)
@@ -1487,7 +1648,7 @@ pub fn main() {
                 copy_dir_all(join(root.copy(), "live"), join(live.copy(), "plugins"))!
             } else {
                 copy_dir_all(join(dir.copy(), "plugins"), join(live.copy(), "plugins"))!
-                let code = probe("Aabb, AbiError, Entity, LIVE_ENTITIES_LIVING, LIVE_SLOT_HEAD, REGISTRY_ITEM", DRESS)
+                let code = probe("Aabb, AbiError, Entity, LIVE_ENTITIES_LIVING, LIVE_SLOT_HEAD, LIVE_SLOT_MAIN_HAND, REGISTRY_ITEM, STATUS_CONFLICT", DRESS)
                 assert(build_plugin(live.copy(), "dresser", code, "\"live\""), "building dresser needs calx")
             }
             if not published(live.copy(), publish, "live") { run_child("plugin_held_changes", "CALCITE_HELD_LIVE", live) }

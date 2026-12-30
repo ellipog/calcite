@@ -20,6 +20,7 @@
 // corner as a block's texture is. No DOM here: gen-steps.tsx draws it.
 
 import { bayer } from '../dither/bayer';
+import { theme } from '../dither/ink';
 import { noise } from '../dither/math';
 import { hash } from './blocks';
 
@@ -457,6 +458,8 @@ export interface View {
 	 * in the open and darker underground.
 	 */
 	cut?: { deep: number };
+	/** Ink lighter than paper, as in the dark theme: a face is as bright as it's lit, rather than as dark as it's shaded. The page's theme decides without it. */
+	night?: boolean;
 	/** A chunk to draw at full strength; the rest are drawn quieter, under half, with dotted edges. */
 	focus?: number;
 }
@@ -474,7 +477,7 @@ const shown = new WeakMap<Slab, Uint8Array>();
  * with an edge, as blocks are, and not a field of dots.
  */
 export function drawSlab(w: Slab, v: View, bits: Uint8Array, steps: ArrayLike<number>, prog: ArrayLike<number>) {
-	const { cols, rows, s, ox, oy, cut } = v, d = cut ? 0 : Math.max(1, s >> 1), L = w.L, N = cols * rows;
+	const { cols, rows, s, ox, oy, cut, night = theme() === 'dark' } = v, d = cut ? 0 : Math.max(1, s >> 1), L = w.L, N = cols * rows;
 	let sc = scratch.get(N);
 	if (!sc) {
 		if (scratch.size > 2) scratch.clear();
@@ -609,7 +612,8 @@ export function drawSlab(w: Slab, v: View, bits: Uint8Array, steps: ArrayLike<nu
 							key[j] = kk;
 							ord[j] = o;
 							quiet[j] = q;
-							tone(cx, cy, ((t + sh) * fade + dark) * mute);
+							// water is lines of light either way
+							tone(cx, cy, (night && id !== K.Water ? (1 - t - (sh + dark) * 1.6) * 0.8 * fade : (t + sh) * fade + dark) * mute);
 						}
 				}
 			}

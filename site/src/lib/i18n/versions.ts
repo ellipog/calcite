@@ -292,6 +292,35 @@ const PL: VersionsDict = {
 	others: 'Inne wersje',
 };
 
-const DICTS: Record<Locale, VersionsDict> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
+const RU: VersionsDict = {
+	title: 'Сервер Minecraft {version}',
+	full: 'Сборки Calcite и обновление мира для сервера Minecraft {version}',
+	description: 'Сборки Calcite для сервера Minecraft: Java Edition {version} на Windows, Linux и macOS. Как обновить старый мир до версии {version}.',
+	support: {
+		current: 'Minecraft {version} — новейшая версия игры, которую поддерживает Calcite. Для неё выходят новые сборки.',
+		lastStable: 'Ночные сборки уже рассчитаны на Minecraft {newest}. Последний стабильный выпуск Calcite {stable} по-прежнему работает с версией {version}.',
+		maintenance: 'Для Minecraft {version} выходят только исправления ошибок. Новейшая версия игры, которую поддерживает Calcite, — {newest}.',
+		unsupported: 'Для Minecraft {version} больше нет новых сборок. Новейшая версия игры, которую поддерживает Calcite, — {newest}.',
+	},
+	builds: 'Calcite для {version}',
+	fixes: 'Только исправления ошибок',
+	noStable: 'Стабильного выпуска для Minecraft {version} пока нет.',
+	earlier: 'Предыдущие стабильные выпуски',
+	protocol: 'Протокол {n}',
+	pluginApi: 'API плагинов {n}',
+	join: 'Кто может подключиться',
+	joinText: 'Для подключения нужен Minecraft: Java Edition {version}. Если у игроков другая версия, узнайте, [как разрешить вход со старых версий](/docs/older-versions).',
+	upgrade: 'Обновление мира до версии {version}',
+	upgradeType: 'Если сервер уже работает на Calcite для более ранней версии Minecraft, введите в консоли сервера эту команду.',
+	upgradeDoes: 'Calcite проверит совместимость плагинов с версией {version}, скопирует мир и плагины в `backups` и перезапустится с новой сборкой. Все игроки будут отключены от сервера. Чтобы вернуться, им понадобится Minecraft {version}.',
+	onlyNightly: 'Пока версию {version} поддерживают только ночные сборки. Если сервер использует стабильные выпуски, сначала введите эту команду.',
+	onlyStable: 'Версию {version} поддерживает только стабильный выпуск. Если сервер использует ночные сборки, сначала введите эту команду.',
+	fromOthers: 'Если мир создан на ванильном сервере или Paper, следуйте [инструкции по переносу мира](/docs/vanilla#moving-a-world).',
+	back: 'Возврат к старой версии',
+	backText: 'Вернуть мир на старую версию Minecraft нельзя. Calcite обновляет мир так же, как ванильный сервер. После этого старая версия уже не сможет его открыть. Команда `upgrade` тоже не позволяет перейти на старую версию. Сохраните копию мира, сделанную до обновления. Старая сборка сможет её открыть.',
+	others: 'Другие версии',
+};
+
+const DICTS: Record<Locale, VersionsDict> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL, ru: RU };
 
 export const getVersionsDict = (locale: Locale): VersionsDict => DICTS[locale];

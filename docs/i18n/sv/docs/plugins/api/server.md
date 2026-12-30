@@ -53,7 +53,7 @@ Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). En post per inloggad spel
 
 ## server_broadcast
 
-Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick.
+Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick. Returnerar `denied` under `plugin_broadcast`, även i tjänster som en hanterare anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -199,3 +199,95 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Resultat: `str`. Ett par `id version` per rad utan byggmetadata. Hoppa över det en rad har efter dem, eftersom senare versioner kan lägga till mer. Tomt om inga pluginer är aktiva.
+
+## server_ticking_worlds
+
+Anger om anropet sker medan servern är mitt i en världs tick, oavsett vilken. En fryst tick räknas också. Nästlade anrop ser samma fas. Både `tick_start` och `tick_end` körs utanför den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
+## server_pause_hold
+
+Anger om den här pluginen ska hindra paus när servern är tom. Använd `on_load`, ett globalt kommando eller en global uppgift. Annars returneras `wrong_phase`, även i ett kommando från en `live`-plugin, som i stället kan schemalägga en global uppgift. Bara den sista begäran i ett lyckat anrop gäller. Ett okänt kommando eller ett kommando som rapporterar fel ändrar ingenting. Begäran tas bort när pluginen inaktiveras eller ersätts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticks` | `u32` | Hur många servertick begäran gäller, eller ett värde från `PauseHold`. Ersätter det som är kvar av den här pluginens förra begäran och påverkar inte andras. |
+
+Returnerar 0 vid framgång.
+
+## server_paused
+
+Visar det senaste beslutet om paus för en tom server. Avläsningen påverkar inte nedräkningen. En begäran gäller från nästa beslut. Värdet är oberoende av `/tick freeze`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
+## network_servers
+
+Servrarna i nätverket som den här servern ingår i, den själv inräknad, i samma ordning som i `network.toml`. Tom för en server som inte ingår i ett nätverk.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-lista med compounds, en för varje server: strängarna `id` och `name` samt byten `entry` och `here`, som är 1 för servern som nya spelare kommer till och för den här.
+
+## plugin_description
+
+Läser beskrivningen av en aktiv plugin och kontrollerar beroenden mot aktiva versioner. Vid omladdning visas den gamla beskrivningen tills ersättaren tar över. Ett ogiltigt ID ger `bad_argument`. En plugin som saknas eller är inaktiverad ger `not_found`. Beskrivningen tillåter upp till 128 beroenden och 512 versionsjämförelser. Granskad text och resultat har var sin gräns på 64 KiB. Om en gräns överskrids returneras `budget_exceeded`. `server_plugins` är fortfarande tillgänglig. En plugin kan ännu inte läsa sin egen nya beskrivning i `on_load`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `plugin` | `str` | Tilläggets exakta ID. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning. Strängar `id`, `name`, `version`. Två long-värden `api_major`, `api_minor`. Valfri sträng `mc_version`. Flaggbyte `reloadable`. Lista över sammansättningar i ID-ordning `dependencies` (`id`, `soft`, `state`). `state` (ett av `absent`, `mismatch`, `matched`). Senare versioner kan lägga till fler tillstånd.
+
+## server_build
+
+Läs spelversionen, protokollet och API-versionen för servern som körs samt offentliga uppgifter som lades in när den byggdes. Lokala byggen kan sakna dessa uppgifter.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-sammansättning. Strängarna `channel` och `game_version`, int-värdet `protocol`, long-värdena `api_major` och `api_minor` och de valfria strängarna `tag`, `commit`, `commit_time` och `base_time`. `channel` är `release`, `nightly`, `maintenance`, `custom` eller `dev`, och senare versioner kan lägga till fler. `tag` är en utgåvetagg som `v1.1.0`, `commit` en fullständig commit-hash och tiderna är i UTC, till exempel `2026-12-25T03:27:28Z`.

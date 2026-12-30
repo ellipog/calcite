@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -372,3 +372,145 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | Stabelen som NBT. |
 
 Resultat: `bytes`. En sammensatt NBT-verdi med lagret `contents`, listen `base_effects` og 32-bits heltallet `color`. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Tom bytefølge når komponenten mangler eller stabelen er tom.
+
+## trade_price
+
+Beregner den første kostnaden etter samme regler som handelsmenyen. Endrer verken tilbudet, lageret eller spilleren. Gir `wrong_phase` under lasting eller før gjenstandsregistrene er klare og `bad_argument` ved ugyldig tilbud eller kunde.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `offer` | `bytes` | En navnløs NBT-liste fra en handelsleverandør med nøyaktig ett tilbud, opptil 1 MiB. |
+| `villager` | `bool` | Beregn spesialprisen for kunden til en landsbyboer på nytt. Med false brukes den lagrede verdien. |
+| `reputation` | `i32` | Omdømme hos denne landsbyboeren. Bruk 0 for lagret pris. |
+| `hero` | `i32` | Forsterker for Landsbyens helt fra 0 til 255 eller -1 uten effekt. Bruk -1 for lagret pris. |
+
+Resultat: `i32`. Antall gjenstander i den første kostnaden fra 1 til stabelgrensen.
+
+## enchantment_conflicts
+
+Om fortryllelsene er like eller den ene utelukker den andre. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den første fortryllelsen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andre fortryllelsen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## enchantment_supports
+
+Om fortryllelsen kan brukes på denne gjenstandstypen etter gjeldende regler. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Fortryllelsen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Gjenstandstypen. |
+| `primary` | `bool` | Krev også at gjenstanden er blant de primære ved nivåbasert utvalg. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## item_enchantment_preview
+
+Velger fortryllelser uten å bruke dem på gjenstanden eller bruke spillerens frø. Ser bort fra eksisterende nivåer. Returnerer `wrong_phase` under innlasting og `not_found` hvis taggen mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | En ikke-tom stabel som NBT, med eventuelle endringer i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer før tilfeldig justering, fra 1 til 238609311. |
+| `seed` | `i64` | Frøet til en ny tilfeldig tallgenerator av den gamle typen. |
+| `tag` | `str` | En fortryllelsestagg uten `#` eller en tom streng for alle fortryllelser. |
+
+Resultat: `bytes`. En NBT-liste i den rekkefølgen fortryllelsene ble valgt. Hver sammensetning har en streng `id` og et felt `level` av typen Int. Listen er tom hvis ingen oppfyller kravene.
+
+## item_defaults
+
+De registrerte standardverdiene for gjenstandstypen før stabelen overstyrer eller fjerner verdier. Returnerer `wrong_phase` i `on_load`, også når pluginen lastes inn på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Gjenstandstypen. |
+
+Resultat: `bytes`. En binær NBT-sammensetning med fullstendige komponent-ID-er som nøkler.
+
+## player_drop_slot
+
+Legger ett kast fra kommandosenderens inventar i kø. En tom plass gir `not_found`. Et nytt kast, en tildeling, en gjenstandstransaksjon eller en skriving til senderens inventar i samme kall gir `conflict` uansett rekkefølge. Gir `denied` for alle andre enn kommandosenderen og for en bundet gjenstand, `wrong_phase` når kommandoen kjører inne i et annet kast eller en inventarendring, `stale_handle` for en spiller som er på vei ut, og `budget_exceeded` for en stabel som er for stor for kallet. Selv om kommandoen lykkes, må både `item_drop` og `entity_spawn` tillate kastet. Det avvises med `changed` hvis senderen har flyttet seg, byttet verden, spillmodus eller valgt plass, eller åpnet eller lukket en meny siden kallet, også når kommandoen selv gjorde det. Se `player_drop_result`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kjører denne kommandoen. |
+| `request` | `i64` | Et positivt tall som pluginen velger for å koble forespørselen til resultatet. Gjenbruk av tallet hindrer ikke et nytt kast. |
+| `slot` | `u32` | En plass i inventaret fra 0 til 40, inkludert plassene for rustning og den andre hånden. |
+| `amount` | `i32` | Antallet som skal tas ut. Oppgi minst én gjenstand. Det tas høyst ut så mange som er tilgjengelige. Å endre gjenstanden som skal kastes, påvirker ikke dette antallet. |
+| `scatter` | `bool` | Med true kastes gjenstanden i en tilfeldig retning. Med false kastes den i retningen spilleren ser. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_drop_stack
+
+Legger et kast av en ny stabel i kø for kommandosenderen uten å ta noe fra inventaret. Deler grensen og kontrollene med `player_drop_slot`. Et vellykket kall legger bare forespørselen i kø.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kjører denne kommandoen. |
+| `request` | `i64` | Et positivt tall som pluginen velger for å koble forespørselen til resultatet. Gjenbruk av tallet hindrer ikke et nytt kast. |
+| `stack` | `bytes` | Én navnløs sammensatt tagg for en gjenstand, på opptil 262144 byte. Antallet må være innenfor grensen for stabelen. |
+| `scatter` | `bool` | Med true kastes gjenstanden i en tilfeldig retning. Med false kastes den i retningen spilleren ser. |
+
+Returnerer 0 når kallet lykkes.

@@ -76,7 +76,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_heightmap_write
 
-Erstatter ett av chunkens høydekart for generatorer som kjenner høydene.
+Erstatter ett av chunkens høydekart for generatorer som kjenner høydene. Gir `wrong_phase` under `complete` og `initial_mobs`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_claim
 
-Pakker inn eller erstatter valgte trinn i chunkgenereringen for en dimensjon. Valg av spawnpunkt og strukturoppslag kan bare erstattes. En maske for lag med en av disse operasjonene gir `bad_argument`. Bruk samme maske for en hel generator på tvers av dimensjoner med tomt mål eller `*`. Eldre registreringer av verdensgenerering dekker bare terreng.
+Pakker inn eller erstatter valgte trinn i chunkgenereringen for en dimensjon. Valg av spawnpunkt og strukturoppslag kan bare erstattes. En maske for lag med en av disse operasjonene gir `bad_argument`. Bruk samme maske for en hel generator på tvers av dimensjoner med tomt mål eller `*`. Eldre registreringer av verdensgenerering dekker bare terreng. `complete` krever `complete_worldgen`, erstatningsmodus, en bestemt dimensjon og masken 512 uten andre biter. Krav på andre chunktrinn i dimensjonen, også med jokertegn, og på terrengdetaljtyper gir `conflict`. Spawnpunktet (128) og strukturoppslag (256) kan registreres ved siden av, hvert med sitt eget krav.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

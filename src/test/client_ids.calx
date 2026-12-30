@@ -30,9 +30,9 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import registry.streams.{Streams, entry_of, network_id}
 import resources.identifier.{Identifier}
-import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_offers, client_packet, mapped_chunks, plain_chunk}
+import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_offers, client_packet, filters_bytes, mapped_chunks, plain_chunk}
 import server.commands.{tree}
-import server.configuration.{Configuration}
+import server.configuration.{Configuration, update_tags}
 import server.log.{Entry}
 import server.network.{advancement_name, dialog_holder, encode_play, encode_play_with, named_weapon, shown_stack}
 import server.play.{World}
@@ -48,7 +48,7 @@ import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
 import world.combat.{item_display_name, stack_display_name}
 import world.effects.{effect_facts}
-import world.entity_data.{COMPONENT, CUSTOM_NAME, DISPLAY_TEXT, ITEM_STACK, OPTIONAL_COMPONENT, armor_stand_data, text_display_data}
+import world.entity_data.{BOOLEAN, BYTE, COMPONENT, CUSTOM_NAME, DISPLAY_TEXT, FLOAT, HUMANOID_ARM, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_COMPONENT, PARTICLES, POSE, QUATERNION, VECTOR3, armor_stand_data, text_display_data}
 import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data, villager_data, zombie_villager_data}
 import world.falling_block.{FallingBlock}
 import world.inventory.{Inventory}
@@ -957,6 +957,88 @@ fn enchantments() {
     }
 }
 
+fn event_tag(packet: List<u8>, state: State, name: String) -> List<i32> {
+    var rd = Reader.new(packet.copy())
+    check(rd.varint()! == ClientboundUpdateTags.id(state), "tag packet")
+    let update = ClientboundUpdateTags.read(mut rd)!
+    check(rd.left() == 0 and update.registries.len() == 1, "one tag registry")
+    check(update.registries[0].registry.is_named("game_event") and update.registries[0].tags.len() == 3, "game event tags")
+    for t in update.registries[0].tags {
+        if t.name.is_named(name) { return t.ids.copy() }
+    }
+    panic("missing tag {name}")
+}
+
+fn game_event_tags() {
+    var events = Registry.new(Identifier.parse("game_event")!, false)
+    for path in builtin_entries(0) { events.add(Identifier.parse(path)!, none) }
+    check(events.entries.len() == 61, "built-in game events")
+    var r = Registries { synced: [], builtin: [events] }
+    var plugins = PluginRegistries.of(r, 0)
+    for name in ["first", "second", "third", "fourth"] {
+        check(plugins.register(0, "test", REGISTRY_GAME_EVENT, String(name), [10, 0]).0 == 0, "register {name}")
+    }
+    plugins.freeze()
+    plugins.bind_tags(mut r)
+    check(r.builtin[0].tagged_id(Identifier.parse("test:fourth")!) == some(64), "event above the first 64 IDs")
+    r.builtin[0].tags.push(Tag { name: Identifier.parse("vibrations")!, values: [60, 64, 2, 61, 62, 0, 63] })
+    r.builtin[0].tags.push(Tag { name: Identifier.parse("test:only")!, values: [61, 64] })
+    r.builtin[0].tags.push(Tag { name: Identifier.parse("test:empty")!, values: [] })
+    let codecs = ItemCodecs.new(Shared(r.copy()))
+    let custom = Shared(plugins)
+    var config = Configuration.with_plugins("calcite", [], [], r, [], some(custom.copy()))!
+    let shared = config.synced[0].copy()
+    let s = State.Configuration
+    check(config.full == config.synced, "both pack paths")
+    check(event_tag(shared, s, "vibrations") == [60, 2, 0], "only built-in members in order")
+    check(event_tag(shared, s, "test:only").is_empty() and event_tag(shared, s, "test:empty").is_empty(), "keep empty tags")
+    for known in [true, false] {
+        config.ensure_compressed(known, 1)
+        let body = config.compressed_at(known, 0, 1) else panic("missing cached tags")
+        check(plain_chunk(body.value.copy(), 1, none)! == shared, "cached tags use client IDs")
+    }
+
+    var server = NetHooks()
+    check(server.server_remap.set(REGISTRY_GAME_EVENT, [62, 0, 0, 0, 20, 0, 0, 0]) == 0, "server event map")
+    var c = ConnHooks()
+    check(c.remap.set(REGISTRY_GAME_EVENT, [61, 0, 0, 0, 61, 0, 0, 0, 64, 0, 0, 0, 200, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]) == 0, "explicit event map")
+    for state in [State.Configuration, State.Play] {
+        let packet = if state == s { shared.copy() } else { config.tags_in_play() }
+        let plain = client_packet(ConnHooks(), NetHooks(), state, packet.copy(), some(codecs.copy()), none)!
+        check(plain == packet, "plain client")
+        let common = client_packet(ConnHooks(), server, state, packet.copy(), some(codecs.copy()), none)!
+        check(event_tag(common, state, "vibrations") == [60, 2, 20, 0], "server map includes only the second custom event")
+        let mapped = client_packet(c, server, state, packet.copy(), some(codecs.copy()), none)!
+        check(event_tag(mapped, state, "vibrations") == [60, 200, 3, 61, 0], "connection map replaces server map in source order")
+        check(event_tag(mapped, state, "test:only") == [61, 200] and event_tag(mapped, state, "test:empty").is_empty(), "explicit identity and empty tag")
+    }
+    var fallback = ConnHooks()
+    check(fallback.remap.set_fallback_for_client(REGISTRY_GAME_EVENT, [64, 0, 0, 0, 60, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0]) == 0, "event fallback")
+    let joined = client_packet(fallback, server, s, shared.copy(), some(codecs.copy()), none)!
+    check(event_tag(joined, s, "vibrations") == [60, 2, 0] and event_tag(joined, s, "test:only") == [0, 60], "fallback keeps first occurrence")
+    check(config.synced[0] == shared and r.builtin[0].tags[0].values == [60, 64, 2, 61, 62, 0, 63], "shared and server tags unchanged")
+
+    // Reload both the cached packets and the tags sent to players already in play.
+    r.builtin[0].tags[0].values = [63, 1, 61, 3, 64]
+    let reloaded = ItemCodecs.new(Shared(r.copy()))
+    config.retag(r)
+    check(config.compressed_at(true, 0, 1) == none and config.compressed_at(false, 0, 1) == none, "discard old compressed tags")
+    check(config.full == config.synced and event_tag(config.synced[0], s, "vibrations") == [1, 3], "retagged caches")
+    config.drop_full()
+    config.ensure_full(r)
+    let next = config.with_registry_reload(r, custom)!
+    check(next.synced == config.synced and next.full == config.full, "registry reload and lazy cache rebuild agree")
+    var w = Writer.new()
+    write_packet(update_tags(r), State.Play, mut w)
+    let play_tags = w.into_bytes()
+    check(play_tags == next.tags_in_play() and event_tag(play_tags, State.Play, "vibrations") == [1, 3], "reload in play")
+    let other = client_packet(c, server, State.Play, play_tags.copy(), some(codecs.copy()), none)!
+    check(event_tag(other, State.Play, "vibrations") == [1, 3], "leave a different set of visible members alone")
+    check(event_tag(other, State.Play, "test:only") == [61, 200], "a matching tag in the same packet still uses the client map")
+    let changed = client_packet(c, server, State.Play, play_tags, some(reloaded), none)!
+    check(event_tag(changed, State.Play, "vibrations") == [1, 61, 3, 200], "mapped client follows new membership")
+}
+
 fn configuration() {
     let packs: List<KnownPack?> = [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" })]
     let keys = [REGISTRY_BIOME, REGISTRY_ENCHANTMENT, REGISTRY_DAMAGE_TYPE, REGISTRY_DIMENSION_TYPE]
@@ -1385,6 +1467,7 @@ fn items() {
     shorthand_prompt(bound)
     packet_text(bound)
     metadata_text(codecs, streams)
+    plain_metadata(codecs, streams)
     default_names(codecs)
     book_predicates(codecs, streams, bound.value)
     advancement_text(codecs, streams, bound)
@@ -1666,6 +1749,68 @@ fn metadata_text(codecs: ItemCodecs, streams: Streams) {
         let tail: List<u8> = [2, 6, 0, u8.wrap(slot), 7, 1, 200, 1, 0, 0, 255]
         check(client_packet(client(200), NetHooks(), State.Play, cleared, some(codecs.copy()), some(streams.copy()))! == play(ClientboundSetEntityData.id(State.Play), play(300, tail)), "absent name followed by mapped stack")
     }
+}
+
+fn looked_through(codecs: ItemCodecs, packet: List<u8>) -> bool {
+    return filters_bytes(NetHooks(), some(codecs.copy()), State.Play, ClientboundSetEntityData.id(State.Play), packet)
+}
+
+// Metadata of only numbers goes to every client with no IDs of its own as it is, and anything else, or
+// a packet cut short, is looked through for each.
+fn plain_metadata(codecs: ItemCodecs, streams: Streams) {
+    let id = ClientboundSetEntityData.id(State.Play)
+    let numbers: List<(i32, List<u8>)> = [
+        (BYTE, [2]),
+        (BOOLEAN, [1]),
+        (INT, [172, 2]),
+        (POSE, [5]),
+        (HUMANOID_ARM, [1]),
+        (FLOAT, [65, 160, 0, 255]),
+        (VECTOR3, [255; 12]),
+        (QUATERNION, [255; 16]),
+        (OPTIONAL_COMPONENT, [0]),
+        (OPTIONAL_BLOCK_POS, [0]),
+        (OPTIONAL_BLOCK_POS, [1, 255, 255, 255, 255, 255, 255, 255, 255]),
+        (PARTICLES, [0]),
+    ]
+    var name = Writer.new()
+    name.nbt(parse(hover_text(true))!)
+    let text = name.into_bytes()
+    var all = List<u8>()
+    for (kind, value) in numbers {
+        all.push(6)
+        all.push(u8.wrap(kind))
+        all.extend(value)
+        var one: List<u8> = [172, 2, 6, u8.wrap(kind)]
+        one.extend(value)
+        // Followed by a name, the name is still found.
+        var named = one.copy()
+        named.extend([2, u8.wrap(COMPONENT)])
+        named.extend(text)
+        named.push(255)
+        one.push(255)
+        let packet = play(id, one)
+        check(not looked_through(codecs, packet), "kind {kind} is plain")
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))! == packet, "kind {kind} unchanged")
+        check(looked_through(codecs, play(id, named)), "a name after kind {kind}")
+    }
+    var fields: List<u8> = [172, 2]
+    fields.extend(all)
+    fields.push(255)
+    let whole = play(id, fields)
+    check(not looked_through(codecs, whole), "every plain kind at once")
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, whole.copy(), some(codecs.copy()), some(streams.copy()))! == whole, "every plain kind unchanged")
+    for n in 1..whole.len() {
+        var cut = whole.copy()
+        cut.truncate(n)
+        check(looked_through(codecs, cut), "cut at {n}")
+    }
+    var long = whole.copy()
+    long.push(0)
+    check(looked_through(codecs, long), "bytes after the end")
+    for kind in [ITEM_STACK, 2, 4, 16, 41, 60, 200] { check(looked_through(codecs, play(id, [7, 9, u8.wrap(kind), 0, 255])), "kind {kind} isn't plain") }
+    // With no filters, nothing is looked through.
+    check(not filters_bytes(NetHooks(), none, State.Play, id, play(id, [7, 9, 7, 0, 255])), "no filters")
 }
 
 fn default_names(codecs: ItemCodecs) {
@@ -2167,6 +2312,7 @@ pub fn main() {
     chunks()
     synchronized_maps()
     enchantments()
+    game_event_tags()
     configuration()
     items()
     println("ok")

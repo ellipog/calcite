@@ -186,7 +186,72 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
+再読み込み後も `SectionPath` を保持し、最新の設定を `read` または `defaults` に渡せます。`SectionPath.root()` から始めるか、TOML のパスを解析してください。`child` は文字列全体を 1 個のキーとして追加するため、この例では `north.east` が 1 つのグループ名になります。`parent` で 1 階層上に移動し、`relative_to` で上位セクションからの相対パスを取得できます。`install` は明示的に設定した値のコピーを持つテーブルをそのパスに置きます。そこにあるローカルの値は、テーブルでない場合も置き換えます。置き換え先の既定値とファイルは変更しません。
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
+`SectionPath` は設定そのものにも使えます。`section(settings, path)` はその下のセクションを探し、なければ `none` を返します。`create` は別のセクションの値をコピーしたセクションを作り、`Section.new()` を渡すと空のセクションを作ります。`set` と `remove` はその中の設定を変更します。`at` は設定の完全なパスを返し、これは `get_int`、`set_typed`、`add_default` など `settings` のほかのメソッドに渡せます。変更は上位のセクションやほかのパスからもすぐに見えます。パスの先にセクションがなくなっていると、どの呼び出しも失敗します。`create` で置き換えた後は、以前のパスも新しいセクションを指します。
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+コマンドで受け取る `groups/north.east` のように別の区切り文字を使うパスには、`SectionPath.split(text, '/')` を使います。名前は書かれたまま扱われます。`join('/')` は名前を元どおりにつなぎ、名前に `/` が含まれていると失敗します。
+
 `get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。既定値を重ねるには、優先する値で `set_defaults` を呼び出してから、次の値で `fill_defaults` を呼び出します。`get_defaults()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
+
+誤った値が 1 つあっても、ほかの設定はそのまま使えます。既定値を設定してから `drop_mistyped()` を呼び出してください。型が既定値と異なる設定を取り除いて既定値が使われるようにし、それぞれについてメッセージを返します。既定値が浮動小数点数なら、整数も受け付けます。配列の要素は既定の配列と同じ型でなければなりません。`set_vector` と `set_location` は浮動小数点数を書き込むため、既定値には `y = 64.0` のように小数点を付けてください。[型付きの設定](#typed-settings)は確認しません。既定値のない設定はそのまま残り、ファイルも変更しません。範囲外の数値のように、型が正しくてもエラーになる値もあります。その場合は `remove` で取り除いてから読み直すと、既定値が得られます。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
+
+混在する配列には `array(path)` を使います。ファイルの配列を空でも丸ごと選びます。キーがない場合や値の型が違う場合は既定の配列を選び、それもなければ `none` を返します。`array_or(path, fallback)` は設定の既定値の代わりに指定したリストを使い、省略時は `[]` を使います。`is_array(path)` が既定値を調べるのはファイルにキーがない場合だけです。不正なパスやスカラーを経由するパスは引き続きエラーになります。
+
+次の例では各ウェーブの個体数を 1 から 64 の範囲に絞ります。`waves.sizes = [4, "8", false, 0, 4]` なら `[4, 8, 4]` を返します。
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+`ConfigArray` の各メソッドは変換できない要素を飛ばし、順序と重複を保ちます。既定値で再試行しません。`strings()` は文字列、数値、真偽値を受け付けます。`bools()` は真偽値と、完全に一致する文字列 `"true"`、`"false"` を受け付けます。`sections()` はテーブルだけを選びます。
+
+`i8s()`、`i16s()`、`i32s()`、`i64s()` は、基本多言語面（BMP）の数字を含む 10 進文字列の範囲を確認します。整数の幅を狭めると下位ビットが残ります。`i8s()` では 128 は −128 になり、`"128"` は飛ばされます。浮動小数点数はゼロに向けて切り捨て、範囲外なら上限か下限、NaN ならゼロになります。8 ビットや 16 ビットに変換するときは、浮動小数点数をいったん `i32` にして下位ビットを取ります。`f32s()` と `f64s()` は数値文字列、NaN、無限大を受け付けます。有限値が必要なら確認してください。
+
+`utf16_units()` は UTF-16 の符号単位が一つだけの文字列と、数値を `i32` に変換した後の下位 16 ビットを `u16` として返します。独立した `items` リストを編集し、`settings.set(path, Toml.Array(values.items))` でスナップショットに書き戻します。
 
 24 ビットの整数の色は `get_rgb` で読みます。`x`、`y`、`z` を持つテーブルでは、`get_block_pos` は符号付き 32 ビット整数を要求し、`get_vector` は有限の数値を受け付けます。`get_location` には `world` にワールド名も必要です。角度 `yaw` と `pitch` の単位は度で、既定値はゼロです。個々のフィールドには既定値を適用できます。設定自体がなければ `none` が返ります。フィールドが不足していたり型が違ったりするとエラーになります。
 
@@ -214,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` は不透明度を先頭に置いた色を読み取ります。`0x80ff0000` なら半透明の赤です。`get_uuid` はハイフンの有無にかかわらず UUID を読み取ります。`get_timestamp` は `2027-01-05T18:00:00Z` のように UTC からのオフセットが付いた日時を読み取り、`calcite.kit` の `now_millis` と同じく 1970 年からのミリ秒を返します。オフセットがなければエラーになります。書き込みには `set_argb`、`set_uuid`、`set_timestamp` を使います。
+
 アイテムのレジストリが使えるようになると、`settings.get_item(ctx, "reward")` で 1 つの SNBT 文字列からスタック全体を読み取れます。`settings.set_item(ctx, "reward", item)` は書き出して読み直したスタックが同じことを確認してからスナップショットを変更します。どちらもホストのアイテム検証を使い、SNBT テキストは最大 2 MiB です。インベントリは変更しません。
 
 アイテムの設定がなければ `none` を返します。`String` 型のエラーにはパスと解析または検証に失敗した理由が含まれます。コンテナの入れ子はスタック全体で 64 階層までで、ルートとコンポーネントも数えます。
@@ -226,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` は、`/tellraw` と同じ書き方の SNBT 文字列 1 つからテキストコンポーネントを読み取ります。`set_text` は、クリックやホバーの動作も含めてコンポーネント全体を保存します。どちらの場合も、コンポーネントとして正しいかをホストが確認し、上限はスタックと同じです。結果は `player_send` などの呼び出しに渡せる NBT です。プレーンテキストには、`goodbye` のように SNBT 用の引用符も必要です。`<gold>Hello` のような[マークアップ](calling-the-host.md#ids-and-text)の場合は、文字列として読み取って `Text.parse` に渡します。
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` と `get_texts` はこのような文字列の配列を読み取り、`set_items` と `set_texts` は書き込みます。不正な要素が 1 つでもあると、呼び出し全体が失敗します。エラーはその要素を示し、2 番目なら `starter[1]` となります。`sections(path)` はテーブルの配列に含まれる各テーブルをセクションとして返し、`set_sections` はそれらを既定値なしで書き戻します。
+
+`copy_to(mut target, replace)` はセクションの値を別のセクションにテーブルごとに統合します。`false` なら対象の値を残し、`true` ならコピーした値を優先します。型付きの設定は、常に全体を残すか置き換えます。既定値はコピーされません。明示的な値にするには、`get_defaults()` が返すセクションをコピーします。
+
+保存されるレコードやメッセージには、`snapshot()` で設定済みの値の `SectionSnapshot` を作ります。2 月 30 日のように TOML に残せない値があると失敗し、レコードは元のままです。`section()` は値を読み取りや編集のために返しますが、既定値は含みません。次の例では、各プレイヤーが選んだ値がファイルの設定より優先されます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## 型付きの設定 {#typed-settings}
+
+1 つの設定にさまざまな種類の値が入る場合は、型も一緒に保存します。`set_typed` は型の名前を付けたテーブルを書き込み、`typed` はその型の値だけを読み取ります。ファイルの値が別の型だったり、値がなかったりする場合、既定値の型が合っていればそれを返し、合わなければ `none` を返します。`typed_or(path, fallback)` は設定の既定値の代わりに指定した値を使います。値は必ず丸ごと扱われるため、既定値が個々のフィールドを補うことはありません。ただし `write_defaults` はファイルにないキーをすべて追加するため、フィールドも補います。`type` が正しくてもフィールドが不正ならエラーになります。
+
+| 型 | ファイルの `type` | フィールド |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`、`y`、`z`。必要に応じて `world`、`yaw`、`pitch` |
+| `Direction` | `direction` | `yaw`、`pitch` |
+| `Vec3` | `vector` | `x`、`y`、`z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` は `SavedLocation`、`PlayerRef`、`SavedItem` を作り、`resolve(ctx)` は元のものを探します。対象は、読み込み済みのワールド、サーバーが見たことのあるプレイヤー、レジストリにあるアイテムです。見つからなければ `resolve` は失敗します。`Direction.toward(vector)` と `vector()` はベクトルと向きを相互に変換します。空の `world` はワールドなしを表すため、上の位置のワールドは 0 として解決されます。`write_defaults` は `world` がないと既定値から補うため、この行は残してください。次の例では、アリーナのあるワールドを補います。
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+独自の型には `Setting` を実装し、プラグイン ID で始まる名前を付けます。変換は `std.toml` の `@toml` が生成します。`set_typed` はテーブルを読み直し、失われたものがあれば失敗します。
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

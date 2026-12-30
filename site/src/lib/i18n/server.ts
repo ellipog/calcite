@@ -8,6 +8,7 @@ import { SERVER_NB } from './server-nb';
 import { SERVER_SV } from './server-sv';
 import { SERVER_DE } from './server-de';
 import { SERVER_PL } from './server-pl';
+import { SERVER_RU } from './server-ru';
 
 const DICTS: Record<Locale, ServerDict> = {
 	en: SERVER_EN,
@@ -19,6 +20,7 @@ const DICTS: Record<Locale, ServerDict> = {
 	sv: SERVER_SV,
 	de: SERVER_DE,
 	pl: SERVER_PL,
+	ru: SERVER_RU,
 };
 
 export function getServerDict(locale: Locale): ServerDict {

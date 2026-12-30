@@ -61,6 +61,8 @@ Sett `@command("name")` på en funksjon for å registrere den som `/name` når p
 - Deretter kan du ta med `src: Source` for å se hvem som kjørte kommandoen. Verdien er `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` gir deg spilleren hvis det var en spiller.
 - Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
 - `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
+- Et navn eller alias kan ha opptil åtte ord. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registrerer tre stier med samme funksjon, argumenter, forslag og tillatelse. `/help trip show` viser teksten bare hvis avsenderen kan kjøre kommandoen.
+- `@command` sjekker hjelpeteksten når pluginen bygges. Verten sjekker den når kommandoen registreres.
 
 Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
 
@@ -97,13 +99,50 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 | `need(value, name)` | Verdien eller feilen «missing argument» hvis et obligatorisk argument mangler. |
 | `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
 | `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 256 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
 
+### Velg parser {#choosing-a-parser}
+
+Bruk `parsers` i `@command` for å velge parser etter parameternavn. Skill parene `name=parser` med komma. Oppgi hver parameter høyst én gang og bruk typen i tabellen. Aliasene bruker de samme parserne.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+Kommandoen `/measure 1.25s 2..4 1..2 eyes` gir svaret `25 ticks true true eyes`. Aliaset `/sample 0 4 ..1.125` bruker standardverdien `feet`.
+
+| Type | Parser | Inndata og resultat |
+| --- | --- | --- |
+| `i32` | `time` | Ticks med `t` eller uten suffiks, sekunder med `s` (20 ticks) og dager med `d` (24000 ticks). |
+| `IntRange` | `int_range` | Heltallsintervall med inklusive grenser av typen `i32?`. |
+| `DoubleRange` | `float_range` | Desimaltallsintervall med inklusive grenser av typen `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Et kriterium som `dummy` eller en gyldig statistikk som `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Fargenavn i rekkefølge etter ID fra 0 til 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` gir 0, `sidebar` gir 1 og `below_name` gir 2. For `sidebar.team.<color>` legger du 3 til fargens ID. `sidebar.team.gold` gir 9. |
+
+I `CommandInput.args` bruker `i32` og `String` henholdsvis `Tag.Int` og `Tag.String`. Hvert intervall er en `Tag.Compound` der `min` og `max` har typen `Tag.Int` for heltall eller `Tag.Double` for desimaltall. Én verdi setter begge grensene. `2..` utelater øvre grense og `..4` nedre grense. En utelatt grense leses som `none`. Det er feil å utelate begge grensene eller bytte om på dem.
+
 ### Spesifikasjonen {#the-spec}
 
-En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller et tall med grenser. Den er en sammensatt NBT-tagg:
+Bruk en sammensatt NBT-tagg for mer presise regler for argumenter, for eksempel tallgrenser.
 
 | Nøkkel | Innhold |
 | --- | --- |
@@ -113,14 +152,16 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `permission` | Noden kommandoen krever, eller en tom streng. |
 | `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
+| `help` | Valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte i UTF-8. Av kontrolltegnene i C0 og C1 er bare linjeskiftet LF tillatt. Tabulatortegn, DEL og paragraftegnet (`U+00A7`) som innleder fargekoder, er forbudt. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 
-Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` og `word`.
+Hvert argument har `name`, `parser`, eventuelt `props` og, med `suggest: "ask_server"`, forslag fra pluginen. Parserne er de samme som i vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` og `word`.
 
 `props` avhenger av parseren:
 
 - `integer`, `long`, `float` og `double` tar `min` og `max` i samme type som parseren. Begge må være endelige, og `min` kan ikke være større enn `max`. Klienten avviser et tall utenfor grensene før det sendes.
+- `time` regner om til ticks og runder av til nærmeste heltall. Midt mellom to heltall velges det største. Deretter sjekkes grensene `min` og `max` i `props`. Begge er inklusive og har typen `i32` med fortegn. De må ligge i `-2147483648..2147483647`. Standardintervallet er `0..2147483647`. For å tillate fra −20 til 200 ticks importerer du `time_arg` fra `calcite.kit` og sender `[time_arg("delay", -20, some(200))]` som `args` til `command_spec`.
 - `entity` tar bytene `single` (bare ett treff) og `players` (bare spillere).
 - `resource` tar `registry`, registeret ID-en må finnes i.
 - `pattern` kontrollerer `props.pattern` på klienten og serveren. Det valgfrie feltet `props.error` tar tekst med formatering på opptil 256 UTF-8-byte. SDK-funksjonen `pattern_arg(name, pattern, error, ask_server)` tar en `Text` eller `none` og ber som standard ikke om forslag. Klienten og serveren viser `props.error` når ingenting passer i starten av argumentet. Passer bare den første delen, som i `vault:main!`, viser de Minecrafts egen melding om et manglende mellomrom. Les treffet med `arg_text` eller konverter det med `arg_parsed<T>`. Svar på forespørsler om forslag før du tolker ufullstendig inndata.

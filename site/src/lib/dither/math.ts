@@ -2,6 +2,9 @@
 
 export const INK = '#1838D0';
 export const PAPER = '#F8F8F5';
+// the dark theme's: a light cobalt on a deep navy
+export const DARK_INK = '#8EA2FF';
+export const DARK_PAPER = '#0B102B';
 
 export const clamp01 = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;

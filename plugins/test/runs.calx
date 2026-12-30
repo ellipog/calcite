@@ -1,0 +1,235 @@
+/// A run of the tests: what was asked for on the command line, a process for each test and build of the
+/// plugin, several at once, and what came of each.
+module runs
+
+import build.{accepts_eula, build, find_server, has_vanilla, kept, needs_wasmtime}
+import link.{CONSOLE, FAILED, STEPS, pause}
+import std.cli.{cli}
+import std.env.{script}
+import std.fs.{make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
+import std.io.{flush}
+import std.path.{join, normalize, parent_dir}
+import std.process.{Child, Command, Stdio, current_exe, exit, processors}
+import std.signal.{handle, take}
+import std.text.utf8.{decode_lossy}
+import std.time.{Instant}
+
+/// The first argument of the process that runs one test.
+pub const ONE: str = "--one-test"
+// A server uses several processors, and more at once than this makes none faster.
+const AT_ONCE_MAX: usize = 8
+// The most lines of the log a failure shows.
+const LOGGED_MAX: usize = 20
+// The most lines of the server's output a test shows that took too long.
+const PRINTED_MAX: usize = 10
+
+/// Runs a plugin's tests, each on a server of its own.
+@cli
+struct Args {
+    /// Only the tests with this in their name.
+    @positional
+    name: String?
+    /// Only the plugin's native build.
+    native: bool
+    /// Only the plugin's WASM build.
+    wasm: bool
+    /// The program of the Calcite server to test on. Otherwise the variable CALCITE, or calcite on the PATH.
+    server: String?
+    /// Accept Minecraft's EULA (https://aka.ms/MinecraftEULA), which is needed once.
+    accept_eula: bool
+    /// The seconds a test may take before it's ended and fails.
+    limit: u32 = 600
+}
+
+struct Run {
+    name: String
+    runtime: String
+    folder: String
+    child: Child
+    began: Instant
+    said: List<u8> = List<u8>()
+}
+
+fn give_up(why: String) -> never {
+    eprintln(why)
+    exit(1)
+}
+
+/// Runs the tests named `names` of the plugin in `plugin`, and ends the program with 1 if one fails.
+pub fn run_all(plugin: str, names: List<str>) {
+    let asked = Args.parse()
+    let here = if let file = script() { parent_dir(file) ?? String(".") } else { String(".") }
+    let folder = normalize(join(here.copy(), plugin))
+    let only = asked.name.copy() ?? String()
+    var at: List<usize> = []
+    for i in 0..names.len() {
+        if names[i].contains(only) { at.push(i) }
+    }
+    if at.is_empty() { give_up("No test's name has \"{only}\" in it") }
+    let native = asked.native or not asked.wasm
+    let wasm = asked.wasm or not asked.native
+    let failed = match runs(folder, join(here, "server"), names, at, asked, native, wasm) {
+        ok(n) => n,
+        err(why) => give_up(why),
+    }
+    let total = at.len() * (if native and wasm { 2 } else { 1 })
+    if failed > 0 {
+        println("{failed} of {total} failed")
+        exit(1)
+    }
+    println("All {total} passed")
+}
+
+fn runs(folder: String, files: String, names: List<str>, at: List<usize>, asked: Args, native: bool, wasm: bool) -> usize ! String {
+    let server = try find_server(asked.server.copy())
+    if wasm { try needs_wasmtime(server) }
+    let keeps = try kept()
+    try accepts_eula(keeps, asked.accept_eula)
+    // From here on Ctrl+C has to delete the folder first.
+    handle()
+    let work = temp_dir()!
+    let made = join(work.copy(), "build")
+    make_dir_all(made.copy())!
+    let plugin = match build(folder, made.copy(), server, native, wasm) {
+        ok(b) => b,
+        err(why) => {
+            delete(work)
+            fail why
+        },
+    }
+    var next: List<(usize, String)> = []
+    for i in at {
+        if native { next.push((i, String("native"))) }
+        if wasm { next.push((i, String("wasm"))) }
+    }
+    next.reverse()
+    // The first one alone where vanilla's data has yet to be downloaded, so it's downloaded once.
+    var room = if has_vanilla(keeps) { servers_at_once() } else { 1 }
+    var running: List<Run> = []
+    var failed: usize = 0
+    while not next.is_empty() or not running.is_empty() {
+        if take() != none {
+            // Each one's server ends with it.
+            for r in running { r.child.kill() }
+            delete(work)
+            give_up(String("Stopped"))
+        }
+        while running.len() < room {
+            let (i, runtime) = next.pop() else break
+            let its = join(work.copy(), "{i + 1}-{plain(names[i])}-{runtime}")
+            make_dir_all(its.copy())!
+            let command = Command.new(current_exe()).args([String(ONE), "{i}", server.copy(), its.copy(), plugin.bundle.copy(), plugin.id.copy(), runtime.copy(), keeps.copy(), files.copy()]).stdin(Stdio.Null).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this()
+            let child = match command.spawn() {
+                ok(c) => c,
+                err(e) => {
+                    for r in running { r.child.kill() }
+                    delete(work)
+                    fail "{names[i]} didn't start: {e}"
+                },
+            }
+            running.push(Run { name: String(names[i]), runtime: runtime, folder: its, child: child, began: unsafe { Instant.now() } })
+        }
+        var i: usize = 0
+        while i < running.len() {
+            let more = running[i].child.read(0)
+            running[i].said.extend(more)
+            let took = unsafe { Instant.now() }.secs_since(running[i].began)
+            let ended = running[i].child.try_wait()
+            let late = ended == none and took > f64(asked.limit)
+            if ended == none and not late {
+                i += 1
+                continue
+            }
+            var over = running.remove(i)
+            // Its server ends with it.
+            if late { over.child.kill() }
+            let end = over.child.wait()
+            over.said.extend(end.stdout)
+            let passed = not late and end.status.success()
+            println("{if passed { "ok    " } else { "FAILED" }} {over.name} ({over.runtime}) {took:.1} s")
+            if passed {
+                delete(over.folder)
+            } else {
+                failed += 1
+                if late { println("  It took more than {asked.limit} seconds, so it was ended") }
+                println(told(over, plugin.id, late))
+            }
+            // Seen as it comes, also where it's written to a file or a CI's log.
+            flush()
+            room = servers_at_once()
+        }
+        pause(5)
+    }
+    delete(made)
+    // It holds only the servers of the tests that failed.
+    if let err(_) = remove_dir(work) {}
+    return failed
+}
+
+fn servers_at_once() -> usize { return (usize(unsafe { processors() }) / 2).max(1).min(AT_ONCE_MAX) }
+
+// Deletes a server's folder, whose files Windows can keep open for a moment after it ended.
+fn delete(folder: String) {
+    for _ in 0..50 {
+        if let ok = remove_dir_all(folder.copy()) { return }
+        pause(100)
+    }
+    eprintln("{folder} can't be deleted")
+}
+
+// A test's name as a folder's.
+fn plain(name: str) -> String {
+    var out = String()
+    for b in name.to_bytes() {
+        let good = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+        out.push_str(if good { name_of(b) } else { String("-") })
+    }
+    return if out.len() > 40 { out[..40].copy() } else { out }
+}
+
+fn name_of(b: u8) -> String { return String.from_utf8([b]) ?? String() }
+
+// What went wrong in a test: what it said as it ended, the step before that, what the plugin logged and
+// where its server is. For one that took too long, what the server printed last too.
+fn told(r: Run, plugin: String, late: bool) -> String {
+    var out: List<String> = []
+    let said = decode_lossy(r.said, 0, r.said.len())
+    let steps = lines_of(join(r.folder.copy(), STEPS))
+    // A check of this package names the test's own line. For what else panics, the calls inside the test say
+    // how it got there.
+    let checked = steps.contains(String(FAILED))
+    var inside = not checked
+    for all in said.trim().lines() {
+        // Before and after the test itself, the package is the one that checks, and its line says nothing.
+        let from = if all.starts_with("panic at ") and all.contains("calcite_test.calx:") { all.find(": ") } else { none }
+        let line = if let i = from { all[i + 2..].copy() } else { all.copy() }
+        if line.starts_with("\tat calcite_test.run_one") { inside = false }
+        if line.starts_with("\tat ") and not inside { continue }
+        if not line.is_empty() { out.push("  {line.trim_prefix("panic at ").replace("\t", "  ")}") }
+    }
+    let before = if checked { steps.len() - steps.len().min(3) } else { steps.len() - steps.len().min(1) }
+    let last_step: usize = if checked { 2 } else { 1 }
+    if steps.len() > last_step or (not checked and not steps.is_empty()) { out.push("  Before that: {steps[before]}") }
+    var logged: List<String> = []
+    var ready = false
+    for line in lines_of(join(r.folder.copy(), "logs/latest.log")) {
+        if line.contains(plugin) or (ready and line.contains("/ERROR]")) { logged.push(line.copy()) }
+        if line.contains("Done (") { ready = true }
+    }
+    if not logged.is_empty() {
+        out.push(String("  The server logged:"))
+        for line in logged[logged.len() - logged.len().min(LOGGED_MAX)..] { out.push("    {line}") }
+    }
+    if late {
+        out.push(String("  The server printed last:"))
+        let printed = lines_of(join(r.folder.copy(), CONSOLE))
+        for line in printed[printed.len() - printed.len().min(PRINTED_MAX)..] { out.push("    {line}") }
+    }
+    out.push("  Its server: {r.folder}")
+    return out.join("\n")
+}
+
+fn lines_of(path: String) -> List<String> {
+    let ok(some(text)) = read_text(path) else return []
+    return text.trim().lines().map(|l| l.copy())
+}

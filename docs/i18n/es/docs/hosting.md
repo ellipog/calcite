@@ -440,6 +440,26 @@ lee cada archivo del mundo en `<folder>`, la carpeta que contiene `level.dat`, i
 
 No modifica nada ni bloquea el mundo. Ejecútalo con el servidor detenido: un archivo que el servidor esté escribiendo en ese momento puede aparecer como ausente. Los archivos temporales que dejó un guardado (`*.tmp`) se cuentan pero no son problemas.
 
+### Reparar los archivos de región del mundo {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+repara los archivos de región, entidades y POI del mundo en `<folder>`, la carpeta que contiene `level.dat` o `level.dat_old`. Ejecútalo con el servidor detenido y como el usuario que ejecuta el servidor: los archivos modificados pertenecen a quien ejecuta el comando.
+
+**Qué hace.** Toma el `session.lock` del mundo mientras se ejecuta y se detiene si otro servidor lo tiene. Rechaza una carpeta sin `level.dat` ni `level.dat_old` y un mundo mantenido por un plugin de almacenamiento, indicando qué plugin. Omite `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (donde una conversión de almacenamiento guarda los archivos antiguos), su propia carpeta `repair-backups/`, que `--check-world` también omite, y los archivos y carpetas enlazados, e imprime una línea por cada enlace que omite. Los chunks conservados mantienen su hora de guardado y se reescriben desde el primer sector después de la cabecera, lo que compacta sectores compartidos y espacio no usado. Un chunk cuyos bytes están en su archivo `c.X.Z.mcc` conserva ese archivo y su stub se reescribe; un archivo `c.X.Z.mcc` de la región que ningún chunk conservado utilice se elimina.
+
+**Qué descarta.** Descarta un chunk cuya entrada de cabecera apunta dentro de la cabecera, más allá del archivo o a ningún sector, cuyo flujo está truncado o no se descomprime, cuya compresión es desconocida o que no se lee como NBT de su tipo. Un chunk que dice pertenecer a otro sitio solo se descarta si el chunk que dice ser también está en el archivo con los mismos datos; si los datos difieren, se conserva con una advertencia.
+
+**Qué conserva.** Un chunk legible cuya posición guardada es incorrecta o falta se conserva con una advertencia. Un chunk de más de 32 MiB se conserva con una advertencia.
+
+**Dónde está la copia de seguridad.** Antes de una reescritura que descarte un chunk o elimine un archivo externo, el archivo de región original y cualquier archivo `.mcc` eliminado se copian, se sincronizan y se guardan en una carpeta con fecha dentro de `repair-backups/`, y el comando imprime la ruta de esa carpeta. Los archivos de región modificados se reemplazan en un paso y conservan su modo de archivo.
+
+**Cómo restaurar una copia de seguridad.** Detén el servidor. Copia el archivo de región de `<folder>/repair-backups/<date>/` a su ruta original en `<folder>` (por ejemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`) y copia también los archivos `.mcc` de esa misma carpeta. Restaurar un archivo de región también deshace todo lo construido en esa región desde la reparación. Vuelve a iniciar el servidor.
+
+El comando imprime una línea por cada chunk descartado o conservado con advertencia, archivo eliminado, enlace omitido, carpeta de copia de seguridad, archivo reparado o compactado y fallo, y luego un resumen que cuenta por separado los archivos reparados y compactados. Termina con código 1 si un archivo no se pudo leer, listar o escribir, si no se llama `r.X.Z.mca`, si la carpeta no es un mundo o está bloqueada o si un plugin de almacenamiento mantiene el mundo, y con 0 en caso contrario.
+
 ## Arrancar de nuevo tras un fallo {#starting-again-after-a-crash}
 
 Vanilla termina cuando falla, y lo que lo inició tiene que arrancarlo otra vez. Calcite se arranca solo de nuevo. Con `crash-guard=true`, el valor predeterminado en Linux y macOS, el proceso que inicias es un supervisor: ejecuta el servidor en un proceso aparte y lo vuelve a arrancar tras un fallo. Conserva su ID de proceso todo el tiempo, así que PID 1 en un contenedor, un servicio de systemd o una terminal siguen esperando por él, y actúa como [retenedor](#the-holder) en los reinicios en caliente.
@@ -596,7 +616,7 @@ Para trasladar un mundo, detén el servidor, haz una copia de seguridad e iníci
 
 ## Suspensión profunda {#deep-sleep}
 
-Con `deep-sleep=true` en `calcite.properties`, el servidor se apaga mientras no hay nadie conectado y vuelve a arrancar cuando alguien entra. Está desactivado por defecto. Está pensado para máquinas que ejecutan muchos servidores: en un mundo nuevo, un servidor que solo estaba en pausa (`pause-when-empty-seconds`) ocupaba 120 MB de memoria, y uno dormido en Linux, menos de 0,1 MB. En Linux, un servidor dormido no usa nada de procesador hasta que alguien se conecta. En macOS, o si el sistema prohíbe `execveat` o `memfd_create`, el supervisor entero sigue en memoria, lo que en Linux ocupa unos 11 MB.
+Con `deep-sleep=true` en `calcite.properties`, el servidor se apaga mientras no hay nadie conectado y vuelve a arrancar cuando alguien entra. Está desactivado por defecto. Está pensado para máquinas que ejecutan muchos servidores: en un mundo nuevo, un servidor que solo estaba en pausa (`pause-when-empty-seconds`) ocupaba 120 MB de memoria, y uno dormido en Linux, menos de 0,1 MB. En Linux, un servidor dormido no usa nada de procesador hasta que alguien se conecta. Si `execveat` no está disponible, Calcite intenta reiniciarse mediante `/proc/self/exe`. En macOS, o si el sistema impide el reinicio o el uso de `memfd_create`, el supervisor entero sigue en memoria, lo que en Linux ocupa unos 11 MB.
 
 Cuando no ha habido nadie conectado durante `deep-sleep-after-seconds`, el servidor guarda y se detiene, igual que con `stop`. El [supervisor](#when-the-server-crashes) sigue en marcha con el mismo ID de proceso, así que un panel de hosting o un contenedor sigue viendo el servidor como activo. Mientras el servidor duerme, el supervisor:
 

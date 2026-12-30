@@ -47,6 +47,80 @@ Eventos regionais, tarefas que acompanham um jogador e comandos regionais podem 
 
 A chamada falha com `stale_handle` para uma entidade que não encontra e com `out_of_region` para uma em outra região.
 
+## Acesso a chunks e consultas de entidades {#chunk-access-and-entity-queries}
+
+A partir da API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` verifica todos os chunks entre os dois cantos, inclusive os das extremidades. Limites invertidos, mais de 1024 chunks ou um chunk fora da faixa `i32` das coordenadas de bloco resultam em `bad_argument`. Um identificador de mundo desatualizado resulta em `stale_handle`.
+
+Uma região só retorna verdadeiro se todos os chunks pertencerem a ela. Os emprestados a esta chamada também contam. Para uma área válida, o escopo de servidor com `whole_world` retorna verdadeiro. Os escopos global e ao vivo retornam falso. O resultado não identifica o proprietário nem garante que os chunks estejam carregados, que haja permissão de escrita ou que o acesso continue na próxima chamada.
+
+Em `calcite.regions`, `owns_chunk`, `owns_block` e `owns_location` verificam um quadrado com raio de 0 a 15 chunks. O padrão é 0. `owns_entity` retorna falso em caso de `out_of_region` e propaga os outros erros.
+
+`ctx.entities_in_box_filtered(world, box, filter)` recebe uma `BlockBox` e um `Filter` que o plugin registrou no carregamento atual. Mantém o teste de posição, o snapshot e a ordem de `entities_in_box` sem ampliar o acesso.
+
+As funções `entities` e `nearest` do SDK aceitam um filtro opcional. Elas verificam as posições exatas em uma `Aabb`, incluindo os limites inferiores e excluindo os superiores. `nearest` recebe um ponto `Vec3` e escolhe a primeira entidade em caso de empate na distância. Use um comprimento positivo em cada eixo e um ponto com coordenadas finitas.
+
+`count_in_block` retorna `none` fora da região e `some(0)` para um bloco acessível sem entidades correspondentes.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Armas de ataque {#attack-weapons}
+
+Use `AttackWeapon.read(ctx, entity)` em uma região ou com `whole_world`. Para um jogador, passe o resultado de `ctx.player_entity(player)`. Em uma instância ao vivo, use `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). A leitura mostra a pilha atual. Alterações na fila entram em vigor após a confirmação.
+
+O campo `source` é do tipo `WeaponSource`. Para jogadores, a prioridade é a mão da estocada, seguida pelo ataque giratório ativo e depois pela mão principal. O giro pode ocorrer sem arma mesmo com a mão ocupada. Criaturas e suportes de armaduras usam a mão principal. O campo opcional `item` é uma cópia independente do tipo `ItemEdit`. Editá-la mantém a entidade intacta.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Flechas comuns e espectrais guardam a arma separadamente do item que pode ser coletado. `saved_launcher()` identifica o arco ou a besta pelo ID salvo e preserva os demais IDs como `SavedLauncher.Other(id)`. Um comando pode definir essa pilha e os impactos podem desgastar a arma até quebrá-la. Só o ID não revela como a flecha foi disparada. Tridentes, bolas de neve e bolas de gelo usam a própria pilha. O SDK preserva uma origem desconhecida como `WeaponSource.Other(name)`. Foguetes de artifício não têm espaço para arma.
+
+## Item em uso {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` lê o item que um jogador, uma criatura viva ou um suporte de armaduras usava na última atualização. `ActiveUse.player(ctx, player)` busca a entidade com `player_entity`. Ambos usam `entity_active_item` em `RegionCtx` ou `ServerCtx`. O callback precisa ter acesso à entidade local. Não é preciso conceder outra permissão. Em `LiveCtx`, `ActiveUse.live(ctx, entity)` usa `live_entity_active_item` com a permissão `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+A leitura não muda nada e ignora alterações de slot pendentes. Se não houver item em uso ou pilha utilizável, o composto NBT sem nome vem vazio e o resultado é `none`. Nos demais casos, `hand` é um Int (`HAND_MAIN` = 0 ou `HAND_OFF` = 1) e `item` é um Compound lido como uma cópia do tipo `ItemEdit`. Consulte a pilha com `item_id()` e `amount()`.
+
+`duration`, `remaining` e o campo opcional `block_delay` são valores Int com sinal em ticks. Só `remaining` pode ser negativo. `elapsed()` subtrai `remaining` de `duration` em `i64`. Só jogadores podem ter um tempo de espera para bloquear. O cálculo considera valores padrão, substituições e remoções. `blocking()` retorna true quando esse tempo existe e já passou. A leitura não prevê acertos nem danos. Nos jogadores, `duration` é a duração com que o uso começou. Nos mobs, ela é calculada a partir da pilha que eles usam agora.
+
+A leitura falha se o identificador estiver desatualizado, a entidade não for viva, faltar o vínculo com a entidade, a região estiver errada ou a resposta passar de 1 MiB. Em `entity_land` e `mob_item_damage`, o mob do próprio evento não pode ser lido e o resultado é `wrong_phase`.
+
+## Controles da entidade {#actor-controls}
+
+Em `LiveCtx`, `ActorControls.read(ctx, entity)` de `calcite.actor_controls` chama `live_actor_controls` com a permissão `live`. A leitura sempre retorna `horizontal_collision` e `vertical_collision`. Se faltarem dados do terreno ou dos blocos, `climbing` será `none`. A leitura nunca solicita chunks.
+
+Para jogadores, `source` é `ControlSource.Player` com as últimas teclas recebidas em `PlayerKeys`. Os bits de `input_flags` correspondem a `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) e `sprint()` (64). A esquerda é positiva em `sideways_axis()` e o avanço em `forward_axis()`. Teclas opostas se anulam. A leitura não deduz o ângulo de rotação do jogador nem se ele tenta subir.
+
+Para criaturas e suportes de armaduras, `ControlSource.Mob` contém um `MobControls` com `body_yaw`, `sideways`, `upward`, `forward` e `jumping`. A leitura não mede o deslocamento nem prevê o movimento. Ela falha se o identificador estiver desatualizado, se a entidade for remota ou não for viva ou se a resposta passar de 1024 bytes.
+
 ## Itens soltos {#dropped-items}
 
 Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta. Funis ignoram o dono e o tempo de espera, e as criaturas ignoram o dono.
@@ -69,6 +143,49 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
 
+Use `DropEdit.spawn` para indicar uma posição exata com `Vec3` ou `DropEdit.scatter` para escolher um ponto aleatório no bloco indicado por `BlockPos`. A segunda opção usa `random_float` para obter três valores do gerador do plugin, escolhe um ponto na metade central de cada eixo e reduz a coordenada Y em 0.125 bloco, metade da altura do item.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Defina `owner` e `thrower` se precisar. `clear_owner` e `clear_thrower` são inválidos na criação. O tempo de espera padrão para a coleta é de 10 ticks.
+
+As duas chamadas exigem `world_write`. Antes de reservar um ID, `world_drop_item` verifica se é possível salvar a pilha fornecida e se tanto ela quanto o conteúdo estão livres de vínculos. As regras de proteção e cancelamento de `entity_spawn` continuam valendo, por isso o handle retornado é provisório. Nenhum jogador perde itens e nenhum recibo é emitido. As chamadas não disparam `item_drop` nem `player_drop_result`.
+
+## Nuvens de efeito de área {#area-effect-clouds}
+
+Use `CloudState.read` em uma `minecraft:area_effect_cloud` existente na região ou com `whole_world`. A chamada lê todo o NBT da entidade. Aqui o UUID do dono é somente leitura. A duração dos efeitos salvos ainda não inclui o fator de escala. `custom_color` indica apenas uma cor definida explicitamente.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` conta os ticks após a espera. `-1` desativa o limite de tempo. A alteração preserva a idade da nuvem. O raio deve ser finito e estar entre 0 e 32. A espera e o intervalo entre aplicações não podem ser negativos. Use apenas poções e efeitos integrados. Uma nuvem que está encolhendo e tem raio menor que `0.5` desaparece no próximo tick ativo.
+
+`put_custom` ignora os tipos existentes por padrão. `replace: true` substitui a primeira ocorrência. `remove_custom` remove todas as ocorrências. `CloudEdit.apply` enfileira uma única mesclagem com `world_write`. Os campos omitidos permanecem iguais. `custom_effects` substitui a lista inteira, então reúna as mudanças antes de aplicá-las. Uma lista vazia apaga os efeitos personalizados. Confira o resultado em uma chamada posterior.
+
+Em `CloudEdit`, `none` mantém o valor atual de `base` ou `custom_color`. Não é possível remover nenhum dos dois dessa forma. Se dois plugins lerem a mesma lista de efeitos e cada um adicionar um efeito, ambas as chamadas podem ter sucesso e a segunda lista substitui a primeira.
+
 ## Fofocas dos aldeões {#villager-gossip}
 
 Leia os dados de um aldeão ou aldeão zumbi em uma região ou com `whole_world`. Uma instância ao vivo pode usar `VillagerGossip.live(ctx, entity)`. Ambas as chamadas leem o composto NBT completo da entidade uma vez. Guarde o resultado para consultar vários UUIDs.
@@ -88,6 +205,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 e `trading` por 1. A soma tem o tipo `i64`. Os preços também dependem da oferta e de outros efeitos.
 
+## Conversão de criaturas {#mob-conversions}
+
+Use `calcite.conversions` em um plugin nativo com `live`. O alvo precisa ser uma criatura local do jogo base, viva e em um chunk totalmente carregado. `live_conversion_state` lê uma conversão sem avançar o tempo nem sortear números. `live_conversion_edit` aplica a alteração na hora e só retorna `true` se algo mudou. A proteção pode impedir a alteração. Um alvo ocupado resulta em `conflict`. Quando o servidor processa as entidades em várias threads, todos os alvos ficam ocupados durante `LIVE_CALL_ENTITY_TICK`. Nesse caso, use `LIVE_CALL_TICK_END`.
+
+Este exemplo limita a 100 ticks o tempo restante de uma cura em andamento e mantém o UUID do jogador.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Sem contagem ativa ou durante a zumbificação, `remaining` vale `none`. O SDK aceita quantidades de ticks iguais ou superiores a zero. Quando a contagem chega a zero, o jogo tenta a conversão no próximo tick em que as condições forem atendidas. As regras normais de geração continuam valendo.
+
+`water` verifica se `zombie`, `husk` ou `frostbite` está com os olhos debaixo d’água. `powder_snow` verifica se `skeleton`, `zombie`, `husk` ou `drowned` está na neve fofa sem equipamento que evite o congelamento. Passe `none` para parar a conversão e limpar a exposição. Desligar a IA pausa as duas conversões. Quando a exposição termina, o próximo tick da IA apaga o progresso correspondente. Isso também vale para uma conversão iniciada em um mob que não está exposto.
+
+`cure` inicia a cura de um `zombie_villager` ou altera o tempo restante. A cura continua mesmo com a IA desligada. Só o início remove Fraqueza e aplica Força. Use `quiet` para suprimir o som inicial. Força tem duração própria. Recarregar a criatura durante a cura aplica os efeitos iniciais de novo e pode prolongar a Força.
+
+`credit` muda o jogador responsável por uma cura em andamento. Em `cure` e `credit`, `none` remove a atribuição. Um UUID só de zeros conta como informado. `retime_cure` mantém o jogador ou inicia a cura sem atribuí-la a ninguém. `stop_cure` interrompe a cura e também remove a atribuição.
+
+Para `piglin`, `piglin_brute` e `hoglin`, `zombification` define os ticks decorridos (de 0 a 300), a imunidade ou ambos. `running` depende do bioma aos pés da criatura, da IA e da imunidade. Ao chegar a 300, a conversão é acionada no próximo tick que atender às condições. Em um bioma seguro ou com imunidade, o contador volta a zero no próximo tick da IA.
+
+## Temporizadores de criaturas {#mob-timers}
+
+`calcite.mob_timers` segue as mesmas regras de acesso com `live` e de proteção das conversões. Todos os campos escolhidos são atualizados juntos, na hora. A chamada só retorna `true` se algo mudar. O exemplo apaga um pavio aceso à mão e zera o tempo decorrido.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Desativar apenas `ignited` faz o creeper começar a desinflar. A IA pode ativá-lo de novo. A contagem do pavio continua mesmo com a IA desligada. A explosão ocorre em um tick normal. `elapsed` não pode ultrapassar a nova `duration` (de 1 a 32767 ticks). O progresso e a direção não são salvos. Os clientes não recebem o progresso nem a duração, então o inchaço que eles mostram pode não corresponder a um pavio alterado. A carga dobra o raio base (de 0 a 64).
+
+Passe `none` a `MobTimer.limit_vex` para remover o limite de vida. `age_endermite` define quantos ticks o endermite já viveu. Só a persistência pausa a contagem. Ao chegar a 2400, o próximo tick remove o endermite mesmo com persistência ou com a IA desligada. Em `cooldown_allay`, -1 suspende a duplicação e 0 a permite. `reset_allay` define uma recarga de 6000 ticks.
+
+Para abelhas, use `BeeTimers.read` e `BeeEdit`. Definir `nectar` como `true` zera `without_nectar`. Se a abelha tiver néctar, esse valor não pode ser positivo. Zerar `anger_ticks` encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. A IA pode deixar a abelha com raiva de novo. `since_sting` não é salvo. Com a IA desligada, os contadores da picada e do tempo sem néctar param. O tempo de espera para entrar na colmeia continua diminuindo. Se a duração da raiva for positiva, o instante em que ela termina também precisa ser positivo e caber em um `i64`.
+
+| Tipo do SDK | Leitura | Alteração |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Chamadas {#calls}
 
 Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.
@@ -95,6 +268,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Lê a origem atual e a pilha opcional. | `out_of_region`, `bad_argument` para outros tipos, `unsupported` ou `wrong_phase` se a chamada não tiver acesso à visão, `budget_exceeded` acima de 1 MiB. A chamada retorna `conflict` se outra thread estiver responsável pela entidade. |
 | `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. `stale_handle` para um mundo que não está carregado. |
 | `entity_filter(spec)` | O filtro para o que `spec` pede, um composto NBT com `types`, `type_tag` e `category`, todos opcionais. O mesmo `spec` sempre dá o mesmo filtro. [`@entity_filter`](events.md#entity-filters) a chama. | `bad_argument` para uma chave ou categoria desconhecida ou um valor do tipo errado. `bad_layout` para bytes que não são um composto NBT. `budget_exceeded` acima de 64 filtros em um plugin. `not_found` depois do carregamento para um filtro que o plugin nunca criou. |
 | `entity_matches(entity, filter)` | Se uma entidade, jogador ou não, passa em um filtro. | `bad_handle` ou `stale_handle` para um filtro que não é do plugin. `out_of_region`. |
@@ -105,6 +279,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | `entity_swing(entity, hand, kind, duration, to_self)` | Agenda o movimento sem zerar a força do ataque. Mão principal 0, secundária 1. Tipo 0 sem animação, 1 para um golpe, 2 para uma estocada. Duração em ticks. Com `to_self` o próprio jogador vê o movimento. A chamada tem sucesso sem movimento durante a primeira metade de um anterior, ou se o item na mão do jogador não permitir. Um movimento não pode ser encerrado antes, então um longo esconde os outros da entidade por metade da sua duração. | `bad_argument` para uma entidade que não é um ser vivo, mão ou tipo desconhecido ou duração negativa. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Pede que um projétil atinja outra entidade. Antes de `projectile_hit`, o servidor verifica novamente ambas as entidades, seus chunks, a região e a proteção. O cancelamento deixa o projétil passar pelo alvo. Nada acontece se o projétil não pudesse atingir o alvo em voo: um item ou um marcador, um jogador que o dono não pode ferir, uma flecha presa em um bloco ou um tridente que já causou seu dano. O ponto indicado define o local do evento de jogo de pouso sem mover o projétil nem adiantar seu voo. | `bad_argument` se não for um projétil, se atingir a si mesmo ou se o ponto for inválido. `out_of_region` para mundos diferentes ou um ponto fora da região. |
 | `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor, como `/damage` faz. `source` é um tipo de dano e `attacker`, um mob desta região, ou o handle nulo para nenhum. A morte não é creditada a nenhum jogador, embora um mob que um jogador feriu nos últimos 100 ticks ainda conte como morto por ele. | `bad_argument` para uma quantidade negativa ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado com dono. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Enfileira um golpe com `DamageSource`. Use em `damage_type` o identificador do tipo de dano, em `direct` a entidade direta, em `attacker` o atacante e o sinalizador 512 para uma posição. Os outros sinalizadores e `reserved` devem ser zero. Envie um composto NBT de rede de até 4096 bytes. O golpe vale mesmo que `direct` ou `attacker` já não exista, como uma bola de neve depois do próprio impacto. API 1.128. | `bad_argument` para origem, valor ou tamanho inválido. `bad_layout` para NBT inválido. `out_of_region`. Indisponível no turno do próprio mob. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Coloca na fila um impacto visível sem causar dano nem empurrar a entidade. Escolha um destinatário por chamada ou use `none` para todos os jogadores que acompanham a entidade. Um jogador não acompanha a si mesmo, então ative `to_self` para mostrar o impacto também ao jogador atingido. `yaw` indica de onde vem o golpe, em graus no sentido horário a partir da frente. Ele inclina a câmera do jogador atingido, e os demais veem a mesma animação com qualquer ângulo. | `bad_argument` se a entidade não for um ser vivo ou o ângulo não for finito. `stale_handle` para um destinatário que saiu ou está morto. `out_of_region` se a entidade ou o destinatário estiver fora da região. |
 | `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument` para uma quantidade negativa ou não finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. `duration` é em ticks, ou -1 para não ter fim. `flags`: 1 ambiente, 2 mostra partículas, 4 mostra o ícone. | `bad_argument` para uma duração igual a 0 ou abaixo de -1, um amplificador fora de 0 a 255 ou outra flag. `out_of_region`. |
@@ -151,6 +326,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Modelos de entidades {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` lê até 64 KiB de SNBT com no máximo 64 níveis de aninhamento. Se já tiver uma tag composta, use `EntityTemplate.from_nbt(ctx, tag)`. Ambos consultam a string `id` no registro de tipos de entidade. `id()` fornece o nome completo e `nbt()` retorna uma nova cópia. É possível guardar o modelo entre chamadas.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Informe a posição ao gerar a entidade. Os modelos rejeitam `Pos`, `leash` e `RaidId` na raiz e reservam `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` e `RootVehicle` em qualquer nível, inclusive nos dados personalizados. Outras referências, como o dono, a equipe ou as memórias do cérebro, são copiadas como estão.
+
+`spawn` consulta o nome novamente e usa `entity_spawn` em uma região, ou no servidor com `whole_world`. Ele precisa de `world_write`. Se informar apenas o ID, os valores padrão serão mantidos. A leitura não verifica se o tipo pode ser invocado. Cada solicitação aceita reserva um novo identificador. O mundo ainda pode recusar a geração depois da chamada.
+
 ## Entidades de exibição e interação {#displays-and-interactions}
 
 `calcite.displays` edita entidades salvas para todos os jogadores que as veem. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Criar e editar exige `world_write` e as mudanças entram em vigor no fim da etapa. Para mostrar o objeto a apenas um jogador, use um objeto virtual.
@@ -173,6 +366,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 ```
 
 O último argumento de `DisplayEdit.apply` define um novo atraso em ticks para o início da interpolação. O servidor o envia aos observadores e o omite ao salvar. `teleport_duration` aceita de 0 a 59 ticks. `Brightness` define a luz de bloco e a do céu, cada uma de 0 a 15. `clear_brightness` remove esse ajuste, e a entidade volta a usar a luz do mundo. O editor rejeita dimensões e durações negativas, transformações com valores não finitos e quatérnios de rotação de comprimento zero.
+
+`DisplayEdit.update` usa `entity_display_update` para enfileirar as configurações de uma entidade de exibição existente sem recarregar seu conteúdo. Requer `world_write`. Este exemplo retorna o atraso inicial anterior e substitui a transformação por uma escala uniforme de 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Informe pelo menos uma configuração. Omita `text`, `block`, `style` e `item_display`. Se usar `matrix`, passe 16 valores `f32` em ordem de linhas e omita `transformation`. Use `clear_brightness` para restaurar a luz do mundo e defina `glow_color_override` como `some(-1)` para remover a cor de brilho.
+
+`interpolation_delay` chama `entity_display_delay` para ler o atraso inicial com sinal que o servidor registra em ticks. A leitura não informa quanto tempo resta no cliente. Sem `start_interpolation`, o cliente mantém o momento de início. Nesse caso, mudar `width`, `height`, `view_range`, `glow_color_override` ou `teleport_duration` não afeta uma animação em andamento. Mudar a transformação, `billboard`, `brightness`, os ajustes de sombra ou `interpolation_duration` faz a animação dar um salto. Para mudá-los no meio da animação, passe `some(0)` como atraso e defina `interpolation_duration` com os ticks que restam. `DisplayEdit.update` também aceita uma entidade de exibição gerada na mesma chamada ou a que um handler de `entity_spawn` recebe. Informar um atraso reinicia a interpolação, mesmo que você passe zero outra vez. Depois de definir `teleport_duration`, aguarde uma atualização de rastreamento antes de mover a entidade.
+
+`entity_display_update` recebe um composto NBT sem nome de até 4096 bytes. Use os nomes dos campos salvos e, se necessário, o inteiro `start_interpolation`. `interpolation_duration`, `teleport_duration` e `glow_color_override` são inteiros. `billboard` é uma string. `view_range`, `shadow_radius`, `shadow_strength`, `width` e `height` são valores do tipo float finitos e não negativos. Para `brightness`, envie um composto com os inteiros `block` e `sky` ou o byte `0b` para remover o ajuste. `transformation` aceita uma lista de 16 valores float em ordem de linhas ou um composto com quatro listas de valores float. `translation` e `scale` têm 3 valores cada, e `left_rotation` e `right_rotation` têm 4 cada.
 
 Use `DisplayEdit.spawn` com `DisplayKind.Item(some(stack))` para um `ItemEdit`. Depois você pode alterar `item_display` e manter a pilha. Mesclar componentes de itens não garante a substituição da pilha inteira. Para exibir um bloco, forneça um `BlockData` resolvido.
 
@@ -212,6 +431,87 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain dele continuam rodando e podem mudar o caminho ou o alvo depois disso, então repita a ordem para mantê-la. Vale a última ordem de cada tipo. Se um [provedor `"mob_ai"`](providers.md#mob-ai) substitui ou encapsula o tipo, o que o `act` dele ordena vem antes de uma ordem do mesmo tipo dada aqui.
 
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
+
+## Equipamento de criaturas {#mob-equipment}
+
+`WornEquipment.read` lê o equipamento de uma entidade viva que não seja jogador, inclusive suporte de armaduras ou manequim. Use `live` na instância live. Os itens são cópias independentes. `ItemEquipment.read` inclui as alterações na pilha. Use `ItemEquipment.defaults(ctx, id)` para um item novo. Sem preferência, `preferred_slot()` escolhe a mão principal. O exemplo conta os modificadores correspondentes, inclusive os ocultos. A contagem não indica os pontos de armadura. A lista também mostra modificadores que não terão efeito: um posterior com o mesmo atributo e ID substitui o anterior, e um item quebrado não aplica nenhum.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Use `ModifierEdits` para alterar vários modificadores em uma cópia independente do tipo `ItemEdit`. Este exemplo remove um bônus de armadura antigo, se houver, e acrescenta um ponto de armadura no espaço dos pés. A edição falha se `trail:boots` já existir para `armor`. Para mudar o inventário, grave o item de volta em uma etapa separada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+O atributo e o ID do modificador formam um par que identifica cada entrada. Nomes sem namespace ou iniciados por `:` usam `minecraft`. Um ID pode aparecer em atributos diferentes. `insert` acrescenta as entradas ao final na ordem indicada. `update` exige um par existente e altera a quantidade, a operação e o espaço de equipamento, preservando a exibição e a posição na lista. `ItemEdit.modifier` continua permitindo adicionar ou atualizar uma entrada.
+
+`remove` recebe pares. `remove_slots` remove por inteiro cada entrada que se aplica a algum dos espaços selecionados. `any` abrange todos os espaços, `hand` as duas mãos e `armor` inclui o corpo e exclui a sela. As demais entradas mantêm a ordem. Edições individuais falham se houver pares duplicados, se uma entrada removida por espaço também for atualizada ou se houver um campo desconhecido em uma entrada pendente ou na sua exibição. Use `replace` sozinho para substituir a lista na ordem indicada, resolver duplicatas ou apagar todos os modificadores com `some([])`. As opções de exibição são `Default`, `Hidden` e `Override(Tag)` para texto personalizado com estilo opcional.
+
+`apply` valida o item editado por inteiro antes de aplicar a mudança. Um erro mantém a edição original intacta. O retorno só é true quando a lista efetiva muda. Edições vazias, remoções sem correspondência e listas equivalentes retornam false e preservam os valores herdados e as alterações pendentes.
+
+`MobEquipment.read(ctx, mob)` obtém uma captura do equipamento salvo da criatura e das chances básicas de ela soltá-lo. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Os dados da entidade devem caber em 1 MiB. Jogadores, suportes de armadura e manequins não usam esse sorteio. `occupied()` lista os espaços ocupados na ordem do jogo, primeiro as mãos, depois a armadura dos pés à cabeça, a proteção do corpo e a sela. `item(ctx, slot)` retorna uma cópia independente do item ou `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Uma chance básica de `0` pula o sorteio normal de equipamento. Até `1` inclusive, a morte precisa ser atribuída a um jogador e o item pode sofrer danos. Acima de `1` não é preciso que um jogador dê o golpe e o dano original é preservado. Encantamentos, a maldição do desaparecimento e as regras de saque da criatura também podem afetar o resultado. Essa chance também determina se a criatura solta o item anterior ao pegar um melhor. Com `0`, o item anterior é destruído.
+
+Use valores finitos e não negativos. `set_drop_chance(slot)` restaura o padrão de `0.085`. Vale a última edição de cada espaço. `apply(ctx)` coloca na fila uma única mesclagem com `world_write` apenas para as chances alteradas. Leia novamente em uma chamada posterior para ver o resultado. Em uma instância ao vivo, use `MobEquipment.live(ctx, mob)` e `apply_live(ctx)` para aplicar a alteração imediatamente.
+
+As duas chamadas leem novamente os dados da criatura. Se o item, a quantidade ou os componentes de algum espaço editado tiverem mudado, toda a edição falha com `STATUS_CONFLICT`. Em uma região, o equipamento ainda pode mudar entre essa verificação e a execução da mesclagem na fila.
+
+`EquipmentEdit.live(ctx, entity)` registra o mundo, o UUID, o tipo e o equipamento salvo de uma entidade viva que não seja jogador. Este exemplo equipa um guarda com capacete e espada de uma só vez.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Use `set` para editar qualquer um dos oito espaços. Passe `none` para esvaziá-lo. `replace_armor` recebe um `ArmorContents` e substitui os quatro espaços dos pés à cabeça. `clear_armor()` esvazia esses quatro e `clear()` esvazia os oito.
+
+`apply` (`live_equipment_apply`) confere se o mundo, o UUID e o tipo continuam iguais. Só compara os itens salvos nos espaços que você editou. Um conflito ou uma pilha incompatível gera um erro. Todas as mudanças entram em vigor juntas e de imediato ou nenhuma delas é aplicada. Retorna `true` se algo mudou e `false` se tudo já estava como solicitado.
+
+Por padrão, `quiet` vale `false`. Passar `true` silencia apenas os sons de equipar itens que essa edição geraria. As regras normais dos comandos determinam o que cabe em cada espaço. A criatura pode não usar o item. As chances de ela soltá-lo permanecem iguais.
 
 ## Suportes de armaduras {#armor-stands}
 

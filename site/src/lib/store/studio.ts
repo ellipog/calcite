@@ -4,10 +4,9 @@
 // draft listing stays a draft until its table goes into a bundle. Everything a publisher or the
 // server wrote stays text.
 
-import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { api, ApiError, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type Translations } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, DIRECTORY_LOCALES, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX, translationsOf, type DirectoryLocale, type Translations } from './listing';
 import { directoryText, hasHidden, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -449,7 +448,7 @@ export function isLicense(s: string): boolean {
 
 export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer' | 'authors' | 'maintainers';
 /** What's wrong with a field, or with its translation into `locale`. */
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands' | 'link' | 'license' | 'hidden'; max?: number; locale?: Locale };
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands' | 'link' | 'license' | 'hidden'; max?: number; locale?: DirectoryLocale };
 
 const chars = (s: string) => [...s].length;
 
@@ -498,7 +497,7 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	if (hasHidden(d.description, true)) out.push({ field: 'description', kind: 'hidden' });
 	if (d.commands.some((c) => hasHidden(c))) out.push({ field: 'commands', kind: 'hidden' });
 	const translated = translationsOf(d.translations);
-	for (const locale of LOCALES) {
+	for (const locale of DIRECTORY_LOCALES) {
 		for (const field of ['name', 'summary', 'description'] as const) {
 			if (hasHidden(translated[locale]?.[field] ?? '', field === 'description')) out.push({ field, kind: 'hidden', locale });
 		}
@@ -620,11 +619,11 @@ const SAME_FIELDS: DraftField[] = ['id', 'name', 'category', 'summary', 'tags', 
 
 /** The form's field a refused draft names, and the language when it's a translation, or null when
  *  the form has none. */
-export function refusedField(e: unknown): { field: DraftField; locale?: Locale } | null {
+export function refusedField(e: unknown): { field: DraftField; locale?: DirectoryLocale } | null {
 	if (!(e instanceof ApiError)) return null;
 	const [head, language, part] = e.field.split('.');
 	if (head === 'translations') {
-		const locale = LOCALES.find((l) => l === language);
+		const locale = DIRECTORY_LOCALES.find((l) => l === language);
 		const field = (['name', 'summary', 'description'] as const).find((f) => f === part);
 		return locale && field ? { field, locale } : null;
 	}

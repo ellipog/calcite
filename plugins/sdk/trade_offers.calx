@@ -1,9 +1,11 @@
 /// The request and saved offers of a trades provider.
 module trade_offers
 
+import abi
 import calcite.{AbiError, PROVIDER_TRADES_OP_OFFERS, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
 import item_nbt.{item_size_with_limit}
-import kit.{one_tag}
+import items.{Change, ItemEdit, edit_item}
+import kit.{Ctx, checked, one_tag}
 import std.bytes.{u32_be, u32_le}
 import std.nbt.{Tag, encode_any}
 
@@ -43,8 +45,9 @@ impl TradeDraw {
     }
 }
 
-/// A cost or result of 1 to 99 items. Costs match exact components. Only the
-/// result can remove a component with an empty compound under a ! key.
+/// A cost or result. Providers can give 1 to 99 items. A merchant's saved
+/// cost can be larger. Costs match exact components. Only the result can
+/// remove a component with an empty compound under a ! key.
 pub struct TradeItem {
     pub id: String
     pub count: i32 = 1
@@ -52,10 +55,11 @@ pub struct TradeItem {
     saved: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
 }
 
-/// One saved offer. Uses and XP run from 0 to 1,000,000. The use limit
+/// One saved offer. In a provider, uses and XP run from 0 to 1,000,000. The use limit
 /// runs from 1 to 1,000,000. Demand and special price range from -1,000,000
-/// to 1,000,000 and the price multiplier from 0 to 100. The server still
-/// computes the price a particular customer pays.
+/// to 1,000,000 and the price multiplier from 0 to 100. Offers read from
+/// a menu can exceed those ranges. The server computes the price a particular
+/// customer pays.
 pub struct TradeOffer {
     pub buy: TradeItem
     pub sell: TradeItem
@@ -64,6 +68,9 @@ pub struct TradeOffer {
     pub max_uses: i32 = 4
     pub reward_exp: bool = true
     pub special_price: i32 = 0
+    /// Keep this adjustment instead of applying reputation and Hero of
+    /// the Village when a villager opens or refreshes a trade. Demand still applies.
+    pub keep_special_price: bool = false
     pub demand: i32 = 0
     pub price_multiplier: f32 = 0.0f32
     pub xp: i32 = 1
@@ -87,6 +94,13 @@ fn number(fields: LinkedMap<String, Tag>, key: str, fallback: i32) -> i32 ! AbiE
     return value
 }
 
+fn flag(fields: LinkedMap<String, Tag>, key: str, fallback: bool) -> bool ! AbiError {
+    let tag = fields.find(key) else return fallback
+    let Tag.Byte(value) = tag else fail bad()
+    if value != 0i8 and value != 1i8 { fail bad() }
+    return value == 1i8
+}
+
 fn key_ok(name: String) -> bool {
     let colon = name.find(":")
     if name.is_empty() or name.ends_with(":") or name.starts_with("..:") { return false }
@@ -100,13 +114,115 @@ fn key_ok(name: String) -> bool {
     return true
 }
 
+/// The two payment slots while a trade is being assembled. A draft can
+/// start empty. A finished offer needs at least the first payment.
+pub struct TradeCosts {
+    rows: List<TradeItem> = []
+}
+
+impl TradeCosts {
+    pub fn new() -> TradeCosts { return TradeCosts {} }
+
+    /// A detached copy in payment order.
+    pub fn items(self) -> List<TradeItem> { return self.rows.copy() }
+
+    fn check(item: TradeItem) ! AbiError {
+        if item.count > 99 { fail invalid() }
+        _ = try item_size_with_limit(try item.tag(true), LIMIT)
+    }
+
+    pub fn add(mut self, item: TradeItem) ! AbiError {
+        if self.rows.len() >= 2 { fail invalid() }
+        try Self.check(item)
+        self.rows.push(item.copy())
+    }
+
+    /// Replace the draft only after checking every new cost.
+    pub fn replace(mut self, items: List<TradeItem>) ! AbiError {
+        if items.len() > 2 { fail invalid() }
+        for item in items { try Self.check(item) }
+        self.rows = items.copy()
+    }
+
+    /// Remove a zero-based slot. Removing the first moves the second up.
+    pub fn remove(mut self, index: usize) -> TradeItem ! AbiError {
+        if index >= self.rows.len() { fail invalid() }
+        return self.rows.remove(index)
+    }
+
+    /// Check the whole provider row, including its encoded size.
+    pub fn offer(self, sell: TradeItem) -> TradeOffer ! AbiError {
+        if self.rows.is_empty() { fail invalid() }
+        let first = TradeOffer.new(self.rows[0], sell)
+        return try first.with_costs(self)
+    }
+}
+
 impl TradeItem {
     pub fn new(id: String, count: i32 = 1) -> TradeItem {
         return TradeItem { id: id.copy(), count }
     }
 
+    /// Require each explicit value, including one equal to the default.
+    /// A cost cannot require a component to be absent.
+    pub fn cost<C: Ctx>(ctx: C, item: ItemEdit) -> TradeItem ! AbiError {
+        var cost = try Self.from_stack(try item.build(ctx), true)
+        // The stack codec elides defaults. Omitting one from a predicate
+        // instead of a stack would let other values match too.
+        for key in item.changed_keys() {
+            let Change.Value(_) = try item.change(key) else fail invalid()
+            if cost.components.contains(key) { continue }
+            // As the host writes it, so it equals the value a stack holds.
+            let value = try item.component(ctx, key) else fail invalid()
+            cost.components.insert(key.copy(), value)
+        }
+        try TradeCosts.check(cost)
+        return cost
+    }
+
+    /// Keep the result's component overrides and removals.
+    pub fn result<C: Ctx>(ctx: C, item: ItemEdit) -> TradeItem ! AbiError {
+        return try Self.from_stack(try item.build(ctx), false)
+    }
+
+    // The offer codec would drop other root fields, including inactive
+    // enchantments. Refuse to discard them in either direction.
+    fn check_fields(tag: Tag) ! AbiError {
+        let Tag.Compound(fields) = tag else fail invalid()
+        for (name, _) in fields {
+            if name != "id" and name != "count" and name != "components" { fail invalid() }
+        }
+        _ = try item_size_with_limit(tag, LIMIT)
+    }
+
+    fn from_stack(bytes: List<u8>, cost: bool) -> TradeItem ! AbiError {
+        if bytes.len() > LIMIT { fail invalid() }
+        let tag = try one_tag(bytes)
+        try Self.check_fields(tag)
+        let ok(item) = Self.read(tag, cost) else fail invalid()
+        return item
+    }
+
+    /// Edit a copy as a stack. Fails for a cost with more items than its
+    /// stack can hold.
+    pub fn edit<C: Ctx>(self, ctx: C) -> ItemEdit ! AbiError {
+        let tag = try self.tag(false)
+        try Self.check_fields(tag)
+        var bytes = List<u8>()
+        encode_any(tag, mut bytes)
+        var edit = try edit_item(ctx, bytes)
+        for (name, value) in self.components {
+            let removed = name.starts_with("!")
+            let key = if removed { name[1..] } else { name.copy() }
+            if let Change.Inherit = try edit.change(key) {
+                if removed { try edit.unset(key) } else { try edit.set(key, value) }
+            }
+        }
+        return edit
+    }
+
     fn valid(self, cost: bool) -> bool {
-        if self.count < 1 or self.count > 99 or not key_ok(self.id) { return false }
+        if self.count < 1 or (not cost and self.count > 99) or not key_ok(self.id) { return false }
         if self.id == "air" or self.id == ":air" or self.id == "minecraft:air" { return false }
         var seen = Set<String>()
         for (key, value) in self.components {
@@ -155,13 +271,78 @@ impl TradeOffer {
         return TradeOffer { buy: buy.copy(), sell: sell.copy() }
     }
 
+    /// Copy the costs without changing the offer.
+    pub fn costs(self) -> TradeCosts {
+        var rows: List<TradeItem> = [self.buy.copy()]
+        if let other = self.buy_b { rows.push(other.copy()) }
+        return TradeCosts { rows }
+    }
+
+    /// Keep the result, prices, stock, experience and extra saved fields.
+    /// A single cost also clears any old second cost.
+    pub fn with_costs(self, costs: TradeCosts) -> TradeOffer ! AbiError {
+        if costs.rows.is_empty() { fail invalid() }
+        var next = self.copy()
+        next.buy = costs.rows[0].copy()
+        next.buy_b = if costs.rows.len() == 2 { some(costs.rows[1].copy()) } else { none }
+        _ = try item_size_with_limit(Tag.List([try next.tag()]), LIMIT)
+        return next
+    }
+
+    /// Apply this offer's saved price adjustment and demand to another
+    /// stack. Only the copy's count changes. No customer discounts apply.
+    pub fn adjust_item<C: Ctx>(self, ctx: C, item: ItemEdit) -> ItemEdit ! AbiError {
+        // A payment predicate cannot express component removal. The price
+        // only needs the item's ID, count and effective stack limit.
+        let limit = try item.component(ctx, "max_stack_size") ?? Tag.Int(1)
+        var quote = self.copy()
+        quote.buy = TradeItem.new(item.item_id(), item.amount())
+        quote.buy.components.insert("minecraft:max_stack_size", limit)
+        let cost = try quote.adjusted_buy(ctx)
+        var adjusted = item.copy()
+        adjusted.set_amount(cost.count)
+        _ = try adjusted.build(ctx)
+        return adjusted
+    }
+
+    /// Copy the first cost with demand, the saved adjustment and the
+    /// effective stack limit applied. No stock or inventory changes.
+    pub fn adjusted_buy<C: Ctx>(self, ctx: C) -> TradeItem ! AbiError {
+        return try self.quote(ctx, false, 0, -1)
+    }
+
+    /// Copy the first cost as a villager would price it for this customer.
+    /// Pass the hero amplifier (0 to 255) or none for no effect.
+    /// Accept the weighted gossip total directly. Villagers use its low 32 bits.
+    pub fn villager_buy<C: Ctx>(self, ctx: C, reputation: i64, hero: i32? = none) -> TradeItem ! AbiError {
+        if let level = hero {
+            if level < 0 or level > 255 { fail invalid() }
+        }
+        return try self.quote(ctx, true, i32.wrap(reputation), hero ?? -1)
+    }
+
+    fn quote<C: Ctx>(self, ctx: C, villager: bool, reputation: i32, hero: i32) -> TradeItem ! AbiError {
+        let bytes = try write_offers([self.copy()])
+        var amount = 0
+        _ = try checked(abi.trade_price(ctx.token_of(), bytes, villager, reputation, hero, mut amount))
+        var cost = self.buy.copy()
+        cost.count = amount
+        return cost
+    }
+
     fn valid(self) -> bool {
+        if self.buy.count > 99 { return false }
+        if let second = self.buy_b {
+            if second.count > 99 { return false }
+        }
         return self.uses >= 0 and self.uses <= 1000000 and self.max_uses > 0 and self.max_uses <= 1000000 and
             self.xp >= 0 and self.xp <= 1000000 and self.special_price >= -1000000 and self.special_price <= 1000000 and
             self.demand >= -1000000 and self.demand <= 1000000 and self.price_multiplier >= 0.0f32 and self.price_multiplier <= 100.0f32
     }
 
-    fn read(record: Tag) -> TradeOffer ! AbiError {
+    /// Decode one merchant row. The trades provider's tighter limits apply
+    /// only when reading or writing a provider's reply.
+    pub fn from_menu(record: Tag) -> TradeOffer ! AbiError {
         let Tag.Compound(fields) = record else fail bad()
         let first = fields.find("buy") else fail bad()
         let result = fields.find("sell") else fail bad()
@@ -172,16 +353,12 @@ impl TradeOffer {
         offer.special_price = try number(fields, "specialPrice", offer.special_price)
         offer.demand = try number(fields, "demand", offer.demand)
         offer.xp = try number(fields, "xp", offer.xp)
-        if let tag = fields.find("rewardExp") {
-            let Tag.Byte(value) = tag else fail bad()
-            if value != 0i8 and value != 1i8 { fail bad() }
-            offer.reward_exp = value == 1i8
-        }
+        offer.reward_exp = try flag(fields, "rewardExp", true)
+        offer.keep_special_price = try flag(fields, "calcite:keep_special_price", false)
         if let tag = fields.find("priceMultiplier") {
             let Tag.Float(value) = tag else fail bad()
             offer.price_multiplier = value
         }
-        if not offer.valid() { fail bad() }
         offer.saved = keep(fields, true)
         return offer
     }
@@ -199,6 +376,9 @@ impl TradeOffer {
         if self.uses != 0 or fields.contains("uses") { fields.insert("uses", Tag.Int(self.uses)) }
         if self.max_uses != 4 or fields.contains("maxUses") { fields.insert("maxUses", Tag.Int(self.max_uses)) }
         if not self.reward_exp or fields.contains("rewardExp") { fields.insert("rewardExp", Tag.Byte(if self.reward_exp { 1i8 } else { 0i8 })) }
+        if self.keep_special_price or fields.contains("calcite:keep_special_price") {
+            fields.insert("calcite:keep_special_price", Tag.Byte(if self.keep_special_price { 1i8 } else { 0i8 }))
+        }
         if self.special_price != 0 or fields.contains("specialPrice") { fields.insert("specialPrice", Tag.Int(self.special_price)) }
         if self.demand != 0 or fields.contains("demand") { fields.insert("demand", Tag.Int(self.demand)) }
         if self.price_multiplier != 0.0f32 or fields.contains("priceMultiplier") { fields.insert("priceMultiplier", Tag.Float(self.price_multiplier)) }
@@ -218,7 +398,11 @@ pub fn read_offers(bytes: List<u8>) -> List<TradeOffer> ! AbiError {
     let Tag.List(entries) = tag else fail bad()
     var out = List<TradeOffer>()
     out.reserve(entries.len())
-    for entry in entries { out.push(try TradeOffer.read(entry)) }
+    for entry in entries {
+        let offer = try TradeOffer.from_menu(entry)
+        if not offer.valid() { fail bad() }
+        out.push(offer)
+    }
     return out
 }
 
@@ -236,4 +420,61 @@ pub fn write_offers(offers: List<TradeOffer>) -> List<u8> ! AbiError {
     out.reserve(size)
     encode_any(tag, mut out)
     return out
+}
+
+@test
+fn move_payments_without_sharing_components() {
+    var first = TradeItem.new("emerald", 4)
+    first.components.insert("custom_name", Tag.String("Token"))
+    let second = TradeItem.new("book")
+    var costs = TradeCosts.new()
+    let err(_) = costs.offer(second) else panic("accepted a trade without a price")
+    costs.add(first)!
+    first.count = 5
+    first.components.clear()
+    costs.add(second)!
+    let err(_) = costs.add(first) else panic("a third payment")
+    let err(_) = costs.remove(2) else panic("removed a missing payment")
+    let old = costs.offer(TradeItem.new("cookie", 3))!
+    let original = write_offers([old.copy()])!
+    var draft = old.costs()
+    let paid = draft.remove(0)!
+    assert(paid.count == 4 and paid.components["custom_name"] == Tag.String("Token"))
+    let revised = old.with_costs(draft)!
+    assert(revised.buy.id == "book" and revised.buy_b == none)
+    assert(write_offers([old])! == original)
+    assert(read_offers(write_offers([revised])!)![0].buy_b == none)
+}
+
+@test
+fn refuse_incomplete_payment_edits() {
+    var costs = TradeCosts.new()
+    let coin = TradeItem.new("emerald")
+    let book = TradeItem.new("book")
+    costs.replace([coin.copy(), book.copy()])!
+    let before = costs.items()
+    let err(_) = costs.replace([book.copy(), TradeItem.new("air")]) else panic("air as payment")
+    let err(_) = costs.replace([book.copy(), coin.copy(), book.copy()]) else panic("a third payment")
+    var result = TradeItem.new("diamond_sword")
+    result.components.insert("!minecraft:damage", Tag.Compound(LinkedMap<String, Tag>()))
+    let err(_) = costs.replace([TradeItem.new("book", 100)]) else panic("oversized payment count")
+    let err(_) = costs.replace([coin, result.copy()]) else panic("removal in a payment")
+    assert(costs.items() == before)
+    let old = costs.offer(result)!
+    costs.replace([])!
+    let err(_) = old.with_costs(costs) else panic("cleared the last payment")
+    assert(old.costs().items() == before)
+}
+
+@test
+fn trade_stack_fields() {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("id", Tag.String("minecraft:iron_sword"))
+    let stack = Tag.Compound(fields.copy())
+    TradeItem.check_fields(stack)!
+    for name in ["Slot", "calcite:inactive_enchantments", "marker"] {
+        var extra = fields.copy()
+        extra.insert(String(name), Tag.Int(2))
+        let err(_) = TradeItem.check_fields(Tag.Compound(extra)) else panic("lost {name}")
+    }
 }

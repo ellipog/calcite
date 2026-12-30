@@ -440,6 +440,26 @@ leser hver fil i verdenen i `<folder>`, mappen som inneholder `level.dat`, og sk
 
 Den endrer ingenting og låser ikke verdenen. Kjør den mens serveren er stoppet: En fil som serveren skriver akkurat da, kan se ut som den mangler. Midlertidige filer som en lagring har latt ligge igjen (`*.tmp`), telles, men regnes ikke som problemer.
 
+### Reparere verdens regionfiler {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+reparerer region-, entitets- og POI-filene i verdenen i `<folder>`, mappen som inneholder `level.dat` eller `level.dat_old`. Kjør den mens serveren er stoppet, som brukeren som kjører serveren: endrede filer tilhører den som kjører kommandoen.
+
+**Hva den gjør.** Den tar verdenens `session.lock` mens den kjører og stopper hvis en annen server holder den. Den avviser en mappe uten `level.dat` eller `level.dat_old`, og en verden som et lagringsplugin holder, og sier hvilket plugin. Den hopper over `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (der en lagringskonvertering beholder de gamle filene), sin egen mappe `repair-backups/`, som `--check-world` også hopper over, samt lenkede filer og mapper, og skriver en linje for hver lenke den hopper over. Beholdte chunks beholder lagringstidspunktet sitt og skrives på nytt fra første sektor etter filhodet, noe som kompakterer delte sektorer og ubrukt plass. En chunk hvis byte ligger i filen `c.X.Z.mcc`, beholder den filen og stubben skrives på nytt; en `c.X.Z.mcc`-fil i regionen som ingen beholdt chunk bruker, blir fjernet.
+
+**Hva den forkaster.** Den forkaster en chunk hvis filhodeoppføring peker inn i filhodet, forbi filen eller på ingen sektorer, hvis strømmen er avkortet eller ikke pakkes ut, hvis komprimeringen er ukjent, eller som ikke leses som NBT av sin type. En chunk som sier den hører til et annet sted, forkastes bare når chunken den hevder å være også finnes i filen med samme data; hvis dataene er forskjellige, beholdes den med en advarsel.
+
+**Hva den beholder.** En lesbar chunk med feil eller manglende lagret posisjon beholdes med en advarsel. En chunk over 32 MiB beholdes med en advarsel.
+
+**Hvor sikkerhetskopien er.** Før en omskriving som forkaster en chunk eller fjerner en ekstern fil, kopieres den opprinnelige regionfilen og hver fjernede `.mcc`-fil, synkroniseres og lagres i en datert mappe under `repair-backups/`, og kommandoen skriver ut banen til mappen. Endrede regionfiler erstattes i ett steg og beholder filmodusen.
+
+**Slik legger du tilbake en sikkerhetskopi.** Stopp serveren. Kopier regionfilen fra `<folder>/repair-backups/<date>/` tilbake til den gamle banen i `<folder>` (for eksempel `dimensions/minecraft/overworld/region/r.0.0.mca`), og kopier tilbake eventuelle `.mcc`-filer fra samme mappe. Å legge tilbake en regionfil angrer også alt som er bygget i den regionen siden reparasjonen. Start serveren igjen.
+
+Kommandoen skriver ut en linje for hver forkastede eller med advarsel beholdte chunk, fjernede fil, overhoppede lenke, sikkerhetskopimappe, reparerte eller kompakterte fil og feil, og deretter et sammendrag som teller reparerte og kompakterte filer hver for seg. Den avslutter med status 1 hvis en fil ikke kunne leses, listes eller skrives, ikke heter `r.X.Z.mca`, mappen ikke er en verden eller er låst, eller et lagringsplugin holder verdenen, og 0 ellers.
+
 ## Ny oppstart etter et krasj {#starting-again-after-a-crash}
 
 Vanilla avslutter når den krasjer, og det som startet den, må starte den igjen. Calcite starter seg selv på nytt. Med `crash-guard=true`, som er standard på Linux og macOS, er prosessen du starter, en supervisor: Den kjører serveren som en egen prosess og starter den på nytt etter et krasj. Supervisoren beholder prosess-ID-en sin hele tiden, så PID 1 i en container, en systemd-tjeneste eller en terminal fortsetter å vente på den, og den er [holderen](#the-holder) ved hot restart.
@@ -596,7 +616,7 @@ For å flytte en verden stopper du serveren, tar en sikkerhetskopi og starter de
 
 ## Dvale {#deep-sleep}
 
-Med `deep-sleep=true` i `calcite.properties` slår serveren seg av når ingen er pålogget, og starter igjen når noen logger på. Det er av som standard. Det er laget for maskiner som kjører mange servere: I en ny verden brukte en server som bare sto på pause (`pause-when-empty-seconds`), 120 MB minne, mens en i dvale på Linux brukte under 0,1 MB. På Linux bruker en server i dvale ingen prosessortid før noen kobler til. På macOS, eller der systemet ikke tillater `execveat` eller `memfd_create`, blir hele supervisoren værende i minnet, og det tar omtrent 11 MB på Linux.
+Med `deep-sleep=true` i `calcite.properties` slår serveren seg av når ingen er pålogget, og starter igjen når noen logger på. Det er av som standard. Det er laget for maskiner som kjører mange servere: I en ny verden brukte en server som bare sto på pause (`pause-when-empty-seconds`), 120 MB minne, mens en i dvale på Linux brukte under 0,1 MB. På Linux bruker en server i dvale ingen prosessortid før noen kobler til. Hvis `execveat` ikke er tilgjengelig, prøver Calcite å starte på nytt via `/proc/self/exe`. På macOS, eller hvis systemet hindrer omstart eller bruk av `memfd_create`, blir hele supervisoren værende i minnet, og det tar omtrent 11 MB på Linux.
 
 Når ingen har vært pålogget på `deep-sleep-after-seconds` sekunder, lagrer serveren og stopper, akkurat som med `stop`. [Supervisoren](#when-the-server-crashes) kjører videre med samme prosess-ID, så et hostingpanel eller en container ser fortsatt serveren som i gang. Mens serveren er i dvale, gjør supervisoren dette:
 

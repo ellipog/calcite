@@ -2,11 +2,46 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getRedirectUrl, getRewrittenUrl, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
 import config from '../../../next.config';
+import { calciteSettings, read } from '@/lib/repo';
+import { DIRECTORY_LOCALES } from '@/lib/store/listing';
 import { getClientDict } from './client';
 import { getForumDict } from './forum';
 import { getServerDict } from './server';
+import { SETTING_ABOUT } from './settings-docs';
 import { getStoreDict } from './store';
-import { LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
+import { DOCS_DIR, LOCALES, localePath, openGraphLocale, pickLocale, preferredLocale, stripLocale } from './config';
+
+test('every non-English website language has its own docs and the exact settings a new server writes', () => {
+	const languages = LOCALES.filter((locale) => locale !== 'en');
+	const keys = calciteSettings().map((s) => s.name).sort();
+	assert.deepEqual(Object.keys(DOCS_DIR).sort(), [...languages].sort());
+	assert.deepEqual(Object.keys(SETTING_ABOUT).sort(), [...languages].sort());
+	for (const locale of languages) {
+		assert.equal(DOCS_DIR[locale], locale === 'zh' ? 'zh-CN' : locale === 'pt' ? 'pt-BR' : locale);
+		assert.deepEqual(Object.keys(SETTING_ABOUT[locale]).sort(), keys, locale);
+		for (const key of keys) assert.ok(SETTING_ABOUT[locale][key].trim(), `${locale}.${key}`);
+	}
+});
+
+test('Store submission languages match the directory title and listing validators', () => {
+	const titles = read('src/plugin/directory_featured.calx').match(/pub const TITLE_LANGUAGES: \[str; \d+\] = (\[[^\]]+\])/);
+	assert.ok(titles);
+	assert.deepEqual(DIRECTORY_LOCALES, JSON.parse(titles[1]));
+	const validator = read('src/plugin/directory_listing.calx').split('pub fn translations_of(')[1].split('\n}')[0];
+	assert.deepEqual(DIRECTORY_LOCALES, [...validator.matchAll(/locale != "([a-z]{2})"/g)].map((m) => m[1]));
+});
+
+test('Russian routes and browser tags select the website without adding a Store submission language', () => {
+	for (const tag of ['ru', 'ru-RU', 'RU_ru', 'ru-KZ']) assert.equal(pickLocale(tag), 'ru');
+	assert.equal(preferredLocale(['uk-UA', 'ru-RU']), 'ru');
+	assert.equal(pickLocale('ru;q=0.2,pl'), 'pl');
+	assert.equal(pickLocale('ru;q=0'), 'en');
+	assert.equal(openGraphLocale('ru'), 'en');
+	assert.equal(localePath('ru', '/docs'), '/ru/docs');
+	assert.deepEqual(stripLocale('/ru/docs/configuration'), { locale: 'ru', path: '/docs/configuration' });
+	assert.deepEqual(stripLocale('/rules'), { locale: 'en', path: '/rules' });
+	assert.ok(DIRECTORY_LOCALES.every((l: string) => l !== 'ru'));
+});
 
 test('Norwegian browser tags select Bokmål and respect language priorities', () => {
 	for (const tag of ['nb', 'nb-NO', 'no', 'no-NO', 'nn-NO']) {

@@ -758,3 +758,166 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## world_game_features
+
+Lister spillfunksjonene som er slått på i en innlastet verden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-liste med funksjonenes ID-er som tekststrenger. Rekkefølgen kan endre seg.
+
+## world_void_damage
+
+Leser regelen med endringene som er lagt i kø i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: [`layout:WorldVoid`](types.md#worldvoid). Skade fra tomrommet for levende skapninger i en innlastet verden.
+
+## world_set_void_damage
+
+Legger regelen i kø til tickgrensen. Den gjelder til verdenen lastes ut. Negativ skade og ikke-endelige verdier gir `bad_argument`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `enabled` | `bool` | Om tomrommet skal gjøre skade. |
+| `amount` | `f32` | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
+| `offset` | `f64` | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_sound_with
+
+Som `world_sound` med valgfrie innstillinger. En fast rekkevidde, eller den en plugin registrerte lyden med, erstatter radiusen basert på volum. Bare spillere med avstand mindre enn radiusen får lyden, og klienten demper den fortsatt etter volumet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til denne regionen. |
+| `sound` | `str` | ID-en til lyden. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor. |
+| `volume` | `f32` | Volum, 1 for normalt. Over 1 høres den lenger unna. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_clock
+
+Les en klokke i denne verdenen, enten den går eller er satt på pause. Tar med tidsendringer som er lagt i kø i dette kallet. En ugyldig nøkkel gir `bad_argument`, og en ukjent nøkkel gir `not_found`. `paused` er pausen til klokken selv og forblir usann mens `/tick freeze` holder klokkene igjen. En verden som er borte gir `stale_handle`, og en som fortsatt åpnes gir `pending`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `name` | `str` | En nøkkel i `world_clock` eller en tom streng for standardklokken. |
+
+Resultat: `bytes`. En NBT-sammensetning med `name` (streng), `ticks` (long), `fraction` og innstilt `rate` (float) og byteflaggene `paused`, `advance_time`, `is_default` og `own_clocks`. Tom hvis ingen klokke er angitt og verdenen mangler standardklokke.
+
+## terrain_request_batch
+
+Ber om midlertidige lastebilletter for alle chunkene eller ingen. Lasting kan generere terreng. Abonner først på `terrain_result`. Deler billettgrense med `terrain_request`. Grensen gjelder hele serveren. En klar chunk blir værende innlastet til resultatet er levert. Lastes pluginen inn på nytt, faller resultatet bort.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `chunks` | `bytes` | Ett til seksten par chunkkoordinater. Hvert par er X fulgt av Z som `i32` i little-endian-rekkefølge fra og med -1875000 til og med 1874999. |
+| `flags` | `u32` | 0. Andre biter gir `bad_argument`. |
+
+Resultat: `i64`. Et positivt nummer for denne forespørselen, som også står i `terrain_result`.
+
+## region_owns_chunks
+
+Sjekker om kallet rår over et rektangel av chunker, med begge hjørnene. Grensene må stå i riktig rekkefølge, få plass i 32-bits blokkkoordinater med fortegn og dekke høyst 1 024 chunker. Ingen chunker lastes eller reserveres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `min_x` | `i32` | Minste X for chunkene. |
+| `min_z` | `i32` | Minste Z for chunkene. |
+| `max_x` | `i32` | Største X for chunkene. |
+| `max_z` | `i32` | Største Z for chunkene. |
+
+Resultat: `bool`. Sant i serveromfanget eller når regionen rår over alle chunkene, også dem den låner midlertidig. Usant i globale kall og livekall.
+
+## world_drop_item
+
+Legger den oppgitte stabelen i kø som en gjenstandsentitet uten å endre inventaret. Før en ID reserveres, sjekker serveren bindingene i stabelen og innholdet og om stabelen kan lagres. Reglene for virkeområde, beskyttelse og avbrudd er de samme som for `entity_spawn`. Ingen hendelser for gjenstander kastet av spillere utløses.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen i regionen der kallet gjøres. |
+| `stack` | `bytes` | En ikke-tom stabel som NBT, høyst 262144 byte. |
+| `settings` | `bytes` | En valgfri NBT-sammensetning på høyst 1024 byte. `Health`, `Age` og `PickupDelay` er korte heltall, mens `Owner` og `Thrower` er UUID-er. Standard ventetid før gjenstanden kan plukkes opp, er ti tikk. |
+
+Resultat: [`handle:entity`](README.md#handles). Den reserverte entiteten. Ved en senere avvisning kan du sitte igjen med et ugyldig handle.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fmtDuration, fmtMs, PHASE_META, type PhaseId } from '@/lib/profile-types';
+import { fmtDuration, fmtMs, fmtRam, PHASE_META, type PhaseId } from '@/lib/profile-types';
 import { LOCALES, type Locale } from './config';
 import { profileError, profileNoun, profileNumbers, profileText } from './profile';
 import { runText } from './profile-run';
@@ -62,6 +62,7 @@ test('each language writes numbers and lengths of time its own way', () => {
 	assert.deepEqual(shown('nb'), ['1 234,5 %', '52 s', '3 min 20 s', '3 t 5 min', '2 d 3 t', '1,5 µs']);
 	assert.deepEqual(shown('de'), ['1.234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 	assert.deepEqual(shown('pl'), ['1234,5%', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
+	assert.deepEqual(shown('ru'), ['1 234,5 %', '52 с', '3 мин 20 с', '3 ч 5 мин', '2 д 3 ч', '1,5 мкс']);
 	assert.deepEqual(shown('sv'), ['1 234,5 %', '52 s', '3 min 20 s', '3 h 5 min', '2 d 3 h', '1,5 µs']);
 });
 
@@ -81,4 +82,18 @@ test('Polish profiles use translated names, decimal commas and count-dependent n
 	assert.equal(profileCharts('pl').percent(12.5), '12,5%');
 	assert.deepEqual([0, 1, 2, 4, 5, 12, 14, 21, 22, 112].map((n) => profileNoun('pl', n, 'tick', 'ticks')),
 		['ticków', 'tick', 'ticki', 'ticki', 'ticków', 'ticków', 'ticków', 'ticków', 'ticki', 'ticków']);
+});
+
+test('Russian profiles use localized units and the right noun for the raw count', () => {
+	assert.equal(stepLabel('ru', 'player_ticks'), 'Тики игроков');
+	assert.equal(stepLabel('ru', 'unknown_step'), 'unknown_step');
+	assert.equal(runText('ru').rules, 'Игровые правила');
+	assert.equal(profileError('ru', 'Profile not found.', ''), 'Профиль не найден.');
+	assert.equal(profileError('ru', 'Profile expired.', ''), 'Срок действия профиля истёк.');
+	assert.equal(profileCharts('ru').percent(12.5), '12,5 %');
+	assert.equal(fmtMs(1250000, 'ru'), '1,25 мс');
+	assert.equal(fmtRam(1024 ** 2, 'ru'), '1 МБ');
+	assert.equal(fmtRam(1024 ** 3, 'ru'), '1,00 ГБ');
+	assert.deepEqual([0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 101, 112].map((n) => profileNoun('ru', n, 'tick', 'ticks')),
+		['тиков', 'тик', 'тика', 'тика', 'тиков', 'тиков', 'тиков', 'тиков', 'тик', 'тика', 'тик', 'тиков']);
 });
