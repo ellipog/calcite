@@ -535,7 +535,7 @@ Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`.
 
 ### Sprawdzanie wymiany {#checking-a-trade}
 
-Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli próbka zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
+Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli wzorzec zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
 
 Wymiana kosztuje siedem szmaragdów i jedno jabłko. `quote` sprawdza kolejno do 36 pozycji kosztów, a potem próbuje rozmieścić do 36 nagród. Każda para określa liczbę przedmiotów. Zero pomija pozycję.
 

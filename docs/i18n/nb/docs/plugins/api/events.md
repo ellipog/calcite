@@ -1372,7 +1372,7 @@ Utløses én gang per spillerprosjektil som verden godtar, også kastede trefork
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
 | `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
 | `ammo` | `item` | nei | Nøyaktig den pilen eller raketten som våpenet avfyrte. Utelates uten egen ammunisjon. Valgfritt. |
-| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette håndtaket til å kjenne det igjen i `projectile_hit`. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette handlet til å kjenne det igjen i `projectile_hit`. |
 | `shot` | `i64` | nei | Et positivt skuddnummer på denne forbindelsen til spilleren. Alle prosjektilene i én salve har samme nummer. |
 | `index` | `i32` | nei | Plassen i salven regnet fra 0, alltid 0 ved enkeltskudd. Det blir hull i rekken ved avbrutte, avviste eller utelatte prosjektiler. |
 
@@ -1902,7 +1902,7 @@ En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_
 | `message` | `text` | ja | Tekstkomponenten som skal sendes. |
 | `permission` | `str` | nei | Den opprinnelige rettighetsnoden, eller en tom streng for alle. |
 | `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |
-| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte håndtak har ingen virkning. Valgfritt. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte handles har ingen virkning. Valgfritt. |
 | `console` | `bool` | ja | Om konsollen skal få en kopi. Starter som sann. |
 
 ## service_change
@@ -1931,7 +1931,7 @@ Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidl
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `request` | `i64` | nei | Det positive nummeret `terrain_request_batch` returnerer. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Håndtaket kan ha utløpt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Handlet kan ha utløpt. |
 | `chunks` | `nbt` | nei | I samme rekkefølge som i forespørselen, med duplikater. Hver sammensatte tagg inneholder chunkkoordinatene `x` og `z`, serverens `tick` og en `status` som er `ready`, `expired` eller `closed`. `tick` er tidspunktet for sjekken slik `server_tick` oppgir det. Senere versjoner kan legge til flere statuser. |
 
 ## player_profile_result

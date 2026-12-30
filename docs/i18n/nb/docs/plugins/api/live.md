@@ -2688,7 +2688,7 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | Objektets kjøretids-ID. |
 
-Resultat: `bytes`. En navnløs binær NBT-compound: `block` (Long), `registry_entry`-håndtaket til blokken den plasserer, borte når den ikke plasserer noen, og `can_fit_inside_container` (Byte, 0 eller 1), om den kan ligge i en shulkerboks eller en bylt. Senere versjoner kan legge til nøkler.
+Resultat: `bytes`. En navnløs binær NBT-compound: `block` (Long), `registry_entry`-handlet til blokken den plasserer, borte når den ikke plasserer noen, og `can_fit_inside_container` (Byte, 0 eller 1), om den kan ligge i en shulkerboks eller en bylt. Senere versjoner kan legge til nøkler.
 
 ## live_fluid_info
 

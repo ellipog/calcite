@@ -535,7 +535,7 @@ O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`
 
 ### Conferir uma troca {#checking-a-trade}
 
-Consulte o plano atual com `stock`. Para três pilhas correspondentes de 5, 2 e 5 esmeraldas, `slots` lista os números dos slots e as quantidades na ordem escolhida. Com uma amostra de cinco, `exact` traz os números do primeiro e do terceiro slot. `units` vale 12.
+Consulte o plano atual com `stock`. Para três pilhas correspondentes de 5, 2 e 5 esmeraldas, `slots` lista os números dos espaços e as quantidades na ordem escolhida. Com uma amostra de cinco, `exact` traz os números do primeiro e do terceiro espaço. `units` vale 12.
 
 A troca custa sete esmeraldas e uma maçã. `quote` simula até 36 cobranças em ordem antes de tentar acomodar até 36 recompensas. Cada par indica a quantidade. Zero pula a entrada.
 

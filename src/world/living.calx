@@ -43,9 +43,9 @@ import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id,
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_LAND, BLOCK_STEP_ON, BODY_CALLBACKS}
 import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
-import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
+import world.block_facts.{small_stack_items, small_stack_sizes}
+import world.block_sounds.{BlockSounds}
 import worldgen.nether.{manhattan_box}
-import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
@@ -1572,11 +1572,7 @@ pub struct LivingFacts {
     ladder: u32
     pub powder_snow: u32
     scaffolding: u32
-    step_names: List<String>
-    fall_names: List<String>
-    volumes: List<f32>
-    pitches: List<f32>
-    state_sounds: List<u32>
+    sounds: BlockSounds
     pub max_health: u32
     pub gravity: u32
     pub jump_strength: u32
@@ -1710,8 +1706,6 @@ pub struct LivingFacts {
     /// `getMaxStackSize`, as `Facts.max_stack_size` has them, which a mob's inventory's read
     /// reads as it loads (CAL-1093).
     pub stack_sizes: Map<String, i32> = Map<String, i32>()
-    /// Whether each block sound set index belongs to `#minecraft:block_sound_set/sounds_wooden`.
-    pub wooden_sounds: List<bool> = List<bool>()
     /// Dynamic entity-type tags loaded from the world's registries; `none` falls back to vanilla
     /// defaults when running unit tests without registry tags (CAL-1441).
     pub dismounts_underwater: List<String>? = none
@@ -1851,18 +1845,7 @@ impl LivingFacts {
     pub fn new(f: Facts) -> LivingFacts {
         let ladder = f.block_named(String("minecraft:ladder")) else panic("no ladder block")
         let snow = f.block_named(String("minecraft:powder_snow")) else panic("no powder snow block")
-        var steps = List<String>()
-        for s in step_sound_names() {
-            steps.push(String(s))
-        }
-        var falls = List<String>()
-        for s in fall_sound_names() {
-            falls.push(String(s))
-        }
-        var wooden = List<bool>()
-        for key in block_sound_set_keys() {
-            wooden.push(key == "minecraft:wood" or key == "minecraft:nether_wood" or key == "minecraft:stem" or key == "minecraft:cherry_wood" or key == "minecraft:bamboo_wood")
-        }
+        let sounds = BlockSounds.new(some(f.copy()))
         let n_blocks = usize(f.block_count)
         var step_kinds = List<u8>()
         var fall_kinds = List<u8>()
@@ -2015,12 +1998,8 @@ impl LivingFacts {
             ladder: ladder,
             powder_snow: snow,
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
-            step_names: steps,
+            sounds: sounds,
             freeze_immune: [String("minecraft:leather_boots"), String("minecraft:leather_leggings"), String("minecraft:leather_chestplate"), String("minecraft:leather_helmet"), String("minecraft:leather_horse_armor")],
-            fall_names: falls,
-            volumes: place_sound_volumes(),
-            pitches: place_sound_pitches(),
-            state_sounds: f.sounds(),
             max_health: attribute("max_health"),
             gravity: attribute("gravity"),
             jump_strength: attribute("jump_strength"),
@@ -2057,7 +2036,6 @@ impl LivingFacts {
             regular_goat_horns: [String("minecraft:ponder_goat_horn"), String("minecraft:sing_goat_horn"), String("minecraft:seek_goat_horn"), String("minecraft:feel_goat_horn")],
             screaming_goat_horns: [String("minecraft:admire_goat_horn"), String("minecraft:call_goat_horn"), String("minecraft:yearn_goat_horn"), String("minecraft:dream_goat_horn")],
             stack_sizes: small_stacks(),
-            wooden_sounds: wooden,
             step_kinds: Shared(step_kinds),
             fall_kinds: Shared(fall_kinds),
             block_flags: Shared(block_flags),
@@ -2068,26 +2046,7 @@ impl LivingFacts {
     /// Overlays `minecraft:block_sound_set` entries and `#minecraft:block_sound_set/sounds_wooden`
     /// from the loaded world registries.
     pub fn apply_sound_sets(mut self, items: ItemCodecs) {
-        let keys = block_sound_set_keys()
-        let wooden_tag = items.synced_tag_names("minecraft:block_sound_set", "minecraft:sounds_wooden")
-        for i in 0..keys.len() {
-            if keys[i].is_empty() {
-                continue
-            }
-            if let Tag.Compound(m) = items.synced_entry_tag("minecraft:block_sound_set", String(keys[i])) ?? Tag.End {
-                if m.contains("volume") {
-                    self.volumes[i] = m["volume"].number_float() ?? self.volumes[i]
-                }
-                if m.contains("pitch") {
-                    self.pitches[i] = m["pitch"].number_float() ?? self.pitches[i]
-                }
-                self.step_names[i] = if m.contains("step_sound") { sound_id_of(m["step_sound"].copy()) } else { String() }
-                self.fall_names[i] = if m.contains("fall_sound") { sound_id_of(m["fall_sound"].copy()) } else { String() }
-            }
-            if not wooden_tag.is_empty() {
-                self.wooden_sounds[i] = wooden_tag.contains(String(keys[i]))
-            }
-        }
+        self.sounds.apply_sets(items)
     }
 
     /// How many of the item `name` its stack holds, `Item.getMaxStackSize`, as
@@ -7287,22 +7246,19 @@ impl SavedLiving {
 }
 
 impl LivingFacts {
-    /// The state's sound type's step sound, with its volume and pitch.
+    /// The state's sound set's step sound, with its volume and pitch.
     pub fn step_sound(self, state: u32) -> (String, f32, f32) {
-        let at = usize(self.state_sounds[usize(state)])
-        return (self.step_names[at].copy(), self.volumes[at], self.pitches[at])
+        return self.sounds.step(state)
     }
 
     /// A state's fall sound, with its volume and pitch, which a player's falls play too (D418).
     pub fn fall_sound(self, state: u32) -> (String, f32, f32) {
-        let at = usize(self.state_sounds[usize(state)])
-        return (self.fall_names[at].copy(), self.volumes[at], self.pitches[at])
+        return self.sounds.fall(state)
     }
 
     /// Whether `state`'s block sound set belongs to `#minecraft:block_sound_set/sounds_wooden`.
     pub fn is_wooden_sound(self, state: u32) -> bool {
-        let at = usize(self.state_sounds[usize(state)])
-        return at < self.wooden_sounds.len() and self.wooden_sounds[at]
+        return self.sounds.is_wooden(state)
     }
 }
 
