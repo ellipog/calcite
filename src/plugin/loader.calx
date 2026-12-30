@@ -3935,6 +3935,48 @@ fn carried_owners_have_time_to_load() {
 }
 
 @test
+fn watched_tasks_stay_attached_through_handoff() {
+    var rx = Receiver<u64>()
+    var host = mail_host("departure", rx.sender())
+    host.new_tick()
+    host.global_services(1, 1, 0, Snapshot {})
+    let owner = Follows.Entity(Uuid.new(43, 47))
+    var id = 0u64
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        let (status, handle) = s.value.scheduler.schedule(String("mail"), owner, now, 1, 0, 1, [], on_leave: some(2u32))
+        assert(status == STATUS_OK)
+        id = handle
+    }
+    host.new_tick()
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(host.due == [id])
+    let carry = host.carry_services()!
+    assert(carry.due.is_empty(), "the old due list cannot bypass ownership on restart")
+    let snapshot = carry.tasks!
+    assert(snapshot.tasks.len() == 1 and snapshot.tasks[0].0 == id and snapshot.tasks[0].1.on_leave == some(2u32))
+    // The handoff can still fail. Without a binding, keep the original
+    // one-shot on this host until the barrier confirms a departure.
+    host.world_services(Snapshot {})
+    assert(all_got(mut rx).is_empty())
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    assert(host.due == [id])
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        s.value.scheduler.drop_owner(owner, now)
+    }
+    host.new_tick(1)
+    host.global_services(4, 4, 0, Snapshot {})
+    host.new_tick()
+    host.world_services(Snapshot {})
+    assert(all_got(mut rx).is_empty(), "the stale regional list cannot deliver the global callback")
+    host.global_services(5, 5, 0, Snapshot {})
+    host.global_services(6, 6, 0, Snapshot {})
+    assert(all_got(mut rx) == [102u64], "only the global departure callback runs")
+}
+
+@test
 fn a_task_skipped_for_time_runs_the_next_tick() {
     var rx = Receiver<u64>()
     var host = mail_host("late-task", rx.sender())
@@ -9398,6 +9440,9 @@ impl PluginHost {
                 // handoff, leaving the live queue intact if the restart fails.
                 var scheduler = s.value.scheduler.copy()
                 for id in self.due {
+                    // A watched task must stay cancelable and attached to its
+                    // owner until the new host can run it or settle an exit.
+                    if scheduler.watches_owner(id) { continue }
                     if let f = scheduler.take_for_play(elapsed, id, self.awaiting_play) { due.push(f) }
                 }
                 scheduler.snapshot()
@@ -10348,14 +10393,16 @@ impl PluginHost {
 
     // Tasks stay scheduled until taken here, so a cancellation accepted since the global phase
     // still stops them.
-    fn fire(mut self, task: u64) {
+    fn fire(mut self, task: u64, regional: bool = false) {
         let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
         let f = firing else return
-        if self.fire_taken(f) { return }
+        // A stale regional list must not run a converted global one-shot,
+        // even if the global tick ran out of time and put it back.
+        if not (regional and f.follows == Follows.Global) and self.fire_taken(f) { return }
         if let s = mut self.services { s.value.scheduler.put_back(f) }
     }
 
-    // False where this tick had no time left for the task.
+    // False if a one-shot needs another turn.
     fn fire_taken(mut self, f: Firing) -> bool {
         let i = self.find(f.plugin) else return true
         // A one-shot can present an approved roll. Its original due tick
@@ -10376,7 +10423,9 @@ impl PluginHost {
             Follows.Chunk(w, x, z) => self.bind_chunk(w, x, z),
             Follows.Entity(id) => self.bind_entity(id),
         }
-        if not bound { return true }
+        // No turn for this owner is different from a confirmed departure.
+        // Keep watched one-shots for another turn or the departure barrier.
+        if not bound { return f.on_leave == none }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
         if scope == SCOPE_GLOBAL { self.bindings.pause_owner = some(u32.wrap(i)) }
         let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue, task_id: f.id)
@@ -10447,7 +10496,7 @@ impl PluginHost {
         }
         let tasks = self.due.copy()
         self.due.clear()
-        for id in tasks { self.fire(id) }
+        for id in tasks { self.fire(id, regional: true) }
     }
 
     pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {

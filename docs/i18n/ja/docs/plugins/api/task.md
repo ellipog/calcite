@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 結果: `u32`. 取り消したタスクの数。
+
+## task_schedule_owned
+
+プレイヤー、エンティティ、チャンクに追従する単発または繰り返しのタスクを予約します。リージョンのハンドルはバリアまで暫定です。実行待ちの間に所有者がいなくなると、同じハンドルで次のタスクティックに `on_leave` をグローバルで 1 回実行するよう予約します。通常の予算とキャンセルの規則が適用されます。グローバルインスタンスを所有者にすると `bad_argument` を返します。仮のエンティティが 600 ティック以内に一度も現れなければ、所有者がいなくなったとみなします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | タスクが追従する対象。 |
+| `key` | `u64` | 所有者のハンドル。プレイヤーのエンティティを指定すると、そのプレイヤーに追従します。 |
+| `delay` | `u32` | 初回実行まで待つティック数。 |
+| `period` | `u32` | 実行間隔のティック数。0 の場合は一度だけ実行します。 |
+| `callback` | `u32` | プラグインの `on_call` が受け取るコールバック番号。 |
+| `on_leave` | `u32` | グローバルスコープで元のキャプチャとともに `on_call` に渡すコールバック番号です。リージョンにはアクセスできません。 |
+| `captures` | `bytes` | タスクの実行に必要なデータ。プラグインがエンコードします。 |
+
+結果: [`handle:task`](README.md#handles). タスク。

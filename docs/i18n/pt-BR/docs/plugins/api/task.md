@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Resultado: `u32`. Quantas tarefas foram canceladas.
+
+## task_schedule_owned
+
+Agenda uma tarefa única ou periódica para um jogador, uma entidade ou um chunk. O identificador regional é provisório até a barreira. Se o dono sair enquanto a tarefa estiver pendente, ela mantém o identificador e agenda uma única chamada global a `on_leave` para o próximo tick de tarefas. Valem as regras normais de orçamento e cancelamento. Um dono global resulta em `bad_argument`. Uma entidade provisória que nunca aparece é considerada ausente após 600 ticks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | O tipo de entidade ou instância que a tarefa acompanha. |
+| `key` | `u64` | O identificador do dono. Ao indicar a entidade de um jogador, a tarefa acompanha o jogador. |
+| `delay` | `u32` | Ticks de espera até a primeira execução. |
+| `period` | `u32` | Ticks entre execuções, ou 0 para executar uma única vez. |
+| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe. |
+| `on_leave` | `u32` | O número do callback passado a `on_call` no escopo global com os dados capturados originalmente. O callback não tem acesso à região. |
+| `captures` | `bytes` | Os dados de que a tarefa precisa ao rodar, codificados pelo plugin. |
+
+Resultado: [`handle:task`](README.md#handles). A tarefa.

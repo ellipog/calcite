@@ -4120,4 +4120,12 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
     return t->live_environment_at(t->host, ctx, world, x, y, z, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 510u || (size_t)t->struct_size < offsetof(CalciteHostV1, task_schedule_owned) + sizeof(t->task_schedule_owned) || t->task_schedule_owned == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->task_schedule_owned(t->host, ctx, owner, key, delay, period, callback, on_leave, captures_ptr, captures_len, out);
+}
+
 #endif

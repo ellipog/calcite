@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Wynik: `u32`. Liczba anulowanych zadań.
+
+## task_schedule_owned
+
+Planuje zadanie jednorazowe lub cykliczne dla gracza, bytu lub chunka. Uchwyt regionalny jest tymczasowy do chwili zatwierdzenia na barierze. Gdy właściciel zniknie w trakcie oczekiwania, zadanie zachowuje uchwyt, a serwer planuje jedno globalne wywołanie `on_leave` na następny tick zadań. Obowiązują zwykłe zasady dotyczące limitu czasu i anulowania. Właściciel globalny powoduje błąd `bad_argument`. Jeśli tymczasowy byt w ogóle się nie pojawi, po 600 tickach jest uznawany za utracony.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | Typ właściciela, za którym podąża zadanie. |
+| `key` | `u64` | Uchwyt właściciela. Jeśli wskażesz byt gracza, zadanie podąża za graczem. |
+| `delay` | `u32` | Liczba ticków do pierwszego wykonania. |
+| `period` | `u32` | Liczba ticków między wykonaniami lub 0, aby wykonać zadanie tylko raz. |
+| `callback` | `u32` | Numer funkcji zwrotnej przekazywany do `on_call` wtyczki. |
+| `on_leave` | `u32` | Numer funkcji zwrotnej przekazywany do `on_call` w kontekście globalnym wraz z pierwotnymi danymi. Funkcja nie ma dostępu do regionu. |
+| `captures` | `bytes` | Zakodowane przez wtyczkę dane potrzebne do wykonania zadania. |
+
+Wynik: [`handle:task`](README.md#handles). Zadanie.

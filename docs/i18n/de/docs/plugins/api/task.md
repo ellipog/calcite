@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Ergebnis: `u32`. Die Anzahl abgebrochener Aufgaben.
+
+## task_schedule_owned
+
+Plant eine einmalige oder wiederkehrende Aufgabe für einen Spieler, eine Entität oder einen Chunk. Ein regionales Handle ist bis zur Barriere vorläufig. Verschwindet der Besitzer bei ausstehender Aufgabe, ist unter demselben Handle ein einmaliger globaler Aufruf von `on_leave` für den nächsten Aufgabentick vorgesehen. Es gelten die üblichen Regeln für Zeitbudget und Abbruch. Ein globaler Besitzer führt zu `bad_argument`. Erscheint eine vorläufige Entität nie, gilt sie nach 600 Ticks als verschwunden.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | Das Ziel, dem die Aufgabe folgt. |
+| `key` | `u64` | Das Handle des Besitzers. Bei Angabe der Entität eines Spielers folgt die Aufgabe dem Spieler. |
+| `delay` | `u32` | Ticks bis zur ersten Ausführung. |
+| `period` | `u32` | Ticks zwischen Ausführungen oder 0 für eine einmalige Ausführung. |
+| `callback` | `u32` | Die Callback-Nummer, die `on_call` des Plugins erhält. |
+| `on_leave` | `u32` | Die Callback-Nummer, die `on_call` im globalen Kontext zusammen mit den ursprünglich übergebenen Daten erhält. Der Callback hat keinen Regionszugriff. |
+| `captures` | `bytes` | Die vom Plugin kodierten Daten, die die Aufgabe zur Ausführung benötigt. |
+
+Ergebnis: [`handle:task`](README.md#handles). Die Aufgabe.

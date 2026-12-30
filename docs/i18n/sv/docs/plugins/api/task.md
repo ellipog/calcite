@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: `u32`. Antalet avbrutna uppgifter.
+
+## task_schedule_owned
+
+Schemalägger en engångsuppgift eller en återkommande uppgift för en spelare, en entitet eller en chunk. Ett regionalt handtag är preliminärt fram till barriären. Om ägaren försvinner medan uppgiften väntar behåller den handtaget och ska köra `on_leave` en gång globalt vid nästa uppgiftstick. Vanliga regler för tidsbudget och avbrott gäller. En global ägare ger `bad_argument`. En preliminär entitet som aldrig dyker upp räknas som försvunnen efter 600 tickar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | Vad den följer. |
+| `key` | `u64` | Ägarens handtag. Om du anger en spelares entitet följer uppgiften spelaren. |
+| `delay` | `u32` | Tickar innan den körs första gången. |
+| `period` | `u32` | Tickar mellan körningar, eller 0 för att köra en gång. |
+| `callback` | `u32` | Återanropets nummer som pluginens `on_call` får. |
+| `on_leave` | `u32` | Återanropsnumret som skickas till `on_call` i globalt omfång tillsammans med de ursprungliga bytena. Återanropet har inte tillgång till regionen. |
+| `captures` | `bytes` | Det som uppgiften behöver när den körs, kodat av pluginen. |
+
+Resultat: [`handle:task`](README.md#handles). Uppgiften.

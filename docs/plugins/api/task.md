@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Result: `u32`. How many tasks were canceled.
+
+## task_schedule_owned
+
+Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is provisional until the barrier. If the owner leaves while the task is pending, the task keeps its handle and is due to run `on_leave` once globally on the next task tick. The usual budget and cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never appears counts as gone after 600 ticks.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | What it follows. |
+| `key` | `u64` | The owner's handle. A player's entity follows the player. |
+| `delay` | `u32` | Ticks before it first runs. |
+| `period` | `u32` | Ticks between runs, or 0 to run once. |
+| `callback` | `u32` | The callback number the plugin's `on_call` gets. |
+| `on_leave` | `u32` | The callback number passed to `on_call` with the original captures. The callback runs globally without region access. |
+| `captures` | `bytes` | What the task needs when it runs, encoded by the plugin. |
+
+Result: [`handle:task`](README.md#handles). The task.

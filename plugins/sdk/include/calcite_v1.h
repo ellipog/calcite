@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 135u
-#define CALCITE_V1_ABI_VERSION 0x10087u
-#define CALCITE_V1_FN_COUNT 510u
+#define CALCITE_V1_ABI_MINOR 136u
+#define CALCITE_V1_ABI_VERSION 0x10088u
+#define CALCITE_V1_FN_COUNT 511u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2594,6 +2594,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_game_features)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_environment)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_environment_at)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*task_schedule_owned)(void* host, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5131,6 +5132,13 @@ CALCITE_V1_IMPORT("live_environment") int32_t calcite_v1_live_environment(uint64
  * call never loads one. (ID 509)
  */
 CALCITE_V1_IMPORT("live_environment_at") int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is
+ * provisional until the barrier. If the owner leaves while the task is pending, the task keeps its
+ * handle and is due to run `on_leave` once globally on the next task tick. The usual budget and
+ * cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never
+ * appears counts as gone after 600 ticks. (ID 510)
+ */
+CALCITE_V1_IMPORT("task_schedule_owned") int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

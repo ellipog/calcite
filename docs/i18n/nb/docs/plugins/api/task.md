@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: `u32`. Antall avbrutte oppgaver.
+
+## task_schedule_owned
+
+Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en entitet eller en chunk. Et regionalt handle er foreløpig fram til barrieren. Hvis eieren forsvinner mens oppgaven venter, beholder den handlet og skal kjøre `on_leave` én gang globalt i neste oppgavetick. De vanlige reglene for tidsbudsjett og avbrudd gjelder. En global eier gir `bad_argument`. En foreløpig entitet som aldri dukker opp, regnes som borte etter 600 tick.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | Hva oppgaven følger. |
+| `key` | `u64` | Eierens handle. Angir du en spillers entitet, følger oppgaven spilleren. |
+| `delay` | `u32` | Antall tick før første kjøring. |
+| `period` | `u32` | Antall tick mellom kjøringer, eller 0 for å kjøre én gang. |
+| `callback` | `u32` | Callbacknummeret som pluginens `on_call` får. |
+| `on_leave` | `u32` | Funksjonsnummeret som sendes til `on_call` i globalt omfang sammen med de opprinnelige bytene. Funksjonen har ikke tilgang til regionen. |
+| `captures` | `bytes` | Det oppgaven trenger når den kjører, kodet av pluginen. |
+
+Resultat: [`handle:task`](README.md#handles). Oppgaven.
