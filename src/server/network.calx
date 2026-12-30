@@ -7126,6 +7126,7 @@ struct TrackSeeState {
     p_hot: List<SeePlayerHot> = List<SeePlayerHot>()
     ents_valid: bool = false
     ents_seen_gen: u64 = 0
+    p_seen_gen: u64 = 0
     tracked_order_gen: u64 = 0
     tracked_order: WatchPosMap = WatchPosMap {}
 }
@@ -7791,15 +7792,19 @@ impl WatchPosMap {
                     return some(usize(v))
                 }
             }
+            if not self.spill.is_empty() {
+                if let old = self.spill.remove(id) {
+                    self.count -= 1usize
+                    return some(old)
+                }
+            }
+            return none
+        }
+        if not self.spill.is_empty() {
             if let old = self.spill.remove(id) {
                 self.count -= 1usize
                 return some(old)
             }
-            return none
-        }
-        if let old = self.spill.remove(id) {
-            self.count -= 1usize
-            return some(old)
         }
         return none
     }
@@ -7931,6 +7936,7 @@ struct SeeCache {
     scratch_dwv: List<i32> = List<i32>()
     scratch_chunks: List<i64> = List<i64>()
     scratch_hot_flags: List<u8> = List<u8>()
+    scratch_keys: List<usize> = List<usize>()
 }
 
 impl SeeCache {
@@ -12737,6 +12743,8 @@ pub struct Network {
     // ticks to the next, how many there have been, and elapsed-tick progress tracking (CAL-1761).
     journal_every: i32 = 0
     seen_gen: u64 = 0
+    dim_e_seen_gen: List<u64> = []
+    dim_p_seen_gen: List<u64> = []
     deterministic_saves: bool = false
     journal_in: i32 = 0
     journal_batches: u64 = 0
@@ -92923,8 +92931,10 @@ impl Network {
                 continue
             }
             let bar = es.trackers[other].bar
+            let other_is_player = es.trackers[other].is_player
             es.trackers[other].remove_viewer(id, true)
             self.seen_gen += 1
+            self.bump_tracker_seen_gen(d, other_is_player)
             out.push((other, bar))
         }
         let theirs = es.trackers.remove(id)
@@ -92933,6 +92943,30 @@ impl Network {
             self.send_to_viewers(tr, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
         }
         return out
+    }
+
+    @inline
+    fn e_seen_gen_of(self, d: usize) -> u64 {
+        return if d < self.dim_e_seen_gen.len() { self.dim_e_seen_gen[d] } else { 0u64 }
+    }
+
+    @inline
+    fn p_seen_gen_of(self, d: usize) -> u64 {
+        return if d < self.dim_p_seen_gen.len() { self.dim_p_seen_gen[d] } else { 0u64 }
+    }
+
+    fn bump_tracker_seen_gen(mut self, d: usize, is_player: bool) {
+        if is_player {
+            while self.dim_p_seen_gen.len() <= d {
+                self.dim_p_seen_gen.push(0u64)
+            }
+            self.dim_p_seen_gen[d] += 1u64
+        } else {
+            while self.dim_e_seen_gen.len() <= d {
+                self.dim_e_seen_gen.push(0u64)
+            }
+            self.dim_e_seen_gen[d] += 1u64
+        }
     }
 
     fn note_player_tracking(mut self, con: Connection) {
@@ -93134,7 +93168,8 @@ impl Network {
                         }
                         state_box.value.ents.truncate(used)
                         state_box.value.ents_valid = all_ok
-                        state_box.value.ents_seen_gen = self.seen_gen
+                        state_box.value.ents_seen_gen = self.e_seen_gen_of(d)
+                        state_box.value.p_seen_gen = self.p_seen_gen_of(d)
                         es.see_state = some(state_box)
                     } else {
                         if let sb = mut es.see_state { sb.value.ents_valid = false }
@@ -93323,7 +93358,7 @@ impl Network {
                 if not player {
                     var tr = es.trackers.remove(id) else continue
                     let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
-                    let gen_before = self.seen_gen
+                    let gen_before = self.e_seen_gen_of(d)
                     self.update_tracked_entity(d, mut es, id, mut tr, mut con)
                     if synced_vg {
                         tr.see_snap_vis_gen = tr.see_vis_gen
@@ -93336,7 +93371,7 @@ impl Network {
                             sb.value.ents[eidx].high_words = tr.high_words
                             sb.value.ents[eidx].fast_seen = tr.seen_slots.len() == tr.seen_by.len()
                             if sb.value.ents_seen_gen == gen_before {
-                                sb.value.ents_seen_gen = self.seen_gen
+                                sb.value.ents_seen_gen = self.e_seen_gen_of(d)
                             }
                         }
                     }
@@ -93344,7 +93379,7 @@ impl Network {
                 } else if id == con.player.entity_id {
                     var tr = es.trackers.remove(id) else continue
                     let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
-                    let gen_before = self.seen_gen
+                    let gen_before = self.p_seen_gen_of(d)
                     let riding = rides_in(es.list, con)
                     var pairing = PlayerPairing {}
                     for (_, slot) in self_sorted {
@@ -93369,8 +93404,8 @@ impl Network {
                             sb.value.p_hot[me_pslot].seen1 = tr.seen_bits1
                             sb.value.p_hot[me_pslot].fast_seen = tr.seen_slots.len() == tr.seen_by.len()
                         }
-                        if sb.value.ents_seen_gen == gen_before {
-                            sb.value.ents_seen_gen = self.seen_gen
+                        if sb.value.p_seen_gen == gen_before {
+                            sb.value.p_seen_gen = self.p_seen_gen_of(d)
                         }
                     }
                     es.trackers.insert(id, tr)
@@ -93378,7 +93413,7 @@ impl Network {
                     let slot = self.slot_of_entity(id) else continue
                     var tr = es.trackers.remove(id) else continue
                     let synced_vg = tr.see_snap_vis_gen == tr.see_vis_gen
-                    let gen_before = self.seen_gen
+                    let gen_before = self.p_seen_gen_of(d)
                     if let target_box = self.connections[slot].take() {
                         if let target = target_box.value {
                             self.live_note_seat(es, con, target.player.vehicle)
@@ -93396,8 +93431,8 @@ impl Network {
                             sb.value.p_hot[slot].seen1 = tr.seen_bits1
                             sb.value.p_hot[slot].fast_seen = tr.seen_slots.len() == tr.seen_by.len()
                         }
-                        if sb.value.ents_seen_gen == gen_before {
-                            sb.value.ents_seen_gen = self.seen_gen
+                        if sb.value.p_seen_gen == gen_before {
+                            sb.value.p_seen_gen = self.p_seen_gen_of(d)
                         }
                     }
                     es.trackers.insert(id, tr)
@@ -93562,11 +93597,11 @@ impl Network {
                                             cache_box.value.scratch_dwv.clear()
                                             if me_chunk_changed and me_tracked {
                                                 let old_me_pos = ChunkPos { x: i32.wrap(old_me_chunk), z: i32.wrap(old_me_chunk >> 32) }
-                                                for vslot in self.level_slots(d) {
+                                                for vslot in 0..self.connections.len() {
                                                     if vslot < self.player_hot.len() {
                                                         let vh = self.player_hot[vslot]
                                                         if vh.valid and self.connections[vslot] != none {
-                                                            if vh.entity_id == me_id {
+                                                            if not vh.in_world or vh.dim != d or vh.entity_id == me_id {
                                                                 continue
                                                             }
                                                             if not me_chunk_vis_dirty and vh.sender_all_sent {
@@ -93586,6 +93621,9 @@ impl Network {
                                                     }
                                                     let cx_cb_65214 = self.connections[vslot] else continue
                                                     let vc = cx_cb_65214.value else panic("empty conn")
+                                                    if not in_world(vc) or vc.player.dim != d {
+                                                        continue
+                                                    }
                                                     let vid = vc.player.entity_id
                                                     if vid != me_id {
                                                         if not me_chunk_vis_dirty {
@@ -93639,10 +93677,33 @@ impl Network {
                                             }
                                             if cache_box.value.dirty_seq < state_box.value.dirty_seq {
                                                 let dirty_count = state_box.value.dirty_seq - cache_box.value.dirty_seq
-                                                let use_stamps = dirty_count > 8 and not chunk_has_any and not me_chunk_changed
+                                                let use_stamps = dirty_count > 8
                                                 let gen = if use_stamps { stamps.value.begin() } else { 0u32 }
+                                                if use_stamps and (chunk_has_any or me_chunk_changed) {
+                                                    for ei in 0..cache_box.value.scratch_extra_e.len() {
+                                                        let eid = cache_box.value.scratch_extra_e[ei]
+                                                        if eid >= 0 and eid < 65536 {
+                                                            _ = SeeStamps.first(mut stamps.value.entities, eid, gen)
+                                                        }
+                                                    }
+                                                    for pi in 0..cache_box.value.scratch_extra_p.len() {
+                                                        let pid = cache_box.value.scratch_extra_p[pi]
+                                                        if pid >= 0 and pid < 65536 {
+                                                            _ = SeeStamps.first(mut stamps.value.players, pid, gen)
+                                                        }
+                                                    }
+                                                    for vi in 0..cache_box.value.scratch_extra_v.len() {
+                                                        let vid = cache_box.value.scratch_extra_v[vi]
+                                                        if vid >= 0 and vid < 65536 {
+                                                            _ = SeeStamps.first(mut stamps.value.viewers, vid, gen)
+                                                        }
+                                                    }
+                                                }
                                                 let me_p_range = f64(min(pct * 512 / 100, me_view_blocks))
                                                 let pad = promo_band + SEE_ANCHOR_R + 1.0
+                                                let we_non_empty = not cache_box.value.watch_entities_set.is_empty()
+                                                let wp_non_empty = not cache_box.value.watch_players_set.is_empty()
+                                                let wv_non_empty = not cache_box.value.watch_viewers_set.is_empty()
                                                 var seq = cache_box.value.dirty_seq + 1
                                                 while seq <= state_box.value.dirty_seq {
                                                     let entry = state_box.value.dirty_ring[usize.wrap(seq & SEE_DIRTY_MASK)]
@@ -93652,6 +93713,8 @@ impl Network {
                                                         continue
                                                     }
                                                     if not entry.is_player {
+                                                        var we_checked = false
+                                                        var in_we = false
                                                         if not entry.force {
                                                             let range = f64(min(pct * (entry.reach * 16) / 100, me_view_blocks))
                                                             let hi = range + pad
@@ -93660,15 +93723,27 @@ impl Network {
                                                             let odx = (me_x - entry.old_x).abs()
                                                             let odz = (me_z - entry.old_z).abs()
                                                             if (ndx > hi or ndz > hi) and (odx > hi or odz > hi) {
-                                                                if cache_box.value.watch_entities_set.is_empty() or not cache_box.value.watch_entities_set.contains(did) {
+                                                                if not we_non_empty {
+                                                                    continue
+                                                                }
+                                                                we_checked = true
+                                                                in_we = cache_box.value.watch_entities_set.contains(did)
+                                                                if not in_we {
                                                                     continue
                                                                 }
                                                             } else if entry.same_chunk {
                                                                 let lo = range - pad
                                                                 if lo > 0.0 {
                                                                     let lo2 = lo * lo
-                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 and (cache_box.value.watch_entities_set.is_empty() or not cache_box.value.watch_entities_set.contains(did)) {
-                                                                        continue
+                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 {
+                                                                        if not we_non_empty {
+                                                                            continue
+                                                                        }
+                                                                        we_checked = true
+                                                                        in_we = cache_box.value.watch_entities_set.contains(did)
+                                                                        if not in_we {
+                                                                            continue
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -93676,13 +93751,13 @@ impl Network {
                                                         if use_stamps and did >= 0 and did < 65536 {
                                                             if SeeStamps.first(mut stamps.value.entities, did, gen) {
                                                                 cache_box.value.scratch_extra_e.push(did)
-                                                                if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
+                                                                if need_watch_e and we_non_empty and (if we_checked { in_we } else { cache_box.value.watch_entities_set.contains(did) }) {
                                                                     cache_box.value.scratch_dwe.push(did)
                                                                 }
                                                             }
                                                         } else if not cache_box.value.scratch_extra_e.contains(did) {
                                                             cache_box.value.scratch_extra_e.push(did)
-                                                            if need_watch_e and cache_box.value.watch_entities_set.contains(did) {
+                                                            if need_watch_e and we_non_empty and (if we_checked { in_we } else { cache_box.value.watch_entities_set.contains(did) }) {
                                                                 cache_box.value.scratch_dwe.push(did)
                                                             }
                                                         }
@@ -93725,19 +93800,23 @@ impl Network {
                                                         if use_stamps and did >= 0 and did < 65536 {
                                                             if SeeStamps.first(mut stamps.value.viewers, did, gen) {
                                                                 cache_box.value.scratch_extra_v.push(did)
-                                                                if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                                if need_watch_v and wv_non_empty and cache_box.value.watch_viewers_set.contains(did) {
                                                                     cache_box.value.scratch_dwv.push(did)
                                                                 }
                                                             }
                                                         } else if not cache_box.value.scratch_extra_v.contains(did) {
                                                             cache_box.value.scratch_extra_v.push(did)
-                                                            if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                            if need_watch_v and wv_non_empty and cache_box.value.watch_viewers_set.contains(did) {
                                                                 cache_box.value.scratch_dwv.push(did)
                                                             }
                                                         }
                                                     } else {
                                                         var want_p = true
                                                         var want_v = not me_chunk_changed
+                                                        var wp_checked = false
+                                                        var in_wp = false
+                                                        var wv_checked = false
+                                                        var in_wv = false
                                                         if not entry.force {
                                                             let v_range = f64(min(pct * 512 / 100, entry.reach * 16))
                                                             let hi = me_p_range.max(v_range) + pad
@@ -93746,7 +93825,15 @@ impl Network {
                                                             let odx = (me_x - entry.old_x).abs()
                                                             let odz = (me_z - entry.old_z).abs()
                                                             if (ndx > hi or ndz > hi) and (odx > hi or odz > hi) {
-                                                                if (cache_box.value.watch_players_set.is_empty() or not cache_box.value.watch_players_set.contains(did)) and (cache_box.value.watch_viewers_set.is_empty() or not cache_box.value.watch_viewers_set.contains(did)) {
+                                                                if wp_non_empty {
+                                                                    wp_checked = true
+                                                                    in_wp = cache_box.value.watch_players_set.contains(did)
+                                                                }
+                                                                if not in_wp and wv_non_empty {
+                                                                    wv_checked = true
+                                                                    in_wv = cache_box.value.watch_viewers_set.contains(did)
+                                                                }
+                                                                if not in_wp and not in_wv {
                                                                     want_p = false
                                                                     want_v = false
                                                                 }
@@ -93754,9 +93841,19 @@ impl Network {
                                                                 let lo = me_p_range.min(v_range) - pad
                                                                 if lo > 0.0 {
                                                                     let lo2 = lo * lo
-                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 and (cache_box.value.watch_players_set.is_empty() or not cache_box.value.watch_players_set.contains(did)) and (cache_box.value.watch_viewers_set.is_empty() or not cache_box.value.watch_viewers_set.contains(did)) {
-                                                                        want_p = false
-                                                                        want_v = false
+                                                                    if ndx * ndx + ndz * ndz < lo2 and odx * odx + odz * odz < lo2 {
+                                                                        if wp_non_empty {
+                                                                            wp_checked = true
+                                                                            in_wp = cache_box.value.watch_players_set.contains(did)
+                                                                        }
+                                                                        if not in_wp and wv_non_empty {
+                                                                            wv_checked = true
+                                                                            in_wv = cache_box.value.watch_viewers_set.contains(did)
+                                                                        }
+                                                                        if not in_wp and not in_wv {
+                                                                            want_p = false
+                                                                            want_v = false
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -93795,13 +93892,13 @@ impl Network {
                                                             if use_stamps and did >= 0 and did < 65536 {
                                                                 if SeeStamps.first(mut stamps.value.players, did, gen) {
                                                                     cache_box.value.scratch_extra_p.push(did)
-                                                                    if need_watch_p and cache_box.value.watch_players_set.contains(did) {
+                                                                    if need_watch_p and wp_non_empty and (if wp_checked { in_wp } else { cache_box.value.watch_players_set.contains(did) }) {
                                                                         cache_box.value.scratch_dwp.push(did)
                                                                     }
                                                                 }
                                                             } else if not cache_box.value.scratch_extra_p.contains(did) {
                                                                 cache_box.value.scratch_extra_p.push(did)
-                                                                if need_watch_p and cache_box.value.watch_players_set.contains(did) {
+                                                                if need_watch_p and wp_non_empty and (if wp_checked { in_wp } else { cache_box.value.watch_players_set.contains(did) }) {
                                                                     cache_box.value.scratch_dwp.push(did)
                                                                 }
                                                             }
@@ -93810,13 +93907,13 @@ impl Network {
                                                             if use_stamps and did >= 0 and did < 65536 {
                                                                 if SeeStamps.first(mut stamps.value.viewers, did, gen) {
                                                                     cache_box.value.scratch_extra_v.push(did)
-                                                                    if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                                    if need_watch_v and wv_non_empty and (if wv_checked { in_wv } else { cache_box.value.watch_viewers_set.contains(did) }) {
                                                                         cache_box.value.scratch_dwv.push(did)
                                                                     }
                                                                 }
                                                             } else if not cache_box.value.scratch_extra_v.contains(did) {
                                                                 cache_box.value.scratch_extra_v.push(did)
-                                                                if need_watch_v and cache_box.value.watch_viewers_set.contains(did) {
+                                                                if need_watch_v and wv_non_empty and (if wv_checked { in_wv } else { cache_box.value.watch_viewers_set.contains(did) }) {
                                                                     cache_box.value.scratch_dwv.push(did)
                                                                 }
                                                             }
@@ -93825,6 +93922,8 @@ impl Network {
                                                 }
                                                 cache_box.value.dirty_seq = state_box.value.dirty_seq
                                             }
+                                            let e_seen_gen = self.e_seen_gen_of(d)
+                                            let p_seen_gen = self.p_seen_gen_of(d)
                                             let all_tracked_eq = es_ref.trackers.len() == es_ref.tracked.len()
                                             let high_word = Tracker.high_word(me_slot)
                                             let dense_slot = me_slot < 128usize or (high_word != 0u32 and all_tracked_eq and state_box.value.tracked_order_gen == es_ref.tracked_gen and state_box.value.snap_epoch == state_box.value.mut_epoch)
@@ -93853,7 +93952,7 @@ impl Network {
                                                         }
                                                     }
                                                 }
-                                                let ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and dense_slot
+                                                let ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == e_seen_gen and dense_slot
                                                 let ents_len = if ents_ok { state_box.value.ents.len() } else { 0usize }
                                                 let has_e_idx = cache_box.value.watch_e_idx.len() == cur_len
                                                 let me_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
@@ -94197,7 +94296,7 @@ impl Network {
                                                 }
                                             }
                                             if ok_cache and me_in_world and not cache_box.value.scratch_extra_e.is_empty() {
-                                                let extra_ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and dense_slot
+                                                let extra_ents_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == e_seen_gen and dense_slot
                                                 let extra_ents_len = if extra_ents_ok { state_box.value.ents.len() } else { 0usize }
                                                 let extra_map_len = if extra_ents_ok { state_box.value.ent_idx_by_id.len() } else { 0usize }
                                                 let extra_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
@@ -94513,7 +94612,13 @@ impl Network {
                                                     var p_urg_e = 1.0e30
                                                     for r_e in 0..old_ulen {
                                                         let wid = cache_box.value.watch_entities[r_e]
-                                                        if es_ref.tracked.contains(wid) {
+                                                        let alive_e = if extra_ents_ok and keep_idx {
+                                                            let eidx = cache_box.value.watch_e_idx[r_e]
+                                                            (eidx < extra_ents_len and state_box.value.ents[eidx].id == wid) or es_ref.tracked.contains(wid)
+                                                        } else {
+                                                            es_ref.tracked.contains(wid)
+                                                        }
+                                                        if alive_e {
                                                             let di = cache_box.value.watch_e_due[r_e]
                                                             if di < p_urg_e {
                                                                 p_urg_e = di
@@ -94535,7 +94640,13 @@ impl Network {
                                                     var p_hot_e = 1.0e30
                                                     for r_e in old_ulen..old_hlen {
                                                         let wid = cache_box.value.watch_entities[r_e]
-                                                        if es_ref.tracked.contains(wid) {
+                                                        let alive_e = if extra_ents_ok and keep_idx {
+                                                            let eidx = cache_box.value.watch_e_idx[r_e]
+                                                            (eidx < extra_ents_len and state_box.value.ents[eidx].id == wid) or es_ref.tracked.contains(wid)
+                                                        } else {
+                                                            es_ref.tracked.contains(wid)
+                                                        }
+                                                        if alive_e {
                                                             let di = cache_box.value.watch_e_due[r_e]
                                                             if di < p_hot_e {
                                                                 p_hot_e = di
@@ -94557,7 +94668,13 @@ impl Network {
                                                     var p_cold_e = 1.0e30
                                                     for r_e in old_hlen..cur_len {
                                                         let wid = cache_box.value.watch_entities[r_e]
-                                                        if es_ref.tracked.contains(wid) {
+                                                        let alive_e = if extra_ents_ok and keep_idx {
+                                                            let eidx = cache_box.value.watch_e_idx[r_e]
+                                                            (eidx < extra_ents_len and state_box.value.ents[eidx].id == wid) or es_ref.tracked.contains(wid)
+                                                        } else {
+                                                            es_ref.tracked.contains(wid)
+                                                        }
+                                                        if alive_e {
                                                             let di = cache_box.value.watch_e_due[r_e]
                                                             if di < p_cold_e {
                                                                 p_cold_e = di
@@ -94614,7 +94731,7 @@ impl Network {
                                                 }
                                                 var new_urg_due = 1.0e30
                                                 var w_p: usize = 0
-                                                let p_hot_ok = state_box.value.ents_valid and state_box.value.ents_seen_gen == self.seen_gen and me_slot < 128usize
+                                                let p_hot_ok = state_box.value.ents_valid and state_box.value.p_seen_gen == p_seen_gen and me_slot < 128usize
                                                 let p_hot_len = if p_hot_ok { state_box.value.p_hot.len() } else { 0usize }
                                                 let p_me_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
                                                 let p_me_bit1 = if me_slot >= 64usize and me_slot < 128usize { 1u64 << (me_slot - 64usize) } else { 0u64 }
@@ -94894,19 +95011,45 @@ impl Network {
                                                 }
                                             }
                                             if ok_cache and me_in_world and not cache_box.value.scratch_extra_p.is_empty() {
+                                                let xp_hot_ok = state_box.value.ents_valid and state_box.value.p_seen_gen == p_seen_gen and me_slot < 128usize
+                                                let xp_hot_len = if xp_hot_ok { state_box.value.p_hot.len() } else { 0usize }
+                                                let xp_me_bit0 = if me_slot < 64usize { 1u64 << me_slot } else { 0u64 }
+                                                let xp_me_bit1 = if me_slot >= 64usize and me_slot < 128usize { 1u64 << (me_slot - 64usize) } else { 0u64 }
                                                 for pi in 0..cache_box.value.scratch_extra_p.len() {
                                                     let id = cache_box.value.scratch_extra_p[pi]
-                                                    if not all_tracked_eq and not es_ref.tracked.contains(id) {
-                                                        continue
+                                                    var slot: usize = 0usize
+                                                    var p_reach_blocks = 0
+                                                    var seen_now = false
+                                                    var hit_p_hot = false
+                                                    if xp_hot_ok {
+                                                        if let s = self.slot_of_entity(id) {
+                                                            if s < xp_hot_len {
+                                                                let ph = state_box.value.p_hot[s]
+                                                                if ph.id == id and ph.fast_seen {
+                                                                    hit_p_hot = true
+                                                                    slot = s
+                                                                    p_reach_blocks = ph.reach_blocks
+                                                                    seen_now = if me_slot < 64usize { (ph.seen0 & xp_me_bit0) != 0u64 } else { (ph.seen1 & xp_me_bit1) != 0u64 }
+                                                                }
+                                                            }
+                                                        }
                                                     }
-                                                    let tr_ref = es_ref.trackers.find(id) else {
-                                                        if all_tracked_eq {
+                                                    if not hit_p_hot {
+                                                        if not all_tracked_eq and not es_ref.tracked.contains(id) {
                                                             continue
                                                         }
-                                                        ok_cache = false
-                                                        break
+                                                        let tr_ref = es_ref.trackers.find(id) else {
+                                                            if all_tracked_eq {
+                                                                continue
+                                                            }
+                                                            ok_cache = false
+                                                            break
+                                                        }
+                                                        let s = self.slot_of_entity(id) else continue
+                                                        slot = s
+                                                        p_reach_blocks = tr_ref.reach() * 16
+                                                        seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     }
-                                                    let slot = self.slot_of_entity(id) else continue
                                                     var tx = 0.0
                                                     var tz = 0.0
                                                     var t_spec = false
@@ -94933,7 +95076,7 @@ impl Network {
                                                     let shown = if me_spec { t_cam_none } else { not t_spec }
                                                     var vis = false
                                                     if shown {
-                                                        let range = f64(min(pct * (tr_ref.reach() * 16) / 100, me_view_blocks))
+                                                        let range = f64(min(pct * p_reach_blocks / 100, me_view_blocks))
                                                         let dx = me_x - tx
                                                         let dz = me_z - tz
                                                         let d2 = dx * dx + dz * dz
@@ -94967,7 +95110,6 @@ impl Network {
                                                             }
                                                         }
                                                     }
-                                                    let seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                                                     if vis != seen_now {
                                                         cache_changed.push((id, true))
                                                     }
@@ -94980,21 +95122,19 @@ impl Network {
                                                     for r_p in 0..old_hlen {
                                                         let wid = cache_box.value.watch_players[r_p]
                                                         var keep_p = false
-                                                        if es_ref.tracked.contains(wid) {
-                                                            if let slot = self.slot_of_entity(wid) {
-                                                                if self.connections[slot] != none {
-                                                                    let di = cache_box.value.watch_p_due[r_p]
-                                                                    if di < p_hot_p {
-                                                                        p_hot_p = di
-                                                                    }
-                                                                    if w_p != r_p {
-                                                                        cache_box.value.watch_players[w_p] = wid
-                                                                        cache_box.value.watch_players_set.insert(wid, w_p)
-                                                                        cache_box.value.watch_p_due[w_p] = di
-                                                                    }
-                                                                    w_p += 1
-                                                                    keep_p = true
+                                                        if let slot = self.slot_of_entity(wid) {
+                                                            if self.connections[slot] != none and ((xp_hot_ok and slot < xp_hot_len and state_box.value.p_hot[slot].id == wid) or es_ref.tracked.contains(wid)) {
+                                                                let di = cache_box.value.watch_p_due[r_p]
+                                                                if di < p_hot_p {
+                                                                    p_hot_p = di
                                                                 }
+                                                                if w_p != r_p {
+                                                                    cache_box.value.watch_players[w_p] = wid
+                                                                    cache_box.value.watch_players_set.insert(wid, w_p)
+                                                                    cache_box.value.watch_p_due[w_p] = di
+                                                                }
+                                                                w_p += 1
+                                                                keep_p = true
                                                             }
                                                         }
                                                         if not keep_p {
@@ -95006,21 +95146,19 @@ impl Network {
                                                     for r_p in old_hlen..cur_len {
                                                         let wid = cache_box.value.watch_players[r_p]
                                                         var keep_p = false
-                                                        if es_ref.tracked.contains(wid) {
-                                                            if let slot = self.slot_of_entity(wid) {
-                                                                if self.connections[slot] != none {
-                                                                    let di = cache_box.value.watch_p_due[r_p]
-                                                                    if di < p_cold_p {
-                                                                        p_cold_p = di
-                                                                    }
-                                                                    if w_p != r_p {
-                                                                        cache_box.value.watch_players[w_p] = wid
-                                                                        cache_box.value.watch_players_set.insert(wid, w_p)
-                                                                        cache_box.value.watch_p_due[w_p] = di
-                                                                    }
-                                                                    w_p += 1
-                                                                    keep_p = true
+                                                        if let slot = self.slot_of_entity(wid) {
+                                                            if self.connections[slot] != none and ((xp_hot_ok and slot < xp_hot_len and state_box.value.p_hot[slot].id == wid) or es_ref.tracked.contains(wid)) {
+                                                                let di = cache_box.value.watch_p_due[r_p]
+                                                                if di < p_cold_p {
+                                                                    p_cold_p = di
                                                                 }
+                                                                if w_p != r_p {
+                                                                    cache_box.value.watch_players[w_p] = wid
+                                                                    cache_box.value.watch_players_set.insert(wid, w_p)
+                                                                    cache_box.value.watch_p_due[w_p] = di
+                                                                }
+                                                                w_p += 1
+                                                                keep_p = true
                                                             }
                                                         }
                                                         if not keep_p {
@@ -95434,21 +95572,33 @@ impl Network {
                                                                 let vid = cache_box.value.watch_viewers[r_v]
                                                                 var keep_v = false
                                                                 if let slot = self.slot_of_entity(vid) {
-                                                                    if let cx_cb_65945 = self.connections[slot] {
-                                                                        let viewer_ref = cx_cb_65945.value else panic("empty conn")
-                                                                        if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
-                                                                            let di = cache_box.value.watch_v_due[r_v]
-                                                                            if di < p_hot_v {
-                                                                                p_hot_v = di
-                                                                            }
-                                                                            if w_v != r_v {
-                                                                                cache_box.value.watch_viewers[w_v] = vid
-                                                                                cache_box.value.watch_viewers_set.insert(vid, w_v)
-                                                                                cache_box.value.watch_v_due[w_v] = di
-                                                                            }
-                                                                            w_v += 1
-                                                                            keep_v = true
+                                                                    var alive_v = false
+                                                                    var checked_hot = false
+                                                                    if slot < self.player_hot.len() {
+                                                                        let vh = self.player_hot[slot]
+                                                                        if vh.valid and self.connections[slot] != none {
+                                                                            checked_hot = true
+                                                                            alive_v = vh.phase_play and not vh.gone and vh.dim == d and vh.entity_id != me_id and vh.in_world
                                                                         }
+                                                                    }
+                                                                    if not checked_hot {
+                                                                        if let cx_cb_65945 = self.connections[slot] {
+                                                                            let viewer_ref = cx_cb_65945.value else panic("empty conn")
+                                                                            alive_v = viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref)
+                                                                        }
+                                                                    }
+                                                                    if alive_v {
+                                                                        let di = cache_box.value.watch_v_due[r_v]
+                                                                        if di < p_hot_v {
+                                                                            p_hot_v = di
+                                                                        }
+                                                                        if w_v != r_v {
+                                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                                            cache_box.value.watch_viewers_set.insert(vid, w_v)
+                                                                            cache_box.value.watch_v_due[w_v] = di
+                                                                        }
+                                                                        w_v += 1
+                                                                        keep_v = true
                                                                     }
                                                                 }
                                                                 if not keep_v {
@@ -95461,21 +95611,33 @@ impl Network {
                                                                 let vid = cache_box.value.watch_viewers[r_v]
                                                                 var keep_v = false
                                                                 if let slot = self.slot_of_entity(vid) {
-                                                                    if let cx_cb_65945 = self.connections[slot] {
-                                                                        let viewer_ref = cx_cb_65945.value else panic("empty conn")
-                                                                        if viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref) {
-                                                                            let di = cache_box.value.watch_v_due[r_v]
-                                                                            if di < p_cold_v {
-                                                                                p_cold_v = di
-                                                                            }
-                                                                            if w_v != r_v {
-                                                                                cache_box.value.watch_viewers[w_v] = vid
-                                                                                cache_box.value.watch_viewers_set.insert(vid, w_v)
-                                                                                cache_box.value.watch_v_due[w_v] = di
-                                                                            }
-                                                                            w_v += 1
-                                                                            keep_v = true
+                                                                    var alive_v = false
+                                                                    var checked_hot = false
+                                                                    if slot < self.player_hot.len() {
+                                                                        let vh = self.player_hot[slot]
+                                                                        if vh.valid and self.connections[slot] != none {
+                                                                            checked_hot = true
+                                                                            alive_v = vh.phase_play and not vh.gone and vh.dim == d and vh.entity_id != me_id and vh.in_world
                                                                         }
+                                                                    }
+                                                                    if not checked_hot {
+                                                                        if let cx_cb_65945 = self.connections[slot] {
+                                                                            let viewer_ref = cx_cb_65945.value else panic("empty conn")
+                                                                            alive_v = viewer_ref.phase == Phase.Play and not viewer_ref.gone and viewer_ref.player.dim == d and viewer_ref.player.entity_id != me_id and in_world(viewer_ref)
+                                                                        }
+                                                                    }
+                                                                    if alive_v {
+                                                                        let di = cache_box.value.watch_v_due[r_v]
+                                                                        if di < p_cold_v {
+                                                                            p_cold_v = di
+                                                                        }
+                                                                        if w_v != r_v {
+                                                                            cache_box.value.watch_viewers[w_v] = vid
+                                                                            cache_box.value.watch_viewers_set.insert(vid, w_v)
+                                                                            cache_box.value.watch_v_due[w_v] = di
+                                                                        }
+                                                                        w_v += 1
+                                                                        keep_v = true
                                                                     }
                                                                 }
                                                                 if not keep_v {
@@ -95507,11 +95669,11 @@ impl Network {
                                                     let want = cache_changed.len()
                                                     var fast_sorted = false
                                                     if state_box.value.tracked_order_gen == es_ref.tracked_gen {
-                                                        var keys = List<usize>()
+                                                        cache_box.value.scratch_keys.clear()
                                                         var all_found = true
                                                         for ci in 0..want {
                                                             if let ord = state_box.value.tracked_order.get(cache_changed[ci].0) {
-                                                                keys.push(ord)
+                                                                cache_box.value.scratch_keys.push(ord)
                                                             } else {
                                                                 all_found = false
                                                                 break
@@ -95520,15 +95682,15 @@ impl Network {
                                                         if all_found {
                                                             for ci in 1..want {
                                                                 let item = cache_changed[ci]
-                                                                let k = keys[ci]
+                                                                let k = cache_box.value.scratch_keys[ci]
                                                                 var j = ci
-                                                                while j > 0 and keys[j - 1] > k {
+                                                                while j > 0 and cache_box.value.scratch_keys[j - 1] > k {
                                                                     cache_changed[j] = cache_changed[j - 1]
-                                                                    keys[j] = keys[j - 1]
+                                                                    cache_box.value.scratch_keys[j] = cache_box.value.scratch_keys[j - 1]
                                                                     j -= 1
                                                                 }
                                                                 cache_changed[j] = item
-                                                                keys[j] = k
+                                                                cache_box.value.scratch_keys[j] = k
                                                             }
                                                             fast_sorted = true
                                                         }
@@ -95636,7 +95798,9 @@ impl Network {
                     var ok_fast = true
                     let me_all_sent = con.player.sender.all_sent()
                     let (me_scx, me_scz, me_sview) = con.player.sender.placed()
-                    let flat_build = build_cache and synced_riders and me_in_world and me_slot < 128usize and es_ref.tracked.len() == es_ref.trackers.len() and es_ref.see_state!.value.ents_valid and es_ref.see_state!.value.ents_seen_gen == self.seen_gen
+                    let fb_e_seen_gen = self.e_seen_gen_of(d)
+                    let fb_p_seen_gen = self.p_seen_gen_of(d)
+                    let flat_build = build_cache and synced_riders and me_in_world and me_slot < 128usize and es_ref.tracked.len() == es_ref.trackers.len() and es_ref.see_state!.value.ents_valid and es_ref.see_state!.value.ents_seen_gen == fb_e_seen_gen
                     if flat_build {
                         let ents_len = es_ref.see_state!.value.ents.len()
                         let bit_lo = if me_slot < 64usize { 1u64 << u64(me_slot) } else { 0u64 }
@@ -95684,75 +95848,93 @@ impl Network {
                                 }
                             }
                         }
-                        if let me_tr = es_ref.trackers.find(me_id) {
-                            let base_r = pct * (me_tr.reach() * 16) / 100
-                            let use_me_slots = me_tr.seen_slots.len() == me_tr.seen_by.len()
-                            var any_self = false
-                            for slot in 0..self.connections.len() {
-                                var v_ok = false
-                                var vx = 0.0
-                                var vz = 0.0
-                                var v_view = 0
-                                var v_spec = false
-                                var v_entered = 0u64
-                                var v_eid = 0
-                                var v_all_sent = false
-                                var v_scx = 0
-                                var v_scz = 0
-                                var v_sview = 0
-                                if slot < self.player_hot.len() {
-                                    let vh = self.player_hot[slot]
-                                    if vh.valid and self.connections[slot] != none {
-                                        if not vh.phase_play or vh.gone or vh.dim != d or vh.entity_id == me_id or not vh.in_world {
-                                            continue
-                                        }
-                                        vx = vh.x
-                                        vz = vh.z
-                                        v_view = vh.view
-                                        v_spec = vh.spec
-                                        v_entered = vh.entered
-                                        v_eid = vh.entity_id
-                                        v_all_sent = vh.sender_all_sent
-                                        v_scx = vh.sender_cx
-                                        v_scz = vh.sender_cz
-                                        v_sview = vh.sender_view
-                                        v_ok = true
-                                    }
-                                }
-                                if not v_ok {
-                                    let cx_cb_fb = self.connections[slot] else continue
-                                    let viewer_ref = cx_cb_fb.value else panic("empty conn")
-                                    if viewer_ref.phase != Phase.Play or viewer_ref.gone or viewer_ref.player.dim != d or viewer_ref.player.entity_id == me_id or not in_world(viewer_ref) {
+                        var has_me_tr = false
+                        var base_r = 0
+                        var use_me_slots = false
+                        var me_seen0 = 0u64
+                        var me_seen1 = 0u64
+                        if let mt = es_ref.trackers.find(me_id) {
+                            has_me_tr = true
+                            base_r = pct * (mt.reach() * 16) / 100
+                            use_me_slots = mt.seen_slots.len() == mt.seen_by.len()
+                            me_seen0 = mt.seen_bits0
+                            me_seen1 = mt.seen_bits1
+                        }
+                        var any_self = false
+                        let fb_p_hot_ok = es_ref.see_state!.value.p_seen_gen == fb_p_seen_gen
+                        let fb_p_hot_len = if fb_p_hot_ok { es_ref.see_state!.value.p_hot.len() } else { 0usize }
+                        for slot in 0..self.connections.len() {
+                            var p_ok = false
+                            var pid = 0
+                            var px = 0.0
+                            var pz = 0.0
+                            var p_spec = false
+                            var p_cam_none = true
+                            var p_viewer_ok = false
+                            var p_view = 0
+                            var p_entered = 0u64
+                            var p_all_sent = false
+                            var p_scx = 0
+                            var p_scz = 0
+                            var p_sview = 0
+                            if slot < self.player_hot.len() {
+                                let ph = self.player_hot[slot]
+                                if ph.valid and self.connections[slot] != none {
+                                    if ph.dim != d or ph.entity_id == me_id {
                                         continue
                                     }
-                                    vx = viewer_ref.player.x
-                                    vz = viewer_ref.player.z
-                                    v_view = viewer_ref.player.view
-                                    v_spec = viewer_ref.player.mode == GameType.Spectator
-                                    v_entered = viewer_ref.player.entered
-                                    v_eid = viewer_ref.player.entity_id
+                                    pid = ph.entity_id
+                                    px = ph.x
+                                    pz = ph.z
+                                    p_spec = ph.spec
+                                    p_cam_none = ph.cam_none
+                                    p_viewer_ok = ph.phase_play and not ph.gone and ph.in_world
+                                    p_view = ph.view
+                                    p_entered = ph.entered
+                                    p_all_sent = ph.sender_all_sent
+                                    p_scx = ph.sender_cx
+                                    p_scz = ph.sender_cz
+                                    p_sview = ph.sender_view
+                                    p_ok = true
                                 }
-                                let shown = if v_spec { me_cam_none } else { not me_spec }
-                                var vis = false
-                                if shown and me_acc {
-                                    let r = f64(min(base_r, v_view * 16))
-                                    let dx = vx - me_x
-                                    let dz = vz - me_z
-                                    let d2 = dx * dx + dz * dz
+                            }
+                            if not p_ok {
+                                let cx_cb_fb = self.connections[slot] else continue
+                                let other_ref = cx_cb_fb.value else panic("empty conn")
+                                if other_ref.player.dim != d or other_ref.player.entity_id == me_id {
+                                    continue
+                                }
+                                pid = other_ref.player.entity_id
+                                px = other_ref.player.x
+                                pz = other_ref.player.z
+                                p_spec = other_ref.player.mode == GameType.Spectator
+                                p_cam_none = other_ref.player.camera == none
+                                p_viewer_ok = other_ref.phase == Phase.Play and not other_ref.gone and in_world(other_ref)
+                                p_view = other_ref.player.view
+                                p_entered = other_ref.player.entered
+                            }
+                            let dx = me_x - px
+                            let dz = me_z - pz
+                            let d2 = dx * dx + dz * dz
+                            if has_me_tr and p_viewer_ok {
+                                let shown_v = if p_spec { me_cam_none } else { not me_spec }
+                                var vis_v = false
+                                if shown_v and me_acc {
+                                    let r = f64(min(base_r, p_view * 16))
                                     if d2 <= r * r {
-                                        if v_all_sent {
-                                            vis = in_view(ChunkPos { x: v_scx, z: v_scz }, v_sview, me_chunk.x, me_chunk.z)
+                                        if p_all_sent {
+                                            vis_v = in_view(ChunkPos { x: p_scx, z: p_scz }, p_sview, me_chunk.x, me_chunk.z)
                                         } else if let cx_cb_v = self.connections[slot] {
                                             let viewer_ref = cx_cb_v.value else panic("empty conn")
-                                            vis = self.chunk_tracked(viewer_ref, me_chunk)
+                                            vis_v = self.chunk_tracked(viewer_ref, me_chunk)
                                         }
                                     }
                                     let lo = if r > SEE_BAND { r - SEE_BAND } else { 0.0 }
                                     let hi = r + SEE_BAND
                                     if d2 >= lo * lo and d2 <= hi * hi {
                                         if let cb = mut build_box {
-                                            cb.value.watch_viewers_set.insert(v_eid, cb.value.watch_viewers.len())
-                                            cb.value.watch_viewers.push(v_eid)
+                                            cb.value.watch_viewers_set.insert(pid, cb.value.watch_viewers.len())
+                                            cb.value.watch_viewers.push(pid)
                                             let m = (d2.sqrt() - r).abs()
                                             cb.value.watch_v_due.push(build_p_drift0 + m)
                                             if m < v_inner {
@@ -95761,75 +95943,42 @@ impl Network {
                                         }
                                     }
                                 }
-                                let seen_v = if use_me_slots { me_tr.sees_slot(slot) } else { me_tr.seen_set.contains(v_eid) }
-                                if vis != seen_v {
-                                    changed_self.push((v_entered, slot))
+                                let seen_v = if use_me_slots and slot < 64usize {
+                                    (me_seen0 & (1u64 << u64(slot))) != 0u64
+                                } else if use_me_slots and slot < 128usize {
+                                    (me_seen1 & (1u64 << u64(slot - 64usize))) != 0u64
+                                } else if let mt = es_ref.trackers.find(me_id) {
+                                    if use_me_slots { mt.sees_slot(slot) } else { mt.seen_set.contains(pid) }
+                                } else {
+                                    false
+                                }
+                                if vis_v != seen_v {
+                                    changed_self.push((p_entered, slot))
                                     any_self = true
                                 }
-                            }
-                            if any_self {
-                                changed.push((me_id, true))
-                            }
-                        }
-                        let fb_p_hot_len = es_ref.see_state!.value.p_hot.len()
-                        for slot in 0..self.connections.len() {
-                            var t_ok = false
-                            var tid = 0
-                            var tx = 0.0
-                            var tz = 0.0
-                            var t_spec = false
-                            var t_cam_none = true
-                            if slot < self.player_hot.len() {
-                                let th = self.player_hot[slot]
-                                if th.valid and self.connections[slot] != none {
-                                    if th.dim != d or th.entity_id == me_id {
-                                        continue
-                                    }
-                                    tid = th.entity_id
-                                    tx = th.x
-                                    tz = th.z
-                                    t_spec = th.spec
-                                    t_cam_none = th.cam_none
-                                    t_ok = true
-                                }
-                            }
-                            if not t_ok {
-                                let cx_cb_tp = self.connections[slot] else continue
-                                let target_ref = cx_cb_tp.value else panic("empty conn")
-                                if target_ref.player.dim != d or target_ref.player.entity_id == me_id {
-                                    continue
-                                }
-                                tid = target_ref.player.entity_id
-                                tx = target_ref.player.x
-                                tz = target_ref.player.z
-                                t_spec = target_ref.player.mode == GameType.Spectator
-                                t_cam_none = target_ref.player.camera == none
                             }
                             var p_reach_blocks = 0
                             var seen_now = false
                             var hit_p_hot = false
                             if slot < fb_p_hot_len {
                                 let ph = es_ref.see_state!.value.p_hot[slot]
-                                if ph.id == tid and ph.fast_seen {
+                                if ph.id == pid and ph.fast_seen {
                                     hit_p_hot = true
                                     p_reach_blocks = ph.reach_blocks
                                     seen_now = if me_slot < 64usize { (ph.seen0 & bit_lo) != 0u64 } else { (ph.seen1 & bit_hi) != 0u64 }
                                 }
                             }
                             if not hit_p_hot {
-                                let tr_ref = es_ref.trackers.find(tid) else continue
+                                let tr_ref = es_ref.trackers.find(pid) else continue
                                 p_reach_blocks = tr_ref.reach() * 16
                                 seen_now = if tr_ref.seen_slots.len() == tr_ref.seen_by.len() { tr_ref.sees_slot(me_slot) } else { tr_ref.seen_set.contains(me_id) }
                             }
-                            let shown = if me_spec { t_cam_none } else { not t_spec }
+                            let shown = if me_spec { p_cam_none } else { not p_spec }
                             var vis = false
                             if shown {
                                 let range = f64(min(pct * p_reach_blocks / 100, me_view_blocks))
-                                let dx = me_x - tx
-                                let dz = me_z - tz
-                                let d2 = dx * dx + dz * dz
                                 if d2 <= range * range {
-                                    let tc = ChunkPos.containing(tx, tz)
+                                    let tc = ChunkPos.containing(px, pz)
                                     let tk = tc.pack()
                                     if last_ck != some(tk) {
                                         last_ck = some(tk)
@@ -95842,8 +95991,8 @@ impl Network {
                                 let hi = range + SEE_BAND
                                 if d2 >= lo * lo and d2 <= hi * hi {
                                     if let cb = mut build_box {
-                                        cb.value.watch_players_set.insert(tid, cb.value.watch_players.len())
-                                        cb.value.watch_players.push(tid)
+                                        cb.value.watch_players_set.insert(pid, cb.value.watch_players.len())
+                                        cb.value.watch_players.push(pid)
                                         let m = (d2.sqrt() - range).abs()
                                         cb.value.watch_p_due.push(build_p_drift0 + m)
                                         if m < p_inner {
@@ -95853,37 +96002,42 @@ impl Network {
                                 }
                             }
                             if vis != seen_now {
-                                changed.push((tid, true))
+                                changed.push((pid, true))
                             }
+                        }
+                        if any_self {
+                            changed.push((me_id, true))
                         }
                         if changed.len() > 1 {
                             let want = changed.len()
                             var fast_sorted = false
                             if es_ref.see_state!.value.tracked_order_gen == es_ref.tracked_gen {
-                                var keys = List<usize>()
-                                var all_found = true
-                                for ci in 0..want {
-                                    if let ord = es_ref.see_state!.value.tracked_order.get(changed[ci].0) {
-                                        keys.push(ord)
-                                    } else {
-                                        all_found = false
-                                        break
-                                    }
-                                }
-                                if all_found {
-                                    for ci in 1..want {
-                                        let item = changed[ci]
-                                        let k = keys[ci]
-                                        var j = ci
-                                        while j > 0 and keys[j - 1] > k {
-                                            changed[j] = changed[j - 1]
-                                            keys[j] = keys[j - 1]
-                                            j -= 1
+                                if let cb = mut build_box {
+                                    cb.value.scratch_keys.clear()
+                                    var all_found = true
+                                    for ci in 0..want {
+                                        if let ord = es_ref.see_state!.value.tracked_order.get(changed[ci].0) {
+                                            cb.value.scratch_keys.push(ord)
+                                        } else {
+                                            all_found = false
+                                            break
                                         }
-                                        changed[j] = item
-                                        keys[j] = k
                                     }
-                                    fast_sorted = true
+                                    if all_found {
+                                        for ci in 1..want {
+                                            let item = changed[ci]
+                                            let k = cb.value.scratch_keys[ci]
+                                            var j = ci
+                                            while j > 0 and cb.value.scratch_keys[j - 1] > k {
+                                                changed[j] = changed[j - 1]
+                                                cb.value.scratch_keys[j] = cb.value.scratch_keys[j - 1]
+                                                j -= 1
+                                            }
+                                            changed[j] = item
+                                            cb.value.scratch_keys[j] = k
+                                        }
+                                        fast_sorted = true
+                                    }
                                 }
                             }
                             if not fast_sorted {
@@ -95904,7 +96058,7 @@ impl Network {
                         }
                     } else {
                         let word = Tracker.high_word(me_slot)
-                        var skip_far = word != 0u32 and build_cache and synced_riders and me_in_world and pct >= 0 and pct <= 1000 and me_view_blocks >= 0 and es_ref.tracked.len() == es_ref.trackers.len() and es_ref.see_state!.value.ents_valid and es_ref.see_state!.value.ents_seen_gen == self.seen_gen and es_ref.see_state!.value.tracked_order_gen == es_ref.tracked_gen and es_ref.see_state!.value.snap_epoch == es_ref.see_state!.value.mut_epoch
+                        var skip_far = word != 0u32 and build_cache and synced_riders and me_in_world and pct >= 0 and pct <= 1000 and me_view_blocks >= 0 and es_ref.tracked.len() == es_ref.trackers.len() and es_ref.see_state!.value.ents_valid and es_ref.see_state!.value.ents_seen_gen == fb_e_seen_gen and es_ref.see_state!.value.tracked_order_gen == es_ref.tracked_gen and es_ref.see_state!.value.snap_epoch == es_ref.see_state!.value.mut_epoch
                         let beyond = f64(me_view_blocks) + SEE_BAND
                         // In a dense crowd the extra lookup needn't pay.
                         // Resume the ordinary walk after a run of misses.
@@ -96475,11 +96629,13 @@ impl Network {
             if not has {
                 tr.add_viewer(pid, con.conn.slot())
                 self.seen_gen += 1
+                self.bump_tracker_seen_gen(con.player.dim, tr.is_player)
                 return true
             }
         } else if has {
             tr.remove_viewer(pid, false)
             self.seen_gen += 1
+            self.bump_tracker_seen_gen(con.player.dim, tr.is_player)
             // Seen by none, its debug views' sources go, `dropEntity` (CAL-505).
             if tr.seen_by.is_empty() {
                 let (most, least) = b.uuid
@@ -201021,6 +201177,7 @@ impl Network {
                     if tr.seen_set.contains(pid) {
                         tr.remove_viewer(pid, false)
                         self.seen_gen += 1
+                        self.bump_tracker_seen_gen(d, tr.is_player)
                     }
                 } else if tr.seen_set.contains(pid) {
                     if let held = self.take_conn(slot) {
