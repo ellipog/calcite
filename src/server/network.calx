@@ -150152,10 +150152,17 @@ impl Network {
     // What rides the player `id` of the level `d` and what they ride, `rides`, their connection's,
     // as the level's entities don't keep a player (CAL-494, CAL-674), as loot reads them.
     fn player_related(mut self, d: usize, id: i32, rides: i32?, base: own LootEntity, asks: Asks) -> LootEntity {
-        var e = base
         if d >= self.entities.len() or self.entities[d] == none {
-            return e
+            return base
         }
+        let about = self.ids_related(d, id, rides)
+        let players = self.players_about(d, about, asks)
+        return self.with_related(d, id, rides, base, asks, players)
+    }
+
+    // The IDs of what `player_related` reads of the player `id`: what rides them, what they ride
+    // and what rides that.
+    fn ids_related(self, d: usize, id: i32, rides: i32?) -> List<i32> {
         var about = List<i32>()
         if let boxed = self.entities[d] {
             if let here = boxed.value {
@@ -150166,7 +150173,12 @@ impl Network {
                 }
             }
         }
-        let players = self.players_about(d, about, asks)
+        return about
+    }
+
+    // `player_related` with the players about them, `players`, read.
+    fn with_related(mut self, d: usize, id: i32, rides: i32?, base: own LootEntity, asks: Asks, players: List<(i32, LootEntity)>) -> LootEntity {
+        var e = base
         let es = self.take_entities(d)
         var riders = List<LootEntity>()
         for p in es.list.passengers_of(id) {
@@ -164078,7 +164090,7 @@ impl Network {
     // was is no longer, `onDeactivated`.
     // `player_looted` with all player fields (`id`, `effects`, `tags`, `holder`, `team`, `xp_level`,
     // `input`, `target`) plus enchantment asks (CAL-29).
-    fn player_located_this(mut self, con: Connection, f: Facts, t: BodyFacts) -> LootEntity {
+    fn player_located_this(self, con: Connection, f: Facts, t: BodyFacts) -> LootEntity {
         var me = self.player_looted(con, f, t)
         me.id = some(con.player.entity_id)
         me.effects = some(effect_list(con.player.effects.list))
@@ -164091,14 +164103,50 @@ impl Network {
         me.xp_level = some(con.player.status.xp_level)
         me.input = some(con.player.input_flags)
         me.target = some(List<LootEntity>())
-        return self.player_enchant_asked(con, me)
+        return me
+    }
+
+    // `me`, the player of `con`, with what the enchantments ask of them, `player_enchant_asked`.
+    // Mostly no other player rides with them, and then none is read: with the item facts lent out,
+    // as a player's tick may have them, reading any would make them all again.
+    fn player_located_asked(mut self, con: Connection, base: own LootEntity) -> LootEntity {
+        var me = self.enchant_asked(con, base)
+        let d = con.player.dim
+        let asks = self.enchant_asks_in(d) else return me
+        if asks.looking {
+            me.looking_at = some(self.looked_at(con))
+        }
+        if not asks.related or d >= self.entities.len() or self.entities[d] == none {
+            return me
+        }
+        let about = self.ids_related(d, con.player.entity_id, con.player.vehicle)
+        var alone = not self.copy_reads_all
+        for slot in 0..self.connections.len() {
+            if not alone { break }
+            alone = not self.slot_among(slot, about)
+        }
+        let players = if alone { List<(i32, LootEntity)>() } else { self.players_about(d, about, asks) }
+        return self.with_related(d, con.player.entity_id, con.player.vehicle, me, asks, players)
+    }
+
+    // `player_located_this` with the item facts the server has, which it keeps while the entities
+    // about them are read.
+    fn player_located_now(mut self, con: Connection, f: Facts) -> LootEntity? {
+        if self.item_facts == none {
+            self.item_facts = some(self.made_item_facts(f))
+        }
+        let t = self.item_facts.take() else return none
+        let me = self.player_located_this(con, f, t)
+        self.item_facts = some(t)
+        return some(self.player_located_asked(con, me))
     }
 
     fn location_changed_in(mut self, con: mut Connection, f: Facts, t: BodyFacts, slot: usize, stack: Tag) {
         let d = con.player.dim
         let shared = self.levels[d].world_loot() else return
         for conditional in location_entries(shared.value, stack, slot) {
-            let me = self.player_located_this(con, f, t)
+            let seen = self.player_located_this(con, f, t)
+            let me = self.player_located_asked(con, seen)
             let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
             let was = located_at(con, slot, conditional)
             var missing = List<String>()
@@ -164111,6 +164159,10 @@ impl Network {
             if holds {
                 if was == none {
                     con.player.located.push(ActiveLocated { slot: slot, entry: conditional.copy() })
+                }
+                // Anything but an attribute may go by the item facts, which can be lent out as `t`.
+                if self.item_facts == none and conditional.what.any(|w| match w { Located.Attribute(_, _, _, _) => false, _ => true }) {
+                    self.item_facts = some(self.made_item_facts(f))
                 }
                 self.located_do(mut con, f, shared.value, slot, conditional, was == none, false)
             } else if let i = was {
@@ -165869,12 +165921,8 @@ impl Network {
         }
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        if self.item_facts == none {
-            self.item_facts = some(self.made_item_facts(f))
-        }
-        let t = self.item_facts.take() else return
         for conditional in entries {
-            let me = self.player_located_this(con, f, t)
+            let me = self.player_located_now(con, f) else return
             let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
             var missing = List<String>()
             var random = self.levels[d].lend_level_random()
@@ -165887,7 +165935,6 @@ impl Network {
                 self.located_do(mut con, f, shared.value, 0, conditional, false, true)
             }
         }
-        self.item_facts = some(t)
     }
 
     // `EnchantmentHelper.tickEffects` for the player (D525): of what they have in each slot, in
@@ -165914,7 +165961,7 @@ impl Network {
                 continue
             }
             if let stack = worn_in(con, slot) {
-                if not tick_entries(shared.value, stack, slot).is_empty() {
+                if shared.value.items.has_enchantment_effects(stack, "minecraft:tick") {
                     any = true
                     break
                 }
@@ -165925,14 +165972,10 @@ impl Network {
         }
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
-        if self.item_facts == none {
-            self.item_facts = some(self.made_item_facts(f))
-        }
-        let t = self.item_facts.take() else return
         for slot in 0usize..8usize {
             let stack = worn_in(con, slot) else continue
             for conditional in tick_entries(shared.value, stack, slot) {
-                let me = self.player_located_this(con, f, t)
+                let me = self.player_located_now(con, f) else return
                 let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
                 var missing = List<String>()
                 var random = self.levels[d].lend_level_random()
@@ -165946,7 +165989,6 @@ impl Network {
                 }
             }
         }
-        self.item_facts = some(t)
     }
 
     // `ChangeItemDamage.apply` of `amount` to what the player has in `slot` (D525): where it can be
