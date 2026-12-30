@@ -48,8 +48,8 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
-| `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. `conflict` for a [discarded menu edit](#virtual-containers). |
+| `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. `conflict` as in `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_drop_slot`, `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
@@ -487,7 +487,7 @@ A plugin can open a container screen that no block backs, for a menu of buttons.
 | `inventory_set_virtual_title(inventory, title)` | Changes the title with such an edit, without closing the screen. | `unsupported` for an anvil or a hopper. `denied` for an inventory that isn't an edit. |
 | `inventory_close_virtual(player, view)` | Closes the screen, if it's still the one open. | As `inventory_edit_virtual`. |
 
-If one write to an edit fails, the whole edit is dropped. For a menu with pages, change the slots and the title on the same edit.
+If one write to an edit fails, the whole edit is dropped. For a plugin that declares API 1.174 or newer, `inventory_size` and `inventory_get` then return `conflict` for it. For a menu with pages, change the slots and the title on the same edit.
 
 `"virtual_menu"` says when the screen opened, when the player clicked and when it closed. `/menu` opens a row with an emerald in the middle, and clicking it closes the menu:
 
@@ -677,7 +677,7 @@ The quote leaves the plan unchanged and reserves nothing. Call `build` to check 
 
 ### Editing a whole inventory
 
-`InventoryEdit` in `calcite.storage_plan` plans changes to every slot of one inventory, and `apply` writes them in the same call. Use `of_player` for a player's 41 slots and `read` for any other handle the call can write, such as the one in `"container_open"` or that of a virtual container. It needs `world_write`, but no command and no item use. Declare API 1.56 or newer: an older version hides inactive enchantments from the plugin, and an edit could lose them.
+`InventoryEdit` in `calcite.storage_plan` plans changes to every slot of one inventory, and `apply` writes them in the same call. Use `of_player` for a player's 41 slots and `read` for any other handle the call can write, such as the one in `"container_open"` or that of a virtual container. It needs `world_write`, but no command and no item use. Declare API 1.56 or newer: an older version hides inactive enchantments from the plugin, and an edit could lose them. To edit a tracked menu, declare API 1.174 or newer.
 
 ```calx
 import calcite.{AbiError, Inventory, Player, RegionCtx}
@@ -687,24 +687,24 @@ import calcite.storage_plan.{InventoryEdit}
 /// Takes the whole price or nothing.
 pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
     var bag = try InventoryEdit.of_player(ctx, player)
-    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
     _ = try bag.apply(ctx)
     return true
 }
 
-/// Fills a container with bread. Returns how much didn't fit.
+/// Puts bread in a container. Returns how much went in.
 pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
     var edit = try InventoryEdit.read(ctx, chest)
-    let left = try edit.add(ctx, try new_item("bread"), 200)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
     _ = try edit.apply(ctx)
-    return left
+    return put
 }
 ```
 
 | Method | Does |
 | --- | --- |
-| `add(ctx, item, n)` | Puts items on matching stacks first, then in empty slots. Returns how many didn't fit. |
-| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Takes matching items in slot order. Returns how many were missing. Only `take_anywhere` also looks at armor and the off hand. |
+| `add(ctx, item, n)` | Puts items on matching stacks first, then in empty slots. Returns how many went in. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Takes matching items in slot order. Returns how many came out. Only `take_anywhere` also looks at armor and the off hand. |
 | `clear_type(id)`, `clear_exact(ctx, item)` | Clears the slots with this item, whatever its data, or only those whose whole stack is equal, its count too. |
 | `clear()`, `clear_storage()` | Clears every slot, or every storage slot. |
 | `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Replaces one slot, all of them or only storage. A shorter list clears the rest. A longer one fails with `bad_argument`. |
@@ -712,9 +712,9 @@ pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
 
 Storage means slots 0 to 35 of a player and every slot of any other inventory. `add`, `take`, `clear_type`, `clear_exact` and `stock` keep to it. Items match and stack as in `StoragePlan`. A stack that's larger than its item allows stays as it is until something takes from it. `of_player` reserves the last five slots for equipment. Only a plan from `of_player` can be used with `transaction()`. `read` treats every slot as storage by default, even on an open hopper with 41 slots. Pass `storage` to say how many of the first slots are storage, and `maximum` to cap the stacks that `add` makes.
 
-`apply` writes every changed slot or none. It fails with `conflict` if this call has changed one of them since it was read, with `denied` for a read-only inventory and with `bad_argument` for a bound item that can't go there. An edit from an earlier call fails with `stale_handle`. For a receipt, pass `transaction()` to `player_item_transaction` instead.
+`apply` writes every changed slot or none. It fails with `conflict` if this call has changed one of them since it was read, with `denied` for a read-only inventory and with `bad_argument` for a bound item that can't go there. An edit from an earlier call fails with `stale_handle`. If the server refuses a write to a player's inventory after it took an earlier one, `apply` panics instead. That stops the handler, drops everything it changed and counts as a [fault](capabilities-and-budgets.md#faults) of the plugin, so don't plan a bound item for anyone but its owner. For a receipt, pass `transaction()` to `player_item_transaction` instead.
 
-If a write to a tracked menu fails, the server discards that edit. `inventory_size` and `inventory_get` then return `conflict` for its handle. Start another edit in a later call.
+If a write to a tracked menu fails, the server discards that edit. `inventory_size` and `inventory_get` then return `conflict` for its handle if the plugin declares API 1.174 or newer. An older plugin still reads the discarded stacks. Start another edit in a later call.
 
 Don't move items between a player and a container in `"container_open"`. If the container doesn't open, its changes are dropped and the player's aren't. The same goes for a virtual container whose screen closes first. For a container nobody is opening, use [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). It checks and sets each slot on its own, so only part of a change may land.
 

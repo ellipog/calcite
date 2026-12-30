@@ -48,8 +48,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
 | `player_inventory(player)` | プレイヤーのインベントリ。 | `out_of_region`、`stale_handle`。 |
-| `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。 |
-| `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
+| `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。[破棄されたメニューの編集](#virtual-containers)は `conflict`。 |
+| `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。`conflict` は `inventory_size` と同じ。 |
 | `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_drop_slot`、`player_drop_stack`、`player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
 これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
@@ -487,7 +487,7 @@ if let MenuDetails.Choices(rows) = screen.details {
 | `inventory_set_virtual_title(inventory, title)` | その編集を使って、画面を閉じずにタイトルを変更します。 | 金床とホッパーは `unsupported`。編集でないインベントリは `denied`。 |
 | `inventory_close_virtual(player, view)` | その画面がまだ開いていれば閉じます。 | `inventory_edit_virtual` と同じ。 |
 
-編集への書き込みが 1 つでも失敗すると、編集全体が破棄されます。ページのあるメニューでは、スロットとタイトルを同じ編集で変更してください。
+編集への書き込みが 1 つでも失敗すると、編集全体が破棄されます。API 1.174 以降を宣言するプラグインでは、その後 `inventory_size` と `inventory_get` がその編集に `conflict` を返します。ページのあるメニューでは、スロットとタイトルを同じ編集で変更してください。
 
 `"virtual_menu"` は、画面が開いたとき、プレイヤーがクリックしたとき、画面が閉じたときを知らせます。次の `/menu` は、中央にエメラルドのある 1 行の画面を開き、エメラルドをクリックするとメニューが閉じます：
 
@@ -677,7 +677,7 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 ### インベントリ全体を編集する {#editing-a-whole-inventory}
 
-`calcite.storage_plan` の `InventoryEdit` は、1 つのインベントリの全スロットに対する変更を計画し、`apply` が同じ呼び出しの中で書き込みます。プレイヤーの 41 スロットには `of_player` を、その呼び出しで書き込めるほかのハンドルには `read` を使います。`"container_open"` のハンドルや仮想コンテナのハンドルなどです。`world_write` が必要ですが、コマンドやアイテムの使用は必要ありません。API 1.56 以降を宣言してください。それより古いバージョンでは無効なエンチャントがプラグインに見えず、編集で失われることがあります。
+`calcite.storage_plan` の `InventoryEdit` は、1 つのインベントリの全スロットに対する変更を計画し、`apply` が同じ呼び出しの中で書き込みます。プレイヤーの 41 スロットには `of_player` を、その呼び出しで書き込めるほかのハンドルには `read` を使います。`"container_open"` のハンドルや仮想コンテナのハンドルなどです。`world_write` が必要ですが、コマンドやアイテムの使用は必要ありません。API 1.56 以降を宣言してください。それより古いバージョンでは無効なエンチャントがプラグインに見えず、編集で失われることがあります。追跡中のメニューを編集するには、API 1.174 以降を宣言してください。
 
 ```calx
 import calcite.{AbiError, Inventory, Player, RegionCtx}
@@ -687,24 +687,24 @@ import calcite.storage_plan.{InventoryEdit}
 /// Takes the whole price or nothing.
 pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
     var bag = try InventoryEdit.of_player(ctx, player)
-    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
     _ = try bag.apply(ctx)
     return true
 }
 
-/// Fills a container with bread. Returns how much didn't fit.
+/// Puts bread in a container. Returns how much went in.
 pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
     var edit = try InventoryEdit.read(ctx, chest)
-    let left = try edit.add(ctx, try new_item("bread"), 200)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
     _ = try edit.apply(ctx)
-    return left
+    return put
 }
 ```
 
 | メソッド | 動作 |
 | --- | --- |
-| `add(ctx, item, n)` | 一致するスタックに先に入れ、次に空きスロットに入れます。入らなかった個数を返します。 |
-| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | 一致するアイテムをスロット順に取り出します。足りなかった個数を返します。防具とオフハンドも調べるのは `take_anywhere` だけです。 |
+| `add(ctx, item, n)` | 一致するスタックに先に入れ、次に空きスロットに入れます。入った個数を返します。 |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | 一致するアイテムをスロット順に取り出します。取り出した個数を返します。防具とオフハンドも調べるのは `take_anywhere` だけです。 |
 | `clear_type(id)`, `clear_exact(ctx, item)` | データに関係なくそのアイテムのスロットを空にするか、個数も含めてスタック全体が等しいスロットだけを空にします。 |
 | `clear()`, `clear_storage()` | 全スロット、または収納スロットをすべて空にします。 |
 | `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | 1 つのスロット、全スロット、または収納スロットだけを置き換えます。リストが短ければ残りを空にし、長ければ `bad_argument` で失敗します。 |
@@ -712,9 +712,9 @@ pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
 
 収納スロットとは、プレイヤーの 0 から 35 のスロットと、ほかのインベントリの全スロットです。`add`、`take`、`clear_type`、`clear_exact`、`stock` は収納スロットだけを扱います。一致とスタックの規則は `StoragePlan` と同じです。アイテムの上限を超えるスタックは、そこから取り出すまでそのまま残ります。`of_player` は末尾の 5 スロットを装備用に確保します。`transaction()` が使えるのは `of_player` で作った計画だけです。`read` は既定ですべてのスロットを収納として扱います。開いたホッパーの 41 スロットも同様です。先頭の何スロットを収納とするかは `storage` で、`add` が作るスタックの上限は `maximum` で指定します。
 
-`apply` は変更したスロットをすべて書き込むか、まったく書き込みません。読み取り後に同じ呼び出しでそのスロットが変更されていれば `conflict`、読み取り専用のインベントリには `denied`、そこに入れられない所有者付きアイテムには `bad_argument` で失敗します。以前の呼び出しの編集は `stale_handle` で失敗します。受領記録が必要なら、代わりに `transaction()` を `player_item_transaction` に渡します。
+`apply` は変更したスロットをすべて書き込むか、まったく書き込みません。読み取り後に同じ呼び出しでそのスロットが変更されていれば `conflict`、読み取り専用のインベントリには `denied`、そこに入れられない所有者付きアイテムには `bad_argument` で失敗します。以前の呼び出しの編集は `stale_handle` で失敗します。プレイヤーのインベントリへの書き込みを 1 つ受け付けたあとで、サーバーが次の書き込みを拒否した場合は、`apply` がパニックします。ハンドラーは停止し、その変更はすべて破棄され、プラグインの[障害](capabilities-and-budgets.md#faults)として数えられます。所有者付きアイテムは、その所有者のインベントリにだけ計画してください。受領記録が必要なら、代わりに `transaction()` を `player_item_transaction` に渡します。
 
-追跡中のメニューへの書き込みに失敗すると、サーバーはその編集を破棄します。そのハンドルに対して `inventory_size` と `inventory_get` は `conflict` を返します。次の呼び出しで新たに編集を始めてください。
+追跡中のメニューへの書き込みに失敗すると、サーバーはその編集を破棄します。プラグインが API 1.174 以降を宣言していれば、そのハンドルに対して `inventory_size` と `inventory_get` は `conflict` を返します。それより古いプラグインは、破棄されたスタックをそのまま読み取ります。次の呼び出しで新たに編集を始めてください。
 
 `"container_open"` の中でプレイヤーとコンテナの間でアイテムを移さないでください。コンテナが開かなければその変更は破棄されますが、プレイヤーの変更は残ります。画面が先に閉じた仮想コンテナでも同じです。誰も開こうとしていないコンテナには [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container) を使います。スロットごとに確認して設定するため、変更の一部だけが反映されることがあります。
 

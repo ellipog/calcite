@@ -5,14 +5,14 @@ module test.plugin_inventory_edits
 
 import plugin.loader.{Notice}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ServerboundContainerClose}
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClose}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, answer, click_slot, load_nether, named, packet, stopped, use_on}
+import test.support.hostile.{Rig, answer, click_slot, load_nether, named, packet, stopped, use_item, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
 import world.pos.{BlockPos}
 
@@ -24,7 +24,7 @@ import calcite.kit.{Event, Source, Text, one_tag, to_bytes}
 import calcite.storage_plan.{InventoryEdit}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "porter", api: "1.170")
+@plugin(id: "porter", api: "1.174")
 pub struct Porter {
     bag: Bag
     pay: Pay
@@ -36,6 +36,7 @@ pub struct Porter {
     walk: Walk
     big: Big
     undo: Undo
+    refuse: Refuse
     race: Race
     far: Far
     keep: Keep
@@ -49,6 +50,7 @@ pub struct Porter {
     clicked: Clicked
     closed: Closed
     menus: Menus
+    sipped: Sipped
 }
 
 fn say(ctx: RegionCtx, said: String) ! Text {
@@ -85,8 +87,8 @@ pub fn bag(ctx: RegionCtx, src: Source) ! Text {
 fn paid(ctx: RegionCtx, player: Player, price: u32, anywhere: bool) -> String ! AbiError {
     var edit = try InventoryEdit.of_player(ctx, player)
     let gem = try new_item("emerald")
-    let missing = if anywhere { try edit.take_anywhere(ctx, gem, price) } else { try edit.take(ctx, gem, price) }
-    if missing != 0 { return "missing {missing}" }
+    let found = if anywhere { try edit.take_anywhere(ctx, gem, price) } else { try edit.take(ctx, gem, price) }
+    if found != price { return "found {found}" }
     return "paid from {try edit.apply(ctx)}"
 }
 
@@ -98,8 +100,8 @@ pub fn pay(ctx: RegionCtx, src: Source, price: i32, anywhere: bool) ! Text {
 
 fn stowed(ctx: RegionCtx, player: Player, id: String, amount: u32) -> String ! AbiError {
     var edit = try InventoryEdit.of_player(ctx, player)
-    let left = try edit.add(ctx, try new_item(id), amount)
-    return "left {left}, changed {try edit.apply(ctx)}"
+    let put = try edit.add(ctx, try new_item(id), amount)
+    return "put {put}, changed {try edit.apply(ctx)}"
 }
 
 @command("stow")
@@ -179,7 +181,7 @@ pub fn tidy(ctx: RegionCtx, src: Source) ! Text {
 }
 
 // Up from `start`, then down from the end. On the way down each stack it finds becomes dirt.
-fn walked(ctx: RegionCtx, player: Player, start: usize) -> String ! AbiError {
+fn walked(ctx: RegionCtx, player: Player, start: u32) -> String ! AbiError {
     var edit = try InventoryEdit.of_player(ctx, player)
     var up = List<String>()
     for slot in start..edit.size() {
@@ -198,7 +200,7 @@ fn walked(ctx: RegionCtx, player: Player, start: usize) -> String ! AbiError {
 @command("walk")
 pub fn walk(ctx: RegionCtx, src: Source, start: i32) ! Text {
     let player = try asker(src)
-    try say(ctx, match walked(ctx, player, usize.wrap(start)) { ok(told) => told, err(e) => String(e.name()) })
+    try say(ctx, match walked(ctx, player, u32.wrap(start)) { ok(told) => told, err(e) => String(e.name()) })
 }
 
 // 90 eggs in one slot are more than an egg stack holds. Taking some leaves the rest there, and new
@@ -209,9 +211,9 @@ fn oversized(ctx: RegionCtx, player: Player) -> String ! AbiError {
     try first.set(9, to_bytes(parse_snbt("\{id:'minecraft:egg',count:90\}")!))
     _ = try first.apply(ctx)
     var next = try InventoryEdit.of_player(ctx, player)
-    let missing = try next.take(ctx, egg, 5)
-    let left = try next.add(ctx, egg, 3)
-    return "missing {missing}, left {left}, changed {try next.apply(ctx)}"
+    let took = try next.take(ctx, egg, 5)
+    let put = try next.add(ctx, egg, 3)
+    return "took {took}, put {put}, changed {try next.apply(ctx)}"
 }
 
 @command("big")
@@ -227,20 +229,48 @@ fn foreign(ctx: RegionCtx) -> List<u8> ! AbiError {
     return try helmet.build(ctx)
 }
 
-// The first two writes are fine and the third isn't. The command succeeds all the same.
-fn undone(ctx: RegionCtx, player: Player) -> String ! AbiError {
-    var edit = try InventoryEdit.of_player(ctx, player)
+// The first two writes are fine and the third isn't, so `apply` stops the command. `plain` reads
+// the bag with `read`, which has to stop it too.
+fn undone(ctx: RegionCtx, player: Player, plain: bool) -> String ! AbiError {
+    var edit = if plain { try InventoryEdit.read(ctx, try ctx.player_inventory(player)) } else { try InventoryEdit.of_player(ctx, player) }
     try edit.set(0, try made(ctx, "apple", 1))
     try edit.set(1, [])
     try edit.set(2, try foreign(ctx))
     let err(refused) = edit.apply(ctx) else fail AbiError { code: -4 }
-    return "undone {refused.name()}, now {try listed(try InventoryEdit.of_player(ctx, player))}"
+    return "went on after {refused.name()}"
 }
 
 @command("undo")
-pub fn undo(ctx: RegionCtx, src: Source) ! Text {
+pub fn undo(ctx: RegionCtx, src: Source, plain: bool) ! Text {
     let player = try asker(src)
-    try say(ctx, match undone(ctx, player) { ok(told) => told, err(e) => String(e.name()) })
+    try say(ctx, match undone(ctx, player, plain) { ok(told) => told, err(e) => String(e.name()) })
+}
+
+// Nothing was written before the first write is refused, so the command can go on.
+fn refused_first(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    var edit = try InventoryEdit.of_player(ctx, player)
+    try edit.set(0, try foreign(ctx))
+    try edit.set(1, [])
+    let err(refused) = edit.apply(ctx) else fail AbiError { code: -4 }
+    return "refused {refused.name()}, now {try listed(try InventoryEdit.of_player(ctx, player))}"
+}
+
+@command("refuse")
+pub fn refuse(ctx: RegionCtx, src: Source) ! Text {
+    let player = try asker(src)
+    try say(ctx, match refused_first(ctx, player) { ok(told) => told, err(e) => String(e.name()) })
+}
+
+// What a potion's handler writes lands once the potion is a bottle. Its slot reads as the potion
+// here, and an undone edit would put that back.
+@on("effect_apply")
+pub fn sipped(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    var edit = try InventoryEdit.of_player(ctx, player)
+    try ctx.log(LOG_LEVEL_INFO, "sipped {try listed(edit)}")
+    try edit.set(0, try made(ctx, "apple", 1))
+    try edit.set(1, try foreign(ctx))
+    if let err(refused) = edit.apply(ctx) { try ctx.log(LOG_LEVEL_INFO, "went on after {refused.name()}") }
 }
 
 // Another write to a planned slot in between wins, and the edit changes nothing.
@@ -299,11 +329,11 @@ pub fn old(ctx: RegionCtx, src: Source) ! Text {
 // The same plan with a receipt. The server compares every slot again before it lands.
 fn receipted(ctx: RegionCtx, player: Player, price: u32) -> String ! AbiError {
     var edit = try InventoryEdit.of_player(ctx, player)
-    let missing = try edit.take_anywhere(ctx, try new_item("emerald"), price)
+    let found = try edit.take_anywhere(ctx, try new_item("emerald"), price)
     let plan = (try edit.transaction()) else return "nothing to do"
     let next = (try ctx.player_item_sequence(player)) + 1
     try ctx.player_item_transaction(player, next, try plan.build())
-    return "missing {missing}, asked for {next}"
+    return "found {found}, asked for {next}"
 }
 
 @command("receipt")
@@ -326,13 +356,13 @@ fn shelved(ctx: RegionCtx, player: Player) -> String ! AbiError {
     let view = try ctx.inventory_track_virtual(top, 1)
     try remember(ctx, player, "Shelf", view)
     var small = try InventoryEdit.read(ctx, top, storage: some(3), maximum: 10)
-    let left = try small.add(ctx, try new_item("bread"), 100)
+    let put = try small.add(ctx, try new_item("bread"), 100)
     assert(small.storage_size() == 3 and small.size() == 9)
     let err(other) = small.transaction() else fail AbiError { code: -6 }
     assert(other.code == STATUS_BAD_ARGUMENT)
     var edit = try InventoryEdit.read(ctx, top)
     try edit.set_contents([try made(ctx, "emerald", 5), [], try made(ctx, "bread", 2)])
-    return "left {left}, changed {try edit.apply(ctx)}"
+    return "put {put}, changed {try edit.apply(ctx)}"
 }
 
 @command("shelf")
@@ -345,9 +375,9 @@ fn restocked(ctx: RegionCtx, player: Player, change: bool) -> String ! AbiError 
     let view = try remembered(ctx, player, "Shelf")
     var edit = try InventoryEdit.read(ctx, try ctx.inventory_edit_virtual(player, view))
     if not change { return try listed(edit) }
-    let missing = try edit.take(ctx, try new_item("emerald"), 3)
-    let left = try edit.add(ctx, try new_item("bread"), 100)
-    return "missing {missing}, left {left}, changed {try edit.apply(ctx)}"
+    let took = try edit.take(ctx, try new_item("emerald"), 3)
+    let put = try edit.add(ctx, try new_item("bread"), 100)
+    return "took {took}, put {put}, changed {try edit.apply(ctx)}"
 }
 
 // A failed change discards this whole draft. Neither an existing plan nor one read again
@@ -387,8 +417,8 @@ pub fn filled(ctx: RegionCtx, e: Event) ! AbiError {
     let pos = e.get<BlockPos>("pos") else return
     var edit = try InventoryEdit.read(ctx, try handle(e))
     if pos.x == 2 {
-        let left = try edit.add(ctx, try new_item("bread"), 70)
-        try ctx.log(LOG_LEVEL_INFO, "filled {left} {try edit.apply(ctx)}")
+        let put = try edit.add(ctx, try new_item("bread"), 70)
+        try ctx.log(LOG_LEVEL_INFO, "filled {put} {try edit.apply(ctx)}")
     } else if pos.x == 4 {
         try edit.set_contents([try made(ctx, "apple", 3)])
         try ctx.log(LOG_LEVEL_INFO, "replaced {try edit.apply(ctx)}")
@@ -458,12 +488,47 @@ pub fn grab(ctx: RegionCtx, src: Source) ! Text {
 }
 "#
 
+// Made for the API before the one that refuses to read a discarded edit, so it still reads it.
+const ELDER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "elder", api: "1.173")
+pub struct Elder {
+    draft: Draft
+    menus: Menus
+}
+
+fn drafted(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let top = try ctx.inventory_open_virtual(player, try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x1"), to_bytes(Tag.String("Draft")))
+    _ = try ctx.inventory_track_virtual(top, 1)
+    let err(_) = ctx.inventory_set(top, 9, []) else fail AbiError { code: -1 }
+    return "draft of {try ctx.inventory_size(top)}, {(try ctx.inventory_get(top, 0)).len()} bytes"
+}
+
+@command("draft")
+pub fn draft(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("players only")
+    let told = match drafted(ctx, player) { ok(said) => said, err(e) => String(e.name()) }
+    if let err(e) = ctx.log(LOG_LEVEL_INFO, told) { fail Text.plain("log {e.name()}") }
+}
+
+@on("virtual_menu")
+pub fn menus(_ctx: RegionCtx, _e: Event) ! AbiError {}
+"#
+
 fn lines(notices: List<Notice>) -> List<String> {
     var out = List<String>()
     for n in notices {
         match n {
             Notice.Log(_, _, text) => out.push(text.copy()),
-            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            // Only a refused write to a player may stop a handler.
+            Notice.Faulted(f) => {
+                assert(f.message.contains("slot ") and f.message.contains("of a player refused its stack with bad_argument"), "{f.handler}: {f.message}")
+                out.push("stopped {f.handler}")
+            },
             _ => {},
         }
     }
@@ -530,8 +595,8 @@ fn scene(rig: mut Rig) -> List<String> {
     typed(mut rig, mut trace, "bag", ["3=emerald*5 20=emerald*2 39=iron_helmet*1 40=emerald*1"])
     typed(mut rig, mut trace, "pay 6 false", ["paid from 2"])
     typed(mut rig, mut trace, "bag", ["20=emerald*1 39=iron_helmet*1 40=emerald*1"])
-    typed(mut rig, mut trace, "pay 2 false", ["missing 1"])
-    typed(mut rig, mut trace, "pay 3 true", ["missing 1"])
+    typed(mut rig, mut trace, "pay 2 false", ["found 1"])
+    typed(mut rig, mut trace, "pay 3 true", ["found 2"])
     typed(mut rig, mut trace, "bag", ["20=emerald*1 39=iron_helmet*1 40=emerald*1"])
     typed(mut rig, mut trace, "pay 2 true", ["paid from 2"])
     typed(mut rig, mut trace, "pay 0 true", ["paid from 0"])
@@ -540,12 +605,12 @@ fn scene(rig: mut Rig) -> List<String> {
 
     // Onto the matching stack first, then into empty slots. A name makes another item.
     give(mut rig, [("hotbar.8", "cobblestone 60"), ("hotbar.1", "cobblestone[custom_name=\"Rock\"] 10")])
-    typed(mut rig, mut trace, "stow cobblestone 150", ["left 0, changed 4"])
+    typed(mut rig, mut trace, "stow cobblestone 150", ["put 150, changed 4"])
     typed(mut rig, mut trace, "bag", ["0=cobblestone*64 1=cobblestone!*10 2=cobblestone*64 3=cobblestone*18 8=cobblestone*64 39=iron_helmet*1"])
-    typed(mut rig, mut trace, "stow ender_pearl 40", ["left 0, changed 3"])
-    typed(mut rig, mut trace, "stow cobblestone 5000", ["left 3162, changed 29"])
+    typed(mut rig, mut trace, "stow ender_pearl 40", ["put 40, changed 3"])
+    typed(mut rig, mut trace, "stow cobblestone 5000", ["put 1838, changed 29"])
     typed(mut rig, mut trace, "count cobblestone", ["2048 in 32"])
-    typed(mut rig, mut trace, "stow cobblestone 1", ["left 1, changed 0"])
+    typed(mut rig, mut trace, "stow cobblestone 1", ["put 0, changed 0"])
     for slot in ["weapon.offhand", "armor.chest", "armor.legs", "armor.feet"] { check(mut rig, "unless items entity Steve {slot} *") }
 
     // By type with any data, or only whole stacks that are equal.
@@ -566,7 +631,11 @@ fn scene(rig: mut Rig) -> List<String> {
     check(mut rig, "unless items entity Steve armor.head *")
 
     // Half an edit never lands, nor one over a newer write.
-    typed(mut rig, mut trace, "undo", ["undone bad_argument, now 1=bread*2"])
+    for plain in ["false", "true"] {
+        typed(mut rig, mut trace, "undo {plain}", ["stopped command:undo"])
+        typed(mut rig, mut trace, "bag", ["1=bread*2"])
+    }
+    typed(mut rig, mut trace, "refuse", ["refused bad_argument, now 1=bread*2"])
     typed(mut rig, mut trace, "bag", ["1=bread*2"])
     typed(mut rig, mut trace, "race", ["raced conflict"])
     typed(mut rig, mut trace, "bag", ["0=dirt*1 1=bread*2"])
@@ -575,7 +644,7 @@ fn scene(rig: mut Rig) -> List<String> {
     typed(mut rig, mut trace, "keep", ["kept"])
     typed(mut rig, mut trace, "old", ["old stale_handle"])
     typed(mut rig, mut trace, "bag", ["0=dirt*1 1=bread*2"])
-    typed(mut rig, mut trace, "big", ["missing 0, left 0, changed 2"])
+    typed(mut rig, mut trace, "big", ["took 5, put 3, changed 2"])
     typed(mut rig, mut trace, "bag", ["0=dirt*1 1=bread*2 2=egg*3 9=egg*85"])
     typed(mut rig, mut trace, "wipe all", ["gone 0, changed 4"])
     typed(mut rig, mut trace, "bag", ["empty"])
@@ -591,7 +660,7 @@ fn scene(rig: mut Rig) -> List<String> {
 
     // With a receipt, from storage and the off hand together.
     give(mut rig, [("hotbar.0", "emerald 4"), ("weapon.offhand", "emerald 2")])
-    typed(mut rig, mut trace, "receipt 5", ["missing 0, asked for 1"])
+    typed(mut rig, mut trace, "receipt 5", ["found 5, asked for 1"])
     typed(mut rig, mut trace, "receipts", ["receipt 1"])
     typed(mut rig, mut trace, "bag", ["40=emerald*1"])
     typed(mut rig, mut trace, "receipt 0", ["nothing to do"])
@@ -601,7 +670,7 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.console(#"setblock 4 -60 3 barrel{Items:[{Slot:0b,id:"minecraft:dirt",count:9},{Slot:26b,id:"minecraft:dirt",count:1}]}"#)
     for x in [6, 8] { rig.console("setblock {x} -60 3 barrel") }
     rig.tick_n(2)
-    chest(mut rig, mut trace, 2, 1, ["filled 0 2", "close 27 denied"])
+    chest(mut rig, mut trace, 2, 1, ["filled 70 2", "close 27 denied"])
     check(mut rig, "if items block 2 -60 3 container.4 minecraft:bread[minecraft:count=64]")
     check(mut rig, "if items block 2 -60 3 container.0 minecraft:bread[minecraft:count=16]")
     chest(mut rig, mut trace, 4, 2, ["replaced 2", "close 27 denied"])
@@ -630,22 +699,34 @@ fn scene(rig: mut Rig) -> List<String> {
     rig.tick_n(2)
 
     // The plugin's own screen, as it opens and in a later edit.
-    typed(mut rig, mut trace, "shelf", ["left 70, changed 2"])
+    typed(mut rig, mut trace, "shelf", ["put 30, changed 2"])
     typed(mut rig, mut trace, "shelve false", ["0=emerald*5 2=bread*2"])
     for kind in ["true", "false"] {
         typed(mut rig, mut trace, "retry {kind}", ["discarded"])
         typed(mut rig, mut trace, "shelve false", ["0=emerald*5 2=bread*2"])
     }
-    typed(mut rig, mut trace, "shelve true", ["missing 0, left 0, changed 3"])
+    typed(mut rig, mut trace, "shelve true", ["took 3, put 100, changed 3"])
     typed(mut rig, mut trace, "shelve false", ["0=emerald*2 1=bread*38 2=bread*64"])
     typed(mut rig, mut trace, "bag", ["40=emerald*1"])
+    typed(mut rig, mut trace, "draft", ["draft of 9, 0 bytes"])
+
+    // A drunk potion stays drunk when its handler's edit is refused halfway.
+    let potion = String("potion[minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:luck\",duration:100\}]\},minecraft:consumable=\{consume_seconds:0.0f,animation:\"drink\"\}]")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:{potion}")
+    rig.tick_n(2)
+    rig.send(0, use_item(6, 0.0f32, 0.0f32))
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(4)
+    heard(mut rig, mut trace, "a sip", ["sipped 0=potion!*1 40=emerald*1", "stopped event:effect_apply"])
+    check(mut rig, "if items entity Steve hotbar.0 minecraft:glass_bottle")
+    typed(mut rig, mut trace, "bag", ["0=glass_bottle*1 40=emerald*1"])
     return trace
 }
 
 pub fn main() {
     if let dir = variable("CALCITE_INVENTORY_EDITS_RECORD") {
         set_workers(case_workers())
-        let (start, _) = recorded_with_data(dir.copy(), ["porter", "guest"], join(dir.copy(), "world"), exists("{dir}/plugins/porter.wasm"))
+        let (start, _) = recorded_with_data(dir.copy(), ["porter", "guest", "elder"], join(dir.copy(), "world"), exists("{dir}/plugins/porter.wasm"))
         var rig = start
         let trace = scene(mut rig)
         write_text(join(dir.copy(), "edits"), trace.join("\n"))!
@@ -657,7 +738,7 @@ pub fn main() {
     if let dir = variable("CALCITE_INVENTORY_EDITS_REPLAY") {
         let workers = case_workers()
         set_workers(workers)
-        var server = replayed_with_data(dir.copy(), ["porter", "guest"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/porter.wasm"))
+        var server = replayed_with_data(dir.copy(), ["porter", "guest", "elder"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/porter.wasm"))
         let report = server.replay_all()
         assert(report.same() and report.compared > 0, report.to_string())
         let d = mut server.driver.value else panic("no plugin")
@@ -667,12 +748,13 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_INVENTORY_EDITS_FIXTURES")
     let publish = "CALCITE_BUILD_INVENTORY_EDITS_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["porter", "guest"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["porter", "guest", "elder"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "porter", String(PORTER), "\"commands\", \"events\", \"persistence\", \"virtual\", \"world_write\"", runtime == "wasm", "1.170"))
+            assert(build_plugin(dir.copy(), "porter", String(PORTER), "\"commands\", \"events\", \"persistence\", \"virtual\", \"world_write\"", runtime == "wasm", "1.174"))
+            assert(build_plugin(dir.copy(), "elder", String(ELDER), "\"commands\", \"events\", \"virtual\", \"world_write\"", runtime == "wasm", "1.173"))
             assert(build_plugin(dir.copy(), "guest", String(GUEST), "\"commands\"", runtime == "wasm", "1.170"))
         }
         if published(dir.copy(), publish, runtime) { continue }
