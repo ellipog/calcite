@@ -3426,3 +3426,155 @@ int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t 
 | `quiet` | `bool` | Utelater lydene fra denne endringen. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_conversion_state
+
+Leser én type omdanning hos en lokal skapning.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende skapning fra grunnspillet i en innlastet chunk. |
+| `track` | `u32` | 1 vann, 2 puddersnø, 3 kurering av en zombielandsbyboer, 4 zombifisering. |
+
+Resultat: [`layout:LiveConversion`](types.md#liveconversion). Gjeldende tidsmåler, eksponering og flagg.
+
+## live_conversion_edit
+
+Endrer omdanningen hos en lokal skapning med en gang. Returnerer om noe ble endret. Det vanlige tikket avgjør fortsatt om skapningen omdannes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende skapning fra grunnspillet i en innlastet chunk. |
+| `track` | `u32` | 1 vann, 2 puddersnø, 3 kurering av en zombielandsbyboer, 4 zombifisering. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | Én kontrollert endring av denne typen omdanning. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_mob_timer
+
+Leser én tidtaker for en lokal skapning.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende skapning fra grunnspillet i en innlastet chunk. |
+| `timer` | `u32` | 1 levetidsgrense for vex, 2 medgått levetid for endermite, 3 ventetid før en allay kan lage en kopi. |
+
+Resultat: [`layout:LiveMobTimer`](types.md#livemobtimer). Tidtakeren og flaggene til skapningen.
+
+## live_mob_timer_set
+
+Stiller én tidtaker for en lokal skapning. Returnerer om den ble endret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende skapning fra grunnspillet i en innlastet chunk. |
+| `timer` | `u32` | 1 levetidsgrense for vex, 2 medgått levetid for endermite, 3 ventetid før en allay kan lage en kopi. |
+| `ticks` | `i32` | Minst null tikk. En endermite tillater opptil 2400. Bruk -1 for å fjerne grensen for en vex eller sette ventetiden til en allay på pause. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_creeper_fuse
+
+Leser lunta til en lokal creeper.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende creeper fra grunnspillet i en innlastet chunk. |
+
+Resultat: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Luntas tilstand og gjeldende flagg.
+
+## live_creeper_fuse_edit
+
+Endrer lunta til en creeper. Returnerer om noe ble endret. Neste tikk håndterer nedtellingen og en eventuell eksplosjon.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende creeper fra grunnspillet i en innlastet chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | Én samlet, kontrollert endring av lunta. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_bee_timers
+
+Leser tidtakerne til en lokal bie.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende bie fra grunnspillet i en innlastet chunk. |
+
+Resultat: [`layout:LiveBeeTimers`](types.md#livebeetimers). Biens gjeldende tellere og flagg.
+
+## live_bee_timers_edit
+
+Endrer biens tidtakere på stedet. Returnerer om noe ble endret. Når bien får nektar, nullstilles tiden uten nektar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende bie fra grunnspillet i en innlastet chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Én samlet, kontrollert endring av bien. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -187,6 +187,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Each `Reputation` holds the raw points. `weighted()` counts `major_negative` at −5, `minor_negative` at −1, `minor_positive` at 1, `major_positive` at 5 and `trading` at 1. It returns an `i64` score. Trade prices also depend on the offer and other effects.
 
+## Mob conversions
+
+Use `calcite.conversions` from a native plugin with `live`. The target must be a living, local vanilla mob in a fully loaded chunk. `live_conversion_state` reads one track without advancing it or drawing a random number. `live_conversion_edit` applies the edit immediately and returns `true` only if something changed. Protection can block an edit. A busy target gives `conflict`. When the server ticks entities on several threads, every target is busy during `LIVE_CALL_ENTITY_TICK`, so use `LIVE_CALL_TICK_END` there.
+
+This caps a running cure at 100 ticks and keeps the player’s UUID.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+`remaining` is `none` when idle and for zombification. SDK tick counts must be nonnegative. Zero on a countdown means the conversion is due on the next eligible tick. The normal spawn checks still apply.
+
+`water` checks for submerged eyes on `zombie`, `husk` and `frostbite`. `powder_snow` checks for `skeleton`, `zombie`, `husk` and `drowned` in powder snow without gear that prevents freezing. Pass `none` to stop and clear exposure. Disabling AI pauses both tracks. When exposure ends, the next AI tick clears that track. That includes a track you start on a mob that isn’t exposed.
+
+`cure` starts or retimes a `zombie_villager` cure, which runs even with AI disabled. Only a new cure removes Weakness and applies Strength. Use `quiet` to suppress the start sound. Strength has its own duration. Reloading a mob in the middle of a cure applies the usual start effects again and can extend Strength.
+
+`credit` changes the player on a running cure. For both `cure` and `credit`, `none` clears the player. An all-zero UUID still counts. `retime_cure` keeps the player or starts without one. `stop_cure` ends the cure and clears the player.
+
+For `piglin`, `piglin_brute` and `hoglin`, `zombification` sets elapsed ticks (0 to 300), immunity or both. `running` reflects the biome at the mob’s feet, its AI and its immunity. At 300 the next eligible tick triggers conversion. A safe biome or immunity resets the count on the next AI tick.
+
+## Mob timers
+
+`calcite.mob_timers` uses the same `live` access and protection rules as conversions. Edits apply immediately, change all selected fields together and return `true` only on a change. This example puts out a manually lit fuse and resets its progress.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Clearing `ignited` alone starts defusing. AI can prime the creeper again. Its fuse advances even with AI off. Only a normal tick can set off the blast. Keep `elapsed` within the new `duration` (1 to 32767 ticks). Neither progress nor direction is saved. Clients aren’t sent progress or duration, so the swelling they show can differ from an edited fuse. A charged creeper doubles the base radius (0 to 64).
+
+Pass `none` to `MobTimer.limit_vex` to remove the limit. `age_endermite` sets ticks lived. Only persistence pauses the count. At 2400 the next tick removes the endermite even if it is persistent or its AI is off. For `cooldown_allay`, -1 holds duplication and 0 allows it. `reset_allay` sets 6000 ticks.
+
+Use `BeeTimers.read` and `BeeEdit` for bees. Setting `nectar` to `true` resets `without_nectar`. A positive count with nectar is invalid. Setting `anger_ticks` to zero ends the anger, and a bee with AI drops its target on its next tick. AI can renew the anger. `since_sting` isn’t saved. With AI off, the sting and nectar counters pause while the hive delay keeps counting down. For positive anger ticks, the resulting game time must also be positive and fit in an `i64`.
+
+| SDK type | Read | Edit |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.

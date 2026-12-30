@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 166u
-#define CALCITE_V1_ABI_VERSION 0x100a6u
-#define CALCITE_V1_FN_COUNT 573u
+#define CALCITE_V1_ABI_MINOR 167u
+#define CALCITE_V1_ABI_VERSION 0x100a7u
+#define CALCITE_V1_FN_COUNT 581u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2205,6 +2205,109 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, pierce) == 20, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, glow_ticks) == 24, "CalciteV1LiveArrowEdit.glow_ticks is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, reserved) == 28, "CalciteV1LiveArrowEdit.reserved is at 28");
 
+/* One conversion track on a living mob. A running timer can have zero ticks left. */
+typedef struct CalciteV1LiveConversion {
+    uint64_t player_most;
+    uint64_t player_least;
+    int32_t elapsed;
+    int32_t remaining;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1LiveConversion;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveConversion) == 32, "CalciteV1LiveConversion is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, player_most) == 0, "CalciteV1LiveConversion.player_most is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, player_least) == 8, "CalciteV1LiveConversion.player_least is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, elapsed) == 16, "CalciteV1LiveConversion.elapsed is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, remaining) == 20, "CalciteV1LiveConversion.remaining is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, flags) == 24, "CalciteV1LiveConversion.flags is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversion, reserved) == 28, "CalciteV1LiveConversion.reserved is at 28");
+
+/* Change selected fields of one conversion track. Unselected fields must be zero. */
+typedef struct CalciteV1LiveConversionEdit {
+    uint64_t player_most;
+    uint64_t player_least;
+    int32_t ticks;
+    uint32_t fields;
+} CalciteV1LiveConversionEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveConversionEdit) == 24, "CalciteV1LiveConversionEdit is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversionEdit, player_most) == 0, "CalciteV1LiveConversionEdit.player_most is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversionEdit, player_least) == 8, "CalciteV1LiveConversionEdit.player_least is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversionEdit, ticks) == 16, "CalciteV1LiveConversionEdit.ticks is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveConversionEdit, fields) == 20, "CalciteV1LiveConversionEdit.fields is at 20");
+
+/* One mob timer. The meaning of ticks depends on the kind of timer. */
+typedef struct CalciteV1LiveMobTimer {
+    int32_t ticks;
+    uint32_t flags;
+} CalciteV1LiveMobTimer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveMobTimer) == 8, "CalciteV1LiveMobTimer is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMobTimer, ticks) == 0, "CalciteV1LiveMobTimer.ticks is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveMobTimer, flags) == 4, "CalciteV1LiveMobTimer.flags is at 4");
+
+/* A creeper's current fuse, before its next tick. */
+typedef struct CalciteV1LiveCreeperFuse {
+    int32_t elapsed;
+    int32_t duration;
+    int32_t radius;
+    int32_t direction;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1LiveCreeperFuse;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveCreeperFuse) == 24, "CalciteV1LiveCreeperFuse is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, elapsed) == 0, "CalciteV1LiveCreeperFuse.elapsed is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, duration) == 4, "CalciteV1LiveCreeperFuse.duration is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, radius) == 8, "CalciteV1LiveCreeperFuse.radius is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, direction) == 12, "CalciteV1LiveCreeperFuse.direction is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, flags) == 16, "CalciteV1LiveCreeperFuse.flags is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperFuse, reserved) == 20, "CalciteV1LiveCreeperFuse.reserved is at 20");
+
+/* Change a creeper's fuse in place. Fields left out must be zero. */
+typedef struct CalciteV1LiveCreeperEdit {
+    int32_t elapsed;
+    int32_t duration;
+    int32_t radius;
+    uint32_t fields;
+} CalciteV1LiveCreeperEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveCreeperEdit) == 16, "CalciteV1LiveCreeperEdit is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperEdit, elapsed) == 0, "CalciteV1LiveCreeperEdit.elapsed is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperEdit, duration) == 4, "CalciteV1LiveCreeperEdit.duration is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperEdit, radius) == 8, "CalciteV1LiveCreeperEdit.radius is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveCreeperEdit, fields) == 12, "CalciteV1LiveCreeperEdit.fields is at 12");
+
+/* A bee's counters and flags before its next tick. */
+typedef struct CalciteV1LiveBeeTimers {
+    int32_t without_nectar;
+    int32_t hive_delay;
+    int32_t crops;
+    int32_t since_sting;
+    int32_t anger_ticks;
+    uint32_t flags;
+} CalciteV1LiveBeeTimers;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveBeeTimers) == 24, "CalciteV1LiveBeeTimers is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, without_nectar) == 0, "CalciteV1LiveBeeTimers.without_nectar is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, hive_delay) == 4, "CalciteV1LiveBeeTimers.hive_delay is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, crops) == 8, "CalciteV1LiveBeeTimers.crops is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, since_sting) == 12, "CalciteV1LiveBeeTimers.since_sting is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, anger_ticks) == 16, "CalciteV1LiveBeeTimers.anger_ticks is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeTimers, flags) == 20, "CalciteV1LiveBeeTimers.flags is at 20");
+
+/* Change a bee's counters and flags together. Unselected fields must be zero. */
+typedef struct CalciteV1LiveBeeEdit {
+    int32_t without_nectar;
+    int32_t hive_delay;
+    int32_t crops;
+    int32_t since_sting;
+    int32_t anger_ticks;
+    uint32_t fields;
+} CalciteV1LiveBeeEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveBeeEdit) == 24, "CalciteV1LiveBeeEdit is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, without_nectar) == 0, "CalciteV1LiveBeeEdit.without_nectar is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, hive_delay) == 4, "CalciteV1LiveBeeEdit.hive_delay is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, crops) == 8, "CalciteV1LiveBeeEdit.crops is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, since_sting) == 12, "CalciteV1LiveBeeEdit.since_sting is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, anger_ticks) == 16, "CalciteV1LiveBeeEdit.anger_ticks is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveBeeEdit, fields) == 20, "CalciteV1LiveBeeEdit.fields is at 20");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2789,6 +2892,14 @@ typedef struct CalciteHostV1 {
     int32_t (*live_equipment_apply)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
     int32_t (*entity_display_update)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
     int32_t (*entity_display_delay)(void* host, uint64_t ctx, uint64_t entity, int32_t* out);
+    int32_t (*live_conversion_state)(void* host, uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_conversion_edit)(void* host, uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*live_mob_timer)(void* host, uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_mob_timer_set)(void* host, uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+    int32_t (*live_creeper_fuse)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_creeper_fuse_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*live_bee_timers)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_bee_timers_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5640,6 +5751,28 @@ CALCITE_V1_IMPORT("live_equipment_apply") int32_t calcite_v1_live_equipment_appl
 CALCITE_V1_IMPORT("entity_display_update") int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Read the start delay tracked by a display. (ID 572) */
 CALCITE_V1_IMPORT("entity_display_delay") int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+/* Read one conversion track on a local mob. (ID 573) */
+CALCITE_V1_IMPORT("live_conversion_state") int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+/* Change a local mob's conversion in place. Returns whether it changed. The normal tick still
+ * decides if it converts. (ID 574)
+ */
+CALCITE_V1_IMPORT("live_conversion_edit") int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+/* Read one timer on a local mob. (ID 575) */
+CALCITE_V1_IMPORT("live_mob_timer") int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+/* Set one timer on a local mob. Returns whether it changed. (ID 576) */
+CALCITE_V1_IMPORT("live_mob_timer_set") int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+/* Read a local creeper's fuse. (ID 577) */
+CALCITE_V1_IMPORT("live_creeper_fuse") int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Change a creeper's fuse. Returns whether it changed. The next tick handles the countdown and any
+ * explosion. (ID 578)
+ */
+CALCITE_V1_IMPORT("live_creeper_fuse_edit") int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+/* Read a local bee's timers. (ID 579) */
+CALCITE_V1_IMPORT("live_bee_timers") int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Change a bee's timers in place. Returns whether anything changed. Giving nectar resets the time
+ * without it. (ID 580)
+ */
+CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -3426,3 +3426,155 @@ int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t 
 | `quiet` | `bool` | 不播放此次更换装备的声音。 |
 
 是则返回 1，否则返回 0。
+
+## live_conversion_state
+
+读取本地生物的一种转化状态。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中活着的原版生物。 |
+| `track` | `u32` | 1 水，2 细雪，3 治疗僵尸村民，4 僵尸化。 |
+
+结果： [`layout:LiveConversion`](types.md#liveconversion). 当前计时、暴露情况和标志位。
+
+## live_conversion_edit
+
+直接修改本地生物的转化状态。返回状态是否发生变化。生物是否转化仍由正常的游戏刻决定。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中活着的原版生物。 |
+| `track` | `u32` | 1 水，2 细雪，3 治疗僵尸村民，4 僵尸化。 |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | 对这种转化执行的一次经过校验的修改。 |
+
+是则返回 1，否则返回 0。
+
+## live_mob_timer
+
+读取本地生物的一项计时。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版生物。 |
+| `timer` | `u32` | 1 恼鬼的生存时限，2 末影螨已存活的时间，3 悦灵的复制冷却时间。 |
+
+结果： [`layout:LiveMobTimer`](types.md#livemobtimer). 计时和生物的标志。
+
+## live_mob_timer_set
+
+设置本地生物的一项计时。返回计时是否发生变化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版生物。 |
+| `timer` | `u32` | 1 恼鬼的生存时限，2 末影螨已存活的时间，3 悦灵的复制冷却时间。 |
+| `ticks` | `i32` | 刻数不能为负，末影螨最多为 2400 刻。用 -1 取消恼鬼的生存时限或暂停悦灵的冷却计时。 |
+
+是则返回 1，否则返回 0。
+
+## live_creeper_fuse
+
+读取本地苦力怕的引信。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版苦力怕。 |
+
+结果： [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). 当前的引信状态和标志。
+
+## live_creeper_fuse_edit
+
+修改苦力怕的引信。返回是否有变化。下一刻会推进倒计时，若已到期则爆炸。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版苦力怕。 |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | 一次经过校验的引信修改。 |
+
+是则返回 1，否则返回 0。
+
+## live_bee_timers
+
+读取本地蜜蜂的计时。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版蜜蜂。 |
+
+结果： [`layout:LiveBeeTimers`](types.md#livebeetimers). 蜜蜂当前的计数器和标志。
+
+## live_bee_timers_edit
+
+直接修改蜜蜂的计时。返回是否有变化。给予花蜜会将没有花蜜的时间清零。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载区块中仍存活的原版蜜蜂。 |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | 一次经过校验的蜜蜂状态修改。 |
+
+是则返回 1，否则返回 0。

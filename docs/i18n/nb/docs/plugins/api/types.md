@@ -2113,3 +2113,86 @@ Valgte endringer på en vanlig pil eller spektralpil. Verdier som ikke er valgt,
 | `pierce` | `i32` | 20 | Gjennomtrengningsnivå fra 0 til 127. |
 | `glow_ticks` | `i32` | 24 | Varighet på minst 0 ticks, bare for spektralpiler. |
 | `reserved` | `u32` | 28 | Må være null selv når andre felt ignoreres. |
+
+### LiveConversion
+
+Én type omdanning hos en levende skapning. En aktiv nedtelling kan ha null tikk igjen. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Øvre halvdel av UUID-en til spilleren som kurerer landsbyboeren, eller null. |
+| `player_least` | `u64` | 8 | Nedre halvdel av UUID-en til spilleren som kurerer landsbyboeren, eller null. |
+| `elapsed` | `i32` | 16 | Antall tikk utsatt for vann, puddersnø eller zombifisering. Ved kurering er verdien null. Etter nullstilling kan den være -1. |
+| `remaining` | `i32` | 20 | Antall tikk igjen av nedtellingen, eller -1 ved inaktiv nedtelling eller zombifisering. |
+| `flags` | `u32` | 24 | Bitene 1 pågår, 2 immun mot zombifisering, 4 KI slått av, 8 spiller registrert for kuren, 16 utsatt. Ved zombifisering betyr pågår at skapningen oppfyller vilkårene her og nå. |
+| `reserved` | `u32` | 28 | Null. |
+
+### LiveConversionEdit
+
+Endrer valgte felt for én type omdanning. De øvrige feltene må være null. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Øvre halvdel av UUID-en til spilleren som kurerer landsbyboeren. |
+| `player_least` | `u64` | 8 | Nedre halvdel av UUID-en til spilleren som kurerer landsbyboeren. |
+| `ticks` | `i32` | 16 | Antall tikk i nedtellingen, -1 for å stoppe den og nullstille eksponeringen, eller 0 til 300 tikk som har gått ved zombifisering. |
+| `fields` | `u32` | 20 | Bitene 1 angi tikk, 2 sett eller fjern spilleren for kuren, 4 spiller registrert, 8 angi immunitet, 16 immun, 32 start kuren uten lyd. Spilleren er bare registrert mens kuren telles ned. |
+
+### LiveMobTimer
+
+Én tidtaker for en skapning. Hva tikkene måler, avhenger av typen tidtaker. 8 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Tikk igjen av levetiden til en vex, tikk en endermite har levd eller ventetiden før en allay kan lage en kopi av seg selv. |
+| `flags` | `u32` | 4 | Bitene 1 tidtaker finnes, 2 varig lagring kreves, 4 allay kan lage en kopi, 8 KI av. En vex uten tidsgrense oppgir null tikk og har bit 1 av. |
+
+### LiveCreeperFuse
+
+Lunta til en creeper før neste tikk. 24 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Antall tikk creeperen har blåst seg opp. Et fall kan gi en negativ verdi når lunta er kort. |
+| `duration` | `i32` | 4 | Antall tikk som utløser eksplosjonen. |
+| `radius` | `i32` | 8 | Grunnradius for eksplosjonen før ladningen dobler den. |
+| `direction` | `i32` | 12 | Om creeperen blåser seg opp eller krymper. |
+| `flags` | `u32` | 16 | Bitene 1 tent, 2 ladet, 4 KI av. |
+| `reserved` | `u32` | 20 | Null. |
+
+### LiveCreeperEdit
+
+Endrer lunta til en creeper på stedet. Utelatte felt må være null. 16 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Medgåtte tikk fra null til og med den nye varigheten. |
+| `duration` | `i32` | 4 | Luntas varighet fra 1 til 32767 tikk. |
+| `radius` | `i32` | 8 | Grunnradius fra 0 til 64. |
+| `fields` | `u32` | 12 | Bitene 1 angi medgått tid, 2 angi varighet, 4 angi radius, 8 angi tenning, 16 tent, 32 angi ladning, 64 ladet. Når du slukker lunta, begynner creeperen å krympe. |
+
+### LiveBeeTimers
+
+Tellere og flagg for en bie før neste tikk. 24 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tikk uten nektar siden pollinering. |
+| `hive_delay` | `i32` | 4 | Tikk til bien får gå inn i en kube. |
+| `crops` | `i32` | 8 | Antall planter bien har fått til å vokse siden pollinering. |
+| `since_sting` | `i32` | 12 | Tikk siden bien stakk. |
+| `anger_ticks` | `i32` | 16 | Tikk igjen av sinnet, høyst 2147483647. |
+| `flags` | `u32` | 20 | Bitene 1 har nektar, 2 har stukket, 4 ruller, 8 pollinerer, 16 KI av. |
+
+### LiveBeeEdit
+
+Endrer biens tellere og flagg samlet. Felt som ikke er valgt, må være null. 24 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tikk uten nektar, minst null. Bruk null hvis bien skal ha nektar. |
+| `hive_delay` | `i32` | 4 | Ventetid før bien går inn i en kube, minst null. |
+| `crops` | `i32` | 8 | Antall planter, minst null. |
+| `since_sting` | `i32` | 12 | Tikk siden stikket, fra 0 til 1200. |
+| `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter sinnet, og en bie med KI gir opp målet ved neste tikk. |
+| `fields` | `u32` | 20 | Bitene 1 angi tikk uten nektar, 2 angi ventetid ved kuben, 4 angi antall planter, 8 angi tikk siden stikket, 16 angi sinne, 32 angi nektar, 64 har nektar, 128 angi om bien har stukket, 256 har stukket. |

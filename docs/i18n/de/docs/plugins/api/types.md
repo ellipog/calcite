@@ -2113,3 +2113,86 @@ Ausgewählte Änderungen an einem normalen Pfeil oder Spektralpfeil. Nicht ausge
 | `pierce` | `i32` | 20 | Durchschlagsstufe von 0 bis 127. |
 | `glow_ticks` | `i32` | 24 | Mindestens 0 Ticks, nur für Spektralpfeile. |
 | `reserved` | `u32` | 28 | Muss auch dann null sein, wenn andere Felder ignoriert werden. |
+
+### LiveConversion
+
+Ein Umwandlungsvorgang bei einer lebenden Kreatur. Auch bei einem laufenden Countdown können noch null Ticks übrig sein. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Obere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird, oder null. |
+| `player_least` | `u64` | 8 | Untere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird, oder null. |
+| `elapsed` | `i32` | 16 | Anzahl der Ticks unter dem Einfluss von Wasser, Pulverschnee oder Zombifizierung. Bei Heilung null. Nach dem Zurücksetzen ist auch -1 möglich. |
+| `remaining` | `i32` | 20 | Verbleibende Ticks des Countdowns, bei Inaktivität oder Zombifizierung -1. |
+| `flags` | `u32` | 24 | Bits 1 aktiv, 2 immun gegen Zombifizierung, 4 KI deaktiviert, 8 Spieler für die Heilung eingetragen, 16 den auslösenden Bedingungen ausgesetzt. Bei der Zombifizierung bedeutet aktiv, dass die Kreatur hier gerade die Bedingungen erfüllt. |
+| `reserved` | `u32` | 28 | Null. |
+
+### LiveConversionEdit
+
+Ändert die ausgewählten Felder eines Umwandlungsvorgangs. Alle übrigen Felder müssen null sein. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Obere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird. |
+| `player_least` | `u64` | 8 | Untere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird. |
+| `ticks` | `i32` | 16 | Ticks des Countdowns, -1 zum Anhalten und Zurücksetzen der Einwirkzeit oder 0 bis 300 verstrichene Ticks bei der Zombifizierung. |
+| `fields` | `u32` | 20 | Bits 1 Ticks setzen, 2 Spieler für die Heilung eintragen oder entfernen, 4 Spieler eingetragen, 8 Immunität setzen, 16 immun, 32 Heilung lautlos starten. Der Spieler bleibt nur bei laufendem Heilungs-Countdown eingetragen. |
+
+### LiveMobTimer
+
+Ein Timer einer Kreatur. Was die Ticks messen, hängt vom Timer ab. 8 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Verbleibende Lebenszeit eines Plagegeists, bisherige Lebenszeit einer Endermite oder Wartezeit bis zur nächsten Verdopplung eines Hilfsgeists, jeweils in Ticks. |
+| `flags` | `u32` | 4 | Bits 1 Timer vorhanden, 2 Persistenz erforderlich, 4 Hilfsgeist bereit zur Verdopplung, 8 KI deaktiviert. Ein Plagegeist ohne Zeitlimit meldet null Ticks und lässt Bit 1 frei. |
+
+### LiveCreeperFuse
+
+Zündstand eines Creepers vor dem nächsten Tick. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Anzahl der Ticks, die der Creeper bereits anschwillt. Bei kurzer Zündzeit kann der Wert nach einem Sturz negativ sein. |
+| `duration` | `i32` | 4 | Anzahl der Ticks, bei der der Creeper explodiert. |
+| `radius` | `i32` | 8 | Grundradius der Explosion vor der Verdopplung durch Aufladung. |
+| `direction` | `i32` | 12 | Gibt an, ob der Creeper anschwillt oder abschwillt. |
+| `flags` | `u32` | 16 | Bits 1 gezündet, 2 aufgeladen, 4 KI deaktiviert. |
+| `reserved` | `u32` | 20 | Null. |
+
+### LiveCreeperEdit
+
+Ändert den Zündstand eines Creepers direkt. Ausgelassene Felder müssen null sein. 16 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Verstrichene Ticks von null bis einschließlich der neuen Zünddauer. |
+| `duration` | `i32` | 4 | Zünddauer von 1 bis 32767 Ticks. |
+| `radius` | `i32` | 8 | Grundradius von 0 bis 64. |
+| `fields` | `u32` | 12 | Bits 1 verstrichene Zeit setzen, 2 Dauer setzen, 4 Radius setzen, 8 Zündung setzen, 16 gezündet, 32 Ladung setzen, 64 aufgeladen. Beim Löschen der Zündung beginnt der Creeper abzuschwellen. |
+
+### LiveBeeTimers
+
+Zähler und Flags einer Biene vor dem nächsten Tick. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks ohne Nektar seit der Bestäubung. |
+| `hive_delay` | `i32` | 4 | Ticks, bis die Biene in einen Bienenstock darf. |
+| `crops` | `i32` | 8 | Anzahl der Nutzpflanzen, die die Biene seit der Bestäubung wachsen ließ. |
+| `since_sting` | `i32` | 12 | Ticks seit dem Stich der Biene. |
+| `anger_ticks` | `i32` | 16 | Verbleibende Wut in Ticks, höchstens 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 trägt Nektar, 2 hat gestochen, 4 rollt sich, 8 bestäubt, 16 KI deaktiviert. |
+
+### LiveBeeEdit
+
+Ändert Zähler und Flags einer Biene zusammen. Nicht ausgewählte Felder müssen null sein. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks ohne Nektar, mindestens null. Gib null an, wenn die Biene anschließend Nektar trägt. |
+| `hive_delay` | `i32` | 4 | Wartezeit vor dem Eintritt in einen Bienenstock, mindestens null. |
+| `crops` | `i32` | 8 | Anzahl der Nutzpflanzen, mindestens null. |
+| `since_sting` | `i32` | 12 | Ticks seit dem Stich, von 0 bis 1200. |
+| `anger_ticks` | `i32` | 16 | Dauer der Wut in Ticks, mindestens null. Null beendet die Wut, und eine Biene mit KI gibt ihr Ziel im nächsten Tick auf. |
+| `fields` | `u32` | 20 | Bits 1 Ticks ohne Nektar setzen, 2 Wartezeit am Stock setzen, 4 Anzahl der Nutzpflanzen setzen, 8 Ticks seit dem Stich setzen, 16 Wut setzen, 32 Nektarstatus setzen, 64 trägt Nektar, 128 Stichstatus setzen, 256 hat gestochen. |

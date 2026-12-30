@@ -2113,3 +2113,86 @@ Alterações selecionadas em uma flecha comum ou espectral. Os valores não sele
 | `pierce` | `i32` | 20 | Nível de perfuração de 0 a 127. |
 | `glow_ticks` | `i32` | 24 | Duração em ticks maior ou igual a zero, só para flechas espectrais. |
 | `reserved` | `u32` | 28 | Deve ser zero mesmo quando outros campos são ignorados. |
+
+### LiveConversion
+
+Estado de um tipo de conversão de uma criatura viva. Uma contagem regressiva ativa pode ter zero ticks restantes. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Metade mais significativa do UUID do jogador responsável pela cura, ou zero. |
+| `player_least` | `u64` | 8 | Metade menos significativa do UUID do jogador responsável pela cura, ou zero. |
+| `elapsed` | `i32` | 16 | Ticks de exposição à água, à neve fofa ou à zumbificação. Vale zero na cura e pode valer -1 depois de limpar a exposição. |
+| `remaining` | `i32` | 20 | Ticks restantes da contagem regressiva, ou -1 se estiver inativa ou se for zumbificação. |
+| `flags` | `u32` | 24 | Bits 1 em andamento, 2 imune à zumbificação, 4 IA desligada, 8 jogador responsável pela cura registrado, 16 em exposição. Na zumbificação, em andamento indica que a criatura atende às condições no local atual. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Altera os campos selecionados de um tipo de conversão. Os demais devem valer zero. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Metade mais significativa do UUID do jogador responsável pela cura. |
+| `player_least` | `u64` | 8 | Metade menos significativa do UUID do jogador responsável pela cura. |
+| `ticks` | `i32` | 16 | Ticks da contagem regressiva, -1 para parar e limpar a exposição, ou de 0 a 300 ticks decorridos para a zumbificação. |
+| `fields` | `u32` | 20 | Bits 1 definir ticks, 2 atribuir ou remover o jogador responsável pela cura, 4 jogador registrado, 8 definir imunidade, 16 imune, 32 iniciar a cura em silêncio. A cura só mantém o jogador enquanto a contagem está ativa. |
+
+### LiveMobTimer
+
+Um temporizador de uma criatura. O significado dos ticks depende do tipo de temporizador. 8 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticks de vida restantes de um vex, ticks que um endermite já viveu ou tempo de recarga da duplicação de um allay. |
+| `flags` | `u32` | 4 | Bits 1 tem temporizador, 2 exige persistência, 4 allay pronto para se duplicar, 8 IA desativada. Um vex sem limite informa zero ticks e deixa o bit 1 desligado. |
+
+### LiveCreeperFuse
+
+Estado do pavio de um creeper antes do próximo tick. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks que o creeper já passou inflando. Uma queda pode deixar esse valor negativo se o pavio for curto. |
+| `duration` | `i32` | 4 | Número de ticks até o creeper explodir. |
+| `radius` | `i32` | 8 | Raio base da explosão antes de a carga dobrá-lo. |
+| `direction` | `i32` | 12 | Indica se o creeper está inflando ou desinflando. |
+| `flags` | `u32` | 16 | Bits 1 pavio aceso, 2 creeper carregado, 4 IA desativada. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Altera o pavio do creeper na hora. Os campos omitidos devem valer zero. 16 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks decorridos, de zero até a duração resultante, inclusive. |
+| `duration` | `i32` | 4 | Duração do pavio, de 1 a 32767 ticks. |
+| `radius` | `i32` | 8 | Raio base de 0 a 64. |
+| `fields` | `u32` | 12 | Bits 1 definir tempo decorrido, 2 definir duração, 4 definir raio, 8 definir ignição, 16 pavio aceso, 32 definir carga, 64 carregado. Apagar o pavio também faz o creeper começar a desinflar. |
+
+### LiveBeeTimers
+
+Contadores e indicadores de uma abelha antes do próximo tick. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sem néctar desde a polinização. |
+| `hive_delay` | `i32` | 4 | Ticks até a abelha poder entrar em uma colmeia. |
+| `crops` | `i32` | 8 | Quantidade de plantações que a abelha fez crescer desde a polinização. |
+| `since_sting` | `i32` | 12 | Ticks desde que a abelha picou. |
+| `anger_ticks` | `i32` | 16 | Ticks de raiva restantes, no máximo 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 tem néctar, 2 já picou, 4 está girando, 8 está polinizando, 16 IA desativada. |
+
+### LiveBeeEdit
+
+Altera os contadores e indicadores da abelha de uma só vez. Campos não selecionados devem valer zero. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sem néctar, a partir de zero. Use zero se a abelha ficar com néctar. |
+| `hive_delay` | `i32` | 4 | Espera de zero ou mais ticks antes de entrar em uma colmeia. |
+| `crops` | `i32` | 8 | Quantidade de plantações igual ou superior a zero. |
+| `since_sting` | `i32` | 12 | Ticks desde a picada, de 0 a 1200. |
+| `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
+| `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |

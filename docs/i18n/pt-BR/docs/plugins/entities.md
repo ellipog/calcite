@@ -187,6 +187,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 e `trading` por 1. A soma tem o tipo `i64`. Os preços também dependem da oferta e de outros efeitos.
 
+## Conversão de criaturas {#mob-conversions}
+
+Use `calcite.conversions` em um plugin nativo com `live`. O alvo precisa ser uma criatura local do jogo base, viva e em um chunk totalmente carregado. `live_conversion_state` lê uma conversão sem avançar o tempo nem sortear números. `live_conversion_edit` aplica a alteração na hora e só retorna `true` se algo mudou. A proteção pode impedir a alteração. Um alvo ocupado resulta em `conflict`. Quando o servidor processa as entidades em várias threads, todos os alvos ficam ocupados durante `LIVE_CALL_ENTITY_TICK`. Nesse caso, use `LIVE_CALL_TICK_END`.
+
+Este exemplo limita a 100 ticks o tempo restante de uma cura em andamento e mantém o UUID do jogador.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Sem contagem ativa ou durante a zumbificação, `remaining` vale `none`. O SDK aceita quantidades de ticks iguais ou superiores a zero. Quando a contagem chega a zero, o jogo tenta a conversão no próximo tick em que as condições forem atendidas. As regras normais de geração continuam valendo.
+
+`water` verifica se `zombie`, `husk` ou `frostbite` está com os olhos debaixo d’água. `powder_snow` verifica se `skeleton`, `zombie`, `husk` ou `drowned` está na neve fofa sem equipamento que evite o congelamento. Passe `none` para parar a conversão e limpar a exposição. Desligar a IA pausa as duas conversões. Quando a exposição termina, o próximo tick da IA apaga o progresso correspondente. Isso também vale para uma conversão iniciada em um mob que não está exposto.
+
+`cure` inicia a cura de um `zombie_villager` ou altera o tempo restante. A cura continua mesmo com a IA desligada. Só o início remove Fraqueza e aplica Força. Use `quiet` para suprimir o som inicial. Força tem duração própria. Recarregar a criatura durante a cura aplica os efeitos iniciais de novo e pode prolongar a Força.
+
+`credit` muda o jogador responsável por uma cura em andamento. Em `cure` e `credit`, `none` remove a atribuição. Um UUID só de zeros conta como informado. `retime_cure` mantém o jogador ou inicia a cura sem atribuí-la a ninguém. `stop_cure` interrompe a cura e também remove a atribuição.
+
+Para `piglin`, `piglin_brute` e `hoglin`, `zombification` define os ticks decorridos (de 0 a 300), a imunidade ou ambos. `running` depende do bioma aos pés da criatura, da IA e da imunidade. Ao chegar a 300, a conversão é acionada no próximo tick que atender às condições. Em um bioma seguro ou com imunidade, o contador volta a zero no próximo tick da IA.
+
+## Temporizadores de criaturas {#mob-timers}
+
+`calcite.mob_timers` segue as mesmas regras de acesso com `live` e de proteção das conversões. Todos os campos escolhidos são atualizados juntos, na hora. A chamada só retorna `true` se algo mudar. O exemplo apaga um pavio aceso à mão e zera o tempo decorrido.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Desativar apenas `ignited` faz o creeper começar a desinflar. A IA pode ativá-lo de novo. A contagem do pavio continua mesmo com a IA desligada. A explosão ocorre em um tick normal. `elapsed` não pode ultrapassar a nova `duration` (de 1 a 32767 ticks). O progresso e a direção não são salvos. Os clientes não recebem o progresso nem a duração, então o inchaço que eles mostram pode não corresponder a um pavio alterado. A carga dobra o raio base (de 0 a 64).
+
+Passe `none` a `MobTimer.limit_vex` para remover o limite de vida. `age_endermite` define quantos ticks o endermite já viveu. Só a persistência pausa a contagem. Ao chegar a 2400, o próximo tick remove o endermite mesmo com persistência ou com a IA desligada. Em `cooldown_allay`, -1 suspende a duplicação e 0 a permite. `reset_allay` define uma recarga de 6000 ticks.
+
+Para abelhas, use `BeeTimers.read` e `BeeEdit`. Definir `nectar` como `true` zera `without_nectar`. Se a abelha tiver néctar, esse valor não pode ser positivo. Zerar `anger_ticks` encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. A IA pode deixar a abelha com raiva de novo. `since_sting` não é salvo. Com a IA desligada, os contadores da picada e do tempo sem néctar param. O tempo de espera para entrar na colmeia continua diminuindo. Se a duração da raiva for positiva, o instante em que ela termina também precisa ser positivo e caber em um `i64`.
+
+| Tipo do SDK | Leitura | Alteração |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Chamadas {#calls}
 
 Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para uma que não existe mais e com `bad_handle` para um handle que não é de uma entidade. As chamadas que alteram algo exigem `world_write`, e uma entidade que uma chamada cria pode ser alterada mais adiante nessa mesma chamada.

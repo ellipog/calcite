@@ -6,6 +6,8 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
+import plugin.abi_v1.{LiveBeeEdit, LiveBeeTimers, LiveConversion, LiveConversionEdit, LiveCreeperEdit, LiveCreeperFuse, LiveMobTimer}
+import world.mob_timers.{MobTimerEdit, TimerEffects, bee_timers, conversion_state, creeper_fuse, mob_timer}
 import plugin.abi_v1.{LiveArrowEdit, LiveProjectile}
 import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
@@ -542,6 +544,9 @@ import world.spawn_area.{NATURAL_RADIUS, SpawnArea}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
 import world.world_causes.{cause_bit}
+import world.mob.{MONSTER_OWN}
+import world.entity_data.{MOB_FLAGS, NO_AI_FLAG}
+import world.effects.{STRENGTH}
 import world.guards.{BLOCKS, ENTITIES, GuardBox, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_EXPLOSION}
@@ -191138,6 +191143,339 @@ fn ticking_server(net: Net) -> (Network, usize) {
     return (server, slot)
 }
 
+fn load_live_mob_chunk(server: mut Network) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    server.levels[0].pump()
+    assert(server.levels[0].peek_chunk(pos) and server.levels[0].full(pos))
+}
+
+@test
+fn live_conversion_keeps_the_other_tracker_and_checks_the_whole_edit() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    var husk = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), HUSK, 0, 7, 123, 8.5, 64.0, 8.5)
+    husk.living.body.water_eyes = true
+    husk.living.body.in_powder_snow = true
+    husk.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+    husk.affliction_time = 533
+    husk.freeze_affliction_time = 90
+    let seed = husk.living.body.random.raw_seed()
+    let uuid = husk.living.body.uuid
+    rows.list.add_mob(husk)
+    server.put_entities(0, rows)
+    let here = AbiHandle { raw: mob_handle(7) }
+    var water = LiveConversion {}
+    let start = LiveConversionEdit { fields: 1, ticks: 0 }
+    assert(server.on_live_conversion_state(AbiHandle { raw: 0 }, 1, mut water) == STATUS_BAD_HANDLE)
+    assert(server.on_live_conversion_edit(AbiHandle { raw: mob_handle(15) }, 1, start) == STATUS_STALE_HANDLE)
+    assert(server.on_live_conversion_edit(here, 1, start) == STATUS_NOT_FOUND)
+    load_live_mob_chunk(mut server)
+    assert(server.on_live_conversion_state(here, 1, mut water) == STATUS_OK)
+    assert(water.flags == 20 and water.remaining == -1 and water.elapsed == 533)
+    assert(server.on_live_conversion_edit(here, 3, start) == STATUS_BAD_ARGUMENT)
+    for bad in [
+        LiveConversionEdit {},
+        LiveConversionEdit { fields: 65 },
+        LiveConversionEdit { fields: 1, ticks: -2 },
+        LiveConversionEdit { fields: 3 },
+        LiveConversionEdit { fields: 9 },
+        LiveConversionEdit { fields: 17 },
+        LiveConversionEdit { fields: 33 },
+        LiveConversionEdit { fields: 1, player_least: 1 },
+    ] {
+        assert(server.on_live_conversion_edit(here, 1, bad) == STATUS_BAD_ARGUMENT)
+    }
+    var guards = Guards()
+    guards.set(String("wards"), GuardSet { boxes: [GuardBox { min_x: 0, min_y: 48, min_z: 0, max_x: 15, max_y: 80, max_z: 15, deny: cause_bit(CAUSE_PLUGIN) }] })
+    server.levels[0].set_guards(some(Shared(guards)))
+    assert(server.on_live_conversion_edit(here, 1, start) == STATUS_CONFLICT)
+    server.levels[0].set_guards(none)
+    var initial = LiveConversion {}
+    assert(server.on_live_conversion_state(here, 1, mut initial) == STATUS_OK and initial == water)
+    assert(server.on_live_conversion_edit(here, 1, start) == 1)
+    assert(server.on_live_conversion_edit(here, 1, start) == 0)
+    assert(server.on_live_conversion_edit(here, 2, LiveConversionEdit { fields: 1, ticks: 81 }) == 1)
+    assert(server.on_live_conversion_state(here, 1, mut water) == STATUS_OK)
+    assert(water.flags == 21 and water.remaining == 0 and water.elapsed == 533)
+    let stop = LiveConversionEdit { fields: 1, ticks: -1 }
+    assert(server.on_live_conversion_edit(here, 1, stop) == 1)
+    assert(server.on_live_conversion_edit(here, 1, stop) == 0)
+    assert(server.on_live_conversion_state(here, 1, mut water) == STATUS_OK)
+    assert(water.flags == 20 and water.remaining == -1 and water.elapsed == -1)
+    var snow = LiveConversion {}
+    assert(server.on_live_conversion_state(here, 2, mut snow) == STATUS_OK)
+    assert(snow.flags == 21 and snow.remaining == 81 and snow.elapsed == 90)
+    let after = server.entities[0]!.value!.list.mob(7)
+    assert(after.living.body.random.raw_seed() == seed and after.living.body.uuid == uuid)
+    let Tag.Compound(tag) = after.saved() else panic("husk")
+    assert(int_or(tag, "DrownedConversionTime", -2) == -1)
+    assert(int_or(tag, "FrostbiteConversionTime", -2) == 81)
+}
+
+@test
+fn live_conversion_credit_and_retiming_do_not_restart_a_cure() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    load_live_mob_chunk(mut server)
+    var rows = server.take_entities(0)
+    var zombie = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE_VILLAGER, 0, 8, 133, 8.5, 64.0, 8.5)
+    var sounds = List<EntitySound>()
+    assert(zombie.add_effect(server.living_facts!, ActiveEffect.new(WEAKNESS, 600, 0), mut sounds))
+    assert(zombie.add_effect(server.living_facts!, ActiveEffect.new(SPEED, 200, 0), mut sounds))
+    rows.list.add_mob(zombie)
+    server.put_entities(0, rows)
+    let here = AbiHandle { raw: mob_handle(8) }
+    var state = LiveConversion {}
+    for bad in [
+        LiveConversionEdit { fields: 6 },
+        LiveConversionEdit { fields: 5, ticks: 10 },
+        LiveConversionEdit { fields: 3, ticks: -1 },
+        LiveConversionEdit { fields: 33, ticks: -1 },
+        LiveConversionEdit { fields: 33, ticks: 5, player_most: 1 },
+    ] {
+        assert(server.on_live_conversion_edit(here, 3, bad) == STATUS_BAD_ARGUMENT)
+    }
+    assert(server.entities[0]!.value!.list.mob(8).living.has_effect(WEAKNESS))
+    let start = LiveConversionEdit { fields: 39, ticks: 150 }
+    assert(server.on_live_conversion_edit(here, 3, start) == 1)
+    assert(server.on_live_conversion_state(here, 3, mut state) == STATUS_OK)
+    assert(state.flags == 9 and state.remaining == 150 and state.player_most == 0 and state.player_least == 0)
+    let credit = LiveConversionEdit { fields: 6, player_most: u64.MAX, player_least: 7 }
+    assert(server.on_live_conversion_edit(here, 3, credit) == 1)
+    assert(server.on_live_conversion_edit(here, 3, credit) == 0)
+    assert(server.on_live_conversion_edit(here, 3, LiveConversionEdit { fields: 1, ticks: 300 }) == 1)
+    let after = server.entities[0]!.value!.list.mob(8)
+    assert(not after.living.has_effect(WEAKNESS) and after.living.has_effect(SPEED))
+    assert(after.living.effects[after.living.effect_at(STRENGTH)!].duration() == 150)
+    let Tag.Compound(tag) = after.saved() else panic("zombie villager")
+    assert(uuid_of(tag, "ConversionPlayer") == some((-1i64, 7i64)) and int_or(tag, "ConversionTime", -1) == 300)
+    // Loading a saved mob in the middle of a cure
+    // applies the ordinary start effects for its remaining duration.
+    var loaded = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE_VILLAGER, 0, 9, 134, 8.5, 64.0, 8.5)
+    var lines = List<Entry>()
+    assert(loaded.load_onto(server.living_facts!, tag, mut lines))
+    assert(loaded.living.effects[loaded.living.effect_at(STRENGTH)!].duration() == 300)
+    assert(uuid_of(loaded.kept, "ConversionPlayer") == some((-1i64, 7i64)))
+    assert(server.on_live_conversion_edit(here, 3, LiveConversionEdit { fields: 1, ticks: -1 }) == 1)
+    assert(server.on_live_conversion_state(here, 3, mut state) == STATUS_OK)
+    assert(state.flags == 0 and state.remaining == -1 and state.player_most == 0 and state.player_least == 0)
+    let stopped = server.entities[0]!.value!.list.mob(8)
+    assert(not stopped.kept.contains("ConversionPlayer") and stopped.living.has_effect(STRENGTH))
+}
+
+@test
+fn live_conversion_checks_all_zombification_kinds_and_both_immunity_slots() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    load_live_mob_chunk(mut server)
+    var rows = server.take_entities(0)
+    for kind in [PIGLIN, PIGLIN_BRUTE, HOGLIN] {
+        rows.list.add_mob(Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), kind, 0, kind, 143, 8.5, 64.0, 8.5))
+    }
+    server.put_entities(0, rows)
+    for kind in [PIGLIN, PIGLIN_BRUTE, HOGLIN] {
+        let here = AbiHandle { raw: mob_handle(kind) }
+        var initial = LiveConversion {}
+        assert(server.on_live_conversion_state(here, 4, mut initial) == STATUS_OK)
+        assert(initial.flags & 2 == 0 and initial.remaining == -1)
+        for bad in [
+            LiveConversionEdit { fields: 1, ticks: -1 },
+            LiveConversionEdit { fields: 25, ticks: 301 },
+            LiveConversionEdit { fields: 24, ticks: 1 },
+            LiveConversionEdit { fields: 17, ticks: 10 },
+            LiveConversionEdit { fields: 3, ticks: 10 },
+        ] {
+            assert(server.on_live_conversion_edit(here, 4, bad) == STATUS_BAD_ARGUMENT)
+        }
+        var state = LiveConversion {}
+        assert(server.on_live_conversion_state(here, 4, mut state) == STATUS_OK and state == initial)
+        assert(server.on_live_conversion_edit(here, 4, LiveConversionEdit { fields: 25, ticks: 300 }) == 1)
+        assert(server.on_live_conversion_state(here, 4, mut state) == STATUS_OK)
+        assert(state.flags & 3 == 2 and state.elapsed == 300)
+        assert(server.on_live_conversion_edit(here, 4, LiveConversionEdit { fields: 8 }) == 1)
+        assert(server.on_live_conversion_state(here, 4, mut state) == STATUS_OK)
+        assert(state.flags == initial.flags and state.elapsed == 300)
+    }
+}
+
+@test
+fn live_mob_timers_preserve_random_state_and_saved_fields() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    load_live_mob_chunk(mut server)
+    var rows = server.take_entities(0)
+    for kind in [VEX, ENDERMITE, ALLAY, CREEPER, BEE] {
+        var m = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), kind, 0, kind, 73, 8.5, 64.0, 8.5)
+        if kind == BEE { m.anger_target = some((2i64, -4i64)) }
+        if kind == VEX { m.vex_bound = some((1, 2, 3)) }
+        rows.list.add_mob(m)
+    }
+    server.put_entities(0, rows)
+    let facts = MobFacts.vanilla(0, [], [])
+    for (kind, timer, ticks) in [(VEX, 1u32, 0), (ENDERMITE, 2u32, 2400), (ALLAY, 3u32, i32.MAX)] {
+        let here = AbiHandle { raw: mob_handle(kind) }
+        let seed = server.entities[0]!.value!.list.read_mob(kind, |m| m.living.body.random.raw_seed())
+        assert(server.on_live_mob_timer_set(here, timer, ticks) == 1)
+        assert(server.on_live_mob_timer_set(here, timer, ticks) == 0)
+        var state = LiveMobTimer {}
+        assert(server.on_live_mob_timer(here, timer, mut state) == STATUS_OK)
+        assert(state.ticks == ticks and state.flags & 1 != 0)
+        let after = server.entities[0]!.value!.list.mob(kind)
+        assert(after.living.body.random.raw_seed() == seed)
+        let Tag.Compound(tag) = after.saved() else panic("mob")
+        var loaded = Mob.made(server.living_facts!, facts, kind, 0, kind, 97, 8.5, 64.0, 8.5)
+        var lines = List<Entry>()
+        assert(loaded.load_onto(server.living_facts!, tag, mut lines))
+        if kind == VEX { assert(loaded.vex_life == some(0) and loaded.vex_bound == some((1, 2, 3))) }
+        if kind == ENDERMITE { assert(loaded.life == 2400) }
+        if kind == ALLAY { assert(loaded.duplication_cooldown == i64(i32.MAX)) }
+    }
+
+    let creeper = AbiHandle { raw: mob_handle(CREEPER) }
+    let fuse = LiveCreeperEdit { elapsed: 35, duration: 32767, radius: 64, fields: 127 }
+    assert(server.on_live_creeper_fuse_edit(creeper, fuse) == 1)
+    let Tag.Compound(saved) = server.entities[0]!.value!.list.mob(CREEPER).saved() else panic("creeper")
+    assert(bool_or(saved, "ignited") and bool_or(saved, "powered"))
+    assert(saved["Fuse"] == Tag.Short(32767) and saved["ExplosionRadius"] == Tag.Byte(64))
+    var fresh = Mob.made(server.living_facts!, facts, CREEPER, 0, CREEPER, 87, 8.5, 64.0, 8.5)
+    var logs = List<Entry>()
+    assert(fresh.load_onto(server.living_facts!, saved, mut logs))
+    assert(fresh.max_swell == 32767 and fresh.explosion_radius == 64 and fresh.swell == 0)
+
+    let bee = AbiHandle { raw: mob_handle(BEE) }
+    let counters = LiveBeeEdit { without_nectar: 4001, hive_delay: 180, crops: 10, since_sting: 33, anger_ticks: 50, fields: 415 }
+    assert(server.on_live_bee_timers_edit(bee, counters) == 1)
+    assert(server.on_live_bee_timers_edit(bee, counters) == 0)
+    let after = server.entities[0]!.value!.list.mob(BEE)
+    let Tag.Compound(data) = after.saved() else panic("bee")
+    assert(bool_or(data, "HasStung") and not bool_or(data, "HasNectar"))
+    assert(int_or(data, "TicksSincePollination", 0) == 4001 and int_or(data, "CannotEnterHiveTicks", 0) == 180)
+    assert(int_or(data, "CropsGrownSincePollination", 0) == 10 and after.anger_end() == server.world.game_time + 50)
+    assert(server.on_live_bee_timers_edit(bee, LiveBeeEdit { fields: 16 }) == 1)
+    let calm = server.entities[0]!.value!.list.mob(BEE)
+    assert(calm.anger_end() == -1 and calm.anger_target == some((2i64, -4i64)))
+}
+
+@test
+fn live_mob_timers_reject_partial_and_out_of_range_writes() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    load_live_mob_chunk(mut server)
+    var rows = server.take_entities(0)
+    for kind in [BEE, CREEPER] {
+        rows.list.add_mob(Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), kind, 0, kind, 43, 8.5, 64.0, 8.5))
+    }
+    server.put_entities(0, rows)
+    let creeper = AbiHandle { raw: mob_handle(CREEPER) }
+    let bee = AbiHandle { raw: mob_handle(BEE) }
+    var fuse = LiveCreeperFuse {}
+    assert(server.on_live_creeper_fuse(creeper, mut fuse) == STATUS_OK)
+    assert(server.on_live_creeper_fuse(bee, mut fuse) == STATUS_BAD_ARGUMENT)
+    for bad in [
+        LiveCreeperEdit {},
+        LiveCreeperEdit { fields: 128 },
+        LiveCreeperEdit { fields: 1, elapsed: -1 },
+        LiveCreeperEdit { fields: 2, duration: 0 },
+        LiveCreeperEdit { fields: 2, duration: 32768 },
+        LiveCreeperEdit { fields: 3, duration: 10, elapsed: 11 },
+        LiveCreeperEdit { fields: 24, radius: 3 },
+        LiveCreeperEdit { fields: 100, radius: 65 },
+        LiveCreeperEdit { fields: 16 },
+        LiveCreeperEdit { fields: 64 },
+    ] {
+        assert(server.on_live_creeper_fuse_edit(creeper, bad) == STATUS_BAD_ARGUMENT)
+        var after = LiveCreeperFuse {}
+        assert(server.on_live_creeper_fuse(creeper, mut after) == STATUS_OK and after == fuse)
+    }
+    var initial = LiveBeeTimers {}
+    assert(server.on_live_bee_timers(bee, mut initial) == STATUS_OK)
+    assert(server.on_live_bee_timers_edit(creeper, LiveBeeEdit { fields: 32 }) == STATUS_BAD_ARGUMENT)
+    for bad in [
+        LiveBeeEdit {},
+        LiveBeeEdit { fields: 64 },
+        LiveBeeEdit { fields: 256 },
+        LiveBeeEdit { fields: 512 },
+        LiveBeeEdit { fields: 97, without_nectar: 1 },
+        LiveBeeEdit { fields: 3, without_nectar: 2222, hive_delay: -1 },
+        LiveBeeEdit { fields: 4, crops: -1 },
+        LiveBeeEdit { fields: 8, since_sting: 1201 },
+        LiveBeeEdit { fields: 16, anger_ticks: -1 },
+        LiveBeeEdit { fields: 96, since_sting: 1 },
+    ] {
+        assert(server.on_live_bee_timers_edit(bee, bad) == STATUS_BAD_ARGUMENT)
+        var after = LiveBeeTimers {}
+        assert(server.on_live_bee_timers(bee, mut after) == STATUS_OK and after == initial)
+    }
+    // A patch that can't represent its anger deadline must leave even the earlier fields alone.
+    let edit = LiveBeeEdit { fields: 20, crops: 5, anger_ticks: 10 }
+    for time in [-30i64, -10i64, i64.MAX - 9] {
+        server.set_game_time_for_test(0, time)
+        assert(server.on_live_bee_timers_edit(bee, edit) == STATUS_BAD_ARGUMENT)
+        var unchanged = LiveBeeTimers {}
+        assert(server.on_live_bee_timers(bee, mut unchanged) == STATUS_OK and unchanged == initial)
+    }
+    for time in [-9i64, i64.MAX - 10] {
+        server.set_game_time_for_test(0, time)
+        assert(server.on_live_bee_timers_edit(bee, edit) == 1)
+        var active = LiveBeeTimers {}
+        assert(server.on_live_bee_timers(bee, mut active) == STATUS_OK and active.anger_ticks == 10 and active.crops == 5)
+        assert(server.on_live_bee_timers_edit(bee, LiveBeeEdit { fields: 16 }) == 1)
+    }
+}
+
+@test
+fn live_mob_timers_leave_unselected_saved_values_intact() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    load_live_mob_chunk(mut server)
+    var rows = server.take_entities(0)
+    let facts = MobFacts.vanilla(0, [], [])
+    var lines = List<Entry>()
+    var old = Mob.made(server.living_facts!, facts, ZOMBIE_VILLAGER, 0, 8, 111, 8.5, 64.0, 8.5)
+    let Tag.Compound(saved) = old.saved() else panic("zombie villager")
+    var changed = saved.copy()
+    changed.insert("ConversionTime", Tag.Int(-2))
+    assert(old.load_onto(server.living_facts!, changed, mut lines))
+    rows.list.add_mob(old)
+    var large = Mob.made(server.living_facts!, facts, CREEPER, 0, 9, 112, 8.5, 64.0, 8.5)
+    large.explosion_radius = 127
+    large.swell = 7
+    large.living.data.set(MONSTER_OWN + 2, Value.Bool(true))
+    large.living.data.set(MONSTER_OWN, Value.Number(1))
+    rows.list.add_mob(large)
+    server.put_entities(0, rows)
+    let here = AbiHandle { raw: mob_handle(8) }
+    var state = LiveConversion {}
+    assert(server.on_live_conversion_state(here, 3, mut state) == STATUS_OK)
+    assert(state.flags & 1 != 0 and state.remaining == 0)
+    assert(server.on_live_conversion_edit(here, 3, LiveConversionEdit { fields: 6 }) == 1)
+    assert(server.entities[0]!.value!.list.mob(8).cure_time == -2)
+    assert(server.on_live_conversion_edit(here, 3, LiveConversionEdit { fields: 1, ticks: 0 }) == 1)
+    assert(server.entities[0]!.value!.list.mob(8).cure_time == 0)
+    let bomb = AbiHandle { raw: mob_handle(9) }
+    assert(server.on_live_creeper_fuse_edit(bomb, LiveCreeperEdit { fields: 9 }) == 1)
+    var fuse = LiveCreeperFuse {}
+    assert(server.on_live_creeper_fuse(bomb, mut fuse) == STATUS_OK)
+    assert(fuse.elapsed == 0 and fuse.direction == -1 and fuse.flags & 1 == 0 and fuse.radius == 127)
+    assert(server.on_live_creeper_fuse_edit(bomb, LiveCreeperEdit { fields: 24 }) == STATUS_BAD_ARGUMENT)
+    assert(server.on_live_creeper_fuse_edit(bomb, LiveCreeperEdit { fields: 105 }) == STATUS_BAD_ARGUMENT)
+    assert(server.on_live_creeper_fuse_edit(bomb, LiveCreeperEdit { fields: 28, radius: 3 }) == 1)
+}
+
 @test
 fn live_projectiles_keep_history_and_validate_before_writing() {
     let net = Net.new()!
@@ -196825,6 +197163,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_conversion_state(mut self, ctx: CtxToken, entity: AbiHandle, track: u32, out: mut LiveConversion) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_conversion_state(entity, track, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_projectile_state(mut self, ctx: CtxToken, projectile: AbiHandle, out: mut LiveProjectile) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_projectile_state(projectile, mut out)
@@ -196832,9 +197177,58 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_conversion_edit(mut self, ctx: CtxToken, entity: AbiHandle, track: u32, patch: LiveConversionEdit) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_conversion_edit(entity, track, patch)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_arrow_edit(mut self, ctx: CtxToken, projectile: AbiHandle, patch: LiveArrowEdit) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_arrow_edit(projectile, patch)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_mob_timer(mut self, ctx: CtxToken, entity: AbiHandle, timer: u32, out: mut LiveMobTimer) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_mob_timer(entity, timer, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_mob_timer_set(mut self, ctx: CtxToken, entity: AbiHandle, timer: u32, ticks: i32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_mob_timer_set(entity, timer, ticks)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_creeper_fuse(mut self, ctx: CtxToken, entity: AbiHandle, out: mut LiveCreeperFuse) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_creeper_fuse(entity, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_creeper_fuse_edit(mut self, ctx: CtxToken, entity: AbiHandle, patch: LiveCreeperEdit) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_creeper_fuse_edit(entity, patch)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_bee_timers(mut self, ctx: CtxToken, entity: AbiHandle, out: mut LiveBeeTimers) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_bee_timers(entity, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_bee_timers_edit(mut self, ctx: CtxToken, entity: AbiHandle, patch: LiveBeeEdit) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_bee_timers_edit(entity, patch)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -200343,6 +200737,88 @@ impl Network {
         }
         out = LiveRaider { world: self.plugin_world_handle(d), raid: member ?? 0, wave: if member == none { 0 } else { wave }, raid_status: status, leader: if leads { 1 } else { 0 }, active: if active { 1 } else { 0 }, can_join: if allowed { 1 } else { 0 } }
         return STATUS_OK
+    }
+
+    fn timer_target(self, entity: AbiHandle) -> (usize, i32) ! i32 {
+        if not entity.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
+        let found = self.live_find(entity.raw) else fail STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else fail STATUS_BAD_ARGUMENT
+        let held = self.entities[d] else fail STATUS_STALE_HANDLE
+        let es = held.value else fail STATUS_STALE_HANDLE
+        if es.list.remote_entity(id) { fail STATUS_OUT_OF_REGION }
+        if not es.list.timer_here(id) { fail STATUS_CONFLICT }
+        let (x, _, z) = es.list.live_place(id) else fail STATUS_STALE_HANDLE
+        if not self.levels[d].full(ChunkPos.containing(x, z)) { fail STATUS_NOT_FOUND }
+        if self.living_facts == none { fail STATUS_UNSUPPORTED }
+        if not es.list.is_mob(id) or not es.list.read_mob(id, |m| m.plugin == none and m.living.alive()) { fail STATUS_BAD_ARGUMENT }
+        return (d, id)
+    }
+
+    fn change_mob_timer(mut self, entity: AbiHandle, edit: MobTimerEdit) -> i32 {
+        let (d, id) = match self.timer_target(entity) { ok(v) => v, err(e) => return e }
+        if self.live_kept(d, id) { return STATUS_CONFLICT }
+        var effects = TimerEffects {}
+        let changed = {
+            let held = mut self.entities[d] else return STATUS_STALE_HANDLE
+            let es = mut held.value else return STATUS_STALE_HANDLE
+            es.list.edit_mob_timer(id, self.living_facts!, self.levels[d], self.world.game_time, edit, mut effects)
+        } else return STATUS_BAD_ARGUMENT
+        if not changed { return 0 }
+        if effects.tell_cure {
+            if not effects.sounds.is_empty() {
+                _ = self.play_until(d, effects.sounds, 0, effects.sounds.len())
+                self.send_level_events(d)
+            }
+            _ = self.on_live_entity_event(entity, 16)
+        }
+        return 1
+    }
+
+    fn on_live_conversion_state(self, entity: AbiHandle, track: u32, out: mut LiveConversion) -> i32 {
+        let (d, id) = match self.timer_target(entity) { ok(v) => v, err(e) => return e }
+        let state = self.entities[d]!.value!.list.read_mob(id, |m| conversion_state(m, self.living_facts!, self.levels[d], track)) else return STATUS_BAD_ARGUMENT
+        out = state
+        // A negative saved countdown other than -1 is due. Report
+        // zero to the plugin but preserve it on a credit-only edit.
+        if out.remaining < -1 { out.remaining = 0 }
+        return STATUS_OK
+    }
+
+    fn on_live_conversion_edit(mut self, entity: AbiHandle, track: u32, patch: LiveConversionEdit) -> i32 {
+        return self.change_mob_timer(entity, MobTimerEdit.Conversion((track, patch)))
+    }
+
+    fn on_live_mob_timer(self, entity: AbiHandle, timer: u32, out: mut LiveMobTimer) -> i32 {
+        let (d, id) = match self.timer_target(entity) { ok(v) => v, err(e) => return e }
+        let state = self.entities[d]!.value!.list.read_mob(id, |m| mob_timer(m, timer)) else return STATUS_BAD_ARGUMENT
+        out = state
+        return STATUS_OK
+    }
+
+    fn on_live_mob_timer_set(mut self, entity: AbiHandle, timer: u32, ticks: i32) -> i32 {
+        return self.change_mob_timer(entity, MobTimerEdit.Counter((timer, ticks)))
+    }
+
+    fn on_live_creeper_fuse(self, entity: AbiHandle, out: mut LiveCreeperFuse) -> i32 {
+        let (d, id) = match self.timer_target(entity) { ok(v) => v, err(e) => return e }
+        let state = self.entities[d]!.value!.list.read_mob(id, |m| creeper_fuse(m)) else return STATUS_BAD_ARGUMENT
+        out = state
+        return STATUS_OK
+    }
+
+    fn on_live_creeper_fuse_edit(mut self, entity: AbiHandle, patch: LiveCreeperEdit) -> i32 {
+        return self.change_mob_timer(entity, MobTimerEdit.Fuse(patch))
+    }
+
+    fn on_live_bee_timers(self, entity: AbiHandle, out: mut LiveBeeTimers) -> i32 {
+        let (d, id) = match self.timer_target(entity) { ok(v) => v, err(e) => return e }
+        let state = self.entities[d]!.value!.list.read_mob(id, |m| bee_timers(m, self.world.game_time)) else return STATUS_BAD_ARGUMENT
+        out = state
+        return STATUS_OK
+    }
+
+    fn on_live_bee_timers_edit(mut self, entity: AbiHandle, patch: LiveBeeEdit) -> i32 {
+        return self.change_mob_timer(entity, MobTimerEdit.Bee(patch))
     }
 
     fn live_shot(self, projectile: AbiHandle) -> (usize, i32) ! i32 {

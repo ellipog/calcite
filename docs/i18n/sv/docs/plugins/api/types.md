@@ -2113,3 +2113,86 @@ Valda ändringar av en vanlig pil eller spektralpil. Värden som inte valts igno
 | `pierce` | `i32` | 20 | Genomträngningsnivå från 0 till 127. |
 | `glow_ticks` | `i32` | 24 | Minst 0 tick, bara för spektralpilar. |
 | `reserved` | `u32` | 28 | Måste vara noll även när andra fält ignoreras. |
+
+### LiveConversion
+
+En typ av omvandling hos en levande varelse. En aktiv nedräkning kan ha noll tick kvar. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Övre halvan av UUID:t för spelaren som botar bybon, eller noll. |
+| `player_least` | `u64` | 8 | Nedre halvan av UUID:t för spelaren som botar bybon, eller noll. |
+| `elapsed` | `i32` | 16 | Antal tick av exponering för vatten, pudersnö eller zombifiering. När en bybo botas är värdet noll. Efter återställning kan det vara -1. |
+| `remaining` | `i32` | 20 | Antal tick kvar av nedräkningen, eller -1 vid inaktiv nedräkning eller zombifiering. |
+| `flags` | `u32` | 24 | Bitarna 1 pågår, 2 immun mot zombifiering, 4 AI avstängd, 8 spelare angiven för botandet, 16 exponerad. Vid zombifiering betyder pågår att varelsen uppfyller villkoren här och nu. |
+| `reserved` | `u32` | 28 | Noll. |
+
+### LiveConversionEdit
+
+Ändrar valda fält för en typ av omvandling. Övriga fält måste vara noll. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Övre halvan av UUID:t för spelaren som botar bybon. |
+| `player_least` | `u64` | 8 | Nedre halvan av UUID:t för spelaren som botar bybon. |
+| `ticks` | `i32` | 16 | Antal tick i nedräkningen, -1 för att stoppa den och nollställa exponeringen, eller 0 till 300 förflutna tick vid zombifiering. |
+| `fields` | `u32` | 20 | Bitarna 1 ange tick, 2 ange eller ta bort spelaren som botar bybon, 4 spelare angiven, 8 ange immunitet, 16 immun, 32 börja bota utan ljud. Spelaren kan bara vara angiven medan nedräkningen för botandet är aktiv. |
+
+### LiveMobTimer
+
+En tidtagare för en varelse. Vad tickvärdet mäter beror på typen av tidtagare. 8 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Återstående livstid för en vex, antalet tick en endermite har levt eller väntetiden tills en allay kan skapa en kopia av sig själv. |
+| `flags` | `u32` | 4 | Bitarna 1 tidtagare finns, 2 beständighet krävs, 4 allay redo att skapa en kopia, 8 AI avstängd. En vex utan tidsgräns anger noll tick och har bit 1 av. |
+
+### LiveCreeperFuse
+
+Stubinen på en creeper före nästa tick. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Antal tick som creepern har svällt. Ett fall kan ge ett negativt värde om stubinen är kort. |
+| `duration` | `i32` | 4 | Antal tick som utlöser explosionen. |
+| `radius` | `i32` | 8 | Explosionens grundradie innan laddningen fördubblar den. |
+| `direction` | `i32` | 12 | Om creepern sväller eller krymper. |
+| `flags` | `u32` | 16 | Bitarna 1 tänd, 2 laddad, 4 AI avstängd. |
+| `reserved` | `u32` | 20 | Noll. |
+
+### LiveCreeperEdit
+
+Ändrar stubinen på en creeper direkt. Utelämnade fält måste vara noll. 16 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Förflutna tick från noll till och med den nya brinntiden. |
+| `duration` | `i32` | 4 | Brinntid från 1 till 32767 tick. |
+| `radius` | `i32` | 8 | Grundradie från 0 till 64. |
+| `fields` | `u32` | 12 | Bitarna 1 ange förfluten tid, 2 ange brinntid, 4 ange radie, 8 ange tändning, 16 tänd, 32 ange laddning, 64 laddad. När du släcker stubinen börjar creepern krympa. |
+
+### LiveBeeTimers
+
+Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tick utan nektar sedan pollineringen. |
+| `hive_delay` | `i32` | 4 | Tick tills biet får gå in i en kupa. |
+| `crops` | `i32` | 8 | Antal grödor som biet har fått att växa sedan pollineringen. |
+| `since_sting` | `i32` | 12 | Tick sedan biet stack. |
+| `anger_ticks` | `i32` | 16 | Återstående ilska i tick, högst 2147483647. |
+| `flags` | `u32` | 20 | Bitarna 1 har nektar, 2 har stuckit, 4 rullar, 8 pollinerar, 16 AI avstängd. |
+
+### LiveBeeEdit
+
+Ändrar biets räknare och flaggor samtidigt. Fält som inte valts måste vara noll. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tick utan nektar, minst noll. Använd noll om biet ska ha nektar. |
+| `hive_delay` | `i32` | 4 | Väntetid innan biet får gå in i en kupa, minst noll. |
+| `crops` | `i32` | 8 | Antal grödor, minst noll. |
+| `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
+| `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
+| `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |

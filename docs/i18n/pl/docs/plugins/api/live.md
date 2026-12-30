@@ -3426,3 +3426,155 @@ int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t 
 | `quiet` | `bool` | Pomija dźwięki tej zmiany. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_conversion_state
+
+Odczytuje stan jednego rodzaju przemiany lokalnego moba.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob z podstawowej wersji gry we wczytanym chunku. |
+| `track` | `u32` | 1 woda, 2 sypki śnieg, 3 leczenie osadnika zombie, 4 zombifikacja. |
+
+Wynik: [`layout:LiveConversion`](types.md#liveconversion). Bieżący licznik, czas ekspozycji i flagi.
+
+## live_conversion_edit
+
+Natychmiast zmienia stan przemiany lokalnego moba. Zwraca informację, czy coś się zmieniło. O samej przemianie nadal decyduje zwykły tick.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob z podstawowej wersji gry we wczytanym chunku. |
+| `track` | `u32` | 1 woda, 2 sypki śnieg, 3 leczenie osadnika zombie, 4 zombifikacja. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | Jedna sprawdzona zmiana tego rodzaju przemiany. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_mob_timer
+
+Odczytuje jeden licznik czasu lokalnego moba.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob z podstawowej wersji gry we wczytanym chunku. |
+| `timer` | `u32` | 1 limit życia dręczyciela, 2 dotychczasowy czas życia endermita, 3 czas oczekiwania na powielenie się otuszka. |
+
+Wynik: [`layout:LiveMobTimer`](types.md#livemobtimer). Licznik czasu i flagi moba.
+
+## live_mob_timer_set
+
+Ustawia jeden licznik czasu lokalnego moba. Zwraca informację, czy wartość się zmieniła.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob z podstawowej wersji gry we wczytanym chunku. |
+| `timer` | `u32` | 1 limit życia dręczyciela, 2 dotychczasowy czas życia endermita, 3 czas oczekiwania na powielenie się otuszka. |
+| `ticks` | `i32` | Nieujemna liczba ticków. Endermity dopuszczają maksymalnie 2400. Użyj -1, aby usunąć limit życia dręczyciela lub wstrzymać odliczanie otuszka. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_creeper_fuse
+
+Odczytuje stan lontu lokalnego creepera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy creeper z podstawowej wersji gry we wczytanym chunku. |
+
+Wynik: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Bieżący stan lontu i flagi.
+
+## live_creeper_fuse_edit
+
+Zmienia stan lontu creepera. Zwraca informację, czy coś się zmieniło. Następny tick obsługuje odliczanie i ewentualny wybuch.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy creeper z podstawowej wersji gry we wczytanym chunku. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | Jedna zmiana stanu lontu sprawdzana w całości. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_bee_timers
+
+Odczytuje liczniki czasu lokalnej pszczoły.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywa pszczoła z podstawowej wersji gry we wczytanym chunku. |
+
+Wynik: [`layout:LiveBeeTimers`](types.md#livebeetimers). Bieżące liczniki i flagi pszczoły.
+
+## live_bee_timers_edit
+
+Zmienia liczniki czasu pszczoły na miejscu. Zwraca informację, czy coś się zmieniło. Podanie nektaru zeruje czas bez nektaru.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywa pszczoła z podstawowej wersji gry we wczytanym chunku. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Jedna zmiana stanu pszczoły sprawdzana w całości. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

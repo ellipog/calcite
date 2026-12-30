@@ -187,6 +187,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 `Reputation` は元の点数を保持します。`weighted()` は `major_negative` を −5 倍、`minor_negative` を −1 倍、`minor_positive` を 1 倍、`major_positive` を 5 倍、`trading` を 1 倍して合計し、`i64` で返します。取引価格は取引の内容やほかの効果にも左右されます。
 
+## モブの変化 {#mob-conversions}
+
+`calcite.conversions` は `live` を許可されたネイティブプラグインで使えます。対象は完全にロードされたチャンクにいる、生きているローカルのバニラモブです。`live_conversion_state` は指定した種類の変化を読み取ります。時間を進めたり乱数を引いたりしません。`live_conversion_edit` はその場で変更を適用し、状態が変わったときだけ `true` を返します。保護設定によって変更が拒否されることがあります。対象が処理中なら `conflict` になります。サーバーが複数のスレッドでエンティティを処理する場合、`LIVE_CALL_ENTITY_TICK` の間はすべての対象が処理中です。その場合は `LIVE_CALL_TICK_END` を使ってください。
+
+この例では治療中の残り時間を最大 100 ティックに短縮し、プレイヤーの UUID を保持します。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+停止中とゾンビ化では `remaining` が `none` になります。SDK に負のティック数は渡せません。残りがゼロなら、次に条件を満たすティックで変化を試みます。通常のスポーン判定も行われます。
+
+`water` は目が水中にある `zombie`、`husk`、`frostbite` が対象です。`powder_snow` は凍結を防ぐ装備がなく、粉雪の中にいる `skeleton`、`zombie`、`husk`、`drowned` が対象です。`none` を渡すと停止し、さらされた時間もリセットします。AI を無効にするとどちらも一時停止します。条件から外れると、次の AI ティックでその種類の進行状況がリセットされます。条件を満たしていないモブで開始した場合も同じです。
+
+`cure` は `zombie_villager` の治療を始めるか、残り時間を変更します。AI が無効でも治療は進みます。弱体化を解除して攻撃力上昇を付けるのは開始時だけです。`quiet` で開始音を抑えられます。攻撃力上昇には独自の持続時間があります。治療中のモブを読み込み直すと開始時の効果が再び適用され、攻撃力上昇の持続時間が延びることがあります。
+
+`credit` で治療中に記録するプレイヤーを変更できます。`cure` と `credit` に `none` を渡すと記録を消します。すべてゼロの UUID でも指定したことになります。`retime_cure` は記録を保持し、治療前ならプレイヤーを指定せずに開始します。`stop_cure` は治療を止め、記録も消します。
+
+`piglin`、`piglin_brute`、`hoglin` には `zombification` で経過ティック数（0 ～ 300）と耐性の片方または両方を設定できます。`running` は足元のバイオーム、AI、耐性で決まります。300 に達すると、次に条件を満たすティックで変化します。安全なバイオームにいるか耐性があれば、次の AI ティックでカウントがリセットされます。
+
+## モブのタイマー {#mob-timers}
+
+`calcite.mob_timers` にはモブの変化と同じ `live` 権限と保護ルールが適用されます。選択したフィールドはその場で一括更新され、変更があったときだけ `true` が返ります。次の例では手動で点火した導火線の火を消し、経過時間をリセットします。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+`ignited` だけを解除するとクリーパーがしぼみ始めます。AI によって再び膨らむこともあります。AI が無効でも導火線の時間は進み、爆発は通常のティックで判定されます。`elapsed` は変更後の `duration`（1 ～ 32767 ティック）以下にしてください。経過時間と膨らむ方向は保存されません。経過時間と `duration` はクライアントに送られないため、変更した導火線と画面上の膨らみ方が合わないことがあります。帯電すると基本半径（0 ～ 64）が倍になります。
+
+`MobTimer.limit_vex` に `none` を渡すとヴェックスの寿命制限がなくなります。`age_endermite` はエンダーマイトの生存ティック数を設定します。加算が止まるのは永続化した場合だけです。2400 に達すると、永続化の有無や AI の設定にかかわらず次のティックで消えます。`cooldown_allay` に -1 を指定するとアレイの複製を停止し、0 で複製できるようになります。`reset_allay` は待ち時間を 6000 ティックに設定します。
+
+ミツバチには `BeeTimers.read` と `BeeEdit` を使います。`nectar` を `true` にすると `without_nectar` がゼロに戻ります。蜜を持つ場合に正の値は指定できません。`anger_ticks` をゼロにすると怒りが収まり、AI が有効なミツバチは次のティックでターゲットを失います。AI によって再び怒ることがあります。`since_sting` は保存されません。AI が無効でも巣に入るまでの待ち時間は減ります。刺してからの時間と蜜を持たない時間の計測は止まります。怒りの持続時間を正の値にする場合、終了時のゲーム時刻も正の値で、`i64` の範囲内である必要があります。
+
+| SDK の型 | 読み取り | 変更 |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。

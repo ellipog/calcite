@@ -3426,3 +3426,155 @@ int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t 
 | `quiet` | `bool` | Omite los sonidos de este cambio. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_conversion_state
+
+Lee una forma de conversión de una criatura local.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una criatura viva del juego base en un chunk cargado. |
+| `track` | `u32` | 1 agua, 2 nieve en polvo, 3 cura de un aldeano zombi, 4 zombificación. |
+
+Resultado: [`layout:LiveConversion`](types.md#liveconversion). El temporizador, la exposición y los indicadores actuales.
+
+## live_conversion_edit
+
+Cambia la conversión de una criatura local en el acto. Devuelve si hubo cambios. El tick normal sigue decidiendo si la criatura se convierte.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una criatura viva del juego base en un chunk cargado. |
+| `track` | `u32` | 1 agua, 2 nieve en polvo, 3 cura de un aldeano zombi, 4 zombificación. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | Un cambio validado para esa forma de conversión. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_mob_timer
+
+Lee un temporizador de una criatura local.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una criatura viva del juego base en un chunk cargado. |
+| `timer` | `u32` | 1 límite de vida del vex, 2 tiempo vivido por el endermite, 3 espera del allay para duplicarse. |
+
+Resultado: [`layout:LiveMobTimer`](types.md#livemobtimer). El temporizador y los indicadores de la criatura.
+
+## live_mob_timer_set
+
+Fija un temporizador de una criatura local. Devuelve si cambió.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una criatura viva del juego base en un chunk cargado. |
+| `timer` | `u32` | 1 límite de vida del vex, 2 tiempo vivido por el endermite, 3 espera del allay para duplicarse. |
+| `ticks` | `i32` | Ticks de cero en adelante. Los endermites admiten hasta 2400. Usa -1 para quitar el límite de vida de un vex o pausar la espera de un allay. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_creeper_fuse
+
+Lee la mecha de un creeper local.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un creeper vivo del juego base en un chunk cargado. |
+
+Resultado: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). El estado actual de la mecha y los indicadores.
+
+## live_creeper_fuse_edit
+
+Cambia la mecha de un creeper. Devuelve si hubo cambios. La cuenta atrás y la posible explosión se procesan en el siguiente tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un creeper vivo del juego base en un chunk cargado. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | Un cambio de mecha que se valida en conjunto. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_bee_timers
+
+Lee los temporizadores de una abeja local.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una abeja viva del juego base en un chunk cargado. |
+
+Resultado: [`layout:LiveBeeTimers`](types.md#livebeetimers). Los contadores e indicadores actuales de la abeja.
+
+## live_bee_timers_edit
+
+Modifica los temporizadores de una abeja al instante. Devuelve si algo cambió. Darle néctar pone a cero el tiempo sin néctar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una abeja viva del juego base en un chunk cargado. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Un cambio en la abeja que se valida en conjunto. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
