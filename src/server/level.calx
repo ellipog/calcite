@@ -4983,6 +4983,10 @@ pub struct Level {
     held_covered: u64 = 0
     held_more: bool = false
     light_going: usize = 0
+    // Whether what light's steps let happen is held, as the last step taken left it, or, replaying, as
+    // the log says; and whether the log was last told it is (CAL-3674).
+    light_hold: bool = false
+    light_hold_told: bool = false
     // For each chunk light's been told came and not that it went, which ask told it: a step that
     // hadn't taken that ask is about the chunk before, which went.
     came_at: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
@@ -13271,6 +13275,9 @@ impl Level {
     /// chunk's ticking chunk comes in till it's out (D447).
     pub fn set_in_tick(mut self, in_tick: bool) {
         self.in_tick = in_tick
+        if in_tick {
+            self.forget_light_hold()
+        }
     }
 
     /// Whether the server's in its tick, as `set_in_tick` last said.
@@ -24877,6 +24884,13 @@ impl Level {
     /// more to light. Then those waiting go, one at a time, and those that come meanwhile wait
     /// for the next time (CAL-1346). Where they're no longer held, those still waiting go first.
     pub fn take_light(mut self) -> LightDone? {
+        let d = self.next_light()
+        self.light_hold = self.light_wait and not self.light_held.is_empty()
+        return d
+    }
+
+    // `take_light`'s step.
+    fn next_light(mut self) -> LightDone? {
         if self.light_stalled or self.light_pool != none {
             return none
         }
@@ -24948,12 +24962,52 @@ impl Level {
             self.disable_light_pool()
         }
         self.light_wait = hold
+        if not hold {
+            self.forget_light_hold()
+        }
     }
 
-    // Whether light's steps wait for the level's chunk work to settle, or are going, so what
-    // they'd let happen waits for them all, `hold_light_steps` (CAL-1346).
-    fn light_steps_held(self) -> bool {
-        return self.light_wait and not self.light_held.is_empty()
+    // Holds nothing more till the next step's taken, whatever's still in `light_held`: where a tick
+    // begins, the server's thread waits for light, or the holding's turned off, which a replay comes
+    // to as the recording did, with nothing in the log of it (CAL-3674).
+    fn forget_light_hold(mut self) {
+        self.light_hold = false
+        self.light_hold_told = false
+    }
+
+    /// Whether light's steps wait for the level's chunk work to settle, or are going, so what
+    /// they'd let happen waits for them all, `hold_light_steps` (CAL-1346). It's not read off
+    /// `light_held`, which is always empty in a replay: it only changes where a step's taken, which
+    /// the log has, and where `forget_light_hold` is called (CAL-3674).
+    pub fn light_steps_held(self) -> bool {
+        return self.light_hold
+    }
+
+    /// Whether light's steps are held now, where the log was last told otherwise, for it to be told:
+    /// what's held keeps chunks from ticking and spawning, so a replay has to know of it to bring
+    /// them in in the same order (CAL-3674).
+    pub fn light_hold_changed(mut self) -> bool? {
+        if self.light_hold == self.light_hold_told {
+            return none
+        }
+        self.light_hold_told = self.light_hold
+        return some(self.light_hold)
+    }
+
+    /// Replaying, holds what light's steps let happen, or no longer, as the recording did
+    /// (CAL-3674).
+    pub fn hold_as_recorded(mut self, held: bool) {
+        self.light_hold = held
+    }
+
+    /// For tests: light handing back steps that took each of `covered` asks.
+    pub fn hand_light_for_test(mut self, covered: List<u64>) {
+        let back = Receiver<LightDone>()
+        var to = back.sender()
+        for c in covered {
+            to.send(LightDone { covered: c })
+        }
+        self.light_back = some(back)
     }
 
     /// Takes in a step of light: the chunks it initialized and lit, those whose light changed,
@@ -34420,6 +34474,8 @@ impl Level {
         var steps = List<u64>()
         let replaying = self.light_to == none and self.light_here != none and not self.light_eager
         if self.light_to != none or replaying {
+            // None's held while the thread waits, as in a main-thread pass.
+            self.forget_light_hold()
             self.watch_next(k, replaying)
         }
         if self.light_to != none {
@@ -35102,6 +35158,8 @@ impl Level {
     // during `/save-all flush` without closing light (CAL-1418). Records the steps taken so
     // replay stays in sync with `light_covered`.
     fn wait_light_saves(mut self, all: bool = false) {
+        // Before it's looked whether there's anything to wait for, which can differ in a replay.
+        self.forget_light_hold()
         if not self.waiting_on_light_saves(all) {
             return
         }
@@ -36018,6 +36076,48 @@ fn idle_trim_keeps_pending_work_and_save_shards() {
     assert(level.running.capacity() == 0 and level.fluid_running.capacity() == 0 and level.asks.capacity() == 0)
     level.saving_per_shard[0].push_last((4, whole))
     assert(level.saving_per_shard[0].pop_first()!.0 == 4 and level.saving_empty())
+}
+
+@test
+fn a_hold_ends_where_a_replay_ends_it() {
+    // A level that holds none, as without `rig-gate`, never says it does.
+    var level = Level.new(0, 0)
+    level.hand_light_for_test([1, 2])
+    _ = level.take_light()
+    assert(not level.light_steps_held() and level.light_hold_changed() == none)
+    // With steps still in `light_held`, the live one is let go at each of these, as a replay, which
+    // has none there, is, and the next step taken holds again.
+    for how in 0..3 {
+        var live = Level.new(0, 0)
+        var again = Level.new(0, 0)
+        live.hold_light_steps(true)
+        again.hold_light_steps(true)
+        live.hand_light_for_test([1, 2, 3])
+        assert(live.take_light()!.covered == 1 and live.light_hold_changed() == some(true))
+        again.hold_as_recorded(true)
+        assert(live.light_steps_held() and again.light_steps_held())
+        match how {
+            0 => {
+                live.set_in_tick(true)
+                again.set_in_tick(true)
+            },
+            1 => {
+                live.hold_light_steps(false)
+                again.hold_light_steps(false)
+                live.hold_light_steps(true)
+                again.hold_light_steps(true)
+            },
+            _ => {
+                live.wait_light_saves()
+                again.wait_light_saves()
+            },
+        }
+        assert(live.light_held.len() == 2, "{how}")
+        assert(not live.light_steps_held() and not again.light_steps_held(), "{how}")
+        assert(live.light_hold_changed() == none, "{how}")
+        assert(live.take_light()!.covered == 2 and live.light_hold_changed() == some(true), "{how}")
+        assert(live.take_light()!.covered == 3 and live.light_hold_changed() == some(false), "{how}")
+    }
 }
 
 @test
