@@ -27,7 +27,7 @@ import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { TrailerButton } from './player';
 import { browseUrl, useSaved } from './prefs';
 import { RichBlocks } from './rich';
-import { useTranslated } from './translated';
+import { ReleaseHeading, useTranslated } from './translated';
 import { arrivedFrom, countView } from '@/lib/store/visits';
 
 /** An outside link from publisher text: https only, else just the text. */
@@ -289,8 +289,8 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 	description: ReactNode;
 }) {
 	const { d, forum, forumMode, locale, intl, href } = useStore();
-	const sources = pageSources(written, locale);
-	const [project, translation] = useTranslated(written, sources, translateProject);
+	const { all, notes } = pageSources(written, locale);
+	const [project, translation, progress] = useTranslated(written, all, translateProject);
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
@@ -402,7 +402,7 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 						</section>
 					)}{' '}
 					<section>
-						<h2>{d.page.releases}</h2>{' '}
+						<ReleaseHeading notes={notes} progress={progress} />{' '}
 						{project.releases.map((r) => (
 							<button type="button" key={r.version} className="version" aria-pressed={r === release} onClick={() => setVersion(r.version)}>
 								<b>{r.version}</b>{' '}
