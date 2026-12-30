@@ -34,7 +34,7 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`storage`、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`mob`（コンパウンドの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 | `@fluid(id)` | フィールドとその既定値を定義のキーとする液体：`block`、`bucket`（`String`）、`tick_rate`、`spread`、`slope_distance`（`i32`）、`source_conversion`（`bool`）、`turns_lava`（`List<String>`）、`physics`（`String`: `none`、`water`、`lava`）、`fall_distance`（`f32`）、`translation_key`（`String`、クライアントが名前の翻訳に使うキー。既定はブロックのもの）。`REGISTRY_FLUID` の定義も同じキーを使います。 |
 
@@ -243,6 +243,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
+
+アイテムの定義にも `storage: 1b` を入れられます。ほかのプラグインのライブインスタンスは、`live_item_storage_read` と `live_item_storage_move` でその中身を読み取り、変更できます。[ライブインスタンス](live-instance.md#containers-and-stacks)を参照してください。
 
 ### 回転するブロック {#blocks-that-turn}
 

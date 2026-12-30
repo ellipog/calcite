@@ -551,6 +551,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `slot(n)` 把存储限定为其中一个槽位或储罐，从 0 开始按 `views` 列出的顺序计数：`tank.slot(1).move_to(...)`。不使用 `calcite.transfer` 时，对应的是 `live_storage_slot_move`。为此，所有者还要应答 `storage_slot_move`；如果其存储没有可单独访问的槽位，则应答字节 0，结果就是 `unsupported`。模拟时所有者完全不应答，结果也是 `unsupported`。目标最终没有收下的部分会放回同一个槽位，因此如果该槽位不能放入资源，这部分就计入 `unconfirmed`。
 
+物品也可以装有内容，例如储罐或电池。这时其定义带有 `storage: 1b`，实例应答 `item_storage_read` 和 `item_storage_move`。其他插件对只有一个物品的物品堆使用 `calcite.transfer` 中的 `HeldItems`、`HeldFluids` 或 `HeldEnergy`：`fill_from(ctx, tank, ...)` 从方块的存储向其装入，`empty_into(ctx, tank, ...)` 把其内容倒入方块的存储。它们返回时，方块已经改变，而物品的变化只在 `stack` 中。因此只对插件有权更改的物品使用，并在之后立即把 `stack` 放回槽位，否则移动的内容会翻倍或丢失。这时的 `stack` 可能是另一种物品，也可能为空，因此要确保无论得到什么都有地方放。较大的物品堆要逐个物品处理。从插件 API 1.172 开始提供。
+
 ## 菜单 {#menus}
 
 `live_menu_open(player, menu, title)` 打开菜单并返回其窗口编号。`menu` 可以是任何菜单类型：原版的类型，例如 `REGISTRY_MENU` 中的 `generic_9x1`，对所有客户端都有效。插件自己的类型需要装有该模组的客户端，对其他客户端返回 `unsupported`。标题为空时服务器什么也不发送，供用自己的负载打开界面的插件使用。

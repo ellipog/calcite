@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | Postens exakta namn. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_item_storage_read
+
+Vad ett föremål från en annan plugin innehåller, till exempel en tank eller ett batteri som man bär med sig, så som Fabrics `ItemStorage.ITEM` och liknande samt föremålens capabilities i NeoForge och Forge läser det. Föremålets definition har `storage: 1b`, och dess plugins instans svarar på `item_storage_read`. Svaret och felen är som för `live_storage_read`: `not_found` för vanilla-föremål, pluginens egna och dem utan lager av den typen. `bad_argument` för en stack som inte har exakt ett föremål.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stacken, med ett föremål. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Vad lagret innehåller. |
+
+Resultat: `bytes`. Vyerna, så som `live_storage_read` ger dem.
+
+## live_item_storage_move
+
+Vad ett föremål från en annan plugin blir till när en resurs läggs i eller tas ut. **Anropet ändrar inget självt**: det ger hur mycket som skulle flyttas och stacken så som den är då. Pluginen lägger den i den gamlas ställe, eller kastar den, och då har inget hänt. Därför finns ingen `simulate`. Föremålets definition har `storage: 1b`, och dess plugins instans svarar på `item_storage_move`. Misslyckas som `live_storage_move`, men aldrig med `conflict`. Ger `not_found` när dess plugin inte svarar något, och `bad_argument` för en stack som inte har exakt ett föremål.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stacken, med ett föremål. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Vad lagret innehåller. |
+| `variant` | `bytes` | Resursvarianten: tom för energi. För ett föremål eller en vätska är den körtids-ID:t som little-endian `u32` och, om den har komponenter, en namnlös binär NBT-compound. |
+| `amount` | `i64` | Det mesta som ska flyttas: antal föremål, droplets av en vätska eller energienheter. |
+| `take` | `bool` | Om den tas ut, annars läggs den in. |
+
+Resultat: `bytes`. Mängden som `i64` i little-endian, sedan stacken så som den är då, ingenting för en tom.

@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | Dokładna nazwa wpisu. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_item_storage_read
+
+Zawartość przedmiotu innej wtyczki, np. noszonego zbiornika lub baterii, tak jak odczytują ją `ItemStorage.ITEM` i podobne w Fabricu oraz capabilities przedmiotów w NeoForge i Forge. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_read`. Odpowiedź i błędy są takie jak w `live_storage_read`: `not_found` dla przedmiotów vanilla, przedmiotów własnej wtyczki i takich, które nie mają magazynu tego rodzaju. `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+
+Wynik: `bytes`. Widoki w postaci, w jakiej zwraca je `live_storage_read`.
+
+## live_item_storage_move
+
+Czym stanie się przedmiot innej wtyczki po włożeniu lub wyjęciu zasobu. **Samo wywołanie niczego nie zmienia**: zwraca ilość, która zostałaby przeniesiona, i stos w nowej postaci. Wtyczka umieszcza go w miejscu starego albo odrzuca, a wtedy nic się nie stało. Dlatego nie ma tu `simulate`. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_move`. Błędy są takie jak w `live_storage_move`, ale nigdy `conflict`. Zwraca `not_found`, gdy jego wtyczka nic nie odpowie, oraz `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+
+Wynik: `bytes`. Ilość jako `i64` w formacie little-endian, a następnie stos w nowej postaci, nic dla pustego.

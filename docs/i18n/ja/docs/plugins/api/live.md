@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | スコアを持つエントリーの正確な名前。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_item_storage_read
+
+持ち運べるタンクやバッテリーなど、ほかのプラグインのアイテムの中身です。Fabric の `ItemStorage.ITEM` などや、NeoForge と Forge のアイテムのケイパビリティが読むものと同じです。アイテムの定義に `storage: 1b` があり、そのプラグインのライブインスタンスが `item_storage_read` に応答します。応答と失敗は `live_storage_read` と同じです。バニラのアイテム、プラグイン自身のアイテム、その種類のストレージがないアイテムは `not_found`、ちょうど 1 個ではないスタックは `bad_argument` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 1 個だけのスタック。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+
+結果: `bytes`. `live_storage_read` が返すのと同じ形のビュー。
+
+## live_item_storage_move
+
+ほかのプラグインのアイテムが、リソースを入れたり取り出したりするとどうなるかを返します。**この呼び出し自体は何も変更しません**。移動する量とその後のスタックを返すので、プラグインがそれを元のスタックと置き換えます。捨てれば何も起きなかったことになります。そのため `simulate` はありません。アイテムの定義に `storage: 1b` があり、そのプラグインのライブインスタンスが `item_storage_move` に応答します。失敗は `live_storage_move` と同じですが `conflict` にはならず、そのプラグインが何も返さなければ `not_found`、ちょうど 1 個ではないスタックは `bad_argument` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 1 個だけのスタック。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+| `variant` | `bytes` | リソースのバリアント。エネルギーでは空で、アイテムと液体ではランタイム ID（リトルエンディアンの `u32`）に、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。 |
+| `amount` | `i64` | 移動する量の上限。アイテムの個数、液体の droplet 数、またはエネルギー単位。 |
+| `take` | `bool` | 取り出すかどうか。そうでなければ入れます。 |
+
+結果: `bytes`. 量（リトルエンディアンの `i64`）と、その後のスタック。空なら何も続きません。

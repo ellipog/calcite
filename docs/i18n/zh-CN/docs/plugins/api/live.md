@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | 分数所属条目的准确名称。 |
 
 是则返回 1，否则返回 0。
+
+## live_item_storage_read
+
+其他插件的物品所含的内容，例如随身携带的储罐或电池，与 Fabric 的 `ItemStorage.ITEM` 等以及 NeoForge 和 Forge 的物品能力读取的内容相同。物品的定义带有 `storage: 1b`，由其插件的实例应答 `item_storage_read`。应答和失败情况与 `live_storage_read` 相同：原版物品、插件自己的物品以及没有此类存储的物品返回 `not_found`。物品堆不是恰好一个物品时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 只有一个物品的物品堆。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | 存储中存放的内容。 |
+
+结果： `bytes`. 各视图，与 `live_storage_read` 给出的相同。
+
+## live_item_storage_move
+
+向其他插件的物品放入资源或从中取出资源后，它会变成什么。**调用本身不改变任何内容**：它给出将会移动的数量和变化后的物品堆，由插件用它替换原来的物品堆；如果丢弃它，就等于什么都没有发生。因此没有 `simulate`。物品的定义带有 `storage: 1b`，由其插件的实例应答 `item_storage_move`。失败情况与 `live_storage_move` 相同，但不会返回 `conflict`；其插件不作应答时返回 `not_found`；物品堆不是恰好一个物品时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 只有一个物品的物品堆。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | 存储中存放的内容。 |
+| `variant` | `bytes` | 资源变体：能量为空；物品或流体为运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。 |
+| `amount` | `i64` | 最多移动的数量：物品个数、流体 droplet 数或能量单位。 |
+| `take` | `bool` | 是否为取出，否则为放入。 |
+
+结果： `bytes`. 数量（小端序 `i64`），然后是变化后的物品堆，为空时没有内容。
