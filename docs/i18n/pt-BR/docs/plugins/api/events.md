@@ -2099,7 +2099,7 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 
 ## entity_change_block
 
-Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura pisoteia terra arada, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
+Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

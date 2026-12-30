@@ -1,0 +1,109 @@
+/// What a converted plugin hears before a player, or something they threw or shot, changes a block, and that the block stays where it cancels
+/// that, on a live server (CAL-2839). Each was a hole in a claim that SimpleClaimSystem keeps shut on Paper 26.4.1 (round 165), or is a place like
+/// those, recorded with what the events have (round 167).
+module test.plugin_java_changed_blocks
+
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const CHANGED: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityChangeBlockEvent
+  log "changes", e.getEntityType(), e.getBlock().getType(), e.getTo()
+  if e.getEntityType().equals(EntityType.PLAYER)
+    log "by", e.getEntity().getName()
+  else
+    log "of", ((e.getEntity() as Projectile).getShooter() as Player).getName()
+  end
+  if way.equals("stops")
+    e.setCancelled(true)
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    owner: String = String()
+}
+
+impl Scene {
+    // Sets the place up by `lines`, has `way` be what the plugin does, and forgets what it logged.
+    fn begins(mut self, way: str, lines: List<str>) {
+        self.s.rig.console("does {way}")
+        for l in ["kill @e[type=!player]", "clear Ann", "fill 0 -60 -2 8 -56 4 air", "fill 0 -61 -2 8 -61 4 stone", "fill 0 -62 -2 8 -62 4 stone"] { self.s.rig.console(l) }
+        for l in lines { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // What the plugin logged since, of `ticks` more.
+    fn heard(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[changed] ")).map(|l| l.trim_prefix("[changed] ").copy())
+    }
+
+    fn walks(mut self, x: f64, y: f64, z: f64, on_ground: bool) {
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if on_ground { ON_GROUND } else { 0u8 } }, State.Play))
+        self.s.rig.send(self.ann, packet(ServerboundClientTickEnd {}, State.Play))
+        self.s.rig.tick_n(1)
+    }
+
+    fn is_so(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // Ann lands on a field from three blocks up.
+    fn tramples(mut self) {
+        for (way, left) in [("looks", "dirt"), ("stops", "farmland")] {
+            self.begins(way, ["setblock 2 -61 0 farmland[moisture=7]", "tp Ann 2.5 -57.0625 0.5 -90 0"])
+            for n in 1..6 { self.walks(2.5, -57.0625 - f64(n) * 0.5, 0.5, false) }
+            self.walks(2.5, -60.0625, 0.5, true)
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER FARMLAND DIRT", "by Ann"], "a field, it {way}: {heard}")
+            self.is_so("a field, it {way}", "block 2 -61 0 {left}")
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Changed.jar")
+    write(jar.copy(), plugin_jar("Changed", CHANGED))!
+    let made = convert(calx, [jar], join(plugins, "changed.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    for l in ["gamemode survival Ann", "effect give Ann resistance infinite 4 true"] { t.s.rig.console(l) }
+    let said = answer_fast(mut t.s.rig, "data get entity Ann UUID")
+    t.owner = said[said.find("[") ?? 0..].trim().copy()
+
+    t.tramples()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

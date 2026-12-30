@@ -2099,7 +2099,7 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 
 ## entity_change_block
 
-An entity that isn't a player is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob tramples farmland, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
+An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
