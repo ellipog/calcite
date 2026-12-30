@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 Resultado: `u32`. Cuántas tareas se cancelaron.
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 Programa una tarea de una sola ejecución o periódica para un jugador, una entidad o un chunk. El identificador regional es provisional hasta la barrera. Si el propietario se va mientras la tarea está pendiente, esta conserva su identificador y programa una única llamada global a `on_leave` para el siguiente tick de tareas. Se aplican las reglas habituales de presupuesto y cancelación. Un propietario global da `bad_argument`. Una entidad provisional que no llega a aparecer se da por desaparecida al cabo de 600 ticks.
 
@@ -119,7 +119,7 @@ Programa una tarea de una sola ejecución o periódica para un jugador, una enti
 | 510 | 1.136 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | Parámetro | Tipo | Descripción |

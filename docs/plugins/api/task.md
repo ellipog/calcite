@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 Result: `u32`. How many tasks were canceled.
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is provisional until the barrier. If the owner leaves while the task is pending, the task keeps its handle and is due to run `on_leave` once globally on the next task tick. The usual budget and cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never appears counts as gone after 600 ticks.
 
@@ -119,7 +119,7 @@ Schedules a one-shot or repeating task for a player, entity or chunk. A regional
 | 510 | 1.136 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | Parameter | Type | Description |

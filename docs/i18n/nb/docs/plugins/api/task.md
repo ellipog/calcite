@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 Resultat: `u32`. Antall avbrutte oppgaver.
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en entitet eller en chunk. Et regionalt handle er foreløpig fram til barrieren. Hvis eieren forsvinner mens oppgaven venter, beholder den handlet og skal kjøre `on_leave` én gang globalt i neste oppgavetick. De vanlige reglene for tidsbudsjett og avbrudd gjelder. En global eier gir `bad_argument`. En foreløpig entitet som aldri dukker opp, regnes som borte etter 600 tick.
 
@@ -119,7 +119,7 @@ Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en ent
 | 510 | 1.136 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | Parameter | Type | Beskrivelse |

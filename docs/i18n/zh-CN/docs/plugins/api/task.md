@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 结果： `u32`. 取消的任务数。
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 安排跟随玩家、实体或区块的单次或重复任务。区域句柄在到达屏障前是临时的。如果所有者在任务待执行时离开，任务会保留原句柄，预定在下一个任务刻全局执行一次 `on_leave`。通常的预算和取消规则仍然适用。指定全局实例为所有者会返回 `bad_argument`。临时实体若在 600 个游戏刻内始终未出现，即视为已离开。
 
@@ -119,7 +119,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 | 510 | 1.136 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | 参数 | 类型 | 说明 |

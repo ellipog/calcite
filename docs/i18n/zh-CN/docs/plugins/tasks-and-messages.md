@@ -65,10 +65,10 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `task_schedule(owner, key, delay, period, callback, captures)` | 安排一个任务并返回其句柄。`owner` 是一个 `TASK_OWNER_*`，`key` 是其句柄，全局实例为 0。`schedule(ctx, on, delay, period, callback, captures)` 和 `@task` 的 `after` 对其进行了封装。区域或全局实例。 | 所有者未知、捕获数据超过 64 KiB，或插件已有 65,536 个任务时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。玩家在游戏刻开始时不在线、实体不在，或区块句柄已失效时返回 `stale_handle`。 |
-| `task_schedule_owned(owner, key, delay, period, callback, on_leave, captures)` | 返回跟随玩家、实体或区块的任务句柄。区域内申请的句柄在到达同步屏障前是临时的。可以在 `RegionCtx`、`GlobalCtx` 或 `ServerCtx` 中调用。 | 适用 `task_schedule` 的错误规则。选择 `TaskOn.Global` 也会返回 `bad_argument`。 |
+| `task_schedule_until_leave(owner, key, delay, period, callback, on_leave, captures)` | 返回跟随玩家、实体或区块的任务句柄。区域内申请的句柄在到达同步屏障前是临时的。可以在 `RegionCtx`、`GlobalCtx` 或 `ServerCtx` 中调用。 | 适用 `task_schedule` 的错误规则。选择 `TaskOn.Global` 也会返回 `bad_argument`。 |
 | `task_cancel(task)` | 取消一个任务，包括本游戏刻到期但尚未运行的任务。`cancel_task(ctx, task)` 对其进行了封装。区域或全局实例。 | 句柄不是任务时返回 `bad_handle`。任务已不在等待执行，或属于其他插件时返回 `stale_handle`。 |
 
-在任务内用 `task_current` 获取其句柄。此时单次任务已经出队。对重复任务，`task_queued` 仍能看到下一次执行，直到任务被取消。`task_pending` 和 `task_cancel_all` 与 `task_cancel` 看到的任务相同，包括本次调用的更改和区域的临时句柄。在同一会话内，玩家可以把任务带到另一个区域。其他区域的更改在同步屏障处生效。批量取消后新安排的任务会保留。`task_cancel_all` 会取消插件在所有玩家和区域中能看到的全部任务，包括 `@every` 的定时器。如果只想取消其中一部分，请查看 `task_pending` 每一行的所有者，再用 `task_cancel` 取消。服务调用所安排或取消的任务，要等最外层的调用结束后才能看到。热重启后，用 `task_schedule` 安排且已到期的单次任务仍会运行，但无法再查看或取消。用 `task_schedule_owned` 安排且已到期的任务在交接期间仍留在队列中，可查看和取消，直到任务运行或新宿主确认所有者已离开。
+在任务内用 `task_current` 获取其句柄。此时单次任务已经出队。对重复任务，`task_queued` 仍能看到下一次执行，直到任务被取消。`task_pending` 和 `task_cancel_all` 与 `task_cancel` 看到的任务相同，包括本次调用的更改和区域的临时句柄。在同一会话内，玩家可以把任务带到另一个区域。其他区域的更改在同步屏障处生效。批量取消后新安排的任务会保留。`task_cancel_all` 会取消插件在所有玩家和区域中能看到的全部任务，包括 `@every` 的定时器。如果只想取消其中一部分，请查看 `task_pending` 每一行的所有者，再用 `task_cancel` 取消。服务调用所安排或取消的任务，要等最外层的调用结束后才能看到。热重启后，用 `task_schedule` 安排且已到期的单次任务仍会运行，但无法再查看或取消。用 `task_schedule_until_leave` 安排且已到期的任务在交接期间仍留在队列中，可查看和取消，直到任务运行或新宿主确认所有者已离开。
 
 ## 消息 {#messages}
 

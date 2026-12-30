@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 Resultat: `u32`. Antalet avbrutna uppgifter.
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 Schemalägger en engångsuppgift eller en återkommande uppgift för en spelare, en entitet eller en chunk. Ett regionalt handtag är preliminärt fram till barriären. Om ägaren försvinner medan uppgiften väntar behåller den handtaget och ska köra `on_leave` en gång globalt vid nästa uppgiftstick. Vanliga regler för tidsbudget och avbrott gäller. En global ägare ger `bad_argument`. En preliminär entitet som aldrig dyker upp räknas som försvunnen efter 600 tickar.
 
@@ -119,7 +119,7 @@ Schemalägger en engångsuppgift eller en återkommande uppgift för en spelare,
 | 510 | 1.136 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | Parameter | Typ | Beskrivning |

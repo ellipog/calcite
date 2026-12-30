@@ -110,7 +110,7 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 
 Wynik: `u32`. Liczba anulowanych zadań.
 
-## task_schedule_owned
+## task_schedule_until_leave
 
 Planuje zadanie jednorazowe lub cykliczne dla gracza, bytu lub chunka. Uchwyt regionalny jest tymczasowy do chwili zatwierdzenia na barierze. Gdy właściciel zniknie w trakcie oczekiwania, zadanie zachowuje uchwyt, a serwer planuje jedno globalne wywołanie `on_leave` na następny tick zadań. Obowiązują zwykłe zasady dotyczące limitu czasu i anulowania. Właściciel globalny powoduje błąd `bad_argument`. Jeśli tymczasowy byt w ogóle się nie pojawi, po 600 tickach jest uznawany za utracony.
 
@@ -119,7 +119,7 @@ Planuje zadanie jednorazowe lub cykliczne dla gracza, bytu lub chunka. Uchwyt re
 | 510 | 1.136 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_task_schedule_owned(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 ```
 
 | Parametr | Typ | Opis |
