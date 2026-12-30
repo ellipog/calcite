@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` shows what a pulse would give. It cannot tell whether a beam is clear or who received an effect. Tier zero or a missing primary gives an empty list. Only tier four uses the second choice. Repeating the primary raises its `amplifier` from 0 to 1. A distinct secondary follows the primary. Each effect lasts `ticks` game ticks. `Beacon.decode(bytes)` reads one saved `minecraft:beacon` compound up to 1 MiB. Missing or unsupported powers become `none`. An absent `Levels` means zero and a malformed tier gives `bad_layout`.
 
+## Saved machine state
+
+`Machine.read` reads one saved block entity in this region, or on the server with `whole_world`. It leaves the menu and inventory alone.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` covers furnaces, blast furnaces and smokers. `progress` holds fuel ticks left, cooking ticks spent and both totals. `fuel_speed` belongs to the current fuel. `recipes_used` keeps counts by recipe ID until the result is taken. A stored zero differs from a missing key.
+- `HopperState.cooldown` delays transfers while positive. A new hopper can have −1. `Crafter` gives the remaining animation ticks, the trigger flag and which of the nine slots are disabled in row order. Only a value of 1 sets `triggered`. Repeated or out-of-range indices in `disabled_slots` have no effect. Slots with items stay enabled.
+- `Jukebox` keeps the record ID and playlist position (−1 if absent). `elapsed` is a saved tick count. Zero means the start of a song. A stopped record can have no timer. Without a record, `ticks_since_song_started` is ignored.
+- `Hive` includes every saved occupant of a hive or nest, their entity IDs and timers, and the optional flower position. The minimum stay alone cannot predict when a bee will leave. `flower_pos` accepts a numeric list or array.
+
+`Machine.decode(bytes)` takes one saved NBT compound up to 1 MiB. An unsupported block entity gives `bad_argument`, malformed fields give `bad_layout` and excess size gives `budget_exceeded`. Later versions may add more `Machine` cases.
+
 ## What a block is like
 
 These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.39, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.

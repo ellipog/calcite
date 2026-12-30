@@ -333,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Den aktuella menyn {#the-current-menu}
+
+I ett region- eller serveranrop med åtkomst till inventariet läser `current_menu` de bekräftade övre platserna i `slots` och stapeln på pekaren i `carried`. Tomma platser behåller sina positioner. När ingen behållare är öppen har `inventory` tillverkningsresultatet på plats 0 och ingredienserna på plats 1 till 4. Använd `item` för att redigera en fristående kopia. Väntande ändringar syns efter bekräftelse. SDK:t anropar `player_menu_view` en gång per ögonblicksbild.
+
+`menu` innehåller menyns ID. Ett riddjurs inventarium använder `mount` och spelarens eget tillverkningsrutnät använder `inventory`. För en tillverkare innehåller `slots` bara de nio inmatningsplatserna. Resultatplatsen utelämnas.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` visar stenhuggarens recept eller vävstolens mönster i knappordning. Finns ingen motsvarande rad ger `choice` värdet `none`. Vid handel är `hint` den begärda raden och `active` erbjudandet som betalningen täcker, eller -1. `Furnace` visar återstående brinntid och förfluten tillagningstid. `Brewing` visar återstående tid och bränsle. Kontrollera varje total före division.
+
+`MenuDetails.Plain` saknar extra uppgifter. Det gäller kostnader vid förtrollningsbord och städ, sidan på läspulpeten, fyrens inställningar och spärrade platser i tillverkaren. Senare versioner kan lägga till fler varianter. `Brewing` ger `ticks_left`, `total_ticks`, `fuel` och `total_fuel`. En handlare kan ha upp till 4 096 erbjudanden om svaret ryms inom 1 MiB. Handelsleverantörens striktare gränser för kostnad, antal användningar och erfarenhet gäller inte här.
+
+Klienten kan återanvända `window` och räknaren `state` kan börja om. Använd `same_opening` under samma serverkörning. Om menyn har ersatts misslyckas `refresh` med `conflict`. Endast den ägande instansen av insticksmodulen får vyns ID och redigeringsrevision från `Tracked`. Vyer utan spårning och vyer från liveinstanser är inte tillgängliga.
+
+Vid `wrong_phase` kan du försöka igen i ett senare regionanrop. Det kan hända under en varelses tur, medan servern behandlar ett klick eller ett recept eller när menyns entiteter är otillgängliga. Anrop från tjänster, leverantörer och `mob_ai` kan inte läsa spårade vyer, inte ens sina egna. Om en öppen behållare får en `LootTable` ger läsningen `conflict`.
+
 ## Virtuella behållare {#virtual-containers}
 
 En plugin kan öppna en behållarskärm som inte har något block bakom sig, för en meny med knappar. Föremålen i den visas bara: ett klick flyttar aldrig något i menyn eller spelarens inventarium, och när den stängs återställs markören, om inte pluginen låter spelare flytta föremål i den. De här anropen kräver `virtual`, och en spelare i den anropande regionen.

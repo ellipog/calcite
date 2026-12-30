@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` muestra qué efectos otorgaría un pulso. No indica si el haz está libre ni quién recibió un efecto. Con nivel cero o sin efecto primario, la lista está vacía. Solo se usa la segunda elección en el nivel cuatro. Repetir el efecto primario sube su `amplifier` de 0 a 1. Un efecto secundario distinto aparece después del primario. Cada efecto dura `ticks` ticks de juego. `Beacon.decode(bytes)` lee un solo compuesto guardado de tipo `minecraft:beacon` de hasta 1 MiB. Los poderes ausentes o no admitidos dan `none`. Si falta `Levels`, se usa cero. Un nivel con formato o valor incorrecto da `bad_layout`.
 
+## Estado guardado de las máquinas {#saved-machine-state}
+
+`Machine.read` lee una vez los datos guardados de una entidad de bloque en esta región o en el servidor con `whole_world`. El menú y el inventario quedan intactos.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` abarca hornos, altos hornos y ahumadores. `progress` contiene los ticks de combustible restantes, los de cocción transcurridos y ambos totales. `fuel_speed` corresponde al combustible actual. `recipes_used` guarda los usos por ID de receta hasta que se retira el resultado. Un cero guardado se distingue de una clave ausente.
+- `HopperState.cooldown` retrasa las transferencias mientras sea positivo. Una tolva nueva puede tener −1. `Crafter` indica los ticks de animación restantes, el estado de activación y qué casillas de las nueve están deshabilitadas, por filas. Solo el valor 1 activa `triggered`. Los índices repetidos o fuera de rango en `disabled_slots` no tienen efecto. Las ranuras ocupadas siguen habilitadas.
+- `Jukebox` guarda el ID del disco y la posición en la lista de reproducción (−1 si falta). `elapsed` es el número de ticks guardado. El cero indica el inicio de la canción. Al parar, el disco puede quedarse sin temporizador. Si no hay disco, se ignora `ticks_since_song_started`.
+- `Hive` incluye a todos los ocupantes guardados de una colmena o un nido, sus ID de entidad y tiempos, y la posición opcional de la flor. La estancia mínima por sí sola no predice cuándo saldrá una abeja. `flower_pos` admite una lista o un arreglo de números.
+
+`Machine.decode(bytes)` lee un compuesto NBT guardado de hasta 1 MiB. Una entidad de bloque no admitida produce `bad_argument`, los campos incorrectos producen `bad_layout` y el exceso de tamaño produce `budget_exceeded`. Las versiones posteriores pueden añadir más variantes de `Machine`.
+
 ## Cómo es un bloque {#what-a-block-is-like}
 
 Estas dicen cómo es un estado de bloque dondequiera que se coloque, tanto para los bloques de vanilla como para los de los plugins. Llegaron con la API 1.39, no necesitan ningún mundo ni ninguna capacidad y funcionan en todos los ámbitos una vez cargados los plugins. Solo una llamada de almacenamiento, las operaciones `init` y `shutdown` de un proveedor de generación del mundo y los manejadores de los [eventos de registro de acciones](events.md#blocks-items-and-inventories) reciben `wrong_phase`.

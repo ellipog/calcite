@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` 显示信标发出脉冲时会提供的效果。它无法判断光束是否畅通，也无法确定谁获得了效果。层数为零或未选择主效果时返回空列表。只有四层时才会使用第二个选择。重复选择主效果会使 `amplifier` 从 0 升至 1。不同的次要效果排在主效果之后。每种效果持续 `ticks` 个游戏刻。`Beacon.decode(bytes)` 读取单个已保存的 `minecraft:beacon` 复合标签，大小上限为 1 MiB。缺少或不受支持的能力对应 `none`。缺少 `Levels` 时按零处理，层数无效时返回 `bad_layout`。
 
+## 已保存的机器状态 {#saved-machine-state}
+
+`Machine.read` 在当前区域中读取一次已保存的方块实体，也可以在服务器上通过 `whole_world` 读取。菜单和物品栏保持不变。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` 适用于熔炉、高炉和烟熏炉。`progress` 包含剩余燃烧时间、已用烧炼时间和两者的总时间，单位为游戏刻。`fuel_speed` 取决于当前燃料。`recipes_used` 按配方 ID 保存使用次数，直到取出产物。值为零和缺少键是两种情况。
+- `HopperState.cooldown` 为正时会延迟物品传输。新漏斗的值可能是 −1。`Crafter` 提供动画剩余的游戏刻数、触发标志和按行排列的九个槽位的禁用状态。只有值为 1 时 `triggered` 才为真。`disabled_slots` 中重复或越界的索引会被忽略。已有物品的槽位保持启用。
+- `Jukebox` 保存唱片 ID 和播放列表中的位置（缺失时为 −1）。`elapsed` 是已保存的游戏刻数。零表示歌曲刚开始播放。停止播放后，唱片可以留在唱片机中而没有计时记录。没有唱片时会忽略 `ticks_since_song_started`。
+- `Hive` 包含蜂箱或蜂巢中所有已保存的住客、各自的实体 ID 和计时数据，以及可选的花朵位置。仅凭最短停留时间无法确定蜜蜂何时飞出。`flower_pos` 可以是数值列表或数组。
+
+`Machine.decode(bytes)` 读取一个大小不超过 1 MiB 的已保存 NBT 复合标签。不支持的方块实体会返回 `bad_argument`，字段格式错误会返回 `bad_layout`，数据过大会返回 `budget_exceeded`。后续版本可能会增加更多 `Machine` 类型。
+
 ## 方块的性质 {#what-a-block-is-like}
 
 以下调用返回某个方块状态本身的性质，与放置位置无关，原版方块和插件自己的方块都适用。它们随 API 1.39 加入，不需要世界，也不需要任何能力，插件加载完成后可在所有作用域中使用。只有存储调用、世界生成提供者的 `init` 和 `shutdown`，以及[操作记录事件](events.md#blocks-items-and-inventories)的处理函数会返回 `wrong_phase`。

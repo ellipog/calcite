@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 146u
-#define CALCITE_V1_ABI_VERSION 0x10092u
-#define CALCITE_V1_FN_COUNT 526u
+#define CALCITE_V1_ABI_MINOR 147u
+#define CALCITE_V1_ABI_VERSION 0x10093u
+#define CALCITE_V1_FN_COUNT 527u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2657,6 +2657,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_clip_hits)(void* host, uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
     int32_t (*effect_info)(void* host, uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
     int32_t (*potion_effects)(void* host, uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_menu_view)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5284,6 +5285,14 @@ CALCITE_V1_IMPORT("effect_info") int32_t calcite_v1_effect_info(uint64_t ctx, ui
  * name with no built-in definition returns `unsupported`. (ID 525)
  */
 CALCITE_V1_IMPORT("potion_effects") int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+/* Reads the committed menu during a region or server call with inventory access. Returns
+ * `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while
+ * the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase`
+ * for tracked displays. Returns `denied` for an untracked display or one owned by another plugin,
+ * `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live
+ * instance screen and `budget_exceeded` above 1 MiB. (ID 526)
+ */
+CALCITE_V1_IMPORT("player_menu_view") int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

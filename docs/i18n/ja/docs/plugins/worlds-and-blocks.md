@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` はパルスが発生した場合の効果を示します。光線が通っているか、誰が効果を受けたかは分かりません。段数が 0 の場合や主効果がない場合は空のリストを返します。2 つ目の選択が有効なのは 4 段のときだけです。主効果を重ねて選ぶと `amplifier` が 0 から 1 になります。別の副効果があれば主効果の後に続きます。各効果の持続時間は `ticks` ゲームティックです。`Beacon.decode(bytes)` は保存済みの `minecraft:beacon` 複合タグ 1 個を最大 1 MiB まで読み取ります。指定がない効果や未対応の効果は `none` です。`Levels` がなければ 0 とし、段数が不正な場合は `bad_layout` を返します。
 
+## 保存された機械の状態 {#saved-machine-state}
+
+`Machine.read` は現在のリージョンで、または `whole_world` を使ってサーバー上で、保存されたブロックエンティティを 1 回読み取ります。メニューやインベントリは変更しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` はかまど、溶鉱炉、燻製器に対応します。`progress` には燃料の残り時間、調理の経過時間とそれぞれの合計時間がティック単位で入ります。`fuel_speed` は現在の燃料の値です。`recipes_used` は結果を取り出すまでレシピ ID ごとの使用回数を保持します。保存された 0 とキーの欠落は区別できます。
+- `HopperState.cooldown` が正の間はアイテムの移動が遅れます。新しいホッパーでは −1 の場合があります。`Crafter` はアニメーションの残りティック数、作動フラグ、行順に並べた 9 スロットの無効化状態を返します。`triggered` は値が 1 の場合だけ有効です。`disabled_slots` の重複や範囲外の番号は無視され、アイテムがあるスロットは有効なままです。
+- `Jukebox` にはレコード ID とプレイリストの位置（未保存なら −1）が入ります。`elapsed` は保存された経過ティック数です。0 は曲の開始時点を示します。再生を停止するとレコードが残っていてもタイマーがない場合があります。レコードがなければ `ticks_since_song_started` は無視されます。
+- `Hive` には養蜂箱やミツバチの巣に保存された全個体のエンティティ ID と滞在時間、および保存されていれば花の位置が入ります。最低滞在時間だけではハチが出る時刻は決まりません。`flower_pos` には数値のリストまたは配列を指定できます。
+
+`Machine.decode(bytes)` は 1 MiB 以下の保存済み NBT コンパウンドを 1 つ読み取ります。未対応のブロックエンティティは `bad_argument`、不正なフィールドは `bad_layout`、サイズ超過は `budget_exceeded` になります。今後のバージョンで `Machine` の種類が増える場合があります。
+
 ## ブロックの性質 {#what-a-block-is-like}
 
 次の呼び出しは、置かれた場所に関係なく、ブロックステートがどのようなものかを返します。バニラのブロックにもプラグイン独自のブロックにも使えます。API 1.39 で加わりました。ワールドもケイパビリティも不要で、プラグインのロードが終わればどのスコープでも使えます。ストレージ呼び出し、ワールド生成プロバイダーの `init` と `shutdown`、[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーでだけ `wrong_phase` になります。

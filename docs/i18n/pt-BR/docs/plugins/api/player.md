@@ -1575,3 +1575,21 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | O ID do servidor no `network.toml`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_menu_view
+
+Lê o menu confirmado durante uma chamada de região ou servidor com acesso ao inventário. Retorna `wrong_phase` no turno de uma criatura, enquanto um clique ou uma receita ocupa o menu, quando as entidades necessárias estão indisponíveis ou quando um serviço, um provedor ou `mob_ai` lê uma tela rastreada. Retorna `denied` para telas sem rastreamento ou de outro plugin, `conflict` se o contêiner perdeu a validade ou recebeu uma `LootTable`, `unsupported` para telas de instâncias ao vivo e `budget_exceeded` acima de 1 MiB.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Um composto NBT sem nome. A pilha opcional `carried` acompanha `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). O composto `contents` usa índices decimais e omite os espaços vazios. Os campos adicionais dependem do menu. Use `MenuView.read` para decodificar. Os campos adicionais formam um destes grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contém o ID do menu, `mount` para uma montaria ou `inventory` para a grade de fabricação do jogador. O fabricador inclui os nove espaços de entrada e omite o resultado. Versões futuras podem acrescentar campos.

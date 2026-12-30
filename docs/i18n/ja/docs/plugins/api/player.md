@@ -1575,3 +1575,21 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | `network.toml` でのサーバーの ID。 |
 
 成功時は 0 を返します。
+
+## player_menu_view
+
+インベントリを参照できるリージョンまたはサーバーの呼び出しで、確定済みのメニューを読みます。モブのターン中、クリックやレシピの処理でメニューを取り出している間、必要なエンティティを参照できない間、またはサービス、プロバイダー、`mob_ai` から追跡中の画面を読むと `wrong_phase` を返します。未追跡の画面や他のプラグインの画面には `denied`、無効になったコンテナや後から `LootTable` が設定されたコンテナには `conflict`、ライブインスタンスの画面には `unsupported`、1 MiB を超える場合は `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 名前のない NBT コンパウンドです。カーソルのスタック `carried` は任意で、常に `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int) を含みます。空きスロットを省いた `contents` のキーは 10 進の番号です。追加のフィールドはメニューによって異なります。`MenuView.read` でデコードします。 追加フィールドの組み合わせは次のいずれかです (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` はメニュー ID で、騎乗中の動物のインベントリでは `mount`、プレイヤー自身のクラフト欄では `inventory` です。自動作業台では 9 個の入力スロットのみを含み、出力スロットは含みません。今後のバージョンでフィールドが増える場合があります。

@@ -333,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## El menú actual {#the-current-menu}
+
+En una llamada de región o servidor con acceso al inventario, `current_menu` lee las ranuras superiores confirmadas en `slots` y la pila del cursor en `carried`. Conserva los huecos vacíos. Sin contenedor abierto, `inventory` tiene el resultado de fabricación en 0 y los ingredientes del 1 al 4. Usa `item` para editar una copia independiente. Los cambios pendientes aparecen al confirmarse. El SDK llama a `player_menu_view` una vez por instantánea.
+
+`menu` contiene el ID del menú. El inventario de una montura usa `mount` y la cuadrícula de fabricación del jugador usa `inventory`. En un fabricador, `slots` incluye solo las nueve entradas y omite el resultado.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` enumera las recetas del cortapiedras o los diseños del telar en el orden de los botones. Si ninguna fila coincide, `choice` devuelve `none`. Al comerciar, `hint` es la fila solicitada y `active` es la oferta que cubre el pago, o -1. `Furnace` indica el tiempo de combustión restante y el tiempo de cocción transcurrido. `Brewing` indica el tiempo y el combustible restantes. Comprueba cada total antes de dividir.
+
+`MenuDetails.Plain` no aporta datos adicionales. Esto incluye los costes de la mesa de encantamientos y del yunque, la página del atril, los ajustes del faro y las ranuras deshabilitadas del fabricador. Las versiones posteriores pueden añadir más casos. `Brewing` devuelve `ticks_left`, `total_ticks`, `fuel` y `total_fuel`. Un comerciante puede tener hasta 4096 ofertas si la respuesta cabe en 1 MiB. Aquí no se aplican los límites más estrictos del proveedor de intercambios para los costes, los usos y la experiencia.
+
+El cliente puede reutilizar `window` y reiniciar el contador `state`. Usa `same_opening` durante una misma ejecución del servidor. Si cambia el menú, `refresh` falla con `conflict`. Solo la instancia propietaria del complemento recibe el ID de vista y la revisión de edición en `Tracked`. Las pantallas sin seguimiento y las de instancias en vivo no están disponibles.
+
+Si recibes `wrong_phase`, vuelve a intentarlo en una llamada de región posterior. Puede ocurrir durante el turno de una criatura, mientras se aplica un clic o una receta o cuando las entidades del menú no están disponibles. Las llamadas de servicio, proveedor o `mob_ai` no pueden consultar las pantallas con seguimiento, ni siquiera las propias. Si se añade una `LootTable` a un contenedor abierto, la lectura devuelve `conflict`.
+
 ## Contenedores virtuales {#virtual-containers}
 
 Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, para un menú de botones. Los objetos que hay en ella solo se muestran: un clic nunca mueve nada del menú ni del inventario del jugador, y al cerrarla se restaura el cursor, salvo que el plugin permita mover objetos en ella. Estas llamadas requieren `virtual` y un jugador de la región que llama.

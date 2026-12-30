@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` zeigt die Effekte, die ein Impuls verleihen würde. Ob der Strahl frei ist oder wer einen Effekt erhalten hat, lässt sich daraus nicht ablesen. Stufe null oder ein fehlender Primäreffekt ergibt eine leere Liste. Nur auf Stufe vier zählt die zweite Wahl. Wählt man den Primäreffekt erneut, steigt sein `amplifier` von 0 auf 1. Ein anderer Sekundäreffekt folgt auf den Primäreffekt. Jeder Effekt hält `ticks` Spielticks an. `Beacon.decode(bytes)` liest einen gespeicherten NBT-Verbund vom Typ `minecraft:beacon` bis 1 MiB. Fehlende oder unbekannte Kräfte ergeben `none`. Fehlt `Levels`, gilt null. Ein ungültiger Stufenwert ergibt `bad_layout`.
 
+## Gespeicherter Maschinenzustand {#saved-machine-state}
+
+`Machine.read` liest einmal die gespeicherten Daten einer Blockentität in dieser Region oder mit `whole_world` auf dem Server. Menü und Inventar bleiben unverändert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` umfasst Öfen, Schmelzöfen und Räucheröfen. `progress` enthält die verbleibende Brenndauer, die verstrichene Garzeit und beide Gesamtzeiten in Ticks. `fuel_speed` gehört zum aktuellen Brennstoff. `recipes_used` zählt die Vorgänge pro Rezept-ID bis zur Entnahme des Ergebnisses. Eine gespeicherte Null unterscheidet sich von einem fehlenden Schlüssel.
+- `HopperState.cooldown` verzögert den Transport, solange der Wert positiv ist. Ein neuer Trichter kann den Wert −1 haben. `Crafter` liefert die verbleibenden Animationsticks, den Auslösestatus und die neun Sperrschalter in Zeilenfolge. Nur der Wert 1 setzt `triggered`. Doppelte oder ungültige Indizes in `disabled_slots` haben keine Wirkung. Belegte Plätze bleiben aktiviert.
+- `Jukebox` enthält die Schallplatten-ID und die Position in der Wiedergabeliste (−1, wenn sie fehlt). `elapsed` zählt die gespeicherten Ticks. Null bezeichnet den Liedanfang. Bei gestoppter Wiedergabe kann die Platte ohne Zeitangabe eingelegt bleiben. Ohne Schallplatte wird `ticks_since_song_started` ignoriert.
+- `Hive` enthält alle gespeicherten Bewohner eines Bienenstocks oder Bienennests mit ihren Entitäts-IDs und Zeiten sowie die optionale Blumenposition. Die Mindestdauer allein verrät nicht, wann eine Biene ausfliegt. `flower_pos` akzeptiert eine Liste oder ein Array von Zahlen.
+
+`Machine.decode(bytes)` liest eine gespeicherte NBT-Verbundstruktur bis 1 MiB. Ein unbekannter Blockentitätstyp ergibt `bad_argument`, fehlerhafte Felder ergeben `bad_layout` und zu große Daten ergeben `budget_exceeded`. Spätere Versionen können weitere Fälle für `Machine` hinzufügen.
+
 ## Eigenschaften eines Blocks {#what-a-block-is-like}
 
 Die folgenden Aufrufe beschreiben einen Blockzustand unabhängig davon, wo er platziert ist. Das gilt für Vanilla-Blöcke und für Blöcke von Plugins. Es gibt sie seit API 1.39. Sie brauchen weder eine Welt noch eine Berechtigung und funktionieren in jedem Bereich, sobald die Plugins geladen sind. Nur Speicheraufrufe, `init` und `shutdown` eines Providers für die Weltgenerierung und die Handler der [Ereignisse zur Aktionsprotokollierung](events.md#blocks-items-and-inventories) erhalten `wrong_phase`.

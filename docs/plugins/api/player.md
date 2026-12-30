@@ -1575,3 +1575,21 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | The server's ID in `network.toml`. |
 
 Returns 0 on success.
+
+## player_menu_view
+
+Reads the committed menu during a region or server call with inventory access. Returns `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase` for tracked displays. Returns `denied` for an untracked display or one owned by another plugin, `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT compound. The optional `carried` stack accompanies `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). The sparse `contents` compound uses decimal indices. Extra fields depend on the menu. `MenuView.read` decodes it. Extra fields occur in one of these groups (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` is a menu ID, `mount` for a mount or `inventory` for the player's own crafting grid. A crafter has nine inputs here and no result slot. Later versions may add fields.

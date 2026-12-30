@@ -333,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Gjeldende meny {#the-current-menu}
+
+I et område- eller serverkall med tilgang til inventaret leser `current_menu` de bekreftede øvre plassene i `slots` og stabelen på pekeren i `carried`. Tomme plasser beholder posisjonen. Når ingen beholder er åpen, har `inventory` resultatet på plass 0 og ingrediensene på plass 1 til 4. Bruk `item` for å redigere en separat kopi. Ventende endringer vises når de er bekreftet. SDK-et kaller `player_menu_view` én gang per øyeblikksbilde.
+
+`menu` inneholder menyens ID. Inventaret til et ridedyr bruker `mount`, og spillerens eget håndverksfelt bruker `inventory`. For en automatisk arbeidsbenk inneholder `slots` bare de ni plassene for ingredienser. Resultatet er utelatt.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` viser oppskriftene til steinkutteren eller mønstrene til veven i knapperekkefølge. Uten en tilsvarende rad gir `choice` verdien `none`. Ved handel er `hint` den forespurte raden og `active` tilbudet som betalingen dekker, eller -1. `Furnace` viser gjenværende brenntid og medgått tilberedningstid. `Brewing` viser gjenværende tid og brensel. Kontroller hver total før du deler.
+
+`MenuDetails.Plain` har ingen tilleggsdata. Det gjelder kostnadene ved fortryllingsbordet og ambolten, siden på lesepulten, innstillingene til fyrlykten og sperrede plasser i den automatiske arbeidsbenken. Senere versjoner kan legge til flere varianter. `Brewing` gir `ticks_left`, `total_ticks`, `fuel` og `total_fuel`. En handelsmann kan ha opptil 4 096 tilbud så lenge svaret får plass i 1 MiB. De strengere grensene for kostnad, bruk og erfaring hos handelsleverandøren gjelder ikke her.
+
+Klienten kan gjenbruke `window`, og `state` kan begynne på nytt. Bruk `same_opening` innenfor én serverøkt. Hvis menyen er erstattet, feiler `refresh` med `conflict`. Bare instansen av programtillegget som eier visningen, får visnings-ID og revisjonsnummer fra `Tracked`. Skjermer uten sporing og skjermer fra aktive instanser er utilgjengelige.
+
+Ved `wrong_phase` kan du prøve igjen i et senere områdekall. Dette kan skje under en skapnings tur, mens et klikk eller en oppskrift behandles, eller når entitetene til menyen er utilgjengelige. Kall fra tjenester, tilbydere og `mob_ai` kan ikke lese sporede visninger, heller ikke sine egne. Hvis en åpen beholder får en `LootTable`, gir lesingen `conflict`.
+
 ## Virtuelle beholdere {#virtual-containers}
 
 En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med knapper. Items i det vises bare fram. Et klikk flytter aldri noe i menyen eller i spillerens inventar, og når vinduet lukkes, får markøren tilbake det den holdt, med mindre pluginen lar spillere flytte items i det. Kallene krever `virtual` og en spiller i regionen som gjør kallet.

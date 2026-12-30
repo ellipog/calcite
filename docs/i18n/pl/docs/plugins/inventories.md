@@ -333,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Bieżące menu {#the-current-menu}
+
+W wywołaniu regionu lub serwera z dostępem do ekwipunku funkcja `current_menu` odczytuje zatwierdzoną zawartość górnych pól w `slots` i stos na kursorze w `carried`. Puste pola zachowują pozycję. Gdy nie otwarto pojemnika, `inventory` zawiera wynik wytwarzania w polu 0 i składniki w polach od 1 do 4. Użyj `item` do edycji niezależnej kopii. Oczekujące zmiany są widoczne po zatwierdzeniu. SDK wywołuje `player_menu_view` raz na każdy odczyt stanu menu.
+
+`menu` zawiera identyfikator menu. Ekwipunek wierzchowca ma nazwę `mount`, a siatka wytwarzania gracza `inventory`. Dla wytwarzacza `slots` zawiera tylko dziewięć pól wejściowych bez pola wyniku.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` wylicza receptury przecinarki lub wzory krosna w kolejności przycisków. Jeśli żaden wiersz nie pasuje, `choice` zwraca `none`. Podczas handlu `hint` to żądany wiersz, a `active` to oferta odpowiadająca zapłacie lub -1. `Furnace` podaje pozostały czas spalania i dotychczasowy czas obróbki. `Brewing` podaje pozostały czas i paliwo. Przed dzieleniem sprawdź każdą wartość całkowitą.
+
+`MenuDetails.Plain` nie udostępnia dodatkowych danych. Dotyczy to kosztów zaklinania i kowadła, strony na pulpicie, ustawień magicznej latarni i wyłączonych pól wytwarzacza. W późniejszych wersjach mogą pojawić się nowe warianty. `Brewing` zwraca `ticks_left`, `total_ticks`, `fuel` i `total_fuel`. Handlarz może mieć do 4096 ofert, jeśli odpowiedź mieści się w 1 MiB. Surowsze ograniczenia kosztów, liczby użyć i doświadczenia dla dostawcy ofert nie mają tu zastosowania.
+
+Klient może ponownie użyć `window`, a licznik `state` może zacząć od początku. Używaj `same_opening` w ramach jednego uruchomienia serwera. Po zastąpieniu menu `refresh` zgłasza `conflict`. Tylko instancja wtyczki będąca właścicielem widoku uzyskuje jego identyfikator i numer wersji z `Tracked`. Widoki bez śledzenia i ekrany aktywnych instancji są niedostępne.
+
+Po otrzymaniu `wrong_phase` spróbuj ponownie przy kolejnym wywołaniu regionu. Ten błąd może wystąpić podczas tury moba, gdy serwer przetwarza kliknięcie lub recepturę albo gdy encje potrzebne do menu są niedostępne. Wywołania usług, dostawców oraz `mob_ai` nie mogą odczytywać śledzonych widoków, nawet własnych. Jeśli otwarty pojemnik otrzyma `LootTable`, odczyt zwróci `conflict`.
+
 ## Wirtualne pojemniki {#virtual-containers}
 
 Wtyczka może otworzyć ekran pojemnika niepowiązanego z żadnym blokiem i użyć go jako menu z przyciskami. Domyślnie przedmioty w takim menu służą tylko do wyświetlania. Kliknięcie nie przenosi niczego w menu ani w ekwipunku gracza, a zamknięcie menu przywraca poprzedni stan kursora. Wtyczka może jednak zezwolić na przenoszenie przedmiotów. Poniższe funkcje wymagają uprawnienia `virtual` i działają na graczu w regionie, w którym je wywołano.

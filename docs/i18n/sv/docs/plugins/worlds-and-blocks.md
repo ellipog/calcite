@@ -323,6 +323,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` visar vilka effekter en puls skulle ge. Funktionen anger varken om strålen har fri väg eller vem som fick en effekt. Nivå noll eller en saknad primäreffekt ger en tom lista. Det andra valet räknas bara på nivå fyra. Om primäreffekten väljs igen höjs `amplifier` från 0 till 1. En annan sekundäreffekt följer efter primäreffekten. Varje effekt varar i `ticks` speltick. `Beacon.decode(bytes)` läser en sparad sammansatt NBT-tagg av typen `minecraft:beacon` på högst 1 MiB. Saknade eller okända krafter ger `none`. Om `Levels` saknas används noll. En ogiltig nivå ger `bad_layout`.
 
+## Sparat maskintillstånd {#saved-machine-state}
+
+`Machine.read` läser en sparad blockentitet i den aktuella regionen eller på servern med `whole_world`. Menyn och förrådet lämnas orörda.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` omfattar ugnar, masugnar och rökar. `progress` innehåller återstående brinntid, förfluten tillagningstid och båda totaltiderna i tick. `fuel_speed` gäller det aktuella bränslet. `recipes_used` räknar användningar per recept-ID tills resultatet tas ut. En sparad nolla skiljer sig från en saknad nyckel.
+- `HopperState.cooldown` fördröjer överföringar så länge värdet är positivt. En ny tratt kan ha värdet −1. `Crafter` anger återstående animationstick, aktiveringsflaggan och spärrarna för de nio platserna i radordning. Endast värdet 1 aktiverar `triggered`. Upprepade index eller index utanför intervallet i `disabled_slots` saknar effekt. Platser med föremål förblir aktiva.
+- `Jukebox` sparar skivans ID och platsen i spellistan (−1 om den saknas). `elapsed` är det sparade antalet tick. Noll anger låtens början. När uppspelningen stoppas kan skivan ligga kvar utan någon tidsräknare. Utan skiva ignoreras `ticks_since_song_started`.
+- `Hive` innehåller alla sparade invånare i en bikupa eller ett bisbo, deras entitets-ID:n och tider samt blommans position om den finns. Minimitiden avgör inte ensam när ett bi flyger ut. `flower_pos` tar emot en lista eller en array med tal.
+
+`Machine.decode(bytes)` läser en sparad sammansatt NBT-tagg på upp till 1 MiB. En blockentitet som inte stöds ger `bad_argument`, ogiltiga fält ger `bad_layout` och för stora data ger `budget_exceeded`. Senare versioner kan lägga till fler varianter av `Machine`.
+
 ## Hur ett block är {#what-a-block-is-like}
 
 De här säger hur ett blocktillstånd är var det än placeras, för vanillas block och plugins egna. De kom med API 1.39, behöver varken värld eller kapabilitet och fungerar i varje scope när plugins har laddats. Bara ett lagringsanrop, `init` och `shutdown` hos en världsgenereringsleverantör och hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) får `wrong_phase`.
