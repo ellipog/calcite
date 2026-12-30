@@ -2420,6 +2420,9 @@ pub enum Ask {
     /// As `Flush`, then each region file open forced to the disk before `true` is sent back, as
     /// `IOWorker.synchronize(true)` does for `save-all flush` (CAL-1130).
     Sync(Sender<bool>)
+    /// As `Flush`, with a storage provider's store left to a `Sync` that comes once all the threads that
+    /// save in it have handed it theirs, so it makes them durable at once.
+    Hand(Sender<bool>)
     /// Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
     /// only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
     SyncReady(Sender<bool>)
@@ -2777,6 +2780,14 @@ struct IoThread {
     has_gen: bool = false
 }
 
+// What a flush has done once all's written.
+enum AfterWrites {
+    Nothing
+    // A storage provider's store synced. Region files stay as they are.
+    Store
+    All
+}
+
 // What the IO thread keeps as it goes.
 pub struct IoState {
     deterministic_saves: bool = false
@@ -2873,9 +2884,8 @@ pub struct IoState {
     close_asked: bool = false
     pub closed: bool = false
     save_pressured: bool = false
-    // The flushes waiting for the chunks being encoded (CAL-909), each with whether it syncs the
-    // files after (CAL-1130).
-    flushes: List<(Sender<bool>, bool)> = List<(Sender<bool>, bool)>()
+    // The flushes waiting for the chunks being encoded (CAL-909), each with what comes after it.
+    flushes: List<(Sender<bool>, AfterWrites)> = List<(Sender<bool>, AfterWrites)>()
     ready_flushes: List<Sender<bool>> = List<Sender<bool>>()
     ready_syncs: List<Sender<bool>> = List<Sender<bool>>()
     waiting_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
@@ -3008,7 +3018,7 @@ fn chunk_work_key(work: Work) -> i64? {
 
 fn is_barrier_ask(ask: Ask) -> bool {
     return match ask {
-        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.LetGo(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) | Ask.CopyOut(_, _, _) => true,
+        Ask.SavePoint | Ask.Seal(_) | Ask.Unseal | Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _) | Ask.FlushUpTo(_, _) | Ask.Sync(_) | Ask.Hand(_) | Ask.SyncReady(_) | Ask.Stopping | Ask.Close | Ask.Gate | Ask.Durable(_) | Ask.LetGo(_) | Ask.Failed(_) | Ask.StopDurable(_) | Ask.FenceWorkers(_, _, _, _) | Ask.Stall(_) | Ask.Bulk(_) | Ask.ProbeRegistry(_, _) | Ask.Trim | Ask.Retire(_, _) | Ask.CopyOut(_, _, _) => true,
         _ => false,
     }
 }
@@ -3663,7 +3673,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Flush(to) => {
-            s.flushes.push((to, false))
+            s.flushes.push((to, AfterWrites.Store))
             if s.all_saved() {
                 s.flushed()
             }
@@ -3693,7 +3703,13 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Sync(to) => {
-            s.flushes.push((to, true))
+            s.flushes.push((to, AfterWrites.All))
+            if s.all_saved() {
+                s.flushed()
+            }
+        },
+        Ask.Hand(to) => {
+            s.flushes.push((to, AfterWrites.Nothing))
             if s.all_saved() {
                 s.flushed()
             }
@@ -4853,8 +4869,8 @@ impl IoState {
 
     // Has the store force what it was handed to the disk, logging vanilla's warning where that fails
     // (CAL-1130).
-    fn sync_storage(mut self) {
-        let why = self.storage.sync()
+    fn sync_storage(mut self, journal_later: bool = false) {
+        let why = self.storage.sync(journal_later: journal_later)
         self.sync_failed = why != none
         if let e = why {
             var logged = self.storage.untold()
@@ -5016,17 +5032,15 @@ impl IoState {
             self.write_out()
         }
         var syncs = false
-        for (_, sync) in self.flushes {
-            if sync {
-                syncs = true
-            }
+        for (_, after) in self.flushes {
+            if after == AfterWrites.All or (after == AfterWrites.Store and not self.storage.is_anvil()) { syncs = true }
         }
-        let instance = not self.storage.is_anvil() and not self.flushes.is_empty()
-        if syncs or instance { self.sync_storage() }
-        let good = self.failed_writes.is_empty() and not self.sync_failed
-        while let (to, _) = self.flushes.pop() {
+        // Nobody waits for the store's own journal to let go of what a full save made durable.
+        if syncs { self.sync_storage(journal_later: true) }
+        let wrote = self.failed_writes.is_empty()
+        while let (to, after) = self.flushes.pop() {
             var reply = to
-            reply.send(good)
+            reply.send(wrote and (after == AfterWrites.Nothing or not self.sync_failed))
         }
     }
 
@@ -5867,6 +5881,10 @@ impl IoState {
                 reply.send(base_good and allowed)
             },
             Ask.Sync(to) => {
+                var reply = to
+                reply.send(true)
+            },
+            Ask.Hand(to) => {
                 var reply = to
                 reply.send(true)
             },
@@ -13193,6 +13211,8 @@ pub struct ChunkJobs {
     // What a search the tick waits long for is logged with, none in a test (CAL-2919).
     search_log: SearchLog? = none
     saver_tie: SaverTie? = none
+    // Whether it saves in a storage provider's store, known once it's started.
+    in_store: bool = false
     deterministic_saves: bool = false
     sealed_before_start: bool = false
     terrain: Shared<TerrainHook>? = none
@@ -14731,6 +14751,20 @@ impl ChunkJobs {
         return some(reply)
     }
 
+    /// As `sync_probe`, with the store it saves in left to a later `sync_probe`.
+    pub fn hand_probe(mut self) -> Receiver<bool>? {
+        if self.storage != none { return none }
+        let reply = Receiver<bool>()
+        self.ask_after_late(Ask.Hand(reply.sender()), true)
+        return some(reply)
+    }
+
+    /// Whether it's started and saves in a storage provider's store, which one sync makes durable for the
+    /// points of interest and the entities as well.
+    pub fn saves_in_store(self) -> bool {
+        return self.in_store and self.storage == none
+    }
+
     /// Asks the IO thread to write only chunks already permitted by `ChunkGate`, fsync region
     /// files, and reply `true` only when writes and sync succeeded with no gated chunks left
     /// unwritten (CAL-1761).
@@ -14873,6 +14907,7 @@ impl ChunkJobs {
             self.gate_notify[i].send(true)
         }
         self.gate_notify.clear()
+        self.in_store = not storage.is_anvil()
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
         let empty_chunk = if cache_recent { empty_chunk_of(self.context) } else { none }
         // A replay's saves come at set points, so the IO thread makes them itself.

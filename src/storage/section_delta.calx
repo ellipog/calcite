@@ -2,16 +2,20 @@
 module storage.section_delta
 
 import std.bytes.{put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
+import storage.byte_patch.{apply_patch, make_patch, makes, patched_size}
 
 /// Each value contains the section or field's bytes, including any opaque data. Section slots
 /// preserve order independently of height: two sections at the same height need distinct keys.
-/// Absent values clear a slot or field; omitted keys are unchanged in a delta.
+/// Absent values clear a slot or field; omitted keys are unchanged in a delta. A delta may have a value as
+/// a patch of the base's instead, as `make_patch` gives it, which no key has beside a value.
 pub struct SectionEntry {
     pub base: u64
     pub revision: u64
     pub snapshot: bool
     pub sections: List<(u32, List<u8>?)>
     pub metadata: List<(String, List<u8>?)>
+    pub patches: List<(u32, List<u8>)> = List<(u32, List<u8>)>()
+    pub field_patches: List<(String, List<u8>)> = List<(String, List<u8>)>()
 }
 
 pub enum SectionResult {
@@ -26,7 +30,9 @@ pub struct SectionState {
     pub metadata: Map<String, List<u8>> = Map<String, List<u8>>()
 }
 
-const CLEAR: u32 = 4294967295
+pub const CLEAR: u32 = 4294967295
+// Before a patch's length, where a value has its own.
+const PATCH: u32 = 4294967294
 // A wire-v1 request is limited to 16 MiB, including its 63-byte save header.
 pub const MAX_SECTION_PAYLOAD: usize = 16777153
 
@@ -48,12 +54,26 @@ pub fn section_revision(bytes: [u8; 16]) -> u64? {
 pub fn read_section_state(bytes: own List<u8>) -> SectionState ! String {
     let entry = try decode_section_entry(bytes, true)
     if entry.base != 0 { fail "a read snapshot cannot name a base" }
-    var state = SectionState()
-    _ = try state.apply(entry)
+    // The decoder has checked every key and ruled out clears. Move each value instead of
+    // validating again and copying it into a second collection.
+    var state = SectionState { revision: entry.revision }
+    var sections = entry.sections
+    var fields = entry.metadata
+    sections.reverse()
+    fields.reverse()
+    while let (key, value) = sections.pop() { state.sections.insert(key, value!) }
+    while let (key, value) = fields.pop() { state.metadata.insert(key, value!) }
     return state
 }
 
 impl SectionEntry {
+    /// Whether it changes nothing.
+    pub fn is_empty(self) -> bool {
+        return self.sections.is_empty() and self.metadata.is_empty() and not self.has_patches()
+    }
+
+    pub fn has_patches(self) -> bool { return not self.patches.is_empty() or not self.field_patches.is_empty() }
+
     pub fn replaces_delta(self, delta: SectionEntry) -> bool {
         if not self.snapshot or delta.snapshot or self.base != delta.base or self.revision != delta.revision { return false }
         var state = SectionState { revision: self.base }
@@ -69,6 +89,8 @@ impl SectionEntry {
         for (name, value) in self.metadata {
             size += 8 + name.len() + (if let bytes = value { bytes.len() } else { 0 })
         }
+        for (_, patch) in self.patches { size += 12 + patch.len() }
+        for (name, patch) in self.field_patches { size += 12 + name.len() + patch.len() }
         return size
     }
 
@@ -97,6 +119,14 @@ impl SectionEntry {
                 return false
             }
         }
+        for (slot, patch) in self.patches {
+            let actual = state.sections.find(slot) else return false
+            if not makes(patch, actual) { return false }
+        }
+        for (key, patch) in self.field_patches {
+            let actual = state.metadata.find(key) else return false
+            if not makes(patch, actual) { return false }
+        }
         return true
     }
 
@@ -118,6 +148,18 @@ impl SectionEntry {
             fields.insert(key.copy())
             try check_value(value, self.snapshot)
         }
+        for (slot, patch) in self.patches {
+            if slots.contains(slot) { fail "duplicate section slot" }
+            slots.insert(slot)
+            try check_patch(patch, self.snapshot)
+        }
+        for (key, patch) in self.field_patches {
+            if key.is_empty() or key.len() >= usize(CLEAR) or fields.contains(key) {
+                fail "invalid or duplicate metadata key"
+            }
+            fields.insert(key.copy())
+            try check_patch(patch, self.snapshot)
+        }
     }
 
     pub fn encode(self) -> List<u8> ! String {
@@ -129,23 +171,56 @@ impl SectionEntry {
         bytes.reserve(self.encoded_size())
         put_u64_le(mut bytes, self.base)
         put_u64_le(mut bytes, self.revision)
-        put_u32_le(mut bytes, u32.wrap(self.sections.len()))
+        put_u32_le(mut bytes, u32.wrap(self.sections.len() + self.patches.len()))
+        // Both in the order of their slots, as `validate_section_entry` goes through them once then.
+        var next = 0usize
         for (key, value) in self.sections {
+            while next < self.patches.len() and self.patches[next].0 < key {
+                put_u32_le(mut bytes, self.patches[next].0)
+                put_patch(mut bytes, self.patches[next].1)
+                next += 1
+            }
             put_u32_le(mut bytes, key)
             put_value(mut bytes, value)
         }
-        put_u32_le(mut bytes, u32.wrap(self.metadata.len()))
+        for i in next..self.patches.len() {
+            put_u32_le(mut bytes, self.patches[i].0)
+            put_patch(mut bytes, self.patches[i].1)
+        }
+        put_u32_le(mut bytes, u32.wrap(self.metadata.len() + self.field_patches.len()))
+        next = 0
         for (key, value) in self.metadata {
+            while next < self.field_patches.len() and self.field_patches[next].0 < key {
+                put_value(mut bytes, some(self.field_patches[next].0.to_bytes()))
+                put_patch(mut bytes, self.field_patches[next].1)
+                next += 1
+            }
             put_value(mut bytes, some(key.to_bytes()))
             put_value(mut bytes, value)
+        }
+        for i in next..self.field_patches.len() {
+            put_value(mut bytes, some(self.field_patches[i].0.to_bytes()))
+            put_patch(mut bytes, self.field_patches[i].1)
         }
         return bytes
     }
 }
 
+fn check_patch(patch: List<u8>, snapshot: bool) ! String {
+    if snapshot { fail "a section snapshot cannot contain patches" }
+    let size = patched_size(patch) else fail "invalid section patch"
+    if size > MAX_SECTION_PAYLOAD { fail "section value is too large" }
+}
+
+fn put_patch(out: mut List<u8>, patch: List<u8>) {
+    put_u32_le(mut out, PATCH)
+    put_u32_le(mut out, u32.wrap(patch.len()))
+    out.extend(patch)
+}
+
 fn check_value(value: List<u8>?, snapshot: bool) ! String {
     if let bytes = value {
-        if bytes.len() >= usize(CLEAR) { fail "section value is too large" }
+        if bytes.len() >= usize(PATCH) { fail "section value is too large" }
     } else if snapshot {
         fail "a section snapshot cannot contain clears"
     }
@@ -182,6 +257,35 @@ impl SectionReader {
         self.at = end
         return some(value)
     }
+
+    // The patch here, or none where there's a value.
+    fn patch(mut self) -> List<u8>? ! String {
+        if self.bytes.len() - self.at < 4 or u32_le(self.bytes, self.at) != PATCH { return none }
+        self.at += 4
+        let size = usize(try self.word())
+        if size > self.bytes.len() - self.at { fail "truncated section value" }
+        let end = self.at + size
+        let patch = self.bytes[self.at..end].copy()
+        self.at = end
+        return some(patch)
+    }
+}
+
+// Where the value at `at` ends, whose length is `size`, which has been read.
+fn value_end(bytes: List<u8>, at: usize, size: u32, snapshot: bool) -> usize ! String {
+    if size == CLEAR {
+        if snapshot { fail "a section snapshot cannot contain clears" }
+        return at
+    }
+    if size != PATCH {
+        if usize(size) > bytes.len() - at { fail "truncated section value" }
+        return at + usize(size)
+    }
+    if bytes.len() - at < 4 { fail "truncated section word" }
+    let n = usize(u32_le(bytes, at))
+    if n > bytes.len() - at - 4 { fail "truncated section value" }
+    try check_patch(bytes[at + 4..at + 4 + n].copy(), snapshot)
+    return at + 4 + n
 }
 
 pub fn validate_section_entry(bytes: List<u8>, snapshot: bool) -> (u64, u64) ! String {
@@ -209,12 +313,7 @@ pub fn validate_section_entry(bytes: List<u8>, snapshot: bool) -> (u64, u64) ! S
         }
         has_prev = true
         prev_slot = slot
-        if size == CLEAR {
-            if snapshot { fail "a section snapshot cannot contain clears" }
-        } else {
-            if usize(size) > bytes.len() - at { fail "truncated section value" }
-            at += usize(size)
-        }
+        at = try value_end(bytes, at, size, snapshot)
     }
     if bytes.len() - at < 4 { fail "truncated section word" }
     let fields = u32_le(bytes, at)
@@ -270,12 +369,7 @@ pub fn validate_section_entry(bytes: List<u8>, snapshot: bool) -> (u64, u64) ! S
         if bytes.len() - at < 4 { fail "truncated section word" }
         let vlen = u32_le(bytes, at)
         at += 4
-        if vlen == CLEAR {
-            if snapshot { fail "a section snapshot cannot contain clears" }
-        } else {
-            if usize(vlen) > bytes.len() - at { fail "truncated section value" }
-            at += usize(vlen)
-        }
+        at = try value_end(bytes, at, vlen, snapshot)
     }
     if need_fallback {
         at = fields_start
@@ -296,12 +390,7 @@ pub fn validate_section_entry(bytes: List<u8>, snapshot: bool) -> (u64, u64) ! S
             if bytes.len() - at < 4 { fail "truncated section word" }
             let vlen = u32_le(bytes, at)
             at += 4
-            if vlen == CLEAR {
-                if snapshot { fail "a section snapshot cannot contain clears" }
-            } else {
-                if usize(vlen) > bytes.len() - at { fail "truncated section value" }
-                at += usize(vlen)
-            }
+            at = try value_end(bytes, at, vlen, snapshot)
         }
     }
     if at != bytes.len() { fail "trailing bytes in section entry" }
@@ -386,6 +475,10 @@ pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry
     let sections = try reader.word()
     for _ in 0..sections {
         let key = try reader.word()
+        if let patch = try reader.patch() {
+            entry.patches.push((key, patch))
+            continue
+        }
         let value = try reader.value()
         entry.sections.push((key, value))
     }
@@ -393,6 +486,10 @@ pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry
     for _ in 0..fields {
         let raw = try reader.value() else fail "a metadata key cannot be cleared"
         let key = String.from_utf8(raw) else fail "a metadata key is not UTF-8"
+        if let patch = try reader.patch() {
+            entry.field_patches.push((key, patch))
+            continue
+        }
         let value = try reader.value()
         entry.metadata.push((key, value))
     }
@@ -409,13 +506,19 @@ impl SectionState {
         return try snapshot.encode()
     }
 
-    pub fn change(self, desired: SectionState, revision: u64, snapshot: bool) -> SectionEntry ! String {
+    pub fn change(self, desired: SectionState, revision: u64, snapshot: bool, patches: bool = false) -> SectionEntry ! String {
         let full = snapshot or self.revision == 0
         var entry = SectionEntry { base: self.revision, revision: revision, snapshot: full, sections: [], metadata: [] }
         for (key, bytes) in desired.sections {
             if not full {
                 if let old = self.sections.find(key) {
                     if old == bytes { continue }
+                    if patches {
+                        if let steps = make_patch(old, bytes) {
+                            entry.patches.push((key, steps))
+                            continue
+                        }
+                    }
                 }
             }
             entry.sections.push((key, some(bytes.copy())))
@@ -424,6 +527,12 @@ impl SectionState {
             if not full {
                 if let old = self.metadata.find(key) {
                     if old == bytes { continue }
+                    if patches {
+                        if let steps = make_patch(old, bytes) {
+                            entry.field_patches.push((key.copy(), steps))
+                            continue
+                        }
+                    }
                 }
             }
             entry.metadata.push((key.copy(), some(bytes.copy())))
@@ -438,6 +547,8 @@ impl SectionState {
         }
         entry.sections.sort_by(|a, b| a.0.cmp(b.0))
         entry.metadata.sort_by(|a, b| a.0.cmp(b.0))
+        entry.patches.sort_by(|a, b| a.0.cmp(b.0))
+        entry.field_patches.sort_by(|a, b| a.0.cmp(b.0))
         try entry.validate()
         return entry
     }
@@ -446,6 +557,20 @@ impl SectionState {
         try entry.validate()
         if entry.revision == self.revision { return SectionResult.AlreadyApplied }
         if entry.base != self.revision { return SectionResult.Conflict }
+        // All of them made before anything is changed. One that doesn't fit is a conflict, as the provider has
+        // something else at this revision.
+        var values = List<(u32, List<u8>)>()
+        for (key, patch) in entry.patches {
+            let old = self.sections.find(key) else return SectionResult.Conflict
+            let value = apply_patch(old, patch) else return SectionResult.Conflict
+            values.push((key, value))
+        }
+        var fields = List<(String, List<u8>)>()
+        for (key, patch) in entry.field_patches {
+            let old = self.metadata.find(key) else return SectionResult.Conflict
+            let value = apply_patch(old, patch) else return SectionResult.Conflict
+            fields.push((key.copy(), value))
+        }
         if entry.snapshot {
             self.sections = Map<u32, List<u8>>()
             self.metadata = Map<String, List<u8>>()
@@ -464,6 +589,8 @@ impl SectionState {
                 _ = self.metadata.remove(key)
             }
         }
+        while let (key, value) = values.pop() { self.sections.insert(key, value) }
+        while let (key, value) = fields.pop() { self.metadata.insert(key, value) }
         self.revision = entry.revision
         return SectionResult.Applied
     }
@@ -490,7 +617,14 @@ fn a_check_of_the_bytes_says_what_reading_them_says() ! String {
     var unsorted = whole.copy()
     unsorted.sections.reverse()
     unsorted.metadata.reverse()
-    for entry in [whole, change, unsorted] {
+    let old = [5u8; 100].to_list()
+    var new = old.copy()
+    new[20] = 6
+    let patch = make_patch(old, new)!
+    var patched = change.copy()
+    patched.patches = [(0u32, patch.copy()), (2u32, patch.copy())]
+    patched.field_patches = [(String("aa"), patch.copy()), (String("ac"), patch)]
+    for entry in [whole, change, unsorted, patched] {
         let bytes = try entry.encode()
         assert(try validate_section_entry(bytes, entry.snapshot) == (entry.base, entry.revision))
         for snapshot in [false, true] {
@@ -566,4 +700,61 @@ fn change_keeps_unedited_sections_out_of_the_delta() ! String {
     assert(loaded == before and metadata.matches(loaded) and snapshot.matches(loaded))
     assert(section_revision(wire_section_revision(0xfedcba9800000123)) == some(0xfedcba9800000123u64))
     assert(section_revision([0; 16]) == none and section_revision([7; 16]) == none)
+}
+
+@test
+fn a_change_by_patches_comes_to_the_same() ! String {
+    var before = SectionState { revision: 1 }
+    for slot in 0..4u32 {
+        var value = List<u8>()
+        for i in 0..3000usize { value.push(u8.wrap(i * (7 + usize(slot)) / 5)) }
+        before.sections.insert(slot, value)
+    }
+    before.metadata.insert("block_entities", before.sections[0].copy())
+    before.metadata.insert("LastUpdate", [1u8, 2, 3])
+    before.metadata.insert("ticks", [1u8])
+    var after = before.copy()
+    after.sections[1][1500] = 200
+    after.sections[2] = [9u8; 3000].to_list()
+    after.metadata["block_entities"][7] = 200
+    after.metadata["LastUpdate"][0] = 2
+    _ = after.sections.remove(3)
+    _ = after.metadata.remove("ticks")
+    let plain = try before.change(after, 2, false)
+    let entry = try before.change(after, 2, false, patches: true)
+    assert(entry.has_patches() and not plain.has_patches() and not entry.is_empty())
+    assert(entry.patches.len() == 1 and entry.patches[0].0 == 1 and entry.field_patches.len() == 1 and entry.field_patches[0].0 == "block_entities")
+    assert(entry.sections.map(|one| one.0) == [2u32, 3] and entry.metadata.map(|one| one.0.copy()) == [String("LastUpdate"), String("ticks")])
+    let bytes = try entry.encode()
+    assert(bytes.len() == entry.encoded_size() and bytes.len() < 3400 and (try plain.encode()).len() > 9000)
+    let read = try decode_section_entry(bytes, false)
+    assert(read.patches == entry.patches and read.field_patches == entry.field_patches and read.sections == entry.sections and read.metadata == entry.metadata)
+    var state = before.copy()
+    assert(try state.apply(read) == SectionResult.Applied)
+    state.revision = 2
+    assert(state.sections == after.sections and state.metadata == after.metadata and state.revision == 2)
+    assert(entry.matches(state) and not entry.matches(before))
+    assert(try state.apply(entry) == SectionResult.AlreadyApplied)
+    // The snapshot that a retry gives says the same as the patches.
+    let snapshot = try before.change(after, 2, true, patches: true)
+    assert(snapshot.snapshot and not snapshot.has_patches() and snapshot.replaces_delta(entry))
+    // On anything but what it's for, a patch changes nothing.
+    var other = before.copy()
+    other.sections[1][0] = 77
+    let kept = other.copy()
+    assert(try other.apply(entry) == SectionResult.Conflict)
+    assert(other == kept)
+    _ = other.sections.remove(1)
+    assert(try other.apply(entry) == SectionResult.Conflict)
+    other = before.copy()
+    other.metadata["block_entities"][100] = other.metadata["block_entities"][100] ^ 1
+    assert(try other.apply(entry) == SectionResult.Conflict and other.sections == before.sections)
+    _ = other.metadata.remove("block_entities")
+    assert(try other.apply(entry) == SectionResult.Conflict and other.sections == before.sections)
+    var twice = entry.copy()
+    twice.sections.push((1u32, some([1u8])))
+    assert(match twice.encode() { ok(_) => false, err(_) => true })
+    var whole_patch = entry.copy()
+    whole_patch.snapshot = true
+    assert(match whole_patch.encode() { ok(_) => false, err(_) => true })
 }

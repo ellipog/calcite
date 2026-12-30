@@ -594,7 +594,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, nbt_fields, reads_place_alone, with_properties, writes_blocks}
+import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, nbt_fields, reads_place_alone, refuses_kind, with_properties, writes_blocks}
 import world.lent_world.{LentBoard, LentWorld}
 import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, RegistryGenTables, Sampling, TerrainHook, TerrainRegistries, same_but_uuid, setup_data, setup_shared_data, start_template_service}
@@ -16527,6 +16527,8 @@ pub struct Network {
     // Whether entity turns split by owner, which only tests turn on: with live actors side by side,
     // else on this thread, the reference live actors' results are held against (D21).
     split_entities: bool = false
+    // Test the same regional updates and split turns without dispatching the mob wave.
+    serial_mob_turns: bool = false
     // While live actors run and entities tick in one pass, `parallel-regions` (CAL-2804): each
     // level's regions for natural spawning alone, with a random and seeds each, none for a level
     // with one region or fewer, and whose chunks are whose for it.
@@ -24488,11 +24490,13 @@ impl Network {
     }
 
     // Its chunks, points of interest and entities are saved at the same time, on the threads they share: each
-    // has files of its own, and what the rescue journal has to have before them it has by now.
+    // has files of its own, and what the rescue journal has to have before them it has by now. A storage
+    // provider has them all in one store, which is synced once it has been handed everything.
     fn sync_level(mut self, d: usize) -> bool {
-        let asked = self.levels[d].sync_saves_ask()
+        let one_store = self.levels[d].saves_in_store()
         var es = self.take_entities(d)
-        let entities = if let jobs = mut es.jobs { jobs.sync_probe() } else { none }
+        let entities = if let jobs = mut es.jobs { if one_store { jobs.hand_probe() } else { jobs.sync_probe() } } else { none }
+        let asked = self.levels[d].sync_saves_ask(hand: one_store)
         var durable = self.levels[d].sync_saves_wait(asked)
         // What its chunk IO thread had for a storage provider went by the saver (CAL-2890).
         if self.shared_provider_dimensions.contains(d) and not self.saver_durable() { durable = false }
@@ -24500,6 +24504,12 @@ impl Network {
         if let r = entities {
             var reply = r
             if not (reply.wait() ?? false) { durable = false }
+        }
+        if one_store {
+            if let r = self.levels[d].chunk_sync_probe() {
+                var reply = r
+                if not (reply.wait() ?? false) { durable = false }
+            }
         }
         self.tick_waits.end(WAIT_REGION_SYNC, began)
         self.put_entities(d, es)
@@ -24727,8 +24737,9 @@ impl Network {
     // the x and z of what they ride, where they ride; what they ride, from the bottom with all
     // that rides it, where they're its only player, `saveParentVehicle` (CAL-328); their recipe
     // book, `ServerRecipeBook.pack` (CAL-164); and their ender pearls, `saveEnderPearls`, where
-    // they have any (D580). With `alone`, nothing of what they ride or their pearls (CAL-2822).
-    fn saved_player(self, con: Connection, id: Uuid, alone: bool = false) -> JavaHashMap<String, Tag> {
+    // they have any (D580). With `alone`, nothing of what they ride or their pearls (CAL-2822). With
+    // `wanted`, what's costly to write is left out where that hasn't its key, `asks_for`.
+    fn saved_player(self, con: Connection, id: Uuid, alone: bool = false, wanted: List<String> = []) -> JavaHashMap<String, Tag> {
         let d = con.player.dim
         let dimension = self.world.dims[d].id.to_string()
         var ridden: (f64, f64)? = none
@@ -24741,11 +24752,15 @@ impl Network {
             }
         }
         var book: Tag? = none
-        if let shared = self.world.recipes.copy() {
-            book = some(con.player.recipe_book.pack(shared.value))
+        if asks_for(wanted, "recipeBook") {
+            if let shared = self.world.recipes.copy() {
+                book = some(con.player.recipe_book.pack(shared.value))
+            }
         }
-        if alone { return player_tag(con.player, id, dimension, none, none, book, List<Tag>()) }
-        return player_tag(con.player, id, dimension, ridden, self.saved_root_vehicle(con), book, self.saved_pearls(con))
+        if alone { return player_tag(con.player, id, dimension, none, none, book, List<Tag>(), wanted) }
+        let root = if asks_for(wanted, "RootVehicle") { self.saved_root_vehicle(con) } else { none }
+        let pearls = if asks_for(wanted, "ender_pearls") { self.saved_pearls(con) } else { List<Tag>() }
+        return player_tag(con.player, id, dimension, ridden, root, book, pearls, wanted)
     }
 
     // Where the entities of the level `d` are, for `level_entities_at`: in `entities`, or with the
@@ -27904,11 +27919,12 @@ impl Network {
         self.live_actors = some(actors)
     }
 
-    /// Splits entity turns by owner too, each region's side by side, for tests of the split turns
-    /// (CAL-1580).
-    pub fn enable_live_actors(mut self) {
+    /// Splits entity turns by owner for tests (CAL-1580). Run the mob turns on the
+    /// tick thread where serial_mob_turns is set. Other regional work still uses the pool.
+    pub fn enable_live_actors(mut self, serial_mob_turns: bool = false) {
         self.start_live_actors()
         self.split_entities = true
+        self.serial_mob_turns = serial_mob_turns
         self.reconcile_tick_owners()
         self.reconcile_read_owners()
     }
@@ -83416,15 +83432,15 @@ impl Network {
         var regions = regions_opt.take() else panic("missing entity owners")
         views.all_players = some(now)
         views.terrain = some(terrain)
-        if let actors = mut self.live_actors {
-            actors.count_turns(turns.len())
-        }
         if let turn = mut global {
             turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
         let audit = self.weather_loan_audit and self.profiler.active
         let wave_ready = if audit { some(unsafe { Instant.now() }) } else { none }
-        if self.live_actors != none {
+        if self.live_actors != none and not self.serial_mob_turns {
+            if let actors = mut self.live_actors {
+                actors.count_turns(turns.len())
+            }
             parallel for turn in mut turns {
                 let start = if audit { some(unsafe { Instant.now() }) } else { none }
                 let cpu = if audit { some(unsafe { ThreadClock.now() }) } else { none }
@@ -108674,21 +108690,25 @@ impl Network {
     // each criterion listening whose `entity` holds of the victim and whose player's condition
     // holds, awarded. Its `killing_blow` tests `blow`, `blow_holds`.
     fn killed_trigger(mut self, con: mut Connection, trigger: str, victim: LootEntity, blow: Blow) {
-        let listening = con.player.advancements.listening(String(trigger))
+        let listening = con.player.advancements.listening_shared(String(trigger))
         if listening.is_empty() {
             return
         }
         var matched = List<Listener>()
         for (key, conditions) in listening {
-            let killing = field_of(conditions, "killing_blow")
-            if killing != Tag.End and not self.blow_holds(con, killing, blow) {
-                continue
+            if let Tag.Compound(c) = conditions.value {
+                if let killing = c.find("killing_blow") {
+                    if not self.blow_holds(con, killing, blow) {
+                        continue
+                    }
+                }
+                if let entity = c.find("entity") {
+                    if not self.entity_condition(con, entity, victim) {
+                        continue
+                    }
+                }
             }
-            let entity = field_of(conditions, "entity")
-            if entity != Tag.End and not self.entity_condition(con, entity, victim.copy()) {
-                continue
-            }
-            if self.player_holds(con, conditions) {
+            if self.player_holds(con, conditions.value) {
                 matched.push(key.copy())
             }
         }
@@ -108705,6 +108725,10 @@ impl Network {
 
     fn entity_condition_at(mut self, con: Connection, d: usize, at: (f64, f64, f64), condition: Tag, entity: LootEntity) -> bool {
         let shared = self.levels[d].world_loot() else return false
+        // Most criteria ask for another type of entity: those are told before anything is read.
+        if refuses_kind(shared.value, condition, entity.kind) {
+            return false
+        }
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some(at), this_entity: true, this: some(entity.copy()) }
@@ -161894,6 +161918,7 @@ impl Network {
 
     // Reads a single top-level field of an entity into a 1-entry compound so `path.get` can
     // resolve any subsequent indexing/filtering without full `saved_without_id` serialization.
+    // A player's data comes without the costly fields the path doesn't ask for, `asks_for`.
     fn data_read_field(mut self, a: Accessor, path: NbtPath) -> Tag? {
         if path.nodes.is_empty() {
             return none
@@ -161902,6 +161927,9 @@ impl Network {
             Node.CompoundChild(k) => k.copy(),
             Node.MatchObject(k, _) => k.copy(),
             _ => return none,
+        }
+        if let Accessor.Player(slot) = a {
+            return some(self.player_data_tag(slot, [key]))
         }
         match key {
             "Pos" | "Motion" | "Rotation" | "fall_distance" | "Fire" | "Air" | "OnGround" | "Invulnerable" | "PortalCooldown" | "UUID" | "NoGravity" | "Health" | "HurtTime" | "CustomName" | "CustomNameVisible" | "Silent" | "Glowing" | "HasVisualFire" | "Tags" | "data" => {},
@@ -161923,6 +161951,19 @@ impl Network {
             one.insert(key, v)
         }
         return some(Tag.Compound(one))
+    }
+
+    // The data `execute if data` counts what `path` finds in: only the field the path starts with,
+    // or of a player what a path that's one `{...}` looks at, where that can be read alone.
+    fn data_counted(mut self, a: Accessor, path: NbtPath) -> Tag {
+        if let Accessor.Player(slot) = a {
+            if path.nodes.len() == 1 {
+                if let Node.MatchRootObject(pattern) = path.nodes[0] {
+                    return self.player_data_tag(slot, keys_asked(pattern))
+                }
+            }
+        }
+        return self.data_read_field(a, path) ?? self.data_read(a)
     }
 
     // A target's data changed at `path`, which must change something, then written, and how many
@@ -164960,8 +165001,7 @@ impl Network {
                     self.ready_storage(id.namespace.copy())
                     return i32.wrap(self.world.storage.count_matching(id, path))
                 }
-                let data = self.data_read(a)
-                return i32.wrap(path.count_matching(data))
+                return i32.wrap(path.count_matching(self.data_counted(a, path)))
             },
             Condition.Dimension(id) => {
                 let d = self.world.dimension_of(id) else fail Failure.alone(Component.translatable("argument.dimension.invalid", [Component.literal(id.to_string())]))
@@ -166651,12 +166691,12 @@ impl Network {
     // `NbtPredicate.getEntityTagToCompare` of the player at `slot` (CAL-165): their data as
     // Calcite saves it, `saveWithoutId`'s, its `DataVersion` too, which
     // `Player.addAdditionalSaveData` writes (CAL-1135), and with what they hold, `SelectedItem`,
-    // where they hold something.
-    fn player_data_tag(self, slot: usize) -> Tag {
+    // where they hold something. With `wanted`, for a test that only looks at what that has.
+    fn player_data_tag(self, slot: usize, wanted: List<String> = []) -> Tag {
         if slot < self.connections.len() {
             if let cx_cb_106625 = self.connections[slot] {
                 let con = cx_cb_106625.value else panic("empty conn")
-                return self.player_data_of(con)
+                return self.player_data_of(con, wanted: wanted)
             }
         }
         return Tag.Compound(JavaHashMap<String, Tag>())
@@ -166664,12 +166704,14 @@ impl Network {
 
     // `player_data_tag` of the player of `con`, in the connections or out (CAL-674). With `alone`,
     // nothing of what they ride or their ender pearls.
-    fn player_data_of(self, con: Connection, alone: bool = false) -> Tag {
+    fn player_data_of(self, con: Connection, alone: bool = false, wanted: List<String> = []) -> Tag {
         var data = JavaHashMap<String, Tag>()
         if let p = con.profile {
-            data = self.saved_player(con, p.id, alone)
-            if let held = con.player.inventory.selected(con.player.selected) {
-                data.insert(String("SelectedItem"), held)
+            data = self.saved_player(con, p.id, alone, wanted)
+            if asks_for(wanted, "SelectedItem") {
+                if let held = con.player.inventory.selected(con.player.selected) {
+                    data.insert(String("SelectedItem"), held)
+                }
             }
         }
         return Tag.Compound(data)
@@ -180873,7 +180915,7 @@ impl Network {
             Test.XRotation(d) => d.admits(c.player.x_rot),
             Test.YRotation(d) => d.admits(c.player.y_rot),
             Test.Level(r) => r.matches(c.player.status.xp_level),
-            Test.Nbt(tag, inverted) => compare_nbt(tag, some(self.player_data_tag(slot)), true) != inverted,
+            Test.Nbt(tag, inverted) => compare_nbt(tag, some(self.player_data_tag(slot, keys_asked(tag))), true) != inverted,
             Test.Predicate(_, _) => false,
         }
     }
@@ -202761,15 +202803,22 @@ fn invulnerable_entity(p: Player) -> bool {
 // `root_vehicle` (CAL-328), `recipe_book` (CAL-164), `dimension`, where they respawn (D574), the
 // smash's dust, their bad omen (CAL-167), `pearls` (D580), post effects and their shoulders
 // (CAL-201). Data older than 26.3's was upgraded as it was read (CAL-739), so it's saved at 26.3's
-// version too, and its fixes don't run again over what they upgraded.
-fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64)?, root_vehicle: own Tag?, recipe_book: own Tag?, pearls: own List<Tag>) -> JavaHashMap<String, Tag> {
+// version too, and its fixes don't run again over what they upgraded. With `wanted`, their effects,
+// items, ender chest and attributes are left out where that hasn't their key, `asks_for`.
+fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64)?, root_vehicle: own Tag?, recipe_book: own Tag?, pearls: own List<Tag>, wanted: List<String> = []) -> JavaHashMap<String, Tag> {
     // What the status, effects, inventory and ender chest write, each key put in below where
     // vanilla writes it.
     var parts = JavaHashMap<String, Tag>()
     write_status(player.status, player.entity_data, mut parts)
-    player.effects.write(mut parts)
-    player.inventory.write(mut parts, player.selected)
-    player.ender.write(mut parts)
+    if asks_for(wanted, "active_effects") {
+        player.effects.write(mut parts)
+    }
+    if asks_for(wanted, "Inventory") or asks_for(wanted, "equipment") {
+        player.inventory.write(mut parts, player.selected)
+    }
+    if asks_for(wanted, "EnderItems") {
+        player.ender.write(mut parts)
+    }
     var data = JavaHashMap<String, Tag>()
     let (px, pz) = ridden ?? (player.x, player.z)
     data.insert(String("Pos"), Tag.List([Tag.double(px), Tag.double(player.y), Tag.double(pz)]))
@@ -202828,7 +202877,9 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
         let (ix, iy, iz) = at
         data.insert(String("current_explosion_impact_pos"), Tag.List([Tag.double(ix), Tag.double(iy), Tag.double(iz)]))
     }
-    data.insert(String("attributes"), player.attributes.pack())
+    if asks_for(wanted, "attributes") {
+        data.insert(String("attributes"), player.attributes.pack())
+    }
     put_part(mut data, mut parts, "active_effects")
     data.insert(String("FallFlying"), flag_tag(i32(player.entity_data.byte(SHARED_FLAGS)) & FALL_FLYING_FLAG != 0))
     if let at = player.sleeping {
@@ -202988,6 +203039,22 @@ fn menu_drops(player: Player) -> List<Tag> {
         }
     }
     return drops
+}
+
+// Whether `key` is one of the keys `wanted` of a player's data, all of them where it's empty.
+fn asks_for(wanted: List<String>, key: str) -> bool {
+    return wanted.is_empty() or wanted.any(|k| k == key)
+}
+
+// The keys a player's data is looked at by as `tag` is compared to it, for `asks_for`.
+fn keys_asked(tag: Tag) -> List<String> {
+    var keys = List<String>()
+    if let Tag.Compound(fields) = tag {
+        for (key, _) in fields {
+            keys.push(key.copy())
+        }
+    }
+    return keys
 }
 
 // `key` of `parts` put into `data` where it's there.

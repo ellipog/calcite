@@ -8,6 +8,11 @@
 ///   when its changes are kept for a later start.
 /// - `lets_go`: a flush the provider confirms lets go of what it covers, and a crash at each step of that
 ///   loses nothing.
+/// - `lets_go_once_answered`: a full save's flush is answered before that, but no other call finds the journal
+///   as it was, so a store that has saves from the saver's journal since isn't past what this one has.
+/// - `section_group`: a region of chunks shares one sync, whose failure gives the provider none of them.
+/// - `saves_beside_a_sync`: the chunks' batch is made ready while the entities' goes to the disk, and nothing's
+///   lost or given too early where either fails.
 /// - `keeps_what_is_held`: what the provider refuses stays, with all it builds on, and the rest goes once
 ///   the journal is too big. It isn't written again before that.
 /// - `keeps_a_held_chunk`: so does a chunk held by its sections, one of whose changes was saved whole after.
@@ -23,10 +28,13 @@ import server.i18n.{Locale}
 import server.log.{Entry}
 import std.bytes.{u32_le}
 import std.fs.{copy_dir_all, list, make_dir_all, read, remove_dir, remove_dir_all, temp_dir, write}
+import std.thread
+import std.thread.{Task}
 import storage.rescue.{Journal, MAGIC, ProviderMutation, Recovery, journal_files, provider_record, read_provider_journal, recover_shared, shared_section_record, spatial_key}
 import storage.section_delta.{SectionEntry, SectionState}
 import storage.store.{JournalRevision, RecordKind, RecordStore}
-import test.storage_refused.{MemoryStores, Provider, World, at, holds_chunk, nbt_of, new_world, next_start, open_world, sections_with, setup_of}
+import test.storage_refused.{MemoryStores, Provider, World, at, holds_chunk, nbt_of, new_world, next_start, open_world, record_of, sections_with, setup_of}
+import world.pos.{ChunkPos}
 
 const WORLD_ID: str = "00112233445566778899aabbccddeeff"
 const MADE: str = "test:made"
@@ -196,6 +204,142 @@ fn lets_go(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
+// Nobody waits for a full save's journal to let go of what's durable, but no other call is taken before it has.
+fn lets_go_once_answered(dir: String) {
+    var w = open_world(dir, "answered", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    for i in 0..20u8 {
+        save_chunk(mut chunks, 3, sections_with([(0, i), (1, 100u8)]))
+        w.save(1, "save {i}")
+        let had = rescue_files(w.case)
+        check(chunks.sync(journal_later: true) == none, "the flush failed")
+        // A start that finds the journal as it was before that has nothing to do.
+        if i == 5 {
+            let provider = w.provider.after_a_crash()
+            start(w, "answered-crash", had, provider, [(1, "save 5")], by_section: true)
+            holds_chunk(provider, 3, sections_with([(0, i), (1, 100u8)]), "a start before the journal let go")
+        }
+        save_chunk(mut chunks, 3, sections_with([(0, i), (1, i)]))
+        let left = w.source.snapshot(w.id)!
+        check(left.len() == 1 and left[0].kind == RecordKind.Chunk, "the save after a flush found the journal with {left.len()} saves")
+    }
+    check(chunks.sync() == none and w.source.snapshot(w.id)!.is_empty(), "the journal keeps what a flush made durable")
+    // A chunk may then be saved by the saver, whose journal lets go of it too. The server ends at once.
+    var newer = sections_with([(0, 9u8)])
+    newer.revision = 900
+    let provider = w.provider.after_a_crash()
+    provider.put_sections(3, newer)
+    start(w, "answered-ahead", rescue_files(w.case), provider, [], by_section: true)
+    holds_chunk(provider, 3, sections_with([(0, 9u8)]), "a start with a store past what the journal had")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
+// Saves on a thread of its own, as each kind's do.
+struct Saving {
+    store: RecordStore
+    records: List<(ChunkPos, List<u8>?)>
+    done: Sender<(RecordStore, bool)>
+}
+
+unsafe impl Send for Saving {}
+
+impl Task for Saving {
+    fn run(own self) {
+        var store = self.store
+        var lines = List<Entry>()
+        let worked = store.write(self.records, 1, mut lines).all_written()
+        var done = self.done
+        done.send((store, worked))
+    }
+}
+
+fn saving(store: own RecordStore, records: own List<(ChunkPos, List<u8>?)>) -> Receiver<(RecordStore, bool)> {
+    let done = Receiver<(RecordStore, bool)>()
+    _ = unsafe { Thread.spawn(Saving { store: store, records: records, done: done.sender() }) }
+    // Asked for before the next one.
+    unsafe { thread.sleep(50000000) }
+    return done
+}
+
+// Where `call` is in `calls`, or past the last.
+fn where_in(calls: List<String>, call: str) -> usize {
+    for i in 0..calls.len() {
+        if calls[i] == call { return i }
+    }
+    return calls.len()
+}
+
+// The entities' and the chunks' batches are in two journals. While the first goes to the disk, the store gets the
+// second ready. `how` has something else go wrong with either: nothing's given before its journal has it, nothing's
+// lost, and what isn't saved says so.
+fn saves_beside_a_sync(dir: String) {
+    for how in ["none", "sync", "entities fault", "chunk faults", "refused"] {
+        var w = open_world(dir, "beside-{how.replace(" ", "-")}", by_section: true, batch_revisions: true)
+        var chunks = w.stores.take(RecordKind.Chunk)!
+        let poi = w.stores.take(RecordKind.Poi)!
+        // An earlier save of each: a store's first call has one record.
+        save_chunk(mut chunks, 3, sections_with([(0, 1u8)]))
+        for x in 100i32..140 { w.save(x, "before") }
+        var there = sections_with([(0, 1u8), (1, 2u8)])
+        there.revision = 4
+        w.provider.put_sections(5, there)
+        check(chunks.sync() == none, "the flush failed")
+        var records = List<(ChunkPos, List<u8>?)>()
+        for x in 100i32..140 { records.push((at(x), some(record_of(at(x), "after {x}")))) }
+        let last = sections_with([(0, 1u8), (1, 9u8)])
+        let edit: List<(ChunkPos, List<u8>?)> = [(at(5), some(last.encode_snapshot()!))]
+        // The store's thread is held till both are asked for.
+        w.provider.hang("save 77")
+        var busy = saving(poi, [(at(77), some(record_of(at(77), String("poi"))))])
+        w.provider.asked_for("save 77")
+        _ = w.provider.calls()
+        match how {
+            "sync" => w.journal!.fail_next_sync(),
+            "entities fault" => w.provider.fault("save 105"),
+            "chunk faults" => w.provider.fault("save 5"),
+            "refused" => w.provider.refuse(["save 105", "save 5"]),
+            _ => {},
+        }
+        var wrote = saving(w.entities, records.copy())
+        var chunked = saving(chunks, edit.copy())
+        w.provider.let_go()
+        let (poi_store, poi_saved) = busy.wait()!
+        let (entities, entities_saved) = wrote.wait()!
+        let (chunk_store, chunk_saved) = chunked.wait()!
+        w.entities = entities
+        chunks = chunk_store
+        let calls = w.provider.calls()
+        check(poi_saved, "{how}: the save before them failed")
+        // The chunk's record was read, for its sections, before the entities went to the provider.
+        let reads = where_in(calls, "read 5")
+        check(reads < calls.len() and reads < where_in(calls, "batch 40"), "{how}: the store waited for the disk first: {calls}")
+        match how {
+            "none" | "refused" => check(entities_saved and chunk_saved, "{how}: a save failed"),
+            // Those are in memory till a journal has them.
+            "sync" => check(entities_saved and chunk_saved and not calls.any(|c| c == "batch 40"), "a save whose journal failed was given to the provider: {calls}"),
+            _ => check(w.provider.faulted(), "{how}: no fault came"),
+        }
+        // What a start after a crash of the machine comes to, had it ended now.
+        if how == "none" or how == "refused" {
+            let provider = w.provider.after_a_crash()
+            provider.refuse([])
+            start(w, "beside-crash", rescue_files(w.case), provider, [(100, "after 100"), (105, "after 105"), (139, "after 139")], by_section: true)
+            holds_chunk(provider, 5, last, "{how}: a start after a crash")
+        }
+        w.provider.refuse([])
+        // Whoever was told that it failed saves it again. The saver has what's in memory alone saved again.
+        let again = how == "sync"
+        var lines = List<Entry>()
+        if again or not entities_saved { check(w.entities.write(records, 2, mut lines).all_written(), "{how}: the entities' second save failed: {lines}") }
+        if again or not chunk_saved { check(chunks.write(edit, 2, mut lines).all_written(), "{how}: the chunk's second save failed: {lines}") }
+        var last_poi = poi_store
+        check(last_poi.close() == none and chunks.close() == none, "{how}: a store didn't close")
+        check(w.close() == none, "{how}: the store didn't close")
+        for x in 100i32..140 { check(w.provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), "after {x}")), "{how}: the entities at {x} are lost") }
+        holds_chunk(w.provider, 5, last, how)
+    }
+}
+
 fn keeps_what_is_held(dir: String) {
     // Nothing is asked again by itself, as that flushes too.
     var w = open_world(dir, "held", most: 6000, retry: 60000000000)
@@ -341,6 +485,36 @@ fn replaced_after_a_flush(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
+// A region of snapshots can share one sync. Losing the provider's unsynced writes must
+// leave every key recoverable. A failed journal sync must dispatch none of the next edits.
+fn section_group(dir: String) {
+    var w = open_world(dir, "section-group", by_section: true, retry: 60000000000)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    save_chunk(mut chunks, -1, sections_with([(0, 7u8)]))
+    var batch = List<(ChunkPos, List<u8>?)>()
+    for x in 0i32..1024 {
+        let state = sections_with([(0, u8.wrap(x))])
+        batch.push((at(x), some(state.encode_snapshot()!)))
+    }
+    check(chunks.write(batch, 1, mut lines).all_written(), "a region of chunks wasn't saved: {lines}")
+    let after = w.provider.after_a_crash()
+    let synced = rescue_files(w.case)
+    check(after.sections_of(0) == none and after.sections_of(1023) == none, "the crash kept unsynced changes")
+    w.journal!.fail_syncs(10000)
+    _ = w.provider.calls()
+    for i in 0..batch.len() { batch[i].1 = some(sections_with([(0, 2u8), (1, 5u8)]).encode_snapshot()!) }
+    check(chunks.write(batch, 2, mut lines).all_written(), "the failed sync lost its changes")
+    check(not w.provider.calls().any(|c| c.starts_with("save ")), "a section reached the provider before its sync")
+    check(w.source.snapshot(w.id)!.len() == 1025, "a failed group became visible")
+    w.journal!.fail_syncs(0)
+    check(chunks.write(batch, 3, mut lines).all_written(), "the retry failed")
+    holds_chunk(w.provider, 1023, sections_with([(0, 2u8), (1, 5u8)]), "after a retry")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+    start(w, "region-cut", synced, after, [], by_section: true)
+    for x in 0i32..1024 { holds_chunk(after, x, sections_with([(0, u8.wrap(x))]), "a cut before flush") }
+}
+
 fn several_frames(dir: String) {
     let case = "{dir}/frames"
     new_world(case)
@@ -391,6 +565,9 @@ pub fn main() {
     in_both_files(dir)
     saver_in_both_files(dir)
     lets_go(dir)
+    lets_go_once_answered(dir)
+    section_group(dir)
+    saves_beside_a_sync(dir)
     keeps_what_is_held(dir)
     keeps_a_held_chunk(dir)
     no_new_file(dir, false)
