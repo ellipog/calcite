@@ -1946,5 +1946,5 @@ Result for the plugin instance that asked. Requires `net_http`. Reloading or dis
 | --- | --- | --- | --- |
 | `request` | `i64` | no | The positive number returned by the lookup. If a command replies with an error, the server drops the lookups it queued. |
 | `cached` | `bool` | no | True for a hit in the shared, size-limited profile cache, including a cached miss. |
-| `status` | `i32` | no | `ok` for a profile, `not_found` for no usable answer or a UUID mismatch, `budget_exceeded` if the profile did not fit. |
+| `status` | `i32` | no | `ok` for a profile, `not_found` if no account matches or a cache-only lookup found none, `io_error` if the account services failed or are paused after failures, `budget_exceeded` if the profile did not fit. |
 | `profile` | `nbt` | no | UUID, name and properties with optional signatures. The server may group properties by name when preparing the event. Optional. |

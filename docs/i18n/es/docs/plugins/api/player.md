@@ -1638,7 +1638,7 @@ Resultado: `bytes`. Un compuesto NBT con `mode` y `ticks` de `player_set_time`, 
 
 ## player_profile_by_name
 
-Encola una consulta de perfil por nombre de cuenta. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos o `server_stopping`, ni al retirar el plugin de la memoria.
+Encola una consulta de perfil por nombre de cuenta. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos, instancias live o `server_stopping`, ni al retirar el plugin de la memoria.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Resultado: `i64`. El número positivo que devuelve la consulta.
 
 ## player_profile_by_uuid
 
-Encola una consulta de perfil por UUID. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos o `server_stopping`, ni al retirar el plugin de la memoria.
+Encola una consulta de perfil por UUID. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos, instancias live o `server_stopping`, ni al retirar el plugin de la memoria.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1946,5 +1946,5 @@ Wynik dla instancji wtyczki, która wysłała zapytanie. Wymaga `net_http`. Prze
 | --- | --- | --- | --- |
 | `request` | `i64` | nie | Dodatni numer zwrócony przez zapytanie. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki. |
 | `cached` | `bool` | nie | Trafienie we wspólnej pamięci podręcznej profili o ograniczonej pojemności. Dotyczy też zapisanych odpowiedzi negatywnych. |
-| `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found` przy braku użytecznej odpowiedzi lub niezgodnym UUID, `budget_exceeded` przy zbyt dużym profilu. |
+| `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found`, gdy żadne konto nie pasuje lub zapytanie tylko do pamięci podręcznej nic nie znalazło, `io_error`, gdy usługi kont zawiodły lub mają przerwę po błędach, `budget_exceeded` przy zbyt dużym profilu. |
 | `profile` | `nbt` | nie | UUID, nazwa i właściwości z opcjonalnymi podpisami. Serwer może grupować właściwości według nazwy podczas tworzenia zdarzenia. Opcjonalne. |

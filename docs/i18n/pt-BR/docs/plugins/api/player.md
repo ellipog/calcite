@@ -1638,7 +1638,7 @@ Resultado: `bytes`. Um composto NBT com `mode` e `ticks` de `player_set_time`, `
 
 ## player_profile_by_name
 
-Enfileira uma consulta de perfil por nome de conta. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços e sugestões de comandos não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+Enfileira uma consulta de perfil por nome de conta. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Resultado: `i64`. O número positivo retornado pela consulta.
 
 ## player_profile_by_uuid
 
-Enfileira uma consulta de perfil por UUID. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços e sugestões de comandos não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+Enfileira uma consulta de perfil por UUID. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

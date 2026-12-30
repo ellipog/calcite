@@ -1638,7 +1638,7 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 
 ## player_profile_by_name
 
-アカウント名でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+アカウント名でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr,
 
 ## player_profile_by_uuid
 
-UUID でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+UUID でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

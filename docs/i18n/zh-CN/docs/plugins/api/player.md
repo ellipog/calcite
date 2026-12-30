@@ -1638,7 +1638,7 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 
 ## player_profile_by_name
 
-按账号名将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数和命令补全处理函数不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+按账号名将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr,
 
 ## player_profile_by_uuid
 
-按 UUID 将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数和命令补全处理函数不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+按 UUID 将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

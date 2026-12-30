@@ -1638,7 +1638,7 @@ Resultat: `bytes`. En NBT-sammensetning med `mode` og `ticks` fra `player_set_ti
 
 ## player_profile_by_name
 
-Legger et profiloppslag etter kontonavn i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+Legger et profiloppslag etter kontonavn i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.
 
 ## player_profile_by_uuid
 
-Legger et profiloppslag etter UUID i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+Legger et profiloppslag etter UUID i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -71,15 +71,15 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 
 Från API 1.160 kan du bara köa uppslag med `player_profile_by_name` eller `player_profile_by_uuid` från `GlobalCtx` eller från `ServerCtx` med `whole_world`. Begär först `events` och `net_http` och prenumerera på `"player_profile_result"`. Namn får innehålla 1 till 16 ASCII-bokstäver, siffror eller understreck.
 
-Uppslag kan inte köas av leverantörer, tjänstehanterare eller kod för kommandoförslag, vid `server_stopping` eller när tillägget laddas ur. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade.
+Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade.
 
-Varje godkänd begäran ger ett positivt `i64`-värde som motsvarar `request` i händelsen. Servern tar upp till 4 förfrågningar ur kön per tick. Varje begäran räknas mot gränserna på 8 per tillägg och 64 för hela servern tills resultatet har levererats. En full kö ger `budget_exceeded`.
+Varje godkänd begäran ger ett positivt `i64`-värde som motsvarar `request` i händelsen. Servern tar upp till 4 förfrågningar ur kön per tick och skickar högst 1 till kontotjänsterna. Varje begäran räknas mot gränserna på 8 per plugin och 64 för hela servern tills resultatet har levererats. En full kö ger `budget_exceeded`.
 
-Leveransen upphör när tillägget läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
 
 Uppslagen och `/fetchprofile` använder samma profilcache med begränsat utrymme. Ett namnuppslag kan läsa en giltig koppling till ett UUID. Det skapar inga offlineidentiteter och ändrar varken sparade användare eller deras ordning efter senaste användning. Använd `cache_only: true` för att undvika nätverksanrop.
 
-Läs händelsen med `ProfileResult.read(e)`. Vid `ok` innehåller `profile` UUID, namn och egenskaper med eventuella signaturer. Egenskaperna följer ordningen i händelsen, som kan skilja sig från ordningen i tjänstens svar. `cached` gäller även för sparade negativa svar. Om en cachepost saknas, tjänsten misslyckas eller UUID inte stämmer kan du få `not_found` även om kontot finns. I händelsen betyder `budget_exceeded` att profilen var för stor för att skickas.
+Läs händelsen med `ProfileResult.read(e)`. Vid `ok` innehåller `profile` UUID, namn och egenskaper med eventuella signaturer. Egenskaperna följer ordningen i händelsen, som kan skilja sig från ordningen i tjänstens svar. `cached` gäller även för sparade negativa svar. `not_found` betyder att inget konto stämmer, eller med `cache_only` att cachen saknar det. `io_error` betyder att kontotjänsterna misslyckades, vilket inte säger något om kontot. När de avvisar en förfrågan för att det var för många skickar servern inga uppslag till dem på 60 sekunder, och efter tre fel i rad inga på 30 sekunder. Ett uppslag som behöver dem får `io_error` direkt under den tiden. I händelsen betyder `budget_exceeded` att profilen var för stor för att skickas.
 
 Exemplet behöver även `commands`. Den som kör kommandot får förfrågans nummer. Servern loggar antalet egenskaper eller resultatets status.
 

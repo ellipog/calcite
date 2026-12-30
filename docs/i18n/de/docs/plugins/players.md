@@ -71,15 +71,15 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 
 Ab API 1.160 kannst du `player_profile_by_name` und `player_profile_by_uuid` nur in `GlobalCtx` oder in `ServerCtx` mit `whole_world` aufrufen. Fordere zuerst `events` und `net_http` an und abonniere `"player_profile_result"`. Namen bestehen aus 1 bis 16 ASCII-Buchstaben, Ziffern oder Unterstrichen.
 
-In Providern, Diensthandlern, der Befehlsvervollständigung, `server_stopping` und beim Entladen sind keine Abfragen möglich. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen.
+In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen.
 
-Für jede angenommene Anfrage erhältst du einen positiven `i64`-Wert, der `request` im Ereignis entspricht. Der Server nimmt pro Tick bis zu 4 Anfragen aus der Warteschlange. Bis zum Ende der Zustellung zählt jede Anfrage für die Grenzen von 8 pro Plugin und 64 pro Server. Bei voller Warteschlange erhältst du `budget_exceeded`.
+Für jede angenommene Anfrage erhältst du einen positiven `i64`-Wert, der `request` im Ereignis entspricht. Der Server nimmt pro Tick bis zu 4 Anfragen aus der Warteschlange und sendet höchstens 1 an die Kontodienste. Bis zum Ende der Zustellung zählt jede Anfrage für die Grenzen von 8 pro Plugin und 64 pro Server. Bei voller Warteschlange erhältst du `budget_exceeded`.
 
 Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
 
 Die Abfragen nutzen denselben größenbegrenzten Profilcache wie `/fetchprofile`. Die Namenssuche kann eine gültige UUID-Zuordnung lesen. Sie erzeugt keine Offline-Identitäten und ändert weder gespeicherte Benutzer noch deren Reihenfolge nach letzter Nutzung. Mit `cache_only: true` vermeidest du Netzwerkanfragen.
 
-Lies das Ereignis mit `ProfileResult.read(e)`. Bei `ok` enthält `profile` die UUID, den Namen und die Eigenschaften mit optionalen Signaturen. Die Reihenfolge der Eigenschaften im Ereignis kann von der Dienstantwort abweichen. `cached` gilt auch für gespeicherte negative Antworten. Ein fehlender Cacheeintrag, ein Dienstfehler oder eine abweichende UUID kann auch bei einem vorhandenen Konto `not_found` ergeben. Im Ereignis bedeutet `budget_exceeded`, dass das Profil zum Senden zu groß war.
+Lies das Ereignis mit `ProfileResult.read(e)`. Bei `ok` enthält `profile` die UUID, den Namen und die Eigenschaften mit optionalen Signaturen. Die Reihenfolge der Eigenschaften im Ereignis kann von der Dienstantwort abweichen. `cached` gilt auch für gespeicherte negative Antworten. `not_found` bedeutet, dass kein Konto passt oder dass mit `cache_only` nichts im Cache steht. `io_error` bedeutet, dass die Kontodienste ausgefallen sind, was nichts über das Konto aussagt. Lehnen sie eine Anfrage ab, weil es zu viele waren, sendet der Server ihnen 60 Sekunden lang keine Abfragen, nach drei Fehlern in Folge 30 Sekunden lang. Eine Abfrage, die sie braucht, erhält in dieser Zeit sofort `io_error`. Im Ereignis bedeutet `budget_exceeded`, dass das Profil zum Senden zu groß war.
 
 Dieses Beispiel braucht außerdem `commands`. Wer den Befehl ausführt, erhält die Anfragenummer. Der Server protokolliert die Anzahl der Eigenschaften oder den Ergebnisstatus.
 

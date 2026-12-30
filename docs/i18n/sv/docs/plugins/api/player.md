@@ -1638,7 +1638,7 @@ Resultat: `bytes`. En NBT-sammansättning med `mode` och `ticks` från `player_s
 
 ## player_profile_by_name
 
-Köar en profilsökning med kontonamnet. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare eller kod för kommandoförslag, vid `server_stopping` eller när tillägget laddas ur.
+Köar en profilsökning med kontonamnet. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.
 
 ## player_profile_by_uuid
 
-Köar en profilsökning med UUID. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare eller kod för kommandoförslag, vid `server_stopping` eller när tillägget laddas ur.
+Köar en profilsökning med UUID. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

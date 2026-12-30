@@ -1946,5 +1946,5 @@ Resultado para a instância do plugin que fez a consulta. Requer `net_http`. Rec
 | --- | --- | --- | --- |
 | `request` | `i64` | não | O número positivo retornado pela consulta. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou. |
 | `cached` | `bool` | não | Resultado encontrado no cache de perfis compartilhado e de tamanho limitado, inclusive se a resposta salva for negativa. |
-| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se não houver resposta válida ou o UUID não corresponder, `budget_exceeded` se o perfil for grande demais. |
+| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se nenhuma conta corresponder ou uma consulta só ao cache não encontrar nada, `io_error` se os serviços de contas falharam ou estão em pausa após falhas, `budget_exceeded` se o perfil for grande demais. |
 | `profile` | `nbt` | não | UUID, nome e propriedades com assinaturas opcionais. O servidor pode agrupar as propriedades por nome ao montar o evento. Opcional. |

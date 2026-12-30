@@ -1946,5 +1946,5 @@ Ergebnis für die anfragende Plugin-Instanz. Erfordert `net_http`. Neuladen oder
 | --- | --- | --- | --- |
 | `request` | `i64` | nein | Die positive Nummer, die die Abfrage zurückgibt. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen. |
 | `cached` | `bool` | nein | Treffer im gemeinsamen, größenbegrenzten Profilcache, auch bei einem gespeicherten negativen Ergebnis. |
-| `status` | `i32` | nein | `ok` bei Erfolg, `not_found` bei fehlender oder unbrauchbarer Antwort oder abweichender UUID, `budget_exceeded` bei einem zu großen Profil. |
+| `status` | `i32` | nein | `ok` bei Erfolg, `not_found`, wenn kein Konto passt oder eine reine Cacheabfrage nichts findet, `io_error`, wenn die Kontodienste ausfallen oder nach Fehlern pausieren, `budget_exceeded` bei einem zu großen Profil. |
 | `profile` | `nbt` | nein | UUID, Name und Eigenschaften mit optionalen Signaturen. Der Server kann Eigenschaften im Ereignis nach Namen gruppieren. Optional. |

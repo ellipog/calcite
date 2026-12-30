@@ -1638,7 +1638,7 @@ Result: `bytes`. An NBT compound with `mode` and `ticks` from `player_set_time`,
 
 ## player_profile_by_name
 
-Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers, service handlers and command completion handlers cannot queue lookups. This also applies during `server_stopping` and unload.
+Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Result: `i64`. The positive number returned by the lookup.
 
 ## player_profile_by_uuid
 
-Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service handlers and command completion handlers cannot queue lookups. This also applies during `server_stopping` and unload.
+Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

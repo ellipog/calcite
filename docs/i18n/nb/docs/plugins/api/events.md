@@ -1936,7 +1936,7 @@ Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidl
 
 ## player_profile_result
 
-Resultat til instansen av programtillegget som spurte. Krever `net_http`. Leveringen stopper når programtillegget lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+Resultat til instansen av pluginen som spurte. Krever `net_http`. Leveringen stopper når pluginen lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1946,5 +1946,5 @@ Resultat til instansen av programtillegget som spurte. Krever `net_http`. Leveri
 | --- | --- | --- | --- |
 | `request` | `i64` | nei | Det positive nummeret som oppslaget ga tilbake. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø. |
 | `cached` | `bool` | nei | Treff i det delte mellomlageret for profiler, som har begrenset plass. Lagrede negative svar teller også. |
-| `status` | `i32` | nei | `ok` ved treff, `not_found` ved manglende eller ubrukelig svar eller feil UUID, `budget_exceeded` hvis profilen er for stor. |
+| `status` | `i32` | nei | `ok` ved treff, `not_found` hvis ingen konto passer eller et oppslag bare i mellomlageret ikke finner noe, `io_error` hvis kontotjenestene sviktet eller har pause etter feil, `budget_exceeded` hvis profilen er for stor. |
 | `profile` | `nbt` | nei | UUID, navn og egenskaper med eventuelle signaturer. Serveren kan gruppere egenskapene etter navn når den lager hendelsen. Valgfritt. |

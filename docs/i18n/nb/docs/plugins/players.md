@@ -71,15 +71,15 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 
 Fra API 1.160 kan du bare legge oppslag med `player_profile_by_name` eller `player_profile_by_uuid` i kø fra `GlobalCtx` eller fra `ServerCtx` med `whole_world`. Be først om `events` og `net_http` og abonner på `"player_profile_result"`. Navn kan bestå av 1 til 16 ASCII-bokstaver, sifre eller understreker.
 
-Leverandører, tjenestebehandlere og kommandoforslag kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø.
+Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø.
 
-Hvert oppslag som blir godkjent, gir en positiv `i64`-verdi som svarer til `request` i hendelsen. Serveren tar høyst 4 forespørsler fra køen per tick. Hver forespørsel teller med i grensene på 8 per programtillegg og 64 for hele serveren frem til resultatet er ferdig levert. En full kø gir `budget_exceeded`.
+Hvert oppslag som blir godkjent, gir en positiv `i64`-verdi som svarer til `request` i hendelsen. Serveren tar høyst 4 forespørsler fra køen per tick og sender høyst 1 til kontotjenestene. Hver forespørsel teller med i grensene på 8 per plugin og 64 for hele serveren frem til resultatet er ferdig levert. En full kø gir `budget_exceeded`.
 
-Leveringen stopper når programtillegget lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+Leveringen stopper når pluginen lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
 
 Oppslagene deler et mellomlager for profiler med `/fetchprofile`. Det har begrenset plass. Et navneoppslag kan lese en gyldig kobling til en UUID. Det oppretter ingen frakoblede identiteter og endrer verken lagrede brukere eller rekkefølgen etter siste bruk. Bruk `cache_only: true` for å unngå nettverkskall.
 
-Les hendelsen med `ProfileResult.read(e)`. Ved `ok` inneholder `profile` UUID, navn og egenskaper med eventuelle signaturer. Egenskapene følger rekkefølgen i hendelsen, som kan avvike fra svaret fra tjenesten. `cached` gjelder også for lagrede negative svar. Manglende cacheoppføring, tjenestefeil eller feil UUID kan gi `not_found` selv om kontoen finnes. I hendelsen betyr `budget_exceeded` at profilen var for stor til å sendes.
+Les hendelsen med `ProfileResult.read(e)`. Ved `ok` inneholder `profile` UUID, navn og egenskaper med eventuelle signaturer. Egenskapene følger rekkefølgen i hendelsen, som kan avvike fra svaret fra tjenesten. `cached` gjelder også for lagrede negative svar. `not_found` betyr at ingen konto passer, eller med `cache_only` at mellomlageret ikke har noe. `io_error` betyr at kontotjenestene sviktet, og det sier ingenting om kontoen. Når de avviser en forespørsel fordi det var for mange, sender serveren dem ingen oppslag på 60 sekunder, og etter tre feil på rad ingen på 30 sekunder. Et oppslag som trenger dem, får `io_error` med en gang i den tiden. I hendelsen betyr `budget_exceeded` at profilen var for stor til å sendes.
 
 Dette eksemplet trenger også `commands`. Den som kjører kommandoen, får nummeret på forespørselen. Serveren logger antall egenskaper eller statusen for resultatet.
 

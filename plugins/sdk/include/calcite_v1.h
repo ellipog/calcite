@@ -5517,13 +5517,13 @@ CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(ui
  */
 CALCITE_V1_IMPORT("task_schedule_until_leave") int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers,
- * service handlers and command completion handlers cannot queue lookups. This also applies during
- * `server_stopping` and unload. (ID 557)
+ * service handlers, command completion handlers and live instances cannot queue lookups. This also
+ * applies during `server_stopping` and unload. (ID 557)
  */
 CALCITE_V1_IMPORT("player_profile_by_name") int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
 /* Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service
- * handlers and command completion handlers cannot queue lookups. This also applies during
- * `server_stopping` and unload. (ID 558)
+ * handlers, command completion handlers and live instances cannot queue lookups. This also applies
+ * during `server_stopping` and unload. (ID 558)
  */
 CALCITE_V1_IMPORT("player_profile_by_uuid") int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
 

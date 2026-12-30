@@ -1638,7 +1638,7 @@ Ergebnis: `bytes`. Ein NBT-Verbund mit `mode` und `ticks` aus `player_set_time`,
 
 ## player_profile_by_name
 
-Merkt eine Profilabfrage nach Kontonamen vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+Merkt eine Profilabfrage nach Kontonamen vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1657,7 +1657,7 @@ Ergebnis: `i64`. Die positive Nummer, die die Abfrage zurückgibt.
 
 ## player_profile_by_uuid
 
-Merkt eine Profilabfrage nach UUID vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+Merkt eine Profilabfrage nach UUID vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
