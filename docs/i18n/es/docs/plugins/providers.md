@@ -520,6 +520,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` devuelve copias independientes en el orden del sorteo. Cada `TradeItem` admite de 1 a 99 unidades. Los componentes indicados para el pago deben coincidir exactamente. Solo en el resultado puedes eliminar un componente con un compuesto vacío bajo una clave que empiece por `!`. `write_offers` comprueba los valores numéricos guardados y limita a 1 MiB tanto el tamaño codificado como la memoria contabilizada. El servidor valida los nombres de los objetos y componentes y calcula el precio para el cliente.
 
+En esta oferta, el cliente paga cuatro esmeraldas por una brújula con nombre propio y brillo de encantamiento.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+El coste exige que coincida el valor de cada componente que hayas fijado explícitamente, aunque sea el valor predeterminado del objeto. Usa `reset` para excluir ese componente del precio. Usa `item.edit(ctx)` para volver a obtener un `ItemEdit` del coste o del resultado. Falla si la cantidad de un coste supera el límite de la pila. Los costes no admiten eliminaciones de componentes. Después de `remove_data`, llama también a `reset("custom_data")`. Las conversiones rechazan `calcite:inactive_enchantments` en la raíz y los campos guardados adicionales.
+
+`TradeCosts.new()` empieza con una lista vacía. Usa `offer.costs()` para partir de los costes de una oferta. `add` añade un coste al final y `replace` sustituye la lista. `items()` devuelve una copia en el mismo orden. `remove(0)` quita el primero y lo devuelve. `costs.offer(sell)` y `offer.with_costs(costs)` necesitan uno o dos costes.
+
+`offer.adjust_item(ctx, item)` copia una pila válida y solo cambia la cantidad según las condiciones guardadas de la oferta y el límite de esa pila. Las existencias y los datos del cliente quedan intactos. Llama a `trade_price`, disponible desde la API 1.140.
+
 Usa `offer.adjusted_buy(ctx)` para el primer coste con el ajuste guardado o `offer.villager_buy(ctx, 10, some(0))` para un cliente con reputación 10 y Héroe de la aldea I. Omite el último argumento si no hay efecto. Ambos devuelven una copia con la demanda y el límite de la pila aplicados. No cambian el segundo coste, comprueban las existencias ni abren un menú. Ambos llaman a `trade_price` con una sola oferta.
 
 Con `offer.keep_special_price = true` se conserva `special_price` al cambiar de cliente y reponer existencias. Se omiten las bonificaciones y los recargos por reputación y Héroe de la aldea. La demanda aún puede cambiar el precio. Usa un multiplicador cero para ignorarla también.

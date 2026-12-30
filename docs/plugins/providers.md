@@ -520,6 +520,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` returns independent copies in draw order. Each `TradeItem` has a count from 1 to 99. Costs match the listed components exactly. Only the result allows removal with an empty compound under a `!` key. `write_offers` checks the saved numbers and a 1 MiB limit on both encoded and accounted size. The server validates item and component names and calculates the customer’s price.
 
+Here the customer pays four emeralds for a compass with a custom name and an enchantment glint.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+A cost requires each component set explicitly, even a value equal to the item’s default. Use `reset` to leave that component out of the price. Use `item.edit(ctx)` to turn a cost or result back into an `ItemEdit`. It fails for a cost with a count above the stack limit. Costs can't remove components. After `remove_data`, call `reset("custom_data")` too. The conversions reject `calcite:inactive_enchantments` at the root and extra saved fields.
+
+Start with an empty draft from `TradeCosts.new()` or copy the costs with `offer.costs()`. Use `add` to append a cost and `replace` to replace the list. `items()` returns a copy in order. `remove(0)` removes and returns the first cost. `costs.offer(sell)` and `offer.with_costs(costs)` require one or two costs.
+
+`offer.adjust_item(ctx, item)` copies a valid stack and changes only the count, using the offer's saved terms and that stack's own limit. Stock and customer data stay the same. It calls `trade_price`, from API 1.140.
+
 Use `offer.adjusted_buy(ctx)` for the first cost with its saved adjustment, or `offer.villager_buy(ctx, 10, some(0))` for a customer with reputation 10 and Hero of the Village I. Omit the last argument for no effect. Both return a copy with demand and the stack limit applied. Neither changes the second cost, checks stock or opens a menu. Both call `trade_price` with one offer.
 
 Set `offer.keep_special_price = true` to keep `special_price` across customers and restocks. This skips reputation and Hero of the Village, including surcharges. Demand can still change the price. Use a zero multiplier to ignore demand too.

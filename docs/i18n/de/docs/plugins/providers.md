@@ -520,6 +520,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
 
+Hier zahlt der Kunde vier Smaragde für einen Kompass mit eigenem Namen und Verzauberungsschimmer.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Bei der Zahlung muss jede ausdrücklich gesetzte Komponente übereinstimmen, auch wenn ihr Wert dem Standardwert des Gegenstands entspricht. Mit `reset` nimmst du diese Komponente aus den Zahlungsbedingungen heraus. Mit `item.edit(ctx)` wandelst du die Zahlung oder das Ergebnis wieder in ein `ItemEdit` um. Bei einer Zahlung über der Stapelgrenze schlägt das fehl. Eine Zahlung darf keine Komponenten entfernen. Rufe nach `remove_data` auch `reset("custom_data")` auf. Die Umwandlung lehnt `calcite:inactive_enchantments` auf der obersten Ebene und zusätzliche gespeicherte Felder ab.
+
+`TradeCosts.new()` beginnt mit einer leeren Liste. `offer.costs()` übernimmt die Zahlungen eines Angebots. `add` hängt eine Zahlung an und `replace` ersetzt die Liste. `items()` liefert eine Kopie in derselben Reihenfolge. `remove(0)` entfernt die erste Zahlung und gibt sie zurück. `costs.offer(sell)` und `offer.with_costs(costs)` benötigen eine oder zwei Zahlungen.
+
+`offer.adjust_item(ctx, item)` kopiert einen gültigen Stapel und ändert nur die Anzahl. Dafür gelten die gespeicherten Konditionen des Angebots und die Obergrenze dieses Stapels. Vorrat und Kundendaten bleiben unverändert. Der Aufruf nutzt `trade_price` ab API 1.140.
+
 `offer.adjusted_buy(ctx)` liefert die erste Zahlung mit dem gespeicherten Auf- oder Abschlag. `offer.villager_buy(ctx, 10, some(0))` rechnet für einen Kunden mit Ruf 10 und Held des Dorfes I. Ohne Effekt entfällt das letzte Argument. Beide liefern eine Kopie unter Berücksichtigung von Nachfrage und Stapelgrenze. Die zweite Zahlung bleibt gleich. Sie prüfen keinen Vorrat und öffnen kein Menü. Beide rufen `trade_price` mit einem Angebot auf.
 
 Mit `offer.keep_special_price = true` bleibt `special_price` bei Kundenwechsel und Auffüllung erhalten. Ruf und Held des Dorfes bewirken dann weder Aufschläge noch Rabatte. Die Nachfrage kann den Preis weiterhin ändern. Mit einem Multiplikator von null entfällt auch das.
