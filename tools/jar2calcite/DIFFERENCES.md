@@ -282,7 +282,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Small text is fitted to the pixels where the font says how. | Letters are drawn by their outlines, smooth if `RenderingHints` ask for it. | An interpreter for the programs in TrueType fonts. |
 | Which pixels a shape covers, and how dark a smooth edge is, are Java's own. | The same for nearly all of what two recordings have: filled ovals, rectangles and smooth polygons everywhere, also between the pixels, straight lines, and the colors of a `GradientPaint` but for 1 of 255 here and there. A few pixels differ at the tip of an arc, along an oval's or a round corner's outline, with a pen nearly as wide as the curve is tight, in what's turned, and at the edge of a clip that's no rectangle. With `VALUE_STROKE_PURE` and no smoothing more do. | Java's sums, step by step, where they round. |
 | The metadata of `ImageIO` is there. | It isn't, so the converter lists it. | Writing it. |
-| `ImageIO` reads and writes PNG, JPEG, GIF, BMP and WBMP. | It reads and writes PNG, and says so of any other. | Readers for them that run in WebAssembly, which Calx's `std.image` doesn't have yet. |
+| `ImageIO` reads and writes PNG, JPEG, GIF, BMP and WBMP. | It reads and writes PNG and JPEG, and says so of any other. | Readers for the others, which Calx's `std.image` doesn't have yet. |
 
 ## Requests to the web
 

@@ -7,6 +7,7 @@ import jrt.files.{file_path, read_path, write_path}
 import jrt.net.{open_stream}
 import jrt.streams_io.{drain, put_bytes}
 import jrt.vm.{Vm}
+import std.image.jpeg
 import std.image.png
 import std.math.{pow}
 
@@ -526,8 +527,8 @@ pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: 
 //@ javax/imageio/ImageIO.getReaderFileSuffixes()[Ljava/lang/String;
 //@ javax/imageio/ImageIO.getReaderFormatNames()[Ljava/lang/String;
 pub fn suffixes(vm: mut Vm) -> Ref {
-    let png_only = vm.new_text("png")
-    return vm.new_array_of(STRING_ARRAY, [png_only])
+    let (png_, jpg, jpeg_) = (vm.new_text("png"), vm.new_text("jpg"), vm.new_text("jpeg"))
+    return vm.new_array_of(STRING_ARRAY, [png_, jpg, jpeg_])
 }
 
 // The type Java gives a PNG, by how its file has the pixels.
@@ -545,13 +546,53 @@ fn type_in(bytes: List<u8>) -> i32 {
 // What Java reads and this can't: there's no reader for them that runs in WebAssembly.
 fn other_kind(bytes: List<u8>) -> str? {
     if bytes.len() < 4 { return none }
-    return if bytes[..3] == [0xff, 0xd8, 0xff] { some("JPEG") } else if bytes[..4] == [71, 73, 70, 56] { some("GIF") } else if bytes[..2] == [66, 77] { some("BMP") } else { none }
+    return if bytes[..4] == [71, 73, 70, 56] { some("GIF") } else if bytes[..2] == [66, 77] { some("BMP") } else { none }
+}
+
+fn is_jpeg(bytes: List<u8>) -> bool {
+    return bytes.len() > 3 and bytes[..3] == [0xff, 0xd8, 0xff]
+}
+
+// How many colors each pixel of a JPEG is made of, by its frame's header, or 0 where there's none.
+fn colors_in(bytes: List<u8>) -> u8 {
+    var at = 2usize
+    while at + 9 < bytes.len() and bytes[at] == 0xff {
+        let mark = bytes[at + 1]
+        // Those from C0 to CF are a frame's, but for tables and conditions.
+        if mark >= 0xc0 and mark <= 0xcf and mark != 0xc4 and mark != 0xc8 and mark != 0xcc { return bytes[at + 9] }
+        at += if mark == 0xff { 1usize } else { 2 + usize(bytes[at + 2]) * 256 + usize(bytes[at + 3]) }
+    }
+    return 0
+}
+
+fn read_jpeg(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    // Java has no profile for ink.
+    if colors_in(bytes) == 4 { fail vm.raise(IIOEXCEPTION, "Unsupported Image Type") }
+    let image = match jpeg.decode(bytes, MOST_PIXELS) {
+        ok(i) => i,
+        err(why) => fail vm.raise(IIOEXCEPTION, "Error reading JPEG image data: {why}"),
+    }
+    let n = image.channels
+    var pixels = List<i32>()
+    pixels.reserve(image.width * image.height)
+    for i in 0..image.width * image.height {
+        let p = image.pixels[i * n..(i + 1) * n]
+        pixels.push(if n == 1 { i32(p[0]) } else { i32.wrap(0xff000000u32) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]) })
+    }
+    let made = vm.new_object(BUFFERED_IMAGE)
+    let (w, h) = (i32.wrap(image.width), i32.wrap(image.height))
+    try init(mut vm, made, w, h, if n == 1 { GRAY } else { BYTES_BGR })
+    put_back(mut vm, made, 0, 0, w, h, pixels)
+    return made
 }
 
 // The image in a file's bytes, or null if they aren't of any kind there's a reader for.
 pub fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
     if let kind = other_kind(bytes) {
-        fail vm.raise(IIOEXCEPTION, "Calcite can't read a {kind}, only a PNG")
+        fail vm.raise(IIOEXCEPTION, "Calcite can't read a {kind}, only a PNG and a JPEG")
+    }
+    if is_jpeg(bytes) {
+        return try read_jpeg(mut vm, bytes)
     }
     if bytes.len() < 26 or bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
         return NULL
@@ -631,7 +672,7 @@ pub fn read_url(vm: mut Vm, url: Ref) -> Ref ! Thrown {
 
 // Writing.
 
-// A PNG's bytes, or none for a kind nobody writes. Java's writers go by names such as `png` and `JPG`.
+// The bytes of a PNG or a JPEG, or none for a kind nobody writes. Java's writers go by names such as `png` and `JPG`.
 fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
     for (o, what) in [(image, "im"), (format, "formatName"), (to, "output")] {
         if o == NULL {
@@ -639,8 +680,15 @@ fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
         }
     }
     let name = (try vm.text(format)).to_lower_root()
-    if ["jpg", "jpeg", "gif", "bmp"].any(|k| name == k) {
-        fail vm.raise(IIOEXCEPTION, "Calcite can't write a {name.to_upper_root()}, only a PNG")
+    if ["gif", "bmp"].any(|k| name == k) {
+        fail vm.raise(IIOEXCEPTION, "Calcite can't write a {name.to_upper_root()}, only a PNG and a JPEG")
+    }
+    if name == "jpg" or name == "jpeg" {
+        let kind = try vm.get_i(image, TYPE)
+        // Java has no writer for one that can be seen through either.
+        if not is_gray(kind) and not is_solid(kind) { return none }
+        let (n, pixels) = channels_of(vm, image, kind)
+        return some(jpeg.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels))
     }
     if name != "png" {
         return none
@@ -651,6 +699,12 @@ fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
 /// An image as the bytes of a PNG.
 pub fn png_of(vm: Vm, image: Ref) -> List<u8> ! Thrown {
     let kind = try vm.get_i(image, TYPE)
+    let (n, pixels) = channels_of(vm, image, kind)
+    return png.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels)
+}
+
+// How many bytes a pixel takes, a gray, a color or one with how much it covers, and all of them in rows.
+fn channels_of(vm: Vm, image: Ref, kind: i32) -> (usize, List<u8>) {
     let n: usize = if is_gray(kind) { 1 } else if is_solid(kind) { 3 } else { 4 }
     var pixels = List<u8>()
     for v in as_colors(vm, image, pixels_of(vm, image)) {
@@ -661,7 +715,7 @@ pub fn png_of(vm: Vm, image: Ref) -> List<u8> ! Thrown {
         for shift in [16u32, 8, 0] { pixels.push(u8.wrap(v >> shift)) }
         if n == 4 { pixels.push(u8.wrap(v >> 24)) }
     }
-    return png.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels)
+    return (n, pixels)
 }
 
 //@ javax/imageio/ImageIO.write(Ljava/awt/image/RenderedImage;Ljava/lang/String;Ljava/io/File;)Z
