@@ -774,7 +774,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_set
 
-Ställer in ett skrivbart talvärde för en entitet. Skrivning till ett skrivskyddat fält ger `unsupported`.
+Ställer in ett skrivbart talvärde för en entitet. Skrivning till ett skrivskyddat fält ger `unsupported`. Fälten från och med `interested` tar 0 eller 1, eller ett heltal inom sitt intervall. De verkar på samma sätt som när mobbens egen AI gör det, och den kan ändra dem igen vid nästa tick. Felen är desamma som i `live_entity_get`. Du får `conflict` när en annan plugin skyddar mobben, eller när den först måste göra något, som att dricka.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_get
 
-Läser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andra kända fält och rörelsevärden som saknas ger `unsupported`, okända fält och linlängd för annat än fiskekrokar ger `bad_argument` och en försvunnen entitet ger `stale_handle`.
+Läser `fishing_max_distance`, `air_drag`, `default_gravity` och `gravity`, och sedan 1.175 även `sitting` och vad en mobb håller på med, alltså `interested` och fälten efter det. Andra fält, rörelsevärden som saknas och `sitting` för det som inte kan sitta ger `unsupported`, okända fält och fält som en entitet av den sorten inte har ger `bad_argument` och en försvunnen entitet ger `stale_handle`. Det en mobb håller på med kan också ge `not_found` när dess chunk inte är helt inläst, och `conflict` eller `out_of_region` medan en region behandlar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Om den tas ut, annars läggs den in. |
 
 Resultat: `bytes`. Mängden som `i64` i little-endian, sedan stacken så som den är då, ingenting för en tom.
+
+## live_mob_link
+
+Läser vilken entitet en mobb håller sig till. Ger `not_found` när det inte finns någon eller den är borta, och `bad_argument` för en mobb som inte har en sådan koppling.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande mobb i en inläst chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Vilken koppling. |
+
+Resultat: [`handle:entity`](README.md#handles). Den andra entiteten.
+
+## live_mob_link_set
+
+Ändrar vilken entitet en mobb håller sig till. En groda kan sikta med tungan på vilken annan entitet som helst i sin värld. En lama lämnar sin karavan och ställer sig bakom en annan lama som ingen följer än. Om någon redan följer den, eller om en annan plugin skyddar en lama som ändras, får du `conflict`. En lama som redan går bakom den här ger `bad_argument`. En evokers trollformel tar ett levande får, och ett huvud på en wither tar en levande mobb eller spelare. En koppling som bara kan läsas ger `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande mobb i en inläst chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Vilken koppling. |
+| `other` | [`handle:entity`](README.md#handles) | Den andra entiteten, eller 0 för ingen. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.
+
+## live_mob_spot
+
+Läser ett block som en mobb har i minnet. Ger `not_found` när den inte har något, och `bad_argument` för en mobb som aldrig har det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande mobb i en inläst chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Vilket block. |
+
+Resultat: [`layout:BlockPos`](types.md#blockpos). Blockets position.
+
+## live_mob_spot_set
+
+Ändrar ett block som en mobb har i minnet. En allay börjar dansa till en jukebox som är mindre än 10 block bort. Andra block ger `bad_argument`, och en allay utan AI eller i panik ger `conflict`. Tar du bort dess jukebox slutar den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande mobb i en inläst chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Vilket block. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blocket, i mobbens värld. |
+| `present` | `bool` | True för att använda `pos`, false för att ta bort det. |
+
+Returnerar 0 vid framgång.
+
+## live_raids
+
+Läser räderna i en värld. En räd vars egen tick körs just nu är inte med.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+
+Resultat: [`layouts:LiveRaid`](types.md#liveraid). Räderna.
+
+## live_raid_heroes
+
+Läser vilka som har stridit i en räd och blir hjältar om spelarna vinner. Ger `not_found` för en räd som `live_raids` inte ger.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Rädens värld. |
+| `raid` | `i32` | Rädens id. |
+
+Resultat: [`layouts:Uuid`](types.md#uuid). Spelarna.
+
+## live_raid_set
+
+Ändrar en räds omennivå eller hur många vågor den har. Ger `not_found` för en räd som `live_raids` inte ger, `bad_argument` för ett tal den inte kan ha, och `conflict` för en räd som är över, för en omennivå under 2 när bonusvågen har kommit och när en annan plugin skyddar dess mitt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Rädens värld. |
+| `raid` | `i32` | Rädens id. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Vilket. |
+| `value` | `i32` | Det nya värdet. |
+
+Returnerar 0 vid framgång.

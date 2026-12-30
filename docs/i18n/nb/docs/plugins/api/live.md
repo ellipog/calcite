@@ -774,7 +774,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_set
 
-Setter en skrivbar tallverdi for en entitet. Skriving til et skrivebeskyttet felt gir `unsupported`.
+Setter en skrivbar tallverdi for en entitet. Skriving til et skrivebeskyttet felt gir `unsupported`. Feltene fra og med `interested` tar 0 eller 1, eller et heltall i området sitt. De virker slik mobens egen KI ville gjort det, og den kan endre dem igjen i neste tick. Feilene er de samme som i `live_entity_get`. Du får `conflict` når en annen plugin beskytter moben, eller når den først må gjøre noe, som å drikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_get
 
-Leser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andre kjente felt og utilgjengelige bevegelsesverdier gir `unsupported`, ukjente felt og snørelengde for annet enn fiskekroker gir `bad_argument`, og en manglende entitet gir `stale_handle`.
+Leser `fishing_max_distance`, `air_drag`, `default_gravity` og `gravity`, og siden 1.175 også `sitting` og hva en mob holder på med, altså `interested` og feltene etter det. Andre felt, utilgjengelige bevegelsesverdier og `sitting` for noe som ikke kan sitte, gir `unsupported`, ukjente felt og felt som en entitet av den typen ikke har, gir `bad_argument`, og en manglende entitet gir `stale_handle`. Det en mob holder på med, kan også gi `not_found` når chunken dens ikke er helt lastet inn, og `conflict` eller `out_of_region` mens en region behandler den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Om den tas ut, ellers legges den inn. |
 
 Resultat: `bytes`. Mengden som `i64` i little-endian-format, så stabelen slik den er da, ingenting for en tom.
+
+## live_mob_link
+
+Leser hvilken entitet en mob holder seg til. Gir `not_found` når det ikke er noen eller den er borte, og `bad_argument` for en mob som ikke har en slik kobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende mob i en innlastet chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Hvilken kobling. |
+
+Resultat: [`handle:entity`](README.md#handles). Den andre entiteten.
+
+## live_mob_link_set
+
+Endrer hvilken entitet en mob holder seg til. En frosk kan sikte med tungen på en hvilken som helst annen entitet i verdenen sin. En lama forlater karavanen sin og stiller seg bak en annen lama som ingen følger ennå. Følger noen den fra før, eller beskytter en annen plugin en lama som endres, får du `conflict`. En lama som allerede går bak denne, gir `bad_argument`. Trylleformelen til en evoker tar en levende sau, og et hode på en wither tar en levende mob eller spiller. En kobling som bare kan leses, gir `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende mob i en innlastet chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Hvilken kobling. |
+| `other` | [`handle:entity`](README.md#handles) | Den andre entiteten, eller 0 for ingen. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_mob_spot
+
+Leser en blokk en mob husker på. Gir `not_found` når den ikke har noen, og `bad_argument` for en mob som aldri har det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende mob i en innlastet chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Hvilken blokk. |
+
+Resultat: [`layout:BlockPos`](types.md#blockpos). Posisjonen til blokken.
+
+## live_mob_spot_set
+
+Endrer en blokk en mob husker på. En allay begynner å danse til en platespiller som er mindre enn 10 blokker unna. Andre blokker gir `bad_argument`, og en allay uten KI eller i panikk gir `conflict`. Fjerner du platespilleren dens, slutter den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende mob i en innlastet chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Hvilken blokk. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokken, i verdenen til moben. |
+| `present` | `bool` | True for å bruke `pos`, false for å fjerne den. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_raids
+
+Leser raidene i en verden. Et raid som selv kjører ticken sin akkurat nå, er ikke med.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+
+Resultat: [`layouts:LiveRaid`](types.md#liveraid). Raidene.
+
+## live_raid_heroes
+
+Leser hvem som har kjempet i et raid og blir helter hvis spillerne vinner. Gir `not_found` for et raid som `live_raids` ikke gir.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til raidet. |
+| `raid` | `i32` | ID-en til raidet. |
+
+Resultat: [`layouts:Uuid`](types.md#uuid). Spillerne.
+
+## live_raid_set
+
+Endrer omen-nivået til et raid eller hvor mange bølger det har. Gir `not_found` for et raid som `live_raids` ikke gir, `bad_argument` for et tall det ikke kan ha, og `conflict` for et raid som er over, for et omen-nivå under 2 når bonusbølgen har kommet, og når en annen plugin beskytter sentrum.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til raidet. |
+| `raid` | `i32` | ID-en til raidet. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Hvilket. |
+| `value` | `i32` | Den nye verdien. |
+
+Returnerer 0 når kallet lykkes.

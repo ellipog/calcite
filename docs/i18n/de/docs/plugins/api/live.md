@@ -774,7 +774,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_set
 
-Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück.
+Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück. Die Felder ab `interested` nehmen 0 oder 1 oder eine ganze Zahl aus ihrem Bereich an. Sie wirken so, wie es die KI des Mobs selbst täte, und diese kann sie im nächsten Tick wieder ändern. Es gelten dieselben Fehler wie bei `live_entity_get`. `conflict` kommt zurück, wenn ein anderes Plugin den Mob schützt oder er dafür erst etwas tun muss, zum Beispiel trinken.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_get
 
-Liest `fishing_max_distance`, `air_drag`, `default_gravity` oder `gravity`. Andere Felder und nicht verfügbare Bewegungswerte ergeben `unsupported`, unbekannte Felder und die Abfrage der Schnurlänge ohne Angelhaken `bad_argument`, fehlende Entitäten `stale_handle`.
+Liest `fishing_max_distance`, `air_drag`, `default_gravity` und `gravity`, seit 1.175 auch `sitting` und was ein Mob gerade tut, also `interested` und die Felder danach. Andere Felder, nicht verfügbare Bewegungswerte und `sitting` bei allem, was nicht sitzen kann, ergeben `unsupported`, unbekannte Felder und solche, die es bei dieser Art von Entität nicht gibt, `bad_argument`, fehlende Entitäten `stale_handle`. Was ein Mob gerade tut, kann außerdem `not_found` ergeben, wenn sein Chunk nicht vollständig geladen ist, und `conflict` oder `out_of_region`, solange eine Region ihn bearbeitet.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
 
 Ergebnis: `bytes`. Die Menge als `i64` in Little-Endian-Reihenfolge, dann der Stapel, wie er dann ist, nichts für einen leeren.
+
+## live_mob_link
+
+Liest, an welche Entität sich ein Mob hält. Ergibt `not_found`, wenn es keine gibt oder sie nicht mehr da ist, und `bad_argument` bei einem Mob, der keine solche Verbindung kennt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Welche Verbindung. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Die andere Entität.
+
+## live_mob_link_set
+
+Ändert, an welche Entität sich ein Mob hält. Die Zunge eines Froschs nimmt jede andere Entität in seiner Welt als Ziel. Ein Lama verlässt seine Karawane und schließt sich einem anderen Lama an, dem noch keines folgt. Folgt diesem schon eines oder schützt ein anderes Plugin ein Lama, das sich dabei ändert, kommt `conflict` zurück. Ein Lama, das bereits hinter diesem läuft, ergibt `bad_argument`. Der Zauber eines Magiers nimmt ein lebendes Schaf, ein Kopf eines Withers einen lebenden Mob oder Spieler. Eine Verbindung, die sich nur lesen lässt, ergibt `unsupported`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Welche Verbindung. |
+| `other` | [`handle:entity`](README.md#handles) | Die andere Entität oder 0 für keine. Kann das Null-Handle sein. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_mob_spot
+
+Liest einen Block, den sich ein Mob merkt. Ergibt `not_found`, wenn er sich keinen merkt, und `bad_argument` bei einem Mob, der das nie tut.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Welcher Block. |
+
+Ergebnis: [`layout:BlockPos`](types.md#blockpos). Die Position des Blocks.
+
+## live_mob_spot_set
+
+Ändert einen Block, den sich ein Mob merkt. Ein Hilfsgeist beginnt zu einem Plattenspieler zu tanzen, der weniger als 10 Blöcke entfernt ist. Jeder andere Block ergibt `bad_argument`, ein Hilfsgeist ohne KI oder in Panik `conflict`. Löschst du seinen Plattenspieler, hört er auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Welcher Block. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block in der Welt des Mobs. |
+| `present` | `bool` | True, um `pos` zu übernehmen, false, um den Block zu löschen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_raids
+
+Liest die Überfälle einer Welt. Einer, dessen Tick gerade läuft, fehlt darin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+
+Ergebnis: [`layouts:LiveRaid`](types.md#liveraid). Die Überfälle.
+
+## live_raid_heroes
+
+Liest, wer in einem Überfall gekämpft hat und zum Helden wird, wenn die Spieler gewinnen. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Überfalls. |
+| `raid` | `i32` | Die ID des Überfalls. |
+
+Ergebnis: [`layouts:Uuid`](types.md#uuid). Die Spieler.
+
+## live_raid_set
+
+Ändert die Omenstufe eines Überfalls oder wie viele Wellen er hat. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert, `bad_argument` bei einer Zahl, die er nicht haben kann, und `conflict` bei einem Überfall, der vorbei ist, bei einer Omenstufe unter 2, sobald die Bonuswelle gekommen ist, und wenn ein anderes Plugin sein Zentrum schützt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Überfalls. |
+| `raid` | `i32` | Die ID des Überfalls. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Die Auswahl. |
+| `value` | `i32` | Der neue Wert. |
+
+Gibt bei Erfolg 0 zurück.

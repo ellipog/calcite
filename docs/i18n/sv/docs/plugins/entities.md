@@ -261,6 +261,73 @@ Använd `BeeTimers.read` och `BeeEdit` för bin. Om du sätter `nectar` till `tr
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## Mobbars tillstånd {#mob-states}
+
+Från och med API 1.175 kan `calcite.mob_states` läsa och ändra vad mobbar håller på med. Åtkomst och skydd fungerar som för [tidtagare](#mob-timers). En ändring verkar direkt, som om mobbens egen AI hade gjort den. Med AI på kan nästa tick ändra den igen. En mobb med `NoAI` behåller sin ställning, men dess räknare går vidare. I det här exemplet sätter sig en panda och nyser ungefär en halv sekund senare.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` och `FoxEdit` ändrar bara de fält du väljer. Ge `MobState` en `LIVE_FIELD_*` från tabellen. `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` får till exempel en katt att lägga sig. `is_on` läser om något är på, och `count` läser ett tal.
+
+| Mobb | Läsa och ändra | Bara läsa |
+| --- | --- | --- |
+| Panda | `PandaState`, `PandaEdit` | |
+| Räv | `FoxState`, `FoxEdit` | |
+| Sniffer | `SnifferState` | |
+| Koppargolem | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| Lama | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| Allay | `AllayDance` | |
+| Fladdermus | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| Delfin | `dolphin_treasure`, `lead_dolphin` | |
+| Groda | `frog_tongue`, `aim_frog_tongue` | |
+| Katt | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| Varg | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| Häst, åsna, mula, odöd häst | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| Isbjörn | `LIVE_FIELD_REARING` | |
+| Kamel | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| Nautilus | `LIVE_FIELD_DASHING` | |
+| Axolotl | `LIVE_FIELD_PLAYING_DEAD` | |
+| Strider | `LIVE_FIELD_SHIVERING` | |
+| Sköldpadda | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| Torsk, lax, tropisk fisk | | `School` |
+| Får, mooshroom, bogged, snögolem | | `LIVE_FIELD_SHEARABLE` |
+| Svavelkub | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| Alla mobbar | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| Enderman | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| Guardian | `Laser` | `LIVE_FIELD_MOVING` |
+| Evoker | `Spell`, `wololo_target`, `set_wololo_target` | |
+| Illusioner | `Spell` | |
+| Häxa | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| Häxa, illagers, ravager | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| Piglin | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| Pillager, vex, ghast | `LIVE_FIELD_CHARGING` | |
+| Wither | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| Creaking | | `LIVE_FIELD_ACTIVE` |
+
+En panda slutar rulla efter 32 tick och äter bara medan den sitter och håller i något. En räv med AI och utan ett levande mål slutar huka sig och lägga huvudet på sned vid nästa tick. En axolotl med AI spelar död i 200 tick. En häst står kvar på bakbenen tills du stänger av `LIVE_FIELD_REARING`, någon sätter sig på den eller den stegrar sig av sig själv. När du slår på `LIVE_FIELD_DASHING` börjar väntetiden, men djuret får ingen knuff. Den ger du med `live_entity_motion`. Med `SnifferState.Digging` kommer ett frö efter 120 tick. `GolemState` rör bara en koppargolems armar, inte föremålen.
+
+För att dansa behöver en allay sin AI och en jukebox mindre än 10 block bort. Jukeboxen behöver inte spela. `AllayDance.start` ger `bad_argument` för alla andra block och `conflict` för en allay utan AI eller i panik. Allayen slutar av sig själv när jukeboxen slutar spela, förstörs eller är för långt bort.
+
+`Caravan.join` tar en lama ur dess karavan och ställer den direkt bakom en annan. Du får `conflict` om det redan står en lama där och `bad_argument` om karavanen skulle bli en ring. Om någon av lamorna som ändras är skyddad händer ingenting. En lama börjar inte gå av att ansluta. En som redan följer en karavan går vidare bakom den nya så länge den främsta laman är kopplad.
+
+En fladdermus väljer ofta ett annat block av sig själv, så anropa `fly_bat` varje tick för att leda den. `aim_frog_tongue` riktar bara tungan och äter ingenting. En delfin som får mat letar efter en ny skatt när den ger sig av.
+
+En guardians anfall räknas från -10. Lasern slås på vid 0 och träffar vid 80, eller vid 60 för en elder guardian. `Laser.set_ticks` flyttar anfallet framåt eller bakåt, och `Laser.turn` visar eller döljer bara lasern. Utan ett mål ger det `conflict` att ställa in tickarna eller slå på lasern. `LIVE_FIELD_DRINKING_TICKS` för en häxa kan bara ändras medan den dricker.
+
+`Spell.show` höjer en illagers armar i trollformelns färg och kastar ingenting. `set_wololo_target` tar ett levande får och räknas bara medan evokern kastar den trollformeln. En piglin slutar dansa tidigare om den hittar något att slåss mot. Sidohuvudena på en wither skjuter på den du riktar dem mot så länge den syns inom 30 block. Det mittersta huvudet går tillbaka till witherns eget mål vid nästa tick.
+
+`mob_target` ger none för ett mål som mobben inte längre kan anfalla, som en spelare som har bytt till kreativt läge. En wither går bara genom portaler när du har slagit på `LIVE_FIELD_PORTALS`. Det sparas inte, så det är av igen när withern kommer ut på andra sidan.
+
 ## Anrop {#calls}
 
 Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.
