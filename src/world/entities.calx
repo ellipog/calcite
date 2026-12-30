@@ -2547,6 +2547,18 @@ enum PushTarget {
     Vehicle,
 }
 
+// The fields one minecart needs from the other during a push.
+struct CartPush {
+    x: f64
+    z: f64
+    vx: f64
+    vz: f64
+    y_rot: f32
+    no_physics: bool
+    furnace: bool
+    carries: bool
+}
+
 // Neighbors in one push query often stand in the same block or chunk. These
 // reads expire before cramming can change the world, even within the same tick.
 struct PushBlocks {
@@ -8086,10 +8098,8 @@ impl Entities {
     /// Whether the entity `id` is here and a boat or a raft (CAL-315).
     /// Whether the entity `id` is a minecart here (CAL-315).
     pub fn is_cart(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
         return match slot.value! {
             Entity.Cart(_) => true,
             _ => false,
@@ -8149,10 +8159,8 @@ impl Entities {
     }
 
     pub fn is_boat(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
         return match slot.value! {
             Entity.Boat(_) => true,
             _ => false,
@@ -24445,7 +24453,7 @@ impl Entities {
         let removed = b.body.removed
         let moved_away = b.body.moved_away
         let riders = not b.body.passengers.is_empty()
-        let b_body_after = b.body.copy()
+        let b_body_after = if removed { some(b.body.copy()) } else { none }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
         self.hopper_gen += 1
         if removed {
@@ -24469,7 +24477,7 @@ impl Entities {
                 self.shown_after.push(bubbled_after)
             }
             self.heard = sounds.len()
-            self.boat_pushes_removed(id, b_body_after, near, mine_team, departing, lf, f, m, blocks, players)
+            self.boat_pushes_removed(id, b_body_after!, near, mine_team, departing, lf, f, m, blocks, players)
             self.boat_ejected.clear()
             return
         }
@@ -24507,6 +24515,8 @@ impl Entities {
             self.shown_after.push(bubbled_after)
         }
         self.move_section(id, key)
+        // Where it is now, for its own pushes and those of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.boat_pushes(id, near, steered, lf, f, blocks, players)
         self.boat_ejected.clear()
     }
@@ -24668,6 +24678,7 @@ impl Entities {
             if end_key != key {
                 self.move_section(id, end_key)
             }
+            self.refresh_hot_at(i)
             if takes {
                 let bounds = cbb else return
                 self.hopper_cart_takes_known(id, later, cx, cy, cz, bounds, looted, f, blocks, codecs)
@@ -24733,6 +24744,8 @@ impl Entities {
             return
         }
         self.move_section(id, end_key)
+        // Where its tick left it, for the pushes of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.hopper_cart_takes(id, f, blocks, codecs)
     }
 
@@ -24896,6 +24909,8 @@ impl Entities {
         if ticked.push and self.carts_experimental {
             self.cart_pushes_new(id, lf, f, blocks, codecs, players)
         } else if ticked.push {
+            // Where it is now, for its own pushes.
+            self.refresh_hot_at(i)
             self.cart_pushes(id, lf, f, blocks, players)
         }
         self.thrown_off.clear()
@@ -24949,6 +24964,8 @@ impl Entities {
             return
         }
         self.move_section(id, end_key)
+        // Where its tick left it, for the pushes of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.hopper_cart_takes(id, f, blocks, codecs)
     }
 
@@ -24992,7 +25009,6 @@ impl Entities {
             }
             if live_cart {
                 self.ensure_frozen_handle(idx)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -25044,6 +25060,7 @@ impl Entities {
             for o in self.found(about, -1, CARTS | BOATS) {
                 if self.holds_items(o) {
                     container = true
+                    break
                 }
             }
         }
@@ -25130,7 +25147,6 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -25240,7 +25256,6 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -25452,8 +25467,9 @@ impl Entities {
     // What may be pushed is as the minecart's team's collision rule and the other's have it
     // (CAL-1259).
     fn cart_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
-        let me = self.body_at(id) else return
-        let bb = me.bounding_box()
+        // Only what the search needs of it: a copy of its body for each minecart in a crowd costs
+        // more than all the pushes.
+        let (bb, vx, vz, riders, x, z) = self.read_at(id, |b| (b.bounding_box(), b.vx, b.vz, b.passengers.copy(), b.x, b.z)) else return
         let hit = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y, min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y, max_z: bb.max_z + f64(0.2f32) }
         let rideable = match self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] {
             some(eb) => match eb.value! {
@@ -25463,7 +25479,7 @@ impl Entities {
             none => false,
         }
         let mine = self.thing_team(id)
-        if rideable and me.vx * me.vx + me.vz * me.vz >= 0.01 {
+        if rideable and vx * vx + vz * vz >= 0.01 {
             for other in self.found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
                 if self.players_in.contains(other) {
                     for p in players {
@@ -25480,32 +25496,36 @@ impl Entities {
                     }
                     continue
                 }
-                let pushable = if self.is_boat(other) or self.is_cart(other) { self.team_lets_push(mine, self.thing_team(other)) } else { self.mob_pushable(other, mine, lf, f, blocks) }
+                // Another minecart is only ever pushed.
+                if self.is_cart(other) {
+                    if self.team_lets_push(mine, self.thing_team(other)) {
+                        self.cart_pushes_cart(other, id, blocks)
+                    }
+                    continue
+                }
+                let pushable = if self.is_boat(other) { self.team_lets_push(mine, self.thing_team(other)) } else { self.mob_pushable(other, mine, lf, f, blocks) }
                 if not pushable {
                     continue
                 }
                 let golem = self.is_mob(other) and self.mob(other).species == IRON_GOLEM
-                let empty = match self.body_at(id) {
-                    some(b) => b.passengers.is_empty(),
-                    none => false,
-                }
-                if not golem and not self.is_cart(other) and empty and self.vehicle_of(other) == none {
+                let empty = self.read_at(id, |b| b.passengers.is_empty()) ?? false
+                if not golem and empty and self.vehicle_of(other) == none {
                     if self.start_riding(other, id, false) {
                         self.boarded(other, id)
                     }
                 } else {
-                    let ob = self.body_at(other) else continue
-                    self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+                    let (ox, oz) = self.read_at(other, |b| (b.x, b.z)) else continue
+                    self.pushed_off_cart(other, id, ox, oz, lf, f, blocks)
                 }
             }
             return
         }
         for other in self.found(hit, id, CARTS) {
-            if me.passengers.contains(other) {
+            if self.skip_push(other, x, z, true) { continue }
+            if riders.contains(other) {
                 continue
             }
-            let ob = self.body_at(other) else continue
-            self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+            self.cart_pushes_cart(other, id, blocks)
         }
     }
 
@@ -25684,15 +25704,46 @@ impl Entities {
         c.body.push(xdd + xa, 0.0, zdd + za)
     }
 
-    // The minecart `id` slowed to `keep` of its motion across, then pushed by `push`, where another pushes
-    // it, but in a paused chunk. False where it isn't here.
-    fn cart_shoved<B: EntityTicking>(mut self, id: i32, keep: f64, push: (f64, f64)?, blocks: B) -> bool {
-        var c = self.lend_cart(id) else return false
-        if not paused_at(blocks, c.body.x, c.body.z) {
-            c.body.vx = c.body.vx * keep
-            c.body.vz = c.body.vz * keep
-            if let (xa, za) = push { c.body.push(xa, 0.0, za) }
+    // A shove can update velocity in place if this owner still has the cart in its
+    // original section. Otherwise give_back_cart must move or remove the cart.
+    fn stays_put(self, i: usize) -> bool {
+        if self.nonlocal(i) or i >= self.hot.len() or self.debug_no_hot_reads or not self.merge_boxes.is_empty() {
+            return false
         }
+        let h = self.hot[i]
+        return h.valid and not h.removed and h.has_sec and h.sec_key == h.pos_sec_key
+    }
+
+    // Read from the same live or frozen row as body_at, without copying the passengers.
+    fn cart_push_at(self, i: usize, other: i32) -> CartPush? {
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return match e.value! {
+            Entity.Cart(c) => some(CartPush { x: c.body.x, z: c.body.z, vx: c.body.vx, vz: c.body.vz, y_rot: c.body.y_rot, no_physics: c.body.no_physics, furnace: c.is_furnace(), carries: c.body.passengers.contains(other) }),
+            _ => none,
+        }
+    }
+
+    // Apply a push without moving the cart out of its row when possible.
+    fn cart_shoved<B: EntityTicking>(mut self, id: i32, keep: f64, push: (f64, f64)?, blocks: B) -> bool {
+        if let i = self.at.get(id) {
+            if self.stays_put(i) {
+                self.ensure_frozen_handle(i)
+                self.hot_pushed(i)
+                if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
+                    if let e = mut bx.value {
+                        if let Entity.Cart(c) = mut e {
+                            c.tnt_explodes = self.tnt_explodes
+                            shove_cart(mut c, keep, push, blocks)
+                            self.place_dirty = true
+                            self.hopper_gen += 1
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        var c = self.lend_cart(id) else return false
+        shove_cart(mut c, keep, push, blocks)
         self.give_back_cart(c)
         return true
     }
@@ -25946,29 +25997,26 @@ impl Entities {
     // riding it that may be pushed pushed away from the other, a player's push kept for the
     // server, `player_pushes`.
     fn pushed_off_cart<B: CollisionBlocks + EntityTicking>(mut self, other: i32, cart: i32, ox: f64, oz: f64, lf: LivingFacts, f: Facts, blocks: B) {
-        let cb = self.body_at(cart) else return
         if self.is_cart(other) {
             self.cart_pushes_cart(other, cart, blocks)
             return
         }
+        let (cx, cz, bottom, no_physics, empty) = self.read_at(cart, |b| (b.x, b.z, b.bounding_box().min_y, b.no_physics, b.passengers.is_empty())) else return
         if self.is_boat(other) {
-            let ob = self.body_at(other) else return
-            if not (cb.bounding_box().min_y <= ob.bounding_box().min_y) {
+            let theirs = self.read_at(other, |b| b.bounding_box().min_y) else return
+            if not (bottom <= theirs) {
                 return
             }
         }
-        if self.root_of(other) == self.root_vehicle(cart) or cb.no_physics {
+        if self.root_of(other) == self.root_vehicle(cart) or no_physics {
             return
         }
         let player = self.players_in.contains(other)
-        if not player {
-            let ob = self.body_at(other) else return
-            if ob.no_physics {
-                return
-            }
+        if not player and (self.read_at(other, |b| b.no_physics) ?? true) {
+            return
         }
         // `Entity.push` with `this` the one pushed off it: `xa` from it to the minecart.
-        let q = push_between(ox, oz, cb.x, cb.z) else return
+        let q = push_between(ox, oz, cx, cz) else return
         let (xa, za) = q
         if player {
             self.player_pushes.push((other, -xa, -za))
@@ -25990,7 +26038,7 @@ impl Entities {
             }
             self.give_back_mob(o)
         }
-        if cb.passengers.is_empty() and not paused_at(blocks, cb.x, cb.z) {
+        if empty and not paused_at(blocks, cx, cz) {
             var c = self.lend_cart(cart) else return
             c.body.push(xa, 0.0, za)
             self.give_back_cart(c)
@@ -26098,19 +26146,44 @@ impl Entities {
     // `cart_pushed` has it, the stand pushed a quarter as far the other way. Nothing pushes it, as
     // it isn't pushable, `isPushable`.
     fn stand_pushes<B: EntityTicking>(mut self, id: i32, blocks: B) {
-        let b = self.body_at(id) else return
-        if b.removed {
+        if self.cart_ids.is_empty() {
             return
         }
-        for other in self.found(b.bounding_box(), id, CARTS) {
+        let (removed, bb, x, y, z) = self.read_at(id, |b| (b.removed, b.bounding_box(), b.x, b.y, b.z)) else return
+        if removed or not self.maybe_cart_in(bb) {
+            return
+        }
+        for other in self.found(bb, id, CARTS) {
             let c = self.lend_cart(other) else continue
             let ridable = c.rideable() and not c.body.removed
-            let (dx, dy, dz) = (b.x - c.body.x, b.y - c.body.y, b.z - c.body.z)
+            let (dx, dy, dz) = (x - c.body.x, y - c.body.y, z - c.body.z)
             self.give_back_cart(c)
             if ridable and dx * dx + dy * dy + dz * dz <= 0.2 {
-                self.cart_pushed(other, id, b.x, b.z, false, blocks)
+                self.cart_pushed(other, id, x, z, false, blocks)
             }
         }
+    }
+
+    // In a crowd of armor stands with few carts, checking each cart is cheaper
+    // than searching the whole section for every stand. A missing row needs the full search.
+    fn maybe_cart_in(self, b: Aabb) -> bool {
+        if self.cart_ids.len() > 16 {
+            return true
+        }
+        for id in self.cart_ids {
+            let i = self.at.get(id) else continue
+            if self.reads_hot(i) and self.hot[i].valid {
+                let h = self.hot[i]
+                if h.min_x < b.max_x and h.max_x > b.min_x and h.min_y < b.max_y and h.max_y > b.min_y and h.min_z < b.max_z and h.max_z > b.min_z {
+                    return true
+                }
+                continue
+            }
+            if self.read_at(id, |o| mob_intersects(o, b)) ?? true {
+                return true
+            }
+        }
+        return false
     }
 
     // `AbstractMinecart.push` of the minecart `cart` by the minecart `me` (CAL-315), as the old
@@ -26120,9 +26193,19 @@ impl Entities {
     // degrees of `me`'s facing, each slowed to a fifth and pushed by half their summed motion,
     // `me` away from `cart` and `cart` away from it.
     fn cart_pushes_cart<B: EntityTicking>(mut self, me: i32, cart: i32, blocks: B) {
-        let a = self.body_at(me) else return
-        let b = self.body_at(cart) else return
-        if a.no_physics or b.no_physics or a.passengers.contains(cart) {
+        let mi = self.at.get(me) else return
+        let ci = self.at.get(cart) else return
+        // Carts stacked on the same rail are too close to push each other.
+        if self.reads_hot(mi) and self.reads_hot(ci) and self.hot[mi].valid and self.hot[ci].valid {
+            let gx = self.hot[ci].x - self.hot[mi].x
+            let gz = self.hot[ci].z - self.hot[mi].z
+            if not (gx * gx + gz * gz >= f64(1.0e-4f32)) {
+                return
+            }
+        }
+        let a = self.cart_push_at(mi, cart) else return
+        let b = self.cart_push_at(ci, me) else return
+        if a.no_physics or b.no_physics or a.carries {
             return
         }
         var xa = b.x - a.x
@@ -26153,15 +26236,13 @@ impl Entities {
         if dot < f64(0.8f32) and not self.carts_experimental {
             return
         }
-        let furnace_me = self.cart_furnace(me)
-        let furnace_other = self.cart_furnace(cart)
-        if furnace_other and not furnace_me {
+        if b.furnace and not a.furnace {
             // Pushed by a furnace minecart: it slowed to a fifth and pushed by the furnace's motion,
             // the furnace slowed a little.
             if self.cart_shoved(me, 0.2, some((b.vx - xa, b.vz - za)), blocks) { _ = self.cart_shoved(cart, 0.95, none, blocks) }
             return
         }
-        if furnace_me and not furnace_other {
+        if a.furnace and not b.furnace {
             if self.cart_shoved(cart, 0.2, some((a.vx + xa, a.vz + za)), blocks) { _ = self.cart_shoved(me, 0.95, none, blocks) }
             return
         }
@@ -26180,7 +26261,11 @@ impl Entities {
     // is as its team's collision rule and the other's have it (CAL-1259).
     fn boat_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, near: Aabb, steered: bool, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
         let mine = self.thing_team(id)
+        let here = self.read_at(id, |b| (b.x, b.z))
         for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
+            if let (x, z) = here {
+                if self.skip_push(other, x, z, false) { continue }
+            }
             if self.vehicle_of(id) == some(other) {
                 continue
             }
@@ -26208,10 +26293,10 @@ impl Entities {
                 if not self.team_lets_push(mine, self.thing_team(other)) {
                     continue
                 }
-                let ob = self.body_at(other) else continue
-                let top = self.body_at(id) else return
-                if ob.bounding_box().min_y < top.bounding_box().max_y {
-                    self.boat_push(id, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                let (bottom, _, ox, oz) = self.sides_at(other) else continue
+                let (_, top, _, _) = self.sides_at(id) else return
+                if bottom < top {
+                    self.boat_push(id, other, bottom, ox, oz, lf, f, blocks)
                 }
                 continue
             }
@@ -26220,8 +26305,8 @@ impl Entities {
                 if not self.team_lets_push(mine, self.thing_team(other)) {
                     continue
                 }
-                let ob = self.body_at(other) else continue
-                self.boat_push(id, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                let (bottom, _, ox, oz) = self.sides_at(other) else continue
+                self.boat_push(id, other, bottom, ox, oz, lf, f, blocks)
                 continue
             }
             if not self.mob_pushable(other, mine, lf, f, blocks) {
@@ -26257,6 +26342,31 @@ impl Entities {
             }
             self.boat_push(id, other, my, mx, mz, lf, f, blocks)
         }
+    }
+
+    // The search still finds every collision. Before checking riders and
+    // teams, skip vehicles that cannot push one another at this distance.
+    fn skip_push(self, other: i32, x: f64, z: f64, cart: bool) -> bool {
+        let i = self.at.get(other) else return false
+        if not self.reads_hot(i) or not self.hot[i].valid { return false }
+        let h = self.hot[i]
+        if h.kind_bit != BOATS and h.kind_bit != CARTS { return false }
+        if not cart { return push_between(x, z, h.x, h.z) == none }
+        let dx = h.x - x
+        let dz = h.z - z
+        return dx * dx + dz * dz < f64(1.0e-4f32)
+    }
+
+    // Bottom, top and horizontal position, using the hot row when visible to this owner.
+    fn sides_at(self, id: i32) -> (f64, f64, f64, f64)? {
+        let i = self.at.get(id) else return none
+        if self.reads_hot(i) and self.hot[i].valid {
+            return some((self.hot[i].min_y, self.hot[i].max_y, self.hot[i].x, self.hot[i].z))
+        }
+        return self.read_at(id, |b| {
+            let bb = b.bounding_box()
+            (bb.min_y, bb.max_y, b.x, b.z)
+        })
     }
 
     // `AbstractBoat.push` of `other` by the boat `id` (CAL-315), its bottom `min_y` and it at `ox`,
@@ -26305,7 +26415,7 @@ impl Entities {
         let (xa, za) = q
         if b_empty and not paused_at(blocks, bx_pos, bz_pos) {
             self.ensure_frozen_handle(bidx)
-            self.invalidate_hot(bidx)
+            self.hot_pushed(bidx)
             if let bx = mut self.stores[self.home[bidx]].rows[self.offset[bidx]] {
                 if let e = mut bx.value {
                     if let Entity.Boat(b) = mut e {
@@ -26318,7 +26428,7 @@ impl Entities {
             self.player_pushes.push((other, xa, za))
         } else if not paused_at(blocks, ox, oz) {
             self.ensure_frozen_handle(oidx)
-            self.invalidate_hot(oidx)
+            self.hot_pushed(oidx)
             if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let e = mut bx.value {
                     match mut e {
@@ -26529,10 +26639,21 @@ impl Entities {
         let root = self.root_vehicle(id)
         var out = List<Aabb>()
         for other in self.found(area, id, 8 | BOATS | CARTS) {
+            let i = self.at.get(other) else continue
+            // A boat or minecart that rides nothing, by its hot row alone.
+            if self.reads_hot(i) {
+                let h = self.hot[i]
+                if h.valid and not h.has_vehicle and (h.kind_bit == BOATS or h.kind_bit == CARTS) {
+                    if other != root {
+                        push_box(mut out, Aabb { min_x: h.min_x, min_y: h.min_y, min_z: h.min_z, max_x: h.max_x, max_y: h.max_y, max_z: h.max_z }, self.carts_experimental)
+                    }
+                    continue
+                }
+            }
             if self.root_vehicle(other) == root {
                 continue
             }
-            let e = self.stores[self.source(self.at[other])].rows[self.offset[self.at[other]]] else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
             let ob = box_of(e.value!)
             if not ob.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
                 continue
@@ -42012,6 +42133,22 @@ fn box_of(e: Entity) -> Aabb {
         Entity.Prop(p) => p.body.bounding_box(),
         Entity.Custom(p) => p.body.bounding_box(),
     }
+}
+
+fn shove_cart<B: EntityTicking>(c: mut Minecart, keep: f64, push: (f64, f64)?, blocks: B) {
+    if paused_at(blocks, c.body.x, c.body.z) { return }
+    c.body.vx = c.body.vx * keep
+    c.body.vz = c.body.vz * keep
+    if let (xa, za) = push { c.body.push(xa, 0.0, za) }
+}
+
+// Coincident vehicles block the same movement. Experimental minecarts can remove
+// one box at a time in Minecart.takes_near, so keep all their copies.
+fn push_box(out: mut List<Aabb>, b: Aabb, every: bool) {
+    if not every and not out.is_empty() and out[out.len() - 1] == b {
+        return
+    }
+    out.push(b)
 }
 
 // The portal that took `after`, `before` a tick on, as `portal_goes` leaves a tick more of it,

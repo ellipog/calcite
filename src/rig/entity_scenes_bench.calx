@@ -1,0 +1,251 @@
+module rig.entity_scenes_bench
+
+// Time full ticks on a flat world with one player watching. Each run prints
+// digests of the saved entity chunks near spawn and the player's play packets.
+// Compare both digests across builds to catch changes in content or order.
+//
+//     calx run --release src/rig/entity_scenes_bench.calx -- --workers 4
+//     calx run --release src/rig/entity_scenes_bench.calx -- --workers 4 --scene =carts-pile --count 400 --ticks 60
+//     calx run --release src/rig/entity_scenes_bench.calx -- --list
+//
+// `--command` times a scene of your own: `%i` is the entity's number, `%n` one more, `%c` some number
+// up to 90, `%x` and `%z` its column, `--step` blocks apart, and `%p` and `%q` a place in a pen eight
+// blocks across. Separate commands with ` | ` to alternate between them.
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import server.moments.{Moment}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.fs.{exists}
+import std.hash.{sha256}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.regions.{RegionStorage}
+import test.support.hostile.{WORLDS, load_vanilla_data, one_player, stopped, Vanilla}
+import world.pos.{ChunkPos}
+
+@cli(name: "entity-scenes")
+struct Args {
+    /// Match part of a scene name. Use a leading = for an exact match and commas for several.
+    scene: String = String()
+    /// How many entities, 0 for the scene's own number.
+    count: i32 = 0
+    /// Ticks timed in each run.
+    ticks: i32 = 80
+    /// Ticks before the timed ones, -1 for the scene's own number.
+    warmup: i32 = -1
+    /// Servers started for each scene.
+    runs: i32 = 1
+    /// Worker threads.
+    workers: i32 = 4
+    /// Put the player on a pillar in survival mode so mobs can target them.
+    hunted: bool = false
+    /// A summon command of your own to time in place of the scenes.
+    command: String = String()
+    /// Blocks between the entities of `--command`.
+    step: i32 = 0
+    /// The entity ID the scene's entities count on from, as on a server that has been up a while.
+    after_id: i32 = 0
+    /// Print each tick's time.
+    each: bool = false
+    /// Skip packet recording and both digests.
+    quick: bool = false
+    /// Name the scenes and stop.
+    list: bool = false
+}
+
+struct Scene {
+    name: str
+    count: i32
+    // Blocks between entities, 0 for all in one place.
+    step: i32
+    warmup: i32
+    // The commands that summon them, in turn, split by ` | `.
+    command: String
+    // A command run before any of them.
+    before: str = ""
+}
+
+fn scenes() -> List<Scene> {
+    return [
+        Scene { name: "items-names", count: 1000, step: 0, warmup: 0, command: String("summon item 0.5 -60 0.5 \{Item:\{id:\"stone\",count:1,components:\{custom_name:\"Stack %i\"\}\}\}") },
+        Scene { name: "items-full", count: 1000, step: 0, warmup: 0, command: String("summon item 0.5 -60 0.5 \{Item:\{id:\"stone\",count:36\}\}") },
+        Scene { name: "items-same", count: 1000, step: 0, warmup: 0, command: String("summon item 0.5 -60 0.5 \{Item:\{id:\"stone\",count:1\}\}") },
+        Scene { name: "items-spread", count: 1000, step: 2, warmup: 0, command: String("summon item %x -60 %z \{Item:\{id:\"stone\",count:1\}\}") },
+        Scene { name: "items-mixed", count: 1000, step: 0, warmup: 0, command: String("summon item %p -60 %q \{Item:\{id:\"stone\",count:7\}\} | summon item %p -60 %q \{Item:\{id:\"stone\",count:40\}\} | summon item %p -58 %q \{Item:\{id:\"dirt\",count:3\}\} | summon item %p -60 %q \{Item:\{id:\"stone\",count:5,components:\{custom_name:\{text:\"Rock\",color:\"red\"\}\}\}\} | summon item %p -60 %q \{Item:\{id:\"stone\",count:5,components:\{custom_name:\{text:\"Rock\",color:\"#FF5555\"\}\}\}\} | summon item %p -60 %q \{Item:\{id:\"iron_sword\",count:1,components:\{damage:%i\}\}\} | summon item %p -60 %q \{Item:\{id:\"egg\",count:9\}\}") },
+        Scene { name: "items-tall", count: 400, step: 0, warmup: 0, command: String("summon item %p -60 %q \{Item:\{id:\"stone\",count:%c,components:\{max_stack_size:99\}\}\} | summon item 0.5 -60 0.5 \{Item:\{id:\"stone\",count:%c,components:\{max_stack_size:99\}\}\}") },
+        Scene { name: "items-pen", count: 100, step: 0, warmup: 0, command: String("summon item %p -60 %q \{Item:\{id:\"stone\",count:3\}\} | summon item 0.5 -60 0.5 \{Item:\{id:\"dirt\",count:50\}\} | summon item 0.5 -59 0.5 \{Item:\{id:\"dirt\",count:9\}\}") },
+        Scene { name: "xp-mixed", count: 1000, step: 0, warmup: 0, command: String("summon experience_orb %p -60 %q \{Value:3\} | summon experience_orb %p -58 %q \{Value:7\} | summon experience_orb 0.5 -60 0.5 \{Value:17\}") },
+        Scene { name: "xp-values", count: 1000, step: 0, warmup: 0, command: String("summon experience_orb 0.5 -60 0.5 \{Value:%n\}") },
+        Scene { name: "xp-same", count: 1000, step: 0, warmup: 0, command: String("summon experience_orb 0.5 -60 0.5 \{Value:3\}") },
+        Scene { name: "xp-spread", count: 1000, step: 2, warmup: 0, command: String("summon experience_orb %x -60 %z \{Value:3\}") },
+        Scene { name: "cows-spread", count: 1000, step: 2, warmup: 40, command: String("summon cow %x -60 %z") },
+        Scene { name: "cows-pen", count: 500, step: 0, warmup: 40, command: String("summon cow %p -60 %q") },
+        Scene { name: "chickens-one", count: 200, step: 0, warmup: 40, command: String("summon chicken 0.5 -60 0.5") },
+        Scene { name: "sheep-spread", count: 1000, step: 2, warmup: 40, command: String("summon sheep %x -60 %z") },
+        Scene { name: "zombies", count: 500, step: 2, warmup: 40, command: String("summon zombie %x -60 %z") },
+        Scene { name: "skeletons", count: 500, step: 2, warmup: 40, command: String("summon skeleton %x -60 %z") },
+        Scene { name: "villagers", count: 300, step: 2, warmup: 40, command: String("summon villager %x -60 %z") },
+        Scene { name: "villagers-pen", count: 300, step: 0, warmup: 40, command: String("summon villager %p -60 %q") },
+        Scene { name: "iron-golems", count: 300, step: 3, warmup: 40, command: String("summon iron_golem %x -60 %z") },
+        Scene { name: "slimes", count: 500, step: 2, warmup: 40, command: String("summon slime %x -60 %z \{Size:1\}") },
+        Scene { name: "bees", count: 300, step: 2, warmup: 40, command: String("summon bee %x -58 %z") },
+        Scene { name: "bats", count: 300, step: 2, warmup: 40, command: String("summon bat %x -58 %z") },
+        Scene { name: "cod", count: 300, step: 2, warmup: 40, command: String("summon cod %x -60 %z") },
+        Scene { name: "leashed", count: 500, step: 2, warmup: 40, command: String("summon cow %x -60 %z \{leash:[I;0,-60,0]\}") },
+        Scene { name: "no-ai", count: 1000, step: 2, warmup: 40, command: String("summon cow %x -60 %z \{NoAI:1b\}") },
+        Scene { name: "stands", count: 1000, step: 1, warmup: 40, command: String("summon armor_stand %x -60 %z") },
+        Scene { name: "stands-pile", count: 500, step: 0, warmup: 40, command: String("summon armor_stand 0.5 -60 0.5") },
+        Scene { name: "displays", count: 2000, step: 1, warmup: 10, command: String("summon block_display %x -60 %z") },
+        Scene { name: "text-displays", count: 2000, step: 1, warmup: 10, command: String("summon text_display %x -60 %z \{text:\"Line %i\"\}") },
+        Scene { name: "interactions", count: 2000, step: 1, warmup: 10, command: String("summon interaction %x -60 %z") },
+        Scene { name: "frames", count: 1000, step: 1, warmup: 10, command: String("summon item_frame %x -60 %z \{Facing:1b,Item:\{id:\"stone\"\}\}") },
+        Scene { name: "carts-spread", count: 500, step: 2, warmup: 40, command: String("summon minecart %x -60 %z") },
+        Scene { name: "carts-pile", count: 200, step: 0, warmup: 40, command: String("summon minecart 0.5 -60 0.5") },
+        Scene { name: "carts-pen", count: 400, step: 0, warmup: 40, command: String("summon minecart %p -60 %q | summon chest_minecart %p -60 %q | summon hopper_minecart %p -60 %q | summon furnace_minecart %p -60 %q \{Fuel:4000,PushX:0.1d,PushZ:0.05d\} | summon tnt_minecart %p -60 %q") },
+        Scene { name: "carts-rail", count: 200, step: 0, warmup: 40, command: String("summon minecart %p -60 0.5 | summon hopper_minecart %p -60 0.5"), before: "fill -8 -60 0 8 -60 0 rail" },
+        Scene { name: "boats-spread", count: 500, step: 3, warmup: 40, command: String("summon oak_boat %x -60 %z") },
+        Scene { name: "boats-pile", count: 200, step: 0, warmup: 40, command: String("summon oak_boat 0.5 -60 0.5") },
+        Scene { name: "boats-pen", count: 400, step: 0, warmup: 40, command: String("summon oak_boat %p -60 %q | summon oak_chest_boat %p -60 %q | summon bamboo_raft %p -60 %q") },
+        Scene { name: "traffic-pen", count: 300, step: 0, warmup: 40, command: String("summon minecart %p -60 %q \{Motion:[0.4d,0d,0.2d]\} | summon oak_boat %p -60 %q | summon cow %p -60 %q | summon armor_stand %p -60 %q | summon chest_minecart %p -60 %q | summon iron_golem %p -60 %q") },
+        Scene { name: "arrows", count: 1000, step: 1, warmup: 40, command: String("summon arrow %x -59.5 %z") },
+        Scene { name: "snowballs", count: 1000, step: 1, warmup: 0, command: String("summon snowball %x 200 %z") },
+        Scene { name: "tnt", count: 1000, step: 0, warmup: 0, command: String("summon tnt 0.5 100 0.5 \{fuse:400\}") },
+        Scene { name: "falling-sand", count: 1000, step: 1, warmup: 0, command: String("summon falling_block %x 250 %z \{BlockState:\{Name:\"sand\"\},Time:1\}") },
+        Scene { name: "clouds", count: 300, step: 2, warmup: 10, command: String("summon area_effect_cloud %x -60 %z \{Duration:4000,Radius:2f,potion_contents:\{potion:\"poison\"\}\}") },
+        Scene { name: "clouds-cows", count: 300, step: 1, warmup: 10, command: String("summon area_effect_cloud %x -60 %z \{Duration:4000,Radius:3f,potion_contents:\{potion:\"poison\"\},Passengers:[\{id:\"cow\"\}]\}") },
+    ]
+}
+
+fn ms(ns: u64) -> f64 {
+    return f64.nearest(ns) / 1000000.0
+}
+
+fn filled(command: String, i: i32, count: i32, step: i32) -> String {
+    let side = i32.saturate(f64(count).sqrt().ceil())
+    let x = (i % side) * step - side * step / 2
+    let z = (i / side) * step - side * step / 2
+    // A pen eight blocks across, wherever in it.
+    let p = f64((i * 37) % 128) / 16.0 - 4.0
+    let q = f64((i * 91) % 128) / 16.0 - 4.0
+    let turns = command.split(" | ")
+    let mine = turns[usize.wrap(i) % turns.len()].copy()
+    return mine.replace("%x", "{x}.5").replace("%z", "{z}.5").replace("%p", "{p}").replace("%q", "{q}").replace("%i", "{i}").replace("%n", "{i + 1}").replace("%c", "{i * 53 % 90 + 1}")
+}
+
+// Read the 40 by 40 chunks around spawn in a fixed order.
+fn saved(name: String) -> (usize, String) {
+    let folder = "{WORLDS}/{name}/dim0/entities"
+    var bytes = List<u8>()
+    var rows = 0usize
+    if exists(folder.copy()) {
+        var storage = RegionStorage.new(folder, false)
+        var log = List<Entry>()
+        for x in -20..20 {
+            for z in -20..20 {
+                if let chunk = storage.read(ChunkPos { x: x, z: z }, mut log)! {
+                    if let Tag.Compound(root) = chunk {
+                        if let Tag.List(kept) = root["Entities"] { rows += kept.len() }
+                    }
+                    chunk.write_unnamed(mut bytes)
+                }
+            }
+        }
+        storage.close()!
+    }
+    return (rows, hex(sha256(bytes))[0..12])
+}
+
+fn quantile(sorted: List<f64>, q: f64) -> f64 {
+    return sorted[usize.wrap(i64.saturate((f64.nearest(sorted.len() - 1) * q + 0.5).floor()))]
+}
+
+fn run(v: Vanilla, rsa: RsaKey, args: Args, scene: Scene, count: i32) -> (List<f64>, String) {
+    let name = String("entity_scenes")
+    let (made, client) = one_player(v, rsa, name.copy(), String("bench"), true)
+    var rig = made
+    rig.server.seed_entities(1665)
+    if args.after_id > 0 {
+        rig.server.count_from_moment(Moment { name: "", saved_ms: 0, minecraft: "", game_time: 0, players: 0, seed: 0, entity_ids: args.after_id, frozen: false, tick_rate: 20.0, bytes: 0 })
+    }
+    for setting in ["gamerule advance_time false", "time set 18000", "gamerule max_entity_cramming 0", "forceload add -80 -80 79 79"] {
+        rig.console(String(setting))
+    }
+    if args.hunted {
+        for y in -60..-56 { rig.console("setblock 0 {y} 0 bedrock") }
+        rig.console(String("effect give bench resistance infinite 255 true"))
+        rig.console(String("tp bench 0.5 -56 0.5"))
+    } else {
+        rig.console(String("gamemode spectator bench"))
+        rig.console(String("tp bench 0.5 -40 0.5"))
+    }
+    rig.accept_pending(client)
+    rig.tick_n(40)
+    if not args.quick { rig.clients[client].play_bytes = some([]) }
+    if scene.before != "" { rig.console(String(scene.before)) }
+    for i in 0..count {
+        rig.console_fast(filled(scene.command, i, count, scene.step))
+    }
+    rig.tick_n(if args.warmup >= 0 { args.warmup } else { scene.warmup })
+    var times = List<f64>()
+    for t in 0..args.ticks {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let took = ms(unsafe { Instant.now() }.nanos_since(start))
+        rig.drain()
+        times.push(took)
+        if args.each { println("  tick {t} {took:.3}") }
+    }
+    var digest = String()
+    if not args.quick {
+        rig.settle()
+        var wire = List<u8>()
+        var packets = 0usize
+        if let sent = rig.clients[client].play_bytes {
+            for (id, payload) in sent {
+                Tag.Int(id).write_unnamed(mut wire)
+                Tag.ByteArray(payload.map(|b| i8.wrap(b))).write_unnamed(mut wire)
+                packets += 1
+            }
+        }
+        rig.console(String("save-all flush"))
+        rig.settle()
+        let (rows, entities) = saved(name)
+        digest = "{rows} saved {entities}, {packets} packets {hex(sha256(wire))[0..12]}"
+    }
+    stopped(mut rig)
+    return (times, digest)
+}
+
+pub fn main() {
+    let args = Args.parse()
+    assert(args.runs > 0 and args.ticks > 0 and args.workers > 0, "--runs, --ticks and --workers must be positive")
+    var table = scenes()
+    if args.list {
+        for s in table { println("{s.name:<14} {s.count:>5}  {s.command}") }
+        return
+    }
+    if not args.command.is_empty() {
+        table = [Scene { name: "command", count: 1000, step: args.step, warmup: 40, command: args.command.copy() }]
+    }
+    set_workers(usize.wrap(args.workers))
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let only = args.scene.split(",")
+    println("{"scene":<14} {"count":>5} {"mean ms":>9} {"median":>9} {"p95":>9} {"worst":>9}  digest")
+    for scene in table {
+        if not args.scene.is_empty() and not only.any(|o| String(scene.name).contains(o) or "={scene.name}" == o) { continue }
+        let count = if args.count > 0 { args.count } else { scene.count }
+        for _ in 0..args.runs {
+            let (times, digest) = run(v, rsa, args, scene, count)
+            var sum = 0.0
+            for t in times { sum += t }
+            var sorted = times.copy()
+            sorted.sort_by(|a, b| a.total_cmp(b))
+            println("{scene.name:<14} {count:>5} {sum / f64.nearest(times.len()):>9.3} {quantile(sorted, 0.5):>9.3} {quantile(sorted, 0.95):>9.3} {sorted[sorted.len() - 1]:>9.3}  {digest}")
+        }
+    }
+}
