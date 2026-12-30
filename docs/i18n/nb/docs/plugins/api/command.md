@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene, der det første kan begynne med en egen `/`), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, `global` hvis konsollen også skal kunne kjøre kommandoen, eller `live` for begge, kjørt av pluginens live-instans). I tillegg `replace` (en bool, for å ta et navn vanilla har, som krever `whole_world`). |
+| `spec` | `bytes` | En NBT-compound med `path` (de faste ordene, der det første kan begynne med en egen `/`), `args` (argumentene med tilhørende Brigadier-parsere), `optional_from` (indeksen til det første valgfrie argumentet), `permission` (noden) og `scope` (`region` for spillere, `global` hvis konsollen også skal kunne kjøre kommandoen, eller `live` for begge, kjørt av pluginens live-instans). I tillegg `replace` (en bool, for å ta et navn vanilla har, som krever `whole_world`). Du kan også ta med `help`, valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte i UTF-8. Av kontrolltegnene i C0 og C1 er bare linjeskiftet LF tillatt. Tabulatortegn, DEL og paragraftegnet (`U+00A7`) som innleder fargekoder, er forbudt. `@command` sjekker hjelpeteksten når pluginen bygges. Verten sjekker den når kommandoen registreres. |
 
 Resultat: [`handle:command`](README.md#handles). Kommandoen.
 
