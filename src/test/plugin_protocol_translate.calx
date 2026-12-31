@@ -46,7 +46,7 @@ import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegist
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundCookieRequest, ClientboundKey, ClientboundLoginDisconnect, ClientboundLoginFinished, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockUpdate, ClientboundChangeDifficulty, ClientboundContainerSetContent, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundSetHealth}
+import protocol.play.{ClientboundBlockUpdate, ClientboundChangeDifficulty, ClientboundContainerSetContent, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundSetHealth, ClientboundSetHeldSlot, ClientboundStartConfiguration}
 import protocol.state.{Bound, State}
 import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -3117,7 +3117,7 @@ fn subscription(n: u32) -> AbiHandle {
 impl OrderTranslator {
     fn intercepted(self, plugin: u32, out: mut NetActions) {
         if plugin == 2 {
-            if self.name == "Other" { out.frame_ops.push(FrameOp.Disconnect(nbt_text("no"))) }
+            if self.name == "Other" or self.name == "Alone" { out.frame_ops.push(FrameOp.Disconnect(nbt_text("no"))) }
             return
         }
         if self.name == "Cancel" or self.name == "Emit" or self.name == "Send" {
@@ -3169,6 +3169,9 @@ impl NetPlugins for OrderTranslator {
         if self.name == "Loop" and pid == ClientboundChangeDifficulty.id(State.Play) {
             _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(pid), input.copy())
         }
+        if self.name == "Back" and pid == ClientboundSetHeldSlot.id(State.Play) {
+            _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(ClientboundSetHealth.id(State.Play)), [1u8])
+        }
         if self.name == "Later" and pid == ClientboundLogin.id(State.Play) {
             out.settings.push(OutSetting { subscription: subscription(3).raw, all: false, on: true })
         }
@@ -3185,7 +3188,8 @@ fn ordered(flags: u32, name: str) -> (bool, List<(u8, u8)>) {
     check("{h.intercept_handshake(1, subscription(0), PRIORITY_NORMAL)}", "{STATUS_OK}", "handshake hook")
     // An interception of its own hands a translator what waits first, so `Later` is without.
     for plugin in 1u32..=2 {
-        if name == "Later" { continue }
+        // `Alone` leaves only the other plugin's.
+        if name == "Later" or (name == "Alone" and plugin == 1) { continue }
         check("{h.register_intercept(plugin, subscription(plugin), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, difficulty, PRIORITY_NORMAL)}", "{STATUS_OK}", "difficulty hook")
     }
     check("{h.register_intercept(1, subscription(3), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(ClientboundEntityEvent.id(State.Play)), PRIORITY_NORMAL)}", "{STATUS_OK}", "event hook")
@@ -3195,6 +3199,11 @@ fn ordered(flags: u32, name: str) -> (bool, List<(u8, u8)>) {
     var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
     let who = join_play(mut rig, name, "localhost")
     rig.tick(50)
+    if name == "Back" {
+        while rig.clients[who].frame() != none {}
+        rig.server.back_to_configuration_for_test(rig.clients[who].server_conn!)
+        rig.settle()
+    }
     var got = List<(u8, u8)>()
     while let frame = rig.clients[who].frame() {
         if frame[0] == 0x71 { got.push((0x71, 0)) } else {
@@ -3223,6 +3232,7 @@ fn waiting_frames_keep_their_order() {
         ("Send", [login, difficulty, emitted, health, abilities], false),
         ("Kick", [login, reason], true),
         ("Other", [login, reason], true),
+        ("Alone", [login, reason], true),
         ("Kept", [login, (difficulty.0, 1), (abilities.0, 1)], false),
         ("Off", [login], true),
         ("Fail", [], true),
@@ -3235,15 +3245,23 @@ fn waiting_frames_keep_their_order() {
         yes(ordered(0, name).1 == ordered(TRANSLATE_FLAG_BATCH_FRAMES, name).1, "{name}: the same packets either way")
     }
 
+    // What an answer sends comes before the end of play.
+    let held = (u8.wrap(ClientboundSetHeldSlot.id(State.Play)), 0u8)
+    let back = (u8.wrap(ClientboundStartConfiguration.id(State.Play)), 0u8)
+    for flags in [0u32, TRANSLATE_FLAG_BATCH_FRAMES] {
+        let (_, got) = ordered(flags, "Back")
+        yes(got == [held, health, back], "back to configuration with flags {flags} was sent {got}")
+    }
+
     // An interception turned on in the answer to a packet is on for the next one, but not for those
     // already waiting.
     let event = (u8.wrap(ClientboundEntityEvent.id(State.Play)), 0u8)
     yes(not ordered(0, "Later").1.contains(event), "an interception turned on for the next packet")
     yes(ordered(TRANSLATE_FLAG_BATCH_FRAMES, "Later").1.contains(event), "an interception turned on while packets wait")
 
-    // An answer that sends a packet of the same kind goes 16 rounds after the packet, and on at the next
-    // flush. Without the flag the packet itself isn't part of a flush, and with it each flush begins
-    // with the packet the last one left.
+    // An answer that sends a packet of the same kind goes 16 rounds after the packet, and on with the
+    // next packet sent. Without the flag the packet itself isn't part of the rounds, and with it they
+    // begin with the packet the last ones left.
     for (flags, each, before) in [(0u32, 16usize, 1usize), (TRANSLATE_FLAG_BATCH_FRAMES, 17, 0)] {
         let (closed, got) = ordered(flags, "Loop")
         let rounds = got.filter(|p| p == difficulty).len()

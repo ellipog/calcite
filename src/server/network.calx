@@ -49449,6 +49449,15 @@ impl Network {
         con.debug_info = ClientDebugInfo()
     }
 
+    /// Sends the client of `c` a packet, and then back to configuration, as a registry reload does.
+    pub fn back_to_configuration_for_test(mut self, c: Conn) {
+        var con = self.take_conn(c.slot())!
+        self.send(mut con, ClientboundSetHeldSlot { slot: 1 }, State.Play)
+        self.back_to_configuration(mut con)
+        self.put_conn(c.slot(), con)
+        self.flush()
+    }
+
     fn start_registry_configuration(mut self) {
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
@@ -179967,6 +179976,12 @@ impl Network {
         if con.hooks.batches_frames() {
             if con.outbound == State.Play and not unreplayed and con.hooks.frame_ops.is_empty() {
                 if let (id, body_at) = varint_at_start(wire_out) {
+                    // What waits may have more sent in answer, which has to come before the end of play.
+                    let ends_play = sent_now.1 == ClientboundStartConfiguration.id(State.Play) and not plugins_own
+                    if ends_play {
+                        self.translate_waiting(mut con)
+                        if con.closing or con.gone { return }
+                    }
                     waits = true
                     con.hooks.waiting.push(WaitingFrame { packet: wire_out, id: u32.wrap(id), body_at: body_at, replay_check: replay_check })
                     wire_out = []
@@ -179977,10 +179992,9 @@ impl Network {
                     }
                     self.frames_wait = true
                     self.list(mut con)
-                    if sent_now.1 == ClientboundStartConfiguration.id(State.Play) and not plugins_own {
+                    if ends_play {
                         self.translate_waiting(mut con)
                         if con.closing or con.gone { return }
-                        Network.gate_records(mut con)
                     }
                 }
             } else {
@@ -180063,7 +180077,8 @@ impl Network {
 
     // Hands `con`'s translator the packets waiting for it, in as few calls as it takes, and queues what
     // it makes of each. What it sends by other means than `frame_emit` goes behind them, and to it as
-    // well, so as in `flush_hooks` that ends after 16 rounds, and the rest waits for the next flush.
+    // well, so as in `flush_hooks` that ends after 16 rounds, and the rest goes with the next packet
+    // the client is sent.
     fn translate_waiting(mut self, con: mut Connection) {
         var rounds: usize = 0
         var left = con.hooks.waiting.len() - con.hooks.waiting_at
@@ -180115,6 +180130,11 @@ impl Network {
                     if self.sending.contain_test or not con.out.push_plain(wire) {
                         con.out.packet(wire)
                     }
+                    // Others may have been sent since the one this answers.
+                    let last_sent = con.last_sent
+                    con.last_sent = (State.Play, i32.wrap(took[i].id))
+                    Network.gate_records(mut con)
+                    con.last_sent = last_sent
                     self.list(mut con)
                 }
                 let now = self.handed_at
