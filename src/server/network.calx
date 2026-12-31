@@ -3148,9 +3148,15 @@ fn renavigate_notice(slot: mut LevelEntities?, lf: LivingFacts, f: Facts, m: Mov
     return es.list.renavigate_changed(lf, f, m, level, min_y)
 }
 
-fn notify_navigation(addr: u64, level: Level) {
+// begin_block_navigation owns the one-element list until end_block_navigation.
+// Borrow its element only within a synchronous callback, returning it with into_ptr.
+unsafe fn navigation_at(addr: u64) -> Box<NavigationNotice> {
     let cell: [u64; 1] = [addr]
-    var notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
+    return unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
+}
+
+fn notify_navigation(addr: u64, level: Level) {
+    var notice = unsafe { navigation_at(addr) }
     if let shared = level.shared_env() {
         var skip = false
         var scanned_total = 0u64
@@ -3664,8 +3670,7 @@ fn notice_slot_address(slot: Box<LevelEntities?>) -> u64 {
 
 // Where the entities are that the `NavigationNotice` at `addr` has, for `level_entities_at`.
 fn notice_entities(addr: u64) -> u64 {
-    let cell: [u64; 1] = [addr]
-    let notice = unsafe { cell.as_ptr().cast<*NavigationNotice>().read().to_box() }
+    let notice = unsafe { navigation_at(addr) }
     let at = notice_slot_address(notice.value.entities)
     unsafe { _ = notice.into_ptr() }
     return at
@@ -28386,8 +28391,10 @@ impl Network {
             self.levels[d].begin_block_entities(runs)
             self.profiler.part_in(d, STEP_BE_START)
             loop {
+                // A spawn or a plugin callback can change the answer at every stop.
+                let check = not self.has_plugins() and d < self.entities.len()
                 let navigation = self.begin_block_navigation(d)
-                let resumed = resume_with_players(mut self.levels[d], self.connections, d)
+                let resumed = resume_with_players(mut self.levels[d], self.connections, d, self.entities, self.movement, check)
                 _ = self.end_block_navigation(d, navigation)
                 let (sx, sy, sz) = resumed else break
                 if self.levels[d].has_structure_reads() {
@@ -69654,15 +69661,7 @@ impl Network {
             let cx_cb_41946 = self.connections[slot] else continue
             let c = cx_cb_41946.value else panic("empty conn")
             if c.player.dim == d and c.player.mode != GameType.Spectator and not c.player.removed {
-                let pb = box_of(c.player, c.player.x, c.player.y, c.player.z)
-                if let a = area {
-                    if pb.intersects(a.min_x, a.min_y, a.min_z, a.max_x, a.max_y, a.max_z) {
-                        return true
-                    }
-                }
-                if p.sticky and pb.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) {
-                    return true
-                }
+                if player_in_push(c.player, area, p.sticky, stuck) { return true }
             }
         }
         return false
@@ -69894,14 +69893,12 @@ impl Network {
                 players = self.lid_players_in(d, b, List<i32>())
             }
             if let p = pushed {
-                let empty = Mover.empty()
                 let states = self.movement.take() ?? MovementStates.new(f)
-                boxes = states.state_boxes(f, p.state, p.x, p.y, p.z, empty)
-                for b in states.state_boxes(f, p.moved, p.x, p.y, p.z, empty) {
-                    top = top.max(b.max_y)
-                }
+                let (shape, height) = piston_boxes(states, f, p)
+                boxes = shape
+                top = height
                 self.movement = some(states)
-                players = self.piston_players_in(d, p, boxes.copy(), top)
+                players = self.piston_players_in(d, p, boxes, top)
                 // Most moving blocks have nothing in their way.
                 if not players {
                     var in_way = true
@@ -182671,10 +182668,74 @@ impl SpawnerScan {
     }
 }
 
-fn resume_with_players(level: mut Level, connections: List<Box<Connection?>?>, d: usize) -> (i32, i32, i32)? {
+fn piston_boxes(states: MovementStates, f: Facts, p: PistonPush) -> (List<Aabb>, f64) {
+    let boxes = states.state_boxes(f, p.state, p.x, p.y, p.z, Mover.empty())
+    var top = -f64.MAX
+    // Only horizontal honey carries entities on top. Its collision state is
+    // the moved block itself, unlike the head of a retracting base.
+    if p.sticky {
+        for b in boxes { top = top.max(b.max_y) }
+    }
+    return (boxes, top)
+}
+
+fn player_in_push(player: Player, area: Aabb?, sticky: bool, stuck: Aabb) -> bool {
+    let pb = box_of(player, player.x, player.y, player.z)
+    if let a = area {
+        if pb.intersects(a.min_x, a.min_y, a.min_z, a.max_x, a.max_y, a.max_z) { return true }
+    }
+    return sticky and pb.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z)
+}
+
+fn push_work_pending(es: LevelEntities) -> bool {
+    // pushes_shown and the stop preceding it also drain work from earlier turns.
+    return es.list.place_dirty or not es.list.shown.is_empty() or not es.list.gone.is_empty() or not es.list.knots_away.is_empty() or es.list.has_players_off()
+}
+
+fn piston_clear(connections: List<Box<Connection?>?>, d: usize, es: LevelEntities, states: MovementStates, f: Facts, p: PistonPush) -> bool {
+    // Let push_lids build the column index once if there are compact falling blocks.
+    if es.list.has_compact_falling() { return false }
+    let (boxes, top) = piston_boxes(states, f, p)
+    if es.list.piston_meets(p, boxes, top, OpenHashSet<i64>()) { return false }
+    if connections.is_empty() { return true }
+    let area = push_area(boxes, p)
+    let stuck = stuck_area(p, top)
+    for held in connections {
+        let entry = held else continue
+        let c = entry.value else continue
+        if c.player.dim != d { continue }
+        if player_in_push(c.player, area, p.sticky, stuck) { return false }
+    }
+    return true
+}
+
+fn resume_with_players(level: mut Level, connections: List<Box<Connection?>?>, d: usize, entities: List<Box<LevelEntities?>?>, movement: MovementStates?, check: bool) -> (i32, i32, i32)? {
     // Any yield can move, replace or remove a player before the next resume.
     var scan = SpawnerScan { dimension: d }
-    return level.resume_block_entities_with(|_, pos, range| scan.near(connections, pos, range))
+    let navigation = level.navigation_notice
+    return level.resume_block_entities_checked(|_, pos, range| scan.near(connections, pos, range), |f, p| {
+        if not check {
+            false
+        } else if let (addr, _) = navigation {
+            // Navigation owns the current entities while mobs are present. This
+            // read cannot invoke a block write or overlap notify_navigation.
+            let notice = unsafe { navigation_at(addr) }
+            let clear = if let es = notice.value.entities.value {
+                not push_work_pending(es) and piston_clear(connections, d, es, notice.value.movement, f, p)
+            } else { false }
+            unsafe { _ = notice.into_ptr() }
+            clear
+        } else if let slot = entities[d] {
+            if let es = slot.value {
+                if push_work_pending(es) { false }
+                else if es.list.len() == 0 and connections.is_empty() { true }
+                else if let states = movement { piston_clear(connections, d, es, states, f, p) }
+                else { false }
+            } else { false }
+        } else {
+            false
+        }
+    })
 }
 
 // Whether a hot restart can't hand `c` over: what a plugin that translates it knows of it is in

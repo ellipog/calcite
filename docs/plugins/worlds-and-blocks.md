@@ -59,7 +59,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 
 | Key | Holds |
 | --- | --- |
-| `dimension_type` | A dimension type's ID, such as `minecraft:overworld`. |
+| `dimension_type` | A dimension type's ID, such as `minecraft:overworld` or [the plugin's own](registries.md#biomes-and-dimension-types). |
 | `generator` | A noise settings ID, such as `minecraft:overworld`. |
 | `seed` | A long. |
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
