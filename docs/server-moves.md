@@ -48,6 +48,7 @@ Here a player on `lobby`, the entry, goes to `survival`.
 | What happens | What the player gets |
 | --- | --- |
 | `survival` isn't there, is down, says no, or doesn't answer in 10 seconds | They stay on `lobby` and are told why |
+| A plugin on `lobby` translates for their client, which has another version | They stay on `lobby` and are told which version they'd need |
 | `survival` crashes before step 4 | The same |
 | `survival` crashes after step 4 | The gate holds them and offers them to the entry, which takes them even if it's full and tells them `survival` stopped working |
 | `survival` doesn't take them in three offers, 5 seconds apart | The same, but they're told `survival` couldn't take them |

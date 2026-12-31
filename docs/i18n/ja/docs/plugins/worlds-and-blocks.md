@@ -59,7 +59,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | キー | 内容 |
 | --- | --- |
-| `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` など。 |
+| `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` や[プラグイン独自のもの](registries.md#biomes-and-dimension-types)など。 |
 | `generator` | ノイズ設定の ID。`minecraft:overworld` など。 |
 | `seed` | Long。 |
 | `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |

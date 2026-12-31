@@ -236,7 +236,7 @@ Para mostrar uma lista com [`dialog_show`](virtual-objects.md#pause-screen-dialo
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` ou `neutral`; `color`, `0xRRGGBB`; `instant`. `modifiers`, uma lista do que ele altera enquanto dura, cada item com `attribute`, um atributo do vanilla que só pode aparecer uma vez, `amount`, quanto por nível, e `operation`, `add_value` (padrão), `add_multiplied_base` ou `add_multiplied_total`. Todo o resto que ele faz fica a cargo do plugin. Jogadores e mobs o mantêm ao serem salvos, e `/effect` o aplica pelo ID. Um cliente só é informado dele quando um remapeamento o inclui. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, o sprite dele no atlas `map_decorations` do cliente (padrão: o próprio ID); `show_on_item_frame`, se ele é desenhado em um mapa numa moldura (padrão false); `track_count`, se ele conta para as 256 decorações acima das quais um mapa não aceita mais estandartes (padrão false). As marcas dele são colocadas nos mapas com [`live_map_mark`](live-instance.md#marks-on-maps). Um cliente sem ele não as recebe. |
 
-As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
+As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas, tipos de dimensão e tipos de dano mantêm a definição recebida, que é o conteúdo da entrada em um data pack. Informe todas as chaves do arquivo do vanilla que os clientes leem, ou um cliente não consegue entrar. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
 
 Os tipos de dano dos plugins vêm depois dos tipos dos pacotes selecionados. Um pacote pode incluir `frost:chill` em `data/minecraft/tags/damage_type/is_freezing.json`. O combate usa a tag e a definição registrada desde o primeiro golpe. Um pacote e um plugin não podem definir o mesmo tipo.
 
@@ -245,6 +245,20 @@ Um bloco cuja definição tem `container` também só é alcançável pela inst�
 Um bloco cuja definição tem `storage: 1b` permite que as instâncias de outros plugins acessem seu armazenamento de recursos com `live_storage_read` e `live_storage_move`, indicando um `StorageKind`: item, fluido ou energia. A instância dele responde `storage_read` e `storage_move`; para os tipos que não aceita, não responde nada. Sem `storage`, essas chamadas dão `not_found` e a instância do bloco não é consultada. A interface `container`, baseada em slots, continua separada, para funis e inventários. Um plugin que faz as chamadas pode usar os armazenamentos tipados de [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 A definição de um item também pode ter `storage: 1b`. As instâncias de outros plugins podem então ler e alterar o que ele contém com `live_item_storage_read` e `live_item_storage_move`. Veja [Instâncias live](live-instance.md#containers-and-stacks).
+
+### Biomas e tipos de dimensão {#biomes-and-dimension-types}
+
+Os mundos conhecem as entradas de `REGISTRY_BIOME` e `REGISTRY_DIMENSION_TYPE` de um plugin como conhecem as do vanilla. [`world_create`](worlds-and-blocks.md) aceita um tipo de dimensão do plugin. Escritas de seções, edições, provedores de geração de mundo, `/fillbiome` e `/locate biome` aceitam os biomas dele, e eles são salvos com os chunks pelo nome.
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` e `height` precisam ser múltiplos de 16, e o mundo precisa ficar entre -2032 e 2032. Caso contrário, o mundo não abre.
+- Os geradores do vanilla não colocam o bioma de um plugin. Quem o põe em um mundo é o próprio plugin.
+- Sem o plugin, um chunk salvo com o bioma dele tem `minecraft:plains` ali.
+- Não cite nenhum deles em uma tag de data pack. As tags carregam antes dessas entradas, então o servidor não inicia.
 
 ### Blocos que giram {#blocks-that-turn}
 

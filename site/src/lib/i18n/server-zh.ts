@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'Calcite：世界生成快速的 Minecraft Java 版服务端',
-		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。了解如何配置，并对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
+		title: 'Calcite：玩法与原版一致、支持插件的 Minecraft Java 版服务端',
+		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。玩法与原版一致，并支持插件。在 Linux 和 macOS 上，即使服务端崩溃，玩家也不会断开连接。',
+		phrase: '尽管让它崩溃。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
@@ -25,8 +26,8 @@ export const SERVER_ZH: ServerDict = {
 			description: '比较 Calcite、SteelMC、Pumpkin、原版、Paper 和 C2ME 的世界生成速度，查看光照、进服耗时和飞行测试结果。',
 		},
 		plugins: {
-			title: '插件',
-			description: '原生 Calx 与沙盒化 WASM 插件 API。',
+			title: '插件 API',
+			description: 'Calcite 插件能做什么：添加方块、物品和世界，替换地形、生物 AI 和战斗，并在玩家游戏时重新加载。可以是原生插件，也可以在 WASM 沙盒中运行。',
 		},
 		download: {
 			title: '下载',
@@ -96,13 +97,14 @@ export const SERVER_ZH: ServerDict = {
 		benchmarks: '基准测试',
 		preRelease: '查看兼容性详情',
 		whatWorksToday: '目前支持的功能',
+		differences: { text: '这些差异都不会改变红石、战斗或生物 AI。', link: '会影响游戏内容的差异' },
 		setup: '配置服务器',
 		start: '安装指南',
 		warning: '打开世界前请先备份。',
 		activeServers: { words: { one: '台服务器正在运行', other: '台服务器正在运行' }, caption: '每日最高同时活跃数' },
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
 		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
-		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
+		plugins: { title: '插件支持', text: '插件可以添加方块、物品和世界，也可以替换地形、生物 AI 或战斗。它们专为 Calcite 编写，因此无法加载 Bukkit 插件。' },
 		uptime: {
 			lead: '在 Linux 和 macOS 上，重启或崩溃时玩家仍保持连接。在 Windows 上，重启后玩家会自动重连，但崩溃会导致服务器停止运行。',
 			title: '热重启与崩溃恢复',
@@ -281,8 +283,7 @@ export const SERVER_ZH: ServerDict = {
 	plugins: {
 		title: '插件',
 		lead: 'Calcite 加载 Calx 原生插件和沙盒化的 WebAssembly 插件，两者使用同一套 API。',
-		notBuiltTitle: 'API 1.0 尚未定稿',
-		notBuiltBody: '正式发布前仍可能有新增内容。每个指南页面都会说明其中哪些调用、事件和提供者目前还不能用。',
+		canTitle: '插件能做什么',
 		nativeTitle: '原生 Calx 插件',
 		nativePoints: [
 			'每个插件针对宿主 API 编译为共享库。服务端启动时并行准备这些插件，然后按顺序加载。',

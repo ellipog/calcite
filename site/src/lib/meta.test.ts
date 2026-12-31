@@ -18,6 +18,6 @@ test('each page describes its card in its own language, at the address the card 
 
 		const home = cardOf(meta({ description: d.site.description, path: '/', locale }));
 		assert.equal(home.url, `/${locale}/opengraph-image`);
-		assert.equal(home.alt, d.site.title);
+		assert.ok(home.alt.startsWith('Calcite') && home.alt.endsWith(d.site.phrase), home.alt);
 	}
 });

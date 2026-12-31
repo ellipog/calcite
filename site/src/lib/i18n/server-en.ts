@@ -2,6 +2,8 @@ export interface ServerDict {
 	site: {
 		title: string;
 		description: string;
+		/** The catch phrase, which the home page's link preview shows under the name. */
+		phrase: string;
 		lead: string;
 		suffix: string;
 		notMojang: string;
@@ -71,6 +73,7 @@ export interface ServerDict {
 		benchmarks: string;
 		preRelease: string;
 		whatWorksToday: string;
+		differences: { text: string; link: string };
 		setup: string;
 		start: string;
 		warning: string;
@@ -204,8 +207,7 @@ export interface ServerDict {
 	plugins: {
 		title: string;
 		lead: string;
-		notBuiltTitle: string;
-		notBuiltBody: string;
+		canTitle: string;
 		nativeTitle: string;
 		nativePoints: [string, string, string, string];
 		wasmTitle: string;
@@ -237,8 +239,9 @@ export interface ServerDict {
 
 export const SERVER_EN: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft Java server with fast world generation',
-		description: 'A Minecraft: Java Edition server for Windows, Linux and macOS. Set it up and compare its world generation with Pumpkin, vanilla, Paper and C2ME.',
+		title: 'Calcite: Minecraft Java server with vanilla gameplay and plugins',
+		description: 'A Minecraft: Java Edition server for Windows, Linux and macOS with vanilla gameplay and plugins. On Linux and macOS, players stay connected through a crash.',
+		phrase: 'Go ahead, crash it.',
 		lead: 'A Minecraft: Java Edition server written from scratch in Calx.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
@@ -260,8 +263,8 @@ export const SERVER_EN: ServerDict = {
 			description: 'Compare world generation in Calcite, SteelMC, Pumpkin, vanilla, Paper and C2ME. See lighting, join times and flight tests.',
 		},
 		plugins: {
-			title: 'Plugins',
-			description: 'Native Calx and sandboxed WASM plugin API.',
+			title: 'Plugin API',
+			description: 'What plugins can do on Calcite: add blocks, items and worlds, replace terrain, mob AI and combat, and reload while people play. Native or in a WASM sandbox.',
 		},
 		download: {
 			title: 'Download',
@@ -331,13 +334,14 @@ export const SERVER_EN: ServerDict = {
 		benchmarks: 'Benchmarks',
 		preRelease: 'Full compatibility notes',
 		whatWorksToday: 'What works today',
+		differences: { text: 'None of the differences change redstone, combat or mob AI.', link: 'What changes in the game' },
 		setup: 'Configure a server',
 		start: 'Installation guide',
 		warning: 'Back up your world before opening it.',
 		activeServers: { words: { one: 'active server', other: 'active servers' }, caption: 'Most at once, each day' },
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
 		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
-		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
+		plugins: { title: 'Plugin support', text: 'Plugins can add blocks, items and worlds, and replace terrain, mob AI or combat. They’re made for Calcite, so Bukkit plugins don’t load.' },
 		uptime: {
 			lead: 'On Linux and macOS, players stay connected through restarts and crashes. Windows reconnects players after a restart, but a crash stops the server.',
 			title: 'Restarts and crashes',
@@ -516,8 +520,7 @@ export const SERVER_EN: ServerDict = {
 	plugins: {
 		title: 'Plugins',
 		lead: 'Calcite loads native Calx plugins and sandboxed WebAssembly plugins. Both use the same API.',
-		notBuiltTitle: 'API 1.0 isn’t final',
-		notBuiltBody: 'It can still take additions before it’s released. Each guide page says which of its calls, events and providers don’t work yet.',
+		canTitle: 'What plugins can do',
 		nativeTitle: 'Native Calx plugins',
 		nativePoints: [
 			'Each one compiles to a shared library against the host API. The server gets them ready in parallel as it starts, then loads them in order.',

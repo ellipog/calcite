@@ -7,7 +7,7 @@ description: Poradniki o prowadzeniu serwera Minecraft z Calcite. Instalacja, gr
 
 ## Co już działa {#what-works-today}
 
-Calcite przeszedł wszystkie testy przewidziane w etapach od 0 do 6 [planu rozwoju](../../../../PLAN.md). W etapie 7, poświęconym wtyczkom, pozostały dwa cele. W katalogu wtyczek mają się pojawić mody serwerowe przeniesione do Calcite, a wtyczki mają zyskać możliwość samodzielnego zapisywania światów. W grze Minecraft: Java Edition możesz już korzystać z poniższych funkcji.
+W grze Minecraft: Java Edition możesz już korzystać z poniższych funkcji.
 
 - Znajdziesz serwer na liście i dołączysz do niego bezpośrednio lub przez proxy Velocity. Możesz grać w trybie online z kontem Mojang albo w trybie offline.
 - Możesz pisać na czacie. Calcite sprawdza podpisy wiadomości tak samo jak serwer vanilla.

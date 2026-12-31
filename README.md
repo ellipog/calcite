@@ -19,14 +19,13 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 - **Accounts and chat:** online mode with Mojang accounts, signed chat and Velocity proxies.
 - **Restarts:** players stay connected while the server restarts or moves to a new build, on Linux and macOS.
 - **Crashes:** the server starts itself again, and players are back in the world [about a second later](docs/hosting.md#what-a-crash-costs-a-player) without rejoining, on Linux and macOS.
-- **Plugins:** native plugins and sandboxed WebAssembly plugins, through Calcite's own API. They can be reloaded while the server runs.
+- **Plugins:** native plugins and sandboxed WebAssembly plugins, through Calcite's own API. They can add blocks, items and worlds, and [replace terrain, mob AI, combat and more](docs/plugins/providers.md). They can be reloaded while the server runs, and one made for Calcite 1.0 goes on working in every 1.x.
 - **Hosting:** Windows, Linux and macOS builds, a Docker image, Pterodactyl and Pelican eggs, chunk pregeneration and a profiler.
 
 ## Limits
 
 - **One thread ticks every entity**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. With three processors or more, so do natural spawning, random ticks, rain and snow where players are far apart. [`parallel-regions=false`](docs/guide/configuration.md#multithreading) keeps those four on one thread too.
 - **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
-- **A few of the plugin API's events and functions [don't work yet](plugins/api/HOST_API.md#status).** A plugin made for Calcite 1.0 goes on working in every 1.x.
 - **On Windows** a restart makes every player reconnect, and a server that crashes stays down until you start it again.
 
 ## Run a server
@@ -141,7 +140,7 @@ More from the same machine:
 | Mojang's client joins a new world at render distance 32 (Minecraft 26.4) | It has all 3,725 chunks after 3.2 s |
 | That client flies at 269 blocks a second, 25 times the normal speed | It has 98.4% of the chunks in view on average, and never less than 93.6% |
 | The server's memory with nobody online, with that player standing still, and at most while they fly | 176 MiB, 791 MiB and 1,365 MiB |
-| Lighting terrain, against vanilla's light engine (Minecraft 26.4.1) | 2.4 to 3.7 times as fast, with the same light |
+| Lighting terrain, against vanilla's light engine (Minecraft 26.4.1) | 4.6 times as fast, with the same light |
 
 How long a tick takes hasn't been compared with other servers yet. [The benchmarks page](bench/README.md) has the full results and how to run each one.
 

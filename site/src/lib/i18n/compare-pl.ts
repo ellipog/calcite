@@ -64,7 +64,7 @@ export const COMPARE_PL: CompareDict = {
 			['NeoForge', 'Nie', 'NeoForge', 'Zależy od modów', 'Wersje beta', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Własne i niektóre z Paper', 'Nie', 'Nieukończony', 'Tak', 'Nie', 'GPL-3.0'],
 			['Basalt', 'Lua, Wasm, niektóre wtyczki Bukkit, Spigot i Paper przez Shim', 'Fabric, NeoForge, Forge (mody serwerowe)', 'Nieukończony', 'Tak', 'Nie', 'GPL-3.0'],
-			['Calcite', 'Własne', 'Porty, np. Create', 'Tak', 'Tak', 'Nie', 'MIT'],
+			['Calcite', 'Własne, natywne lub Wasm', 'Porty, np. Create', 'Tak', 'Tak', 'Nie', 'MIT'],
 		],
 	},
 	speed: {
@@ -84,6 +84,10 @@ export const COMPARE_PL: CompareDict = {
 			{
 				q: 'Czy wtyczki z Paper działają na Calcite?',
 				a: 'Jeszcze nie. Pracujemy nad konwerterem wtyczek dla Paper, Spigot i Bukkit, ale jeszcze się nie ukazał. Jeśli Twój serwer potrzebuje ich dzisiaj, wybierz Paper. Calcite ma [własne wtyczki](/plugins), które instalujesz poleceniem `/plugin install`.',
+			},
+			{
+				q: 'Czym wtyczki Calcite różnią się od wtyczek Paper?',
+				a: 'Wtyczki Calcite mogą dodawać własne bloki, przedmioty i moby oraz [zastępować walkę, pojawianie się mobów, łupy i handel z vanilla](/docs/providers), a także teren i AI mobów. Wszystko to jest w API wtyczek, a wtyczka stworzona dla 1.0 działa w każdej wersji 1.x. Wtyczka Paper, której nie wystarcza API Paper, korzysta z wewnętrznego kodu Minecrafta i [według dokumentacji Paper](https://docs.papermc.io/paper/dev/internals/) może przestać działać z nową wersją Minecrafta. Calcite [podmienia wtyczkę na nową wersję w trakcie gry](/docs/reloading). [Dokumentacja Paper](https://docs.papermc.io/paper/reference/commands/) zaleca zamiast tego restart serwera. Paper ma znacznie więcej wtyczek do wyboru.',
 			},
 			{
 				q: 'Czy serwer Minecraft może się zrestartować bez rozłączania graczy?',

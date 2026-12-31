@@ -64,7 +64,7 @@ export const COMPARE_JA: CompareDict = {
 			['NeoForge', '非対応', 'NeoForge', 'MOD による', 'ベータ版', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', '独自のものと、一部の Paper 用', '非対応', '未完成', '対応', '不要', 'GPL-3.0'],
 			['Basalt', 'Lua, Wasm, Shim 経由で一部の Bukkit・Spigot・Paper プラグイン', 'Fabric, NeoForge, Forge (サーバー用 MOD)', '未完成', '対応', '不要', 'GPL-3.0'],
-			['Calcite', '独自', '移植版（Create など）', 'はい', '対応', '不要', 'MIT'],
+			['Calcite', '独自（ネイティブまたは Wasm）', '移植版（Create など）', 'はい', '対応', '不要', 'MIT'],
 		],
 	},
 	speed: {
@@ -80,6 +80,10 @@ export const COMPARE_JA: CompareDict = {
 			{
 				q: 'Calcite で Paper のプラグインは動きますか？',
 				a: 'まだ動きません。Paper、Spigot、Bukkit 用のプラグインを変換するツールを開発中ですが、公開はまだです。今すぐ必要なら Paper を使ってください。Calcite には[独自のプラグイン](/plugins)があり、`/plugin install` でインストールできます。',
+			},
+			{
+				q: 'Calcite のプラグインは Paper のものとどう違いますか？',
+				a: 'Calcite のプラグインは独自のブロック、アイテム、モブを追加でき、地形やモブの AI のほか、[バニラの戦闘、スポーン、戦利品、取引も置き換えられます](/docs/providers)。これらはすべてプラグイン API に含まれ、1.0 向けのプラグインはどの 1.x でも動きます。Paper の API では足りないプラグインは Minecraft の内部コードを使いますが、[Paper のドキュメント](https://docs.papermc.io/paper/dev/internals/)によると、新しい Minecraft のバージョンで動かなくなることがあります。Calcite では[プレイ中にプラグインを新しいバージョンへ入れ替えられます](/docs/reloading)。[Paper のドキュメント](https://docs.papermc.io/paper/reference/commands/)は、代わりにサーバーの再起動を勧めています。プラグインの数は Paper のほうがはるかに多くあります。',
 			},
 			{
 				q: 'プレイヤーを切断せずに Minecraft サーバーを再起動できますか？',
