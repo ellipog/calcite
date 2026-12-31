@@ -132,7 +132,7 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | 変更された項目 | 接続済みプレイヤーへの扱い |
 | --- | --- |
 | `network-compression-threshold` | ログイン時の圧縮しきい値を維持 |
-| `enforce-secure-profile` | ログイン時の設定を維持し、それに従ってチャットを検証 |
+| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | ログイン時の設定を維持し、それに従ってチャットを検証 |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | 影響なし（ログイン済みのため） |
 | `max-players` | 接続中のプレイヤーは切断されない |
 | `white-list`, `enforce-whitelist` | 接続中のプレイヤーは切断されない |

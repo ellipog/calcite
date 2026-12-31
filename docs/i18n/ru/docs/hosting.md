@@ -132,7 +132,7 @@ Calcite — проект с открытым исходным кодом под 
 | Что изменилось | Что происходит с уже подключёнными игроками |
 | --- | --- |
 | `network-compression-threshold` | У каждого сохраняется свой порог сжатия |
-| `enforce-secure-profile` | У каждого сохраняется значение, полученное при входе. Сервер проверяет чат игрока с учётом этого значения |
+| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | У каждого сохраняется значение, полученное при входе. Сервер проверяет чат игрока с учётом этого значения |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ничего. Игроки уже прошли вход |
 | `max-players` | Никого не отключают |
 | `white-list`, `enforce-whitelist` | Никого не отключают |

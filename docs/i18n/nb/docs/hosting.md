@@ -132,7 +132,7 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Hva som er endret | For spillerne som allerede er pålogget |
 | --- | --- |
 | `network-compression-threshold` | Hver tilkobling beholder terskelen den fikk |
-| `enforce-secure-profile` | Hver tilkobling beholder det innloggingen sa, og chatten sjekkes ut fra det |
+| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Hver tilkobling beholder det innloggingen sa, og chatten sjekkes ut fra det |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ingenting: de er forbi innloggingen |
 | `max-players` | Ingen som er pålogget, blir sendt bort |
 | `white-list`, `enforce-whitelist` | Ingen som er pålogget, blir sendt bort |

@@ -132,7 +132,7 @@ Die folgenden Einstellungen gelten ab dem Start des neuen Prozesses ohne Mitteil
 | Änderung | Auswirkung auf bereits verbundene Spieler |
 | --- | --- |
 | `network-compression-threshold` | Jede Verbindung behält ihren Schwellwert. |
-| `enforce-secure-profile` | Die Vorgabe bei der Anmeldung gilt weiterhin für die Chatprüfung. |
+| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Die Vorgabe bei der Anmeldung gilt weiterhin für die Chatprüfung. |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Keine. Die Anmeldung ist abgeschlossen. |
 | `max-players` | Niemand wird getrennt. |
 | `white-list`, `enforce-whitelist` | Niemand wird getrennt. |

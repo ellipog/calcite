@@ -132,7 +132,7 @@ Od chwili uruchomienia nowego procesu bez powiadamiania klientów obowiązują u
 | Co się zmieniło | Wpływ na już połączonych graczy |
 | --- | --- |
 | `network-compression-threshold` | Każdy zachowuje otrzymany próg kompresji |
-| `enforce-secure-profile` | Każdy zachowuje wartość z chwili logowania. Według niej serwer weryfikuje wiadomości gracza na czacie |
+| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Każdy zachowuje wartość z chwili logowania. Według niej serwer weryfikuje wiadomości gracza na czacie |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Bez zmian, bo gracze są już zalogowani |
 | `max-players` | Serwer nie rozłącza żadnego gracza |
 | `white-list`, `enforce-whitelist` | Serwer nie rozłącza żadnego gracza |
