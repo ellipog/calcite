@@ -448,7 +448,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_drop"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | いいえ | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | はい | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | はい | `player`, `entity`, `item` |
+| `"arrow_pickup"` | はい | `player`, `entity`, `item`* |
 | `"orb_pickup"` | はい | `player`, `entity` |
 | `"block_break_check"` | はい | `player`, `record` |
 | `"block_break_committed"` | いいえ | `player`, `record` |

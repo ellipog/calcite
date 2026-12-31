@@ -3036,7 +3036,7 @@ Un jugador está a punto de recoger una flecha o un tridente. Cancelar lo deja d
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La flecha o el tridente. |
-| `item` | `item` | no | Lo que recibe. |
+| `item` | `item` | sí | Lo que recibe. |
 
 ## player_exhaustion
 

@@ -3036,7 +3036,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 箭或三叉戟。 |
-| `item` | `item` | 否 | 玩家得到的物品。 |
+| `item` | `item` | 是 | 玩家得到的物品。 |
 
 ## player_exhaustion
 

@@ -448,7 +448,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"item_drop"` | Ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | Nein | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | Ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | Ja | `player`, `entity`, `item` |
+| `"arrow_pickup"` | Ja | `player`, `entity`, `item`* |
 | `"orb_pickup"` | Ja | `player`, `entity` |
 | `"block_break_check"` | Ja | `player`, `record` |
 | `"block_break_committed"` | Nein | `player`, `record` |

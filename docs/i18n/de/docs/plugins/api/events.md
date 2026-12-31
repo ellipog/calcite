@@ -3036,7 +3036,7 @@ Ein Spieler hebt gleich einen Pfeil oder einen Dreizack auf. Bei einem Abbruch b
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Der Pfeil oder Dreizack. |
-| `item` | `item` | nein | Was der Spieler erhält. |
+| `item` | `item` | ja | Was der Spieler erhält. |
 
 ## player_exhaustion
 

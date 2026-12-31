@@ -448,7 +448,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"item_drop"` | Tak | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | Nie | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | Tak | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | Tak | `player`, `entity`, `item` |
+| `"arrow_pickup"` | Tak | `player`, `entity`, `item`* |
 | `"orb_pickup"` | Tak | `player`, `entity` |
 | `"block_break_check"` | Tak | `player`, `record` |
 | `"block_break_committed"` | Nie | `player`, `record` |

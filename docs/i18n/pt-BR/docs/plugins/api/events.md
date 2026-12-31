@@ -3036,7 +3036,7 @@ Um jogador está prestes a pegar uma flecha ou um tridente. Cancelar o deixa ond
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A flecha ou o tridente. |
-| `item` | `item` | não | O que ele recebe. |
+| `item` | `item` | sim | O que ele recebe. |
 
 ## player_exhaustion
 

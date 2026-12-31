@@ -448,7 +448,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | não | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | sim | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | sim | `player`, `entity`, `item` |
+| `"arrow_pickup"` | sim | `player`, `entity`, `item`* |
 | `"orb_pickup"` | sim | `player`, `entity` |
 | `"block_break_check"` | sim | `player`, `record` |
 | `"block_break_committed"` | não | `player`, `record` |

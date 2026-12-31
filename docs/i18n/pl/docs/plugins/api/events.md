@@ -3036,7 +3036,7 @@ Gracz ma podnieść strzałę lub trójząb. Po anulowaniu pozostają na swoim m
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Strzała lub trójząb. |
-| `item` | `item` | nie | Co otrzymuje gracz. |
+| `item` | `item` | tak | Co otrzymuje gracz. |
 
 ## player_exhaustion
 

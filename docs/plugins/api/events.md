@@ -3036,7 +3036,7 @@ A player is about to pick up an arrow or a trident. Cancelling leaves it where i
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The arrow or trident. |
-| `item` | `item` | no | What they get. |
+| `item` | `item` | yes | What they get. |
 
 ## player_exhaustion
 

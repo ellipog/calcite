@@ -448,7 +448,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"item_drop"` | sí | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | no | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | sí | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | sí | `player`, `entity`, `item` |
+| `"arrow_pickup"` | sí | `player`, `entity`, `item`* |
 | `"orb_pickup"` | sí | `player`, `entity` |
 | `"block_break_check"` | sí | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |

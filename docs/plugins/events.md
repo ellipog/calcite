@@ -448,7 +448,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"item_drop"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | no | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | yes | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | yes | `player`, `entity`, `item` |
+| `"arrow_pickup"` | yes | `player`, `entity`, `item`* |
 | `"orb_pickup"` | yes | `player`, `entity` |
 | `"block_break_check"` | yes | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |

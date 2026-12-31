@@ -3036,7 +3036,7 @@ En spelare ska just plocka upp en pil eller en treudd. Att avbryta låter den li
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Pilen eller treudden. |
-| `item` | `item` | nej | Vad de får. |
+| `item` | `item` | ja | Vad de får. |
 
 ## player_exhaustion
 

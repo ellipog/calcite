@@ -3036,7 +3036,7 @@ En spiller skal til å plukke opp en pil eller en trefork. Avbryter du, blir den
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Pilen eller treforken. |
-| `item` | `item` | nei | Det de får. |
+| `item` | `item` | ja | Det de får. |
 
 ## player_exhaustion
 

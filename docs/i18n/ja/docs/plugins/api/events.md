@@ -3036,7 +3036,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 矢またはトライデント。 |
-| `item` | `item` | いいえ | 手に入るもの。 |
+| `item` | `item` | はい | 手に入るもの。 |
 
 ## player_exhaustion
 

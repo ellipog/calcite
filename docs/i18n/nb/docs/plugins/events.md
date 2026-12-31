@@ -448,7 +448,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | nei | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
 | `"item_pickup"` | ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
-| `"arrow_pickup"` | ja | `player`, `entity`, `item` |
+| `"arrow_pickup"` | ja | `player`, `entity`, `item`* |
 | `"orb_pickup"` | ja | `player`, `entity` |
 | `"block_break_check"` | ja | `player`, `record` |
 | `"block_break_committed"` | nei | `player`, `record` |
