@@ -10,7 +10,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.loader.{Notice, made_manifest}
 import plugin.manifest.{Manifest, id_problem}
 import server.agent_kit.{KIT_FOLDERS, KIT_SDK, kit_folder}
-import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import server.agent_mcp.{AgentAnswer, AgentCall, from_player, with_field}
 import server.agents.{AgentLevel}
 import std.bytes.{hex}
 import std.env.{os, variable}
@@ -50,7 +50,7 @@ const NOTED_MAX: usize = 256
 
 /// The tools here.
 pub fn is_plugin_call(tool: String) -> bool {
-    return tool == "create_plugin" or tool == "plugin_files" or tool == "read_plugin_file" or tool == "write_plugin_file" or tool == "delete_plugin_file" or tool == "search_plugin_docs" or tool == "read_plugin_docs" or tool == "build_plugin" or tool == "build_result" or tool == "load_plugin" or tool == "remove_plugin"
+    return tool == "create_plugin" or tool == "plugin_files" or tool == "read_plugin_file" or tool == "write_plugin_file" or tool == "edit_plugin_file" or tool == "delete_plugin_file" or tool == "search_plugin_docs" or tool == "read_plugin_docs" or tool == "build_plugin" or tool == "build_result" or tool == "load_plugin" or tool == "remove_plugin"
 }
 
 /// What the server's thread tells the agent where it can't do its part of `tool`, as `why` says.
@@ -73,6 +73,8 @@ pub struct Built {
     pub plugin: String
     pub ms: u64
     pub bytes: usize = 0
+    /// The module's SHA-256.
+    pub sha256: String = String()
     /// The compiler's errors, and why there's no module where they don't say.
     pub errors: List<Json> = []
     pub more: usize = 0
@@ -127,19 +129,22 @@ impl PluginDesk {
         return match call.tool {
             "plugin_files" => PluginStep.Answer(AgentAnswer.Data(files_json(id, try files_of(folder)))),
             "read_plugin_file" => {
-                let path = try place(folder.copy(), try text_in(asked, "path"))
-                let text = match read_text(path) {
-                    ok(some(t)) => t,
-                    ok(none) => fail String("The file isn't UTF-8"),
-                    err(e) => fail "The file can't be read: {e}",
-                }
-                PluginStep.Answer(AgentAnswer.Data(try lines_json(text, asked)))
+                let text = try text_of(folder, try text_in(asked, "path"))
+                PluginStep.Answer(AgentAnswer.Data(with_field(try lines_json(text, asked), "ends_with_line_break", Json.Bool(text.ends_with("\n")))))
             },
             "write_plugin_file" => {
                 let name = try text_in(asked, "path")
                 let text = try text_in(asked, "text")
                 try write_file(folder, name.copy(), text)
                 PluginStep.Answer(AgentAnswer.Data(parse(#"{"written":#{Json.Str(name)},"bytes":#{text.len()}}"#)!))
+            },
+            "edit_plugin_file" => {
+                let name = try text_in(asked, "path")
+                let old = try text_in(asked, "old")
+                let new = try text_in(asked, "new")
+                let (text, line) = try with_edit(try text_of(folder.copy(), name.copy()), old, new)
+                try write_file(folder, name.copy(), text)
+                PluginStep.Answer(AgentAnswer.Data(parse(#"{"edited":#{Json.Str(name)},"line":#{line},"bytes":#{text.len()}}"#)!))
             },
             "delete_plugin_file" => {
                 let name = try text_in(asked, "path")
@@ -251,7 +256,7 @@ impl PluginDesk {
         }
         if not self.last.contains(id.copy()) { fail "{id} hasn't been built since the server started. build_plugin builds it" }
         let b = self.last[id.copy()].copy()
-        if b.worked() { return parse(#"{"plugin":"#{id}","state":"built","ms":#{b.ms},"bytes":#{b.bytes}}"#)! }
+        if b.worked() { return parse(#"{"plugin":"#{id}","state":"built","ms":#{b.ms},"bytes":#{b.bytes},"sha256":"#{b.sha256}"}"#)! }
         let why = if let w = b.why.copy() { Json.Str(w) } else { Json.Null }
         return parse(#"{"plugin":"#{id}","state":"failed","ms":#{b.ms},"errors":#{Json.Array(b.errors.copy())},"more_errors":#{b.more},"why":#{why}}"#)!
     }
@@ -319,6 +324,26 @@ impl PluginDesk {
 fn text_in(asked: Json, name: str) -> String ! String {
     let text = (asked.get(String(name)) ?? Json.Null).as_str() else fail "{name} has to be text"
     return text
+}
+
+fn text_of(folder: String, name: String) -> String ! String {
+    return match read_text(try place(folder, name)) {
+        ok(some(t)) => t,
+        ok(none) => fail String("The file isn't UTF-8"),
+        err(e) => fail "The file can't be read: {e}",
+    }
+}
+
+// `text` with `new` in the place of `old`, which has to be there once, and the line it starts on.
+fn with_edit(text: String, old: String, new: String) -> (String, usize) ! String {
+    if old.is_empty() { fail String("old is empty. It has to be the text to replace") }
+    if text.contains("\r\n") and old.contains("\n") and not old.contains("\r\n") { fail String("The file's lines end with \\r\\n, and old's with \\n. Write old with \\r\\n, or write the whole file anew") }
+    let at = text.find(old) else fail String("old isn't in the file. It has to be exactly what's there, with its spaces and line breaks")
+    // One that starts inside the first counts too.
+    var next = at + 1
+    while next < text.len() and text.byte_at(next) & 0xC0 == 0x80 { next += 1 }
+    if text[next..].contains(old) { fail String("old is in the file more than once. Take in more of what's around it") }
+    return ("{text[..at]}{new}{text[at + old.len()..]}", text[..at].split("\n").len())
 }
 
 fn write_file(folder: String, name: String, text: String) ! String {
@@ -449,12 +474,14 @@ fn lines_json(text: String, asked: Json) -> Json ! String {
     return parse(#"{"from_line":#{from},"lines":#{shown.len()},"lines_in_file":#{all.len()},"text":#{Json.Str(shown.join("\n"))}}"#)!
 }
 
-// The kit's texts, by their paths, the docs first.
+// The kit's texts, by their paths, the docs first. Without the API's translations, in which each line
+// of it would be found again.
 fn doc_paths(kit: String) -> List<String> ! String {
     var out: List<String> = []
     for i in 0..KIT_FOLDERS.len() {
         let folder = KIT_FOLDERS[KIT_FOLDERS.len() - 1 - i]
         for (path, _) in try files_of(join(kit.copy(), folder)) {
+            if folder == "plugins/api" and path.starts_with("v1/reference/") { continue }
             if path.ends_with(".md") or path.ends_with(".calx") or path.ends_with(".toml") { out.push("{folder}/{path}") }
         }
     }
@@ -641,7 +668,7 @@ impl Making {
         if let err(e) = make_dir_all(to.copy()) { fail "{to}: {e}" }
         if let err(e) = replace(join(to.copy(), "{self.id}.toml"), manifest.to_bytes()) { fail "{to}: {e}" }
         if let err(e) = replace(join(to.copy(), "{self.id}.wasm"), made) { fail "{to}: {e}" }
-        return Built { plugin: self.id.copy(), ms: 0, bytes: made.len() }
+        return Built { plugin: self.id.copy(), ms: 0, bytes: made.len(), sha256: hex(sha256(made)) }
     }
 }
 
@@ -769,14 +796,15 @@ impl PluginNotes {
         _ = self.by.remove(plugin.copy())
     }
 
-    /// What was said of `plugin`, which runs or doesn't.
-    pub fn answer(self, plugin: String, state: str) -> AgentAnswer {
+    /// What was said of `plugin`, which runs or doesn't, from the file with the SHA-256 `hash`, or empty.
+    pub fn answer(self, plugin: String, state: str, hash: String) -> AgentAnswer {
         var rows: List<Json> = []
         if let kept = self.by.find(plugin.copy()) {
             // What a plugin logs may be a player's words.
             for n in kept { rows.push(parse(#"{"tick":#{n.tick},"level":"#{n.level}","text":#{from_player(n.text)}}"#)!) }
         }
-        return AgentAnswer.Data(parse(#"{"plugin":#{Json.Str(plugin.copy())},"state":"#{state}","log":#{Json.Array(rows)}}"#)!)
+        let file = if hash.is_empty() { String() } else { #""sha256":"#{hash}","# }
+        return AgentAnswer.Data(parse(#"{"plugin":#{Json.Str(plugin.copy())},"state":"#{state}",#{file}"log":#{Json.Array(rows)}}"#)!)
     }
 }
 
@@ -834,8 +862,12 @@ fn files_stay_in_the_plugins_folder() {
     assert(told(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"sub/more.calx","text":"// a"}"#).contains("written"))
     assert(told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"sub/more.calx"}"#).contains("// a"))
     for bad in ["../x.txt", "/etc/x.txt", "sub/../../x.txt", "C:/x.txt", "sub\\\\x.txt", ".x.txt", "x.txt.", "nul.txt", "com1.txt", "a//x.txt", "", "x", "x.wasm", "calx.toml", "sub/Calx.toml", "a/b/c/d/e.txt", "sub", "mine.calx/x.txt", "-lx.calx", "sub/-x.calx"] {
-        for tool in ["write_plugin_file", "read_plugin_file", "delete_plugin_file"] {
-            let text = if tool == "write_plugin_file" { #","text":"a""# } else { "" }
+        for tool in ["write_plugin_file", "read_plugin_file", "edit_plugin_file", "delete_plugin_file"] {
+            let text = match tool {
+                "write_plugin_file" => #","text":"a""#,
+                "edit_plugin_file" => #","old":"a","new":"b""#,
+                _ => "",
+            }
             let got = told(mut desk, tool, #"{"plugin":"mine","path":"#{bad}"#{text}}"#)
             assert(got.starts_with("failed"), "{tool} took {bad}: {got}")
         }
@@ -859,6 +891,34 @@ fn files_stay_in_the_plugins_folder() {
             assert(got.contains("is a link"), "{path}: {got}")
         }
     }
+    remove_dir_all(dir)!
+}
+
+@test
+fn an_edit_replaces_the_one_place() {
+    let dir = temp_dir()!
+    var desk = PluginDesk.new(dir, "calx")
+    _ = told(mut desk, "create_plugin", #"{"plugin":"mine"}"#)
+    _ = told(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"a.txt","text":"one\ntwo æææ\nsix"}"#)
+    let edit = |old: str, new: str| #"{"plugin":"mine","path":"a.txt","old":"#{old}","new":"#{new}"}"#
+    assert(told(mut desk, "edit_plugin_file", edit("two æææ\\ns", "2\\nS")).contains(#""line":2"#))
+    let now = told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"a.txt"}"#)
+    assert(now.contains(#""text":"one\n2\nSix""#) and now.contains(#""ends_with_line_break":false"#), now)
+    assert(told(mut desk, "edit_plugin_file", edit("Six", "ææææ\\n")).contains("edited"))
+    for (old, why) in [("", "is empty"), ("three", "isn't in the file"), ("æ", "more than once"), ("æææ", "more than once"), ("\\n", "more than once")] {
+        let got = told(mut desk, "edit_plugin_file", edit(old, "x"))
+        assert(got.starts_with("failed") and got.contains(why), "{old}: {got}")
+    }
+    let after = told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"a.txt"}"#)
+    assert(after.contains(#""text":"one\n2\nææææ""#) and after.contains(#""ends_with_line_break":true"#), after)
+    _ = told(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"b.txt","text":"one\r\ntwo\r\n"}"#)
+    assert(told(mut desk, "edit_plugin_file", #"{"plugin":"mine","path":"b.txt","old":"one\ntwo","new":"x"}"#).contains("end with"))
+    assert(told(mut desk, "edit_plugin_file", #"{"plugin":"mine","path":"b.txt","old":"one\r\ntwo","new":"x"}"#).contains(#""bytes":3"#))
+    // What's left out is gone, and the most a file may have is the same as when it's written.
+    assert(told(mut desk, "edit_plugin_file", edit("one\\n", "")).contains(#""bytes":11"#))
+    let much = told(mut desk, "edit_plugin_file", #"{"plugin":"mine","path":"a.txt","old":"2","new":"#{"x".repeat(FILE_MAX)}"}"#)
+    assert(much.contains("at most"), cut(much, 200))
+    assert(told(mut desk, "edit_plugin_file", #"{"plugin":"mine","path":"none.txt","old":"a","new":"b"}"#).contains("can't be read"))
     remove_dir_all(dir)!
 }
 

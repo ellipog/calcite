@@ -24,7 +24,7 @@ import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.agent_body.{Body, Going, Walked}
 import server.agent_hands.{Deed, FACES, Hands, SHIFT}
-import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import server.agent_mcp.{AgentAnswer, AgentCall, from_player, with_field}
 import server.agent_view.{Items, Kit, View, read_motion}
 import server.agents.{AgentLevel}
 import server.chat.{is_illegal}
@@ -226,6 +226,8 @@ struct Client {
     food: i32 = 20
     heard: List<Heard> = []
     missed: usize = 0
+    // What the server said as it died, till its agent has been told.
+    died: String? = none
     joining: Waiting? = none
     // When its agent last called a tool of its player.
     called: u64
@@ -431,7 +433,11 @@ impl Client {
             },
             "player_combat_kill" => {
                 let k = try ClientboundPlayerCombatKill.read(mut r)
-                if k.player_id == self.id { self.hears("message", none, k.message.short_string(lang, LINE_MAX)) }
+                if k.player_id == self.id {
+                    let said = k.message.short_string(lang, LINE_MAX)
+                    self.hears("message", none, said)
+                    self.died = some(cut(said))
+                }
             },
             "start_configuration" => {
                 self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
@@ -773,8 +779,19 @@ impl Client {
         return AgentAnswer.Data(parse(#"{"sent":true}"#)!)
     }
 
-    // What it heard since its agent last asked.
+    // `a`, which also says that it died where its agent hasn't been told.
+    fn tells(mut self, a: AgentAnswer) -> AgentAnswer {
+        let AgentAnswer.Data(d) = a else return a.copy()
+        let said = self.died.take() else return a.copy()
+        return AgentAnswer.Data(with_field(d, "died", from_player(said)))
+    }
+
+    // What it heard since its agent last asked, its death too.
     fn listen(mut self) -> AgentAnswer {
+        if let said = self.died.copy() {
+            // Where there was too much since, only `tells` says it.
+            if self.heard.any(|h| h.text == said) { self.died = none }
+        }
         var rows: List<Json> = []
         for h in self.heard {
             let by = if let who = h.by { #","by":#{from_player(who)}"# } else { String() }
@@ -962,8 +979,9 @@ impl Playing {
         let net = self.net
         match isolate_owned(Turn { client: client, net: net, kit: kit.copy(), lang: self.lang.copy(), now: now, call: call.copy() }, what) {
             ok(t) => {
-                if let (number, a) = t.answer { self.answer(number, a.copy()) }
-                self.clients.insert(at, t.client)
+                var back = t.client
+                if let (number, a) = t.answer { self.answer(number, back.tells(a)) }
+                self.clients.insert(at, back)
                 return true
             },
             err(p) => {
@@ -1022,8 +1040,8 @@ impl Playing {
             if let (number, a) = self.clients[at].stops(String("Your player left the game"), self.lang.value) { self.answer(number, a.copy()) }
             if let w = self.clients[at].joining { self.answer(w.number, AgentAnswer.Failed(String("Your player left the game"))) }
             self.net.close(self.clients[at].conn)
-            _ = self.clients.remove(at)
-            return some(AgentAnswer.Data(parse(#"{"left":true}"#)!))
+            var c = self.clients.remove(at)
+            return some(c.tells(AgentAnswer.Data(parse(#"{"left":true}"#)!)))
         }
         if not self.clients[at].loaded { return some(AgentAnswer.Failed(String("The world is still loading for your player. Try again in a moment"))) }
         // A block that's half dug is gone on with.
@@ -1120,7 +1138,8 @@ impl Playing {
                 // What a player gave as the reason can be in it, as a ban's.
                 self.answer(w.number, AgentAnswer.Data(parse(#"{"joined":false,"why":#{from_player(why)}}"#)!))
             } else {
-                self.gone.insert(c.agent.copy(), why)
+                // One can be sent away for dying.
+                self.gone.insert(c.agent.copy(), if let said = c.died { "{said}. {why}" } else { why })
             }
         }
     }
@@ -1130,6 +1149,11 @@ fn breaks(t: own Turn) -> Turned {
     let none_of_it: List<i32> = []
     println("{none_of_it[t.client.missed]}")
     return Turned { client: t.client }
+}
+
+fn heard_by(c: mut Client) -> AgentAnswer {
+    let heard = c.listen()
+    return c.tells(heard)
 }
 
 /// Checks that a client that panics takes no other along, and that each call has one answer. It's for a test
@@ -1168,10 +1192,32 @@ pub fn check_a_panic() {
     p.open = [7]
     assert(p.turn(1, kit, 0, some(call), does))
     let FromPlayers.Answered(_, AgentAnswer.Data(_)) = got.next()! else panic("the next client didn't answer")
+    // One that died is told of it once, with the next answer that isn't a failure, or by `listen`.
+    let speaks = |said: str| AgentCall { agent: "eve", digest: "", level: AgentLevel.Play, tool: "say", arguments: parse(#"{"text":"#{said}"}"#)!, number: 9 }
+    p.clients[1].died = some(String("AI-eve fell"))
+    for (said, want) in [("", "nothing to say"), ("hi", #"{"sent":true,"died":{"from_player":"AI-eve fell"}}"#), ("hi", #"{"sent":true}"#)] {
+        p.open = [9]
+        assert(p.turn(1, kit, 0, some(speaks(said)), does))
+        let FromPlayers.Answered(_, a) = got.next()! else panic("no answer to {said}")
+        let text = match a {
+            AgentAnswer.Data(d) => "{d}",
+            AgentAnswer.Failed(w) => w.copy(),
+            _ => panic("a picture"),
+        }
+        assert(text.contains(want) and (want == "nothing to say" or text == want), text)
+    }
+    p.clients[1].died = some(String("AI-eve fell"))
+    let AgentAnswer.Data(told) = heard_by(mut p.clients[1]) else panic("listen failed")
+    assert(told.get(String("died")) == some(from_player(String("AI-eve fell"))), "what it no longer has in what it heard isn't told: {told}")
+    p.clients[1].hears("message", none, String("AI-eve fell"))
+    p.clients[1].died = some(String("AI-eve fell"))
+    let AgentAnswer.Data(once) = heard_by(mut p.clients[1]) else panic("listen failed")
+    assert(once.get(String("died")) == none and p.clients[1].died == none, "{once}")
+    p.clients[1].died = some(String("AI-eve fell"))
     // One that came later goes, and then one that's awaited, and those before them stay.
     p.clients[1].ended = some(String("kicked"))
     p.clear()
-    assert(p.clients.len() == 1 and p.clients[0].agent == "ann" and p.gone["eve"] == "kicked")
+    assert(p.clients.len() == 1 and p.clients[0].agent == "ann" and p.gone["eve"] == "AI-eve fell. kicked")
     for (number, until) in [(20u64, 100u64), (21, 50)] {
         p.open.push(number)
         p.expected.push((List<u8>(), AgentCall { agent: "a{number}", digest: "", level: AgentLevel.Play, tool: "join_game", arguments: Json.Null, number: number }, until))
