@@ -1,0 +1,405 @@
+/// What a converted plugin finds as a player throws something out of a window, closes one with a stack on the cursor, is kicked in the event, or has a
+/// plugin throw for them, against what Paper 26.4.1 was recorded to do (round 192, D3134). What's thrown has left the slot or the cursor by then.
+/// Refused, it goes in as if it were given anew. Without room for it Paper loses it, and here it stays where it was thrown from, or falls. However it
+/// goes, there's as much stone after it as before. Beside a plugin of Calcite's own that hears of throws a click waits for everybody, and it's settled as
+/// the click begins, whatever becomes of that plugin in it. Beside one, `plugin_java_throws` has the hand.
+module test.plugin_java_thrown_out
+
+import protocol.play.{ServerboundContainerClick, ServerboundContainerClose, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
+import world.menu.{OUTSIDE, PICKUP, THROW}
+import world.pos.{BlockPos}
+
+const OUT: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+command carries
+  Bukkit.getPlayerExact("Ann").setItemOnCursor(new ItemStack(Material.STONE, Integer.parseInt(Arrays.asList(args).get(0) as String)))
+command counts
+  int n = 0
+  Player ann = Bukkit.getPlayerExact("Ann")
+  List all = new ArrayList()
+  all.addAll(Arrays.asList((ann.getInventory() as PlayerInventory).getContents()))
+  all.addAll(Arrays.asList((Bukkit.getWorld("world").getBlockAt(2, -60, 0).getState() as Chest).getBlockInventory().getContents()))
+  all.add(ann.getItemOnCursor())
+  for Item i : Bukkit.getWorld("world").getEntitiesByClass(Item.class)
+    all.add(i.getItemStack())
+  end
+  for ItemStack s : all
+    if Objects.nonNull(s)
+      if s.getType().toString().equals("STONE")
+        n = Math.addExact(n, s.getAmount())
+      end
+    end
+  end
+  log "counts", n
+command drops
+  String how = Arrays.asList(args).get(0) as String
+  Player ann = Bukkit.getPlayerExact("Ann")
+  if how.equals("all")
+    log "gives", ann.dropItem(true)
+  end
+  if how.equals("one")
+    log "gives", ann.dropItem(false)
+  end
+  if how.equals("slot")
+    log "gives", Objects.nonNull(ann.dropItem(0, 5))
+  end
+  if how.equals("equip")
+    log "gives", Objects.nonNull(ann.dropItem(EquipmentSlot.HAND, 5))
+  end
+  if how.equals("stack")
+    log "gives", Objects.nonNull(ann.dropItem(new ItemStack(Material.STONE, 5)))
+  end
+on PlayerDropItemEvent LOWEST
+  PlayerInventory has = e.getPlayer().getInventory() as PlayerInventory
+  log "throws", e.getItemDrop().getItemStack().getAmount(), "hand", has.getItemInMainHand().getAmount(), "cursor", e.getPlayer().getItemOnCursor().getAmount(), "slot", has.all(Material.STONE).size(), "chest", (Bukkit.getWorld("world").getBlockAt(2, -60, 0).getState() as Chest).getBlockInventory().all(Material.STONE).size()
+on PlayerDropItemEvent
+  if way.contains("fill")
+    (Bukkit.getWorld("world").getBlockAt(2, -60, 0).getState() as Chest).getBlockInventory().setItem(3, new ItemStack(Material.DIAMOND, 5))
+  end
+  if way.contains("cancel")
+    e.setCancelled(true)
+  end
+  if way.contains("kick")
+    e.getPlayer().kickPlayer("Bye")
+  end
+on ItemSpawnEvent MONITOR
+  log "spawns", e.getEntity().getItemStack().getAmount(), e.getEntity().getItemStack().getType()
+on InventoryCloseEvent
+  log "closes", e.getPlayer().getItemOnCursor().getAmount()
+"#
+
+// One of Calcite's own that hears of throws. It fails at one of seven.
+const OWN: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "ours", api: "1.900")
+pub struct Own {
+    heard: Heard
+}
+
+@on("item_drop")
+pub fn heard(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(m) = e.fields["item"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "hears {m["count"]}")
+    if "{m["count"]}" == "7" { panic("seven of them") }
+}
+"##
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+/// A throw out of a window: whether a chest is open, the slot of the window, and the click. Of 16 stone in slot 20, in the chest's slot 3 or on the
+/// cursor, `n` go.
+struct Case {
+    name: str
+    chest: bool
+    slot: i32
+    button: i32
+    from: str
+    n: i32
+}
+
+fn cases() -> List<Case> {
+    return [
+        Case { name: "own window, slot 20, Q", chest: false, slot: 20, button: 0, from: "slot", n: 1 },
+        Case { name: "own window, slot 20, Ctrl+Q", chest: false, slot: 20, button: 1, from: "slot", n: 16 },
+        Case { name: "chest open, own slot 20, Q", chest: true, slot: 38, button: 0, from: "slot", n: 1 },
+        Case { name: "chest open, own slot 20, Ctrl+Q", chest: true, slot: 38, button: 1, from: "slot", n: 16 },
+        Case { name: "chest open, chest slot 3, Q", chest: true, slot: 3, button: 0, from: "chest", n: 1 },
+        Case { name: "chest open, chest slot 3, Ctrl+Q", chest: true, slot: 3, button: 1, from: "chest", n: 16 },
+        Case { name: "own window, outside left", chest: false, slot: OUTSIDE, button: 0, from: "cursor", n: 16 },
+        Case { name: "chest open, outside left", chest: true, slot: OUTSIDE, button: 0, from: "cursor", n: 16 },
+        Case { name: "own window, outside right", chest: false, slot: OUTSIDE, button: 1, from: "cursor", n: 1 },
+        Case { name: "chest open, outside right", chest: true, slot: OUTSIDE, button: 1, from: "cursor", n: 1 },
+    ]
+}
+
+impl Scene {
+    fn comes(mut self) {
+        self.ann = self.s.join("Ann")
+        self.s.rig.accept_pending(self.ann)
+        for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5 180 0"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+    }
+
+    // Ann with a stick in her hand, or a full inventory of dirt, and an empty chest.
+    fn begins(mut self, way: str, full: bool) {
+        for l in ["does looks", "kill @e[type=item]", "clear Ann", "setblock 2 -60 0 air", "setblock 2 -60 0 chest"] { self.s.rig.console(l) }
+        if full {
+            for n in 0..9 { self.s.rig.console("item replace entity Ann hotbar.{n} with dirt 64") }
+            for n in 0..27 { self.s.rig.console("item replace entity Ann inventory.{n} with dirt 64") }
+        } else { self.s.rig.console("item replace entity Ann weapon.mainhand with stick") }
+        self.s.rig.console("does {way}")
+        self.s.rig.tick_n(2)
+        _ = self.s.sent(self.ann)
+    }
+
+    // The ID of the window she has open: her own, or the chest's once she's clicked it.
+    fn opens(mut self, chest: bool) -> i32 {
+        if not chest { return 0 }
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.9f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+        let opened = self.s.sent(self.ann).find(|p| p.0 == "open_screen") else panic("the chest didn't open")
+        return i32(opened.1[0])
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[out] ")).map(|l| l.trim_prefix("[out] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    // How much stone there is: with Ann, on the cursor, in the chest and on the ground.
+    fn count(mut self) -> i32 {
+        _ = self.heard()
+        self.s.rig.console("counts")
+        self.s.rig.tick_n(1)
+        let said = self.heard().find(|l| l.starts_with("counts ")) else panic("nothing's counted")
+        return i32.parse(said.trim_prefix("counts ")) ?? panic(said)
+    }
+
+    // That there's as much as before, and `more` that a plugin made.
+    fn sums(mut self, what: String, before: i32, more: i32 = 0) {
+        let now = self.count()
+        self.s.want(before > 0 and now == before + more, "{what}: there were {before} stone, and now {now}")
+    }
+
+    fn is_so(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // That there are `n` of stone in the place, or that nothing of it's there.
+    fn has(mut self, what: String, place: str, n: i32) {
+        let at = match place {
+            "slot" => "entity Ann inventory.11",
+            "chest" => "block 2 -60 0 container.3",
+            "cursor" => "entity Ann player.cursor",
+            "beside" => "entity Ann hotbar.1",
+            "first" => "entity Ann hotbar.0",
+            _ => panic(place),
+        }
+        self.is_so(what, if n == 0 { "unless items {at} stone" } else { "if items {at} stone[count={n}]" })
+    }
+
+    fn lies(mut self, what: String, n: i32) {
+        if n == 0 {
+            self.is_so(what, String("unless entity @e[type=item]"))
+            return
+        }
+        self.is_so(what, "if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:stone\",count:{n}\}\}]")
+    }
+
+    fn plays(mut self, c: Case, way: str, full: bool) {
+        let what = "{if full { "full, " } else { "" }}{c.name}, it {way}"
+        self.begins(way, full)
+        match c.from {
+            "slot" => self.s.rig.console("item replace entity Ann inventory.11 with stone 16"),
+            "chest" => self.s.rig.console("item replace block 2 -60 0 container.3 with stone 16"),
+            _ => {},
+        }
+        let window = self.opens(c.chest)
+        if c.from == "cursor" { self.s.rig.console("carries 16") }
+        self.s.rig.tick_n(2)
+        let before = self.count()
+        let click = ServerboundContainerClick { container_id: window, state_id: 0, slot: i16.wrap(c.slot), button: i8.wrap(c.button), input: if c.slot == OUTSIDE { PICKUP } else { THROW }, rest: [0, 0] }
+        self.s.rig.send(self.ann, packet(click, State.Play))
+        self.s.rig.tick_n(2)
+        let left = 16 - c.n
+        let (hand, there) = (if full { 64 } else { 1 }, if left > 0 { 1 } else { 0 })
+        let refused = way == "cancels"
+        var want: List<String> = ["throws {c.n} hand {hand} cursor {if c.from == "cursor" { left } else { 0 }} slot {if c.from == "slot" { there } else { 0 }} chest {if c.from == "chest" { there } else { 0 }}"]
+        if not refused { want.push("spawns {c.n} STONE") }
+        let heard = self.heard()
+        self.s.want(heard == want, "{what}: {heard}, not {want}")
+        self.lies(what.copy(), if refused { 0 } else { c.n })
+        // One of 16 goes back to the 15 in the inventory, and else it's in the first free slot. Without room it's where it was.
+        let is_back = refused and (full or (c.from == "slot" and c.n == 1))
+        self.has(what.copy(), c.from, if is_back { 16 } else { left })
+        if not full { self.has(what.copy(), "beside", if refused and not is_back { c.n } else { 0 }) }
+        self.sums(what, before)
+        self.s.rig.send(self.ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // A window closed with 16 stone on the cursor. With room nobody hears of a throw.
+    fn closes(mut self, chest: bool, way: str, full: bool) {
+        let what = "closing {if chest { "the chest" } else { "the own window" }}, {if full { "full, " } else { "" }}it {way}"
+        self.begins(way, full)
+        let window = self.opens(chest)
+        self.s.rig.console("carries 16")
+        self.s.rig.tick_n(2)
+        let before = self.count()
+        self.s.rig.send(self.ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        self.s.rig.tick_n(2)
+        var want: List<String> = ["closes 16"]
+        if full {
+            want.push("throws 16 hand 64 cursor 0 slot 0 chest 0")
+            // What finds no room is never lost here, so it falls all the same.
+            want.push("spawns 16 STONE")
+        }
+        let heard = self.heard()
+        self.s.want(heard == want, "{what}: {heard}, not {want}")
+        self.lies(what.copy(), if full { 16 } else { 0 })
+        if not full { self.has(what.copy(), "beside", 16) }
+        self.sums(what, before)
+    }
+
+    // All of the chest's slot is thrown out of it, and refused with a full inventory, while something else is put in that slot. That stays there.
+    fn filled(mut self) {
+        let what = String("the slot is filled meanwhile")
+        self.begins("fills,cancels", true)
+        self.s.rig.console("item replace block 2 -60 0 container.3 with stone 16")
+        let window = self.opens(true)
+        let before = self.count()
+        self.s.rig.send(self.ann, packet(ServerboundContainerClick { container_id: window, state_id: 0, slot: 3, button: 1, input: THROW, rest: [0, 0] }, State.Play))
+        self.s.rig.tick_n(2)
+        self.is_so(what.copy(), String("if items block 2 -60 0 container.3 diamond[count=5]"))
+        self.lies(what.copy(), 16)
+        self.sums(what, before)
+        self.s.rig.send(self.ann, packet(ServerboundContainerClose { container_id: window }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // A click outside her own window with `n` on the cursor, beside one of Calcite's own. The plugin for Paper finds `cursor` there.
+    fn beside(mut self, what: str, n: i32, cursor: i32, hears: bool) {
+        self.begins("looks", false)
+        self.s.rig.console("carries {n}")
+        self.s.rig.tick_n(2)
+        let before = self.count()
+        self.s.rig.send(self.ann, packet(ServerboundContainerClick { container_id: 0, state_id: 0, slot: i16.wrap(OUTSIDE), button: 0, input: PICKUP, rest: [0, 0] }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        let native = self.s.log.filter(|l| l.starts_with("[ours] hears "))
+        self.s.want(native.len() == if hears { 1 } else { 0 }, "{what}: Calcite's own hears {native}")
+        let heard = self.heard()
+        self.s.want(heard == ["throws {n} hand 1 cursor {cursor} slot 0 chest 0", "spawns {n} STONE"], "{what}: {heard}")
+        self.lies(String(what), n)
+        self.has(String(what), "cursor", 0)
+        self.sums(String(what), before)
+    }
+
+    fn runs(self, id: str) -> bool {
+        let d = self.s.rig.server.driver.value else panic("no plugins")
+        return d.host.plugin_enabled(String(id))
+    }
+
+    // A plugin throws for her, from 16 stone in her hand.
+    fn drops(mut self, how: str, n: i32, way: str) {
+        let what = "dropItem, {how}, it {way}"
+        self.begins(way, false)
+        self.s.rig.console("item replace entity Ann weapon.mainhand with stone 16")
+        self.s.rig.tick_n(2)
+        let before = self.count()
+        self.s.rig.console("drops {how}")
+        self.s.rig.tick_n(2)
+        let is_told = how != "stack"
+        let refused = way == "cancels" and is_told
+        let left = if is_told { 16 - n } else { 16 }
+        var want = List<String>()
+        if is_told { want.push("throws {n} hand {left} cursor 0 slot {if left > 0 { 1 } else { 0 }} chest 0") }
+        if not refused { want.push("spawns {n} STONE") }
+        want.push("gives {not refused}")
+        let heard = self.heard()
+        self.s.want(heard == want, "{what}: {heard}, not {want}")
+        self.lies(what.copy(), if refused { 0 } else { n })
+        self.has(what.copy(), "first", if refused { 16 } else { left })
+        // A stack that a plugin has thrown is one it made.
+        self.sums(what, before, if is_told { 0 } else { n })
+    }
+
+    // Kicked as she throws, she has thrown it all the same, and it isn't in what's saved of her.
+    fn kicked(mut self, all: bool, way: str) {
+        let what = "kicked, {if all { "Ctrl+Q" } else { "Q" }}, it {way}"
+        self.begins(way, false)
+        self.s.rig.console("item replace entity Ann weapon.mainhand with stone 16")
+        self.s.rig.tick_n(2)
+        let before = self.count()
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: if all { DROP_ALL_ITEMS } else { DROP_ITEM }, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        self.s.rig.tick_n(3)
+        let gone = self.s.rig.clients[self.ann].closed
+        self.s.want(gone, "{what}: she's gone")
+        let n = if way.contains("cancel") { 0 } else if all { 16 } else { 1 }
+        self.lies(what.copy(), n)
+        self.comes()
+        self.has("{what}, and she comes back", "first", 16 - n)
+        self.lies(what.copy(), n)
+        self.sums(what, before)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Out.jar")
+    write(jar.copy(), plugin_jar("Out", OUT))!
+    let made = convert(calx, [jar], join(plugins, "out.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy(), saves: true), ann: 0 }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { t.s.rig.console(l) }
+    t.comes()
+    for c in cases() {
+        for way in ["looks", "cancels"] { t.plays(c, way, false) }
+        if c.from != "slot" { t.plays(c, "cancels", true) }
+    }
+    for chest in [false, true] {
+        for way in ["looks", "cancels"] { for full in [false, true] { t.closes(chest, way, full) } }
+    }
+    for (how, n) in [("all", 16), ("one", 1), ("slot", 5), ("equip", 5), ("stack", 5)] { for way in ["looks", "cancels"] { t.drops(how, n, way) } }
+    t.filled()
+    for way in ["kicks", "cancels,kicks"] { for all in [false, true] { t.kicked(all, way) } }
+    t.s.stop()
+    t.s.all_well()
+
+    // Beside one of Calcite's own a click waits for everybody, so nothing has moved. It's stopped within one of them, which goes on as it began. The next
+    // is as with none of those, and once it's loaded again it's as before.
+    assert(build_plugin(dir.copy(), "ours", String(OWN), "\"events\"", true, "1.900"), "building own needs calx")
+    write_text(join(join(dir.copy(), "plugins"), "capabilities.toml"), "[plugins.ours]\nfault-limit = 1\n")!
+    var two = Scene { s: Server.start(dir.copy(), plugins: 2), ann: 0 }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { two.s.rig.console(l) }
+    two.comes()
+    two.beside("beside Calcite's own", 16, 16, true)
+    two.beside("Calcite's own is stopped within the click", 7, 7, true)
+    let stopped = not two.runs("ours")
+    two.s.want(stopped, "Calcite's own is stopped")
+    two.beside("without it", 16, 0, false)
+    two.s.rig.console("plugin reload ours")
+    let start = unsafe { Instant.now() }
+    while (if let d = two.s.rig.server.driver.value { d.host.reloading() } else { false }) and unsafe { Instant.now() }.secs_since(start) < 60.0 { two.s.rig.tick_n(1) }
+    two.s.rig.tick_n(1)
+    let again = two.runs("ours")
+    two.s.want(again, "Calcite's own is loaded again")
+    two.beside("with it again", 16, 16, true)
+    two.s.stop()
+    two.s.faults.clear()
+    two.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

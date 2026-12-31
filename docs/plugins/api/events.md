@@ -283,7 +283,7 @@ A player is placing a block. It fires before the server writes the block or uses
 
 ## item_drop
 
-A player is dropping an item. Cancelling keeps it where it was. A creative player's drop makes a new item, so cancelling that adds nothing to their inventory. When they throw from the hand, a plugin with `follows = "paper"` finds the item already out of its slot. What it puts there stays, and the item still falls, or goes to another slot if cancelled. Other plugins find the slot as it was.
+A player is dropping an item. Cancelling keeps it where it was. A creative player's drop makes a new item, so cancelling that adds nothing to their inventory. When they throw from the hand, a plugin with `follows = "paper"` finds the item already out of its slot. What it puts there stays, and the item still falls, or goes to another slot if cancelled. Other plugins find the slot as it was. It's the same for a throw from a window, but only while no other plugin listens to this event.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

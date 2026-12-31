@@ -2,21 +2,24 @@ module jrt.player_items
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bags.{Bag}
-import jrt.bodies.{tag_of}
+import jrt.bodies.{tag_of, uuid_tag}
 import jrt.cooldowns.{cool_down}
-import jrt.classes.{CRAFT_ENTITY_EQUIPMENT, CRAFT_PLAYER, GIVE_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, PLAYER_INVENTORY, UNSUPPORTED_OPERATION_EXCEPTION}
-import jrt.entity_host.{change_saved, saved}
+import jrt.classes.{CRAFT_ENTITY_EQUIPMENT, CRAFT_PLAYER, GIVE_RESULT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_SPAWN_EVENT, PLAYER_DROP_ITEM_EVENT, PLAYER_INVENTORY, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entity_host.{change_saved, remove as take_away, saved, spawn as make}
 import jrt.entities.{kind_of, known_as}
 import jrt.enums_bukkit.{constant_name, is_item, key_text, whole_key}
 import jrt.equipment.{slot_name}
+import jrt.events.{is_heard, new_event}
 import jrt.game.{elements, need}
 import jrt.inventories.{PLAYER_SIZE, add_stack, clear, counts, ender_inventory, get_main_hand, player_inventory, tell_given, tell_worn}
 import jrt.items.{get_type, item_array, most_of}
-import jrt.outside.{Uuid}
+import jrt.outside.{Place, Uuid}
 import jrt.players.{entity_ref, uuid_of}
 import jrt.slots.{GEAR, HOLDER, KIND, MOST, OWNER, PLAYER, SIZE, item_in, new_server_item, put_at, put_in, slots_at, stack_of, stacks_in}
 import jrt.stack.{Stack, compound, text_in}
 import jrt.vm.{Vm}
+import jrt.world_entities.{tell_coming, tell_item}
+import std.java.math.{PI, cos, sin}
 import std.nbt.{Tag}
 
 // The items of players and other entities: their inventories, what they hold and wear, giving and
@@ -180,25 +183,79 @@ pub fn toss(vm: mut Vm, player: Ref, s: Stack, randomly: bool) -> Ref ! Thrown {
     if s.is_empty() or not vm.host.is_online(who) {
         return NULL
     }
-    let made = vm.host.bags.toss(who, s, randomly) else return NULL
+    let is_told = is_heard(mut vm, PLAYER_DROP_ITEM_EVENT) or is_heard(mut vm, ITEM_SPAWN_EVENT)
+    let made = (if is_told { try thrown_now(mut vm, who, s, randomly) } else { vm.host.bags.toss(who, s, randomly) }) else return NULL
     return entity_ref(mut vm, made)
 }
 
+// The same item, as one that listeners can look at within the call. As a player throws one, it comes from a little below the eyes, the way they look.
+fn thrown_now(vm: mut Vm, who: Uuid, s: Stack, randomly: bool) -> Uuid? ! Thrown {
+    let at = vm.host.place_of(who) else return none
+    let item = s.to_nbt() else return none
+    let (turn, tilt) = (f64(at.yaw) * PI / 180.0, f64(at.pitch) * PI / 180.0)
+    let flat = cos(tilt) * 0.3
+    let (x, y, z) = if randomly {
+        let angle = drawn(mut vm) * 2.0 * PI
+        let speed = drawn(mut vm) * 0.5
+        (-sin(angle) * speed, 0.2, cos(angle) * speed)
+    } else { (-sin(turn) * flat, -sin(tilt) * 0.3 + 0.1, cos(turn) * flat) }
+    var m = LinkedMap<String, Tag>()
+    m.insert("Item", item)
+    m.insert("PickupDelay", Tag.Short(40))
+    m.insert("Motion", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    m.insert("Thrower", uuid_tag(who))
+    return make(mut vm.host, "minecraft:item", Place { world: at.world.copy(), x: at.x, y: at.y + 1.32, z: at.z }, Tag.Compound(m))
+}
+
+fn drawn(vm: mut Vm) -> f64 { return f64.nearest(vm.host.random_bits() >> 11) / 9007199254740992.0 }
+
+// The plugin's own listeners hear that an item it threw comes into the world. Whoever refuses that takes it away again.
+fn comes(vm: mut Vm, item: Ref) -> Ref ! Thrown {
+    if item == NULL { return NULL }
+    let id = try uuid_of(vm, item)
+    let there = vm.host.entity(id) else return item
+    if tell_item(mut vm, id, item, there.place) { _ = take_away(mut vm.host, id) }
+    return item
+}
+
+// What's thrown is out of its slot as the plugin's own listeners hear of it. Refused, it goes in as if it were given anew, and null comes back, as
+// recorded on Paper 26.4.1 (round 192). Without room it's back in its slot (D3134).
 fn toss_from(vm: mut Vm, this: Ref, slot: i32, amount: i32, randomly: bool) -> Ref ! Thrown {
+    return (try throws_from(mut vm, this, slot, amount, randomly)).0
+}
+
+// The same, and whether it was refused.
+fn throws_from(vm: mut Vm, this: Ref, slot: i32, amount: i32, randomly: bool) -> (Ref, bool) ! Thrown {
     let inventory = try get_inventory(mut vm, this)
     if slot < 0 or slot >= PLAYER_SIZE {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Slot {slot} is not a valid inventory slot.")
     }
     let there = stacks_in(mut vm, inventory)[usize.wrap(slot)].copy() ?? Stack()
     if amount < 1 or there.is_empty() {
-        return NULL
+        return (NULL, false)
     }
     var gone = there.copy()
     gone.count = there.count.min(amount)
-    var left = there
+    var left = there.copy()
     left.count -= gone.count
     put_in(mut vm, inventory, slot, if left.count > 0 { some(left) } else { none })
-    return try toss(mut vm, this, gone, randomly)
+    let made = try toss(mut vm, this, gone, randomly)
+    if made == NULL or not is_heard(mut vm, PLAYER_DROP_ITEM_EVENT) { return (try comes(mut vm, made), false) }
+    let id = try uuid_of(vm, made)
+    let event = new_event(mut vm, PLAYER_DROP_ITEM_EVENT, this)
+    vm.put_r(event, 2, made)
+    if not tell_coming(mut vm, id, event) { return (try comes(mut vm, made), false) }
+    _ = take_away(mut vm.host, id)
+    var slots = stacks_in(mut vm, inventory)
+    slots.truncate(36)
+    let rest = try add_stack(mut vm, inventory, mut slots, gone, NULL)
+    if rest > 0 {
+        var over = gone.copy()
+        over.count = rest
+        let now = stacks_in(mut vm, inventory)[usize.wrap(slot)].copy()
+        if now == none { put_in(mut vm, inventory, slot, some(over)) } else { _ = try toss(mut vm, this, over, randomly) }
+    }
+    return (NULL, true)
 }
 
 const EVERYTHING: i32 = 2147483647
@@ -208,8 +265,8 @@ pub fn drop_held(vm: mut Vm, this: Ref, all: bool) -> bool ! Thrown {
     let at = vm.host.bags.hand(try uuid_of(vm, this))
     let inventory = try get_inventory(mut vm, this)
     let had = stacks_in(mut vm, inventory)[usize.wrap(at)] != none
-    _ = try toss_from(mut vm, this, at, if all { EVERYTHING } else { 1 }, false)
-    return had
+    let (_, is_refused) = try throws_from(mut vm, this, at, if all { EVERYTHING } else { 1 }, false)
+    return had and not is_refused
 }
 
 //@ org/bukkit/entity/HumanEntity.dropItem(I)Lorg/bukkit/entity/Item;
@@ -252,7 +309,8 @@ pub fn drop_some_worn(vm: mut Vm, this: Ref, slot: Ref, amount: i32) -> Ref ! Th
 pub fn drop_item(vm: mut Vm, this: Ref, item: Ref) -> Ref ! Thrown {
     try need(mut vm, item, "Cannot drop a null ItemStack")
     let s = try stack_of(vm, item)
-    return try toss(mut vm, this, s, false)
+    let made = try toss(mut vm, this, s, false)
+    return try comes(mut vm, made)
 }
 
 // The same, with something the plugin does to the item first.

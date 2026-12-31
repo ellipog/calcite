@@ -16796,6 +16796,13 @@ pub struct Network {
     drop_put: bool = false
     // Whether plugins made for Paper refused the last throw, and nobody else did.
     drop_refused: bool = false
+    // The slot of the click whose effects come next, and what it had, or the cursor for one outside: what's thrown goes back there without room elsewhere.
+    thrown_from: (i32, Tag?)? = none
+    // Whether plugins made for Paper are asked of what's thrown by the click whose effects come next. It's settled as the click begins, so one of Calcite's
+    // own that's loaded or stopped meanwhile changes nothing for it (D3134).
+    asks_after: bool = false
+    // Whether the effects that come next are of a menu that's closed by its player, whose plugins made for Paper hear of what falls (D3134).
+    closes_menu: bool = false
     // Whether those that asked for it are told what drops from the block that breaks next once it's gone and the tool has worn (D3132).
     tells_after: bool = false
     // The break that goes on, where its plugin hears of what drops before it does, and those whose plugins haven't said yet what's left of it
@@ -73243,6 +73250,11 @@ impl Network {
     // `placeItemBackInInventory` sends it; and a stack vanilla would drop, which needs item
     // entities.
     fn menu_effects(mut self, con: mut Connection, fx: List<Effect>) {
+        let from = self.thrown_from.take()
+        let asks = self.asks_after
+        self.asks_after = false
+        let closes = self.closes_menu
+        self.closes_menu = false
         var unknown = List<i32>()
         // Plugins are asked once about everything a click changed, after its own effects.
         var prepare = false
@@ -73283,8 +73295,8 @@ impl Network {
                     let sent = self.viewer_stack(con, stack)
                     self.send(mut con, ClientboundSetPlayerInventory { slot: i32.wrap(slot), stack: sent }, State.Play)
                 },
-                Effect.Dropped(stack, alone) => self.drop_item(mut con, stack, false, alone),
-                Effect.Thrown(stack) => self.drop_item(mut con, stack, true, false),
+                Effect.Dropped(stack, alone) => if closes and self.papers_hear(EVENT_ITEM_DROP) { self.throw_out(mut con, stack, false, alone, none) } else { self.drop_item(mut con, stack, false, alone) },
+                Effect.Thrown(stack) => if asks { self.throw_out(mut con, stack, true, false, from.copy()) } else { self.drop_item(mut con, stack, true, false) },
                 // The lectern's book emptied as `add` took it (CAL-1341): it saves none, nor its
                 // page, `saveAdditional`, its block as it was, so its menu's no longer valid,
                 // `hasBook`, and closes.
@@ -73988,7 +74000,8 @@ impl Network {
             self.correct_own_click(mut con)
             return true
         }
-        if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx) {
+        let alone = self.papers_alone(con)
+        if not alone and self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx) {
             self.correct_own_click(mut con)
             return true
         }
@@ -74014,6 +74027,8 @@ impl Network {
             menu.set_carried_marked(left.1.copy())
             resync = true
         }
+        self.asks_after = alone
+        if slot == OUTSIDE { self.thrown_from = some((slot, con.player.menu.carried_marked())) }
         con.player.menu = menu
         self.menu_effects(mut con, fx)
         if not done {
@@ -74101,6 +74116,7 @@ impl Network {
         con.player.inventory = slots.inv
         con.player.menu = menu
         self.items = some(taken)
+        self.closes_menu = not con.closing and not con.gone and player_alive(con)
         self.menu_effects(mut con, fx)
     }
 
@@ -77360,7 +77376,8 @@ impl Network {
             con.player.container = some(open)
             return true
         }
-        let watched = (input == THROW or input == SWAP or slot == OUTSIDE) and self.drops_asked(con)
+        let alone = self.papers_alone(con)
+        let watched = (input == THROW or input == SWAP or slot == OUTSIDE) and not alone and self.drops_asked(con)
         let crafting = slot == 0 and open.opening.kind == CRAFTING_MENU and self.watches_crafts() and open.menu.used != none
         if watched or crafting or reserved != none { con.player.container = some(open.copy()) }
         open.menu.suppress()
@@ -77368,6 +77385,7 @@ impl Network {
         slots.used = open.menu.used.copy()
         let slot_was = if slot >= 0 { stack_in(slots, usize.wrap(slot)) } else { none }
         let carried_was = open.menu.carried_marked()
+        let from = (slot, if slot == OUTSIDE { carried_was.copy() } else { slot_was.copy() })
         let dragged = open.menu.dragged()
         if open.opening.kind == FURNACE_MENU { open.cooked = stack_in(slots, 2) }
         if open.opening.kind == MERCHANT_MENU and slot == 2 and ((input == QUICK_MOVE and (i32(c.button) == 0 or i32(c.button) == 1)) or (input == THROW and i32(c.button) == 1)) {
@@ -77497,6 +77515,8 @@ impl Network {
         con.player.container = some(open)
         con.menu_out = false
         let menu = menu_identity(con)
+        self.asks_after = alone
+        self.thrown_from = some(from)
         self.menu_effects(mut con, fx)
         if virtual_menu and menu_identity(con) != window {
             // What's open now, if anything is, has been sent as it opened.
@@ -77571,7 +77591,7 @@ impl Network {
                 self.correct_drop(mut con, true)
                 return true
             }
-            if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut next_fx) {
+            if not alone and self.drops_asked(con) and not self.allow_menu_throws(mut con, mut next_fx) {
                 self.correct_drop(mut con, true)
                 return true
             }
@@ -77583,6 +77603,7 @@ impl Network {
                 next_open.active = next_slots.active
                 con.player.container = some(next_open)
             }
+            self.asks_after = alone
             self.menu_effects(mut con, next_fx)
         }
         // An anvil's that broadcast as its inputs changed (CAL-338).
@@ -78498,6 +78519,7 @@ impl Network {
         if let trader = open.opening.trader {
             self.stop_trading(con.player.dim, trader)
         }
+        self.closes_menu = not con.closing and not con.gone and player_alive(con)
         self.menu_effects(mut con, fx)
         if con.player.mode != GameType.Spectator {
             let d = con.player.dim
@@ -143545,7 +143567,8 @@ impl Network {
     // A player explicitly throwing an item, before removing the source. Death loot,
     // overflow on close and /give animations have no such source. Never expose a
     // bundle's private selection mark or attach it to a replacement stack.
-    fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64, watch_hand: bool = true, scatter: bool = false) -> Tag? {
+    // Where it `is_out` of there already, only a refusal keeps it from falling. It's `thrown` the way they look, or falls about.
+    fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64, watch_hand: bool = true, scatter: bool = false, is_out: bool = false, thrown: bool = true) -> Tag? {
         if soulbound(marked) { return none }
         let (bx, by, bz) = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
         if self.barred(mut con, ACT_DROP, bx, by, bz, What()) { return none }
@@ -143565,33 +143588,96 @@ impl Network {
         fields.insert(String("item"), item.copy())
         // The entity is made first, as Paper makes it, so its handlers know which it'll be (CAL-2835).
         // The drop then takes this one, with the draws it would have made itself.
-        var ready = self.player_drop_entity(mut con, item, -1, true, scatter)
+        var ready = self.player_drop_entity(mut con, item, -1, thrown, scatter)
         if let e = ready {
             fields.insert(String("uuid"), Tag.Str(Uuid.new(e.body.uuid.0, e.body.uuid.1).to_string()))
             fields.insert(String("entity_id"), Tag.Int(e.body.id))
             fields.insert(String("nbt"), without_stack(e.saved()))
             fields.insert(String("spawns"), Tag.Byte(1))
         }
+        let alone = self.papers_alone(con)
         let outcome = self.client_player_event(mut con, EVENT_ITEM_DROP, fields, drop_slots)
         self.drop_refused = outcome.cancelled and outcome.refused_by_paper
         if outcome.changed("nbt") {
             if let e = mut ready { self.shape_drop(mut e, outcome.field("nbt") ?? Tag.End) }
         }
         let spawns = (outcome.field("spawns") ?? Tag.Byte(1)) != Tag.Byte(0)
-        if outcome.cancelled or con.gone or con.closing or not in_world(con) or not player_alive(con) or con.player.dim != d or con.player.teleport_id != teleport or con.player.mode != mode or con.player.selected != selected { return none }
+        if outcome.cancelled { return none }
+        // Whoever's kicked in it has still thrown it on Paper, as recorded on 26.4.1 (round 192).
+        if (con.gone or con.closing) and not is_out and not alone { return none }
+        if not is_out and (not in_world(con) or not player_alive(con) or con.player.dim != d or con.player.teleport_id != teleport or con.player.mode != mode or con.player.selected != selected) { return none }
         // What one made for Paper put in the slot it came out of is no reason against it (D3134).
         let is_put = if let h = self.driver.value { if let t = h.host.thrown { t.is_put } else { false } } else { false }
-        if menu_identity(con) != menu or (held and not is_put and hand != con.player.inventory.hand_epoch) { return none }
+        if not is_out and (menu_identity(con) != menu or (held and not is_put and hand != con.player.inventory.hand_epoch)) { return none }
         if outcome.changed("item") {
-            let edited = outcome.field("item") else return none
+            let edited = outcome.field("item") ?? Tag.End
             if not edited.java_equals(item) {
-                if is_empty_stack(edited) or not self.can_drop(edited) { return none }
-                if let e = ready { con.ready_drops.push(ReadyDrop { stack: edited.copy(), item: e, spawns: spawns }) }
-                return some(edited)
+                if not is_empty_stack(edited) and self.can_drop(edited) {
+                    if let e = ready { con.ready_drops.push(ReadyDrop { stack: edited.copy(), item: e, spawns: spawns }) }
+                    return some(edited)
+                }
+                if not is_out { return none }
             }
         }
         if let e = ready { con.ready_drops.push(ReadyDrop { stack: marked.copy(), item: e, spawns: spawns }) }
         return some(marked.copy())
+    }
+
+    // Drops what left a slot of a window or the cursor by a click, `thrown`, or what the cursor had as the window closed. Only plugins made for Paper are
+    // asked, and find it gone from there, as recorded on Paper 26.4.1 (round 192). Refused, it goes in as if it were given anew, and without room it's
+    // back `from` where it was if that's as the click left it, or falls (D3134).
+    fn throw_out(mut self, con: mut Connection, marked: Tag, thrown: bool, alone: bool, from: (i32, Tag?)?) {
+        con.ready_drops.clear()
+        self.drop_refused = false
+        if let h = mut self.driver.value { h.host.among = some((EVENT_ITEM_DROP, true)) }
+        let offered = self.offered_drop(mut con, marked.copy(), 0, watch_hand: false, is_out: true, thrown: thrown)
+        if let h = mut self.driver.value { h.host.among = none }
+        if not self.drop_refused {
+            self.drop_item(mut con, offered ?? marked.copy(), thrown, alone)
+            return
+        }
+        let (stack, _) = bundle_unmarked(marked)
+        let count = count_of(stack)
+        var rest: Tag? = some(stack.copy())
+        if player_alive(con) {
+            if let items = self.items.take() {
+                let who = clicker(con)
+                rest = add_item(mut con.player.inventory, stack, items, who)
+                self.items = some(items)
+            }
+        }
+        let over = rest else return
+        if let (slot, was) = from { if self.back_where_it_was(mut con, slot, was, count, count_of(over)) { return } }
+        self.drop_item(mut con, over, thrown, alone)
+    }
+
+    // Puts `over` of the `count` that were thrown back in the slot `slot` of the window, or on the cursor for one outside, which had `was`: whether it's
+    // still as it was left, and one that such a stack goes in.
+    fn back_where_it_was(mut self, con: mut Connection, slot: i32, was: Tag?, count: i32, over: i32) -> bool {
+        let had = was else return false
+        let left = shrunk(had, count)
+        let whole = shrunk(had, count - over)
+        if slot == OUTSIDE {
+            if let open = mut con.player.container {
+                if not same_stack(open.menu.carried_marked(), left) { return false }
+                open.menu.set_carried_marked(whole)
+                return true
+            }
+            if not same_stack(con.player.menu.carried_marked(), left) { return false }
+            con.player.menu.set_carried_marked(whole)
+            return true
+        }
+        // What a plugin put in the chest as it heard of it is there first.
+        self.apply_block_puts(none)
+        let open = con.player.container.copy() else return false
+        if slot < 0 or open.virtual_slots != none or not [CHEST_MENU, SHULKER_MENU, DISPENSER_MENU, HOPPER_MENU].contains(open.opening.kind) { return false }
+        let slots = self.container_slots(con)
+        let n = usize.wrap(slot)
+        if n >= slots.container.len() or not same_stack(slots.container[n], left) { return false }
+        var all = slots.container.copy()
+        all[n] = whole
+        self.container_changed(mut con, open.opening, all)
+        return true
     }
 
     // `offered_drop` of what comes out of the menu slot `slot` of theirs, which has `left` then. A plugin made for Paper finds it so already as it hears
@@ -155813,6 +155899,14 @@ impl Network {
             _ = self.client_player_event(mut con, EVENT_PLAYER_BOXES_CHANGED, fields, owner: some(owner.copy()))
             if con.gone or con.closing or not in_world(con) { return }
         }
+    }
+
+    // Whether plugins made for Paper hear of what the player throws, and neither others nor a guard do. A click is over then as they're asked, as it is on
+    // Paper. Else it waits for everybody's answer, as others find nothing moved (D3134).
+    fn papers_alone(self, con: Connection) -> bool {
+        if not self.follows_paper() or not self.levels[con.player.dim].guards_idle(ACT_DROP) { return false }
+        let d = self.driver.value else return false
+        return d.host.papers_alone(EVENT_ITEM_DROP)
     }
 
     // Whether a player dropping something is asked about, by a guard or a plugin.

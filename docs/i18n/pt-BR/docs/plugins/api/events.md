@@ -283,7 +283,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 
 ## item_drop
 
-Um jogador está largando um item. Cancelar mantém o item onde estava. O que um jogador no modo criativo larga é um item novo, então cancelar isso não adiciona nada ao inventário. Quando ele joga da mão, um plugin com `follows = "paper"` encontra o item já fora do espaço. O que ele colocar ali fica, e o item cai mesmo assim ou vai para outro espaço se for cancelado. Os outros plugins encontram o espaço como estava.
+Um jogador está largando um item. Cancelar mantém o item onde estava. O que um jogador no modo criativo larga é um item novo, então cancelar isso não adiciona nada ao inventário. Quando ele joga da mão, um plugin com `follows = "paper"` encontra o item já fora do espaço. O que ele colocar ali fica, e o item cai mesmo assim ou vai para outro espaço se for cancelado. Os outros plugins encontram o espaço como estava. Ao jogar algo de uma janela é igual, mas só enquanto nenhum outro plugin escuta este evento.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

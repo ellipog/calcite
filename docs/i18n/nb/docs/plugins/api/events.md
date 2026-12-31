@@ -283,7 +283,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 
 ## item_drop
 
-En spiller er i ferd med å kaste et item. Avbryter du, blir det der det var. I creative lager kastet et nytt item, så et avbrudd legger ingenting i inventaret. Når det kastes fra hånden, finner en plugin med `follows = "paper"` itemet allerede ute av plassen sin. Det den legger der, blir, og itemet faller likevel eller havner på en annen plass ved avbrudd. Andre plugins finner plassen som den var.
+En spiller er i ferd med å kaste et item. Avbryter du, blir det der det var. I creative lager kastet et nytt item, så et avbrudd legger ingenting i inventaret. Når det kastes fra hånden, finner en plugin med `follows = "paper"` itemet allerede ute av plassen sin. Det den legger der, blir, og itemet faller likevel eller havner på en annen plass ved avbrudd. Andre plugins finner plassen som den var. Det er likt når noe kastes fra et vindu, men bare så lenge ingen annen plugin lytter til denne hendelsen.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

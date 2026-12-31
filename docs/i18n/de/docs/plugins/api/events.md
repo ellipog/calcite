@@ -283,7 +283,7 @@ Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den 
 
 ## item_drop
 
-Ein Spieler lässt einen Gegenstand fallen. Bei einem Abbruch bleibt der Gegenstand an seinem Platz. Im Kreativmodus entsteht beim Fallenlassen ein neuer Gegenstand. Ein Abbruch fügt dem Inventar daher nichts hinzu. Beim Werfen aus der Hand ist der Gegenstand für ein Plugin mit `follows = "paper"` schon nicht mehr im Slot. Was es dort hineinlegt, bleibt, und der Gegenstand fällt trotzdem oder kommt bei einem Abbruch in einen anderen Slot. Andere Plugins finden den Slot, wie er war.
+Ein Spieler lässt einen Gegenstand fallen. Bei einem Abbruch bleibt der Gegenstand an seinem Platz. Im Kreativmodus entsteht beim Fallenlassen ein neuer Gegenstand. Ein Abbruch fügt dem Inventar daher nichts hinzu. Beim Werfen aus der Hand ist der Gegenstand für ein Plugin mit `follows = "paper"` schon nicht mehr im Slot. Was es dort hineinlegt, bleibt, und der Gegenstand fällt trotzdem oder kommt bei einem Abbruch in einen anderen Slot. Andere Plugins finden den Slot, wie er war. Beim Werfen aus einem Fenster ist es genauso, aber nur, solange kein anderes Plugin auf dieses Ereignis hört.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
