@@ -573,6 +573,18 @@ Why a player is being teleported outside respawn.
 | `ender_pearl` | 3 | An ender pearl landing. |
 | `chorus_fruit` | 4 | Eating chorus fruit. |
 
+### GameModeCause
+
+Why a player's game mode is about to change.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A command, such as `/gamemode`. |
+| `client` | 1 | The player's own game mode switcher. |
+| `plugin` | 2 | A plugin's `player_set_game_mode`. |
+| `forced` | 3 | The server puts everyone in the default game mode. |
+| `death` | 4 | Respawning in a hardcore world, as a spectator. |
+
 ### Adoption
 
 How a hot restart carried a player over.

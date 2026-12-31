@@ -11,6 +11,7 @@ import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNoun, profileNumbers, profileText, profileTickTotal, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
 import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { packetsText } from '@/lib/i18n/profile-packets';
 import { samplesText, type SamplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 
@@ -890,6 +891,13 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		.filter((r) => r.values.length > 1 && (!r.key.startsWith('held_') || r.values.some((v) => v > 0)));
 	const disk = ([['read_bytes', ram], ['written_bytes', ram], ['syncs', plain], ['sync_ns', ms], ['sync_max_ns', ms], ['page_faults', plain], ['disk_faults', plain], ['waits', plain], ['forced_off', plain]] as const)
 		.flatMap(([key, show]) => (last?.[key] === undefined || last === first ? [] : [{ key, cells: [over[key], show(last[key])] }]));
+	const sent = packetsText(locale), packets = profile.packets;
+	const size = (n = 0) => (n < 1048576 ? `${fixed(n / 1024, 1)} ${sent.kilobyte}` : ram(n));
+	const packetName = (id: string) => (id === 'unknown' ? sent.unknown : id);
+	const packetTimes = ([['encode', packets?.encode_ns], ['compress', packets?.compress_ns], ['tickEncode', packets?.tick_encode_ns], ['flush', packets?.flush_ns]] as const)
+		.flatMap(([key, ns]) => (ns === undefined ? [] : [{ key, cells: [sent[key], ms(ns)] }]));
+	const others = packets?.others;
+	const senders = [...(packets?.players ?? []).map((p) => ({ ...p, name: tpl(sent.player, { number: p.player ?? 0 }) })), ...(others?.sent || others?.read ? [{ ...others, name: sent.others }] : [])];
 	// A pool's threads as the server is set up, and what they did.
 	const uses = profile.pools ?? [], waits = profile.waits ?? [];
 	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
@@ -958,6 +966,38 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 						/>
 					</section>
 				</div>
+			)}
+
+			{packets && (
+				<>
+					<section>
+						<Head level={3} title={sent.sent} />
+						<DataTable
+							cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.bytes, num: true }, { label: sent.wire, num: true }]}
+							rows={packets.sent.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes), size(p.wire_bytes)] }))}
+						/>
+					</section>
+					<section>
+						<Head level={3} title={sent.players} />
+						<DataTable
+							cols={[{ label: '' }, { label: sent.sent, num: true }, { label: sent.wire, num: true }, { label: sent.read, num: true }, { label: sent.received, num: true }, { label: sent.most }]}
+							rows={senders.map((p, i) => ({ key: `${i} ${p.name}`, cells: [p.name, fixed(p.sent ?? 0), size(p.wire_bytes), fixed(p.read ?? 0), size(p.read_bytes), p.most.slice(0, 2).map((m) => packetName(m.id)).join(', ')] }))}
+						/>
+					</section>
+					<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+						<section className="min-w-0">
+							<Head level={3} title={sent.read} />
+							<DataTable
+								cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.size, num: true }]}
+								rows={packets.read.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes)] }))}
+							/>
+						</section>
+						<section className="min-w-0">
+							<Head level={3} title={sent.time} />
+							<DataTable cols={[{ label: '' }, { label: run.inAll, num: true }]} rows={packetTimes} />
+						</section>
+					</div>
+				</>
 			)}
 
 			{(work.length === 0 || wgTotal > 0) && <section>

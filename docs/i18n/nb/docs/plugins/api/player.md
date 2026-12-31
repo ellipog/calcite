@@ -176,7 +176,7 @@ Resultat: [`enum:GameMode`](types.md#gamemode). Spillmodusen.
 
 ## player_set_game_mode
 
-Endrer spillerens spillmodus slik `/gamemode` gjør.
+Endrer spillerens spillmodus slik `/gamemode` gjør. Fra og med API 1.180 kan en handler for `player_game_mode_change` hindre det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

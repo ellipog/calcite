@@ -573,6 +573,18 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `ender_pearl` | 3 | 末影珍珠落地。 |
 | `chorus_fruit` | 4 | 食用紫颂果。 |
 
+### GameModeCause
+
+玩家的游戏模式即将改变的原因。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `command` | 0 | 命令，例如 `/gamemode`。 |
+| `client` | 1 | 玩家自己的游戏模式切换菜单。 |
+| `plugin` | 2 | 插件的 `player_set_game_mode`。 |
+| `forced` | 3 | 服务器将所有人设为默认游戏模式。 |
+| `death` | 4 | 在极限模式世界中以旁观者身份重生。 |
+
 ### Adoption
 
 热重启如何接续玩家。

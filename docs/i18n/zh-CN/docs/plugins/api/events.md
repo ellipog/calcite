@@ -1985,3 +1985,91 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `emitted` | `i32` | 否 | 经过修改后实际出现在世界中的数量。请求被拒绝时为零。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 新生成的物品实体，仅在成功时提供。 可选。 |
 | `reason` | `str` | 否 | 成功时为 `dropped`，丢出请求被拒绝时为 `denied`，前提条件不再满足时为 `changed`。 |
+
+## player_bed_enter
+
+所有检查均已通过，玩家即将在床上入睡。其重生点此时已经设置。取消会让玩家保持清醒，且不显示任何消息。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 床所在的世界。 |
+| `pos` | `block_pos` | 否 | 床头的方块位置。 |
+
+## player_bed_leave
+
+玩家因天亮、点击按钮、受到攻击或被传送而起床。若玩家在睡眠中离开服务器，只会触发 `player_quit`。若玩家被插件的实时调用唤醒，则不会触发任何事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 床所在的世界。 |
+| `pos` | `block_pos` | 否 | 床头的方块位置。草床此时已经消失。 |
+
+## player_game_mode_change
+
+玩家的游戏模式即将变为另一种。取消会保留当前模式。此事件的处理函数所做的更改不会再次触发它。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `old` | [`enum:GameMode`](types.md#gamemode) | 否 | 当前的模式。 |
+| `new` | [`enum:GameMode`](types.md#gamemode) | 否 | 即将变为的模式。 |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | 否 | 改变的原因。后续版本可能会增加更多原因。 |
+
+## player_sign_change
+
+玩家写完了一块可编辑的告示牌。取消会让告示牌保持原样，玩家需要重新打开才能书写。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 告示牌所在的世界。 |
+| `pos` | `block_pos` | 否 | 告示牌的方块位置。 |
+| `front` | `bool` | 否 | 正面为真，背面为假。 |
+| `lines` | `list:str` | 是 | 四行纯文本，尚未经过文本过滤。在此设置的列表必须有四行，每行最多 384 个 UTF-16 单元，且不能含控制字符或 `§`。更改过的行不会被过滤。 |
+
+## player_book_edit
+
+玩家保存或签署手中的书与笔。取消会让书保持原样，玩家看到的内容也会恢复。处理函数对其物品栏的更改在书保存之后生效。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `slot` | `i32` | 否 | 书所在的物品栏槽位，0 到 8，副手为 40。 |
+| `pages` | `list:str` | 是 | 各页的纯文本，尚未经过文本过滤。最多 100 页，每页最多 1024 个 UTF-16 单元。更改过的页不会被过滤。 |
+| `title` | `str` | 是 | 书名，仅在签署时存在。可以改为另一个 1 到 32 个 UTF-16 单元的书名，但不能添加或去掉。 可选。 |
+
+## player_custom_click
+
+玩家的客户端发送了自定义点击动作，来自文本中的 `custom` 点击事件或对话框按钮。客户端可以随时发送任意 ID 和内容，因此两者都要检查。`virtual_create` 的 `dialog` 的按钮不会触发此事件，其回答由它自己的处理函数接收。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `action` | `str` | 否 | 动作的 ID，例如 `shop:buy`。 |
+| `payload` | `nbt` | 否 | 随动作发送的内容。可以是任意 NBT 标签，不限于 compound。 可选。 |

@@ -573,6 +573,18 @@ Przyczyna teleportacji gracza poza odrodzeniem.
 | `ender_pearl` | 3 | Upadek perły Endu. |
 | `chorus_fruit` | 4 | Zjedzenie owocu refrenusu. |
 
+### GameModeCause
+
+Dlaczego tryb gry gracza ma się zmienić.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `command` | 0 | Polecenie, na przykład `/gamemode`. |
+| `client` | 1 | Własny przełącznik trybu gry gracza. |
+| `plugin` | 2 | Wywołanie `player_set_game_mode` przez wtyczkę. |
+| `forced` | 3 | Serwer ustawia wszystkim domyślny tryb gry. |
+| `death` | 4 | Odrodzenie jako obserwator w świecie hardcore. |
+
 ### Adoption
 
 Sposób, w jaki serwer zachował sesję gracza podczas restartu na gorąco.

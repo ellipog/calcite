@@ -573,6 +573,18 @@ Por que um jogador é teletransportado fora do renascimento.
 | `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
 | `chorus_fruit` | 4 | Comer uma fruta do coro. |
 
+### GameModeCause
+
+Por que o modo de jogo de um jogador vai mudar.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Um comando, como `/gamemode`. |
+| `client` | 1 | O seletor de modo de jogo do próprio jogador. |
+| `plugin` | 2 | A chamada `player_set_game_mode` de um plugin. |
+| `forced` | 3 | O servidor coloca todos no modo de jogo padrão. |
+| `death` | 4 | O renascimento como espectador em um mundo hardcore. |
+
 ### Adoption
 
 Como o jogador foi transferido durante uma reinicialização a quente.
