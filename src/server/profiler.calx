@@ -23,7 +23,7 @@ module server.profiler
 import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, handlers_since, slot_name}
 import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_age, thread_sched}
-import server.pool_use.{POOL_COUNT, PoolUse, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
+import server.pool_use.{CHUNKS_ASKED, CHUNK_FIGURES, CHUNK_WORK, POOL_COUNT, PoolUse, chunk_id, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
 import server.profile_facts.{RunFacts, write_facts}
 import json.gson.{JsonWriter}
 import std.env.{arch, os}
@@ -127,7 +127,7 @@ const CHUNK_SUB_IDS: [str; 8] = [
 /// the steps and the CPU readings (CAL-2866), 3 with what the server ran with (CAL-2869), 4 with
 /// what the pools did and what the tick thread waited for (CAL-2870), and 5 with the mean and p95 of
 /// a type's calls (CAL-4082).
-const REVISION: i32 = 5
+const REVISION: i32 = 6
 
 /// The steps a session times (CAL-2866). First those of `other`, the parts of a tick no phase
 /// covers, in the order they come in it.
@@ -742,6 +742,8 @@ pub struct SpikeEntry {
     /// What the tick thread waited for in it, each `WAIT_*` and its nanoseconds, longest first: only in a
     /// session (CAL-2870).
     pub waits: List<(usize, u64)> = List<(usize, u64)>()
+    /// What it did with chunks and what was left, by `CHUNKS_*`: only in a session (CAL-4083).
+    pub chunks: [u64; 9] = [0u64; 9]
 }
 
 impl SpikeEntry {
@@ -770,6 +772,8 @@ pub struct TickSample {
     pub xray_ns: u64 = 0
     /// The CPU readings, where the system has them (CAL-2866).
     pub cpu: TickCpu? = none
+    /// What it did with chunks and what was left, by `CHUNKS_*` (CAL-4083).
+    pub chunks: [u64; 9] = [0u64; 9]
 }
 
 /// What the kernel says of one tick, on Linux (CAL-2866): the tick thread's nanoseconds on a CPU and
@@ -1319,6 +1323,8 @@ struct TickWork {
     cgroup: CgroupStat = CgroupStat()
     // What the tick thread waited for, by `WAIT_*`, `pools_ticked`'s.
     waited: List<WaitTimes> = List<WaitTimes>()
+    // What it did with chunks, by `CHUNKS_*`.
+    chunks: [u64; 9] = [0u64; 9]
 }
 
 impl TickWork {
@@ -1448,6 +1454,8 @@ struct ActiveSession {
     pools_due: u64
     waits: List<WaitTimes>
     wait_max: List<u64>
+    // What was done with chunks and what was left, by `CHUNKS_*`.
+    chunk_work: List<ChunkFigure>
 }
 
 // The tick's steps in `cur` added to session `s`, and its CPU readings, none where the system has
@@ -1715,6 +1723,7 @@ impl Profiler {
             pools_due: now + THREADS_READ_NS,
             waits: wait_rows(),
             wait_max: zeros(WAIT_COUNT),
+            chunk_work: chunk_figures(),
         })
         self.cur.stepping = false
         self.active = true
@@ -1808,12 +1817,29 @@ impl Profiler {
     }
 
     /// As a tick ends, before `end_tick`: what the tick thread waited for in it, by `WAIT_*`, and then
-    /// how much each pool has, by `POOL_*`, and how many chunks are asked for (CAL-2870).
-    pub fn pools_ticked(mut self, waited: own List<WaitTimes>, queued: List<usize>, chunks: usize) {
+    /// how much each pool has, by `POOL_*` (CAL-2870), and what was done with chunks since the last tick
+    /// ended and what's left, by `CHUNKS_*` (CAL-4083).
+    pub fn pools_ticked(mut self, waited: own List<WaitTimes>, queued: List<usize>, chunks: [u64; 9]) {
         self.add_waits(waited)
+        if let s = mut self.session {
+            // Work done where no tick is timed is counted all the same.
+            for i in 0..CHUNK_WORK {
+                s.chunk_work[i].total += chunks[i]
+                s.chunk_work[i].most = s.chunk_work[i].most.max(chunks[i])
+                if chunks[i] > 0 { s.chunk_work[i].ticks += 1 }
+            }
+        }
         if not self.cur.started { return }
-        if let s = mut self.session { s.pools.queued(queued, chunks) }
+        if let s = mut self.session {
+            s.pools.queued(queued, usize.wrap(chunks[CHUNKS_ASKED]))
+            for i in CHUNK_WORK..CHUNK_FIGURES {
+                s.chunk_work[i].total += chunks[i]
+                s.chunk_work[i].most = s.chunk_work[i].most.max(chunks[i])
+                s.chunk_work[i].ticks += 1
+            }
+        }
         self.cur.waited = waited
+        self.cur.chunks = chunks
     }
 
     // Reads the threads again where it's time, once a tick's own time on a CPU has been taken (CAL-2870).
@@ -2138,7 +2164,7 @@ impl Profiler {
                 }
             }
             let cpu = if self.cur.stepping { add_steps(mut s, mut self.cur, total_ns, is_spike) } else { none }
-            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns, xray_ns: xray.ns, cpu: cpu }
+            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy(), plugin_ns: plugin_ns, xray_ns: xray.ns, cpu: cpu, chunks: self.cur.chunks }
             if s.timeline.len() < MAX_TIMELINE {
                 s.timeline.push(sample)
             } else {
@@ -2167,6 +2193,7 @@ impl Profiler {
                         steps: if self.cur.stepping { longest_steps(self.cur.steps, total_ns) } else { List<(usize, u64)>() },
                         cpu: cpu,
                         waits: longest_waits(self.cur.waited),
+                        chunks: self.cur.chunks,
                     }, plugin_ns, top.copy()), xray))
                 }
             }
@@ -2174,6 +2201,7 @@ impl Profiler {
 
         self.cur.stepping = false
         self.cur.waited.clear()
+        self.cur.chunks = [0u64; 9]
         self.read_threads_due()
         if let thresh = self.monitor_threshold_ns {
             if total_ns >= thresh and (flags & FLAG_PAUSED) == 0 {
@@ -2992,6 +3020,52 @@ fn write_pools(w: mut JsonWriter, s: ActiveSession) {
     w.end_array()
 }
 
+// One of `CHUNKS_*` over a session: its sum over the ticks, the most in one, and the ticks it's from:
+// those with any for what was done, and all of them for what was left.
+struct ChunkFigure {
+    total: u64 = 0
+    most: u64 = 0
+    ticks: u64 = 0
+}
+
+fn chunk_figures() -> List<ChunkFigure> {
+    var out = List<ChunkFigure>()
+    for _ in 0..CHUNK_FIGURES { out.push(ChunkFigure()) }
+    return out
+}
+
+// What was done with chunks, each with how many and the most in a tick, and what was left as the ticks
+// ended, each with its mean and most (CAL-4083).
+fn write_chunk_work(w: mut JsonWriter, s: ActiveSession) {
+    w.name(String("chunk_work"))
+    w.begin_array()
+    for i in 0..CHUNK_FIGURES {
+        let f = s.chunk_work[i]
+        w.begin_object()
+        jf_str(mut w, "id", String(chunk_id(i)))
+        if i < CHUNK_WORK {
+            jf_u64(mut w, "total", f.total)
+            jf_u64(mut w, "ticks", f.ticks)
+        } else {
+            jf_f64(mut w, "mean", round2(f64.nearest(f.total) / f64.nearest(f.ticks.max(1))))
+        }
+        jf_u64(mut w, "max", f.most)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// A tick's own, in `chunk_work`'s order, left out where there's nothing.
+fn write_tick_chunks(w: mut JsonWriter, chunks: [u64; 9]) {
+    var any = false
+    for n in chunks { any = any or n > 0 }
+    if not any { return }
+    w.name(String("c"))
+    w.begin_array()
+    for n in chunks { w.i64(i64.wrap(n)) }
+    w.end_array()
+}
+
 fn both(a: u64?, b: u64?) -> (u64, u64)? {
     let x = a else return none
     let y = b else return none
@@ -3169,6 +3243,9 @@ fn build_profile_json(
     }
     w.end_array()
 
+    write_chunk_work(mut w, s)
+
+    // Older viewers need it.
     w.name(String("worldgen"))
     w.begin_object()
     for k in ["strongholds_ns", "starts_ns", "biomes_ns", "terrain_ns", "features_ns", "finish_ns"] {
@@ -3187,6 +3264,7 @@ fn build_profile_json(
             jf_u64(mut w, "xray_ns", t.xray_ns)
         }
         write_tick_cpu(mut w, t.cpu)
+        write_tick_chunks(mut w, t.chunks)
         jf_i32(mut w, "flags", i32(t.flags))
         w.name(String("p"))
         w.begin_array()
@@ -3231,6 +3309,7 @@ fn build_profile_json(
             jf_u64(mut w, "xray_part_ns", sp.xray_part_ns)
         }
         write_tick_cpu(mut w, sp.cpu)
+        write_tick_chunks(mut w, sp.chunks)
         if not sp.steps.is_empty() {
             w.name(String("steps"))
             w.begin_array()
