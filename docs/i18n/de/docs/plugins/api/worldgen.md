@@ -95,7 +95,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_add_entity
 
-Fügt dem gerade generierten Chunk eine Entität hinzu. In `structure_starts` und `biomes` nicht verfügbar.
+Fügt dem gerade generierten Chunk eine Entität hinzu. Für eine Übernahme mit `worldgen_generator` in `structure_starts` und `biomes` nicht verfügbar.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | Der Entitätstyp. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Die Position innerhalb des Chunks. In `features` sind auch die acht Chunks darum herum erlaubt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position innerhalb des Chunks. In `features` sind für eine Übernahme mit `worldgen_generator` auch die acht Chunks darum herum erlaubt. |
 | `nbt` | `bytes` | Zusätzliche NBT-Daten der Entität oder ein leerer Wert. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## worldgen_add_block_entity
 
-Fügt dem gerade generierten Chunk eine Blockentität hinzu. In `structure_starts`, `biomes` und `initial_mobs` nicht verfügbar.
+Fügt dem gerade generierten Chunk eine Blockentität hinzu. In `initial_mobs` nicht verfügbar, für eine Übernahme mit `worldgen_generator` auch nicht in `structure_starts` und `biomes`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position innerhalb des Chunks. In `features` sind auch die acht Chunks darum herum erlaubt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position innerhalb des Chunks. In `features` sind für eine Übernahme mit `worldgen_generator` auch die acht Chunks darum herum erlaubt. |
 | `nbt` | `bytes` | Die NBT-Daten der Blockentität. |
 
 Gibt bei Erfolg 0 zurück.
@@ -432,7 +432,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_place_feature
 
-Platziert ein platziertes Feature oder, wenn es keines mit dieser ID gibt, ein Feature, nur in `features`. Das geschieht nach dem Ende des Aufrufs, in der Reihenfolge mit den gesetzten Blöcken. Spätere Lesezugriffe im Aufruf sehen es also nicht. Liefert `not_found`, wenn die Datenpakete keines von beiden haben.
+Platziert ein platziertes Feature oder, wenn es keines mit dieser ID gibt, ein Feature, nur in `features`. Das geschieht nach dem Ende des Aufrufs, in der Reihenfolge mit den gesetzten Blöcken. Spätere Lesezugriffe im Aufruf sehen es also nicht. Liefert `not_found`, wenn die Datenpakete keines von beiden haben. `budget_exceeded`, sobald eine Phase eines Chunks 256 Features und Vorlagen hat.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_place_template
 
-Platziert eine Strukturvorlage, nur in `features`, nach dem Ende des Aufrufs und in der Reihenfolge mit den gesetzten Blöcken. Blöcke außerhalb des Chunks und der acht darum herum entfallen. Platziere eine größere Vorlage daher von jedem Chunk aus, in den sie reicht. Eine fehlende Vorlage führt zu einer Warnung im Log.
+Platziert eine Strukturvorlage, nur in `features`, nach dem Ende des Aufrufs und in der Reihenfolge mit den gesetzten Blöcken. Blöcke außerhalb des Chunks und der acht darum herum entfallen. Platziere eine größere Vorlage daher von jedem Chunk aus, in den sie reicht. Eine fehlende Vorlage führt zu einer Warnung im Log. `budget_exceeded`, sobald eine Phase eines Chunks 256 Features und Vorlagen hat.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Ergebnis: `i32`. Die Y-Koordinate.
 
 ## worldgen_data_write
 
-Bewahrt Daten dieses Plugins mit dem gerade generierten Chunk auf. Spätere Phasen lesen sie mit `worldgen_data_read`. Sobald der Chunk in der Welt ist, noch vor seinem Ereignis `chunk_load`, sind es die gespeicherten Daten des Chunks, die `data_read` unter demselben Schlüssel findet. In `structure_starts` und `biomes` nicht verfügbar.
+Bewahrt Daten dieses Plugins mit dem gerade generierten Chunk auf. Spätere Phasen lesen sie mit `worldgen_data_read`. Sobald der Chunk in der Welt ist, noch vor seinem Ereignis `chunk_load`, sind es die gespeicherten Daten des Chunks, die `data_read` unter demselben Schlüssel findet. In `structure_starts`, `biomes` und `complete` nicht verfügbar.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `key` | `str` | Der Schlüssel, wie bei `data_write`. Erneutes Schreiben ersetzt die Daten. |
-| `value` | `bytes` | Ein unbenannter NBT-Compound, bis zu 65536 Bytes. |
+| `value` | `bytes` | Ein unbenannter NBT-Compound, bis zu 65536 Bytes und 508 Ebenen tief. |
 
 Gibt bei Erfolg 0 zurück.
 
@@ -641,7 +641,7 @@ Ergebnis: `bytes`. Der NBT-Compound.
 
 ## worldgen_cache_get
 
-Bytes, die ein beliebiger Arbeitsthread der Weltgenerierung mit `worldgen_cache_put` für diese Übernahme und Welt aufbewahrt hat. Liefert `not_found` für einen Schlüssel, der nie aufbewahrt oder aus Platzgründen entfernt wurde. Sei also immer bereit, den Wert neu zu berechnen. Der erste Aufruf, der einen Schlüssel nicht findet, soll ihn berechnen: Andere, die danach fragen, warten, bis er aufbewahrt ist oder dieser Aufruf endet.
+Bytes, die ein beliebiger Arbeitsthread der Weltgenerierung mit `worldgen_cache_put` für diese Übernahme und Welt aufbewahrt hat. Liefert `not_found` für einen Schlüssel, der nie aufbewahrt oder aus Platzgründen entfernt wurde. Sei also immer bereit, den Wert neu zu berechnen. Der erste Aufruf, der einen Schlüssel nicht findet, soll ihn berechnen: Andere, die danach fragen, warten, bis er aufbewahrt ist oder dieser Aufruf endet. Aufrufe für Spawnpunkt und Suche warten nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

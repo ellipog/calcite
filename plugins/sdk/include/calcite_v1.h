@@ -3514,12 +3514,12 @@ CALCITE_V1_IMPORT("worldgen_section_write") int32_t calcite_v1_worldgen_section_
  * `wrong_phase` during `complete` and `initial_mobs`. (ID 106)
  */
 CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
-/* Adds an entity to the chunk being generated. Not available in `structure_starts` and `biomes`.
- * (ID 107)
+/* Adds an entity to the chunk being generated. Not available to a `worldgen_generator` claim in
+ * `structure_starts` and `biomes`. (ID 107)
  */
 CALCITE_V1_IMPORT("worldgen_add_entity") int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
-/* Adds a block entity to the chunk being generated. Not available in `structure_starts`, `biomes`
- * and `initial_mobs`. (ID 108)
+/* Adds a block entity to the chunk being generated. Not available in `initial_mobs`, or to a
+ * `worldgen_generator` claim in `structure_starts` and `biomes`. (ID 108)
  */
 CALCITE_V1_IMPORT("worldgen_add_block_entity") int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Samples a vanilla or data-pack density function at a block using the generating dimension's
@@ -6218,12 +6218,14 @@ CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_sectio
 CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
 /* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
  * only. It happens after the call returns, in order with the blocks set, so later reads in the
- * call don't see it. Returns `not_found` if the data packs have neither. (ID 618)
+ * call don't see it. Returns `not_found` if the data packs have neither. `budget_exceeded` once
+ * one stage of a chunk has 256 features and templates. (ID 618)
  */
 CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
 /* Places a structure template, in `features` only, after the call returns and in order with the
  * blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger
- * template from every chunk it reaches. A template that doesn't exist logs a warning. (ID 619)
+ * template from every chunk it reaches. A template that doesn't exist logs a warning.
+ * `budget_exceeded` once one stage of a chunk has 256 features and templates. (ID 619)
  */
 CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
 /* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
@@ -6259,7 +6261,7 @@ CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(ui
 /* Keeps data of this plugin's with the chunk being generated. Later stages read it with
  * `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the
  * chunk's saved data, which `data_read` has under the same key. Not available in
- * `structure_starts` and `biomes`. (ID 627)
+ * `structure_starts`, `biomes` and `complete`. (ID 627)
  */
 CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
@@ -6269,7 +6271,7 @@ CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(ui
 /* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
  * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
  * ready to work it out again. The first call to miss a key is the one to work it out: others that
- * ask for it wait until it's kept or that call ends. (ID 629)
+ * ask for it wait until it's kept or that call ends. Spawn and lookup calls don't wait. (ID 629)
  */
 CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Shares bytes with every generation worker of this claim and world until they're dropped to make

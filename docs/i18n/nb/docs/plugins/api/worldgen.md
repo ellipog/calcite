@@ -95,7 +95,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_add_entity
 
-Legger til en entitet i chunken som genereres. Ikke tilgjengelig i `structure_starts` og `biomes`.
+Legger til en entitet i chunken som genereres. Ikke tilgjengelig for en registrering med `worldgen_generator` i `structure_starts` og `biomes`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen inne i chunken. I `features` er også de åtte chunkene rundt tillatt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen inne i chunken. I `features` kan en registrering med `worldgen_generator` også bruke de åtte chunkene rundt. |
 | `nbt` | `bytes` | Ekstra NBT for entiteten, eller tomt. |
 
 Returnerer 0 når kallet lykkes.
 
 ## worldgen_add_block_entity
 
-Legger til en blokkentitet i chunken som genereres. Ikke tilgjengelig i `structure_starts`, `biomes` og `initial_mobs`.
+Legger til en blokkentitet i chunken som genereres. Ikke tilgjengelig i `initial_mobs`, og for en registrering med `worldgen_generator` heller ikke i `structure_starts` og `biomes`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen inne i chunken. I `features` er også de åtte chunkene rundt tillatt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen inne i chunken. I `features` kan en registrering med `worldgen_generator` også bruke de åtte chunkene rundt. |
 | `nbt` | `bytes` | Blokkentitetens NBT. |
 
 Returnerer 0 når kallet lykkes.
@@ -432,7 +432,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_place_feature
 
-Plasserer en plassert feature, eller en feature hvis det ikke finnes en plassert feature med den ID-en, bare i `features`. Det skjer etter at kallet er ferdig, i rekkefølge med blokkene som settes, så senere lesing i kallet ser den ikke. Gir `not_found` hvis datapackene ikke har noen av delene.
+Plasserer en plassert feature, eller en feature hvis det ikke finnes en plassert feature med den ID-en, bare i `features`. Det skjer etter at kallet er ferdig, i rekkefølge med blokkene som settes, så senere lesing i kallet ser den ikke. Gir `not_found` hvis datapackene ikke har noen av delene. `budget_exceeded` når ett trinn av en chunk har 256 features og maler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_place_template
 
-Plasserer en strukturmal, bare i `features`, etter at kallet er ferdig og i rekkefølge med blokkene som settes. Blokker utenfor chunken og de åtte rundt utelates, så plasser en større mal fra hver chunk den når inn i. En mal som ikke finnes, gir en advarsel i loggen.
+Plasserer en strukturmal, bare i `features`, etter at kallet er ferdig og i rekkefølge med blokkene som settes. Blokker utenfor chunken og de åtte rundt utelates, så plasser en større mal fra hver chunk den når inn i. En mal som ikke finnes, gir en advarsel i loggen. `budget_exceeded` når ett trinn av en chunk har 256 features og maler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Resultat: `i32`. Y-en.
 
 ## worldgen_data_write
 
-Tar vare på pluginens data med chunken som genereres. Senere trinn leser dem med `worldgen_data_read`. Når chunken er i verdenen, før hendelsen `chunk_load`, er de chunkens lagrede data, som `data_read` finner under samme nøkkel. Ikke tilgjengelig i `structure_starts` og `biomes`.
+Tar vare på pluginens data med chunken som genereres. Senere trinn leser dem med `worldgen_data_read`. Når chunken er i verdenen, før hendelsen `chunk_load`, er de chunkens lagrede data, som `data_read` finner under samme nøkkel. Ikke tilgjengelig i `structure_starts`, `biomes` og `complete`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `key` | `str` | Nøkkelen, som for `data_write`. Skrives den på nytt, erstattes dataene. |
-| `value` | `bytes` | Et NBT-objekt uten navn, opptil 65536 byte. |
+| `value` | `bytes` | Et NBT-objekt uten navn, opptil 65536 byte og 508 nivåer dypt. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -641,7 +641,7 @@ Resultat: `bytes`. NBT-objektet.
 
 ## worldgen_cache_get
 
-Byte som en hvilken som helst arbeidstråd for generering har tatt vare på med `worldgen_cache_put` for denne registreringen og verdenen. Gir `not_found` for en nøkkel som aldri er lagret, eller som er fjernet for å gi plass, så vær alltid klar til å regne ut verdien på nytt. Det første kallet som ikke finner en nøkkel, er det som skal regne den ut: andre som spør om den, venter til den er lagret eller det kallet er ferdig.
+Byte som en hvilken som helst arbeidstråd for generering har tatt vare på med `worldgen_cache_put` for denne registreringen og verdenen. Gir `not_found` for en nøkkel som aldri er lagret, eller som er fjernet for å gi plass, så vær alltid klar til å regne ut verdien på nytt. Det første kallet som ikke finner en nøkkel, er det som skal regne den ut: andre som spør om den, venter til den er lagret eller det kallet er ferdig. Kall for startpunkt og søk venter ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

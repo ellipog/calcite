@@ -95,7 +95,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_add_entity
 
-Añade una entidad al chunk en generación. No está disponible en `structure_starts` ni en `biomes`.
+Añade una entidad al chunk en generación. Una declaración de `worldgen_generator` no puede usarla en `structure_starts` ni en `biomes`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | El tipo de entidad. |
-| `at` | [`layout:Vec3`](types.md#vec3) | La posición dentro del chunk. En `features` también se admiten los ocho chunks de alrededor. |
+| `at` | [`layout:Vec3`](types.md#vec3) | La posición dentro del chunk. En `features`, una declaración de `worldgen_generator` también puede usar los ocho chunks de alrededor. |
 | `nbt` | `bytes` | NBT adicional de la entidad o un valor vacío. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_add_block_entity
 
-Añade una entidad de bloque al chunk en generación. No está disponible en `structure_starts`, `biomes` ni `initial_mobs`.
+Añade una entidad de bloque al chunk en generación. No está disponible en `initial_mobs`. Una declaración de `worldgen_generator` tampoco puede usarla en `structure_starts` ni en `biomes`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición dentro del chunk. En `features` también se admiten los ocho chunks de alrededor. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición dentro del chunk. En `features`, una declaración de `worldgen_generator` también puede usar los ocho chunks de alrededor. |
 | `nbt` | `bytes` | El NBT de la entidad de bloque. |
 
 Devuelve 0 si la operación se completa correctamente.
@@ -432,7 +432,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_place_feature
 
-Coloca un elemento del terreno colocado o, si no hay ninguno con ese ID, un elemento del terreno, solo en `features`. Ocurre después de la llamada, en orden con los bloques puestos, así que las lecturas posteriores de la llamada no lo ven. Devuelve `not_found` si los paquetes de datos no tienen ninguno de los dos.
+Coloca un elemento del terreno colocado o, si no hay ninguno con ese ID, un elemento del terreno, solo en `features`. Ocurre después de la llamada, en orden con los bloques puestos, así que las lecturas posteriores de la llamada no lo ven. Devuelve `not_found` si los paquetes de datos no tienen ninguno de los dos. `budget_exceeded` cuando una etapa de un chunk ya tiene 256 elementos y plantillas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_place_template
 
-Coloca una plantilla de estructura, solo en `features`, después de la llamada y en orden con los bloques puestos. Se omiten los bloques fuera del chunk y de los ocho de alrededor, así que coloca una plantilla mayor desde cada chunk al que llegue. Una plantilla que no existe deja un aviso en el registro.
+Coloca una plantilla de estructura, solo en `features`, después de la llamada y en orden con los bloques puestos. Se omiten los bloques fuera del chunk y de los ocho de alrededor, así que coloca una plantilla mayor desde cada chunk al que llegue. Una plantilla que no existe deja un aviso en el registro. `budget_exceeded` cuando una etapa de un chunk ya tiene 256 elementos y plantillas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Resultado: `i32`. La Y.
 
 ## worldgen_data_write
 
-Guarda datos del plugin con el chunk que se genera. Las etapas posteriores los leen con `worldgen_data_read`. Cuando el chunk está en el mundo, antes del evento `chunk_load`, son los datos guardados del chunk, que `data_read` encuentra con la misma clave. No está disponible en `structure_starts` ni en `biomes`.
+Guarda datos del plugin con el chunk que se genera. Las etapas posteriores los leen con `worldgen_data_read`. Cuando el chunk está en el mundo, antes del evento `chunk_load`, son los datos guardados del chunk, que `data_read` encuentra con la misma clave. No está disponible en `structure_starts`, `biomes` ni `complete`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `key` | `str` | La clave, como en `data_write`. Volver a escribirla reemplaza sus datos. |
-| `value` | `bytes` | Un objeto NBT sin nombre, de hasta 65536 bytes. |
+| `value` | `bytes` | Un objeto NBT sin nombre, de hasta 65536 bytes y 508 niveles de profundidad. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -641,7 +641,7 @@ Resultado: `bytes`. El objeto NBT.
 
 ## worldgen_cache_get
 
-Bytes que cualquier hilo de generación guardó con `worldgen_cache_put` para esta declaración y este mundo. Devuelve `not_found` para una clave que nunca se guardó o que se quitó para hacer sitio, así que hay que estar siempre preparado para volver a calcular el valor. La primera llamada que no encuentra una clave es la que debe calcularla: las demás que la piden esperan hasta que se guarde o esa llamada termine.
+Bytes que cualquier hilo de generación guardó con `worldgen_cache_put` para esta declaración y este mundo. Devuelve `not_found` para una clave que nunca se guardó o que se quitó para hacer sitio, así que hay que estar siempre preparado para volver a calcular el valor. La primera llamada que no encuentra una clave es la que debe calcularla: las demás que la piden esperan hasta que se guarde o esa llamada termine. Las llamadas de punto de aparición y de búsqueda no esperan.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

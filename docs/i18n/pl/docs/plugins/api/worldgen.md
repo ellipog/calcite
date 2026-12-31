@@ -95,7 +95,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_add_entity
 
-Dodaje byt do generowanego chunka. Niedostępne w `structure_starts` i `biomes`.
+Dodaje byt do generowanego chunka. Niedostępne dla zgłoszenia `worldgen_generator` w `structure_starts` i `biomes`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w obrębie chunka. W `features` dozwolone jest też osiem sąsiednich chunków. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w obrębie chunka. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. |
 | `nbt` | `bytes` | Dodatkowe dane NBT bytu. Pole może być puste. |
 
 W razie powodzenia zwraca 0.
 
 ## worldgen_add_block_entity
 
-Dodaje byt blokowy do generowanego chunka. Niedostępne w `structure_starts`, `biomes` i `initial_mobs`.
+Dodaje byt blokowy do generowanego chunka. Niedostępne w `initial_mobs`, a dla zgłoszenia `worldgen_generator` także w `structure_starts` i `biomes`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w obrębie chunka. W `features` dozwolone jest też osiem sąsiednich chunków. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w obrębie chunka. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. |
 | `nbt` | `bytes` | Dane NBT bytu blokowego. |
 
 W razie powodzenia zwraca 0.
@@ -432,7 +432,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_place_feature
 
-Umieszcza rozmieszczony element terenu albo, jeśli nie ma takiego o tym identyfikatorze, zwykły element terenu, tylko w `features`. Dzieje się to po zakończeniu wywołania, w kolejności razem z ustawianymi blokami, więc późniejsze odczyty w wywołaniu go nie widzą. Zwraca `not_found`, jeśli paczki danych nie mają żadnego z nich.
+Umieszcza rozmieszczony element terenu albo, jeśli nie ma takiego o tym identyfikatorze, zwykły element terenu, tylko w `features`. Dzieje się to po zakończeniu wywołania, w kolejności razem z ustawianymi blokami, więc późniejsze odczyty w wywołaniu go nie widzą. Zwraca `not_found`, jeśli paczki danych nie mają żadnego z nich. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_place_template
 
-Umieszcza szablon struktury, tylko w `features`, po zakończeniu wywołania i w kolejności razem z ustawianymi blokami. Bloki poza chunkiem i ośmioma sąsiednimi są pomijane, więc większy szablon umieszczaj z każdego chunka, do którego sięga. Brak szablonu powoduje ostrzeżenie w logu.
+Umieszcza szablon struktury, tylko w `features`, po zakończeniu wywołania i w kolejności razem z ustawianymi blokami. Bloki poza chunkiem i ośmioma sąsiednimi są pomijane, więc większy szablon umieszczaj z każdego chunka, do którego sięga. Brak szablonu powoduje ostrzeżenie w logu. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Wynik: `i32`. Współrzędna Y.
 
 ## worldgen_data_write
 
-Zachowuje dane tej wtyczki z generowanym chunkiem. Późniejsze etapy odczytują je funkcją `worldgen_data_read`. Gdy chunk jest już w świecie, jeszcze przed jego zdarzeniem `chunk_load`, są to zapisane dane chunka, które `data_read` znajduje pod tym samym kluczem. Niedostępne w `structure_starts` i `biomes`.
+Zachowuje dane tej wtyczki z generowanym chunkiem. Późniejsze etapy odczytują je funkcją `worldgen_data_read`. Gdy chunk jest już w świecie, jeszcze przed jego zdarzeniem `chunk_load`, są to zapisane dane chunka, które `data_read` znajduje pod tym samym kluczem. Niedostępne w `structure_starts`, `biomes` i `complete`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `key` | `str` | Klucz, jak w `data_write`. Ponowny zapis zastępuje dane. |
-| `value` | `bytes` | Tag złożony NBT bez nazwy, do 65536 bajtów. |
+| `value` | `bytes` | Tag złożony NBT bez nazwy, do 65536 bajtów i 508 poziomów zagnieżdżenia. |
 
 W razie powodzenia zwraca 0.
 
@@ -641,7 +641,7 @@ Wynik: `bytes`. Tag złożony NBT.
 
 ## worldgen_cache_get
 
-Bajty, które dowolny wątek roboczy generatora zachował funkcją `worldgen_cache_put` dla tego zgłoszenia i świata. Zwraca `not_found` dla klucza, którego nigdy nie zachowano lub który usunięto, aby zwolnić miejsce, więc zawsze bądź gotów obliczyć wartość ponownie. Oblicza ją pierwsze wywołanie, które nie znajdzie klucza. Inne, które o niego pytają, czekają, aż zostanie zachowany lub aż tamto wywołanie się skończy.
+Bajty, które dowolny wątek roboczy generatora zachował funkcją `worldgen_cache_put` dla tego zgłoszenia i świata. Zwraca `not_found` dla klucza, którego nigdy nie zachowano lub który usunięto, aby zwolnić miejsce, więc zawsze bądź gotów obliczyć wartość ponownie. Oblicza ją pierwsze wywołanie, które nie znajdzie klucza. Inne, które o niego pytają, czekają, aż zostanie zachowany lub aż tamto wywołanie się skończy. Wywołania punktu odrodzenia i wyszukiwania nie czekają.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

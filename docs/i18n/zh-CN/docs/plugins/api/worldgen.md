@@ -95,7 +95,7 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 ## worldgen_add_entity
 
-向生成中的区块添加实体。在 `structure_starts` 和 `biomes` 中不可用。
+向生成中的区块添加实体。使用 `worldgen_generator` 的声明在 `structure_starts` 和 `biomes` 中不可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | 实体类型。 |
-| `at` | [`layout:Vec3`](types.md#vec3) | 区块内的位置。在 `features` 中，也可以是周围的八个区块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 区块内的位置。在 `features` 中，使用 `worldgen_generator` 的声明也可以使用周围的八个区块。 |
 | `nbt` | `bytes` | 实体的额外 NBT，也可为空。 |
 
 成功时返回 0。
 
 ## worldgen_add_block_entity
 
-向生成中的区块添加方块实体。在 `structure_starts`、`biomes` 和 `initial_mobs` 中不可用。
+向生成中的区块添加方块实体。在 `initial_mobs` 中不可用。使用 `worldgen_generator` 的声明在 `structure_starts` 和 `biomes` 中也不可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | 区块内的位置。在 `features` 中，也可以是周围的八个区块。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 区块内的位置。在 `features` 中，使用 `worldgen_generator` 的声明也可以使用周围的八个区块。 |
 | `nbt` | `bytes` | 方块实体的 NBT。 |
 
 成功时返回 0。
@@ -432,7 +432,7 @@ int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, 
 
 ## worldgen_place_feature
 
-放置一个已放置地物；如果没有该 ID 的已放置地物，则放置地物。仅可用于 `features`。放置在调用之后进行，与设置的方块按同一顺序执行，因此本次调用中之后的读取看不到它。如果数据包中两者都没有，返回 `not_found`。
+放置一个已放置地物；如果没有该 ID 的已放置地物，则放置地物。仅可用于 `features`。放置在调用之后进行，与设置的方块按同一顺序执行，因此本次调用中之后的读取看不到它。如果数据包中两者都没有，返回 `not_found`。区块的一个阶段已有 256 个地物和模板时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, s
 
 ## worldgen_place_template
 
-放置一个结构模板，仅可用于 `features`，在调用之后进行，与设置的方块按同一顺序执行。该区块及其周围八个区块之外的方块会被略过，因此更大的模板应从它延伸到的每个区块分别放置。不存在的模板会在日志中留下警告。
+放置一个结构模板，仅可用于 `features`，在调用之后进行，与设置的方块按同一顺序执行。该区块及其周围八个区块之外的方块会被略过，因此更大的模板应从它延伸到的每个区块分别放置。不存在的模板会在日志中留下警告。区块的一个阶段已有 256 个地物和模板时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 
 ## worldgen_data_write
 
-将插件的数据随正在生成的区块一起保存。之后的阶段用 `worldgen_data_read` 读取。区块进入世界后、`chunk_load` 事件之前，它们会成为区块的已保存数据，可用 `data_read` 以相同的键读取。在 `structure_starts` 和 `biomes` 中不可用。
+将插件的数据随正在生成的区块一起保存。之后的阶段用 `worldgen_data_read` 读取。区块进入世界后、`chunk_load` 事件之前，它们会成为区块的已保存数据，可用 `data_read` 以相同的键读取。在 `structure_starts`、`biomes` 和 `complete` 中不可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `key` | `str` | 键，与 `data_write` 相同。再次写入会替换其数据。 |
-| `value` | `bytes` | 未命名的 NBT 对象，最多 65536 字节。 |
+| `value` | `bytes` | 未命名的 NBT 对象，最多 65536 字节，嵌套最多 508 层。 |
 
 成功时返回 0。
 
@@ -641,7 +641,7 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 ## worldgen_cache_get
 
-任一生成工作线程用 `worldgen_cache_put` 为此声明和此世界保存的字节。对于从未保存或为腾出空间而被移除的键，返回 `not_found`，因此应随时准备重新计算该值。首个未找到某个键的调用负责计算该值：其他请求该键的调用会等待，直到该值被保存或该调用结束。
+任一生成工作线程用 `worldgen_cache_put` 为此声明和此世界保存的字节。对于从未保存或为腾出空间而被移除的键，返回 `not_found`，因此应随时准备重新计算该值。首个未找到某个键的调用负责计算该值：其他请求该键的调用会等待，直到该值被保存或该调用结束。出生点和查找调用不会等待。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

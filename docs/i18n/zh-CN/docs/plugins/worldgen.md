@@ -257,18 +257,18 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_section_read(section_y)` | 一个 `ChunkSection`：按索引 `(y * 16 + z) * 16 + x` 排列的 4096 个方块状态 ID、64 个生物群系 ID，以及非空气方块数。`section_y` 是区块段的索引，即方块 Y 除以 16。 | 区块段超出世界范围时返回 `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。在 `initial_mobs` 中返回 `wrong_phase`。 |
 | `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。高度图不存在，或高度超出该范围时返回 `bad_argument`。`heights` 不是 1024 字节时返回 `bad_layout`。在 `initial_mobs`, `complete` 中返回 `wrong_phase`。 |
-| `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。坐标不是有限值或超出世界界限、非空 NBT 不是单个复合标签，或 NBT 含有 `Passengers` 时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；句柄不是实体类型时返回 `bad_handle`；NBT 格式错误时返回 `bad_layout`。 |
-| `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。NBT 格式错误时返回 `bad_layout`；NBT 不是单个复合标签，或 `id` 缺失、不是标识符、或未指名任何方块实体时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；在 `initial_mobs` 中返回 `wrong_phase`。 |
+| `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。坐标不是有限值或超出世界界限、非空 NBT 不是单个复合标签，或 NBT 含有 `Passengers` 时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；句柄不是实体类型时返回 `bad_handle`；NBT 格式错误时返回 `bad_layout`。在 `features` 中，使用 `worldgen_generator` 的声明也可以使用周围的八个区块；在 `structure_starts` 和 `biomes` 中则返回 `wrong_phase`。 |
+| `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。NBT 格式错误时返回 `bad_layout`；NBT 不是单个复合标签，或 `id` 缺失、不是标识符、或未指名任何方块实体时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；在 `initial_mobs` 中返回 `wrong_phase`。在 `features` 中，使用 `worldgen_generator` 的声明也可以使用周围的八个区块；在 `structure_starts` 和 `biomes` 中则返回 `wrong_phase`。 |
 | `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | 在阶段调用中使用 `id_resolve` 从 `REGISTRY_DENSITY_FUNCTION` 解析函数。采样使用正在生成的维度的种子和数据包，不消耗阶段的随机数。句柄不是密度函数注册表条目时返回 `bad_handle`。阶段没有密度源时返回 `wrong_phase`。采样失败时返回 `bad_argument`。 |
-| `worldgen_cache_get(key)`、`worldgen_cache_put(key, value)` | 此声明的工作线程在此世界中共享的字节。键最多 64 字节，值最多 16 MiB。 | 键不存在时返回 `not_found`。 |
+| `worldgen_cache_get(key)`、`worldgen_cache_put(key, value)` | 此声明的工作线程在此世界中共享的字节。键最多 64 字节，值最多 16 MiB。 | 键不存在时返回 `not_found`。出生点和查找调用不会等待。 |
 | `worldgen_block_get(pos)`、`worldgen_section_read_at(chunk_x, section_y, chunk_z)` | 一个方块的状态，或一个区块段。 | 在区块之外返回 `out_of_region`；在 `features` 中，则是在周围八个区块之外。 |
 | `worldgen_block_set(pos, state, flags)` | 无。 | 仅可用于 `features`。 |
 | `worldgen_schedule_tick(pos, target, priority)` | 无。区块加载后，方块或流体会执行计划刻。 | |
 | `worldgen_place_vanilla(parts)` | 无。原版在阶段结果上放置生物群系的地物、结构部件或进行雕刻。 | 已运行过的部分返回 `conflict`。在 `surface_and_carvers` 之外雕刻，或在 `features` 之外使用其他部分，返回 `wrong_phase`。 |
-| `worldgen_place_feature(id, pos, seed)` | 无。 | 仅可用于 `features`。地物不存在时返回 `not_found`。 |
-| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | 无。 | 仅可用于 `features`。模板不存在时会在日志中留下警告。 |
+| `worldgen_place_feature(id, pos, seed)` | 无。 | 仅可用于 `features`。地物不存在时返回 `not_found`。区块的一个阶段已有 256 个地物和模板时返回 `budget_exceeded`。 |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | 无。 | 仅可用于 `features`。模板不存在时会在日志中留下警告。区块的一个阶段已有 256 个地物和模板时返回 `budget_exceeded`。 |
 | `worldgen_start_structure(structure, any_biome)` | 无。由原版布置结构。 | 仅可用于 `structure_starts`。 |
-| `worldgen_data_write(key, value)`、`worldgen_data_read(chunk_x, chunk_z, key)` | 随区块保存的插件数据，每项最多 64 KiB。 | 没有数据时返回 `not_found`。 |
+| `worldgen_data_write(key, value)`、`worldgen_data_read(chunk_x, chunk_z, key)` | 随区块保存的插件数据，每项最多 64 KiB。 | 没有数据时返回 `not_found`。NBT 超过 508 层时返回 `bad_layout`，在 `structure_starts`、`biomes` 和 `complete` 中返回 `wrong_phase`。 |
 
 以下调用返回该维度原版生成器的结果，适用于世界任意位置，与插件在那里生成的内容无关：`worldgen_height_at`、`worldgen_column_read`、`worldgen_biome_at`、`worldgen_climate` 和 `worldgen_sea_level`。
 

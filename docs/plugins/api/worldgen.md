@@ -95,7 +95,7 @@ Returns 0 on success.
 
 ## worldgen_add_entity
 
-Adds an entity to the chunk being generated. Not available in `structure_starts` and `biomes`.
+Adds an entity to the chunk being generated. Not available to a `worldgen_generator` claim in `structure_starts` and `biomes`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, inside the chunk. In `features`, the eight chunks around it are allowed too. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where, inside the chunk. In `features`, a `worldgen_generator` claim may use the eight chunks around it too. |
 | `nbt` | `bytes` | Extra entity NBT, or empty. |
 
 Returns 0 on success.
 
 ## worldgen_add_block_entity
 
-Adds a block entity to the chunk being generated. Not available in `structure_starts`, `biomes` and `initial_mobs`.
+Adds a block entity to the chunk being generated. Not available in `initial_mobs`, or to a `worldgen_generator` claim in `structure_starts` and `biomes`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where, inside the chunk. In `features`, the eight chunks around it are allowed too. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where, inside the chunk. In `features`, a `worldgen_generator` claim may use the eight chunks around it too. |
 | `nbt` | `bytes` | The block entity's NBT. |
 
 Returns 0 on success.
@@ -432,7 +432,7 @@ Returns 0 on success.
 
 ## worldgen_place_feature
 
-Places a placed feature, or a feature if there's no placed feature with that ID, in `features` only. It happens after the call returns, in order with the blocks set, so later reads in the call don't see it. Returns `not_found` if the data packs have neither.
+Places a placed feature, or a feature if there's no placed feature with that ID, in `features` only. It happens after the call returns, in order with the blocks set, so later reads in the call don't see it. Returns `not_found` if the data packs have neither. `budget_exceeded` once one stage of a chunk has 256 features and templates.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ Returns 0 on success.
 
 ## worldgen_place_template
 
-Places a structure template, in `features` only, after the call returns and in order with the blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger template from every chunk it reaches. A template that doesn't exist logs a warning.
+Places a structure template, in `features` only, after the call returns and in order with the blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger template from every chunk it reaches. A template that doesn't exist logs a warning. `budget_exceeded` once one stage of a chunk has 256 features and templates.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Result: `i32`. The Y.
 
 ## worldgen_data_write
 
-Keeps data of this plugin's with the chunk being generated. Later stages read it with `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the chunk's saved data, which `data_read` has under the same key. Not available in `structure_starts` and `biomes`.
+Keeps data of this plugin's with the chunk being generated. Later stages read it with `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the chunk's saved data, which `data_read` has under the same key. Not available in `structure_starts`, `biomes` and `complete`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `key` | `str` | The key, as for `data_write`. Writing it again replaces it. |
-| `value` | `bytes` | An unnamed NBT compound, up to 65536 bytes. |
+| `value` | `bytes` | An unnamed NBT compound, up to 65536 bytes and 508 levels deep. |
 
 Returns 0 on success.
 
@@ -641,7 +641,7 @@ Result: `bytes`. The NBT compound.
 
 ## worldgen_cache_get
 
-Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world. Returns `not_found` for a key that was never kept or was dropped to make room, so always be ready to work it out again. The first call to miss a key is the one to work it out: others that ask for it wait until it's kept or that call ends.
+Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world. Returns `not_found` for a key that was never kept or was dropped to make room, so always be ready to work it out again. The first call to miss a key is the one to work it out: others that ask for it wait until it's kept or that call ends. Spawn and lookup calls don't wait.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

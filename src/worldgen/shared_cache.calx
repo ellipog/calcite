@@ -1,58 +1,253 @@
 /// What the workers of a whole generator's claim share while it makes chunks (CAL-2663), such as
 /// an eroded region many chunks are cut from. Each value is worked out from its key, the seed and
 /// the config alone, so which worker keeps it, and whether it's still there, changes no chunk.
+///
+/// The first call to miss a key works its bytes out, and the others that want it wait until it has
+/// put them or ends. A call that would wait on itself through others works them out too.
 module worldgen.shared_cache
 
+import std.sync.{Held, Lock, wait_word, wake_all}
 import std.thread
 import std.thread.{Task}
-
-extern "C" fn calcite_shared_cache_new(limit: u64) -> u64
-extern "C" fn calcite_shared_cache_free(cache: u64)
-extern "C" fn calcite_shared_cache_put(cache: u64, key: *const u8, key_len: u64, value: *const u8, len: u64)
-extern "C" fn calcite_shared_cache_take(cache: u64, owner: u64, key: *const u8, key_len: u64, len: *u64) -> u64
-extern "C" fn calcite_shared_cache_leave(cache: u64, owner: u64)
-extern "C" fn calcite_shared_cache_read(held: u64, into: *u8)
+import std.time.{Instant}
 
 pub const MAX_SHARED_KEY: usize = 64
 pub const MAX_SHARED_VALUE: usize = 16777216
 /// How much one plugin's generation workers may keep. The least lately read goes first.
 pub const SHARED_CACHE_BYTES: u64 = 268435456
+// What one kept value counts beside its key and its bytes.
+const ENTRY_BYTES: u64 = 128
+// How many keys one call works out at a time that others wait for. It's told of a miss past them
+// all the same, and others that want the key work it out too.
+const MAX_FLIGHTS: usize = 256
+// The longest a call waits for one key, should the call that has it never end.
+const LONGEST_WAIT_NS: u64 = 30000000000
 
-/// The C side takes a lock for each call.
-@handle
-pub struct SharedCache {
-    at: u64
+struct Entry {
+    bytes: Shared<List<u8>>
+    size: u64
+    // When it was last read, as `CacheState.clock` counts.
+    read: u64
 }
 
-impl SharedCache {
-    fn drop(mut self) {
-        unsafe { calcite_shared_cache_free(self.at) }
+// A key the call `owner` is working the bytes out for, and whether a call waits for it.
+struct Flight {
+    owner: u64
+    waited: bool = false
+}
+
+struct CacheState {
+    limit: u64
+    held: u64 = 0
+    clock: u64 = 0
+    closed: bool = false
+    entries: Map<List<u8>, Entry> = Map<List<u8>, Entry>()
+    // The key of each entry by when it was last read.
+    ages: SortedMap<u64, List<u8>> = SortedMap<u64, List<u8>>()
+    flights: Map<List<u8>, Flight> = Map<List<u8>, Flight>()
+    // The keys each call is working out, and the one a call waits for.
+    working: Map<u64, Set<List<u8>>> = Map<u64, Set<List<u8>>>()
+    waits: Map<u64, List<u8>> = Map<u64, List<u8>>()
+}
+
+impl CacheState {
+    fn read(mut self, key: List<u8>) -> Shared<List<u8>>? {
+        if not self.entries.contains(key) { return none }
+        self.clock += 1
+        _ = self.ages.remove(self.entries[key].read)
+        self.entries[key].read = self.clock
+        self.ages.insert(self.clock, key.copy())
+        return some(self.entries[key].bytes.copy())
     }
 
-    pub fn new(limit: u64 = SHARED_CACHE_BYTES) -> SharedCache {
-        return SharedCache { at: unsafe { calcite_shared_cache_new(limit) } }
-    }
-
-    /// Whether `key` is kept, `out` set to its bytes where it is. Where another call is working
-    /// them out, this waits for it. Where none is, the call `owner`, which isn't 0, is to: the
-    /// others wait until it puts them or `leave`s.
-    pub fn get(self, owner: u64, key: List<u8>, out: mut List<u8>) -> bool {
-        var len: [u64; 1] = [0]
-        let held = unsafe { calcite_shared_cache_take(self.at, owner, key.as_ptr(), u64(key.len()), len.as_mut_ptr()) }
-        if held == 0 { return false }
-        out = [0u8; usize.wrap(len[0])]
-        unsafe { calcite_shared_cache_read(held, out.as_mut_ptr()) }
+    // Whether what the flight for `key` waits for comes back to the call `owner`.
+    fn comes_back(self, key: List<u8>, owner: u64) -> bool {
+        var at = key.copy()
+        // No call waits for more than one key, so this visits each of them once at most.
+        for _ in 0..=self.waits.len() {
+            let flight = self.flights.find(at) else return false
+            if flight.owner == owner { return true }
+            let next = self.waits.find(flight.owner) else return false
+            at = next.copy()
+        }
         return true
     }
 
-    /// Ends the call `owner`, which works out nothing more.
+    fn take_off(mut self, owner: u64, key: List<u8>) {
+        if not self.working.contains(owner) { self.working.insert(owner, Set<List<u8>>()) }
+        if self.working[owner].len() >= MAX_FLIGHTS { return }
+        self.working[owner].insert(key.copy())
+        self.flights.insert(key.copy(), Flight { owner: owner })
+    }
+
+    // Ends the flight for `key`, and gives whether a call waits for it.
+    fn land(mut self, key: List<u8>) -> bool {
+        let flight = self.flights.remove(key) else return false
+        if self.working.contains(flight.owner) {
+            self.working[flight.owner].remove(key)
+            if self.working[flight.owner].is_empty() { _ = self.working.remove(flight.owner) }
+        }
+        return flight.waited
+    }
+
+    // Keeps `bytes` under `key`, and gives what made way for them, to free once the lock is let go.
+    fn keep(mut self, key: List<u8>, bytes: own Shared<List<u8>>) -> List<Entry> {
+        var dropped = List<Entry>()
+        let size = ENTRY_BYTES + u64(key.len()) + u64(bytes.value.len())
+        // One larger than all there's room for isn't kept.
+        if size > self.limit or self.entries.contains(key) { return dropped }
+        while self.held + size > self.limit {
+            let (_, oldest) = self.ages.pop_first() else break
+            if let entry = self.entries.remove(oldest) {
+                self.held -= entry.size
+                dropped.push(entry)
+            }
+        }
+        self.clock += 1
+        self.held += size
+        self.ages.insert(self.clock, key.copy())
+        self.entries.insert(key.copy(), Entry { bytes: bytes, size: size, read: self.clock })
+        return dropped
+    }
+}
+
+// The state while this thread has the lock.
+struct Open {
+    held: Held
+    state: Box<CacheState>
+}
+
+/// A plugin's call can't use a queue or make an event, so the state is at an address of the
+/// server's own memory, which only the thread that has `lock` reads or changes. The host calls that
+/// come here allocate there too, never in the plugin's heap. Nothing between `open` and `shut` can
+/// panic, so the lock is always given back.
+@handle
+pub struct SharedCache {
+    lock: Lock
+    // A `Box<CacheState>`'s.
+    state: u64
+    // A `Box<u32>`'s. The calls that wait sleep on it, and it goes up when a key one waits for is
+    // no longer worked out.
+    turn: u64
+}
+
+impl SharedCache {
+    pub fn new(limit: u64 = SHARED_CACHE_BYTES) -> SharedCache {
+        unsafe {
+            return SharedCache {
+                lock: Lock.new("a generator's shared cache"),
+                state: u64(Box(CacheState { limit: limit }).into_ptr().addr()),
+                turn: u64(Box(0u32).into_ptr().addr()),
+            }
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            _ = usize.wrap(self.state).to_ptr<CacheState>().to_box()
+            _ = usize.wrap(self.turn).to_ptr<u32>().to_box()
+        }
+    }
+
+    fn open(self) -> Open {
+        unsafe {
+            let held = self.lock.take_brief()
+            return Open { held: held, state: usize.wrap(self.state).to_ptr<CacheState>().to_box() }
+        }
+    }
+
+    // Gives the lock back, and wakes the calls that wait where `wake`.
+    fn shut(self, open: own Open, wake: bool = false) {
+        unsafe {
+            let turn = usize.wrap(self.turn).to_ptr<u32>()
+            _ = open.state.into_ptr()
+            if wake { _ = turn.atomic_fetch_add_acq_rel(1) }
+            open.held.give()
+            if wake { wake_all(turn) }
+        }
+    }
+
+    /// Whether `key` is kept, `out` set to its bytes where it is. Where another call is working
+    /// them out, this waits for it. Where none is, the call `owner` is to: the others wait until it
+    /// puts them or `leave`s. A call whose `owner` is 0 neither waits nor keeps others waiting.
+    pub fn get(self, owner: u64, key: List<u8>, out: mut List<u8>) -> bool {
+        var open = self.open()
+        var found = open.state.value.read(key)
+        if found == none and owner != 0 {
+            let began = unsafe { Instant.now() }
+            while not open.state.value.closed {
+                if not open.state.value.flights.contains(key) {
+                    open.state.value.take_off(owner, key)
+                    break
+                }
+                let waited = unsafe { Instant.now() }.nanos_since(began)
+                if waited >= LONGEST_WAIT_NS or open.state.value.comes_back(key, owner) { break }
+                open.state.value.flights[key].waited = true
+                open.state.value.waits.insert(owner, key.copy())
+                // Read with the lock, so a key that's put before the sleep begins ends it at once.
+                let turn = unsafe { usize.wrap(self.turn).to_ptr<u32>().atomic_load_acquire() }
+                self.shut(open)
+                _ = unsafe { wait_word(usize.wrap(self.turn).to_ptr<u32>(), turn, LONGEST_WAIT_NS - waited) }
+                open = self.open()
+                _ = open.state.value.waits.remove(owner)
+                found = open.state.value.read(key)
+                if found != none { break }
+            }
+        }
+        self.shut(open)
+        // The copy keeps no other call out.
+        let bytes = found else return false
+        out = bytes.value.copy()
+        return true
+    }
+
+    /// Ends the call `owner`: what it was working out and didn't put is anyone's again.
     pub fn leave(self, owner: u64) {
-        unsafe { calcite_shared_cache_leave(self.at, owner) }
+        var open = self.open()
+        var wake = false
+        if let keys = open.state.value.working.remove(owner) {
+            for key in keys {
+                if open.state.value.land(key) { wake = true }
+            }
+        }
+        self.shut(open, wake)
     }
 
     /// Keeps `value` under `key` unless something is kept there.
     pub fn put(self, key: List<u8>, value: List<u8>) {
-        unsafe { calcite_shared_cache_put(self.at, key.as_ptr(), u64(key.len()), value.as_ptr(), u64(value.len())) }
+        let bytes = Shared(value.copy())
+        var open = self.open()
+        var dropped = List<Entry>()
+        var wake = false
+        if not open.state.value.closed {
+            wake = open.state.value.land(key)
+            dropped = open.state.value.keep(key, bytes)
+        }
+        self.shut(open, wake)
+        dropped.clear()
+    }
+
+    /// Drops all that's kept, ends every wait, and keeps nothing from now on.
+    pub fn close(self) {
+        var open = self.open()
+        open.state.value = CacheState { limit: 0, closed: true }
+        self.shut(open, wake: true)
+    }
+
+    /// How many keys are being worked out, and how many calls wait for one.
+    pub fn calls_for_test(self) -> (usize, usize) {
+        let open = self.open()
+        let calls = (open.state.value.flights.len(), open.state.value.waits.len())
+        self.shut(open)
+        return calls
+    }
+
+    fn held_for_test(self) -> (u64, usize) {
+        let open = self.open()
+        let held = open.state.value.held
+        let flights = open.state.value.flights.len()
+        self.shut(open)
+        return (held, flights)
     }
 }
 
@@ -138,4 +333,86 @@ fn calls_that_would_wait_for_each_other_dont() {
     assert(found.wait()! == (true, [5]), "2 goes on")
     next.send(true)
     t.join()
+}
+
+@test
+fn the_least_lately_read_makes_way() {
+    // Room for three values of 100 bytes.
+    let cache = SharedCache.new(3 * (ENTRY_BYTES + 101))
+    var out = List<u8>()
+    for i in 1..=3u8 { cache.put([i], [i; 100]) }
+    assert(cache.held_for_test().0 == 3 * (ENTRY_BYTES + 101), "each counts its key, its bytes and what it takes to keep: {cache.held_for_test().0}")
+    assert(cache.get(0, [1], mut out) and out == [1; 100], "the first is read again")
+    cache.put([4], [4; 100])
+    assert(not cache.get(0, [2], mut out), "the second was read longest ago")
+    for i in [1u8, 3, 4] { assert(cache.get(0, [i], mut out) and out == [i; 100], "{i} is kept") }
+    // A larger one takes the place of as many as it needs.
+    cache.put([5], [5; 250])
+    assert(cache.held_for_test().0 == ENTRY_BYTES + 251 + ENTRY_BYTES + 101, "two made way: {cache.held_for_test().0}")
+    assert(cache.get(0, [4], mut out) and cache.get(0, [5], mut out), "the last read and the new one are kept")
+}
+
+@test
+fn a_value_with_no_room_isnt_kept() {
+    let cache = SharedCache.new(ENTRY_BYTES + 101)
+    var out = List<u8>()
+    cache.put([1], [1; 100])
+    assert(not cache.get(1, [2], mut out), "nothing's kept yet")
+    cache.put([2], [2; 101])
+    assert(cache.held_for_test() == (ENTRY_BYTES + 101, 0), "it isn't kept, and its key is anyone's: {cache.held_for_test()}")
+    assert(cache.get(0, [1], mut out), "what was kept is still")
+    // The first put of a key stays.
+    cache.put([1], [9])
+    assert(cache.get(0, [1], mut out) and out.len() == 100, "a key's bytes don't change")
+}
+
+@test
+fn closing_ends_each_wait_and_keeps_nothing() {
+    let cache = Shared(SharedCache.new())
+    var out = List<u8>()
+    cache.value.put([8], [8])
+    assert(not cache.value.get(1, [1], mut out), "1 works it out")
+    var found = Receiver<(bool, List<u8>)>()
+    let turn = Receiver<bool>()
+    var next = turn.sender()
+    let t = unsafe { Thread.spawn(TestCall { cache: cache.copy(), owner: 2, key: [1], turns: turn, found: found.sender() }) }
+    next.send(true)
+    assert(unsafe { found.wait_for(50000000) } == none, "2 waits for 1")
+    cache.value.close()
+    assert(found.wait()! == (false, []), "2 works it out itself")
+    next.send(true)
+    t.join()
+    // The calls that still run find nothing, keep nothing and wait for nobody.
+    assert(not cache.value.get(1, [8], mut out), "what was kept is gone")
+    cache.value.put([1], [1])
+    assert(not cache.value.get(1, [1], mut out) and not cache.value.get(3, [1], mut out), "nothing more is kept")
+    cache.value.leave(1)
+    cache.value.close()
+    assert(cache.value.held_for_test() == (0, 0), "it's empty")
+}
+
+@test
+fn a_call_keeps_others_waiting_for_so_many_keys() {
+    let cache = SharedCache.new()
+    var out = List<u8>()
+    for i in 0..40000u32 { assert(not cache.get(1, [u8.wrap(i), u8.wrap(i >> 8)], mut out), "nothing's kept") }
+    assert(cache.held_for_test() == (0, MAX_FLIGHTS), "a call has {cache.held_for_test().1} keys at a time")
+    // One past them is anyone's to work out.
+    assert(not cache.get(2, [0x3F, 0x9C], mut out), "2 works it out without a wait")
+    // A key it put makes room for another.
+    cache.put([0, 0], [1])
+    assert(not cache.get(1, [1, 2, 3], mut out) and cache.held_for_test().1 == MAX_FLIGHTS + 1, "a new key of 1's, and 2's: {cache.held_for_test().1}")
+    cache.leave(1)
+    assert(cache.held_for_test().1 == 1, "2's is left")
+}
+
+@test
+fn a_call_without_an_owner_waits_for_nobody() {
+    let cache = SharedCache.new()
+    var out = List<u8>()
+    assert(not cache.get(1, [1], mut out), "1 works it out")
+    let began = unsafe { Instant.now() }
+    assert(not cache.get(0, [1], mut out) and not cache.get(0, [2], mut out), "neither is kept")
+    assert(unsafe { Instant.now() }.nanos_since(began) < 5000000000, "it didn't wait")
+    assert(cache.held_for_test().1 == 1, "and it has no key others wait for")
 }

@@ -1357,7 +1357,7 @@ impl StagePlan {
                 call.worker = some(worker)
             }
             if let store = call.store.take() {
-                if let StageRunner.Wasm(stores) = slot.value.runner { stores.give(store) }
+                if let StageRunner.Wasm(stores) = slot.value.runner { stores.give(store, spare: slot.value.whole) }
             }
             if let report = call.outcome.take() {
                 let (out, logs) = report
@@ -1965,9 +1965,14 @@ impl Plugin {
         return self.shared.copy()
     }
 
+    /// How many keys its running calls work out for its shared cache, and how many calls wait.
+    pub fn shared_calls_for_test(self) -> (usize, usize) {
+        return if let cache = self.shared { cache.value.calls_for_test() } else { (0, 0) }
+    }
+
     fn stop_terrain(mut self) {
-        // Those a running call has are dropped when it ends.
-        self.shared = none
+        // A running call still has it, but waits no longer and finds nothing kept.
+        if let cache = self.shared.take() { cache.value.close() }
         if let pool = self.pool { pool.account.close() }
         for lease in mut self.terrain_stops { lease.stop.send(true) }
         self.terrain_stops.clear()
@@ -2013,9 +2018,13 @@ pub struct TerrainSlot {
     seed: i64
     // What the plugin's workers share (CAL-2663).
     shared: Shared<SharedCache>? = none
+    // Whether the claim is a whole generator's (CAL-2663).
+    whole: bool = false
 }
 
 pub struct TerrainWorker {
+    // Whether its claim is a whole generator's (CAL-2663).
+    whole: bool = false
     cache: Shared<List<u8>>? = none
     owner: TerrainOwner? = none
     claim: AbiHandle
@@ -2180,7 +2189,8 @@ impl TerrainSlot {
         bindings.plugin = self.plugin
         bindings.worldgen_shared = self.shared.copy()
         bindings.worldgen_world = self.info.world
-        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
+        bindings.worldgen_waits = true
+        return TerrainWorker { whole: self.whole, account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
 
@@ -2209,6 +2219,7 @@ impl TerrainWorker {
         bindings.worldgen_config = self.bindings.worldgen_config.copy()
         bindings.worldgen_shared = self.bindings.worldgen_shared.copy()
         bindings.worldgen_world = self.bindings.worldgen_world
+        bindings.worldgen_waits = true
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
@@ -2248,7 +2259,7 @@ impl TerrainWorker {
                 ok(some(inst)) => {
                     var ready = inst
                     let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String("worldgen.base_height"))
-                    stores.give(ready)
+                    stores.give(ready, spare: self.whole)
                     called
                 },
                 ok(none) => {
@@ -2330,7 +2341,7 @@ impl TerrainWorker {
                 ok(some(inst)) => {
                     var ready = inst
                     let called = wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler), clock)
-                    stores.give(ready)
+                    stores.give(ready, spare: self.whole)
                     called
                 },
                 ok(none) => {
@@ -2366,6 +2377,7 @@ impl TerrainWorker {
         var bindings = self.bindings.copy()
         var generation = try Generation.bind(info, bindings.worlds, bindings.custom.value, states, chunk)
         generation.density = self.density.copy()
+        generation.whole = self.whole
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         bindings.worldgen_raw_seed = some(self.seed)
@@ -2385,7 +2397,7 @@ impl TerrainWorker {
                 ok(some(inst)) => {
                     var ready = inst
                     let called = wasm_worker_call_with_clock(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"), clock)
-                    stores.give(ready)
+                    stores.give(ready, spare: self.whole)
                     called
                 },
                 ok(none) => {
@@ -2406,7 +2418,7 @@ impl TerrainWorker {
         if out.fault == none and out.code() >= 0 and info.stage != WORLDGEN_STAGE_COMPLETE {
             let gen = self.host.continued_generation()!
             chunk = gen.value.chunk()
-            gen.value.commit(out.effects.value.sections, mut chunk)
+            if info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS { gen.value.commit_starts(out.effects.value.sections, mut chunk) } else { gen.value.commit(out.effects.value.sections, mut chunk) }
         }
         self.host.end()
         let logs = self.host.take_logs()
@@ -6837,8 +6849,15 @@ impl PluginHost {
         return owned
     }
 
-    /// Whether a plugin's worldgen provider is selected for the dimension.
-    pub fn generates(self, world: usize) -> bool { return world < self.dimensions.len() and not self.dimensions[world].1.is_empty() }
+    /// Whether a plugin's worldgen provider was selected to make part of the dimension's chunks, one
+    /// that's disabled by now included, as the chunks it made part of may still come.
+    pub fn generates(self, world: usize) -> bool {
+        if world >= self.dimensions.len() { return false }
+        for p in self.plugins {
+            if not p.makes_chunks.is_empty() and p.makes_chunks.contains(self.dimensions[world].1) { return true }
+        }
+        return false
+    }
 
     /// What providers kept with a chunk, made their plugins' own data (CAL-2663).
     pub fn keep_records(mut self, world: String, x: i32, z: i32, kept: List<KeptRecord>) -> List<String> {
@@ -7058,6 +7077,7 @@ impl PluginHost {
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
         slot.shared = self.plugins[i].shared_cache()
+        slot.whole = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_owns(claim)
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
             let pool = TerrainPool { permits: Shared(Receiver<bool>()), account: slot.account.copy() }
@@ -7240,8 +7260,13 @@ impl PluginHost {
         let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
         let worlds = some(Shared(self.dimensions.copy()))
+        let whole = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_owns(claim)
         let gen = match Generation.bind(info, worlds, self.bindings.custom.value, table, chunk) {
-            ok(g) => Shared(g),
+            ok(g) => {
+                var bound = g
+                bound.whole = whole
+                Shared(bound)
+            },
             err(status) => return status,
         }
         var input = List<u8>()

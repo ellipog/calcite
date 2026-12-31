@@ -95,7 +95,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_add_entity
 
-Adiciona uma entidade ao chunk em geração. Não está disponível em `structure_starts` nem em `biomes`.
+Adiciona uma entidade ao chunk em geração. Uma reivindicação de `worldgen_generator` não pode usá-la em `structure_starts` nem em `biomes`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade. |
-| `at` | [`layout:Vec3`](types.md#vec3) | A posição dentro do chunk. Em `features`, os oito chunks ao redor também são aceitos. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição dentro do chunk. Em `features`, uma reivindicação de `worldgen_generator` também pode usar os oito chunks ao redor. |
 | `nbt` | `bytes` | NBT adicional da entidade ou um valor vazio. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_add_block_entity
 
-Adiciona uma entidade de bloco ao chunk em geração. Não está disponível em `structure_starts`, `biomes` nem `initial_mobs`.
+Adiciona uma entidade de bloco ao chunk em geração. Não está disponível em `initial_mobs`. Uma reivindicação de `worldgen_generator` também não pode usá-la em `structure_starts` nem em `biomes`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição dentro do chunk. Em `features`, os oito chunks ao redor também são aceitos. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição dentro do chunk. Em `features`, uma reivindicação de `worldgen_generator` também pode usar os oito chunks ao redor. |
 | `nbt` | `bytes` | O NBT da entidade de bloco. |
 
 Retorna 0 se a operação for bem-sucedida.
@@ -432,7 +432,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_place_feature
 
-Posiciona um elemento do terreno posicionado ou, se não houver nenhum com esse ID, um elemento do terreno, somente em `features`. Isso acontece depois da chamada, em ordem com os blocos colocados, então as leituras seguintes da chamada não o veem. Retorna `not_found` se os pacotes de dados não tiverem nenhum dos dois.
+Posiciona um elemento do terreno posicionado ou, se não houver nenhum com esse ID, um elemento do terreno, somente em `features`. Isso acontece depois da chamada, em ordem com os blocos colocados, então as leituras seguintes da chamada não o veem. Retorna `not_found` se os pacotes de dados não tiverem nenhum dos dois. `budget_exceeded` quando uma etapa de um chunk já tem 256 elementos do terreno e modelos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_place_template
 
-Posiciona um modelo de estrutura, somente em `features`, depois da chamada e em ordem com os blocos colocados. Os blocos fora do chunk e dos oito ao redor são ignorados, então posicione um modelo maior a partir de cada chunk que ele alcança. Um modelo que não existe gera um aviso no log.
+Posiciona um modelo de estrutura, somente em `features`, depois da chamada e em ordem com os blocos colocados. Os blocos fora do chunk e dos oito ao redor são ignorados, então posicione um modelo maior a partir de cada chunk que ele alcança. Um modelo que não existe gera um aviso no log. `budget_exceeded` quando uma etapa de um chunk já tem 256 elementos do terreno e modelos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ Resultado: `i32`. O Y.
 
 ## worldgen_data_write
 
-Guarda dados do plugin com o chunk que está sendo gerado. As etapas seguintes os leem com `worldgen_data_read`. Quando o chunk está no mundo, antes do evento `chunk_load`, eles são os dados salvos do chunk, que `data_read` encontra com a mesma chave. Não está disponível em `structure_starts` nem em `biomes`.
+Guarda dados do plugin com o chunk que está sendo gerado. As etapas seguintes os leem com `worldgen_data_read`. Quando o chunk está no mundo, antes do evento `chunk_load`, eles são os dados salvos do chunk, que `data_read` encontra com a mesma chave. Não está disponível em `structure_starts`, `biomes` nem `complete`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `key` | `str` | A chave, como em `data_write`. Gravá-la de novo substitui os dados. |
-| `value` | `bytes` | Um objeto NBT sem nome, de até 65536 bytes. |
+| `value` | `bytes` | Um objeto NBT sem nome, de até 65536 bytes e 508 níveis de profundidade. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -641,7 +641,7 @@ Resultado: `bytes`. O objeto NBT.
 
 ## worldgen_cache_get
 
-Bytes que qualquer thread de geração guardou com `worldgen_cache_put` para esta reivindicação e este mundo. Retorna `not_found` para uma chave que nunca foi guardada ou que foi removida para abrir espaço, então esteja sempre pronto para calcular o valor de novo. A primeira chamada que não encontra uma chave é a que deve calculá-la: as outras que a pedem esperam até que ela seja guardada ou essa chamada termine.
+Bytes que qualquer thread de geração guardou com `worldgen_cache_put` para esta reivindicação e este mundo. Retorna `not_found` para uma chave que nunca foi guardada ou que foi removida para abrir espaço, então esteja sempre pronto para calcular o valor de novo. A primeira chamada que não encontra uma chave é a que deve calculá-la: as outras que a pedem esperam até que ela seja guardada ou essa chamada termine. As chamadas de ponto de surgimento e de busca não esperam.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

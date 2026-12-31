@@ -24,12 +24,39 @@ pub struct Generation {
     // this one set in them, by their section and place in it (CAL-2663).
     decorated: bool = false
     blocks: Map<i64, Map<i32, u32>> = Map<i64, Map<i32, u32>>()
+    /// Whether the call is for a whole generator's claim. Any other claim gets the answers and the
+    /// chunks it got before there were any (CAL-2663).
+    pub whole: bool = false
+    // How many features and templates the providers inside this one placed.
+    placed: usize = 0
 }
 
 pub struct SectionEdits {
     pub terrain: TerrainEdits = TerrainEdits()
     writes: Map<usize, ChunkSection> = Map<usize, ChunkSection>()
     blocks: Map<i64, Map<i32, u32>> = Map<i64, Map<i32, u32>>()
+    // How many features and templates the call placed.
+    placed: usize = 0
+}
+
+/// How many features and templates the calls for one stage of a chunk may place together. They're
+/// placed once the calls are over, so no call's budget has their time.
+pub const MAX_PLACED: usize = 256
+
+/// How many entities, or block entities, the calls for one stage of a chunk may add together, which
+/// is what a recording of them holds.
+const MAX_TAGS: usize = 131072
+
+fn placed_in(ops: List<RegionEdit>) -> usize {
+    var n = 0usize
+    for op in ops {
+        match op {
+            RegionEdit.Feature(_, _, _, _, _) => n += 1,
+            RegionEdit.Template(_) => n += 1,
+            _ => {},
+        }
+    }
+    return n
 }
 
 // The key of the section at `x`, `y`, `z`, in sections, and a block's index in its section.
@@ -116,13 +143,57 @@ impl Generation {
     pub fn with_source(self, chunk: own Chunk, decorated: bool) -> Generation {
         var next = self.copy()
         next.decorated = decorated
+        next.placed = 0
         if let edits = chunk.terrain_edits {
+            next.placed = placed_in(edits.value.ops)
             for op in edits.value.ops {
                 if let RegionEdit.Block(x, y, z, state, _) = op { put_block(mut next.blocks, x, y, z, state) }
             }
         }
         next.source = chunk
         return next
+    }
+
+    // Whether what the call `edits` has asked for and what the providers inside it, whose chunk is
+    // `inner`, asked for are more than the calls for one stage may ask for together.
+    pub fn overfull(edits: SectionEdits, inner: Chunk) -> bool {
+        let made = inner.terrain_edits else return false
+        return edits.terrain.ops.len() + made.value.ops.len() > MAX_REGION_EDITS or edits.placed + placed_in(made.value.ops) > MAX_PLACED or
+            edits.terrain.entities.len() + made.value.entities.len() > MAX_TAGS or edits.terrain.block_entities.len() + made.value.block_entities.len() > MAX_TAGS
+    }
+
+    // Adds `op` to what the call asks for, unless the stage has as many as it may.
+    pub fn ask(self, edits: mut SectionEdits, op: own RegionEdit) -> i32 {
+        let inner = if let made = self.source.terrain_edits { made.value.ops.len() } else { 0 }
+        if inner + edits.terrain.ops.len() >= MAX_REGION_EDITS { return STATUS_BUDGET_EXCEEDED }
+        let places = match op {
+            RegionEdit.Feature(_, _, _, _, _) => true,
+            RegionEdit.Template(_) => true,
+            _ => false,
+        }
+        if places {
+            if self.placed + edits.placed >= MAX_PLACED { return STATUS_BUDGET_EXCEEDED }
+            edits.placed += 1
+        }
+        edits.terrain.ops.push(op)
+        return STATUS_OK
+    }
+
+    // Adds an entity, or a block entity, to what the call makes, unless the stage has as many as
+    // it may.
+    pub fn add_tag(self, edits: mut SectionEdits, tag: own Tag, block: bool) -> i32 {
+        var inner = 0usize
+        if let made = self.source.terrain_edits { inner = if block { made.value.block_entities.len() } else { made.value.entities.len() } }
+        let mine = if block { edits.terrain.block_entities.len() } else { edits.terrain.entities.len() }
+        if inner + mine >= MAX_TAGS { return STATUS_BUDGET_EXCEEDED }
+        if block { edits.terrain.block_entities.push(tag) } else { edits.terrain.entities.push(tag) }
+        return STATUS_OK
+    }
+
+    // Whether the call may add an entity or a block entity at the place: in its chunk, or where
+    // `reaches` says for a whole generator.
+    pub fn holds_tag(self, x: i32, y: i32, z: i32) -> bool {
+        return if self.whole { self.reaches(x, y, z) } else { self.contains(x, y, z) }
     }
 
     // Whether the block is in the chunk, or in one of the eight about it where the stage
@@ -176,8 +247,8 @@ impl Generation {
     pub fn set_block(self, edits: mut SectionEdits, x: i32, y: i32, z: i32, state: u32, flags: i32) -> i32 {
         if not self.reaches(x, y, z) { return STATUS_OUT_OF_REGION }
         if state >= self.table.len() { return STATUS_BAD_ARGUMENT }
-        if edits.terrain.ops.len() >= MAX_REGION_EDITS { return STATUS_BUDGET_EXCEEDED }
-        edits.terrain.ops.push(RegionEdit.Block(x, y, z, state, flags))
+        let status = self.ask(mut edits, RegionEdit.Block(x, y, z, state, flags))
+        if status != STATUS_OK { return status }
         put_block(mut edits.blocks, x, y, z, state)
         return STATUS_OK
     }
@@ -275,7 +346,8 @@ impl Generation {
     }
 
     // Whether the section at `index` was what `data` is when the call began. Most of the sections a
-    // stage writes back are, as it gives the whole chunk to change some of it.
+    // stage writes back are, as it gives the whole chunk to change some of it. A claim that isn't a
+    // whole generator's gets each section it wrote made again, as it always was.
     fn holds(self, index: usize, y: i32, data: ChunkSection, one: bool) -> bool {
         if not self.blocks.is_empty() and self.blocks.contains(section_key(self.info.chunk_x, y, self.info.chunk_z)) { return false }
         if let state = self.source.section_uniform(index) {
@@ -316,7 +388,7 @@ impl Generation {
         for id in data.biomes {
             if id >= self.table.biome_count() { return STATUS_BAD_ARGUMENT }
         }
-        if self.holds(index, y, data, one) {
+        if self.whole and self.holds(index, y, data, one) {
             _ = edits.writes.remove(index)
         } else {
             var next = data
@@ -370,7 +442,7 @@ impl Generation {
             if data.biomes[usize.wrap(cell)] != self.biome(index, cell) { edited.push(cell) }
         }
         let single = biomes.single_biome()
-        if not edited.is_empty() and (single >= 0 or edited.len() == 64) {
+        if self.whole and not edited.is_empty() and (single >= 0 or edited.len() == 64) {
             // With no finer boundary to keep, the container is made whole from the cells' biomes.
             var cells = List<u32>()
             for _ in 0..64 { cells.push(u32.wrap(single)) }
@@ -397,10 +469,18 @@ impl Generation {
         if let nb = mut noise {
             for cell in edited { nb.set(cell & 3, cell >> 4, (cell >> 2) & 3, data.biomes[usize.wrap(cell)]) }
         }
-        let blocks = if uniform(data.states) { PalettedContainer.new(data.states[0], self.table.block_strategy()) } else { PalettedContainer.from_values(AIR_STATE, self.table.block_strategy(), data.states) }
+        let blocks = if self.whole and uniform(data.states) { PalettedContainer.new(data.states[0], self.table.block_strategy()) } else { PalettedContainer.from_values(AIR_STATE, self.table.block_strategy(), data.states) }
         var result = Section.from(self.table, blocks, biomes)
         result.set_noise_biomes(noise)
         return result
+    }
+
+    /// Publishes what a call for structure starts asked for, which is all that's taken of one.
+    pub fn commit_starts(self, edits: SectionEdits, chunk: mut Chunk) {
+        var asked = TerrainEdits()
+        if let inner = self.source.terrain_edits { asked.ops = inner.value.ops.copy() }
+        asked.ops.extend(edits.terrain.ops.copy())
+        if not asked.ops.is_empty() { chunk.terrain_edits = some(Shared(asked)) }
     }
 
     /// Publish once, with fresh counts, tick mask and heightmaps, never stale packed data.

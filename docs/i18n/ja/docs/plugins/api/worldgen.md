@@ -95,7 +95,7 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 ## worldgen_add_entity
 
-生成中のチャンクにエンティティを追加します。`structure_starts` と `biomes` では使えません。
+生成中のチャンクにエンティティを追加します。`worldgen_generator` のクレームは `structure_starts` と `biomes` では使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
-| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。`features` では周囲の 8 チャンクも指定できます。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。`worldgen_generator` のクレームは `features` で周囲の 8 チャンクも指定できます。 |
 | `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
 
 成功時は 0 を返します。
 
 ## worldgen_add_block_entity
 
-生成中のチャンクにブロックエンティティを追加します。`structure_starts`、`biomes`、`initial_mobs` では使えません。
+生成中のチャンクにブロックエンティティを追加します。`initial_mobs` では使えません。`worldgen_generator` のクレームは `structure_starts` と `biomes` でも使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。`features` では周囲の 8 チャンクも指定できます。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。`worldgen_generator` のクレームは `features` で周囲の 8 チャンクも指定できます。 |
 | `nbt` | `bytes` | ブロックエンティティの NBT。 |
 
 成功時は 0 を返します。
@@ -432,7 +432,7 @@ int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, 
 
 ## worldgen_place_feature
 
-配置済み地物を配置します。その ID の配置済み地物がなければ地物を配置します。`features` でのみ使えます。配置は呼び出しの後、置いたブロックと同じ順序の中で行われるため、呼び出し内の以降の読み取りには現れません。データパックにどちらもない場合は `not_found` を返します。
+配置済み地物を配置します。その ID の配置済み地物がなければ地物を配置します。`features` でのみ使えます。配置は呼び出しの後、置いたブロックと同じ順序の中で行われるため、呼び出し内の以降の読み取りには現れません。データパックにどちらもない場合は `not_found` を返します。チャンクの 1 ステージで地物とテンプレートが合わせて 256 個に達すると `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -452,7 +452,7 @@ int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, s
 
 ## worldgen_place_template
 
-構造物テンプレートを配置します。`features` でのみ使え、呼び出しの後、置いたブロックと同じ順序の中で行われます。チャンクと周囲の 8 チャンクの外にあるブロックは省かれるため、それより大きいテンプレートは、届くチャンクそれぞれから配置してください。存在しないテンプレートはログに警告を残します。
+構造物テンプレートを配置します。`features` でのみ使え、呼び出しの後、置いたブロックと同じ順序の中で行われます。チャンクと周囲の 8 チャンクの外にあるブロックは省かれるため、それより大きいテンプレートは、届くチャンクそれぞれから配置してください。存在しないテンプレートはログに警告を残します。チャンクの 1 ステージで地物とテンプレートが合わせて 256 個に達すると `budget_exceeded` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -602,7 +602,7 @@ int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 
 ## worldgen_data_write
 
-生成中のチャンクにプラグインのデータを保存します。以降のステージは `worldgen_data_read` で読みます。チャンクがワールドに入ると、`chunk_load` イベントの前にチャンクの保存データになり、`data_read` で同じキーから読めます。`structure_starts` と `biomes` では使えません。
+生成中のチャンクにプラグインのデータを保存します。以降のステージは `worldgen_data_read` で読みます。チャンクがワールドに入ると、`chunk_load` イベントの前にチャンクの保存データになり、`data_read` で同じキーから読めます。`structure_starts`、`biomes`、`complete` では使えません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -615,7 +615,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `key` | `str` | `data_write` と同じキー。もう一度書き込むとデータが置き換わります。 |
-| `value` | `bytes` | 名前のない NBT オブジェクト。最大 65536 バイト。 |
+| `value` | `bytes` | 名前のない NBT オブジェクト。最大 65536 バイト、深さ 508 階層まで。 |
 
 成功時は 0 を返します。
 
@@ -641,7 +641,7 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 ## worldgen_cache_get
 
-いずれかの生成ワーカーが、このクレームとこのワールドのために `worldgen_cache_put` で保存したバイト列。一度も保存されていないキーや、空きを作るために削除されたキーには `not_found` を返すため、いつでも値を計算し直せるようにしてください。キーを最初に見つけられなかった呼び出しがその値を計算します。同じキーを求める他の呼び出しは、値が保存されるか、その呼び出しが終わるまで待ちます。
+いずれかの生成ワーカーが、このクレームとこのワールドのために `worldgen_cache_put` で保存したバイト列。一度も保存されていないキーや、空きを作るために削除されたキーには `not_found` を返すため、いつでも値を計算し直せるようにしてください。キーを最初に見つけられなかった呼び出しがその値を計算します。同じキーを求める他の呼び出しは、値が保存されるか、その呼び出しが終わるまで待ちます。スポーン地点と検索の呼び出しは待ちません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

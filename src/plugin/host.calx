@@ -92,13 +92,13 @@ import plugin.abi_v1.{ClimatePoint, REGISTRY_FLUID, REGISTRY_STRUCTURE, VANILLA_
 import plugin.storage.{valid_record}
 import plugin.worldgen.{Generation, SectionEdits, vanilla_asked}
 import worldgen.density.{StageQueries, has_data}
-import worldgen.kept_data.{Kept, kept_tag}
+import worldgen.kept_data.{Kept, kept_tag, reads_back}
 import worldgen.shared_cache.{MAX_SHARED_KEY, MAX_SHARED_VALUE, SharedCache}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
 import world.guards.{GUARD_PAGE, GuardMessage, GuardSet, MAX_COMPONENT, MAX_MESSAGE, MAX_NAMES, read_guards}
-import world.chunk.{AIR_STATE, Chunk, MAX_REGION_EDITS, RegionEdit, TemplateEdit}
+import world.chunk.{AIR_STATE, Chunk, RegionEdit, TemplateEdit}
 import plugin.bundle.{folders_of, is_pack_path}
 import plugin.abi_v1.{FEATURE_FEATURE_TYPES, PROVIDER_FEATURE}
 import worldgen.custom_features.{Site, site_at}
@@ -2951,6 +2951,8 @@ pub struct Bindings {
     // What the plugin's worldgen workers share, and the world a call is for.
     pub worldgen_shared: Shared<SharedCache>? = none
     pub worldgen_world: u64 = 0
+    // Whether the call is on a generation worker, which may wait for what another works out.
+    pub worldgen_waits: bool = false
     /// The plugin's config for the dimension a worldgen call is for (CAL-3449).
     pub worldgen_config: Shared<List<u8>>? = none
     /// While the plugin loads, the config the world keeps for each dimension it generated part of.
@@ -5011,12 +5013,12 @@ impl CoreHost {
 
     // Keeps `edit` with what the call's stage does, for `bytes` of its effects.
     fn stage_edit(self, edit: own RegionEdit, bytes: usize) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve_more(BLOCK_WRITE_BYTES + bytes) { return exhausted(s) }
         var e = s.value.changes()
-        if e.value.sections.terrain.ops.len() >= MAX_REGION_EDITS { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
-        e.value.sections.terrain.ops.push(edit)
-        return leave(s, e, STATUS_OK)
+        let status = gen.value.ask(mut e.value.sections, edit)
+        return leave(s, e, status)
     }
 
     // What the dimension's own generator answers a worldgen stage about a block, or the status
@@ -5069,15 +5071,12 @@ impl CoreHost {
         var bytes = List<u8>()
         if let err(_) = tag.write_any(mut bytes) { return STATUS_BAD_LAYOUT }
         if let err(status) = generation_nbt(bytes) { return status }
+        let gen = self.generation() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes.len()) { return exhausted(s) }
         var e = s.value.changes()
-        if block {
-            e.value.sections.terrain.block_entities.push(tag)
-        } else {
-            e.value.sections.terrain.entities.push(tag)
-        }
-        return leave(s, e, STATUS_OK)
+        let status = gen.value.add_tag(mut e.value.sections, tag, block)
+        return leave(s, e, status)
     }
 
     // Everyone online, none in a call that may not see them.
@@ -6472,6 +6471,16 @@ impl CoreHost {
             let result = continuation.call(input, vanilla, mut out, mut chunk, mut made)
             if let base = chunk {
                 var state = unsafe { state_at(self.state) }
+                if state.value.effects != 0 and base.terrain_edits != none {
+                    let e = state.value.changes()
+                    let over = Generation.overfull(e.value.sections, base)
+                    unsafe { _ = e.into_ptr() }
+                    if over {
+                        unsafe { _ = state.into_ptr() }
+                        out.clear()
+                        return STATUS_BUDGET_EXCEEDED
+                    }
+                }
                 if let b = mut state.value.bindings {
                     if let gen = b.generation.copy() {
                         b.generation = some(Shared(gen.value.with_source(base.copy(), made)))
@@ -9476,7 +9485,8 @@ impl HostV1 for CoreHost {
 
     fn worldgen_data_write(mut self, ctx: CtxToken, key: String, value: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
-        if gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES { return STATUS_WRONG_PHASE }
+        // A `complete` call's chunk comes back in its answer, which has no place for a record.
+        if gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES or gen.value.info.stage == WORLDGEN_STAGE_COMPLETE { return STATUS_WRONG_PHASE }
         let fields = match generation_nbt(value) {
             ok(f) => f,
             err(status) => return status,
@@ -9487,10 +9497,12 @@ impl HostV1 for CoreHost {
             return STATUS_BAD_ARGUMENT
         }
         if not s.value.reserve(value.len() + key.len()) { return exhausted(s) }
-        let record = Kept { plugin: s.value.id.copy(), key: key.copy(), value: Tag.Compound(fields) }
+        let id = s.value.id.copy()
         var e = s.value.changes()
-        e.value.sections.terrain.entities.push(kept_tag(record))
-        return leave(s, e, STATUS_OK)
+        // Its place among the chunk's entities is two compounds deeper than it is by itself.
+        let tag = kept_tag(Kept { plugin: id, key: key.copy(), value: Tag.Compound(fields) })
+        let status = if reads_back(tag) { gen.value.add_tag(mut e.value.sections, tag, false) } else { STATUS_BAD_LAYOUT }
+        return leave(s, e, status)
     }
 
     fn worldgen_data_read(mut self, ctx: CtxToken, chunk_x: i32, chunk_z: i32, key: String, out: mut List<u8>) -> i32 {
@@ -9519,12 +9531,13 @@ impl HostV1 for CoreHost {
             ok(found) => found,
             err(status) => return status,
         }
-        let owner = self.state
-        if cache.value.get(owner, full, mut out) { return STATUS_OK }
         var s = unsafe { state_at(self.state) }
-        s.value.works_out = owner
+        // Only a call on a generation worker waits for another's bytes: one the server's own thread
+        // makes would hold up the tick.
+        let waits = if let b = s.value.bindings { b.worldgen_waits } else { false }
+        if waits { s.value.works_out = self.state }
         unsafe { _ = s.into_ptr() }
-        return STATUS_NOT_FOUND
+        return if cache.value.get(if waits { self.state } else { 0 }, full, mut out) { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
     fn worldgen_cache_put(mut self, ctx: CtxToken, key: List<u8>, value: List<u8>) -> i32 {
@@ -9641,10 +9654,11 @@ impl HostV1 for CoreHost {
 
     fn worldgen_add_entity(mut self, ctx: CtxToken, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
-        // Of a biomes call's chunk only the biomes are kept, and a starts call has none yet.
-        if gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES { return STATUS_WRONG_PHASE }
+        // Of a biomes call's chunk only the biomes are kept, and a starts call has none yet. A
+        // `worldgen_claim` was never told so, and isn't now.
+        if gen.value.whole and (gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES) { return STATUS_WRONG_PHASE }
         if not in_world(at) { return STATUS_BAD_ARGUMENT }
-        if not gen.value.reaches(i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor())) { return STATUS_OUT_OF_REGION }
+        if not gen.value.holds_tag(i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor())) { return STATUS_OUT_OF_REGION }
         let name = self.entry_name(kind, REGISTRY_ENTITY_TYPE) else return STATUS_BAD_HANDLE
         var fields = if nbt.is_empty() { JavaHashMap<String, Tag>() } else {
             match generation_nbt(nbt) {
@@ -9661,8 +9675,9 @@ impl HostV1 for CoreHost {
 
     fn worldgen_add_block_entity(mut self, ctx: CtxToken, pos: BlockPos, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
-        if gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES or gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
-        if not gen.value.reaches(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
+        if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
+        if gen.value.whole and (gen.value.info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or gen.value.info.stage == WORLDGEN_STAGE_BIOMES) { return STATUS_WRONG_PHASE }
+        if not gen.value.holds_tag(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
         var fields = match generation_nbt(nbt) {
             ok(f) => f,
             err(status) => return status,

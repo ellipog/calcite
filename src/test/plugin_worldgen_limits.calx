@@ -1,0 +1,287 @@
+/// What generation calls take: where a claim may add entities, how much a stage may ask for, and that
+/// all of it reads back from a part-way chunk and a recording (CAL-2663).
+module test.plugin_worldgen_limits
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, BlockPos, CtxToken, FEATURES_ALL, HANDLE_WORLD, HostV1, REGISTRY_DIMENSION_TYPE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_WRONG_PHASE, StageInfo, Vec3, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_COMPLETE, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.worldgen.{Generation, MAX_PLACED, SectionEdits}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import std.time.{Instant}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, LoadCache}
+import world.chunk.{BlockStates, Chunk, MAX_REGION_EDITS, RegionEdit, TemplateEdit, TerrainEdits}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.kept_data.{find_kept}
+import worldgen.region.{RegionChunk}
+import worldgen.terrain.{air_filled}
+import worldgen.terrain_tape.{biome_snapshot, decode_terrain, encode_terrain}
+
+const STAGES: [u32; 7] = [WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_TERRAIN, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_COMPLETE]
+
+fn states() -> BlockStates { return BlockStates.new([1], [1], 4) }
+
+fn generation(stage: u32, whole: bool, chunk: Chunk) -> Generation {
+    let table = states()
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = StageInfo { world: world, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, stage: stage, min_y: -64, height: 384 }
+    var gen = Generation.bind(info, some(Shared([(world, String("minecraft:overworld"))])), PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], table.len()), table, chunk)!
+    gen.whole = whole
+    return gen
+}
+
+// A call for a generation, and what it asks the host for.
+struct Call {
+    host: HostBox
+    api: dyn HostV1
+    ctx: CtxToken
+    state: u64
+}
+
+impl Call {
+    fn begin(gen: Generation) -> Call {
+        var b = Bindings.empty(none)
+        b.generation = some(Shared(gen.copy()))
+        var host = HostBox.new("ridge", 0, FEATURES_ALL)
+        let state = host.attach(b)
+        let ctx = host.begin_worker(SCOPE_WORLDGEN, [], 1)
+        return Call { api: host.wasm_host(), host: host, ctx: ctx, state: state }
+    }
+
+    // Ends it and gives what it asked for.
+    fn end(mut self) -> SectionEdits {
+        let effects = collect_effects(self.state, true)
+        self.host.end()
+        return effects.sections.copy()
+    }
+}
+
+// Compounds `depth` deep, the outer one counted, as unnamed NBT.
+fn nested(depth: usize) -> List<u8> {
+    var out: List<u8> = [10]
+    for _ in 1..depth { out.extend([10, 0, 1, 97]) }
+    out.extend([0u8; depth])
+    return out
+}
+
+// The answers for an entity, which has no type here, and a block entity, which has no ID, at
+// `x`, `y`: refused for that where the place is one it may be at.
+fn asked(gen: Generation, x: i32, y: i32) -> (i32, i32) {
+    var c = Call.begin(gen)
+    let entity = c.api.worldgen_add_entity(c.ctx, AbiHandle { raw: 0 }, Vec3 { x: f64(x) + 0.5, y: f64(y), z: 3.5 }, [])
+    let block = c.api.worldgen_add_block_entity(c.ctx, BlockPos { x: x, y: y, z: 3 }, [10, 0])
+    _ = c.end()
+    return (entity, block)
+}
+
+// A claim made with `worldgen_claim` is told what it was before there were whole generators, which
+// alone may reach the chunks about theirs, and are told where a stage keeps no entity.
+fn places() {
+    let chunk = Chunk.new(states(), -64, 24, 0)
+    for stage in STAGES {
+        let mobs = stage == WORLDGEN_STAGE_INITIAL_MOBS
+        let plain = generation(stage, false, chunk)
+        for (x, y, inside) in [(3, 0, true), (15, 319, true), (16, 0, false), (-1, 0, false), (40, 0, false), (3, 320, false), (3, -65, false)] {
+            let expected = if inside { (STATUS_BAD_HANDLE, STATUS_BAD_ARGUMENT) } else { (STATUS_OUT_OF_REGION, STATUS_OUT_OF_REGION) }
+            let got = asked(plain, x, y)
+            assert(got == (expected.0, if mobs { STATUS_WRONG_PHASE } else { expected.1 }), "a plain claim's stage {stage} at {x}, {y}: {got}")
+        }
+        let whole = generation(stage, true, chunk)
+        let early = stage == WORLDGEN_STAGE_STRUCTURE_STARTS or stage == WORLDGEN_STAGE_BIOMES
+        for (x, near) in [(3, 0), (16, 1), (-16, 1), (32, 2), (-17, 2)] {
+            let reaches = near == 0 or (near == 1 and stage == WORLDGEN_STAGE_FEATURES)
+            let entity = if early { STATUS_WRONG_PHASE } else if reaches { STATUS_BAD_HANDLE } else { STATUS_OUT_OF_REGION }
+            let block = if early or mobs { STATUS_WRONG_PHASE } else if reaches { STATUS_BAD_ARGUMENT } else { STATUS_OUT_OF_REGION }
+            let got = asked(whole, x, 0)
+            assert(got == (entity, block), "a whole generator's stage {stage} at {x}: {got}")
+        }
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") { return Identifier { namespace: name[..c], path: name[c + 1..] } }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: String) -> Registry {
+    var r = Registry.new(full(name), false)
+    for e in builtin_entries(index) { r.add(full(e), none) }
+    return r
+}
+
+fn format() -> ChunkFormat {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() { builtin.push(registry(i, names[i])) }
+    var biomes = Registry.new(full("worldgen/biome"), true)
+    biomes.add(full("plains"), some(0))
+    return ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+}
+
+// A record as deep as a stage may keep is there after a part-way chunk is saved and read, and after
+// a recording of the stage is, and one a level deeper isn't taken.
+fn depths() {
+    let f = format()
+    let table = states()
+    let chunk = Chunk.new(table, -64, 24, 0)
+    let gen = generation(WORLDGEN_STAGE_TERRAIN, true, chunk)
+    let deepest = nested(508)
+    var c = Call.begin(gen)
+    assert(c.api.worldgen_data_write(c.ctx, "k", nested(509)) == STATUS_BAD_LAYOUT, "a record 509 deep was taken")
+    var out = List<u8>()
+    assert(c.api.worldgen_data_read(c.ctx, 0, 0, "k", mut out) == STATUS_NOT_FOUND, "a refused record is there")
+    assert(c.api.worldgen_data_write(c.ctx, "k", deepest) == STATUS_OK, "a record 508 deep was refused")
+    assert(c.api.worldgen_data_read(c.ctx, 0, 0, "k", mut out) == STATUS_OK and out == deepest, "the call doesn't read its own record")
+    let edits = c.end()
+    var made = chunk.copy()
+    gen.commit(edits, mut made)
+
+    var rest = ChunkRest.empty(24)
+    rest.entities = made.terrain_edits!.value.entities.copy()
+    var data = ChunkData.generated(f, ChunkPos { x: 0, z: 0 }, Chunk.new(table, -64, 24, f.plains), rest)
+    data.status = f.part_way_status(false)
+    var saved = List<u8>()
+    data.write(f)!.write_unnamed(mut saved)
+    var cache = LoadCache.new()
+    let back = ChunkData.parse_bytes(f, -4, 24, saved, mut cache) else panic("the part-way chunk can't be read")
+    kept(back.entities, deepest, "a part-way chunk")
+
+    let taped = decode_terrain(encode_terrain(some(String("ridge")), biome_snapshot(chunk), made), table, 24)!
+    var again = chunk.copy()
+    taped.apply(table, mut again)
+    kept(again.terrain_edits!.value.entities, deepest, "a recording")
+
+    // Neither the stages that keep no entity nor a complete chunk's answer has a place for one.
+    for stage in STAGES {
+        let expected = if stage == WORLDGEN_STAGE_STRUCTURE_STARTS or stage == WORLDGEN_STAGE_BIOMES or stage == WORLDGEN_STAGE_COMPLETE { STATUS_WRONG_PHASE } else { STATUS_OK }
+        c = Call.begin(generation(stage, true, chunk))
+        let got = c.api.worldgen_data_write(c.ctx, "k", [10, 0])
+        _ = c.end()
+        assert(got == expected, "a record in stage {stage}: {got}")
+    }
+}
+
+fn kept(tags: List<Tag>, value: List<u8>, what: str) {
+    let found = find_kept(tags, "ridge", "k") else panic("{what} has no record")
+    var bytes = List<u8>()
+    found.write_any(mut bytes)!
+    assert(bytes == value, "{what} has another record")
+}
+
+fn igloo() -> RegionEdit {
+    return RegionEdit.Template(TemplateEdit { id: "minecraft:igloo/top", x: 1, y: 2, z: 3, rotation: 0, mirror: 0, integrity: 1.0f32, seed: 5 })
+}
+
+fn asking(ops: List<RegionEdit>) -> Chunk {
+    var chunk = Chunk.new(states(), -64, 24, 0)
+    chunk.terrain_edits = some(Shared(TerrainEdits { ops: ops.copy() }))
+    return chunk
+}
+
+// How many templates are taken from a call for `gen` till one isn't.
+fn templates(gen: Generation) -> usize {
+    var n = 0usize
+    var c = Call.begin(gen)
+    while n <= MAX_PLACED {
+        let status = c.api.worldgen_place_template(c.ctx, "minecraft:igloo/top", BlockPos { x: 1, y: 2, z: 3 }, 0, 0, 1.0f32, 5, false)
+        if status != STATUS_OK {
+            assert(status == STATUS_BUDGET_EXCEEDED, "template {n}: {status}")
+            break
+        }
+        n += 1
+    }
+    // The blocks and ticks aren't among them.
+    assert(c.api.worldgen_block_set(c.ctx, BlockPos { x: 1, y: 2, z: 3 }, 1, 2) == STATUS_OK, "a block after the templates")
+    _ = c.end()
+    return n
+}
+
+// The calls for one stage of a chunk have one limit together, whichever plugin's come first.
+fn amounts() {
+    let gen = generation(WORLDGEN_STAGE_FEATURES, true, Chunk.new(states(), -64, 24, 0))
+    let alone = templates(gen)
+    assert(alone == MAX_PLACED, "{alone} templates")
+    var some_placed = List<RegionEdit>()
+    for _ in 0..100 { some_placed.push(igloo()) }
+    let inside = asking(some_placed)
+    let around = templates(gen.with_source(inside.copy(), false))
+    assert(around == MAX_PLACED - 100, "{around} templates around 100")
+
+    // Ticks fill the rest, and what's joined reads back from a recording.
+    var many = List<RegionEdit>()
+    for i in 0..MAX_REGION_EDITS - 2 { many.push(RegionEdit.FluidTick(1, i32.wrap(i & 15), 0, 0)) }
+    let most = asking(many)
+    let outer = gen.with_source(most.copy(), false)
+    var c = Call.begin(outer)
+    for (i, expected) in [(0, STATUS_OK), (1, STATUS_OK), (2, STATUS_BUDGET_EXCEEDED)] {
+        let status = c.api.worldgen_block_set(c.ctx, BlockPos { x: i, y: 2, z: 3 }, 1, 2)
+        assert(status == expected, "block {i}: {status}")
+    }
+    let edits = c.end()
+    var made = most.copy()
+    outer.commit(edits, mut made)
+    let ops = made.terrain_edits!.value.ops.len()
+    assert(ops == MAX_REGION_EDITS, "{ops} together")
+    let bare = Chunk.new(states(), -64, 24, 0)
+    if let err(why) = decode_terrain(encode_terrain(some(String("ridge")), biome_snapshot(bare), made), states(), 24) { panic("what's joined can't be read back: {why}") }
+
+    // Those of a call before it has the chunk from inside count too.
+    assert(not Generation.overfull(edits, inside) and Generation.overfull(edits, made), "two blocks and what's inside")
+    c = Call.begin(gen)
+    for _ in 0..200 { assert(c.api.worldgen_place_template(c.ctx, "minecraft:igloo/top", BlockPos { x: 1, y: 2, z: 3 }, 0, 0, 1.0f32, 5, false) == STATUS_OK, "a template") }
+    assert(Generation.overfull(c.end(), inside), "200 templates and the 100 inside")
+}
+
+// A plain claim has each section it writes made again, and a whole generator's that's as it was
+// isn't.
+fn rewritten() {
+    let table = states()
+    var chunk = Chunk.new(table, -64, 24, 0)
+    _ = chunk.set_block(table, 3, 0, 3, 1)
+    // One that's left alone stays the shared one.
+    chunk.share()
+    for whole in [false, true] {
+        let gen = generation(WORLDGEN_STAGE_TERRAIN, whole, chunk)
+        var c = Call.begin(gen)
+        var all = List<u8>()
+        assert(c.api.worldgen_sections_read(c.ctx, mut all) == STATUS_OK and c.api.worldgen_sections_write(c.ctx, all) == STATUS_OK, "the sections as they are")
+        let edits = c.end()
+        var made = chunk.copy()
+        gen.commit(edits, mut made)
+        assert((made.shared_section(0) != none) == whole, "a section written as it was, whole {whole}")
+        assert(made.block(3, 0, 3) == 1 and made.block(3, 1, 3) == 0, "its blocks")
+    }
+}
+
+// Each tick is kept once, in the order asked for, however many there are.
+fn ticks() {
+    let facts = Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1))!
+    var ops = List<RegionEdit>()
+    for kind in 0..2u32 {
+        for i in 0..65536i32 { ops.push(RegionEdit.BlockTick(kind, i & 15, (i >> 8) - 64, (i >> 4) & 15, 0)) }
+    }
+    for i in 0..65536i32 { ops.push(RegionEdit.BlockTick(1, i & 15, (i >> 8) - 64, (i >> 4) & 15, 3)) }
+    for i in 0..32768i32 { ops.push(RegionEdit.FluidTick(1, (i >> 1) & 15, (i >> 9) - 64, (i >> 5) & 15)) }
+    var filled = air_filled(-64, 384)
+    filled.terrain_edits = some(Shared(TerrainEdits { ops: ops }))
+    let began = unsafe { Instant.now() }
+    let rc = RegionChunk.of(facts, filled)
+    let took = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(rc.block_ticks.len() == 131072 and rc.fluid_ticks.len() == 16384, "{rc.block_ticks.len()} block ticks and {rc.fluid_ticks.len()} fluid ticks")
+    assert(rc.block_ticks.all(|t| t.priority == 0) and rc.block_ticks[65536].kind == 1 and rc.block_ticks[17].x == 1 and rc.block_ticks[17].z == 1, "the first of each stays, in order")
+    // Looking through the list for each took minutes in a debug build.
+    assert(took < 10000, "the ticks took {took} ms")
+}
+
+pub fn main() {
+    places()
+    depths()
+    amounts()
+    rewritten()
+    ticks()
+    println("ok")
+}

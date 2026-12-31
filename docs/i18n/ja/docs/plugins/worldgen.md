@@ -257,18 +257,18 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
 | `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs`, `complete` では `wrong_phase`。 |
-| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標が有限でない場合やワールドの限界を超える場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。 |
-| `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標が有限でない場合やワールドの限界を超える場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。`worldgen_generator` のクレームは `features` で周囲の 8 チャンクも指定でき、`structure_starts` と `biomes` では `wrong_phase` になります。 |
+| `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。`initial_mobs` では `wrong_phase`。`worldgen_generator` のクレームは `features` で周囲の 8 チャンクも指定でき、`structure_starts` と `biomes` では `wrong_phase` になります。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。ハンドルが密度関数レジストリのエントリでない場合は `bad_handle`。ステージに密度ソースがない場合は `wrong_phase`。サンプリングに失敗した場合は `bad_argument`。 |
-| `worldgen_cache_get(key)`、`worldgen_cache_put(key, value)` | このワールドで宣言のワーカーが共有するバイト列。キーは最大 64 バイト、値は最大 16 MiB です。 | ないキーは `not_found`。 |
+| `worldgen_cache_get(key)`、`worldgen_cache_put(key, value)` | このワールドで宣言のワーカーが共有するバイト列。キーは最大 64 バイト、値は最大 16 MiB です。 | ないキーは `not_found`。スポーン地点と検索の呼び出しは待ちません。 |
 | `worldgen_block_get(pos)`、`worldgen_section_read_at(chunk_x, section_y, chunk_z)` | ブロックのステート、またはセクション。 | チャンクの外は `out_of_region`。`features` では周囲の 8 チャンクの外。 |
 | `worldgen_block_set(pos, state, flags)` | なし。 | `features` でのみ使えます。 |
 | `worldgen_schedule_tick(pos, target, priority)` | なし。チャンクが読み込まれると、ブロックまたは液体が tick を受けます。 | |
 | `worldgen_place_vanilla(parts)` | なし。バニラが、バイオームの地物、構造物のパーツ、またはカービングをステージの結果に加えます。 | すでに実行した部分は `conflict`。`surface_and_carvers` 以外でのカービングと、`features` 以外でのその他の部分は `wrong_phase`。 |
-| `worldgen_place_feature(id, pos, seed)` | なし。 | `features` でのみ使えます。地物がない場合は `not_found`。 |
-| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | なし。 | `features` でのみ使えます。テンプレートがない場合はログに警告が出ます。 |
+| `worldgen_place_feature(id, pos, seed)` | なし。 | `features` でのみ使えます。地物がない場合は `not_found`。チャンクの 1 ステージで地物とテンプレートが合わせて 256 個に達すると `budget_exceeded` を返します。 |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | なし。 | `features` でのみ使えます。テンプレートがない場合はログに警告が出ます。チャンクの 1 ステージで地物とテンプレートが合わせて 256 個に達すると `budget_exceeded` を返します。 |
 | `worldgen_start_structure(structure, any_biome)` | なし。構造物はバニラが配置します。 | `structure_starts` でのみ使えます。 |
-| `worldgen_data_write(key, value)`、`worldgen_data_read(chunk_x, chunk_z, key)` | チャンクに保存したプラグインのデータ。それぞれ最大 64 KiB です。 | データがない場合は `not_found`。 |
+| `worldgen_data_write(key, value)`、`worldgen_data_read(chunk_x, chunk_z, key)` | チャンクに保存したプラグインのデータ。それぞれ最大 64 KiB です。 | データがない場合は `not_found`。NBT が 508 階層を超えると `bad_layout`、`structure_starts`、`biomes`、`complete` では `wrong_phase`。 |
 
 `worldgen_height_at`、`worldgen_column_read`、`worldgen_biome_at`、`worldgen_climate`、`worldgen_sea_level` は、プラグインがそこに何を生成したかにかかわらず、ディメンションのバニラのジェネレーターの値を、ワールドのどこについても返します。
 
