@@ -59,7 +59,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 
 | Nyckel | Håller |
 | --- | --- |
-| `dimension_type` | En dimensionstyps id, som `minecraft:overworld`. |
+| `dimension_type` | En dimensionstyps id, som `minecraft:overworld` eller [pluginets egen](registries.md#biomes-and-dimension-types). |
 | `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
 | `seed` | En long. |
 | `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |

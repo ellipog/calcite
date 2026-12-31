@@ -29,13 +29,13 @@ Die Spieler treten über dieselbe Adresse bei wie immer. Es gibt keinen Proxy un
 
 ### Chat für 1.19.2 und älter {#chat-for-1192-and-older}
 
-Mit `online-mode=true` können Spieler mit 1.19.2 und älter beitreten und spielen, aber nicht chatten, weil ihr Spiel Nachrichten nicht so signieren kann, wie 26.4 es verlangt. Damit sie chatten können, trage Folgendes in `server.properties` ein und starte den Server neu:
+Mit `online-mode=true` können Spieler mit 1.19.2 und älter beitreten und spielen, aber nicht chatten, weil ihr Spiel Nachrichten nicht so signieren kann, wie 26.4 es verlangt. Damit sie chatten können, trage Folgendes in `calcite.properties` ein und starte den Server neu:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-Konten werden weiterhin bei Mojang geprüft. Die Nachrichten der Spieler mit älteren Versionen sind nicht signiert und können deshalb nicht an Mojang gemeldet werden.
+Alle anderen signieren ihre Nachrichten weiterhin. Die Nachrichten der Spieler mit älteren Versionen sind nicht signiert. Sie können deshalb nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Jeder kann mit einer älteren Version beitreten. Ist die Einstellung an, entscheidet also jeder Spieler selbst, ob er signiert. Mehr dazu steht unter [Unsignierter Chat](configuration.md#unsigned-chat).
 
 ### Was Spieler mit älteren Versionen sehen {#what-players-on-older-versions-see}
 

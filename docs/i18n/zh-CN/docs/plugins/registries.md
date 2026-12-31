@@ -81,7 +81,7 @@ grant = ["registries"]
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID、位于其他命名空间或是保留名称（位于 `minecraft` 或 `calcite` 中，或是原版已有的条目），定义不是 NBT 复合标签或无法读取，没有 `modded_clients` 时物品没有 `base`，方块的 `shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对方块的预测与服务器不同，返回 `bad_argument`。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID、位于其他命名空间或是保留名称（位于 `minecraft` 或 `calcite` 中，或是原版已有的条目），定义不是 NBT 复合标签或无法读取，没有 `modded_clients` 时物品没有 `base`，方块的 `shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对方块的预测与服务器不同，返回 `bad_argument`。`last_error` 会说明定义的问题所在。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
 | `block_states_register(block, properties)` | 为自定义方块指定其状态，并返回第一个状态的 ID。其余状态按混合进制顺序排列，属性按名称排序，最后一个属性变化最快。 | `missing_capability`。加载之后、方块的状态已经指定过，或已注册下一个方块时返回 `wrong_phase`。句柄不是自定义方块时返回 `bad_handle`。方块属于其他插件时返回 `denied`。属性无法读取、`shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对某个状态的预测与服务器不同，返回 `bad_argument`。`budget_exceeded`。 |
 
 `properties` 是一个复合标签，包含：`properties`，每个属性的取值列表；`default`，默认状态的取值；以及 `states`，一个复合标签列表，每项包含 `when`（所匹配的属性值）和这些状态自己的光照、形状和信号等方块键。属性名和取值只能是 ASCII 字母、数字、`_`、`-`、`.` 和 `+`，即命令不加引号就能读取的字符。一个方块最多可以有 65,536 个状态。从某个 `i32` 起逐一递增的取值（如 `0`、`1`、`2`）构成整数属性，其值为 `i32`，因此从 2,147,483,647 或更小的值开始并超过它的连续取值会以 `bad_argument` 被拒绝。方块的状态也可以用相同的键写在其定义中。请在注册下一个方块之前指定：没有指定状态的方块只有一个状态。
@@ -236,15 +236,31 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。`modifiers` 列出效果持续期间的改动，每项的 `attribute` 是原版属性，同一属性只能出现一次，`amount` 是每级的数值，`operation` 为 `add_value`（默认）、`add_multiplied_base` 或 `add_multiplied_total`。其他作用由插件自行实现。玩家和生物保存后仍保留该效果，`/effect` 可按 ID 给予。只有重映射包含它时，客户端才会得知。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
-条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
+条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系、维度类型和伤害类型的定义会原样保留，其内容与数据包中的条目相同。请写全原版文件中客户端会读取的所有键，否则客户端无法加入。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
 
 插件的伤害类型排在所选数据包的伤害类型之后。数据包可在 `data/minecraft/tags/damage_type/is_freezing.json` 中加入 `frost:chill`。从第一次命中起，战斗就会使用该标签和已注册的定义。数据包和插件不能同时定义同一种伤害类型。
+
+堆叠物品或检查物品是否精确匹配时，服务器会比较插件数据组件中存储的 NBT 值。例如，插件可以将 `color` 字段中的 `"red"` 和 `"#FF5555"` 视为两个不同的值。在原版的 `minecraft:custom_name` 中，两者仍表示相同的文字颜色。
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
 定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
 
 物品的定义也可以带有 `storage: 1b`。这样其他插件的实例就能通过 `live_item_storage_read` 和 `live_item_storage_move` 读取并改变它所含的内容。参见 [live 实例](live-instance.md#containers-and-stacks)。
+
+### 生物群系与维度类型 {#biomes-and-dimension-types}
+
+世界对待插件的 `REGISTRY_BIOME` 和 `REGISTRY_DIMENSION_TYPE` 条目与对待原版条目相同。[`world_create`](worlds-and-blocks.md) 接受插件的维度类型。区段写入、编辑、世界生成提供者、`/fillbiome` 和 `/locate biome` 都接受插件的生物群系，它们按名称随区块保存。
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` 和 `height` 必须是 16 的倍数，且世界必须位于 -2032 与 2032 之间，否则世界不会打开。
+- 原版生成器不会放置插件的生物群系。由插件自己将其放入世界。
+- 没有该插件时，以其生物群系保存的区块在该处为 `minecraft:plains`。
+- 不要在数据包的标签中引用它们。标签先于这些条目加载，因此服务器将无法启动。
 
 ### 会旋转的方块 {#blocks-that-turn}
 

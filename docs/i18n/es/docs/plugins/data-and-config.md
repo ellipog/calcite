@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 A un plugin escrito para Calcite le convienen más los registros y la configuración de arriba, o [`async_file`](async-io.md), que no retiene el tick.
 
-El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin.
+El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin. Calcite pone en la carpeta un archivo llamado `.calcite-owner` con el ID del plugin, que este no puede ver ni cambiar. La consola dice una vez qué carpeta recibe un plugin.
+
+Un plugin tampoco se carga si `plugins/<id>/` tiene el `.calcite-owner` de otro plugin, porque tomaría los archivos de ese plugin por su propia configuración y su paquete de datos. Mueve o borra la carpeta. Para dejar los archivos al plugin nuevo, borra solo `.calcite-owner`.
 
 | Llamada | Qué hace |
 | --- | --- |

@@ -7,6 +7,7 @@ import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { samplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
@@ -88,6 +89,32 @@ test('a profile is shown in every language, with no English left in the others',
 		for (const [key, text] of phrases('en')) {
 			if (!same.has(text)) assert.ok(!said.has(text), `${locale} still says ${text} (${key})`);
 		}
+	}
+});
+
+test('a profile says how things changed over it, what it did with the disk, and what grew faster than the world, in every language', async () => {
+	for (const locale of LOCALES) {
+		const text = samplesText(locale);
+		const p = await parseUploadedFile(new File([JSON.stringify({
+			...makeSampleProfile(),
+			samples: [
+				{ at_ms: 0, chunks: 100, entities: 3, players: 1, memory_bytes: 104857600, held_by: { chunks: 1048576, plugins: 0 }, syncs: 0, sync_ns: 0, read_bytes: 0 },
+				{ at_ms: 5000, chunks: 900, entities: 5, players: 1, memory_bytes: 419430400, held_by: { chunks: 9437184, plugins: 0 }, syncs: 77, sync_ns: 5e6, read_bytes: 3145728 },
+			],
+			growth: [{ cost: 'memory', per: 'chunks', cost_before: 104857600, cost_after: 419430400, size_before: 100, size_after: 120.5 }, { cost: 'entities', per: 'entities', cost_before: 1e6, cost_after: 5e6, size_before: 3, size_after: 4 }],
+		})], 'p.json'));
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		for (const said of [text.title, text.memory, text.held_chunks, text.chunks, text.syncs, '>77<', '>900<']) assert.ok(html.includes(said), `${locale}: ${said}`);
+		assert.ok(!html.includes(text.held_plugins), `${locale}: text.held_plugins`);
+		assert.ok(!html.includes(text.page_faults), `${locale}: text.page_faults`);
+		const grew = analyzeProfile(p, locale).filter((f) => f.title.startsWith(text.grew.split('{')[0]));
+		assert.equal(grew.length, 2);
+		assert.ok(grew[0].title.includes(text.memory));
+		assert.ok(grew[0].detail.includes(text.chunks));
 	}
 });
 

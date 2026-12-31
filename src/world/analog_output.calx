@@ -144,7 +144,7 @@ pub fn analog_output<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32,
         }
         var n = 0
         for i in 0..9 {
-            if stacks.filled[usize.wrap(i)] or disabled[usize.wrap(i)] {
+            if stacks.slots[usize.wrap(i)] != none or disabled[usize.wrap(i)] {
                 n += 1
             }
         }
@@ -181,7 +181,7 @@ pub fn analog_output<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32,
         stacks.add(f, tags, 0, 3)
         var bits = 0
         for i in 0..3 {
-            if stacks.filled[usize.wrap(i)] {
+            if stacks.slots[usize.wrap(i)] != none {
                 bits = bits | (1 << i)
             }
         }
@@ -298,61 +298,36 @@ pub fn container_id_matches(f: Facts, block: u32, tags: JavaHashMap<String, Tag>
     return f.block_entity_type(block) < 0
 }
 
-// What a container's slots hold, for `getRedstoneSignalFromContainer`: each slot's count and the
-// most it holds of its item, `Container.getMaxStackSize`, the least of 99 and the stack's.
+// Keep the fraction per slot until all the entries have been read. Items can be
+// out of order or repeat a slot, and the final float sum must be in slot order.
 struct Stacks {
-    filled: List<bool>
-    counts: List<i32>
-    most: List<i32>
+    slots: List<f32?>
+    // Only the registry default is shared between stacks in this read.
+    last_id: String = String()
+    last_limit: i32 = 0
 }
 
 impl Stacks {
     fn of(size: usize) -> Stacks {
-        var s = Stacks { filled: List<bool>(), counts: List<i32>(), most: List<i32>() }
-        s.filled.reserve(size)
-        s.counts.reserve(size)
-        s.most.reserve(size)
-        for _ in 0..size {
-            s.filled.push(false)
-            s.counts.push(0)
-            s.most.push(1)
-        }
-        return s
+        return Stacks { slots: [none; size] }
     }
 
     // The stacks a block entity of `size` slots saved, `ContainerHelper.loadAllItems` of its
     // `Items`, each at its `Slot`, where that's one of its slots, past `start`; or a decorated
     // pot's one, its `item`.
     fn add(mut self, f: Facts, tags: JavaHashMap<String, Tag>, start: usize, size: usize) {
-        if tags.contains("item") {
-            match tags["item"] {
-                Tag.Compound(stack) => self.put(f, stack, start),
-                _ => {},
+        if let Tag.Compound(stack) = tags.find("item") {
+            self.put(f, stack, start)
+        }
+        let Tag.List(items) = tags.find("Items") else return
+        for item in items {
+            let Tag.Compound(stack) = item else continue
+            var at = 0usize
+            if let slot = stack.find("Slot") {
+                let n = slot.number_int() else continue
+                at = usize.wrap(n & 255)
             }
-        }
-        if not tags.contains("Items") {
-            return
-        }
-        match tags["Items"] {
-            Tag.List(items) => {
-                for item in items {
-                    match item {
-                        Tag.Compound(stack) => {
-                            var slot = 0
-                            if stack.contains("Slot") {
-                                let n = stack["Slot"].number_int() else continue
-                                slot = n & 255
-                            }
-                            let at = usize.wrap(slot)
-                            if at < size {
-                                self.put(f, stack, start + at)
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            },
-            _ => {},
+            if at < size { self.put(f, stack, start + at) }
         }
     }
 
@@ -364,19 +339,11 @@ impl Stacks {
             if id == "minecraft:air" or count <= 0 {
                 return
             }
-            var most = f.max_stack_size(id)
-            if let Tag.Compound(c) = stack.find("components") {
-                if let value = c.find("minecraft:max_stack_size") {
-                    if let Tag.Int(max) = value {
-                        most = max
-                    }
-                } else if c.contains("!minecraft:max_stack_size") {
-                    most = 1
-                }
+            if self.last_limit == 0 or self.last_id != id {
+                self.last_id = id.copy()
+                self.last_limit = f.max_stack_size(id)
             }
-            self.filled[at] = true
-            self.counts[at] = count
-            self.most[at] = most.min(99)
+            self.slots[at] = some(stack_fraction(stack, count, self.last_limit))
         }
     }
 
@@ -384,14 +351,24 @@ impl Stacks {
     // in slot order, over the slots, in floats, `Mth.lerpDiscrete` from 0 to 15.
     fn signal(self) -> i32 {
         var sum: f32 = 0.0
-        for i in 0..self.filled.len() {
-            if self.filled[i] {
-                sum = sum + f32.nearest(self.counts[i]) / f32.nearest(self.most[i])
-            }
+        for slot in self.slots {
+            if let fraction = slot { sum += fraction }
         }
-        let share = sum / f32.nearest(i32.wrap(self.filled.len()))
+        let share = sum / f32.nearest(i32.wrap(self.slots.len()))
         return floor_f32(share * 14.0) + if share > 0.0 { 1 } else { 0 }
     }
+}
+
+fn stack_fraction(stack: JavaHashMap<String, Tag>, count: i32, base: i32) -> f32 {
+    var most = base
+    if let Tag.Compound(c) = stack.find("components") {
+        if let value = c.find("minecraft:max_stack_size") {
+            if let Tag.Int(max) = value { most = max }
+        } else if c.contains("!minecraft:max_stack_size") {
+            most = 1
+        }
+    }
+    return f32.nearest(count) / f32.nearest(most.min(99))
 }
 
 /// `AbstractContainerMenu.getRedstoneSignalFromContainer` of a container entity's `slots`, each a
@@ -411,18 +388,7 @@ pub fn slots_signal(f: Facts, slots: List<Tag?>) -> i32 {
                 if id == "minecraft:air" or count <= 0 {
                     continue
                 }
-                var most = f.max_stack_size(id)
-                if let Tag.Compound(c) = stack.find("components") {
-                    if let value = c.find("minecraft:max_stack_size") {
-                        if let Tag.Int(max) = value {
-                            most = max
-                        }
-                    } else if c.contains("!minecraft:max_stack_size") {
-                        most = 1
-                    }
-                }
-                most = most.min(99)
-                sum = sum + f32.nearest(count) / f32.nearest(most)
+                sum += stack_fraction(stack, count, f.max_stack_size(id))
             }
         }
     }
