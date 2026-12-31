@@ -95,13 +95,13 @@ Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos ju
 
 ## Paquetes de recursos lentos {#slow-resource-packs}
 
-Un juego de hasta la 1.12.2, al que deja entrar un plugin como [Refract](older-versions.md#calcite), se queda parado mientras carga un paquete de recursos y no responde nada hasta que termina. En un ordenador lento eso puede tardar más que los 15 a 30 segundos que vanilla espera una respuesta. Por eso Calcite espera más a los jugadores a los que se ha ofrecido un paquete, en todas las versiones.
+Un juego de hasta la 1.12.2, al que deja entrar un plugin como [Refract](older-versions.md#calcite), se queda parado mientras carga un paquete de recursos y no responde nada hasta que termina. En un ordenador lento eso puede tardar más que los 15 a 30 segundos que vanilla espera una respuesta. Por eso Calcite espera más a los jugadores de esas versiones a los que se ha ofrecido un paquete.
 
 | Ajuste | Por defecto | Qué define |
 | --- | --- | --- |
 | `resource-pack-load-seconds` | `120` | Cuántos segundos pueden estar sin responder Minecraft 1.12.2 y anteriores, si un plugin los deja entrar, mientras cargan un paquete de recursos, de 0 a 600. Para los demás vale el tiempo de vanilla, y con `0` también para ellos |
 
-Si la conexión se corta mientras tanto, el jugador puede seguir apareciendo como conectado durante ese tiempo. Desde la 1.13, el tiempo extra acaba en cuanto el juego dice que ha cargado el paquete.
+Si la conexión se corta mientras tanto, el jugador puede seguir apareciendo como conectado durante ese tiempo. Desde la 1.13, los juegos responden mientras cargan, así que no tienen tiempo extra.
 
 ## Movimientos con retraso {#late-moves}
 

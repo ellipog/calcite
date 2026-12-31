@@ -95,13 +95,13 @@ En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gå
 
 ## Långsamma resurspaket {#slow-resource-packs}
 
-Ett spel till och med 1.12.2, som ett plugin som [Refract](older-versions.md#calcite) släpper in, står stilla medan det läser in ett resurspaket och svarar inte förrän det är klart. På en långsam dator kan det ta längre tid än de 15 till 30 sekunder som vanilla väntar på svar. Därför väntar Calcite längre på en spelare som har erbjudits ett paket, på alla versioner.
+Ett spel till och med 1.12.2, som ett plugin som [Refract](older-versions.md#calcite) släpper in, står stilla medan det läser in ett resurspaket och svarar inte förrän det är klart. På en långsam dator kan det ta längre tid än de 15 till 30 sekunder som vanilla väntar på svar. Därför väntar Calcite längre på en spelare på någon av de versionerna som har erbjudits ett paket.
 
 | Inställning | Standard | Vad den styr |
 | --- | --- | --- |
 | `resource-pack-load-seconds` | `120` | Hur många sekunder Minecraft 1.12.2 och äldre, när ett plugin släpper in dem, får låta bli att svara medan de läser in ett resurspaket, från 0 till 600. Alla andra har samma tid som i vanilla, och med `0` har de det också |
 
-Om anslutningen bryts under tiden kan spelaren se ut att vara online så länge. Från 1.13 tar den extra tiden slut så snart spelet säger att det har läst in paketet.
+Om anslutningen bryts under tiden kan spelaren se ut att vara online så länge. Från 1.13 svarar spelen medan de läser in, så de får ingen extra tid.
 
 ## Försenade rörelser {#late-moves}
 

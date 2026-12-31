@@ -95,13 +95,13 @@ En adresse kan også ha høyst 32 åpne tilkoblinger der spilleren ikke har blit
 
 ## Trege ressurspakker {#slow-resource-packs}
 
-Et spill til og med 1.12.2, som en plugin som [Refract](older-versions.md#calcite) slipper inn, står stille mens det laster en ressurspakke, og svarer ikke før det er ferdig. På en treg datamaskin kan det ta lengre tid enn de 15 til 30 sekundene vanilla venter på svar. Derfor venter Calcite lenger på en spiller som har blitt tilbudt en pakke, på alle versjoner.
+Et spill til og med 1.12.2, som en plugin som [Refract](older-versions.md#calcite) slipper inn, står stille mens det laster en ressurspakke, og svarer ikke før det er ferdig. På en treg datamaskin kan det ta lengre tid enn de 15 til 30 sekundene vanilla venter på svar. Derfor venter Calcite lenger på en spiller på en av disse versjonene som har blitt tilbudt en pakke.
 
 | Innstilling | Standard | Hva den styrer |
 | --- | --- | --- |
 | `resource-pack-load-seconds` | `120` | Hvor mange sekunder Minecraft 1.12.2 og eldre, når en plugin slipper dem inn, kan la være å svare mens de laster en ressurspakke, fra 0 til 600. Alle andre har samme tid som i vanilla, og med `0` har de det også |
 
-Hvis forbindelsen blir brutt imens, kan spilleren se ut til å være pålogget så lenge. Fra 1.13 slutter den ekstra tiden så snart spillet sier at det har lastet pakken.
+Hvis forbindelsen blir brutt imens, kan spilleren se ut til å være pålogget så lenge. Fra 1.13 svarer spillene mens de laster, så de får ingen ekstra tid.
 
 ## Forsinkede bevegelser {#late-moves}
 

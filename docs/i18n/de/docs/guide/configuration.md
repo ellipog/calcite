@@ -95,13 +95,13 @@ Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.
 
 ## Langsame Ressourcenpakete {#slow-resource-packs}
 
-Ein Spiel bis 1.12.2, das ein Plugin wie [Refract](older-versions.md#calcite) hereinlässt, steht still, während es ein Ressourcenpaket lädt, und antwortet erst, wenn es fertig ist. Auf einem langsamen Computer kann das länger dauern als die 15 bis 30 Sekunden, die Vanilla auf eine Antwort wartet. Deshalb wartet Calcite bei Spielern, denen ein Paket angeboten wurde, länger, und zwar in jeder Version.
+Ein Spiel bis 1.12.2, das ein Plugin wie [Refract](older-versions.md#calcite) hereinlässt, steht still, während es ein Ressourcenpaket lädt, und antwortet erst, wenn es fertig ist. Auf einem langsamen Computer kann das länger dauern als die 15 bis 30 Sekunden, die Vanilla auf eine Antwort wartet. Deshalb wartet Calcite bei Spielern mit einer dieser Versionen, denen ein Paket angeboten wurde, länger.
 
 | Einstellung | Standardwert | Wirkung |
 | --- | --- | --- |
 | `resource-pack-load-seconds` | `120` | Wie viele Sekunden Minecraft 1.12.2 und älter, wenn ein Plugin sie hereinlässt, beim Laden eines Ressourcenpakets nicht antworten müssen, von 0 bis 600. Für alle anderen gilt die Zeit von Vanilla, bei `0` auch für sie |
 
-Bricht die Verbindung währenddessen ab, kann der Spieler so lange noch als online erscheinen. Ab 1.13 endet die zusätzliche Zeit, sobald das Spiel meldet, dass es das Paket geladen hat.
+Bricht die Verbindung währenddessen ab, kann der Spieler so lange noch als online erscheinen. Ab 1.13 antworten die Spiele beim Laden, deshalb bekommen sie keine zusätzliche Zeit.
 
 ## Verspätete Bewegungen {#late-moves}
 

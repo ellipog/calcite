@@ -95,13 +95,13 @@ Limit nie obejmuje adresu `127.0.0.1` ani adresów sieci prywatnych, w tym zakre
 
 ## Wolno wczytywane paczki zasobów {#slow-resource-packs}
 
-Gra do wersji 1.12.2 włącznie, którą wpuszcza plugin taki jak [Refract](older-versions.md#calcite), zatrzymuje się na czas wczytywania paczki zasobów i nie odpowiada, dopóki nie skończy. Na wolnym komputerze może to potrwać dłużej niż 15 do 30 sekund, przez które vanilla czeka na odpowiedź. Dlatego Calcite dłużej czeka na gracza, któremu zaproponowano paczkę, niezależnie od wersji.
+Gra do wersji 1.12.2 włącznie, którą wpuszcza plugin taki jak [Refract](older-versions.md#calcite), zatrzymuje się na czas wczytywania paczki zasobów i nie odpowiada, dopóki nie skończy. Na wolnym komputerze może to potrwać dłużej niż 15 do 30 sekund, przez które vanilla czeka na odpowiedź. Dlatego Calcite dłużej czeka na gracza z jedną z tych wersji, któremu zaproponowano paczkę.
 
 | Ustawienie | Domyślnie | Działanie |
 | --- | --- | --- |
 | `resource-pack-load-seconds` | `120` | Przez ile sekund Minecraft 1.12.2 i starsze, jeśli wpuszcza je wtyczka, mogą nie odpowiadać podczas wczytywania paczki zasobów, od 0 do 600. Pozostałych dotyczy czas z vanilli, a przy `0` także ich |
 
-Jeśli w tym czasie zerwie się połączenie, gracz może przez tyle sekund nadal wyglądać na obecnego. Od 1.13 dodatkowy czas kończy się, gdy tylko gra zgłosi, że wczytała paczkę.
+Jeśli w tym czasie zerwie się połączenie, gracz może przez tyle sekund nadal wyglądać na obecnego. Od 1.13 gry odpowiadają podczas wczytywania, więc nie dostają dodatkowego czasu.
 
 ## Spóźnione ruchy {#late-moves}
 
