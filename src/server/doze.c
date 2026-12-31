@@ -697,6 +697,12 @@ int32_t calcite_doze_kept(uint8_t *to) {
 // For a test: what `what` makes of `n` bytes.
 int32_t calcite_doze_reads(const uint8_t *p, uint32_t n, int32_t list, uint32_t *used) { return what(p, n, list, used); }
 
+// A file that's nowhere but in memory, for what a program leaves the next one in its process, or -1.
+int32_t calcite_memory_file(void) {
+    int fd = (int)syscall(SYS_memfd_create, "calcite", MFD_CLOEXEC | 8);
+    return fd >= 0 ? fd : (int)syscall(SYS_memfd_create, "calcite", MFD_CLOEXEC);
+}
+
 // For a test: waits as it does, in this process and with all its memory, till there's a reason to
 // wake, which it gives, with how many connections it has then in `*clients`. They're closed.
 int32_t calcite_doze_waits(int64_t listener, int64_t input, const uint8_t *status, uint64_t status_len, uint32_t *clients) {
@@ -721,6 +727,7 @@ int32_t calcite_doze_waits(int64_t listener, int64_t input, const uint8_t *statu
 #else
 
 int32_t calcite_doze_can(void) { return 0; }
+int32_t calcite_memory_file(void) { return -1; }
 void calcite_doze_hold(int32_t on) { (void)on; }
 void calcite_doze_enter(int64_t listener, const uint8_t *status, uint64_t status_len, const uint8_t *kept, uint64_t kept_len) {
     (void)listener, (void)status, (void)status_len, (void)kept, (void)kept_len;

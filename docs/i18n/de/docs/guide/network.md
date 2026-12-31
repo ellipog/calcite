@@ -235,11 +235,14 @@ Jede Zeile beginnt mit dem Server, von dem sie kommt, etwa `[survival]`. Was du 
 | `use network` | Kehrt zum Netzwerk zurück |
 | `start survival`, `stop survival` | Startet oder stoppt einen Server. Stoppst du einen, bleibt er gestoppt, bis du ihn wieder startest |
 | `restart survival`, `restart` | Startet einen Server neu, oder alle nacheinander. Die Spieler bleiben darauf |
+| `update` | Installiert das neueste Calcite. Zuerst läuft ein Server damit, dann starten auch die anderen nacheinander neu. Die Spieler bleiben darauf |
 | `stop` | Stoppt alles |
 
 Um dich auf `survival` zum Operator zu machen, gib `use survival` und dann `op DeinName` ein.
 
-`update` und `upgrade` ersetzen das Programm, mit dem alle Server laufen, starten aber nur den Server neu, bei dem du sie eingibst. Gib danach `stop` ein und starte das Netzwerk wieder, damit alles mit dem neuen läuft.
+`update` macht dasselbe, wenn du es bei einem einzelnen Server oder als `/update` im Spiel eingibst. Startet der neue Build nicht, bleiben die anderen Server bei dem, den sie haben. Das Netzwerk selbst, das den Port hält, wechselt zuletzt auf den neuen Build, und niemand wird getrennt. Alles Weitere, etwa `update check` und `update rollback`, steht unter [Updates und Upgrades](configuration.md#updates-and-upgrades).
+
+`upgrade`, das auf eine neuere Minecraft-Version wechselt, und `update --plugins` gelten für einen einzelnen Server. Wähle ihn vorher mit `use`. `upgrade` tauscht das Programm ebenfalls für alle aus: Sichere vorher die anderen Server, halte danach das Netzwerk mit `stop` an und starte es wieder.
 
 ## Die Datei ändern {#changing-the-file}
 

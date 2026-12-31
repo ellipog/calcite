@@ -16,6 +16,9 @@ module rig.network_live
 //
 // - `restart survival`, with her on it, and `restart`, which restarts both: she stays connected and where
 //   she is, and sees no loading screen.
+// - `update`, to a release served here that's the same program: both restart for it, and then the network's
+//   own process goes over to it, which it does with her connection as it is. All that follows is that
+//   program's.
 // - `kick Alice` on survival, `stop survival`, and SIGKILL to survival's process: she's back on the lobby
 //   each time, and told why.
 // - She logs in again while she's on survival: her first connection is closed and told why, and she's on
@@ -26,8 +29,8 @@ module rig.network_live
 // the network's text and picture, and everyone on it once, whichever server they're on, the entry with
 // nobody on it itself or not.
 //
-// It prints how long the arena took to start for her, how long she took to be back on the lobby, and each
-// restart's time. Linux and macOS.
+// It prints how long the arena took to start for her, how long she took to be back on the lobby, each
+// restart's time, and the longest she heard nothing while the network went over. Linux and macOS.
 import java.uuid.{Uuid}
 import chat.language.{Language}
 import protocol.chat.{ServerboundChatCommand}
@@ -45,9 +48,11 @@ import protocol.wire.{Reader}
 import server.proxy.{packet_bytes}
 import std.env.{args}
 import std.fs.{absolute, exists, make_dir_all, read, read_text, remove_dir_all, rename, write, write_text}
+import std.http.server.{Server}
 import std.net.{Conn, Event, Net}
 import std.process.{Child, Command, Stdio}
 import std.time.{Instant}
+import test.support.server_console.{Release}
 
 const FOLDER: str = "build/network_live"
 const SAMPLE: str = "plugins/samples/servers"
@@ -119,6 +124,9 @@ struct Live {
     // disconnected.
     told: List<String> = List<String>()
     resets: usize = 0
+    // When she last heard from the network, and the longest she didn't, in ms, since that was last set back.
+    heard_at: Instant
+    silence: u64 = 0
     // Whether the server she's on gave her client the plugin's list for the Esc screen.
     button: bool = false
     why: String = String()
@@ -131,7 +139,7 @@ impl Live {
         panic("network_live: {why}; Alice was told {self.told}, closed {self.closed} {self.why}\n{said()}")
     }
 
-    fn typed(self, line: str) {
+    fn typed(self, line: String) {
         println("> {line}")
         self.network.write_text("{line}\n")!
     }
@@ -143,6 +151,8 @@ impl Live {
 
     fn read(mut self) {
         let c = self.conn else return
+        self.silence = self.silence.max(ms_since(self.heard_at))
+        self.heard_at = unsafe { Instant.now() }
         _ = self.codec.read_from(self.net, c)
         while let body = self.codec.next()! {
             var r = Reader.new(body)
@@ -327,8 +337,10 @@ pub fn main() {
     write("{FOLDER}/icon.png", [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 64, 0, 0, 0, 64, 8, 6, 0, 0, 0, 0, 0, 0, 0])!
     _ = Command.new(String("cp")).args([exe, program()]).status()!
     install()
-    let network = Command.new(program()).args(["--port", "0", "nogui"]).dir(String(FOLDER)).stdin(Stdio.Pipe).stdout(Stdio.File("{FOLDER}/out.txt")).stderr(Stdio.Stdout).own_group().spawn()!
-    var live = Live { network: network, net: Net.new()!, codec: Codec.new() }
+    // The servers ask here for updates, which they do for a check only with `--hot-test`.
+    var web = Server.listen(0)!
+    let network = Command.new(program()).args(["--port", "0", "--hot-test", "files", "nogui"]).env("CALCITE_UPDATER_TEST_PORT", "{web.port}").dir(String(FOLDER)).stdin(Stdio.Pipe).stdout(Stdio.File("{FOLDER}/out.txt")).stderr(Stdio.Stdout).own_group().spawn()!
+    var live = Live { network: network, net: Net.new()!, codec: Codec.new(), heard_at: unsafe { Instant.now() } }
     live.until_said("Every server is up")
     let port = u16.parse(said().split("join on port ")[1].split(" ")[0]) ?? live.fail_with(String("no port"))
     live.port = port
@@ -377,6 +389,27 @@ pub fn main() {
     live.is_on("survival")
     if live.resets != resets { live.fail_with(String("a restart gave her a loading screen")) }
     live.until_listed(1)
+
+    // The next program is a copy of this one, which its processes are told by.
+    let next = "{program()}-next"
+    _ = Command.new(String("cp")).args([program(), next.copy()]).status()!
+    let release = Release.new(next)
+    let survival = live.pid("survival")
+    live.typed(release.command())
+    let asked = unsafe { Instant.now() }
+    while not said().contains("The network itself goes over to it last") {
+        if ms_since(asked) > WAIT_MS or live.closed { live.fail_with(String("the update never ran")) }
+        release.answer(mut web, 1)
+        live.turn()
+    }
+    live.until_said("survival has restarted, in ", 3)
+    live.silence = 0
+    live.until_said("The network itself runs Calcite ")
+    println("  the network went over {ms_since(asked)} ms after `update`, and she never heard nothing for more than {live.silence} ms")
+    if live.pid("survival") == survival { live.fail_with(String("survival has the process it had")) }
+    live.is_on("survival")
+    if live.resets != resets { live.fail_with(String("the update gave her a loading screen")) }
+    live.until_listed(1)
     for line in said().lines() {
         if line.contains(" has restarted, in ") { println("  {line}") }
     }
@@ -402,7 +435,7 @@ pub fn main() {
     live.goes_to("survival")
 
     // She logs in again on another connection, her first one read by itself.
-    var second = Live { network: live.network, net: Net.new()!, codec: Codec.new(), port: port }
+    var second = Live { network: live.network, net: Net.new()!, codec: Codec.new(), port: port, heard_at: unsafe { Instant.now() } }
     second.joins()
     second.is_on("lobby")
     let again = unsafe { Instant.now() }
