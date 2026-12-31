@@ -15,7 +15,8 @@
 /// - `chunk`: 600 signs with 12 MB of data between them, and a shelf that fits no packet. The chunk
 ///   arrives with each of them in its place, and the data of every sign with it or right after.
 /// - `text`: a message whose hover text has a stack that fits no packet.
-/// - `creative`: on a server, a player in creative mode moves such a stack, and has all of it still.
+/// - `creative`: on a server, a player in creative mode moves such a stack, and has all of it still, as with
+///   four they move in one tick, more than one takes, and a replay does the same.
 module test.packet_fit
 
 import json.tree.{Json}
@@ -28,11 +29,12 @@ import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.packet_fit.{Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
+import server.link.{Link}
+import server.packet_fit.{DRAINED_MOST, Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
 import server.play.{block_states}
 import server.sending.{encode_chunk_packet}
-import std.crypto.{RsaKey}
-import test.support.hostile.{answer, load_vanilla_data, named, one_player, stopped}
+import std.net.{Net}
+import test.support.hostile.{Rig, WORLDS, answer, load_vanilla_data, named, open_server_on, stopped}
 import world.entity_data.{BYTE, ITEM_STACK}
 import world.chunk.{Chunk}
 import world.pos.{BlockPos, ChunkPos}
@@ -241,6 +243,18 @@ fn limits() {
     known.take_back()
     assert(known.allows(box, 1, 10), "what was known of it counts twice")
     assert(not known.allows(marked("six"), 1, 10), "the box doesn't count")
+    // What only comes after too much waits for the next tick. What no tick takes doesn't.
+    assert(known.has_spent(1, 10) and known.waits(marked("six"), 1, 10) and known.waits(marked("huge"), 1, 10), "a stack doesn't wait")
+    assert(not known.waits(marked("six"), 2, 10) and not known.waits(marked("six"), 1, 11), "one waits for another player, or in the next tick")
+    assert(not known.waits(marked("five"), 1, 10) and not known.waits(stack("dirt", []), 1, 10), "one that fits waits")
+    assert(not known.waits(boxed(nine), 1, 10) and not known.waits(boxed([marked("huge"), marked("huge")]), 1, 10), "one that's never read waits")
+    // Where nothing can wait a tick takes more, but not without end.
+    known.draining = true
+    assert(not known.waits(marked("six"), 1, 10), "one waits as the server freezes")
+    var times = 0usize
+    while known.allows(marked("six"), 1, 10) { times += 1 }
+    assert(times == (DRAINED_MOST - 11000000) / 6000000, "{times} are read as the server freezes")
+    assert(not known.allows(boxed(nine), 3, 10), "a stack named nine times is read nine times as the server freezes")
     println("ok limits")
 }
 
@@ -404,11 +418,34 @@ fn text(fit: Fit) {
     println("ok text")
 }
 
+// `c` puts the stack `sent` in `n` slots, the first `from`, all in one tick.
+fn puts(rig: mut Rig, c: usize, sent: List<u8>, from: i16, n: i16) {
+    for slot in from..from + n {
+        var w = Writer.new()
+        w.i16(slot)
+        w.raw(sent.copy())
+        rig.send(c, named(String("set_creative_mode_slot"), w))
+    }
+}
+
+// The answer to `command` after the first tick that finds something: on a busy machine a packet can come late.
+fn once_there(rig: mut Rig, command: String) -> String {
+    for _ in 0..20 {
+        rig.tick()
+        let reply = answer(mut rig, command.copy())
+        if not reply.contains("Found no elements") { return reply }
+    }
+    panic("nothing's found: {command}")
+}
+
 // The last `container_set_slot` or `container_set_content` the client had, its slot `slot` as sent.
 fn creative(t: Tools) {
     let v = load_vanilla_data()
-    let (made, c) = one_player(v, RsaKey.generate(1024), String("packet-fit"), String("Prober"))
-    var rig = made
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), "{WORLDS}/packet-fit", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let c = rig.join(String("Prober"))
     rig.console(String("gamemode creative Prober"))
     rig.tick()
     rig.accept_pending(c)
@@ -439,6 +476,18 @@ fn creative(t: Tools) {
     let last = String("data get entity Prober Inventory[\{Slot:4b\}].components.\"minecraft:custom_data\".a[59]")
     assert(answer(mut rig, last.copy()).len() > 50000, "the stack has lost data")
     assert(answer(mut rig, "data get entity Prober Inventory[\{Slot:4b\}].components.\"minecraft:custom_data\".\"{MARK}\"").contains("Found no elements"), "the mark is kept")
+    // Four in one tick, 24 MB, then what the client does next: nothing's lost, and it stays in order.
+    puts(mut rig, c, back, 41, 4)
+    var next = Writer.new()
+    next.i16(41)
+    next.raw([0u8])
+    rig.send(c, named(String("set_creative_mode_slot"), next))
+    let held = |n: i32| "data get entity Prober Inventory[\{Slot:{n}b\}].components.\"minecraft:custom_data\".a[59]"
+    let first = once_there(mut rig, held(5))
+    for _ in 0..5 { rig.tick() }
+    for n in 6..=8 { assert(answer(mut rig, held(n)).len() > 50000, "the stack in slot {n} is lost, moved in the same tick as others") }
+    assert(first.len() > 50000 and answer(mut rig, held(5)).contains("Found no elements"), "what the client sent after them ran before them")
+    assert(not rig.clients[c].closed, "the client's disconnected for four stacks")
     // One with a mark the server doesn't know leaves the slot as it was.
     var forged = back.copy()
     let at = forged.len() - 3
@@ -449,7 +498,18 @@ fn creative(t: Tools) {
     rig.send(c, named(String("set_creative_mode_slot"), w))
     rig.tick()
     assert(not rig.clients[c].closed and answer(mut rig, last).len() > 50000, "a stack with an unknown mark took its place")
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    // None can wait as the server freezes, though four are left then, more than a tick takes.
+    puts(mut rig, c, back, 36, 6)
+    _ = once_there(mut rig, held(0))
+    rig.server.freeze_for_moment(rig.now)
+    for n in 0..=5 { assert(answer(mut rig, held(n)).len() > 50000, "the stack in slot {n} is lost as the server freezes") }
     stopped(mut rig)
+    // A replay has the same stacks wait as long.
+    var again = open_server_on(v, Link.replay(log)!, "{WORLDS}/packet-fit-replay", true, false)
+    let report = again.replay_all()
+    assert(report.same() and report.compared > 0, "the replay: {report.to_string()}")
     println("ok creative")
 }
 

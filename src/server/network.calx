@@ -65320,6 +65320,32 @@ impl Network {
         return self.shortened.whole(s, mut items, streams)
     }
 
+    // Whether `packet`, from the connection `slot`, is a creative slot whose stack is to be made whole in the
+    // next tick, as those it sent in this one come to as much as a tick takes (D3052).
+    fn creative_waits(mut self, slot: usize, packet: ScheduledPacket) -> bool {
+        let tick = i64(self.ticks)
+        if not self.shortened.has_spent(slot, tick) { return false }
+        let ScheduledPacket.Other(boxed) = packet else return false
+        let Inbound.Play(PlayIn.SetCreativeModeSlot(c)) = boxed.value else return false
+        if not self.connections[slot]!.value!.player.abilities.instabuild { return false }
+        var items = self.items.take() else return false
+        let streams = self.streams.take() ?? Streams.new()
+        var rd = Reader.new(c.stack.copy())
+        let sent = match items.read_untrusted(mut rd, streams) {
+            ok(t) => t,
+            err(_) => none,
+        }
+        self.items = some(items)
+        self.streams = some(streams)
+        let stack = sent else return false
+        // As in `whole_stack`, so a replay has it wait where it did.
+        if self.link.replaying() and self.sending.away() > 0 {
+            self.sending.settle()
+            self.keep_whole()
+        }
+        return self.shortened.waits(stack, slot, tick)
+    }
+
     // `handleSetCreativeModeSlot`, its stack read first as the packet's codec reads it, which
     // stops the connection where it doesn't read: a player with infinite materials puts a stack
     // in a slot of their inventory menu, from 1 to 45, where it's no more than its item stacks
@@ -137674,6 +137700,7 @@ impl Network {
         let share = if self.menu_wait.len() > 16 { 3 } else { 8 }
         var drained: Map<u32, i32>? = none
         var replayed = 0
+        self.shortened.draining = drain
         // New listeners take effect at the plugin barrier. Recheck at dispatch in case
         // a listener was disabled while handling an earlier packet.
         let tick_ends = self.plugins_listen(EVENT_PLAYER_CLIENT_TICK_END)
@@ -137727,6 +137754,14 @@ impl Network {
                     if pending == none { pending = some(Deque<Scheduled>()) }
                     if let q = mut pending { q.push_last(s) }
                 }
+                continue
+            }
+            // What the player sent after it waits as well, in order.
+            if not drain and self.creative_waits(slot, s.packet) {
+                if waiting == none { waiting = some(Set<u32>()) }
+                if let w = mut waiting { w.insert(id) }
+                if pending == none { pending = some(Deque<Scheduled>()) }
+                if let q = mut pending { q.push_last(s) }
                 continue
             }
             var from_menu = delayed
