@@ -8,7 +8,6 @@ module payloads
 
 import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8}
 import std.bytes
-import std.nbt.{Tag, decode_any, encode_any}
 import std.uuid.{Uuid}
 
 /// The longest text `readString` and `writeString` take by default, in UTF-16 units.
@@ -110,14 +109,14 @@ impl PayloadReader {
         let n = try self.var_int()
         if n < 0 { fail malformed() }
         let count = usize.wrap(n)
-        if each > 0 and count > self.left() / each { fail malformed() }
+        if each == 0 or count > self.left() / each { fail malformed() }
         return count
     }
 
     /// `readString`, of at most `max` UTF-16 units.
     pub fn text(mut self, max: usize = MAX_TEXT) -> String ! AbiError {
         let size = try self.count()
-        if size > max * 3 { fail malformed() }
+        if size > 0 and (size - 1) / 3 >= max { fail malformed() }
         let text = String.from_utf8(try self.bytes(size)) else fail AbiError { code: STATUS_BAD_UTF8 }
         if text.len() > max and text.utf16_len() > max { fail malformed() }
         return text
@@ -139,12 +138,6 @@ impl PayloadReader {
     pub fn block_pos(mut self) -> BlockPos ! AbiError {
         let v = try self.i64()
         return BlockPos { x: i32.wrap(v >> 38), y: i32.wrap((v << 52) >> 52), z: i32.wrap((v << 26) >> 38) }
-    }
-
-    /// `readNbt`: a tag with no name, or none for the lone 0 of a null one.
-    pub fn nbt(mut self) -> Tag? ! AbiError {
-        let ok(tag) = decode_any(self.data, mut self.at) else fail malformed()
-        return if tag == Tag.End { none } else { some(tag) }
     }
 }
 
@@ -198,19 +191,22 @@ impl PayloadWriter {
 
     /// How many elements a list, set or map has, as `writeCollection` and `writeMap` write it.
     /// Then write each.
-    pub fn count(mut self, n: usize) { self.var_bits(u64(n)) }
+    pub fn count(mut self, n: usize) ! AbiError {
+        if n > 2147483647 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.var_int(i32.wrap(n))
+    }
 
     /// `writeString`. Text longer than `max` UTF-16 units fails with `bad_argument`, as the
     /// client would refuse it.
     pub fn text(mut self, v: String, max: usize = MAX_TEXT) ! AbiError {
         if v.len() > max and v.utf16_len() > max { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-        self.count(v.len())
+        try self.count(v.len())
         self.bytes.extend(v.to_bytes())
     }
 
     /// `writeByteArray`: its length, then its bytes.
-    pub fn byte_array(mut self, data: List<u8>) {
-        self.count(data.len())
+    pub fn byte_array(mut self, data: List<u8>) ! AbiError {
+        try self.count(data.len())
         self.bytes.extend(data)
     }
 
@@ -223,11 +219,6 @@ impl PayloadWriter {
     /// `writeBlockPos`.
     pub fn block_pos(mut self, v: BlockPos) {
         self.i64(((i64(v.x) & 0x3FFFFFF) << 38) | ((i64(v.z) & 0x3FFFFFF) << 12) | (i64(v.y) & 0xFFF))
-    }
-
-    /// `writeNbt`: a tag with no name, or the lone 0 of a null one.
-    pub fn nbt(mut self, v: Tag?) {
-        encode_any((v.copy() ?? Tag.End), mut self.bytes)
     }
 }
 
@@ -268,12 +259,10 @@ fn fields_read_back() {
     for v in [0i32, i32.MAX, i32.MIN, -1] { w.var_int(v) }
     for v in [0i64, i64.MAX, i64.MIN, -1] { w.var_long(v) }
     w.text("π 🎻")!
-    w.byte_array([1, 2, 3])
+    w.byte_array([1, 2, 3])!
     w.uuid(id)
-    w.count(places.len())
+    w.count(places.len())!
     for p in places { w.block_pos(p) }
-    w.nbt(some(Tag.String("kept")))
-    w.nbt(none)
     w.raw([9, 8])
 
     var r = PayloadReader.new(w.bytes)
@@ -285,7 +274,6 @@ fn fields_read_back() {
     assert(r.text()! == "π 🎻" and r.byte_array()! == [1, 2, 3] and r.uuid()! == id)
     assert(r.count(8)! == 2)
     for p in places { assert(r.block_pos()! == p) }
-    assert(r.nbt()! == some(Tag.String("kept")) and r.nbt()! == none)
     let err(e1) = r.finish() else panic("took a malformed field")
     assert(e1.code == STATUS_BAD_LAYOUT)
     assert(r.rest() == [9, 8] and r.left() == 0)
@@ -304,7 +292,6 @@ fn read_one(data: own List<u8>, field: str) ! AbiError {
         "text" => _ = try r.text(),
         "short text" => _ = try r.text(2),
         "byte_array" => _ = try r.byte_array(),
-        "nbt" => _ = try r.nbt(),
         _ => panic("no field {field}"),
     }
 }
@@ -323,13 +310,19 @@ fn a_malformed_field_fails() {
         ([2, 0, 0, 0, 0, 0, 0, 0, 0], "longs", STATUS_BAD_LAYOUT),
         ([1, 255], "text", STATUS_BAD_UTF8),
         ([3, 97, 98, 99], "short text", STATUS_BAD_LAYOUT),
-        ([10, 1], "nbt", STATUS_BAD_LAYOUT),
     ]
     for (data, field, code) in cases {
         let err(e) = read_one(data.copy(), field) else panic("read {field} from {data}")
         assert(e.code == code)
     }
     var w = PayloadWriter.new()
+    let err(large) = w.count(2147483648usize) else panic("wrote a negative count")
+    assert(large.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
+    var zero = PayloadReader.new([1])
+    let err(width) = zero.count(0) else panic("accepted a zero element size")
+    assert(width.code == STATUS_BAD_LAYOUT)
+    var text = PayloadReader.new([1, 97])
+    assert(text.text(usize.wrap(u64.MAX))! == "a")
     let err(long) = w.text("abc", 2) else panic("wrote text that's too long")
     assert(long.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
 }
