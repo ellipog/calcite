@@ -111,8 +111,9 @@ Med `enforce-secure-profile=true` måste varje chattmeddelande vara signerat av 
 
 Det här ger du upp:
 
-- Deras meddelanden kan inte anmälas till Mojang, och spelare kan inte dölja dem under ”Sociala interaktioner” i spelet. Avstängningar, `/msg` och chattplugin fungerar som för alla andra.
-- Bara serverns egen inloggning visar vem som skrev dem. Loggen märker varje meddelande med `[Not Secure]`.
+- Vilken spelare som helst kan få det här genom att ansluta med en äldre version, eller med ett ändrat spel som säger att det är en. Med det här på väljer varje spelare själv om meddelandena ska signeras.
+- Deras meddelanden kan inte anmälas till Mojang, och spelare kan inte dölja dem under ”Sociala interaktioner” i spelet. De når också spelare som har valt ”Visa endast säker chatt” eller har ett konto som bara tillåter chatt med vänner. Avstängningar, `/msg` och chattplugin fungerar som för alla andra.
+- Bara serverns egen inloggning visar vem som skrev dem. Loggen märker deras chatt och `/me` med `[Not Secure]`. Viskningar och lagmeddelanden loggas inte.
 
 Med `enforce-secure-profile=false` eller `online-mode=false` behöver ingen signera, och inställningen gör ingenting.
 

@@ -111,8 +111,9 @@ Przy `enforce-secure-profile=true` każda wiadomość na czacie musi być podpis
 
 Z czego rezygnujesz:
 
-- Ich wiadomości nie można zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Bany, `/msg` i pluginy czatu działają tak jak u innych.
-- Tylko logowanie na serwerze pokazuje, kto je napisał. W logu każda ma oznaczenie `[Not Secure]`.
+- Każdy gracz może z tego skorzystać, jeśli dołączy ze starszą wersją albo ze zmienioną grą, która się za nią podaje. Po włączeniu tego ustawienia to gracz decyduje, czy podpisuje wiadomości.
+- Ich wiadomości nie można zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Widzą je też gracze, którzy wybrali „Tylko bezpieczny czat” albo mają konto pozwalające na czat tylko ze znajomymi. Bany, `/msg` i pluginy czatu działają tak jak u innych.
+- Tylko logowanie na serwerze pokazuje, kto je napisał. W logu ich czat i `/me` mają oznaczenie `[Not Secure]`. Szeptów i wiadomości drużynowych w logu nie ma.
 
 Przy `enforce-secure-profile=false` lub `online-mode=false` nikt nie musi podpisywać i to ustawienie nic nie robi.
 

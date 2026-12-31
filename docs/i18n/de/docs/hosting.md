@@ -132,7 +132,7 @@ Die folgenden Einstellungen gelten ab dem Start des neuen Prozesses ohne Mitteil
 | Änderung | Auswirkung auf bereits verbundene Spieler |
 | --- | --- |
 | `network-compression-threshold` | Jede Verbindung behält ihren Schwellwert. |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Die Vorgabe bei der Anmeldung gilt weiterhin für die Chatprüfung. |
+| `enforce-secure-profile` | Die Vorgabe bei der Anmeldung gilt weiterhin für die Chatprüfung. |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Keine. Die Anmeldung ist abgeschlossen. |
 | `max-players` | Niemand wird getrennt. |
 | `white-list`, `enforce-whitelist` | Niemand wird getrennt. |
@@ -208,7 +208,7 @@ Der Steuerkanal besteht aus einem Socketpaar ohne Datei oder benannten Socket. A
 - Was Vanilla nicht speichert, wird wie beim Stoppen und erneuten Starten zurückgesetzt. Dazu zählen die laufende Verwendung eines Gegenstands, etwa das Spannen eines Bogens oder das Essen, und `/tick freeze`. Die Clients erfahren die Tick-Rate des neuen Prozesses und dass das Spiel weiterläuft.
 - Da die Welt neu geladen wird, erhalten alle Entitäten außer Spielern neue IDs. Der Server sendet sie erneut an die Clients. Dabei können sie auf ihre genaue Position zurückspringen.
 - Wer noch die Anmeldung oder Konfiguration durchläuft, wird zum erneuten Beitritt aufgefordert.
-- Bei Spielern mit Protokollübersetzung durch ein Plugin lädt die Welt kurz neu. Da die Verbindungsdaten des Plugins im alten Prozess liegen, schickt der neue Prozess den Client erneut durch die Konfiguration. Die Spieler kehren an ihren bisherigen Ort zurück.
+- Bei Spielern mit Protokollübersetzung durch ein Plugin lädt die Welt kurz neu. Da die Verbindungsdaten des Plugins im alten Prozess liegen, schickt der neue Prozess den Client erneut durch die Konfiguration. Die Spieler kehren an ihren bisherigen Ort zurück. Sie melden sich dabei neu an, daher gilt eine Änderung an `unsigned-chat-for-older-versions` für sie sofort.
 - Dazu muss das Plugin eine laufende Verbindung übernehmen können. Andernfalls fordert der Server zum erneuten Beitritt auf. Die Spieler verlassen den Server beim Anhalten und ihre Daten werden wie bei jeder Trennung gespeichert. Auch bei einem anschließenden Fehlschlag des Neustarts müssen sie erneut beitreten.
 
 ## Neustart per Transfer {#restarting-by-transfer}

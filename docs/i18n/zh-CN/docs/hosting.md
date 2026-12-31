@@ -132,7 +132,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 变更项 | 对已在线玩家的影响 |
 | --- | --- |
 | `network-compression-threshold` | 沿用各自登录时协商的压缩阈值 |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | 沿用各自登录时的设置并按此校验聊天 |
+| `enforce-secure-profile` | 沿用各自登录时的设置并按此校验聊天 |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | 无影响，已完成登录 |
 | `max-players` | 不会踢出已在线玩家 |
 | `white-list`, `enforce-whitelist` | 不会踢出已在线玩家 |
@@ -208,7 +208,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 - 原版不持久化的瞬态状态会像停机重启一样重置，例如正在使用的物品（拉弓、进食）或 `/tick freeze`。客户端会收到新进程的刻速率以及未冻结状态。
 - 除玩家外的其他实体因世界重新加载而获得新的实体 ID，服务端会向客户端重新发送它们，视觉上可能会轻微校正回精确坐标。
 - 尚在登录或配置阶段的连接会被要求重新加入。
-- 通过转换其协议版本的插件连接的玩家会看到世界短暂地重新加载。插件所掌握的连接状态留在旧进程中，因此新进程会让客户端重新经过配置阶段，再让玩家回到原来的位置。
+- 通过转换其协议版本的插件连接的玩家会看到世界短暂地重新加载。插件所掌握的连接状态留在旧进程中，因此新进程会让客户端重新经过配置阶段，再让玩家回到原来的位置。玩家会重新登录，因此对 `unsigned-chat-for-older-versions` 的更改会立即对其生效。
 - 这要求插件能够从连接中途开始工作。如果插件做不到，玩家会被要求重新加入。他们会在服务端冻结时离开，数据与平常断线时一样保存；即使重启随后失败，他们仍需重新加入。
 
 ## 通过转移重启 {#restarting-by-transfer}

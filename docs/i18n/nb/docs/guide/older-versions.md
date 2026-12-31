@@ -35,7 +35,7 @@ Med `online-mode=true` kan spillere på 1.19.2 og eldre koble til og spille, men
 unsigned-chat-for-older-versions=true
 ```
 
-Alle andre signerer fortsatt meldingene sine. Meldingene fra spillerne på eldre versjoner er usignerte, så de kan ikke rapporteres til Mojang eller skjules under «Samspill» i spillet. Du finner mer under [Usignert chat](configuration.md#unsigned-chat).
+Alle andre signerer fortsatt meldingene sine. Meldingene fra spillerne på eldre versjoner er usignerte, så de kan ikke rapporteres til Mojang eller skjules under «Samspill» i spillet. Hvem som helst kan koble til med en eldre versjon, så med dette på er det opp til hver spiller om de vil signere. Du finner mer under [Usignert chat](configuration.md#unsigned-chat).
 
 ### Hva spillere på eldre versjoner ser {#what-players-on-older-versions-see}
 

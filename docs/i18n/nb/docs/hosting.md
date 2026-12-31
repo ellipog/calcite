@@ -132,7 +132,7 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Hva som er endret | For spillerne som allerede er pålogget |
 | --- | --- |
 | `network-compression-threshold` | Hver tilkobling beholder terskelen den fikk |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Hver tilkobling beholder det innloggingen sa, og chatten sjekkes ut fra det |
+| `enforce-secure-profile` | Hver tilkobling beholder det innloggingen sa, og chatten sjekkes ut fra det |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ingenting: de er forbi innloggingen |
 | `max-players` | Ingen som er pålogget, blir sendt bort |
 | `white-list`, `enforce-whitelist` | Ingen som er pålogget, blir sendt bort |
@@ -208,7 +208,7 @@ Kontrollkanalen er et socketpar, ikke en fil eller en navngitt socket, så ingen
 - Ting vanilla ikke lagrer, tilbakestilles slik de ville blitt ved stopp og start: et item som er i bruk, for eksempel en bue som spennes eller mat som spises, og `/tick freeze`. Klientene får vite tick-raten til den nye prosessen, og at den ikke er frosset.
 - Andre entiteter enn spillerne får nye ID-er, siden verdenen lastes inn på nytt, så de sendes til klientene igjen. De kan hoppe tilbake til den nøyaktige posisjonen sin.
 - Tilkoblinger som fortsatt holder på å logge inn eller konfigureres, får beskjed om å koble til igjen.
-- En spiller som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, ser verdenen lastes på nytt et øyeblikk. Det pluginen visste om tilkoblingen, ligger i den gamle prosessen, så den nye sender klienten gjennom konfigurasjonen igjen og slipper spilleren inn der hen var.
+- En spiller som er koblet til gjennom en plugin som oversetter protokollversjonen til klienten, ser verdenen lastes på nytt et øyeblikk. Det pluginen visste om tilkoblingen, ligger i den gamle prosessen, så den nye sender klienten gjennom konfigurasjonen igjen og slipper spilleren inn der hen var. Spilleren logger inn på nytt, så en endring av `unsigned-chat-for-older-versions` gjelder med en gang.
 - Det krever en plugin som kan begynne midt i en tilkobling. Med en som ikke kan det, får spillerne beskjed om å koble til igjen. De går ut når serveren fryser, lagret som ved enhver frakobling, og mislykkes omstarten etter det, må de likevel koble til igjen.
 
 ## Omstart med overføring {#restarting-by-transfer}

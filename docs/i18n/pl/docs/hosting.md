@@ -132,7 +132,7 @@ Od chwili uruchomienia nowego procesu bez powiadamiania klientów obowiązują u
 | Co się zmieniło | Wpływ na już połączonych graczy |
 | --- | --- |
 | `network-compression-threshold` | Każdy zachowuje otrzymany próg kompresji |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Każdy zachowuje wartość z chwili logowania. Według niej serwer weryfikuje wiadomości gracza na czacie |
+| `enforce-secure-profile` | Każdy zachowuje wartość z chwili logowania. Według niej serwer weryfikuje wiadomości gracza na czacie |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Bez zmian, bo gracze są już zalogowani |
 | `max-players` | Serwer nie rozłącza żadnego gracza |
 | `white-list`, `enforce-whitelist` | Serwer nie rozłącza żadnego gracza |
@@ -208,7 +208,7 @@ Kanał sterujący to para gniazd bez pliku i bez nazwy, więc żaden inny proces
 - Tak jak przy zatrzymaniu i ponownym uruchomieniu serwera przepada stan, którego serwer vanilla nie zapisuje. Dotyczy to trwającego użycia przedmiotu, np. napinania łuku czy jedzenia, a także `/tick freeze`. Klienci otrzymują informację o częstotliwości ticków nowego procesu i o tym, że ich wykonywanie nie jest wstrzymane.
 - Ponieważ świat jest wczytywany od nowa, wszystkie byty poza graczami dostają nowe identyfikatory. Serwer ponownie wysyła je klientom. Byty mogą nagle przeskoczyć na swoje dokładne pozycje.
 - Gracze w trakcie logowania lub konfiguracji dostają prośbę o ponowne dołączenie.
-- Gracz połączony przez wtyczkę tłumaczącą jego wersję protokołu przez chwilę widzi ponowne wczytywanie świata. Informacje wtyczki o połączeniu pozostają w poprzednim procesie, więc nowy proces ponownie przeprowadza klienta przez konfigurację i przywraca gracza w tym samym miejscu.
+- Gracz połączony przez wtyczkę tłumaczącą jego wersję protokołu przez chwilę widzi ponowne wczytywanie świata. Informacje wtyczki o połączeniu pozostają w poprzednim procesie, więc nowy proces ponownie przeprowadza klienta przez konfigurację i przywraca gracza w tym samym miejscu. Gracz loguje się ponownie, więc zmiana `unsigned-chat-for-older-versions` obejmuje go od razu.
 - Wymaga to wtyczki, która potrafi przejąć trwające połączenie. Jeśli wtyczka tego nie potrafi, gracz dostaje prośbę o ponowne dołączenie. Opuszcza grę w chwili jej wstrzymania, a serwer zapisuje jego dane jak przy każdym rozłączeniu. Nawet jeśli restart się potem nie powiedzie, gracz musi ponownie dołączyć.
 
 ## Restart z transferem {#restarting-by-transfer}

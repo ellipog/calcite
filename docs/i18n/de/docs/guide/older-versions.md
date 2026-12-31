@@ -35,7 +35,7 @@ Mit `online-mode=true` können Spieler mit 1.19.2 und älter beitreten und spiel
 unsigned-chat-for-older-versions=true
 ```
 
-Alle anderen signieren ihre Nachrichten weiterhin. Die Nachrichten der Spieler mit älteren Versionen sind nicht signiert. Sie können deshalb nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Mehr dazu steht unter [Unsignierter Chat](configuration.md#unsigned-chat).
+Alle anderen signieren ihre Nachrichten weiterhin. Die Nachrichten der Spieler mit älteren Versionen sind nicht signiert. Sie können deshalb nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Jeder kann mit einer älteren Version beitreten. Ist die Einstellung an, entscheidet also jeder Spieler selbst, ob er signiert. Mehr dazu steht unter [Unsignierter Chat](configuration.md#unsigned-chat).
 
 ### Was Spieler mit älteren Versionen sehen {#what-players-on-older-versions-see}
 

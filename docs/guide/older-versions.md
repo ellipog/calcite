@@ -35,7 +35,7 @@ With `online-mode=true`, players on 1.19.2 and older can join and play, but not 
 unsigned-chat-for-older-versions=true
 ```
 
-Everyone else still signs their messages. Those of the older players are unsigned, so they can't be reported to Mojang or hidden in the game's Social Interactions screen. [Unsigned chat](configuration.md#unsigned-chat) says more.
+Everyone else still signs their messages. Those of the older players are unsigned, so they can't be reported to Mojang or hidden in the game's Social Interactions screen. Anyone can join with an older version, so with this on, signing is a player's choice. [Unsigned chat](configuration.md#unsigned-chat) says more.
 
 ### What players on older versions see
 

@@ -111,8 +111,9 @@ Mit `enforce-secure-profile=true` muss jede Chatnachricht vom Spiel des Spielers
 
 Darauf verzichtest du:
 
-- Ihre Nachrichten können nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Banns, `/msg` und Chat-Plugins funktionieren wie bei allen anderen.
-- Nur die Anmeldung am Server zeigt, wer sie geschrieben hat. Im Log steht vor jeder `[Not Secure]`.
+- Jeder Spieler kann das nutzen, wenn er mit einer älteren Version beitritt oder mit einem veränderten Spiel, das sich als eine ausgibt. Ist die Einstellung an, entscheidet jeder Spieler selbst, ob er signiert.
+- Ihre Nachrichten können nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Sie erscheinen auch bei Spielern, die „Nur sicheren Chat anzeigen“ gewählt haben oder deren Konto nur Chat mit Freunden erlaubt. Banns, `/msg` und Chat-Plugins funktionieren wie bei allen anderen.
+- Nur die Anmeldung am Server zeigt, wer sie geschrieben hat. Im Log steht vor ihrem Chat und vor `/me` `[Not Secure]`. Geflüsterte Nachrichten und Teamnachrichten stehen nicht im Log.
 
 Mit `enforce-secure-profile=false` oder `online-mode=false` muss niemand signieren, und die Einstellung bewirkt nichts.
 

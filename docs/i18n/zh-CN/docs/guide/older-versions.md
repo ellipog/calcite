@@ -35,7 +35,7 @@ Minecraft 服务器只接受与自己版本相同的玩家。装上能在不同�
 unsigned-chat-for-older-versions=true
 ```
 
-其他玩家的消息仍会签名。旧版本玩家的消息没有签名，因此无法向 Mojang 举报，也不能在游戏的社交界面中隐藏。详见[未签名的聊天](configuration.md#unsigned-chat)。
+其他玩家的消息仍会签名。旧版本玩家的消息没有签名，因此无法向 Mojang 举报，也不能在游戏的社交界面中隐藏。任何人都可以用旧版本加入，因此开启后，是否签名由玩家自己决定。详见[未签名的聊天](configuration.md#unsigned-chat)。
 
 ### 旧版本玩家看到什么 {#what-players-on-older-versions-see}
 

@@ -35,7 +35,7 @@ Przy `online-mode=true` gracze z wersją 1.19.2 i starszymi mogą dołączyć i 
 unsigned-chat-for-older-versions=true
 ```
 
-Wszyscy inni nadal podpisują swoje wiadomości. Wiadomości graczy ze starszymi wersjami nie są podpisane, więc nie można ich zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Więcej jest w sekcji [Niepodpisany czat](configuration.md#unsigned-chat).
+Wszyscy inni nadal podpisują swoje wiadomości. Wiadomości graczy ze starszymi wersjami nie są podpisane, więc nie można ich zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Każdy może dołączyć ze starszą wersją, więc po włączeniu tego ustawienia to gracz decyduje, czy podpisuje wiadomości. Więcej jest w sekcji [Niepodpisany czat](configuration.md#unsigned-chat).
 
 ### Co widzą gracze ze starszymi wersjami {#what-players-on-older-versions-see}
 

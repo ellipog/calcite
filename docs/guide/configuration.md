@@ -111,8 +111,9 @@ With `enforce-secure-profile=true`, every chat message has to be signed by the p
 
 What you give up:
 
-- Their messages can't be reported to Mojang, and players can't hide them in the game's Social Interactions screen. Bans, `/msg` and chat plugins work as for everyone else.
-- Only the server's own login shows who wrote them. The log marks each one `[Not Secure]`.
+- Any player can get this by joining with an older version, or with a changed game that says it is one. With this on, signing is a player's choice.
+- Their messages can't be reported to Mojang, and players can't hide them in the game's Social Interactions screen. They also reach players who chose Only Show Secure Chat, or whose account only allows chat with friends. Bans, `/msg` and chat plugins work as for everyone else.
+- Only the server's own login shows who wrote them. The log marks their chat and `/me` with `[Not Secure]`. Whispers and team messages aren't logged.
 
 With `enforce-secure-profile=false` or `online-mode=false`, nobody has to sign and this setting does nothing.
 

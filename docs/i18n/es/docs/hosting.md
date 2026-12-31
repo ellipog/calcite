@@ -132,7 +132,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | Qué cambió | Para los jugadores ya conectados |
 | --- | --- |
 | `network-compression-threshold` | Cada uno mantiene el umbral que recibió |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Cada uno mantiene lo acordado al iniciar sesión, y su chat se valida según eso |
+| `enforce-secure-profile` | Cada uno mantiene lo acordado al iniciar sesión, y su chat se valida según eso |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nada: ya pasaron la fase de inicio de sesión |
 | `max-players` | No se expulsa a nadie ya conectado |
 | `white-list`, `enforce-whitelist` | No se expulsa a nadie ya conectado |
@@ -208,7 +208,7 @@ El canal de control es un par de sockets, no un archivo ni un socket con nombre,
 - Lo que vanilla no guarda se reinicia igual que en una parada y arranque: un objeto en uso, como un arco tensándose o comida consumiéndose, y `/tick freeze`. Se informa a los clientes la frecuencia de ticks del proceso nuevo y que no está congelado.
 - Las entidades que no son jugadores reciben IDs nuevos al cargarse el mundo de nuevo, así que se reenvían a los clientes. Pueden reajustarse a su posición exacta.
 - A las conexiones que aún están iniciando sesión o configurándose se les pide volver a entrar.
-- Quien está conectado a través de un plugin que traduce su versión del protocolo ve cargar el mundo otra vez durante un momento. Lo que el plugin sabía de su conexión está en el proceso antiguo, así que el nuevo vuelve a pasar su cliente por la configuración y lo deja donde estaba.
+- Quien está conectado a través de un plugin que traduce su versión del protocolo ve cargar el mundo otra vez durante un momento. Lo que el plugin sabía de su conexión está en el proceso antiguo, así que el nuevo vuelve a pasar su cliente por la configuración y lo deja donde estaba. El jugador vuelve a iniciar sesión, así que un cambio en `unsigned-chat-for-older-versions` se le aplica enseguida.
 - Para eso hace falta un plugin que pueda empezar en mitad de una conexión. Con uno que no puede, se les pide volver a entrar. Salen cuando el servidor se congela, guardados como en cualquier desconexión, y si después el reinicio falla, igualmente tienen que volver a entrar.
 
 ## Reiniciar por transferencia {#restarting-by-transfer}

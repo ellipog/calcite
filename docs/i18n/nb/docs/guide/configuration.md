@@ -111,8 +111,9 @@ Med `enforce-secure-profile=true` må alle chatmeldinger være signert av spille
 
 Dette gir du avkall på:
 
-- Meldingene deres kan ikke rapporteres til Mojang, og spillere kan ikke skjule dem under «Samspill» i spillet. Utestengelser, `/msg` og chatplugins virker som for alle andre.
-- Bare serverens egen innlogging viser hvem som skrev dem. Loggen merker hver av dem med `[Not Secure]`.
+- Alle spillere kan få dette ved å koble til med en eldre versjon, eller med et endret spill som sier at det er en. Med dette på er det opp til hver spiller om de vil signere.
+- Meldingene deres kan ikke rapporteres til Mojang, og spillere kan ikke skjule dem under «Samspill» i spillet. De vises også for spillere som har valgt «Vis kun sikker nettprat», eller som har en konto som bare tillater chat med venner. Utestengelser, `/msg` og chatplugins virker som for alle andre.
+- Bare serverens egen innlogging viser hvem som skrev dem. Loggen merker chatten deres og `/me` med `[Not Secure]`. Hviskemeldinger og lagmeldinger logges ikke.
 
 Med `enforce-secure-profile=false` eller `online-mode=false` trenger ingen å signere, og innstillingen gjør ingenting.
 

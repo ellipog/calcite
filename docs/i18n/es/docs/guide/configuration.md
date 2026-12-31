@@ -111,8 +111,9 @@ Con `enforce-secure-profile=true`, el juego de cada jugador tiene que firmar tod
 
 A qué renuncias:
 
-- Sus mensajes no se pueden denunciar a Mojang, ni ocultar en la pantalla de interacciones sociales del juego. Los baneos, `/msg` y los plugins de chat funcionan como con los demás.
-- Solo el inicio de sesión del propio servidor muestra quién los escribió. El registro marca cada uno con `[Not Secure]`.
+- Cualquier jugador puede conseguirlo si entra con una versión anterior, o con un juego modificado que diga serlo. Con esto activado, firmar es decisión de cada jugador.
+- Sus mensajes no se pueden denunciar a Mojang, ni ocultar en la pantalla de interacciones sociales del juego. También les llegan a quienes eligieron «Solo mensajes seguros» o tienen una cuenta que solo permite chatear con amigos. Los baneos, `/msg` y los plugins de chat funcionan como con los demás.
+- Solo el inicio de sesión del propio servidor muestra quién los escribió. El registro marca su chat y `/me` con `[Not Secure]`. Los susurros y los mensajes de equipo no se registran.
 
 Con `enforce-secure-profile=false` u `online-mode=false`, nadie tiene que firmar y este ajuste no hace nada.
 

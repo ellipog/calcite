@@ -132,7 +132,7 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 | Vad som ändrats | För de spelare som redan är anslutna |
 | --- | --- |
 | `network-compression-threshold` | Var och en behåller den gräns den fick |
-| `enforce-secure-profile`, `unsigned-chat-for-older-versions` | Var och en behåller det dess inloggning sa, och dess chatt kontrolleras efter det |
+| `enforce-secure-profile` | Var och en behåller det dess inloggning sa, och dess chatt kontrolleras efter det |
 | `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Ingenting: de är förbi sin inloggning |
 | `max-players` | Ingen ansluten skickas bort |
 | `white-list`, `enforce-whitelist` | Ingen ansluten skickas bort |
@@ -208,7 +208,7 @@ Kontrollkanalen är ett socketpar, inte en fil eller en namngiven socket, så in
 - Saker som vanilla inte sparar nollställs som vid ett stopp och en start: ett föremål som används, som en båge som spänns eller mat som äts, `/tick freeze`. Klienterna får veta den nya processens tickhastighet och att den inte är fryst.
 - Andra entiteter än spelarna får nya id:n, eftersom världen läses in på nytt, så klienterna får dem skickade igen. De kan hoppa tillbaka till sin exakta position.
 - Anslutningar som fortfarande loggar in eller konfigureras ombeds ansluta igen.
-- En spelare som är ansluten genom en plugin som översätter protokollversionen ser världen laddas igen ett ögonblick. Det pluginen visste om anslutningen finns i den gamla processen, så den nya skickar klienten genom konfigurationen igen och släpper in spelaren där hen var.
+- En spelare som är ansluten genom en plugin som översätter protokollversionen ser världen laddas igen ett ögonblick. Det pluginen visste om anslutningen finns i den gamla processen, så den nya skickar klienten genom konfigurationen igen och släpper in spelaren där hen var. Spelaren loggar in igen, så en ändring av `unsigned-chat-for-older-versions` gäller direkt.
 - Det kräver en plugin som kan börja mitt i en anslutning. Med en som inte kan det ombeds spelarna ansluta igen. De lämnar när servern fryser, sparade som vid varje frånkoppling, och om omstarten sedan misslyckas måste de ändå ansluta igen.
 
 ## Omstart genom överföring {#restarting-by-transfer}

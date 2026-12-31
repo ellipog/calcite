@@ -111,8 +111,9 @@ Com `enforce-secure-profile=true`, toda mensagem de chat precisa ser assinada pe
 
 Do que você abre mão:
 
-- As mensagens deles não podem ser denunciadas à Mojang nem ocultadas na tela de interações sociais do jogo. Banimentos, `/msg` e plugins de chat funcionam como para todos os outros.
-- Só o login do próprio servidor mostra quem escreveu. O log marca cada uma com `[Not Secure]`.
+- Qualquer jogador pode ter isso entrando com uma versão mais antiga, ou com um jogo modificado que diz ser uma. Com isso ligado, assinar é escolha de cada jogador.
+- As mensagens deles não podem ser denunciadas à Mojang nem ocultadas na tela de interações sociais do jogo. Elas também chegam a quem escolheu “Apenas chat seguro” ou tem uma conta que só permite chat com amigos. Banimentos, `/msg` e plugins de chat funcionam como para todos os outros.
+- Só o login do próprio servidor mostra quem escreveu. O log marca o chat deles e o `/me` com `[Not Secure]`. Sussurros e mensagens de equipe não são registrados.
 
 Com `enforce-secure-profile=false` ou `online-mode=false`, ninguém precisa assinar e esta configuração não faz nada.
 

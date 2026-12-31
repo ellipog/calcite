@@ -35,7 +35,7 @@ Con `online-mode=true`, los jugadores con 1.19.2 y anteriores pueden entrar y ju
 unsigned-chat-for-older-versions=true
 ```
 
-Los demás siguen firmando sus mensajes. Los de los jugadores con versiones anteriores van sin firmar, así que no se pueden denunciar a Mojang ni ocultar en la pantalla de interacciones sociales del juego. Hay más detalles en [Chat sin firmar](configuration.md#unsigned-chat).
+Los demás siguen firmando sus mensajes. Los de los jugadores con versiones anteriores van sin firmar, así que no se pueden denunciar a Mojang ni ocultar en la pantalla de interacciones sociales del juego. Cualquiera puede entrar con una versión anterior, así que, con esto activado, firmar es decisión de cada jugador. Hay más detalles en [Chat sin firmar](configuration.md#unsigned-chat).
 
 ### Qué ven los jugadores con versiones anteriores {#what-players-on-older-versions-see}
 
