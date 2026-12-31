@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Result: [`enum:NetPayloadKind`](types.md#netpayloadkind). The kind of input for this invocation.
+
+## frame_next
+
+Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps the play packets it sends a translated client and hands them over together, at the latest as the tick ends, so one call can answer many of them. What the call did for the packet before stays that packet's answer. From then on `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this call: what still waits comes in a call of its own. The status is the length of the packet's body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or clientbound `frame` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Result: `u64`. The packet's target, packed as a `frame` call's own, or 0 for none.

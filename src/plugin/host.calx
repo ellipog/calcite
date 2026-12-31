@@ -8,7 +8,7 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
+import plugin.abi_v1.{FRAME_DIRECTION_CLIENTBOUND, NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
 import plugin.abi_v1.{DamageSource, HANDLE_FILTER, TaskInfo}
 import plugin.filters.{FilterSpec, HeldFilter, MAX_FILTERS, filter_handle, filter_slot, filterable}
 import protocol.legacy_login.{legacy_protocol}
@@ -70,7 +70,7 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_INVENTORY_CLICK, EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_INTERACT_BLOCK, LOOT_ACTION_ROLL, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_SOUND_EVENT}
-import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
+import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, WaitingFrame, frame_target, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
@@ -2149,6 +2149,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
+    /// What a translator's call did for the packets before the one `actions` is for, `frame_next`.
+    pub answered: List<NetActions> = List<NetActions>()
     pub auth: AuthCompletion? = none
     pub auth_completion: AuthCompletion? = none
     pub posts: List<Post> = List<Post>()
@@ -3053,6 +3055,11 @@ pub struct Bindings {
     pub filters: Shared<Map<u32, List<HeldFilter>>> = Shared(Map<u32, List<HeldFilter>>())
     pub plugin: u32
     pub net: NetCall = NetCall()
+    /// The packets a translator's call can answer, `frame_next`, where among them the next one is,
+    /// and when on the clock it gets no more.
+    pub frames: List<WaitingFrame> = List<WaitingFrame>()
+    pub frames_at: usize = 0
+    pub frames_until_ns: u64 = 0
     pub active_translators: Set<u32> = Set<u32>()
     pub net_info: ConnSnapshot? = none
     pub conn_snapshots: Shared<Map<u64, ConnSnapshot>>? = none
@@ -3771,6 +3778,35 @@ impl CoreState {
         return true
     }
 
+    // Has a translator's call go on to the next packet waiting for the same client, what it did for
+    // the one before put by with `e`: the packet's length, and its target. It has to end first where
+    // it disconnects the client or has taken a part of its time, so one packet's still has its own.
+    fn next_frame(mut self, e: mut Effects, target: mut u64) -> i32 {
+        target = 0
+        if let b = mut self.bindings {
+            if not b.net.is_packet_frame() { return STATUS_WRONG_PHASE }
+            if b.frames_at >= b.frames.len() or e.actions.disconnects() or unsafe { cx_clock_ns() } >= b.frames_until_ns { return STATUS_OK }
+            // What the calls after it would be shown of these.
+            if let info = mut b.net_info {
+                if let protocol = e.actions.protocol_override { info.protocol = protocol }
+                if let kept = e.actions.state_write { info.plugin_state.insert(b.plugin, kept.copy()) }
+            }
+            var answer = NetActions()
+            swap_values(mut answer, mut e.actions)
+            e.answered.push(answer)
+            target = frame_target(b.net.state, FRAME_DIRECTION_CLIENTBOUND, b.frames[b.frames_at].id)
+            b.net.target = target
+            self.input.clear()
+            self.input.extend(b.frames[b.frames_at].packet[b.frames[b.frames_at].body_at..])
+            b.frames_at += 1
+            self.effect_left = self.effect_most
+            self.log_bytes = 0
+            self.log_lines = 0
+            return i32.wrap(self.input.len())
+        }
+        return STATUS_WRONG_PHASE
+    }
+
     // Whether a net call may set how the connection it's for is played: in play, for the plugin
     // that claimed it, where the call isn't one that only looks on.
     fn play_setting(self, connection: AbiHandle) -> i32 {
@@ -4189,6 +4225,15 @@ pub fn reserved_only(addr: u64) -> usize? {
     let reserved = if s.value.effects == 0 { some(s.value.effect_most - s.value.effect_left) } else { none }
     unsafe { _ = s.into_ptr() }
     return reserved
+}
+
+/// The target and the length of the packet a translator's call was at, for the words of a fault.
+pub fn frame_now(addr: u64) -> (u64, usize)? {
+    if addr == 0 { return none }
+    let s = unsafe { state_at(addr) }
+    let now = if let b = s.value.bindings { some((b.net.target, s.value.input.len())) } else { none }
+    unsafe { _ = s.into_ptr() }
+    return now
 }
 
 /// Swaps the values of `a` and `b` where they are, copying nothing they hold. It does so word by word,
@@ -12459,6 +12504,14 @@ impl HostV1 for CoreHost {
             e.value.actions.replacement = none
             e.value.actions.replace_frame(packet, data)
         }
+        return leave(s, e, status)
+    }
+
+    fn frame_next(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        _ = ctx
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        let status = s.value.next_frame(mut e.value, mut out)
         return leave(s, e, status)
     }
 

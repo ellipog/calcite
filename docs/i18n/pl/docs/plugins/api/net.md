@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Wynik: [`enum:NetPayloadKind`](types.md#netpayloadkind). Rodzaj danych wejściowych tego wywołania.
+
+## frame_next
+
+Przechodzi w tym samym wywołaniu `frame` do następnego pakietu czekającego na tłumacza. Calcite zatrzymuje pakiety gry wysyłane tłumaczonemu klientowi i przekazuje je razem, najpóźniej z końcem ticku, więc jedno wywołanie może odpowiedzieć na wiele z nich. To, co wywołanie zrobiło dla poprzedniego pakietu, pozostaje odpowiedzią na niego. Od tej chwili `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` i `frame_emit` dotyczą następnego, który znów ma cały limit zmian 8 MiB. Daje 0, gdy w tym wywołaniu nie ma już nic do wzięcia: to, co nadal czeka, przychodzi w osobnym wywołaniu. Status to długość treści pakietu. `connection_frames` z SDK wywołuje ją samo. Zwraca `wrong_phase` poza wywołaniem `frame` serverbound lub clientbound.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Wynik: `u64`. Cel pakietu, spakowany tak jak cel wywołania `frame`, albo 0, gdy żadnego nie ma.

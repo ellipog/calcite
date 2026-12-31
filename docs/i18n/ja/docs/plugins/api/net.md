@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 結果: [`enum:NetPayloadKind`](types.md#netpayloadkind). この呼び出しの入力の種類。
+
+## frame_next
+
+同じ `frame` 呼び出しの中で、トランスレーターを待っている次のパケットへ進みます。Calcite は変換対象のクライアントへ送るプレイパケットをためておき、遅くともティックの終わりにまとめて渡すため、1 回の呼び出しで多くのパケットに答えられます。前のパケットに対して行ったことは、そのままそのパケットへの答えになります。以後の `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace`、`frame_emit` は次のパケットに対するもので、変更上限の 8 MiB も改めて全部使えます。この呼び出しで取れるものがなければ 0 を返します。まだ待っているものは別の呼び出しで届きます。ステータスはパケット本体の長さです。SDK の `connection_frames` は自動でこれを呼びます。serverbound または clientbound の `frame` 呼び出しの外では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+結果: `u64`. パケットのターゲット。`frame` 呼び出しのものと同じ形式で、なければ 0。
