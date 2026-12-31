@@ -294,7 +294,7 @@ import server.cpu_probe.{cpu_limits, cpu_model, in_container}
 import server.cpu_room.{CpuRoom, Rush}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.sleep.{Slept}
-import server.i18n.{log_sleeping}
+import server.i18n.{log_moves_left_out, log_sleeping}
 import server.stall.{STALL_GAP_NS, STALL_NS, StallJob, TICKS_BEFORE, long_tick_line, write_stall}
 import server.written.{STOP_WAIT_NS, Writing, Written}
 import server.ore_settings.{OreJob, write_ores}
@@ -6621,15 +6621,20 @@ struct Player {
     last_good: (f64, f64, f64)? = none
     move_packets: i32 = 0
     known_packets: i32 = 0
-    // The moves of what they steer since their last tick ended; the time, in nanoseconds, their
-    // client has had to move in and hasn't, up to `MOST_MOVES_OWED` ticks of it, as that tick ended,
-    // and when it did (`moves_let`, D3038).
+    // Since their last tick ended, the moves of what they steer, the ticks their client ended, and
+    // whether they, or what they steer, went further than vanilla lets them (`moves_late`, D3038).
     vehicle_moves: i32 = 0
+    tick_ends: i32 = 0
+    moved_late: bool = false
+    // The time, in nanoseconds, their client was owed to move in as that tick ended, less than none
+    // where it moved ahead of it, and when that was, 0 before the first (`move_time`).
     move_time_owed: i64 = 0
     move_time_at: u64 = 0
-    // When the log last said they, or what they steer, moved too quickly, and wrongly.
-    quick_logged: u64? = none
-    wrong_logged: u64? = none
+    // What the log last said of them moving too quickly, and wrongly, and of what they steer.
+    quick_logged: MoveLog = MoveLog()
+    wrong_logged: MoveLog = MoveLog()
+    vehicle_quick_logged: MoveLog = MoveLog()
+    vehicle_wrong_logged: MoveLog = MoveLog()
     floating: bool = false
     floating_ticks: i32 = 0
     // What they steered as their last tick ended, `lastVehicle`, where it was then,
@@ -12560,10 +12565,17 @@ const CHANGE_GAME_MODE: u8 = 3
 const FLYING_SPEED: f32 = 0.05f32
 
 // The most ticks' moves a client that sent none may send at once, and have each count (D3038).
-const MOST_MOVES_OWED: i64 = 40
+const MOST_MOVES_OWED: i64 = 20
 
 // How long the log says nothing more of a player's moves too quick, or wrong, once it has.
 const MOVE_LOG_NS: u64 = 30000000000
+
+// When the log last said that a player's move was too quick, or wrong, and how many it has left out
+// since (`log_move`, D3038).
+struct MoveLog {
+    at: u64? = none
+    left_out: i32 = 0
+}
 
 // What a move's limit before it's too quick, `moved too quickly`, is multiplied by for a player
 // with these abilities: 1 but for one flying faster than vanilla, with `flyspeed`
@@ -66205,8 +66217,6 @@ impl Network {
         self.do_tick(mut con)
         con.player.tick_count += 1
         self.count_moves(mut con)
-        con.player.known_packets = con.player.move_packets
-        con.player.vehicle_moves = 0
         if self.kick_floating(mut con) {
             return none
         }
@@ -127787,6 +127797,7 @@ impl Network {
                 // `handleClientTickEnd`: a client's tick without a move leaves no known movement
                 // (D417).
                 if not Network.apply_simple_play_state(mut con, p) {
+                    con.player.tick_ends += 1
                     if not con.player.moved_this_tick {
                         con.player.known_x = 0.0
                         con.player.known_y = 0.0
@@ -137370,6 +137381,7 @@ impl Network {
                 if con.player.vehicle != none {
                     return false
                 }
+                con.player.tick_ends += 1
                 if not con.player.moved_this_tick {
                     con.player.known_x = 0.0
                     con.player.known_y = 0.0
@@ -137596,6 +137608,7 @@ impl Network {
                             if let cx_cb_99603 = mut self.connections[slot] {
                                 if let con = mut cx_cb_99603.value {
                                     if not con.held and con.player.vehicle == none {
+                                        con.player.tick_ends += 1
                                         if not con.player.moved_this_tick {
                                             con.player.known_x = 0.0
                                             con.player.known_y = 0.0
@@ -162108,38 +162121,57 @@ impl Network {
         self.take_lent(mut con, lent)
     }
 
-    // How many of the `sent` moves a player's client has sent since their last tick ended count, each
-    // for 10 blocks: as many as it has had ticks' time for, and one. After a hitch, here or on the way,
-    // its moves come together. Vanilla lets five go little further than two, and counts six as one,
-    // so whoever is fast is sent back (D3038).
-    fn moves_let(self, con: Connection, sent: i32) -> f64 {
-        if sent <= 1 or self.world.settings.rig_gate { return 1.0 }
-        let tick = self.tick_rate.nanos.max(1)
-        let since = if self.now > con.player.move_time_at { i64.wrap(self.now - con.player.move_time_at) } else { 0 }
-        let owed = (con.player.move_time_owed + since).max(0).min(tick * MOST_MOVES_OWED) / tick
-        return f64.nearest((owed + 1).min(i64(sent)))
+    // The time, in nanoseconds, the player's client has had to move in and hasn't: what it was owed as
+    // their last tick ended and what's passed since, at most `MOST_MOVES_OWED` ticks (D3038).
+    fn move_time(self, con: Connection) -> i64 {
+        let at = con.player.move_time_at
+        let since = if at != 0 and self.now > at { i64.wrap(self.now - at) } else { 0 }
+        return (con.player.move_time_owed + since).min(self.tick_rate.nanos.max(1) * MOST_MOVES_OWED)
     }
 
-    // What their client is owed as their tick ends, its moves since the last taken off (`moves_let`).
+    // Whether the moves the player's client has sent since their last tick ended, its vehicle's with
+    // them, are more than one and no more than it has had ticks' time for, and one. After a hitch,
+    // here or on the way, its moves come together. Vanilla lets five go little further than two, and
+    // counts six as one, so whoever is fast is sent back. These may go further than that, each no
+    // further from the one before than a single move may (D3038).
+    fn moves_late(self, con: Connection) -> bool {
+        let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
+        return sent > 1 and not self.world.settings.rig_gate and sent <= self.move_time(con) / self.tick_rate.nanos.max(1) + 1
+    }
+
+    // What their client is owed as their tick ends: its moves since the last taken off, or the ticks it
+    // ended where those are more, as one that stands still sends no moves and isn't late. The one move
+    // more that `moves_late` lets it make is taken off the next tick's.
     fn count_moves(self, con: mut Connection) {
         let tick = self.tick_rate.nanos.max(1)
-        let since = if self.now > con.player.move_time_at { i64.wrap(self.now - con.player.move_time_at) } else { 0 }
-        let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
-        con.player.move_time_owed = ((con.player.move_time_owed + since).min(tick * MOST_MOVES_OWED) - sent * tick).max(0)
-        // One that stood still sent nothing though nothing was late, which its moves, coming one a tick
-        // now, soon make it owed nothing for.
-        if sent == 1 { con.player.move_time_owed /= 2 }
+        // Frozen, no moves are counted, so no time is either.
+        if self.tick_rate.runs {
+            let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
+            let came = sent.max(i64(con.player.tick_ends))
+            con.player.move_time_owed = (self.move_time(con) - came * tick).max(-tick)
+            // A client that froze never sends the ticks it missed, so what's left goes bit by bit while
+            // its ticks come: all of it in four seconds.
+            if came > 0 and con.player.move_time_owed > 0 { con.player.move_time_owed = (con.player.move_time_owed - tick / 4).max(0) }
+        }
         con.player.move_time_at = self.now
+        con.player.known_packets = con.player.move_packets
+        con.player.vehicle_moves = 0
+        con.player.tick_ends = 0
+        con.player.moved_late = false
     }
 
-    // Whether the log says a player's move was too quick, or wrong, having last said so at `last`: not
-    // again for a while, as one who's fast or whose connection is poor has many (D3038).
-    fn logs_move(self, last: mut u64?) -> bool {
-        if let at = last {
-            if not self.world.settings.rig_gate and self.now >= at and self.now - at < MOVE_LOG_NS { return false }
+    // Logs `line`, that a move was too quick or wrong, unless such a one was logged a while ago, as who's
+    // fast or whose connection is poor has many. The next one logged says how many weren't (D3038).
+    fn log_move(mut self, last: mut MoveLog, line: own String) {
+        if let at = last.at {
+            if not self.world.settings.rig_gate and self.now >= at and self.now - at < MOVE_LOG_NS {
+                last.left_out += 1
+                return
+            }
         }
-        last = some(self.now)
-        return true
+        let more = if last.left_out > 0 { " {log_moves_left_out(self.locale, last.left_out)}" } else { String() }
+        last = MoveLog { at: some(self.now), left_out: 0 }
+        self.logs.push(Entry.warn("{line}{more}"))
     }
 
     // `handlePlayerPositionChange` (D420): a move of the player's client to x, y, z turned `y_rot`
@@ -162193,7 +162225,6 @@ impl Network {
             con.player.move_packets += 1
         }
         var packets = con.player.move_packets - con.player.known_packets
-        let let_go = self.moves_let(con, packets)
         if packets > 5 {
             packets = 1
         }
@@ -162204,15 +162235,20 @@ impl Network {
         let glides = gliding(con)
         let checks = self.world.movement_check and (not glides or self.world.game_rules.flag("elytra_movement_check"))
         let limit = if glides { 300.0 } else { 100.0 }
-        if runs and checks and not con.player.changing_dimension and xd * xd + yd * yd + zd * zd - expected > (limit * f64(packets)).max(limit * let_go * let_go) * fly_margin(con.player.abilities) {
-            if self.logs_move(mut con.player.quick_logged) {
-                let name = con.name.copy() ?? String()
-                self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}"))
-            }
+        let margin = fly_margin(con.player.abilities)
+        let far = xd * xd + yd * yd + zd * zd - expected > limit * f64(packets) * margin
+        // Further than vanilla lets them, or already further this tick, a move that came late is no
+        // further from the last one than a single move may be, so none goes through what it wouldn't.
+        let (gx, gy, gz) = con.player.last_good ?? (sx, sy, sz)
+        let leaps = step_squared((gx, gy, gz), (tx, ty, tz)) > limit * margin
+        if runs and checks and not con.player.changing_dimension and ((far and (leaps or not self.moves_late(con))) or (con.player.moved_late and leaps)) {
+            let name = con.name.copy() ?? String()
+            self.log_move(mut con.player.quick_logged, "{name} moved too quickly! {xd},{yd},{zd}")
             let (pyr, pxr) = (con.player.y_rot, con.player.x_rot)
             self.teleport(mut con, sx, sy, sz, pyr, pxr)
             return true
         }
+        if runs and checks and far and not con.player.changing_dimension { con.player.moved_late = true }
         let old = box_of(con.player, sx, sy, sz)
         let (lx, ly, lz) = con.player.last_good ?? (sx, sy, sz)
         let dy = ty - ly
@@ -162245,9 +162281,9 @@ impl Network {
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
         let wrong = not con.player.changing_dimension and wx * wx + wz * wz > 0.0625 and mode != GameType.Creative and not spectator and con.player.impulse_grace == 0
-        if wrong and self.logs_move(mut con.player.wrong_logged) {
+        if wrong {
             let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved wrongly!"))
+            self.log_move(mut con.player.wrong_logged, "{name} moved wrongly!")
         }
         let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
         if blocked_new {
@@ -162629,7 +162665,8 @@ impl Network {
                 Steered.TooQuick(at, yr, xr) => {
                     let (tx, ty, tz) = to
                     let (fx, fy, fz) = con.player.vehicle_first_good
-                    if self.logs_move(mut con.player.quick_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}")) }
+                    let line = "{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}"
+                    self.log_move(mut con.player.vehicle_quick_logged, line)
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
@@ -162637,14 +162674,16 @@ impl Network {
                 // (CAL-1398).
                 Steered.Refused(at, yr, xr, missed) => {
                     if missed > 0.0625 {
-                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
                 Steered.Taken(from, now, missed, floating) => {
                     if missed > 0.0625 {
-                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162663,7 +162702,8 @@ impl Network {
                 },
                 Steered.TakenLiving(from, now, missed, rests) => {
                     if missed > 0.0625 {
-                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162766,7 +162806,13 @@ impl Network {
                 }
             }
         }
-        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, self.moves_let(con, con.player.vehicle_moves), flight, fast, rider, players, mut sounds)
+        // Too quick as a player's move is (`position_change`), and 10 blocks however many came is what
+        // vanilla lets it go, `handleMoveVehicle`.
+        let far = es.list.steered_far(vehicle, to, first_good)
+        let leaps = step_squared(last_good, to) > 100.0
+        let quick = (far and (leaps or not self.moves_late(con))) or (con.player.moved_late and leaps)
+        if far and not quick { con.player.moved_late = true }
+        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, last_good, quick, flight, fast, rider, players, mut sounds)
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -182027,6 +182073,12 @@ fn uncollided(con: mut Connection, dx: f64, dy: f64, dz: f64) {
     con.player.z = con.player.z + dz
 }
 
+// How far `to` is from `from`, squared.
+fn step_squared(from: (f64, f64, f64), to: (f64, f64, f64)) -> f64 {
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    return dx * dx + dy * dy + dz * dz
+}
+
 // `resetPosition` (D420): where the player is kept as where their tick began and where the
 // server last took them.
 fn reset_position(con: mut Connection) {
@@ -183078,7 +183130,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), told_level: old.told_level, advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), told_level: old.told_level, advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, vehicle_moves: old.vehicle_moves, tick_ends: old.tick_ends, moved_late: old.moved_late, move_time_owed: old.move_time_owed, move_time_at: old.move_time_at, quick_logged: old.quick_logged, wrong_logged: old.wrong_logged, vehicle_quick_logged: old.vehicle_quick_logged, vehicle_wrong_logged: old.vehicle_wrong_logged, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
 }
 
 // What a respawned player keeps of the data `data` read as they joined (CAL-1135): their tags,
