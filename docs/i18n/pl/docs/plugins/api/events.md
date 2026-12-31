@@ -314,7 +314,7 @@ Gracz ma podnieść przedmiot leżący w świecie.
 
 ## item_consumed
 
-Gracz zakończył jedzenie lub picie. Anulowanie zachowuje przedmiot i zapobiega jego działaniu.
+Gracz zakończył jedzenie lub picie. Anulowanie zachowuje przedmiot i zapobiega jego działaniu. Wtyczka z `follows = "paper"` otrzymuje je także wtedy, gdy gracz używał pędzla tak długo, jak można za jednym razem. Inne wtyczki wtedy go nie otrzymują.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
