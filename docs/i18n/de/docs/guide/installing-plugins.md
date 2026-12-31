@@ -52,7 +52,7 @@ Dauert der Download länger, zeigt die Konsole alle 10 Sekunden den Fortschritt 
 
 Wenn ein anderes Plugin von diesem Plugin abhängt, musst du zuerst das abhängige Plugin entfernen.
 
-`/plugin remove <id>` behält die Einstellungen in `plugins/<id>/` und die Daten in `plugins-data/<id>/`. Bei einer erneuten Installation stehen sie wieder zur Verfügung. Mit `--data` löschst du beides. Ein laufendes Plugin würde seine Daten erneut schreiben. Führe den Befehl deshalb nach dem Neustart noch einmal mit `--data` aus. Manche Plugins, etwa aus Java-Plugins konvertierte, haben zusätzlich einen anderen Ordner in `plugins/`. Die Konsole nennt ihn, sobald sie ihn erhalten. `--data` löscht auch diesen Ordner, sofern ihn kein anderes Plugin nutzt. Heißt er nicht wie die ID des Plugins, bleibt er auch dann erhalten, wenn vorher schon Dateien darin lagen.
+`/plugin remove <id>` behält die Einstellungen in `plugins/<id>/` und die Daten in `plugins-data/<id>/`. Bei einer erneuten Installation stehen sie wieder zur Verfügung. Mit `--data` löschst du beides. Ein laufendes Plugin würde seine Daten erneut schreiben. Führe den Befehl deshalb nach dem Neustart noch einmal mit `--data` aus. Manche Plugins, etwa aus Java-Plugins konvertierte, haben zusätzlich einen anderen Ordner in `plugins/`. Die Konsole nennt ihn, sobald sie ihn erhalten. `--data` löscht auch diesen Ordner, sofern ihn kein anderes Plugin nutzt. Heißt er, abgesehen von Groß- und Kleinschreibung, nicht wie die ID des Plugins, bleibt er auch dann erhalten, wenn vorher schon Dateien darin lagen.
 
 `/plugin` entfernt Dateien mit der Endung `.calcite`. Besteht das Plugin aus einem Ordner, einer Verknüpfung oder einer einzelnen Bibliothek, musst du es selbst entfernen.
 
