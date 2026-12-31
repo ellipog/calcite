@@ -1,0 +1,99 @@
+/// What a converted plugin dresses a mob or an armor stand in that it has just spawned in an event's handler, where the server only makes them after the
+/// call (CAL-2839). On Paper they're there at once and wear it, as the armor stand on a grave does (round 206). Here it was gone without a word.
+module test.plugin_java_dressed
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import protocol.play.{ServerboundPlayerLoaded}
+import protocol.state.{State}
+import test.support.hostile.{answer, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// What each of the plugin's ways to be called does at `at`, for a stand and a zombie of the name.
+const DRESS: str = #"
+  Location at = PLAYER.getLocation()
+  ArmorStand stand = at.getWorld().spawnEntity(at, EntityType.ARMOR_STAND) as ArmorStand
+  stand.setCustomName("NAME")
+  stand.setHelmet(new ItemStack(Material.STONE_BRICK_WALL))
+  stand.getEquipment().setItemInMainHand(new ItemStack(Material.STICK, 2))
+  Zombie mob = at.getWorld().spawn(at, Zombie.class) as Zombie
+  mob.setCustomName("NAMEMob")
+  mob.getEquipment().setHelmet(new ItemStack(Material.IRON_HELMET))
+  mob.getEquipment().setBoots(new ItemStack(Material.IRON_BOOTS))
+  mob.getEquipment().setItemInMainHand(new ItemStack(Material.IRON_SWORD))
+  mob.getEquipment().setBoots(null)
+  log "NAME", stand.getHelmet().getType(), stand.getEquipment().getItemInMainHand().getAmount(), mob.getEquipment().getHelmet().getType(), mob.getEquipment().getBoots().getType()
+  if there
+    old.getEquipment().setHelmet(new ItemStack(Material.GOLDEN_HELMET))
+    log "old", old.getEquipment().getHelmet().getType()
+  end
+"#
+
+const MAKES: str = #"
+command makes
+  old = Bukkit.getPlayerExact("Ann").getWorld().spawn(Bukkit.getPlayerExact("Ann").getLocation(), Zombie.class) as Zombie
+  old.setCustomName("Old")
+  there = true
+  old.getEquipment().setHelmet(new ItemStack(Material.IRON_HELMET))
+"#
+
+fn dresses() -> String {
+    var text = "field Zombie old\nfield boolean there\n{MAKES}\n"
+    for (head, player, name) in [("command plain", "Bukkit.getPlayerExact(\"Ann\")", "Plain"), ("on PlayerGameModeChangeEvent", "e.getPlayer()", "Mode"), ("on PlayerDeathEvent", "e.getEntity()", "Death")] {
+        text = "{text}{head}\n{DRESS.replace("PLAYER", player).replace("NAME", name)}\n"
+    }
+    return text
+}
+
+// `/line` has the plugin say `said`, and then the stand and the mob called `name` wear what it gave them.
+fn dressed(s: mut Server, line: str, name: str, said: List<String>) {
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(3)
+    s.listen()
+    let got = s.log.map(|l| l.trim_prefix("[dresses] ").copy())
+    s.want(got == said, "/{line}: {got}")
+    let stand = answer(mut s.rig, "data get entity @e[type=armor_stand,name={name},limit=1] equipment")
+    s.want(stand.contains("minecraft:stone_brick_wall") and stand.contains("minecraft:stick"), "/{line}, the stand: {stand}")
+    let mob = answer(mut s.rig, "data get entity @e[type=zombie,name={name}Mob,limit=1] equipment")
+    s.want(mob.contains("minecraft:iron_helmet") and mob.contains("minecraft:iron_sword") and not mob.contains("minecraft:iron_boots"), "/{line}, the zombie: {mob}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Dresses.jar")
+    write(jar.copy(), plugin_jar("Dresses", dresses()))!
+    let report = convert(calx, [jar], join(folder, "Dresses.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var s = Server.start(dir.copy())
+    for l in ["gamerule minecraft:spawn_mobs false", "difficulty easy", "time set 18000", "gamemode creative Ann"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(3)
+    let given = "STONE_BRICK_WALL 2 IRON_HELMET AIR"
+    dressed(mut s, "plain", "Plain", ["Plain {given}"])
+    dressed(mut s, "gamemode survival Ann", "Mode", ["Mode {given}"])
+    s.rig.console("makes")
+    s.rig.tick_n(2)
+    // One that was there before is dressed as ever.
+    dressed(mut s, "kill Ann", "Death", ["Death {given}", String("old GOLDEN_HELMET")])
+    let old = answer(mut s.rig, "data get entity @e[type=zombie,name=Old,limit=1] equipment")
+    s.want(old.contains("minecraft:golden_helmet"), "the one before: {old}")
+    // Whoever looks on sees it too.
+    let seen = s.sent(ann).filter(|p| p.0 == "set_equipment").len()
+    s.want(seen >= 6, "Ann's client heard of {seen} dressed")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
