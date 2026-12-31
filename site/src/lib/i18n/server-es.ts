@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ES: ServerDict = {
 	site: {
-		title: 'Calcite: servidor de Minecraft Java con generación de mundos rápida',
-		description: 'Un servidor de Minecraft: Java Edition para Windows, Linux y macOS. Configúralo y compara su generación de mundos con Pumpkin, vanilla, Paper y C2ME.',
+		title: 'Calcite: servidor de Minecraft Java con jugabilidad vanilla y plugins',
+		description: 'Servidor de Minecraft: Java Edition para Windows, Linux y macOS, con jugabilidad vanilla y plugins. En Linux y macOS, nadie se desconecta si el servidor se cae.',
+		phrase: 'Adelante, haz que se caiga.',
 		lead: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.',
@@ -25,8 +26,8 @@ export const SERVER_ES: ServerDict = {
 			description: 'Compara la generación de mundos en Calcite, SteelMC, Pumpkin, vanilla, Paper y C2ME. Consulta las pruebas de iluminación, conexión y vuelo.',
 		},
 		plugins: {
-			title: 'Plugins',
-			description: 'API de plugins nativos en Calx y WASM en sandbox.',
+			title: 'API de plugins',
+			description: 'Qué pueden hacer los plugins en Calcite: añadir bloques, objetos y mundos, sustituir el terreno, la IA de los mobs y el combate, y recargarse mientras la gente juega. Nativos o en un sandbox WASM.',
 		},
 		download: {
 			title: 'Descargar',
@@ -96,13 +97,14 @@ export const SERVER_ES: ServerDict = {
 		benchmarks: 'Benchmarks',
 		preRelease: 'Detalles de compatibilidad',
 		whatWorksToday: 'Qué funciona hoy',
+		differences: { text: 'Ninguna de las diferencias cambia la redstone, el combate ni la IA de los mobs.', link: 'Qué cambia en el juego' },
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
 		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		activeServers: { words: { one: 'servidor activo', other: 'servidores activos' }, caption: 'Máximo simultáneo por día' },
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
 		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
-		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },
+		plugins: { title: 'Plugins', text: 'Los plugins pueden añadir bloques, objetos y mundos, y sustituir el terreno, la IA de los mobs o el combate. Están hechos para Calcite, así que los de Bukkit no cargan.' },
 		uptime: {
 			lead: 'En Linux y macOS los jugadores siguen conectados durante reinicios y fallos. Windows los reconecta tras un reinicio, pero un fallo detiene el servidor.',
 			title: 'Reinicios y fallos',
@@ -281,8 +283,7 @@ export const SERVER_ES: ServerDict = {
 	plugins: {
 		title: 'Plugins',
 		lead: 'Calcite carga plugins nativos de Calx y plugins WebAssembly aislados. Ambos usan la misma API.',
-		notBuiltTitle: 'La API 1.0 no es definitiva',
-		notBuiltBody: 'Todavía puede recibir añadidos antes de publicarse. Cada página de la guía indica cuáles de sus llamadas, eventos y proveedores aún no funcionan.',
+		canTitle: 'Qué pueden hacer los plugins',
 		nativeTitle: 'Plugins nativos en Calx',
 		nativePoints: [
 			'Cada uno se compila como librería compartida contra la API del host. El servidor los prepara en paralelo al arrancar y luego los carga en orden.',

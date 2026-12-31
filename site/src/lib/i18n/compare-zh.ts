@@ -64,7 +64,7 @@ export const COMPARE_ZH: CompareDict = {
 			['NeoForge', '不支持', 'NeoForge', '取决于模组', '测试版', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', '自有插件和部分 Paper 插件', '不支持', '尚未完成', '支持', '不需要', 'GPL-3.0'],
 			['Basalt', 'Lua, Wasm, 通过 Shim 支持部分 Bukkit、Spigot 和 Paper 插件', 'Fabric, NeoForge, Forge (服务端模组)', '尚未完成', '支持', '不需要', 'GPL-3.0'],
-			['Calcite', '自有插件', '移植版，例如机械动力', '是', '支持', '不需要', 'MIT'],
+			['Calcite', '自有插件，原生或 Wasm', '移植版，例如机械动力', '是', '支持', '不需要', 'MIT'],
 		],
 	},
 	speed: {
@@ -80,6 +80,10 @@ export const COMPARE_ZH: CompareDict = {
 			{
 				q: 'Calcite 能运行 Paper 插件吗？',
 				a: '目前还不能。我们正在开发转换工具，用来转换 Paper、Spigot 和 Bukkit 的插件，但尚未发布。如果你的服务器现在就需要这些插件，请使用 Paper。Calcite 有[自己的插件](/plugins)，用 `/plugin install` 安装。',
+			},
+			{
+				q: 'Calcite 的插件与 Paper 的插件有什么不同？',
+				a: 'Calcite 的插件可以添加自己的方块、物品和生物，除了地形和生物 AI，还能[替换原版的战斗、生物生成、战利品和交易](/docs/providers)。这些功能都在插件 API 中，为 1.0 编写的插件在所有 1.x 版本中都能使用。如果 Paper 的 API 不够用，Paper 插件就要使用 Minecraft 的内部代码，而[Paper 的文档](https://docs.papermc.io/paper/dev/internals/)说明，这样的插件可能会在新的 Minecraft 版本中失效。Calcite 可以[在玩家游戏时换上插件的新版本](/docs/reloading)，[Paper 的文档](https://docs.papermc.io/paper/reference/commands/)则建议重启服务器。Paper 可选的插件要多得多。',
 			},
 			{
 				q: 'Minecraft 服务器能在不踢出玩家的情况下重启吗？',

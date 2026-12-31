@@ -1,0 +1,155 @@
+/// What plugins are told of a player who's lent to them for an event, and what they read of one kicked
+/// in the middle of it: their inventory and the chunks they were sent, where they were teleported from,
+/// where they died, and the world their items wear and mend in, outside the overworld.
+module test.plugin_lent_reads
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import world.pos.{BlockPos}
+
+const TELLER: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, ServerCtx, TELEPORT_CAUSE_COMMAND, Vec3, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "teller", api: "1.77")
+pub struct Teller {
+    used: Used
+    physics: Physics
+    moved: Moved
+    died: Died
+    wore: Wore
+    mended: Mended
+}
+
+@on("player_interact_block")
+pub fn used(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let stone = try ctx.block_get(world, BlockPos { x: 0, y: -61, z: 0 })
+    try ctx.block_set(world, BlockPos { x: 4, y: -60, z: 4 }, stone, 3)
+    try ctx.player_kick(p, to_bytes(Tag.String("out")))
+}
+
+@on("block_physics")
+pub fn physics(ctx: ServerCtx, _e: Event) ! AbiError {
+    let ok(p) = ctx.player_by_name("Alex") else return
+    let item = try ctx.inventory_get(try ctx.player_inventory(p), 0)
+    try ctx.log(LOG_LEVEL_INFO, "slot 0 empty {item.is_empty()}, chunk sent {try ctx.player_chunk_sent(p, 0, 0)}")
+}
+
+@on("player_teleport")
+pub fn moved(ctx: ServerCtx, e: Event) ! AbiError {
+    if e.get<i32>("cause") != some(i32.wrap(TELEPORT_CAUSE_COMMAND)) { return }
+    let from = e.get<Vec3>("from")!
+    try ctx.log(LOG_LEVEL_INFO, "from {from.x} {from.y} {from.z}")
+}
+
+@on("player_death")
+pub fn died(ctx: ServerCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    try ctx.log(LOG_LEVEL_INFO, "died at {pos[0]} {pos[1]} {pos[2]}")
+}
+
+fn tell(ctx: ServerCtx, what: str, e: Event) ! AbiError {
+    let raw = e.get<u64>("world")!
+    try ctx.log(LOG_LEVEL_INFO, "{what} in {try ctx.world_name(World { raw: raw })}")
+}
+
+@on("item_damage")
+pub fn wore(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, "wear", e)
+}
+
+@on("item_mend")
+pub fn mended(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, "mend", e)
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, line) => out.push(line.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn told(rig: mut Rig, want: str) {
+    let got = heard(mut rig)
+    assert(got.contains(want), "wanted {want}, heard {got}")
+}
+
+fn exercise(dir: String) {
+    var rig = live_server(dir.copy(), [])
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2.5 -60 3.5")
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    _ = heard(mut rig)
+    rig.console("tp Steve 0.5 -60 1.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    told(mut rig, "from 2.5 -60.0 3.5")
+
+    // In the End, on a floor of its own.
+    rig.console("execute in minecraft:the_end run forceload add 0 0")
+    rig.tick_n(2)
+    rig.console("execute in minecraft:the_end run fill -2 99 -2 2 99 2 minecraft:stone")
+    rig.console("execute in minecraft:the_end run tp Steve 0.5 100 0.5")
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.console("item replace entity Steve armor.head with minecraft:iron_helmet[minecraft:damage=9,minecraft:enchantments=\{\"minecraft:mending\":1\}]")
+    rig.tick()
+    _ = heard(mut rig)
+    rig.console("damage Steve 4 minecraft:mob_attack")
+    rig.tick()
+    told(mut rig, "wear in minecraft:the_end")
+    rig.console("execute in minecraft:the_end run summon minecraft:experience_orb 0.5 100 0.5 \{Value:4s\}")
+    rig.tick_n(6)
+    told(mut rig, "mend in minecraft:the_end")
+
+    rig.console("kill Steve")
+    rig.tick()
+    told(mut rig, "died at 0 100 0")
+
+    // Alex is kicked as they use a block, and is still read as they were by what's told of the block set
+    // before that.
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 0.5 -60 1.5")
+    rig.console("item replace entity Alex hotbar.0 with minecraft:stick 5")
+    rig.console("setblock 5 -60 4 minecraft:redstone_wire")
+    rig.tick_n(3)
+    rig.accept_pending(alex)
+    _ = heard(mut rig)
+    rig.send(alex, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -61, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.tick()
+    let got = heard(mut rig)
+    let want = "slot 0 empty false, chunk sent true"
+    assert(not got.is_empty() and got.all(|line| line == want), "read of one kicked: {got}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LENT_READS_DIR") {
+        exercise(dir)
+        println("ok")
+        return
+    }
+    let dir = fixture_dir("CALCITE_LENT_READS_FIXTURES", "teller", TELLER, "\"events\", \"player_admin\", \"world_write\", \"whole_world\"", "1.77")
+    if published(dir.copy(), "CALCITE_BUILD_LENT_READS_FIXTURES", "teller") { return }
+    run_child("plugin_lent_reads", "CALCITE_LENT_READS_DIR", dir)
+    println("ok")
+}

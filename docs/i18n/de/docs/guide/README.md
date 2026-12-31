@@ -7,7 +7,7 @@ description: Anleitungen für den Betrieb eines Minecraft-Servers mit Calcite. E
 
 ## Was heute schon funktioniert {#what-works-today}
 
-Calcite hat alle Prüfungen der Phasen 0 bis 6 im [Projektplan](../../../../PLAN.md) bestanden. In Phase 7 geht es um Plugins. Zwei Ziele stehen noch aus. Portierungen serverseitiger Mods sollen im Plugin-Verzeichnis erscheinen und Plugins sollen Welten selbst speichern können. Mit einem Client für Minecraft: Java Edition stehen dir schon heute diese Möglichkeiten offen.
+Mit einem Client für Minecraft: Java Edition stehen dir schon heute diese Möglichkeiten offen.
 
 - Du findest den Server in der Serverliste und kannst ihm direkt oder über einen Velocity-Proxy beitreten. Das geht im Onlinemodus mit einem Mojang-Konto oder im Offlinemodus.
 - Du kannst im Chat schreiben. Calcite prüft signierte Nachrichten wie Vanilla.

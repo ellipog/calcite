@@ -1,11 +1,24 @@
 ---
 title: Pluginers värd-API
-description: Hur en plugin anropar Calcite genom calcite_v1, SDK:n ovanpå det, och guidesidorna per område.
+description: Vad pluginer till Calcite kan göra, från nya block och världar till egen mobb-AI och strid, och API:t och SDK:n de använder.
 ---
 
 # Pluginers värd-API
 
 En Calcite-plugin är ett native Calx-bibliotek eller en WebAssembly-modul. Båda anropar servern genom ett platt ABI, `calcite_v1`, definierat i [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml). [Referensen](../../docs/plugins/api/README.md) genereras från den filen och listar varje funktion, händelse, leverantör, status och layout. De här sidorna förklarar hur man använder dem.
+
+## Vad pluginer kan göra {#what-plugins-can-do}
+
+- **Lägga till saker i spelet:** egna [block, föremål, mobbar, vätskor och recept](../../docs/plugins/registries.md).
+- **Skapa världar:** [skapa världar](../../docs/plugins/worlds-and-blocks.md) medan folk spelar och [generera terrängen](../../docs/plugins/worldgen.md), hela eller bara ett steg av den.
+- **Ändra hur spelet fungerar:** [byta ut eller justera](../../docs/plugins/providers.md) strid, mobb-AI, vägsökning, spawning, hur block beter sig, vätskor, loot, handel och behörigheter.
+- **Reagera på det som händer:** [händelser](../../docs/plugins/events.md) meddelar pluginen, och många kan ändras eller avbrytas.
+- **Visa saker för bara vissa spelare:** [hologram, bossmätare och falska block](../../docs/plugins/virtual-objects.md) som inte finns i världen.
+- **Prata med spelarnas moddar:** med [egna data och råa paket](../../docs/plugins/raw-packets.md).
+- **Visa webbsidor:** [på adressen som spelarna ansluter till](../../docs/plugins/web-pages.md).
+- **Laddas om medan folk spelar:** [den nya versionen tar över](../../docs/plugins/reloading.md), och det som pluginen har sparat finns kvar.
+
+[Create Onward](https://calcitemc.com/sv/plugins/create), med maskinerna, tågen och konstruktionerna från Create, och [Sunstone](https://calcitemc.com/sv/plugins/sunstone), en levande 3D-karta i webbläsaren, är båda pluginer.
 
 ## SDK:n {#the-sdk}
 
@@ -104,7 +117,7 @@ Från och med Calcite 1.0 får plugin-API:t bara tillägg, så en plugin som gjo
 
 ## Status {#status}
 
-Sidorna beskriver ABI 1.178. Värden implementerar inte varje funktion och utlöser inte varje händelse ännu. En funktion som den inte implementerar returnerar `unsupported`, och varje sida anger på en rad vilka av dess anrop, händelser och leverantörer som inte fungerar ännu.
+Sidorna beskriver ABI 1.178, och värden har alla funktioner och händelser i det. En plugin kan ännu inte ta över [recept eller det som skickas till varje spelare](../../docs/plugins/providers.md#providers). Att göra anspråk på någotdera misslyckas med `unsupported`.
 
 ## Sidor {#pages}
 
@@ -134,3 +147,5 @@ Sidorna beskriver ABI 1.178. Värden implementerar inte varje funktion och utlö
 24. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testa en plugin](../../docs/plugins/testing.md)
 26. [API för pluginbutiken](../../docs/plugins/store-api.md)
+27. [Porta en Fabric-modd](../../docs/plugins/porting-fabric.md)
+28. [Porta en NeoForge- eller Forge-modd](../../docs/plugins/porting-neoforge.md)
