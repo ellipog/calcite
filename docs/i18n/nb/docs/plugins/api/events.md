@@ -316,7 +316,7 @@ En spiller er i ferd med å plukke opp en itementitet.
 
 ## item_consumed
 
-En spiller har spist eller drukket ferdig. Avbryter du, beholder spilleren itemet og får ingen effekt. En plugin med `follows = "paper"` får den også når en spiller har brukt en børste så lenge det går an om gangen. Ingen andre plugins får den da.
+En spiller har spist eller drukket ferdig. Avbryter du, beholder spilleren itemet og får ingen effekt. En plugin med `follows = "paper"` får den også når en spiller har brukt en børste, en kikkert, et bukkehorn eller en bylt så lenge det går an om gangen. Ingen andre plugins får den da.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

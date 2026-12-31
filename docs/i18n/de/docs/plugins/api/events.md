@@ -316,7 +316,7 @@ Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
 
 ## item_consumed
 
-Ein Spieler hat etwas gegessen oder getrunken. Bei einem Abbruch behält er den Gegenstand und die Wirkung bleibt aus. Ein Plugin mit `follows = "paper"` erhält das Ereignis auch, wenn ein Spieler einen Pinsel so lange benutzt hat, wie es am Stück geht. Andere Plugins erhalten es dann nicht.
+Ein Spieler hat etwas gegessen oder getrunken. Bei einem Abbruch behält er den Gegenstand und die Wirkung bleibt aus. Ein Plugin mit `follows = "paper"` erhält das Ereignis auch, wenn ein Spieler einen Pinsel, ein Fernrohr, ein Bockshorn oder ein Bündel so lange benutzt hat, wie es am Stück geht. Andere Plugins erhalten es dann nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

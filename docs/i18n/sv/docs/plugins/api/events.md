@@ -316,7 +316,7 @@ En spelare ska just plocka upp en föremålsentitet.
 
 ## item_consumed
 
-En spelare har ätit eller druckit upp ett föremål. Att avbryta behåller föremålet och ger ingen effekt. Ett plugin med `follows = "paper"` får den också när en spelare har använt en borste så länge det går på en gång. Inga andra plugin får den då.
+En spelare har ätit eller druckit upp ett föremål. Att avbryta behåller föremålet och ger ingen effekt. Ett plugin med `follows = "paper"` får den också när en spelare har använt en borste, en kikare, ett gethorn eller ett knyte så länge det går på en gång. Inga andra plugin får den då.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

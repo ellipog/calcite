@@ -316,7 +316,7 @@ A player is about to pick up an item entity.
 
 ## item_consumed
 
-A player finished eating or drinking an item. Cancelling keeps the item and gives no effect. A plugin with `follows = "paper"` also gets it when a player has used a brush for as long as they can at a time. No other plugin does.
+A player finished eating or drinking an item. Cancelling keeps the item and gives no effect. A plugin with `follows = "paper"` also gets it when a player has used a brush, a spyglass, a goat horn or a bundle for as long as they can at a time. No other plugin does.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

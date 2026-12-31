@@ -316,7 +316,7 @@ Un jugador está a punto de recoger una entidad de objeto.
 
 ## item_consumed
 
-Un jugador terminó de comer o beber un objeto. Cancelar conserva el objeto y no aplica el efecto. Un plugin con `follows = "paper"` también lo recibe cuando un jugador ha usado un pincel todo el tiempo que se puede de una vez. Ningún otro plugin lo recibe entonces.
+Un jugador terminó de comer o beber un objeto. Cancelar conserva el objeto y no aplica el efecto. Un plugin con `follows = "paper"` también lo recibe cuando un jugador ha usado un pincel, un catalejo, un cuerno de cabra o un saco todo el tiempo que se puede de una vez. Ningún otro plugin lo recibe entonces.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
