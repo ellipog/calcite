@@ -5,6 +5,12 @@
 /// - `written`: a chunk of 3 MB that changes a little 40 times takes a small part of what it would whole.
 /// - `missing`: with one of its files gone, a journal that has only a part of a chunk leaves that out and says
 ///   so, and puts back the rest.
+/// - `providers`: a storage provider's journal has each large record as it was given, whatever its bytes are.
+/// - `large`: a chunk that isn't compressed comes back on both sides of what's read of a compressed one.
+/// - `lost`: with the file gone that has a chunk's pieces, but not its list, the journal lets go of the chunk, and
+///   a store can be opened.
+/// - `restarted`: a batch that counts on pieces which the file just started is without is given again, and the log
+///   doesn't say that anything failed.
 /// - `crashes`: a journal gets random changes of large and small chunks, entity chunks and a player's file,
 ///   among full saves, prunes, merges and batches that fail. After each step a copy of it and its world is
 ///   recovered, as after a crash there, and has the last of everything. A store opened there, as where a world
@@ -14,13 +20,14 @@ module test.journal_pieces
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_piece_missing}
+import server.i18n.{Locale, log_rescue_piece_missing, log_rescue_written_again}
 import server.log.{Entry}
+import std.bytes.{put_u32_le, put_u64_le}
 import std.fs.{copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import storage.journal_pieces.{FROM, cut, given_plain, is_list, packed, piece_of, read_list}
 import storage.region.{Compression, encode}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{Journal, JournalSetup, LiveJournal, Recovery, journal_files, recover, spatial, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Recovery, journal_files, provider_record, read_provider_journal, recover, spatial, spatial_key}
 import storage.store.{RecordKind, StoreId}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -178,8 +185,8 @@ struct Case {
     lines: List<Entry> = List<Entry>()
 }
 
-fn setup(dir: String, max: u64, merge_from: u64) -> JournalSetup {
-    return JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from }
+fn setup(dir: String, max: u64, merge_from: u64, look_every: u64 = 10000000000) -> JournalSetup {
+    return JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from, look_every: look_every }
 }
 
 fn save(world: String, things: List<Thing>) {
@@ -198,14 +205,14 @@ fn save_player(world: String, things: List<Thing>) {
     for t in things { if t.key == PLAYER { write("{world}/{PLAYER}", t.bytes())! } }
 }
 
-fn begin(dir: String, things: own List<Thing>, max: u64, merge_from: u64) -> Case {
+fn begin(dir: String, things: own List<Thing>, max: u64, merge_from: u64, look_every: u64 = 10000000000) -> Case {
     let world = "{dir}/world"
     for folder in ["players/data", REGION, ENTITIES] { make_dir_all("{world}/{folder}")! }
     write("{world}/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION))]))])))!
     save(world, things)
     save_player(world, things)
     var lines = List<Entry>()
-    var journal = Journal.open(setup(dir, max, merge_from), world, mut lines)
+    var journal = Journal.open(setup(dir, max, merge_from, look_every: look_every), world, mut lines)
     let live = LiveJournal.new(String("world"), String("world"))
     journal.publish_to(live.copy())
     var saved = Map<String, i32>()
@@ -326,6 +333,121 @@ fn missing(dir: String) {
     println("ok missing")
 }
 
+fn providers(dir: String) {
+    var d = Dice { x: 79 }
+    let folder = "{dir}/providers"
+    make_dir_all("{folder}/world")!
+    let key = spatial_key(String(ENTITIES), at(0))
+    var payload = List<u8>()
+    for b in d.bytes(1200000) { payload.push(u8.wrap(b)) }
+    // The revision's fourth byte is where a chunk has its compression.
+    for its in [10u8, 65, 66, 67, 68] {
+        var next: [u8; 16] = [7; 16]
+        next[3] = its
+        let r = provider_record(key, 1, ProviderMutation { base: none, next: next, payload: payload.copy() })!
+        let how = JournalSetup { folder: "{folder}/rescue-{its}", level: String("world"), max_bytes: 1000000000, id: String("0011"), started_ms: 5, prefix: String("entities-provider-test"), provider_records: true }
+        var lines = List<Entry>()
+        var journal = Journal.open(how, "{folder}/world", mut lines)
+        journal.add(1, [(key.copy(), 1, r.payload.copy())], mut lines, [true])
+        assert(journal.took(), "providers: {lines}")
+        journal.close()
+        var found = 0
+        for (_, file) in journal_files("{folder}/rescue-{its}", String("entities-provider-test")) {
+            for b in read_provider_journal(read(file)!).batches {
+                for its_record in b.records {
+                    found += 1
+                    assert(its_record.payload == r.payload, "providers: with {its} the record isn't as it was given")
+                }
+            }
+        }
+        assert(found == 1, "providers: {found} records")
+    }
+    println("ok providers")
+}
+
+fn large(dir: String) {
+    // What's read of a list of one piece with `size` bytes.
+    for (size, how, reads) in [(33554432u64, 2u8, true), (4000000000, 2, false), (33554432, 3, true), (4000000000, 3, true)] {
+        var list: List<u8> = [255, 99, 112, 49, how]
+        put_u64_le(mut list, size)
+        for _ in 0..16 { list.push(1) }
+        put_u32_le(mut list, u32.wrap(size))
+        assert(read_list(String("a"), list)!.reads() == reads, "large: {size} bytes compressed by {how}")
+    }
+    for n in [33554432usize - 1000, 33554432 + 1000] {
+        // The same bytes over and over, for a test that doesn't take long.
+        var c = begin("{dir}/large-{n}", [Thing { key: spatial_key(String(REGION), at(0)), x: 0, pad: List<i8>() }], 1000000000, 1000000000)
+        c.things[0].pad = [3i8; n]
+        c.things[0].n = 1
+        c.add([0])
+        c.crash("large: {n}")
+        c.journal.close()
+    }
+    println("ok large")
+}
+
+fn lost(dir: String) {
+    var d = Dice { x: 80 }
+    let (big, small) = (spatial_key(String(REGION), at(0)), spatial_key(String(REGION), at(1)))
+    var c = begin("{dir}/lost", [Thing { key: big.copy(), x: 0, pad: d.bytes(400000) }, Thing { key: small, x: 1, pad: d.bytes(1000) }], 100000, 0, look_every: 0)
+    c.things[0].n = 1
+    c.add([0])
+    // The next batch goes in another file, with only the piece that changed.
+    c.things[0].n = 4
+    c.things[0].pad[100] = 5
+    c.add([0])
+    // The one before is merged by itself, and the journal takes that in with the next batch.
+    c.journal.wait_merge()
+    c.things[1].change(mut d)
+    c.add([1])
+    let both = journal_files("{c.dir}/rescue", String("journal"))
+    assert(both.len() == 2, "lost: {both}")
+    remove_file(both[0].1)!
+    c.things[1].change(mut d)
+    c.add([1])
+    let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+    let found = c.live.snapshot(id)!
+    assert(found.len() == 1 and found[0].pos == at(1), "lost: a store finds {found.len()} chunks")
+    c.things[0].change(mut d)
+    c.add([0])
+    c.crash(String("lost: once it's journaled again"))
+    c.journal.close()
+    println("ok lost")
+}
+
+fn restarted(dir: String) {
+    var d = Dice { x: 81 }
+    let (big, small) = (spatial_key(String(REGION), at(0)), spatial_key(String(REGION), at(1)))
+    var c = begin("{dir}/restarted", [Thing { key: big, x: 0, pad: d.bytes(400000) }, Thing { key: small, x: 1, pad: d.bytes(1000) }], 100000, 0)
+    let (one, other) = (c.things[0].pad.copy(), d.bytes(400000))
+    c.things[0].n = 1
+    c.add([0])
+    // The next file, and a merge of the one before that doesn't end, or it'd let go of what the chunk had.
+    var go = c.journal.pause_merge()
+    c.things[1].change(mut d)
+    c.add([1])
+    c.things[0].pad = other
+    c.things[0].n = 2
+    c.add([0])
+    // Back as it was, just as the next file can't be moved to, so that another is started with what's still
+    // the last of something.
+    c.things[0].pad = one
+    c.things[0].n = 4
+    c.tick += 1
+    go.send(true)
+    c.journal.fail_next_start()
+    let entries: List<(String, u64, List<u8>)> = [(c.things[0].key.copy(), c.tick, c.things[0].bytes())]
+    c.journal.add(c.tick, entries, mut c.lines)
+    assert(not c.journal.took(), "restarted: the journal has a batch without its pieces")
+    c.journal.add(c.tick, entries, mut c.lines)
+    assert(c.journal.took(), "restarted: {c.lines}")
+    let again = log_rescue_written_again(Locale.En, "{c.dir}/rescue")
+    assert(not c.lines.any(|l| l.message == again), "restarted: {c.lines}")
+    c.crash(String("restarted"))
+    c.journal.close()
+    println("ok restarted")
+}
+
 fn crashes(dir: String, seed: u64, steps: i32, max: u64, merge_from: u64) {
     var d = Dice { x: seed }
     var things = List<Thing>()
@@ -395,6 +517,10 @@ pub fn main() {
     cuts()
     written(dir)
     missing(dir)
+    providers(dir)
+    large(dir)
+    lost(dir)
+    restarted(dir)
     for (seed, max, merge_from) in [(11u64, 1500000u64, 0u64), (12, 1500000, 400000), (13, 6000000, 1000000), (14, 2500000, 1000000000)] {
         crashes(dir, seed, 20, max, merge_from)
     }

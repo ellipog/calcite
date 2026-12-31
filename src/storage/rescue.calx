@@ -231,7 +231,7 @@ import std.zstd
 import storage.check.{Checked, RegionChecks, RegionToCheck, RegionKind, check_json, check_nbt, check_region}
 import storage.journal_pieces.{FROM as PIECES_FROM, cut, is_list, packed as packed_chunk, piece_of, read_list}
 import storage.pin.{pin_read}
-import storage.region.{Compression, External, Stored, encode, reads_whole, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
+import storage.region.{Compression, External, Stored, encode, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, decode_section_entry, validate_section_entry, validate_zstd_frame, wire_section_revision}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
 import storage.store.{BatchSync, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, SectionJournalItem, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
@@ -1611,6 +1611,15 @@ fn is_cut(key: String) -> bool {
     return match target_of(key) {
         some(Target.Chunk(_, _)) | some(Target.Entities(_, _)) | some(Target.Player(_)) | some(Target.Saved) => true,
         _ => false,
+    }
+}
+
+// The chunk `key` as it's written where it isn't cut, if it was given to be; none for any other record. Not
+// for a provider's, whose bytes may be any.
+fn given_to_cut(key: String, payload: List<u8>) -> List<u8>? {
+    return match target_of(key) {
+        some(Target.Chunk(_, _)) => packed_chunk(payload),
+        _ => none,
     }
 }
 
@@ -3819,7 +3828,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
                         problem = some("{name}: {rec.key}: its list of pieces doesn't read")
                         break
                     }
-                    if spatial(rec.key) and not reads_whole(its.size) {
+                    if spatial(rec.key) and not its.reads() {
                         let newer = (latest.contains(rec.key) and latest[rec.key].tick > rec.tick) or (oversized.contains(rec.key) and oversized[rec.key].tick > rec.tick)
                         if not newer { oversized.insert(rec.key.copy(), Latest { tick: rec.tick, payload: List<u8>(), past: past }) }
                         continue
@@ -8962,14 +8971,18 @@ impl Journal {
         return self.start_file(Keep.All, true, mut lines)
     }
 
-    // Lets go of each key whose last record was in its file numbered `n`, which is gone. A file before
-    // it may have an older one, which mustn't go in the next.
+    // Lets go of each key whose last record was in its file numbered `n`, which is gone, and of each that's cut
+    // with a piece there. A file before it may have an older one, which mustn't go in the next.
     fn lose_keys(mut self, n: u64) {
         var order = List<String>()
         for key in self.order {
             let m = self.meta.get(key) else continue
             if m.file == n { _ = self.meta.remove(key) } else { order.push(key.copy()) }
         }
+        for (key, pieces) in self.lists {
+            if pieces.any(|its| not self.meta.contains(its)) { _ = self.meta.remove(key) }
+        }
+        order.retain(|key| self.meta.contains(key))
         self.order = order
         self.forgot = self.last_number()
     }
@@ -9001,8 +9014,8 @@ impl Journal {
         // A provider's records are kept each as it is, with the players' beside them.
         if not self.cuts() or not providers.is_empty() or not entries.any(|e| e.2.len() >= PIECES_FROM) {
             // One that was given to be cut, and waited till there's a provider's beside it.
-            if entries.any(|e| packed_chunk(e.2) != none) {
-                let each = entries.map(|e| (e.0.copy(), e.1, packed_chunk(e.2) ?? e.2.copy()))
+            if not self.own_provider() and not self.setup.poi_records and entries.any(|e| given_to_cut(e.0, e.2) != none) {
+                let each = entries.map(|e| (e.0.copy(), e.1, given_to_cut(e.0, e.2) ?? e.2.copy()))
                 return self.frame_records(tick, each, mut lines, force, gens, section_kinds, providers, validated, Cuts())
             }
             return self.frame_records(tick, entries, mut lines, force, gens, section_kinds, providers, validated, Cuts())
@@ -9160,10 +9173,11 @@ impl Journal {
                 return none
             }
             lines.extend(also)
-            // Another file may be without one that this batch counts on, and has none of it then.
+            // A file started just now may be without a piece that this batch counts on. It has none of it then,
+            // and it's given again. That's no failure, so nothing is said.
             for key in cuts.pieces {
                 if self.meta.contains(key) or batch_meta.contains(key) { continue }
-                self.not_added([], mut lines)
+                self.last_ok = false
                 return none
             }
         }
