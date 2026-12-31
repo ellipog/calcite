@@ -8,6 +8,7 @@
 ///
 /// - `joined`: the same in chunk `(0, 0)`. The server ticks with no chunk, then a player joins there,
 ///   before anything needed the commands.
+/// - `placed`: the first player places a filled shulker box before any command runs.
 /// - `forced`: the chunk is full before the server's first tick, so before the level has its block
 ///   facts.
 /// - `biomes`: as `forced`, and its biomes are filled before the first tick too, as a function run as
@@ -16,19 +17,24 @@
 ///   new commands. The chest's odd item is a pickaxe repaired with that tag's items, which it keeps.
 module test.first_chunk_block_entities
 
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.repository.{Setup as PackSetup}
+import protocol.ids.{DATA_VERSION}
+import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, make_dir_all, remove_dir_all, write_text}
 import std.net.{Net}
-import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.level.{DataPacks, LevelData, Spawn, VANILLA_FEATURES}
+import storage.players.{PlayerFiles}
 import storage.region.{Compression, RegionFile}
 import storage.regions.{encode_tag, read_root}
 import storage.symlinks.{AllowList}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped, use_on}
 import world.modes.{Difficulty, GameType}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 
 const HOME: ChunkPos = ChunkPos { x: 0, z: 0 }
 const AWAY: ChunkPos = ChunkPos { x: 80, z: 0 }
@@ -175,6 +181,35 @@ fn joined(v: Vanilla, rsa: RsaKey) {
     check_loaded(mut rig, folder, HOME, "joined")
 }
 
+fn placed(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/first-chunk-placed"
+    var rig = opened(v, rsa, folder.copy(), true)
+
+    // Load the box from the player's save. Giving it with a command would build the command tree
+    // and hide the loss of the box's contents on placement (#2706).
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    make_dir_all(files.folder)!
+    let box = #"{Slot:0b,id:"minecraft:white_shulker_box",count:1,components:{"minecraft:container":[{slot:0,item:{id:"minecraft:stone",count:64}},{slot:26,item:{id:"minecraft:diamond",count:7}}]}}"#
+    let player = parse("\{DataVersion:{DATA_VERSION},Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,0.5d],Inventory:[{box}]\}")!
+    var lines = List<Entry>()
+    check(files.save_checked(GameProfile.offline("Alex").id, "Alex", player, mut lines), "saving Alex")
+    rig.server.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+
+    let c = rig.join("Alex")
+    rig.send(c, use_on(BlockPos { x: 0, y: -61, z: 2 }, 1))
+    rig.tick()
+    let used = answer(mut rig, "execute if block 0 -60 2 white_shulker_box if entity @a[name=Alex,gamemode=survival] unless items entity Alex hotbar.0 *")
+    check(used.contains("Test passed"), "Alex didn't place and use up the box in survival: {used}")
+    stopped(mut rig)
+
+    let saved = block_entities(saved_chunk(folder, HOME))
+    check(saved.len() == 1, "expected just the shulker box, got {saved.len()} block entities")
+    let expected = parse(#"[{Slot:0b,id:"minecraft:stone",count:64},{Slot:26b,id:"minecraft:diamond",count:7}]"#)!
+    check(saved[0].contains("Items") and saved[0]["Items"] == expected, "the box saved {Tag.Compound(saved[0].copy()).to_snbt()}")
+    remove_dir_all(folder)!
+    println("ok placed")
+}
+
 // With `biomes`, the chunk's are filled before the first tick.
 fn forced(v: Vanilla, rsa: RsaKey, biomes: bool) {
     let what = if biomes { "biomes" } else { "forced" }
@@ -244,6 +279,7 @@ pub fn main() {
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
     joined(v, rsa)
+    placed(v, rsa)
     forced(v, rsa, false)
     forced(v, rsa, true)
     reloaded(v, rsa)

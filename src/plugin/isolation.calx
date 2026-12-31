@@ -68,6 +68,9 @@ const HEAPS_LEFT_FREE: usize = 64
 /// The ticks after a warning about a connection that got no heap in which more of them are only
 /// counted, a minute (CAL-2607).
 pub const REFUSAL_WINDOW: u64 = 1200
+/// The ticks after a warning about calls of a handler that the tick's deadline stopped in which more
+/// of them are only counted, a minute (CAL-3132).
+pub const CUT_WINDOW: u64 = 1200
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
@@ -963,6 +966,9 @@ pub struct Guard {
     // how many more there were since.
     refusal_told: u64? = none
     refusals: u64 = 0
+    // The handlers whose calls the tick's deadline stopped, each with how many the log hasn't told of
+    // and the tick it last did (CAL-3132).
+    cut: SortedMap<String, (u64, u64?)> = SortedMap<String, (u64, u64?)>()
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -2640,6 +2646,7 @@ impl Guard {
         if budget == Budget.Live and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.live_spent = true }
         let status = returned ?? 0
         return if verdict == CLOCK_CUTOFF {
+            self.note_cut(handler)
             Settled { status: none, fault: none, nanos: ns }
         } else if verdict == CLOCK_OVER {
             // A call held up past the backstop says so where the watchdog stopped it too, not that
@@ -2764,6 +2771,42 @@ impl Guard {
             return none
         }
         return if tick.wrapping_sub(since) < window { none } else { self.take_untold() }
+    }
+
+    fn note_cut(mut self, handler: String) {
+        let first: (u64, u64?) = (0, none)
+        let (count, told) = self.cut.get(handler) ?? first
+        self.cut.insert(handler.copy(), (count + 1, told))
+    }
+
+    /// The handlers whose calls the tick's deadline stopped, and how many of them, that the log tells of
+    /// at `tick`: a handler's first at once, and more of them once a window (CAL-3132). Called each tick.
+    pub fn due_cut(mut self, tick: u64) -> List<(String, u64)> {
+        var due = List<(String, u64)>()
+        if self.cut.is_empty() { return due }
+        var kept = SortedMap<String, (u64, u64?)>()
+        for (handler, (count, told)) in self.cut {
+            let recent = if let at = told { tick.wrapping_sub(at) < CUT_WINDOW } else { false }
+            if recent {
+                kept.insert(handler.copy(), (count, told))
+            } else if count > 0 {
+                due.push((handler.copy(), count))
+                kept.insert(handler.copy(), (0, some(tick)))
+            }
+        }
+        self.cut = kept
+        return due
+    }
+
+    /// The handlers with stopped calls `due_cut` hasn't given, and how many of them, before the guard
+    /// goes. They count as told from here on.
+    pub fn take_cut(mut self) -> List<(String, u64)> {
+        var untold = List<(String, u64)>()
+        for (handler, (count, _)) in self.cut {
+            if count > 0 { untold.push((handler.copy(), count)) }
+        }
+        self.cut.clear()
+        return untold
     }
 
     /// The warning to log about a connection that got no heap for `reason` at `tick`, or none in
@@ -3029,6 +3072,41 @@ fn connection_heaps_given_back_too_often_stay_at_none() {
     assert(connection_heap_count() == 1)
     g.disable()
     assert(connection_heap_count() == 0)
+}
+
+// Settles a call of `handler` that the tick's deadline stopped.
+fn cut(g: mut Guard, handler: str) {
+    let out = g.settle(String(handler), Budget.Tick, true, 10, none, some(Stop.Stopped), 1000, none, 7, cutoff: true)
+    assert(out.fault == none and out.status == none, "no fault")
+}
+
+@test
+fn calls_the_tick_stopped_are_warned_of_once_a_window() {
+    var g = Guard.new(String("scene"), Budgets {}, 5, 60)!
+    assert(g.due_cut(9).is_empty())
+    cut(mut g, "task")
+    cut(mut g, "command")
+    cut(mut g, "task")
+    // Each handler has a line of its own, at once.
+    assert(g.due_cut(10) == [(String("command"), 1u64), (String("task"), 2u64)])
+    for _ in 0..3 { cut(mut g, "task") }
+    assert(g.due_cut(9 + CUT_WINDOW).is_empty())
+    cut(mut g, "event")
+    assert(g.due_cut(9 + CUT_WINDOW) == [(String("event"), 1u64)])
+    assert(g.due_cut(10 + CUT_WINDOW) == [(String("task"), 3u64)])
+    // One with nothing to count ends its window.
+    assert(g.due_cut(10 + 2 * CUT_WINDOW).is_empty())
+    cut(mut g, "task")
+    assert(g.due_cut(11 + 2 * CUT_WINDOW) == [(String("task"), 1u64)])
+    // What's only counted is told of before the guard goes, once.
+    for _ in 0..2 { cut(mut g, "task") }
+    cut(mut g, "chat")
+    assert(g.due_cut(12 + 2 * CUT_WINDOW) == [(String("chat"), 1u64)])
+    assert(g.take_cut() == [(String("task"), 2u64)])
+    assert(g.take_cut().is_empty())
+    // Another verdict isn't one.
+    assert(g.settle(String("task"), Budget.Tick, true, 10, some(0), none, 1000).fault == none)
+    assert(g.due_cut(12 + 4 * CUT_WINDOW).is_empty())
 }
 
 @test
