@@ -114,6 +114,10 @@ fn photo_reader() {
     }
     let kind = vm.new_text("image/jpeg")
     ways.push(image_readers.readers_by_type(mut vm, kind)!)
+    let older = vm.new_text("image/x-png")
+    let of_png = image_readers.readers_by_type(mut vm, older)!
+    let png_reader = (vm.hooks.next)(mut vm, of_png)!
+    assert(vm.text(image_readers.format_name(mut vm, png_reader)!)! == "png", "a PNG's older type")
     for found in ways {
         assert((vm.hooks.has_next)(mut vm, found)! != 0, "there's a reader for a JPEG")
         let reader = (vm.hooks.next)(mut vm, found)!
@@ -121,17 +125,17 @@ fn photo_reader() {
         assert((vm.hooks.has_next)(mut vm, found)! == 0, "one alone")
         let format = image_readers.format_name(mut vm, reader)!
         assert(vm.text(format)! == "JPEG", "its format")
-        if let err(e) = image_readers.how_many(mut vm, reader, true) { is_thrown(mut vm, e, "java.lang.IllegalStateException") } else { panic("without a picture") }
+        if let err(e) = image_readers.how_many(mut vm, reader, true) { threw(mut vm, e, "java.lang.IllegalStateException: Input not set") } else { panic("without a picture") }
         image_readers.set_input(mut vm, reader, stream)!
         assert(image_readers.how_many(mut vm, reader, true)! == 1 and image_readers.width(mut vm, reader, 0)! == 4 and image_readers.height(mut vm, reader, 0)! == 2, "how many, and its size")
         assert(image_readers.aspect(mut vm, reader, 0)! == 2.0f32, "twice as wide as high")
-        for index in [-1, 1] {
-            if let err(e) = image_readers.width(mut vm, reader, index) { is_thrown(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("picture {index}") }
-            if let err(e) = image_readers.metadata(mut vm, reader, index) { is_thrown(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("what picture {index} says") }
-        }
+        // As Paper's recorded: nothing said of a second picture, and no width of one before the first.
+        if let err(e) = image_readers.width(mut vm, reader, 1) { threw(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("a second one's width") }
+        if let err(e) = image_readers.read(mut vm, reader, 1) { threw(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("a second one") }
+        assert(image_readers.width(mut vm, reader, -1)! == 0, "the width of one before the first")
         let image = image_readers.read(mut vm, reader, 0)!
         assert(images.width(vm, image)! == 4 and hex(images.get_color(mut vm, image, 3, 1)!) == "ffc7320a", "the picture")
-        assert(image_readers.metadata(mut vm, reader, 0)! == NULL, "nothing of what it says besides")
+        assert(image_readers.metadata(mut vm, reader, 0)! == NULL and image_readers.stream_metadata(mut vm, reader)! == NULL, "nothing of what it says besides")
     }
     // Each reader takes only its own kind, and one whose header is cut off has no size.
     let short = vm.new_text("jpg")
@@ -139,14 +143,30 @@ fn photo_reader() {
     let reader = (vm.hooks.next)(mut vm, wrong)!
     let plain = input_of(mut vm, png.encode(1, 1, 1, [7]))
     image_readers.set_input(mut vm, reader, plain)!
-    if let err(e) = image_readers.read(mut vm, reader, 0) { threw(mut vm, e, "javax.imageio.IIOException: Not a JPEG file") } else { panic("a PNG as a JPEG") }
-    let cut = input_of(mut vm, photo[..12].copy())
-    image_readers.set_input(mut vm, reader, cut)!
-    if let err(e) = image_readers.height(mut vm, reader, 0) { is_thrown(mut vm, e, "javax.imageio.IIOException") } else { panic("the size of half a header") }
-    // What `ImageIO` says it reads, it has a reader for.
-    for name in array_items(vm, images.suffixes(mut vm))! {
-        let found = image_readers.readers_by_format(mut vm, name)!
-        assert((vm.hooks.has_next)(mut vm, found)! != 0, "no reader for {vm.text(name)!}")
+    let not_one = "javax.imageio.IIOException: Not a JPEG file: starts with 0x89 0x50"
+    if let err(e) = image_readers.read(mut vm, reader, 0) { threw(mut vm, e, not_one) } else { panic("a PNG as a JPEG") }
+    if let err(e) = image_readers.how_many(mut vm, reader, true) { threw(mut vm, e, not_one) } else { panic("how many JPEGs a PNG is") }
+    for (kept, want) in [(0usize, "0xff 0xd9"), (1, "0xff 0xff"), (2, ""), (3, ""), (12, "")] {
+        let cut = input_of(mut vm, photo[..kept].copy())
+        image_readers.set_input(mut vm, reader, cut)!
+        if let err(e) = image_readers.width(mut vm, reader, 0) { is_thrown(mut vm, e, "javax.imageio.IIOException") } else { panic("the width of {kept} bytes of it") }
+        let e = if let err(thrown) = image_readers.read(mut vm, reader, 0) { thrown } else { panic("{kept} bytes of it") }
+        // Only the first two are in Java's words. The others say where our own reader stopped.
+        if want == "" {
+            is_thrown(mut vm, e, "javax.imageio.IIOException")
+        } else {
+            let thrown_one = vm.caught(e)
+            let said = text_of(mut vm, thrown_one)!
+            assert(said == "javax.imageio.IIOException: Not a JPEG file: starts with {want}", said)
+        }
+    }
+    // What `ImageIO` says it reads, it has one reader for.
+    for all in [images.format_names(mut vm), images.suffixes(mut vm)] {
+        for name in array_items(vm, all)! {
+            let by_format = image_readers.readers_by_format(mut vm, name)!
+            _ = (vm.hooks.next)(mut vm, by_format)!
+            assert((vm.hooks.has_next)(mut vm, by_format)! == 0, "one reader for {vm.text(name)!}")
+        }
     }
 }
 
@@ -216,7 +236,8 @@ fn reading(vm: mut Vm) ! Thrown {
     if let err(e) = images.read_file(mut vm, file) { threw(mut vm, e, "javax.imageio.IIOException: Can't read input file!") } else { panic("it isn't there") }
     var names: List<String> = []
     for s in try array_items(vm, images.suffixes(mut vm)) { names.push(try vm.text(s)) }
-    assert(names == ["png", "jpg", "jpeg"], "what it can read")
+    for s in try array_items(vm, images.format_names(mut vm)) { names.push(try vm.text(s)) }
+    assert(names == ["png", "jpg", "jpeg", "png", "PNG", "jpg", "JPG", "jpeg", "JPEG"], "what it can read")
 }
 
 /// Four by two pixels of ffc8320a, by libjpeg's own `cjpeg -optimize`, which `djpeg` gives back as ffc7320a.

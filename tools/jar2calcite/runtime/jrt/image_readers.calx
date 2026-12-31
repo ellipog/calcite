@@ -5,7 +5,7 @@ import jrt.charsets.{Coding, decode_as, new_byte_array, signed, unsigned}
 import jrt.classes.{FILE, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IMAGE_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INPUT_STREAM, JPEG_READER, MEMORY_CACHE_IMAGE_INPUT_STREAM, METADATA_NODE, PNG_METADATA, PNG_READER, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, XML_ATTR}
 import jrt.data.{Data}
 import jrt.files.{file_path, read_path}
-import jrt.images.{is_jpeg, read_bytes}
+import jrt.images.{is_jpeg, read_bytes, read_jpeg}
 import jrt.lists.{iterator}
 import jrt.streams_io.{drain}
 import jrt.vm.{Vm}
@@ -164,27 +164,27 @@ pub fn readers_of(vm: mut Vm, from: Ref) -> Ref ! Thrown {
     return try some_readers(mut vm, if is_png(bytes) { some(Kind.Png) } else if is_jpeg(bytes) { some(Kind.Jpeg) } else { none })
 }
 
-fn readers_named(vm: mut Vm, name: Ref, what: str, png_: str, jpegs: List<str>) -> Ref ! Thrown {
+fn readers_named(vm: mut Vm, name: Ref, what: str, pngs: List<str>, jpegs: List<str>) -> Ref ! Thrown {
     if name == NULL {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} == null!")
     }
     let given = (try vm.text(name)).to_lower_root()
-    return try some_readers(mut vm, if given == png_ { some(Kind.Png) } else if jpegs.any(|k| given == k) { some(Kind.Jpeg) } else { none })
+    return try some_readers(mut vm, if pngs.any(|k| given == k) { some(Kind.Png) } else if jpegs.any(|k| given == k) { some(Kind.Jpeg) } else { none })
 }
 
 //@ javax/imageio/ImageIO.getImageReadersByFormatName(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_format(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "formatName", "png", ["jpg", "jpeg"])
+    return try readers_named(mut vm, name, "formatName", ["png"], ["jpg", "jpeg"])
 }
 
 //@ javax/imageio/ImageIO.getImageReadersBySuffix(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_suffix(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "fileSuffix", "png", ["jpg", "jpeg"])
+    return try readers_named(mut vm, name, "fileSuffix", ["png"], ["jpg", "jpeg"])
 }
 
 //@ javax/imageio/ImageIO.getImageReadersByMIMEType(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_type(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "MIMEType", "image/png", ["image/jpeg"])
+    return try readers_named(mut vm, name, "MIMEType", ["image/png", "image/x-png"], ["image/jpeg"])
 }
 
 //@ javax/imageio/ImageReader.setInput(Ljava/lang/Object;)V
@@ -229,19 +229,25 @@ pub fn format_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_text(name)
 }
 
-// The bytes of the picture a reader is asked about, of which there's one.
+// The bytes of the picture a reader is asked about, of which there's one. What each reader throws is in its own words, as on
+// Paper.
 fn picture(vm: mut Vm, this: Ref, index: i32) -> List<u8> ! Thrown {
+    let of_jpeg = vm.is_a(this, JPEG_READER)
     let from = try vm.get_r(this, 0)
     if from == NULL {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No input source set!")
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, String(if of_jpeg { "Input not set" } else { "No input source set!" }))
     }
     if index != 0 {
+        if of_jpeg { fail vm.raise_plain(INDEX_OUT_OF_BOUNDS_EXCEPTION) }
         fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "imageIndex != 0!")
     }
     let bytes = try rest_of(mut vm, from)
-    if vm.is_a(this, JPEG_READER) {
-        if not is_jpeg(bytes) {
-            fail vm.raise(IIOEXCEPTION, "Not a JPEG file")
+    if of_jpeg {
+        // Past the end it goes on with the mark of a JPEG's end.
+        let first = if bytes.is_empty() { 0xffu8 } else { bytes[0] }
+        let second = if bytes.len() > 1 { bytes[1] } else if bytes.is_empty() { 0xd9u8 } else { 0xffu8 }
+        if first != 0xff or second != 0xd8 {
+            fail vm.raise(IIOEXCEPTION, "Not a JPEG file: starts with 0x{first:02x} 0x{second:02x}")
         }
         return bytes
     }
@@ -253,7 +259,10 @@ fn picture(vm: mut Vm, this: Ref, index: i32) -> List<u8> ! Thrown {
 
 // How wide and high the picture is, by its header.
 fn size_of(vm: mut Vm, this: Ref, index: i32) -> (u32, u32) ! Thrown {
-    let bytes = try picture(mut vm, this, index)
+    // Java's reader of JPEGs says 0 of one before the first.
+    let asked = if index < 0 and vm.is_a(this, JPEG_READER) { 0 } else { index }
+    let bytes = try picture(mut vm, this, asked)
+    if asked != index { return (0, 0) }
     if not vm.is_a(this, JPEG_READER) {
         return (four(bytes, 16), four(bytes, 20))
     }
@@ -294,7 +303,17 @@ pub fn aspect(vm: mut Vm, this: Ref, index: i32) -> f32 ! Thrown {
 //@ javax/imageio/ImageReader.read(I)Ljava/awt/image/BufferedImage;
 pub fn read(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     let bytes = try picture(mut vm, this, index)
+    if vm.is_a(this, JPEG_READER) {
+        return try read_jpeg(mut vm, bytes)
+    }
     return try read_bytes(mut vm, bytes)
+}
+
+/// Neither kind has any for its whole file.
+//@ javax/imageio/ImageReader.getStreamMetadata()Ljavax/imageio/metadata/IIOMetadata;
+pub fn stream_metadata(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try picture(mut vm, this, 0)
+    return NULL
 }
 
 /// Null for a JPEG, as Java's documentation has it for a reader that doesn't read any.
