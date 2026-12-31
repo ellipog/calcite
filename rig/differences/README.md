@@ -69,6 +69,7 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
 | [`vehicle-crowd-limit.md`](vehicle-crowd-limit.md) | feature | With `vehicle-crowd-limit`, a minecart or boat pushes only so many others. Off by default |
 | [`falling-block-limit.md`](falling-block-limit.md) | feature | With `falling-block-limit`, blocks wait to fall while that many do. Off by default |
+| [`unsigned-chat-for-older-versions.md`](unsigned-chat-for-older-versions.md) | feature | With `unsigned-chat-for-older-versions`, players on versions before 1.19.3 that a plugin lets in chat unsigned. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |
 

@@ -101,6 +101,21 @@ Gdy serwer lub połączenie gracza na chwilę się zatnie, kilka ruchów gracza 
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Z ilu ticków spóźnione ruchy są przyjmowane naraz, od 0 do 20. Wyższa wartość ułatwia grę osobom ze słabym połączeniem, ale pozwala zmodyfikowanym klientom przemieścić się dalej za jednym razem. Wartość `0` sprawdza ruchy dokładnie tak jak Vanilla |
 
+## Niepodpisany czat {#unsigned-chat}
+
+Przy `enforce-secure-profile=true` każda wiadomość na czacie musi być podpisana przez grę gracza. Gracze z wersją 1.19.2 i starszymi, których wpuszcza plugin taki jak [Refract](older-versions.md#calcite), nie umieją podpisywać tak, by dało się to sprawdzić, więc ich wiadomości są odrzucane.
+
+| Ustawienie | Domyślnie | Działanie |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Pozwala graczom z wersją 1.19.2 i starszymi pisać na czacie bez podpisu. Wszyscy inni nadal muszą podpisywać |
+
+Z czego rezygnujesz:
+
+- Ich wiadomości nie można zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Bany, `/msg` i pluginy czatu działają tak jak u innych.
+- Tylko logowanie na serwerze pokazuje, kto je napisał. W logu każda ma oznaczenie `[Not Secure]`.
+
+Przy `enforce-secure-profile=false` lub `online-mode=false` nikt nie musi podpisywać i to ustawienie nic nie robi.
+
 ## Ochrona przed X-ray {#anti-xray}
 
 Klient z funkcją X-ray nie wyświetla kamienia, więc gracz widzi wszystkie rudy i zakopane skrzynie, o których serwer wysyła informacje. Po włączeniu ochrony przed X-ray Calcite przestaje wysyłać klientowi informacje o blokach, których gracz nie może zobaczyć. Domyślnie jest wyłączona. Każdą warstwę ochrony włączysz osobno w `calcite.properties`. Wszystkie dodatkowe warstwy wymagają ustawienia `hide-ores=true`.

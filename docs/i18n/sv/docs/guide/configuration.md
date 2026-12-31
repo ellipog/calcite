@@ -101,6 +101,21 @@ När servern eller en spelares anslutning hackar till kommer flera av spelarens 
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Hur många ticks av försenade rörelser som godtas på en gång, från 0 till 20. Ett högre tal gör det lättare för spelare med dålig anslutning, men låter modifierade klienter flytta sig längre på en gång. `0` kontrollerar rörelser precis som vanilla |
 
+## Osignerad chatt {#unsigned-chat}
+
+Med `enforce-secure-profile=true` måste varje chattmeddelande vara signerat av spelet hos den som skriver. Spelare på 1.19.2 och äldre, som ett plugin som [Refract](older-versions.md#calcite) släpper in, kan inte signera på ett sätt som går att kontrollera, så deras meddelanden avvisas.
+
+| Inställning | Standard | Vad den styr |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Låter spelare på 1.19.2 och äldre chatta utan att signera. Alla andra måste fortfarande signera |
+
+Det här ger du upp:
+
+- Deras meddelanden kan inte anmälas till Mojang, och spelare kan inte dölja dem under ”Sociala interaktioner” i spelet. Avstängningar, `/msg` och chattplugin fungerar som för alla andra.
+- Bara serverns egen inloggning visar vem som skrev dem. Loggen märker varje meddelande med `[Not Secure]`.
+
+Med `enforce-secure-profile=false` eller `online-mode=false` behöver ingen signera, och inställningen gör ingenting.
+
 ## Anti-xray {#anti-xray}
 
 En x-ray-klient ritar världen utan sten, så den visar varje malm och nedgrävd kista som servern skickar. Calcites anti-xray slutar skicka det som ingen spelare kan se. Det är av som standard och finns i lager, som var och ett slås på i `calcite.properties`. De övriga kräver `hide-ores=true`.

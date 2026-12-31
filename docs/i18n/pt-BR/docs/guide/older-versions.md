@@ -29,13 +29,13 @@ Os jogadores entram pelo endereço de sempre. Não há proxy nem porta extra.
 
 ### Chat na 1.19.2 e anteriores {#chat-for-1192-and-older}
 
-Com `online-mode=true`, jogadores na 1.19.2 e anteriores podem entrar e jogar, mas não usar o chat, porque o jogo deles não consegue assinar mensagens do jeito que a 26.4 pede. Para permitir isso, defina isto em `server.properties` e reinicie:
+Com `online-mode=true`, jogadores na 1.19.2 e anteriores podem entrar e jogar, mas não usar o chat, porque o jogo deles não consegue assinar mensagens do jeito que a 26.4 pede. Para permitir isso, defina isto em `calcite.properties` e reinicie:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-As contas continuam sendo verificadas pela Mojang. As mensagens desses jogadores não são assinadas, então não podem ser denunciadas à Mojang.
+Todos os outros continuam assinando as mensagens. As dos jogadores em versões antigas não são assinadas, então não podem ser denunciadas à Mojang nem ocultadas na tela de interações sociais do jogo. Veja mais em [Chat sem assinatura](configuration.md#unsigned-chat).
 
 ### O que os jogadores em versões antigas veem {#what-players-on-older-versions-see}
 

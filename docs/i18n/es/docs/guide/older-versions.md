@@ -29,13 +29,13 @@ Los jugadores entran con la dirección de siempre. No hay proxy ni puerto adicio
 
 ### El chat en 1.19.2 y anteriores {#chat-for-1192-and-older}
 
-Con `online-mode=true`, los jugadores con 1.19.2 y anteriores pueden entrar y jugar, pero no chatear, porque su juego no puede firmar los mensajes como pide 26.4. Para permitírselo, pon esto en `server.properties` y reinicia:
+Con `online-mode=true`, los jugadores con 1.19.2 y anteriores pueden entrar y jugar, pero no chatear, porque su juego no puede firmar los mensajes como pide 26.4. Para permitírselo, pon esto en `calcite.properties` y reinicia:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-Las cuentas se siguen comprobando con Mojang. Los mensajes de esos jugadores van sin firmar, así que no se pueden denunciar a Mojang.
+Los demás siguen firmando sus mensajes. Los de los jugadores con versiones anteriores van sin firmar, así que no se pueden denunciar a Mojang ni ocultar en la pantalla de interacciones sociales del juego. Hay más detalles en [Chat sin firmar](configuration.md#unsigned-chat).
 
 ### Qué ven los jugadores con versiones anteriores {#what-players-on-older-versions-see}
 

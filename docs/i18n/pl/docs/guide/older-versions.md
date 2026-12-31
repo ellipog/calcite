@@ -29,13 +29,13 @@ Gracze dołączają pod tym samym adresem co zawsze. Nie ma proxy ani dodatkoweg
 
 ### Czat dla 1.19.2 i starszych {#chat-for-1192-and-older}
 
-Przy `online-mode=true` gracze z wersją 1.19.2 i starszymi mogą dołączyć i grać, ale nie mogą pisać na czacie, bo ich gra nie umie podpisywać wiadomości tak, jak wymaga tego 26.4. Aby im na to pozwolić, ustaw to w `server.properties` i zrestartuj serwer:
+Przy `online-mode=true` gracze z wersją 1.19.2 i starszymi mogą dołączyć i grać, ale nie mogą pisać na czacie, bo ich gra nie umie podpisywać wiadomości tak, jak wymaga tego 26.4. Aby im na to pozwolić, ustaw to w `calcite.properties` i zrestartuj serwer:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-Konta są nadal sprawdzane w Mojang. Wiadomości graczy ze starszymi wersjami nie są podpisane, więc nie można ich zgłosić do Mojang.
+Wszyscy inni nadal podpisują swoje wiadomości. Wiadomości graczy ze starszymi wersjami nie są podpisane, więc nie można ich zgłosić do Mojang ani ukryć na ekranie interakcji społecznych w grze. Więcej jest w sekcji [Niepodpisany czat](configuration.md#unsigned-chat).
 
 ### Co widzą gracze ze starszymi wersjami {#what-players-on-older-versions-see}
 

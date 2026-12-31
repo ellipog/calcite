@@ -1,0 +1,183 @@
+/// `unsigned-chat-for-older-versions` (D3043): on a server that enforces secure chat, whether players a
+/// plugin lets in from before 1.19.3 may chat, what each client is told of secure chat, and what form
+/// the messages reach the others in.
+module test.older_chat
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PACKET, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, STATUS_OK}
+import plugin.net_hooks.{NetActions, NetHooks, NetPlugins, body as handshake_body}
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.handshake.{ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.play.{ClientboundLogin, ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.config.{CalciteConfig}
+import java.properties.{Properties}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_secure_server, packet, stopped}
+
+const REFUSED: str = "Chat disabled due to missing profile public key. Please try reconnecting."
+
+// Claims each client of another protocol than the server's.
+struct Claims {}
+
+impl NetPlugins for Claims {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = target
+        _ = connection
+        var out = NetActions()
+        if kind != CALL_KIND_PACKET { return out }
+        var r = Reader.new(input.copy())
+        var said = ClientIntention.read(mut r)!
+        if said.protocol_version == PROTOCOL_VERSION { return out }
+        out.translate_claim = some((said.protocol_version, 0u32))
+        said.protocol_version = PROTOCOL_VERSION
+        _ = out.replace(handshake_body(said))
+        return out
+    }
+}
+
+// A client of `protocol` that has joined as `name`, and whether it was told secure chat is enforced.
+fn joins(rig: mut Rig, name: str, protocol: i32) -> (usize, bool) {
+    rig.protocol = protocol
+    let at = rig.configure(name)
+    rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+    rig.finish_join(at)
+    for (id, body) in rig.clients[at].play_bytes! {
+        if id == ClientboundLogin.id(State.Play) {
+            var r = Reader.new(body.copy())
+            return (at, ClientboundLogin.read(mut r)!.enforces_secure_chat)
+        }
+    }
+    panic("{name} was sent no login")
+}
+
+fn clear(rig: mut Rig) {
+    for i in 0..rig.clients.len() { rig.clients[i].play_bytes = some(List<(i32, List<u8>)>()) }
+    _ = rig.server.take_logs()
+}
+
+fn say(rig: mut Rig, at: usize, text: str) {
+    clear(mut rig)
+    rig.send(at, packet(ServerboundChat { message: String(text), time_stamp: 42, salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    rig.tick()
+}
+
+fn command(rig: mut Rig, at: usize, text: str) {
+    clear(mut rig)
+    rig.send(at, packet(ServerboundChatCommand { command: String(text) }, State.Play))
+    rig.tick()
+}
+
+// What the client at `at` was shown of chat since the last message, each with its packet's name.
+fn shown(v: Vanilla, rig: Rig, at: usize) -> String {
+    var out = List<String>()
+    for (id, body) in rig.clients[at].play_bytes! {
+        var r = Reader.new(body.copy())
+        if id == ClientboundPlayerChat.id(State.Play) {
+            let p = ClientboundPlayerChat.read(mut r)!
+            assert(p.signature == none)
+            out.push("player {p.body.content}")
+        } else if id == ClientboundDisguisedChat.id(State.Play) {
+            let p = ClientboundDisguisedChat.read(mut r)!
+            out.push("disguised {p.message.get_string(v.lang.value)}")
+        } else if id == ClientboundSystemChat.id(State.Play) {
+            out.push("system {ClientboundSystemChat.read(mut r)!.content.get_string(v.lang.value)}")
+        }
+    }
+    return out.join("|")
+}
+
+fn check(got: String, want: String, what: String) {
+    assert(got == want, "{what}: got {got}, want {want}")
+}
+
+fn log(rig: mut Rig) -> String {
+    var lines = List<String>()
+    for e in rig.server.take_logs() { lines.push(e.message.copy()) }
+    return lines.join("|")
+}
+
+fn open(v: Vanilla, dir: String) -> Rig {
+    let net = Net.new()!
+    var server = open_secure_server(v, net, dir, some("forwarding"))
+    var hooks = NetHooks()
+    assert(hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL) == STATUS_OK)
+    hooks.plugins = Claims {}
+    server.set_net_hooks(hooks)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false, velocity: some("forwarding") }
+}
+
+// As it is unless the owner turns it on: everyone's told that chat is enforced, and nobody without a
+// signing key is heard.
+fn off(v: Vanilla, dir: String) {
+    var rig = open(v, dir)
+    let (native, told) = joins(mut rig, "Native", PROTOCOL_VERSION)
+    let (older, older_told) = joins(mut rig, "Older", 760)
+    assert(told and older_told)
+    for at in [native, older] {
+        say(mut rig, at, "hello")
+        check(shown(v, rig, at), "system {REFUSED}", "with the setting off")
+        check(shown(v, rig, if at == native { older } else { native }), "", "what the other heard with the setting off")
+    }
+    stopped(mut rig)
+}
+
+fn on(v: Vanilla, dir: String) {
+    var rig = open(v, dir)
+    let (native, told) = joins(mut rig, "Native", PROTOCOL_VERSION)
+    // 1.16.5 signs nothing, 1.19.2 signs in a way nobody can check any more, and 1.19.3 has chat
+    // sessions, so it signs as the newest game does.
+    let (oldest, oldest_told) = joins(mut rig, "Oldest", 754)
+    let (last, last_told) = joins(mut rig, "Last", 760)
+    let (first, first_told) = joins(mut rig, "First", 761)
+    assert(told and first_told, "a client that can sign was told it needn't")
+    assert(not oldest_told and not last_told, "an older client was told it has to sign")
+
+    for (at, name) in [(oldest, "Oldest"), (last, "Last")] {
+        say(mut rig, at, "hello")
+        check(log(mut rig), "[Not Secure] <{name}> hello", "the log")
+        check(shown(v, rig, native), "disguised hello", "what the newest client heard of {name}")
+        check(shown(v, rig, first), "disguised hello", "what 1.19.3 heard of {name}")
+        check(shown(v, rig, oldest), "player hello", "what 1.16.5 heard of {name}")
+        check(shown(v, rig, last), "player hello", "what 1.19.2 heard of {name}")
+    }
+    // One that can sign still has to.
+    for at in [native, first] {
+        say(mut rig, at, "unsigned")
+        check(shown(v, rig, at), "system {REFUSED}", "an unsigned message from a client that can sign")
+        check(shown(v, rig, oldest), "", "what others heard of it")
+        command(mut rig, at, "msg Oldest unsigned")
+        assert(shown(v, rig, at).starts_with("system ") and shown(v, rig, oldest) == "", "an unsigned whisper from a client that can sign: {shown(v, rig, at)}, {shown(v, rig, oldest)}")
+    }
+    // Whispers, `/me` and `/say`'s kind go to and from the older ones.
+    command(mut rig, last, "msg Native psst")
+    check(shown(v, rig, native), "disguised psst", "a whisper to the newest client")
+    check(shown(v, rig, last), "disguised psst", "the whisperer's own copy")
+    check(shown(v, rig, oldest), "", "what others heard of a whisper")
+    command(mut rig, last, "me waves")
+    for at in [native, oldest, last, first] { check(shown(v, rig, at), "disguised waves", "an emote") }
+    // A ban works on them as on anyone.
+    _ = answer(mut rig, String("ban Last"))
+    rig.tick()
+    assert(rig.closes(last), "a banned player stayed")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    for (text, want) in [("", false), ("unsigned-chat-for-older-versions=true", true), ("unsigned-chat-for-older-versions=yes", false)] {
+        assert(CalciteConfig.from(Properties.parse(text)!).unsigned_chat_for_older_versions == want, "{text}")
+    }
+    let dir = join(temp_dir()!, "calcite-older-chat-{Uuid.random().to_string()}")
+    var v = load_vanilla_data()
+    off(v, join(dir.copy(), "off"))
+    v.world.settings.unsigned_chat_for_older_versions = true
+    on(v, join(dir.copy(), "on"))
+    remove_dir_all(dir)!
+    println("ok")
+}

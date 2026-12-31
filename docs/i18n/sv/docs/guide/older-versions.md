@@ -29,13 +29,13 @@ Spelarna ansluter med samma adress som alltid. Det behövs ingen proxy eller ext
 
 ### Chatt för 1.19.2 och äldre {#chat-for-1192-and-older}
 
-Med `online-mode=true` kan spelare på 1.19.2 och äldre ansluta och spela, men inte chatta, eftersom deras spel inte kan signera meddelanden så som 26.4 kräver. För att låta dem chatta ställer du in det här i `server.properties` och startar om:
+Med `online-mode=true` kan spelare på 1.19.2 och äldre ansluta och spela, men inte chatta, eftersom deras spel inte kan signera meddelanden så som 26.4 kräver. För att låta dem chatta ställer du in det här i `calcite.properties` och startar om:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-Kontona kontrolleras fortfarande hos Mojang. Meddelandena från spelarna på äldre versioner är osignerade, så de kan inte anmälas till Mojang.
+Alla andra signerar fortfarande sina meddelanden. Meddelandena från spelarna på äldre versioner är osignerade, så de kan inte anmälas till Mojang eller döljas under ”Sociala interaktioner” i spelet. Läs mer under [Osignerad chatt](configuration.md#unsigned-chat).
 
 ### Vad spelare på äldre versioner ser {#what-players-on-older-versions-see}
 

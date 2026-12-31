@@ -101,6 +101,21 @@ Stockt der Server oder die Verbindung eines Spielers kurz, kommen mehrere seiner
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Wie viele Ticks verspäteter Bewegungen auf einmal akzeptiert werden, von 0 bis 20. Ein höherer Wert hilft Spielern mit schlechter Verbindung, lässt aber auch modifizierte Clients weiter auf einmal kommen. Mit `0` werden Bewegungen genau wie in Vanilla geprüft |
 
+## Unsignierter Chat {#unsigned-chat}
+
+Mit `enforce-secure-profile=true` muss jede Chatnachricht vom Spiel des Spielers signiert sein. Spieler mit 1.19.2 und älter, die ein Plugin wie [Refract](older-versions.md#calcite) hereinlässt, können nicht so signieren, dass es sich prüfen lässt. Ihre Nachrichten werden deshalb abgelehnt.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Lässt Spieler mit 1.19.2 und älter ohne Signatur chatten. Alle anderen müssen weiterhin signieren |
+
+Darauf verzichtest du:
+
+- Ihre Nachrichten können nicht an Mojang gemeldet und im Spiel nicht unter „Soziale Interaktionen“ ausgeblendet werden. Banns, `/msg` und Chat-Plugins funktionieren wie bei allen anderen.
+- Nur die Anmeldung am Server zeigt, wer sie geschrieben hat. Im Log steht vor jeder `[Not Secure]`.
+
+Mit `enforce-secure-profile=false` oder `online-mode=false` muss niemand signieren, und die Einstellung bewirkt nichts.
+
 ## Anti-Xray {#anti-xray}
 
 Ein Xray-Client blendet das Gestein aus und zeigt so alle Erze und vergrabenen Truhen, die der Server übermittelt. Mit Anti-Xray sendet Calcite nur noch das, was Spieler sehen können. Der Schutz ist standardmäßig deaktiviert. Du kannst die einzelnen Funktionen in `calcite.properties` einschalten. Alle weiteren Funktionen setzen `hide-ores=true` voraus.
