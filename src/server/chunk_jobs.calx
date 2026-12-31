@@ -5857,7 +5857,9 @@ impl IoState {
                 self.sealed = false
                 self.keeps = self.past
             },
-            Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
+            // A worker's word that it came to a fence from before the seal waits with the rest. Without it
+            // the fence would stay open once the seal's lifted (CAL-4060).
+            Ask.FenceWorkers(_, _, _, _) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone(key) => self.reader_done(key),
             Ask.StartsSoon(_) => {},
             Ask.Seal(to) => {
@@ -17990,6 +17992,20 @@ pub fn check_waited_chunks_go_first(region_dir: String, context: own ChunkContex
     assert(match ordinary.next() { some(Work.Fence(id, _)) => id == 2, _ => false }, "the first fence is missing")
     assert(match ordinary.next() { some(Work.Retire) => true, _ => false }, "the reader wasn't told to end")
     assert(ordinary.next() == none and io.workers_fenced == none, "a fence came after the reader's end")
+
+    // A reader that comes to its fence while the files are sealed for a hot restart, which then fails
+    // (CAL-4060).
+    release.send((given.copy(), installed.sender()))
+    let sealed = Receiver<bool>()
+    to_io.send(Ask.FenceWorkers(4, 1, 0, WorkerFence { ready: ready.sender(), resume: resume.share() }))
+    to_io.send(Ask.Seal(sealed.sender()))
+    to_io.send(Ask.WorkerFenced(4))
+    while step_io(mut io, mut asks, false) {}
+    assert(io.sealed and io.workers_fenced != none, "the files weren't sealed with the fence open")
+    to_io.send(Ask.Unseal)
+    while step_io(mut io, mut asks, false) {}
+    assert(not io.sealed and io.workers_fenced == none, "the fence stayed open after the seal")
+    while ordinary.next() != none {}
 
     // Nor before one for a status before `FULL`. However each of them ends, none still counts as out.
     let part = ChunkPos { x: 72, z: 0 }
