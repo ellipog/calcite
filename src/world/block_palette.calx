@@ -1,7 +1,7 @@
 /// Compact in-memory block state container for `Section`: stores low-entropy sections (2..8
 /// distinct states) at 1, 2, or 3 bits per block (512 B, 1,024 B, or 1,568 B instead of Vanilla's
 /// 2,048 B 4-bit minimum), widening to 4 bits only when serializing to network wire or disk NBT.
-/// Uniform (0-bit) and >= 9-state (4+ bit) sections delegate directly to `std.palette.PalettedContainer`.
+/// Wider indexed sections can stay directly packed as edits introduce new states.
 module world.block_palette
 
 import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
@@ -742,6 +742,28 @@ fn full_packed_longs_for(bits: i32) -> usize {
 }
 
 impl FullPacked {
+    // On resize vanilla renumbers the old states in first-use order *before*
+    // writing the new cell. Disk packing uses that same order. Only widen
+    // directly if every old entry survives. Otherwise the new width can no
+    // longer be inferred from the palette length by to_paletted_for.
+    fn widen(mut self, state: u32) -> bool {
+        let bits = i32(self.bits)
+        // A standalone packed container with no strategy fixes its inferred
+        // registry on promotion. Leave that transition to the general path.
+        let strategy = self.strategy else return false
+        if bits < 4 or bits >= 8 or strategy.registry_size() <= 256u32 { return false }
+        let packed = self.to_paletted_for(state).pack()
+        if packed.palette.len() != self.palette.len() { return false }
+        let src = BitStorage.from_longs(bits, ENTRIES, packed.data!)!
+        var dst = BitStorage.new(bits + 1, ENTRIES)
+        for i in 0usize..ENTRIES { dst.set(i, src.get(i)) }
+        self.bits += 1u8
+        self.words = dst.into_longs()
+        self.palette = packed.palette
+        self.slots.clear()
+        return true
+    }
+
     fn resolved_registry(self, extra: u32) -> u32 {
         if let s = self.strategy {
             return s.registry_size()
@@ -1834,7 +1856,8 @@ impl BlockContainer {
                 BlockContainer.Sub4(s) => return s.value.get_at_unchecked(i),
                 BlockContainer.FullPacked(fp) => return fp.value.get_at_unchecked(i),
                 BlockContainer.Rows(p) => return p.value.get_at(i),
-                BlockContainer.Full(_) => {},
+                // BitStorage.get also handles a zero-width section.
+                BlockContainer.Full(c) => return c.value.get_at(i),
             }
         }
         return self.other_index(i)
@@ -1987,6 +2010,7 @@ impl BlockContainer {
             }
         }
         var promote: PalettedContainer? = none
+        var widened: BlockContainer? = none
         var result = 0u32
         if let BlockContainer.FullPacked(fp) = mut self {
             let reg = fp.value.resolved_registry(state)
@@ -2004,7 +2028,7 @@ impl BlockContainer {
                     fp.value.set_word_at(i, existing)
                     return old
                 }
-                if u64(fp.value.palette.len()) < (1u64 << bits) {
+                if u64(fp.value.palette.len()) < (1u64 << bits) or fp.value.widen(state) {
                     fp.value.ensure_slots()
                     let idx = fp.value.add_palette(state)
                     fp.value.set_word_at(i, idx)
@@ -2057,8 +2081,26 @@ impl BlockContainer {
                 sb.value.set_index(i, u64(cur_len))
                 return old
             }
-            promote = some(sb.value.to_paletted())
+            // Going from eight to nine entries keeps vanilla's four-bit
+            // width and the original palette order, including unused IDs.
+            if sb.value.strategy.registry_size() > 256u32 {
+                let strategy = sb.value.strategy
+                if state >= strategy.registry_size() { panic("block state outside the registry") }
+                var palette = List<u32>()
+                for v in sb.value.palette { palette.push(v) }
+                let storage = BitStorage.from_longs(4, ENTRIES, sb.value.widen_to_4bit_longs())!
+                var grown = BlockContainer.from_packed_direct(palette, storage)
+                grown.set_strategy(strategy)
+                _ = grown.get_and_set(x, y, z, state)
+                widened = some(grown)
+            } else {
+                promote = some(sb.value.to_paletted())
+            }
             result = old
+        }
+        if let grown = widened {
+            self = grown
+            return result
         }
         var full = promote!
         _ = full.get_and_set(x, y, z, state)

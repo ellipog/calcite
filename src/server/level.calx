@@ -77,7 +77,7 @@ import server.lent.{Sequences}
 import server.log.{Entry}
 import server.i18n.{Locale, Searcher}
 import server.search_wait.{SearchLog}
-import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
+import server.pool_use.{CHUNKS_LIT, CHUNKS_MADE, CHUNKS_READ, CHUNKS_SAVED, CHUNKS_SAVING, TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
 import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet_remapped, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
@@ -104,7 +104,7 @@ import world.portal.{PortalLevel, replaceable_run}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
-import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
+import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
@@ -214,7 +214,7 @@ import server.region_ticks.{TickQueues}
 import server.regions.{GLOBAL, Owners}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.providers.{IntProvider}
-import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
+import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, saved_comparator_output, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.blending.{OldChunk}
 import worldgen.secret.{Keyed}
@@ -506,6 +506,11 @@ fn spawn_lap(on: bool, at: mut Instant) -> u64 {
     let ns = now.nanos_since(at)
     at = now
     return ns
+}
+
+fn frame_block(at: (i32, i32, i32)) -> i64 {
+    let (x, y, z) = at
+    return BlockPos { x: x, y: y, z: z }.pack()
 }
 
 fn terrain_bucket_of(k: i64) -> usize {
@@ -2824,6 +2829,42 @@ enum Update {
     Multi { x: i32, y: i32, z: i32, source: u32, origin: i64?, skip: i32, next: i32, o: Orientation? }
 }
 
+// During a falling edge the same seven centres are visited at every
+// intermediate power. Only remember which neighbours need work. Their
+// states and the power of every contributing wire are read on each visit.
+struct WireSite {
+    pos: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+    epoch: u64 = 0
+    plain: u32 = 0
+    static_power: i32 = -1
+    inputs: u32 = 0
+    plain_shapes: bool = false
+}
+
+struct WireReads {
+    sites: List<WireSite> = List<WireSite>()
+    epoch: u64 = 1
+    edits: u64 = 0
+    terrain: u64 = 0
+}
+
+impl WireReads {
+    fn site(mut self, x: i32, y: i32, z: i32, edits: u64, terrain: u64) -> usize {
+        if self.sites.is_empty() { self.sites = [WireSite {}; 256] }
+        if edits != self.edits or terrain != self.terrain {
+            self.epoch += 1
+            self.edits = edits
+            self.terrain = terrain
+        }
+        let pos = BlockPos { x: x, y: y, z: z }
+        let slot = usize.wrap((x ^ (z * 31) ^ (y * 71)) & 255)
+        if self.sites[slot].epoch != self.epoch or self.sites[slot].pos != pos {
+            self.sites[slot] = WireSite { pos: pos, epoch: self.epoch }
+        }
+        return slot
+    }
+}
+
 fn weather_terrain_block(f: Facts, block: u32) -> bool {
     return (block == f.ids.dirt or block == f.ids.grass_block or block == f.ids.mycelium) and
         f.is_plain_place(block) and f.is_plain_removal(block) and f.block_callbacks(block) == 0
@@ -2864,6 +2905,74 @@ fn weather_hit_kind(f: Facts, ticks: RandomTicks, block: u32) -> u8 {
     if class == "BlockBehaviour" or class == "SpreadingSnowyBlock" { return WEATHER_HIT_RUNS }
     if not ticks.checks_idle(block) { return WEATHER_HIT_STOPS }
     return if ticks.idle_reads_light(block) { WEATHER_HIT_IF_IDLE_LIT } else { WEATHER_HIT_IF_IDLE }
+}
+
+@test
+fn entity_listener_kinds_follow_the_live_list() {
+    var level = Level.new(0, 0)
+    let allay = EntityListener { id: 1, x: 0.0, y: 60.0, z: 0.0 }
+    let warden = EntityListener { id: 2, x: 1.0, y: 60.0, z: 0.0, warden: true }
+    assert(not level.has_entity_listeners(true, true))
+    level.add_listener(allay)
+    assert(level.has_entity_listeners(true, false) and not level.has_entity_listeners(false, true))
+    level.add_listener(warden)
+    assert(level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    assert(not level.has_entity_listeners(false, false))
+    level.set_listening([warden])
+    assert(not level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    var changed = warden
+    changed.warden = false
+    level.listener_now(0, changed)
+    assert(level.has_entity_listeners(true, false) and not level.has_entity_listeners(false, true))
+    level.listener_now(0, warden)
+    assert(not level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    level.set_listening([])
+    assert(not level.has_entity_listeners(true, true))
+}
+
+// What a comparator reads of the frames on a block, found by the block, is what a walk through
+// every frame finds, as frames come, turn, move to another block and go.
+@test
+fn frames_by_block_match_a_walk_through_all() {
+    var level = Level.new(0, 0)
+    var all = Map<i32, ((i32, i32, i32), i32, i32)>()
+    var seed = 20261230u64
+    var alone = 0
+    var crowded = 0
+    for step in 0..6000 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let r = i32.wrap((seed >> 33) & 0x3fffffffu64)
+        let id = r % 40
+        let at = (r / 40 % 3 - 1, r / 120 % 2 - 60, r / 240 % 3 - 1)
+        let dir = r / 720 % 6
+        if r / 4320 % 5 == 0 {
+            level.drop_frame(id)
+            _ = all.remove(id)
+        } else {
+            let signal = r / 21600 % 9
+            level.set_frame(id, at, dir, signal)
+            all.insert(id, (at, dir, signal))
+        }
+        // The block and side just touched, and one more that changes from step to step.
+        for (block, side) in [(at, dir), ((step % 3 - 1, step / 3 % 2 - 60, step / 6 % 3 - 1), step / 18 % 6)] {
+            var found: i32? = none
+            var n = 0
+            for (_, entry) in all {
+                let (where_it_is, d, signal) = entry
+                if where_it_is == block and d == side {
+                    n += 1
+                    found = some(signal)
+                }
+            }
+            let want = if n == 1 { found } else { none }
+            if n == 1 { alone += 1 } else if n > 1 { crowded += 1 }
+            let (x, y, z) = block
+            assert(level.frame_signal(x, y, z, side) == want, "step {step}: the frames on {x} {y} {z} facing {side}")
+        }
+    }
+    assert(alone > 500 and crowded > 100, "the walk met too few frames: {alone} alone, {crowded} together")
+    for id in 0..40 { level.drop_frame(id) }
+    assert(level.frames.is_empty() and level.frames_in.is_empty(), "a block kept frames that are gone")
 }
 
 @test
@@ -5555,6 +5664,8 @@ pub struct Level {
     pub listening: List<EntityListener> = List<EntityListener>()
     // Where each of `listening` is in it, by its entity and by where it hears from.
     listening_index: ListenerIndex = ListenerIndex()
+    // Every other listener belongs to an allay. Kept with the list, even across a rebuild.
+    listening_wardens: usize = 0
     /// How often `listening` was made anew or added to, by which its entities know whether it's
     /// still what they followed; and those in it a move put elsewhere since, `listener_at`
     /// (CAL-2665).
@@ -5833,7 +5944,9 @@ pub struct Level {
     egg_due: bool = false
     // The item frames here, by entity ID: each's block, the way it faces and its signal, as its
     // server keeps them, which a comparator reads (CAL-354).
-    frames: Map<i32, ((i32, i32, i32), i32, i32)> = Map<i32, ((i32, i32, i32), i32, i32)>()
+    frames: OpenHashMap<i32, ((i32, i32, i32), i32, i32)> = OpenHashMap<i32, ((i32, i32, i32), i32, i32)>()
+    // The same frames' IDs by the block each is in, packed, so a comparator reads only those there.
+    frames_in: OpenHashMap<i64, List<i32>> = OpenHashMap<i64, List<i32>>()
     // What the shulker boxes' lids opening into and the moving pistons push, in the order they
     // ticked, which the server's entities make (D695, CAL-445): each in its block entity's own
     // tick, `resume_block_entities` stopping there for it (CAL-1108).
@@ -5960,6 +6073,10 @@ pub struct Level {
     /// ticks included, are dropped, as they crashed the server: `calcite-quarantine.json`'s for
     /// this level (CAL-1045).
     pub quarantined: Set<i64> = Set<i64>()
+    // The chunks that aren't written while the server runs, as the ones saved are to stay (D3039), and those
+    // of them the journal is still to be told it has nothing of.
+    unwritten: Set<i64> = Set<i64>()
+    untold: Set<i64> = Set<i64>()
     bindings: OpenHashMap<i64, TickerBinding> = OpenHashMap<i64, TickerBinding>()
     next_ticker: u64 = 1
     // Packed positions of verified-idle vibration/catalyst/beehive/crafter tickers skipped in O(1) until
@@ -6036,6 +6153,7 @@ pub struct Level {
     wire_ok_pos: List<i64> = List<i64>()
     wire_ok_edits: List<u64> = List<u64>()
     wire_ok_rev: List<u64> = List<u64>()
+    wire_reads: WireReads = WireReads {}
     hopper_pos_set: OpenHashSet<i64> = OpenHashSet<i64>()
     hopper_pos_cache: List<BlockPos> = List<BlockPos>()
     hopper_pos_cache_dirty: bool = true
@@ -6248,6 +6366,7 @@ impl Level {
         self.region_reads = some(RegionReadCaches.new(owners, dim, ids, caches))
     }
 
+    @inline
     fn read_cache_hit(self, key: i64, status: i64, load: bool) -> bool {
         if let local = self.region_reads { return local.caches[local.index(key)].hit(key, status, load) }
         return self.asked_chunks.hit(key, status, load)
@@ -6337,6 +6456,7 @@ impl Level {
     }
 
     fn flush_hoppers(mut self) {
+        if self.columns.hopper_batch == none { return }
         for k in self.columns.flush_hoppers() {
             self.mark_packet_be_dirty(k)
             self.mark_terrain_blocks_only(k)
@@ -6352,8 +6472,13 @@ impl Level {
     }
 
     fn own_block_entities(mut self, k: i64) {
-        for dirty_k in self.columns.own_block_entities(k) {
-            self.mark_terrain_dirty(dirty_k)
+        if self.columns.hopper_batch == none {
+            self.columns.invalidate_block_entities_chunk(k)
+            if self.columns.prepare_block_entities(k) { self.mark_terrain_dirty(k) }
+        } else {
+            for dirty_k in self.columns.own_block_entities(k) {
+                self.mark_terrain_dirty(dirty_k)
+            }
         }
     }
 
@@ -12385,7 +12510,7 @@ impl Level {
     }
 
     fn prime_read_cache(mut self, x: i32, z: i32) {
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let k = pack_chunk(x >> 4, z >> 4)
         if self.columns.read_ok and self.columns.read_key == k {
             return
         }
@@ -14494,7 +14619,7 @@ impl Level {
     /// `unloaded_tick`, or if the block has one of its kind already (D322).
     pub fn schedule_block_tick(mut self, kind: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {
         let tick = self.new_tick(kind, x, y, z, delay, priority)
-        let chunk = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let chunk = pack_chunk(x >> 4, z >> 4)
         if not self.block_ticks.schedule_in_chunk(chunk, tick) {
             self.unloaded_tick(x, y, z)
         } else {
@@ -16428,7 +16553,7 @@ impl Level {
                 if not self.quarantined.is_empty() and self.quarantined.contains(p) {
                     return (true, none)
                 }
-                self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+                self.cache_chunk_for_reads(pack_chunk(t.x >> 4, t.z >> 4))
                 push_context_values("block_tick", [p])
                 self.prime_read_cache(t.x, t.z)
                 match self.tick_caused(shared.value, t) {
@@ -16480,7 +16605,7 @@ impl Level {
                 if not self.quarantined.is_empty() and self.quarantined.contains(p) {
                     continue
                 }
-                self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+                self.cache_chunk_for_reads(pack_chunk(t.x >> 4, t.z >> 4))
                 push_context_values("block_tick", [p])
                 self.prime_read_cache(t.x, t.z)
                 match self.tick_caused(shared.value, t) {
@@ -19745,6 +19870,7 @@ impl Level {
             self.block_events_later.push(e)
             return true
         }
+        self.prime_read_cache(e.x, e.z)
         let state = self.state_or_report(f, e.x, e.y, e.z) else return true
         if f.block(state) != e.block {
             return true
@@ -21430,7 +21556,12 @@ impl Level {
     /// The server can check a spawner against players as they are now. Other
     /// callers have the positions they supplied in the level's TickPlace.
     pub fn resume_block_entities_with(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool) -> (i32, i32, i32)? {
-        let at = self.resume_block_entities_in(near)
+        return self.resume_block_entities_checked(near, |_facts, _push| false)
+    }
+
+    /// Only the server can rule out a push against the current entities and players.
+    pub fn resume_block_entities_checked(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool, clear: FnMut(Facts, PistonPush) -> bool) -> (i32, i32, i32)? {
+        let at = self.resume_block_entities_in(near, clear)
         if self.ticker_framed {
             pop_context()
             self.ticker_framed = false
@@ -22073,9 +22204,9 @@ impl Level {
     }
 
     // The block entities' ticks, each laid to its block, a hopper's as moving items.
-    fn resume_block_entities_in(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool) -> (i32, i32, i32)? {
+    fn resume_block_entities_in(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool, clear: FnMut(Facts, PistonPush) -> bool) -> (i32, i32, i32)? {
         let was = self.begin_cause(ChangeCause {})
-        let stopped = self.resume_tickers(near)
+        let stopped = self.resume_tickers(near, clear)
         self.end_cause(was)
         return stopped
     }
@@ -22093,7 +22224,7 @@ impl Level {
         return self.quick_tickers and not self.profile_be and not self.hearing_waits()
     }
 
-    fn resume_tickers(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool) -> (i32, i32, i32)? {
+    fn resume_tickers(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool, clear: FnMut(Facts, PistonPush) -> bool) -> (i32, i32, i32)? {
         self.stopped_for_push = false
         self.stopped_for_drops = false
         self.pushes_moved()
@@ -22752,6 +22883,14 @@ impl Level {
             match tick_moving(shared.value, mut self, t.pos.x, t.pos.y, t.pos.z, m) {
                 ok(next) => {
                     if let n = next {
+                        // Only the progress step returns a motion. It enqueues exactly one push
+                        // and cannot spawn anything. Earlier tickers can, so leave the stop in
+                        // place if the server still has drops, events or other work to drain.
+                        if pushed_before == 0 and self.pushes.len() == 1 and self.stop_is_empty() and self.carts_unpacked.is_empty() and self.listening.is_empty() {
+                            if let Push.Piston(push) = self.pushes[0] {
+                                if clear(f, push) { self.pushes.clear() }
+                            }
+                        }
                         if self.ticker_id(p) == t.id {
                             if self.pushes.len() > pushed_before {
                                 // Its push moved in its tick, where it was as it began, then its
@@ -22914,12 +23053,48 @@ impl Level {
 
     /// The item frame `id` on the block `at`, facing `dir`, giving `signal` (CAL-354).
     pub fn set_frame(mut self, id: i32, at: (i32, i32, i32), dir: i32, signal: i32) {
+        // Told every tick of each frame, nearly all of them as they were.
+        if let old = self.frames.find(id) {
+            if old == (at, dir, signal) { return }
+            let (was, _, _) = old
+            if was == at {
+                self.frames.insert(id, (at, dir, signal))
+                return
+            }
+            self.leave_frame_block(id, was)
+        }
         self.frames.insert(id, (at, dir, signal))
+        let p = frame_block(at)
+        if let ids = mut self.frames_in.find(p) {
+            ids.push(id)
+            return
+        }
+        self.frames_in.insert(p, [id])
+    }
+
+    // The frame `id` no longer among those in the block `at`.
+    fn leave_frame_block(mut self, id: i32, at: (i32, i32, i32)) {
+        let p = frame_block(at)
+        var empty = false
+        if let ids = mut self.frames_in.find(p) {
+            var i = 0usize
+            while i < ids.len() {
+                if ids[i] == id {
+                    _ = ids.remove(i)
+                    break
+                }
+                i += 1
+            }
+            empty = ids.is_empty()
+        }
+        if empty { _ = self.frames_in.remove(p) }
     }
 
     /// The item frame `id` gone (CAL-354).
     pub fn drop_frame(mut self, id: i32) {
-        if not self.frames.is_empty() {
+        if let old = self.frames.find(id) {
+            let (was, _, _) = old
+            self.leave_frame_block(id, was)
             _ = self.frames.remove(id)
         }
     }
@@ -23196,7 +23371,11 @@ impl Level {
         self.own_block_entity(k, pos)
         // Only progress changes during a push. Keep the saved block state and other tags in place.
         if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
-            tags.insert("progress", Tag.Float(m.progress_o))
+            if let progress = mut tags.find("progress") {
+                progress = Tag.Float(m.progress_o)
+            } else {
+                tags.insert("progress", Tag.Float(m.progress_o))
+            }
         } else {
             return
         }
@@ -23834,6 +24013,8 @@ impl Level {
         self.update_stack.clear()
         self.update_added.clear()
         self.update_count = 0
+        // Never carry structural facts across update chains, reloads or chunk replacement.
+        self.wire_reads.epoch += 1
     }
 
     // The places the update `u` at the top of the stack tells, as it's come to again, its debug
@@ -23866,6 +24047,13 @@ impl Level {
         }
     }
 
+    fn cache_wire_reads(self) -> bool {
+        return self.update_count > 0 and not self.experimental_redstone and not self.neighbour_hooks and
+            not self.rule_claims.on and not self.wire_power_events and not self.has_power_rule() and
+            not self.debug_views.neighbors and self.terrain == none and self.region == none and
+            self.post_center == none and not self.peeking and not self.exp_cache.valid
+    }
+
     // A settled wire can still lose its support. With no hooks, the
     // usual neighbour step does nothing after checking a sturdy floor
     // and finding the wire's power unchanged. Read the floor from the
@@ -23873,7 +24061,7 @@ impl Level {
     fn settled_wire(self, f: Facts, column: usize, x: i32, y: i32, z: i32) -> bool {
         if not self.wire_stable_hit(x, y, z) or self.neighbour_hooks or self.has_power_rule() or self.debug_views.neighbors { return false }
         if y <= self.min_section * 16 or not in_valid_across(x, z) or f.neighbour_kind(f.ids.redstone_wire) != NEIGH_WIRE { return false }
-        let below = self.columns.live_chunks[column].block(x & 15, y - 1, z & 15)
+        let below = self.columns.live_chunks[column].world_block(x, y - 1, z)
         if below >= STATE_COUNT or f.lidded(below) or f.block(below) == f.ids.moving_piston or f.has_offset_collision(below) { return false }
         return f.sturdy(below, UP, FULL_FACE)
     }
@@ -23934,14 +24122,22 @@ impl Level {
                     let Env { facts: f, .. } = shared.value
                     if not self.experimental_redstone {
                         self.prime_read_cache(x, z)
-                        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+                        let k = pack_chunk(x >> 4, z >> 4)
                         let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
                         let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
                         let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and (rtick_live or read_live) and self.post_center == none and self.region == none and not self.peeking and self.read_cache_hit(k, READ_FULL, true)
                         let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
-                        var cur = next
-                        while cur < 6 {
+                        let cache = same_chunk and source == f.ids.redstone_wire and self.cache_wire_reads()
+                        let slot = if cache { self.wire_reads.site(x, y, z, self.block_edits, self.terrain_revision) } else { 0usize }
+                        // Bits follow UPDATE_ORDER. Resume at the original cursor even if
+                        // the preceding callback invalidated the entire site.
+                        var pending = (63u32 << u32.wrap(next)) & 63u32
+                        if cache { pending &= ~self.wire_reads.sites[slot].plain }
+                        while pending != 0u32 {
+                            let cur = pending.trailing_zeros()
+                            pending &= pending - 1u32
                             let d = update_order(cur)
+                            if d == skip { continue }
                             var after = cur + 1
                             if after < 6 and update_order(after) == skip {
                                 after += 1
@@ -23950,15 +24146,20 @@ impl Level {
                             let ny = y + step_y(d)
                             let nz = z + step_z(d)
                             let s_opt: u32? = if same_chunk {
-                                some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                                some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                             } else {
                                 self.state_or_report(f, nx, ny, nz)
                             }
                             if let s = s_opt {
                                 if not self.rule_claims.on {
                                     let block = f.block(s)
-                                    if f.is_plain_neighbour(block) or (block == f.ids.redstone_wire and same_chunk and s < STATE_COUNT and self.settled_wire(f, li, nx, ny, nz)) {
-                                        cur = after
+                                    if f.is_plain_neighbour(block) {
+                                        if cache {
+                                            self.wire_reads.sites[slot].plain |= 1u32 << u32.wrap(cur)
+                                        }
+                                        continue
+                                    }
+                                    if block == f.ids.redstone_wire and same_chunk and s < STATE_COUNT and self.settled_wire(f, li, nx, ny, nz) {
                                         continue
                                     }
                                 }
@@ -23976,7 +24177,6 @@ impl Level {
                                 }
                                 return after < 6
                             }
-                            cur = after
                         }
                         return false
                     }
@@ -24169,9 +24369,16 @@ impl Level {
                 if let li = li_opt {
                     if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and (y & 15) >= 1 and (y & 15) <= 14 {
                         let (sw, se, sd, su, sn, ss) = self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
-                        if f.is_plain_neighbour(f.block(sw)) and f.is_plain_neighbour(f.block(se)) and f.is_plain_neighbour(f.block(sd)) and f.is_plain_neighbour(f.block(su)) and f.is_plain_neighbour(f.block(sn)) and f.is_plain_neighbour(f.block(ss)) {
-                            return
+                        // The six reads are in UPDATE_ORDER. Only the plain prefix
+                        // is stable: the first callback can change any later block.
+                        let states: [u32; 6] = [sw, se, sd, su, sn, ss]
+                        for next in 0..6 {
+                            if not f.is_plain_neighbour(f.block(states[usize.wrap(next)])) {
+                                self.add_and_run_with_notice(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: next, o: none }, notify)
+                                break
+                            }
                         }
+                        return
                     }
                     var i = 0
                     var all_checked = true
@@ -24183,12 +24390,12 @@ impl Level {
                         let ncx = nx >> 4
                         let ncz = nz >> 4
                         let s_opt: u32? = if ncx == cx and ncz == cz {
-                            some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                            some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                         } else {
                             let nk = pack_chunk(ncx, ncz)
                             if (self.columns.cf_get(nk) & CF_FULL) != 0u8 and self.read_cache_hit(nk, READ_FULL, true) {
                                 if let nli = self.columns.live_idx_get(nk) {
-                                    some(self.columns.live_chunks[nli].block(nx & 15, ny, nz & 15))
+                                    some(self.columns.live_chunks[nli].world_block(nx, ny, nz))
                                 } else {
                                     none
                                 }
@@ -24231,7 +24438,7 @@ impl Level {
                 let ny = y + step_y(d)
                 let nz = z + step_z(d)
                 let s_opt: u32? = if same_chunk {
-                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                    some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                 } else {
                     self.state_or_report(f, nx, ny, nz)
                 }
@@ -24251,6 +24458,18 @@ impl Level {
     // `BlockState.updateNeighbourShapes`: each of the six around the block at x, y, z, in
     // `UPDATE_SHAPE_ORDER`, told its shape is `state`'s, `neighborShapeChanged`.
     fn update_neighbour_shapes(mut self, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32) {
+        // Explicit shape notifications during a piston move have the same
+        // top-level filtering rules as those issued by set_block.
+        if self.update_count == 0 and self.terrain == none and self.opened and not self.rule_claims.on and not self.neighbour_hooks {
+            let k = pack_chunk(x >> 4, z >> 4)
+            if self.columns.read_ok and self.columns.read_key == k {
+                if let shared = self.env.copy() {
+                    let li = self.columns.read_idx
+                    self.update_neighbour_shapes_fast(shared.value.facts, state, x, y, z, flags, limit, li, k, false)
+                    return
+                }
+            }
+        }
         self.update_neighbour_shapes_with_notice(state, x, y, z, flags, limit, |_: Level| {})
     }
 
@@ -24276,6 +24495,10 @@ impl Level {
             var same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.read_cache_hit(k, READ_FULL, true)
             let skip_wire = wire_power_only or (flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0)
             let wire = f.ids.redstone_wire
+            let cache = same_chunk and wire_power_only and self.cache_wire_reads()
+            let slot = if cache { self.wire_reads.site(x, y, z, self.block_edits, self.terrain_revision) } else { 0usize }
+            if cache and self.wire_reads.sites[slot].plain_shapes { return }
+            let before = self.update_count
             var i = 0
             while i < 6 {
                 let d = shape_order(i)
@@ -24283,7 +24506,7 @@ impl Level {
                 let ny = y + step_y(d)
                 let nz = z + step_z(d)
                 let ns_opt: u32? = if same_chunk {
-                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                    some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                 } else {
                     self.state_or_report(f, nx, ny, nz)
                 }
@@ -24298,6 +24521,9 @@ impl Level {
                 }
                 i += 1
             }
+            // Inside a chain shape updates are only queued. A changed count means
+            // at least one direction needs the normal walk on the next visit.
+            if cache and self.update_count == before { self.wire_reads.sites[slot].plain_shapes = true }
             return
         }
         self.update_neighbour_shapes_with_notice(state, x, y, z, flags, limit, notify)
@@ -25758,6 +25984,18 @@ impl Level {
         return some(cur)
     }
 
+    // Whether `held_block_entity` at `pos` gives just what the chunk holds, with no field of a
+    // hopper or a vibration listener kept elsewhere.
+    fn field_as_held(self, pos: BlockPos) -> bool {
+        if self.terrain != none or self.hopper_cool_until.contains(pos.pack()) or self.live_vib.contains(pos.pack()) {
+            return false
+        }
+        if let batch = self.columns.hopper_batch {
+            return not batch.roles.contains(pos)
+        }
+        return true
+    }
+
     // The block entity at `pos` in the chunk at `k`, as it saves, if it has one, where what reads
     // it can't change the level: the one the chunk holds, or the one waiting there as it would be
     // promoted, though it stays waiting and what promoting it logs waits with it (CAL-913).
@@ -27099,6 +27337,9 @@ impl Level {
 
     /// The listener at `place` in `listening` is `now`, the same entity's, as its mob now has it.
     pub fn listener_now(mut self, place: usize, now: own EntityListener) {
+        if now.warden != self.listening[place].warden {
+            if now.warden { self.listening_wardens += 1 } else { self.listening_wardens -= 1 }
+        }
         self.listening_index.moved(place, now)
         self.listening[place] = now
     }
@@ -27106,6 +27347,10 @@ impl Level {
     /// Its entities' listeners are `listening` from now on.
     pub fn set_listening(mut self, listening: own List<EntityListener>) {
         self.listening_index.made(listening)
+        self.listening_wardens = 0
+        for l in listening {
+            if l.warden { self.listening_wardens += 1 }
+        }
         self.listening = listening
         self.listening_edits += 1
         self.listening_rev += 1u64
@@ -27114,6 +27359,7 @@ impl Level {
 
     /// Its entities' listeners have `l` after them from now on.
     pub fn add_listener(mut self, l: own EntityListener) {
+        if l.warden { self.listening_wardens += 1 }
         self.listening_index.added(l)
         self.listening.push(l)
         self.listening_edits += 1
@@ -28561,6 +28807,36 @@ impl Level {
     /// take, for a profile (CAL-2870).
     pub fn work_asked(self) -> (usize, usize) {
         return (if let j = self.jobs { j.chunks_asked() } else { 0 }, usize.wrap(self.light_not_taken()))
+    }
+
+    /// Counts a chunk handed back as `loaded`, read or made, for a profile (CAL-4083).
+    pub fn count_loaded(mut self, loaded: Loaded) {
+        if not self.tick_waits.on { return }
+        match loaded {
+            // One half made comes again once it's finished.
+            Loaded.Saved(s) => if not s.init_only { self.tick_waits.count(if s.fresh { CHUNKS_MADE } else { CHUNKS_READ }, 1) },
+            Loaded.Lit(s) => if not s.init_only { self.tick_waits.count(if s.fresh { CHUNKS_MADE } else { CHUNKS_READ }, 1) },
+            // A flat or empty world's, which the level makes itself.
+            Loaded.Generate => self.tick_waits.count(CHUNKS_MADE, 1),
+        }
+    }
+
+    /// Moves what a profile counted of the level's chunks to `to`, as the level goes.
+    pub fn give_chunk_work(mut self, to: mut TickWaits) {
+        self.tick_waits.give_chunks(mut to)
+    }
+
+    /// A profile starts, `TickWaits.restart`.
+    pub fn restart_waits(mut self) {
+        self.tick_waits.restart()
+        if let pois = mut self.pois { pois.waits.restart() }
+    }
+
+    /// Adds what the level did with chunks since this was last asked to `to`, by `CHUNKS_*`, and how many
+    /// wait for their light to be saved (CAL-4083).
+    pub fn take_chunk_work(mut self, to: mut [u64; 9]) {
+        self.tick_waits.take_chunks(mut to)
+        to[CHUNKS_SAVING] += u64(self.saving_count())
     }
 
     // How many asks its light has been handed and hasn't taken.
@@ -30747,6 +31023,7 @@ impl Level {
                     var jobs = self.jobs.take() else return
                     let part = part_way != none or init_only
                     if not part and self.saves_waiting.contains(k) { self.finished_before_light.insert(k) }
+                    self.tick_waits.count(CHUNKS_SAVED, 1)
                     jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
@@ -31790,6 +32067,8 @@ impl Level {
     // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017); one
     // held decorated and no further goes by the IO thread there, `queue_checkpoint`.
     fn journal_gone(mut self, k: i64, whole: Whole) {
+        // One shown in place of a chunk that's too large. What's kept here may be that chunk itself (D3039).
+        if self.unwritten.contains(k) { return }
         if self.chunks_checkpointed and whole.half_made() { return }
         self.journal_unloaded.insert(k, whole.copy())
         self.hold_unstored(k, whole, true, false)
@@ -31846,6 +32125,7 @@ impl Level {
             // is (CAL-2884).
             let gone = w.half_made() and not self.init_bodies.contains(k) and left <= 1
             let handed = w.handed
+            self.tick_waits.count(CHUNKS_SAVED, 1)
             if not self.chunks_checkpointed or w.half_made() { jobs.save_chunk(unpacked(k), w, light, gone) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE, handed)
@@ -31886,6 +32166,8 @@ impl Level {
     // Whether the chunk at `k` is saved as it changes: one held whole, or a flat one with blocks
     // set in it, which Calcite holds all of (CAL-145).
     fn saves_whole(self, k: i64) -> bool {
+        // Not one shown in place of the chunk that's saved.
+        if not self.unwritten.is_empty() and self.unwritten.contains(k) { return false }
         if not self.columns.slots.contains(k) {
             return false
         }
@@ -32495,52 +32777,8 @@ impl Level {
     // shared when `columns.block_entities[k]` itself was not mutated.
     fn touched_blocks_only(mut self, k: i64) {
         if self.spawn_audit and not self.terrain_marked(k) { self.spawn_audit_n[9] += 1 }
-        if not self.journaling and self.touched_tick == self.game_time {
-            if self.touched_last_k == k {
-                self.mark_terrain_blocks_only(k)
-                return
-            }
-            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
-            if self.touched_fast_k[slot] == k {
-                self.touched_last_k = k
-                self.mark_terrain_blocks_only(k)
-                return
-            }
-            if self.touched_tick_set.contains(k) {
-                self.touched_fast_k[slot] = k
-                self.touched_last_k = k
-                self.mark_terrain_blocks_only(k)
-                return
-            }
-        }
         self.mark_terrain_blocks_only(k)
-        if not self.saves_whole(k) {
-            return
-        }
-        self.unsaved.insert(k)
-        self.settled_saved.remove(k)
-        if not self.preflushed.is_empty() {
-            self.preflushed.remove(k)
-        }
-        _ = self.preflush_unloaded.remove(k)
-        self.save_soon(k)
-        if self.journaling {
-            _ = self.journal_unloaded.remove(k)
-            if not self.journal_dirty.contains(k) {
-                self.journal_dirty.insert(k)
-                self.journal_order.push_last(k)
-            }
-        } else {
-            if self.touched_tick != self.game_time {
-                self.touched_tick_set.clear()
-                self.touched_fast_k = [i64.MIN; 256]
-                self.touched_tick = self.game_time
-            }
-            self.touched_last_k = k
-            self.touched_tick_set.insert(k)
-            let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
-            self.touched_fast_k[slot] = k
-        }
+        self.mark_unsaved(k)
     }
 
     // The chunk at `k` changed in play, a block set in it or a block entity changed: it's
@@ -32548,25 +32786,32 @@ impl Level {
     // `saveChunksEagerly` save it (CAL-145).
     fn touched(mut self, k: i64) {
         if self.spawn_audit and not self.terrain_marked(k) { self.spawn_audit_n[9] += 1 }
+        self.mark_terrain_dirty(k)
+        self.mark_unsaved(k)
+    }
+
+    fn mark_unsaved(mut self, k: i64) {
+        // A journal batch can drain a chunk within the same tick. Check the
+        // live queues before skipping a repeated mark. An unload, preflush
+        // or settlement must still discard the corresponding saved snapshot.
+        if self.journaling and self.journal_unloaded.is_empty() and self.preflush_unloaded.is_empty() and self.preflushed.is_empty() and self.settled_saved.is_empty() {
+            if self.journal_dirty.contains(k) and self.unsaved.contains(k) and self.eager.contains(k) { return }
+        }
         if not self.journaling and self.touched_tick == self.game_time {
             if self.touched_last_k == k {
-                self.mark_terrain_dirty(k)
                 return
             }
             let slot = usize.wrap(((i32.wrap(k) * 31) ^ i32.wrap(k >> 32)) & 255)
             if self.touched_fast_k[slot] == k {
                 self.touched_last_k = k
-                self.mark_terrain_dirty(k)
                 return
             }
             if self.touched_tick_set.contains(k) {
                 self.touched_fast_k[slot] = k
                 self.touched_last_k = k
-                self.mark_terrain_dirty(k)
                 return
             }
         }
-        self.mark_terrain_dirty(k)
         if not self.saves_whole(k) {
             return
         }
@@ -33023,6 +33268,23 @@ impl Level {
         return self.journal_snapshots_inner(max_chunks, max_ns)
     }
 
+    /// The chunk at `pos` isn't written while the server runs, and the journal's next batch says it has
+    /// nothing of it, whatever it had before this was known.
+    pub fn never_saved(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        self.unwritten.insert(k)
+        self.untold.insert(k)
+        if self.journaling and not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+    }
+
+    /// The chunk at `pos` had too much data to be read, so another is shown in its place, which is neither
+    /// saved nor journaled. What the journal has of it, or is to have, is the chunk itself, so that stays: its
+    /// save may still be on its way to the world's files.
+    pub fn shown_instead(mut self, pos: ChunkPos) { self.unwritten.insert(pos.pack()) }
+
     fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
         if self.journal_order.is_empty() {
@@ -33033,7 +33295,14 @@ impl Level {
         while max_chunks == 0 or out.len() < max_chunks {
             let k = self.journal_order.pop_first() else break
             processed += 1
-            if not self.saves_whole(k) {
+            if self.untold.contains(k) {
+                self.untold.remove(k)
+                // What's shown in place of a chunk that couldn't be read. The journal is told it has
+                // nothing of it, so a recovery leaves the one saved as it is.
+                self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
+                out.push((unpacked(k), none))
+            } else if not self.saves_whole(k) {
                 // Unloaded while dirty: emit its preserved unload snapshot so recovery stays
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
@@ -35056,6 +35325,7 @@ impl Level {
                 }
                 continue
             }
+            self.tick_waits.count(CHUNKS_LIT, 1)
             if self.columns.non_flat_biomes and self.blends_flat() and not self.lit.contains(k) {
                 // One settled beside another blend still needs to keep its
                 // own neighbours the first time that it comes to be full.
@@ -37888,6 +38158,32 @@ fn a_late_piece_is_journaled_again() {
     }
 }
 
+// A chunk saved at the game time `time`.
+fn shown_test_chunk(time: i64) -> Whole {
+    return Whole { chunk: Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0).into_shared(), rest: PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), JavaHashMap<String, Tag>())), last_update: time }
+}
+
+// D3039: a chunk that's too large to read is loaded again before the journal's batch, and what's shown in its
+// place unloads as well. The batch has the chunk itself.
+@test
+fn a_chunk_shown_instead_stays_out_of_the_journal() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let k = pos.pack()
+    var level = Level.new(0, 0)
+    level.journaling = true
+    level.journal_dirty.insert(k)
+    level.journal_order.push_last(k)
+    level.journal_gone(k, shown_test_chunk(1))
+    level.shown_instead(pos)
+    level.journal_gone(k, shown_test_chunk(2))
+    let batch = level.journal_snapshots()
+    assert(batch.len() == 1 and batch[0].0 == pos)
+    let had = batch[0].1 else panic("the journal has nothing of the chunk")
+    assert(had.last_update == 1, "the journal has the chunk shown instead")
+    level.journal_gone(k, shown_test_chunk(2))
+    assert(level.journal_snapshots().is_empty())
+}
+
 // CAL-2560: a block entity led with values it already holds, to the bit and in its order, keeps
 // the mob waves' terrain; one whose value, a float's bits or its keys' order moves marks its
 // chunk. Each terrain is checked against the level, its tags to the bit, as it's made.
@@ -38073,7 +38369,7 @@ fn spawner_settings_keep_unedited_integers_and_the_chosen_spawn() {
     let Tag.Compound(raw) = source else panic("missing input")
     var problems = List<String>()
     let loaded = loaded_reporting_with("minecraft:mob_spawner", raw, none, none, |_: String| true, mut problems)!
-    let saved = made_block_entity("minecraft:mob_spawner", loaded, pos)
+    let saved = made_block_entity("minecraft:mob_spawner", loaded.copy(), pos)
 
     // The pending input still has the original numbers. Projecting the
     // normalized tag must neither promote it nor record a live range.
@@ -41287,6 +41583,29 @@ fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
     return true
 }
 
+// Whether each of the container's `slots` slots holds a stack that's full or that none of `offered`
+// goes on.
+fn refuses_all(tag: Tag, offered: List<Tag>, loot: Loot, slots: usize) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    if fields.contains("LootTable") { return false }
+    let Tag.List(items) = fields.find("Items") else return false
+    if items.len() != slots or not ordered_slot_indices(items, i32.wrap(slots)) { return false }
+    for here in items {
+        let Tag.Compound(stack) = here else return false
+        let Tag.Str(id) = stack.find("id") else return false
+        // A full stack cannot take another item, whatever its components contain.
+        if let Tag.Int(count) = stack.find("count") {
+            if count >= loot.items.max_stack_size(here) { continue }
+        }
+        for given in offered {
+            let Tag.Compound(one) = given else return false
+            let Tag.Str(name) = one.find("id") else return false
+            if id == name and same_held_components(here, given) { return false }
+        }
+    }
+    return true
+}
+
 // slots_of installs a stack for each in-range compound. Later
 // entries can overwrite that slot but cannot leave it empty.
 fn has_hopper_stack(items: List<Tag>) -> bool {
@@ -42514,6 +42833,24 @@ impl Level {
         return matches(there)
     }
 
+    // Whether the large chest at `into` has no room for anything the hopper at `from` holds. Each
+    // stack the hopper offers is then taken out and put straight back, which leaves no trace.
+    fn large_chest_refuses(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, loot: Loot) -> bool {
+        if state >= STATE_COUNT or f.get_name(state, "type") == some(String("single")) { return false }
+        if self.replay_old_saves or self.mining_view or self.changes.data { return false }
+        if f.any_callbacks(BLOCK_CONTAINER) or f.any_callbacks(BLOCK_HOLDS) { return false }
+        if self.waits(from.chunk().pack(), from) or self.waits(into.chunk().pack(), into) { return false }
+        let chunk = self.columns.block_entities.find(from.chunk().pack()) else return false
+        let Tag.Compound(hopper) = chunk.find(from) else return false
+        if hopper.contains("LootTable") { return false }
+        let Tag.List(offered) = hopper.find("Items") else return false
+        // Saving the hopper would put slots that are out of order right, and taking a stack out
+        // may number its adventure predicates.
+        if not ordered_slot_indices(offered, 5) { return false }
+        if not self.chest_matches(f, into, state, |tag: Tag| refuses_all(tag, offered, loot, 27)) { return false }
+        return not offered.any(|stack| wants_mark(some(stack.copy())))
+    }
+
     fn inspect_hopper_transfer(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, into_ticked: bool) -> (i32, i32, String, i32)? {
         let kind = f.block_entity_kind(f.block(state)) else return none
         let is_hopper = kind == "minecraft:hopper"
@@ -42863,6 +43200,10 @@ impl BlockLevel for Level {
     // `ServerLevel.updateNeighborsAt(pos, block, orientation)`, `updateNeighborsAtExceptFromFacing`
     // skipping none.
     fn update_neighbours_with(mut self, x: i32, y: i32, z: i32, source: u32, o: Orientation?, origin: i64? = none) {
+        if o == none and not self.experimental_redstone and self.update_count == 0 {
+            self.update_neighbours_at_with_notice(x, y, z, source, |_: Level| {}, origin)
+            return
+        }
         self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, origin: origin, skip: -1, next: 0, o: o })
     }
 
@@ -42876,6 +43217,7 @@ impl BlockLevel for Level {
     // it's first asked, `calculateTickSetIfNeeded`, where it's empty; none outside the ticks.
     fn will_tick_this_tick(mut self, block: u32, x: i32, y: i32, z: i32) -> bool {
         if self.to_run.is_empty() {
+            if self.running_at == self.running.len() { return false }
             var i = self.running_at
             while i < self.running.len() {
                 let t = self.running[i]
@@ -42930,22 +43272,19 @@ impl BlockLevel for Level {
         let shared = some_env else return
         let Env { facts: f, .. } = shared.value
         let state = self.block_state(x, y, z) else return
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let k = pack_chunk(x >> 4, z >> 4)
         let pos = BlockPos { x: x, y: y, z: z }
         self.ensure_block_entity(f, k, pos, state)
-        if not self.columns.block_entities[k].contains(pos) {
-            return
+        {
+            let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) else return
+            if let Tag.Str(id) = tags.find("id") {
+                if id != "minecraft:comparator" { return }
+            } else { return }
+            if let Tag.Int(old) = tags.find("OutputSignal") {
+                if old == output { return }
+            }
+            tags.insert("OutputSignal", Tag.Int(output))
         }
-        var tags = match self.columns.block_entities[k][pos] {
-            Tag.Compound(m) => m.copy(),
-            _ => return,
-        }
-        if not tags.contains("id") or tags["id"] != Tag.Str(String("minecraft:comparator")) {
-            return
-        }
-        if tags.contains("OutputSignal") and tags["OutputSignal"] == Tag.Int(output) { return }
-        tags.insert("OutputSignal", Tag.Int(output))
-        self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
         self.mark_terrain_be_at(k, pos)
         self.outputs_changed.insert(k)
     }
@@ -43875,8 +44214,8 @@ impl BlockLevel for Level {
         self.set_block_entity_value(x, y, z, "last_vibration_frequency", Tag.Int(freq))
     }
 
-    fn has_entity_listeners(self) -> bool {
-        return not self.listening.is_empty()
+    fn has_entity_listeners(self, allays: bool, wardens: bool) -> bool {
+        return (wardens and self.listening_wardens != 0) or (allays and self.listening_wardens < self.listening.len())
     }
 
     // `broadcastEventToTracking` of the game event `event` at x, y, z, `DebugGameEventInfo`, to
@@ -44891,7 +45230,7 @@ impl BlockLevel for Level {
         return proposed
     }
 
-    fn fast_wire_target(self, f: Facts, x: i32, y: i32, z: i32) -> i32? {
+    fn fast_wire_target(mut self, f: Facts, x: i32, y: i32, z: i32) -> i32? {
         let lx = x & 15
         let lz = z & 15
         if lx < 1 or lx > 14 or lz < 1 or lz > 14 {
@@ -44903,13 +45242,30 @@ impl BlockLevel for Level {
         if self.post_center != none or self.region != none or self.peeking {
             return none
         }
-        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let k = pack_chunk(x >> 4, z >> 4)
         let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
         let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
         if not (rtick_live or read_live) or not self.read_cache_hit(k, READ_FULL, true) {
             return none
         }
         let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
+        let cache = self.cache_wire_reads()
+        let slot = if cache { self.wire_reads.site(x, y, z, self.block_edits, self.terrain_revision) } else { 0usize }
+        if cache and self.wire_reads.sites[slot].static_power >= 0 {
+            var best = self.wire_reads.sites[slot].static_power
+            var mask = self.wire_reads.sites[slot].inputs
+            while mask != 0u32 {
+                let bit = mask.trailing_zeros()
+                mask = mask & (mask - 1u32)
+                let d = (bit & 3) + 2
+                let state = self.columns.live_chunks[li].world_block(x + step_x(d), y + (bit >> 2) - 1, z + step_z(d))
+                best = best.max(f.wire_power(state) - 1)
+            }
+            return some(best)
+        }
+        // Four horizontal directions per layer, below, level and above.
+        // Include unpowered wires too. They may change before the next visit.
+        var inputs = 0u32
         var most = 0
         var wire_most = 0
         // A conducting floor asks for direct power on all six faces.
@@ -44921,7 +45277,7 @@ impl BlockLevel for Level {
             let nx = lx + step_x(d)
             let ny = y + step_y(d)
             let nz = lz + step_z(d)
-            let ns = self.columns.live_chunks[li].block(nx, ny, nz)
+            let ns = self.columns.live_chunks[li].world_block(nx, ny, nz)
             let w = f.weak_signal(ns, d)
             var given = 0
             if w <= 15 {
@@ -44944,7 +45300,7 @@ impl BlockLevel for Level {
                         if n2x < 0 or n2x > 15 or n2z < 0 or n2z > 15 {
                             return none
                         }
-                        let s2 = self.columns.live_chunks[li].block(n2x, ny + step_y(d2), n2z)
+                        let s2 = self.columns.live_chunks[li].world_block(n2x, ny + step_y(d2), n2z)
                         if d == 0 and d2 >= 2 { floor[usize.wrap(d2 - 2)] = s2 }
                         let st = f.strong_signal(s2, d2)
                         if st == 0 or st == SIGNAL_FROM_WORLD {
@@ -44972,24 +45328,32 @@ impl BlockLevel for Level {
             }
             if d >= 2 {
                 let wp = f.wire_power(ns)
+                if wp > 0 or f.block(ns) == f.ids.redstone_wire { inputs |= 1u32 << u32.wrap(d + 2) }
                 if wp > wire_most {
                     wire_most = wp
                 }
                 if cond {
                     if not above_conducts {
-                        let up_p = f.wire_power(self.columns.live_chunks[li].block(nx, y + 1, nz))
+                        let up_p = f.wire_power(self.columns.live_chunks[li].world_block(nx, y + 1, nz))
                         if up_p > wire_most {
                             wire_most = up_p
                         }
+                        // Keep the entire possible step up, including a wire at zero power.
+                        inputs |= 1u32 << u32.wrap(d + 6)
                     }
                 } else {
-                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { self.columns.live_chunks[li].block(nx, y - 1, nz) }
+                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { self.columns.live_chunks[li].world_block(nx, y - 1, nz) }
                     let dn_p = f.wire_power(below)
+                    if dn_p > 0 or f.block(below) == f.ids.redstone_wire { inputs |= 1u32 << u32.wrap(d - 2) }
                     if dn_p > wire_most {
                         wire_most = dn_p
                     }
                 }
             }
+        }
+        if cache {
+            self.wire_reads.sites[slot].static_power = most
+            self.wire_reads.sites[slot].inputs = inputs
         }
         let inc = if wire_most > 0 { wire_most - 1 } else { 0 }
         return some(most.max(inc))
@@ -45007,6 +45371,7 @@ impl BlockLevel for Level {
                 if self.chest_matches(f, into, state, |tag: Tag| packed_inventory(tag, loot.value, 27, exact: false)) {
                     return some(false)
                 }
+                if self.large_chest_refuses(f, from, into, state, loot.value) { return some(false) }
             }
             return none
         }
@@ -46587,6 +46952,15 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let block = f.block(state)
         let old_block = f.block(old)
+        // Only a vanilla dust-to-dust edit preserves the neighbour classes,
+        // conductor geometry and external (wire-disabled) power above. Advance
+        // past exactly this write. Any intervening edit invalidates every site.
+        if block == f.ids.redstone_wire and old_block == block and state < STATE_COUNT and old < STATE_COUNT and
+            self.update_count > 0 and self.wire_reads.edits + 1 == self.block_edits and
+            self.wire_reads.terrain + 1 == self.terrain_revision {
+            self.wire_reads.edits = self.block_edits
+            self.wire_reads.terrain = self.terrain_revision
+        }
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
@@ -46812,6 +47186,21 @@ impl Level {
 // What a block's shape and its survival read and change in the level (D324): its blocks, where
 // their chunks are full; its ticks, each due in the delay vanilla gives it; and its light.
 impl BlockAccess for Level {
+    fn signal_neighbours(self, x: i32, y: i32, z: i32) -> [u32; 6]? {
+        let lx = x & 15
+        let lz = z & 15
+        if lx < 1 or lx > 14 or lz < 1 or lz > 14 or (y & 15) == 0 or (y & 15) == 15 { return none }
+        if self.post_center != none or self.region != none or self.peeking or self.terrain != none { return none }
+        if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 or not in_valid_across(x, z) { return none }
+        let k = pack_chunk(x >> 4, z >> 4)
+        let ticking = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
+        if not ticking and not (self.columns.read_ok and self.columns.read_key == k) { return none }
+        if not self.read_cache_hit(k, READ_FULL, true) { return none }
+        let li = if ticking { self.columns.rtick_live_idx } else { self.columns.read_idx }
+        let (w, e, down, up, n, s) = self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
+        return some([down, up, n, s, w, e])
+    }
+
     fn loot_reserved(self, f: Facts, x: i32, y: i32, z: i32) -> bool {
         return self.loot_owner(f, x, y, z) != none
     }
@@ -46959,6 +47348,37 @@ impl BlockAccess for Level {
         return self.block_entity_at(ChunkPos { x: x >> 4, z: z >> 4 }.pack(), BlockPos { x: x, y: y, z: z })
     }
 
+    // The one field copied from where the chunk holds it; `block_entity_at` where the level keeps
+    // some of its fields elsewhere, or it isn't held.
+    fn block_entity_value(self, x: i32, y: i32, z: i32, key: str) -> Tag? {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if self.field_as_held(pos) {
+            if let entries = self.columns.block_entities.find(k) {
+                if let held = entries.find(pos) {
+                    let Tag.Compound(fields) = held else return none
+                    let field = fields.find(key) else return none
+                    return some(field.copy())
+                }
+            }
+        }
+        let saved = self.block_entity_at(k, pos) else return none
+        let Tag.Compound(fields) = saved else return none
+        let field = fields.find(key) else return none
+        return some(field.copy())
+    }
+
+    // Check id and OutputSignal in a single lookup. The live hopper, cooldown
+    // and vibration overlays never change either field. Snapshots, packed tags
+    // and pending promotions still go through block_entity_at.
+    fn held_comparator_output(self, x: i32, y: i32, z: i32) -> i32? {
+        if self.terrain != none { return none }
+        let pos = BlockPos { x: x, y: y, z: z }
+        let entries = self.columns.block_entities.find(pos.chunk().pack()) else return none
+        let saved = entries.find(pos) else return none
+        return some(saved_comparator_output(saved))
+    }
+
     fn container_signal(self, f: Facts, block: u32, size: usize, x: i32, y: i32, z: i32) -> i32? {
         if self.terrain != none {
             return none
@@ -47027,10 +47447,12 @@ impl BlockAccess for Level {
 
     // The frames on the block are the ones held to it, `at`, as each's box is within it.
     fn frame_signal(self, x: i32, y: i32, z: i32, dir: i32) -> i32? {
+        if self.frames_in.is_empty() { return none }
         var found: i32? = none
         var n = 0
-        for (_, entry) in self.frames {
-            let (at, d, signal) = entry
+        let ids = self.frames_in.find(frame_block((x, y, z))) else return none
+        for id in ids {
+            let (at, d, signal) = self.frames.find(id) else continue
             if at == (x, y, z) and d == dir {
                 n += 1
                 found = some(signal)
@@ -53660,6 +54082,14 @@ fn a_placement_is_given_block_entities_but_for_their_items() {
     batch.roles.insert(pos, -1)
     level.columns.hopper_batch = some(batch)
     given_but_for_items(level, String("a hopper in a batch"))
+    // One read as it was when the level's blocks were kept for the mobs' tick, whatever's become of it.
+    level.columns.hopper_batch = none
+    let kept = level.mob_terrain(none)
+    level.keep_block_entity_value(5, 60, 0, "TransferCooldown", Tag.Int(1))
+    assert(level.block_entity_value(5, 60, 0, "TransferCooldown") == some(Tag.Int(1)), "the hopper's new cooldown isn't read")
+    level.terrain = some(kept)
+    assert(level.block_entity_tag(5, 60, 0) != none, "the hopper isn't in what was kept")
+    assert(level.block_entity_value(5, 60, 0, "TransferCooldown") == some(Tag.Int(4)), "the hopper isn't read as it was kept")
     // A sensor that's heard something since it was saved, from its chunk's rest and from the map.
     let sensor = parse_compound(String("\{id:\"minecraft:sculk_sensor\",x:5,y:60,z:0,last_vibration_frequency:1\}"))!
     var heard = Level.new(0, 0)
@@ -53682,6 +54112,10 @@ fn given_but_for_items(level: Level, what: String) {
     var n: usize = 0
     for (pos, tag) in level.block_entities_of(0) {
         let Tag.Compound(source) = tag else continue
+        for key in ["id", "x", "Items", "components", "CustomName", "TransferCooldown", "OutputSignal", "powered", "last_vibration_frequency", "absent"] {
+            let whole = if let v = source.find(key) { some(v.copy()) } else { none }
+            assert(level.block_entity_value(pos.x, pos.y, pos.z, key) == whole, "{what}: {key} at {pos.x} read alone differs")
+        }
         let Tag.Str(kind) = source.find("id") else continue
         if kind == "DUMMY" { continue }
         assert(n < got.len(), "{what}: {got.len()}, and no {kind}")

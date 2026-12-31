@@ -236,7 +236,7 @@ Om du vill visa en lista med [`dialog_show`](virtual-objects.md#pause-screen-dia
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. `modifiers` är en lista över det den ändrar så länge den varar, var och en med `attribute`, ett vanilla-attribut som bara får stå en gång, `amount` som mängd per nivå och `operation`: `add_value` (standard), `add_multiplied_base` eller `add_multiplied_total`. Allt annat den gör sköter pluginen. Spelare och mobbar behåller den när de sparas, och `/effect` ger den med dess ID. En klient får bara veta om den när en ommappning innehåller den. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, dess sprite i klientens `map_decorations`-atlas (standard dess eget id); `show_on_item_frame`, om den ritas på en karta i en ram (standard false); `track_count`, om den räknas mot de 256 dekorationer som en karta kan ha innan den inte tar emot fler fanor (standard false). Märken av den sätts på kartor med [`live_map_mark`](live-instance.md#marks-on-maps). En klient utan den får dem inte skickade. |
 
-Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
+Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer, dimensionstyper och skadetyper behåller definitionen oförändrad, alltså innehållet som posten skulle ha i ett datapaket. Ta med alla nycklar i vanillas fil som klienter läser, annars kan en klient inte ansluta. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
 
 Skadetyper från insticksprogram kommer efter typerna från de valda paketen. Ett paket kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Taggen och den registrerade definitionen används från första träffen. Ett paket och ett insticksprogram kan inte definiera samma typ.
 
@@ -245,6 +245,20 @@ Ett block vars definition har `container` är också bara nåbart av en annan pl
 Ett block vars definition har `storage: 1b` låter andra plugins instanser nå dess resurslager med `live_storage_read` och `live_storage_move` och en `StorageKind`: föremål, vätska eller energi. Dess instans svarar på `storage_read` och `storage_move`, och svarar ingenting för typer den inte stöder. Utan `storage` ger sådana anrop `not_found`, och blockets instans tillfrågas inte. Det platsbaserade gränssnittet `container` är fortfarande separat, för trattar och inventarier. Ett plugin på anroparens sida kan använda de typade lagren i [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 Ett föremåls definition kan också ha `storage: 1b`. Då kan andra plugins instanser läsa och ändra vad det innehåller med `live_item_storage_read` och `live_item_storage_move`. Se [Live-instanser](live-instance.md#containers-and-stacks).
+
+### Biomer och dimensionstyper {#biomes-and-dimension-types}
+
+Världarna känner till ett plugins poster i `REGISTRY_BIOME` och `REGISTRY_DIMENSION_TYPE` på samma sätt som vanillas. [`world_create`](worlds-and-blocks.md) tar en dimensionstyp från pluginet. Skrivning av sektioner, redigeringar, leverantörer för världsgenerering, `/fillbiome` och `/locate biome` tar dess biomer, och de sparas med chunkarna efter namn.
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` och `height` måste vara multiplar av 16, och världen måste ligga mellan -2032 och 2032. Annars öppnas inte världen.
+- Vanillas generatorer placerar inte ett plugins biom. Det är pluginet som sätter in det i en värld.
+- Utan pluginet har en chunk som sparats med dess biom `minecraft:plains` där.
+- Nämn inte någon av dem i en tagg i ett datapaket. Taggarna laddas före de här posterna, så servern startar inte.
 
 ### Block som vrids {#blocks-that-turn}
 

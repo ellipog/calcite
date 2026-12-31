@@ -7,6 +7,8 @@ description: Quais equivalentes os eventos, registros e capabilities do NeoForge
 
 Leia primeiro [Portar um mod do Fabric](porting-fabric.md). Como escolher o tipo de plugin, a rede, os mixins e o que não tem equivalente são iguais aqui. Esta página traz os nomes que mudam e o [armazenamento](#items-fluids-and-energy) para os três loaders. Os nomes são os do Minecraft 26.4.
 
+O [analisador](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) lista as classes do NeoForge ou do Forge que um mod usa e seus equivalentes no Calcite.
+
 ## Eventos {#events}
 
 Um handler que cancela vira um que chama `Event.cancel`, quando o [evento](events.md) pode ser cancelado. O nome do Forge fica entre parênteses quando é diferente.

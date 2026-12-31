@@ -6,7 +6,7 @@ import { getClientDict } from '@/lib/i18n/client';
 import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
@@ -88,6 +88,30 @@ test('a profile is shown in every language, with no English left in the others',
 		for (const [key, text] of phrases('en')) {
 			if (!same.has(text)) assert.ok(!said.has(text), `${locale} still says ${text} (${key})`);
 		}
+	}
+});
+
+test('a profile says what was done with chunks, and what a slow tick did, in every language', () => {
+	for (const locale of LOCALES) {
+		const text = runText(locale);
+		const p = makeSampleProfile();
+		p.chunks_away = { mean: 3, max: 9 };
+		p.chunk_work = [{ id: 'read', total: 120, ticks: 4, max: 77 }, { id: 'made', total: 0, ticks: 0, max: 0 }, { id: 'made_later', total: 5, ticks: 1, max: 5 }, { id: 'unsent', mean: 41.5, max: 388 }];
+		p.spikes = p.spikes.map((s, i) => (i === 0 ? { ...s, c: [77, 0, 5, 388] } : s));
+		const show = (profile: CalciteProfile) => renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SpikesPanel profile={profile} fills={phaseFills(profile)} onShow={() => {}} />
+				<SystemPanel profile={profile} />
+			</LocaleProvider>,
+		);
+		const html = show(p);
+		for (const label of [text.chunksDone, text.chunksLeft, text.inAll, text.mostTick, text.meanMost, chunkLabel(locale, 'read'), chunkLabel(locale, 'made'), chunkLabel(locale, 'unsent')]) assert.ok(html.includes(`>${label}<`), `${locale} ${label}`);
+		assert.ok(html.includes(`${chunkLabel(locale, 'read')}: 77 · made_later: 5<`), `${locale} says what a slow tick did, without what was left`);
+		assert.match(html, />41[.,]5 \/ 388</);
+		assert.ok(!html.includes(text.chunksAway), `${locale} says twice what was asked for`);
+		assert.doesNotMatch(html, /\{\w+\}|NaN/);
+		const older = show(makeSampleProfile());
+		assert.ok(!older.includes(text.chunksDone) && !older.includes(text.chunksLeft));
 	}
 });
 

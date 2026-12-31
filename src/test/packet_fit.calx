@@ -1,0 +1,472 @@
+/// What a client is sent in place of a packet with too much in it, read as vanilla's client reads it,
+/// with its quota for NBT (D3039).
+///
+/// - `ordinary`: a packet the client can be sent isn't touched.
+/// - `container`: 27 stacks that come to more than a packet all arrive whole, each in its slot.
+/// - `one_stack`: a stack that fits no packet arrives with its name and without its largest component,
+///   and is the whole one again when the client sends it back. One with an unknown mark isn't taken.
+/// - `limits`: what a client sends names a large stack many times, in one stack, in boxes in boxes and in one
+///   packet after another. Past `WHOLE_MOST` it isn't read. One larger stack by itself is.
+/// - `stays_known`: a stack that's shown or sent back stays known, however many others come.
+/// - `unreadable`: a stack in a shulker box has NBT past the client's quota, in a packet of ordinary
+///   size. The client gets the box, and what else is in it.
+/// - `others`: equipment, an entity's data, trades and the cursor.
+/// - `block_data`: a shelf's update that fits no packet has its items without what's too large.
+/// - `chunk`: 600 signs with 12 MB of data between them, and a shelf that fits no packet. The chunk
+///   arrives with each of them in its place, and the data of every sign with it or right after.
+/// - `text`: a message whose hover text has a stack that fits no packet.
+/// - `creative`: on a server, a player in creative mode moves such a stack, and has all of it still.
+module test.packet_fit
+
+import json.tree.{Json}
+import nbt.tag.{Accounter, Tag}
+import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, LightData, LightLayer, ClientboundSetCursorItem, ClientboundSetEntityData, ClientboundSetEquipment, ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import server.packet_fit.{Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
+import server.play.{block_states}
+import server.sending.{encode_chunk_packet}
+import std.crypto.{RsaKey}
+import test.support.hostile.{answer, load_vanilla_data, named, one_player, stopped}
+import world.entity_data.{BYTE, ITEM_STACK}
+import world.chunk.{Chunk}
+import world.pos.{BlockPos, ChunkPos}
+
+struct Tools {
+    items: ItemCodecs
+    streams: Streams
+    registries: Shared<Registries>
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn stack(id: str, components: List<(str, Tag)>, count: i32 = 1) -> Tag {
+    return compound([("id", Tag.Str("minecraft:{id}")), ("count", Tag.Int(count)), ("components", compound(components))])
+}
+
+// `n` bytes, others for each `seed`. Nothing here compresses them.
+fn blob(n: usize, seed: u32) -> Tag {
+    return compound([("blob", Tag.ByteArray([i8.wrap(seed); n])), ("seed", Tag.Int(i32.wrap(seed)))])
+}
+
+fn wire(t: Tools, s: Tag?) -> List<u8> {
+    var w = Writer.new()
+    t.streams.write_stack(s, Json.Null, t.registries.value, mut w)
+    assert(w.problem() == none, "a stack isn't written: {w.problem()}")
+    return w.into_bytes()
+}
+
+// A stack as vanilla's client reads it, which fails past its quota.
+fn read(t: mut Tools, r: mut Reader) -> Tag? {
+    return match t.items.read_trusted(mut r, t.streams) {
+        ok(s) => s,
+        err(e) => panic("the client can't read a stack: {e.message}"),
+    }
+}
+
+fn component(s: Tag, name: str) -> Tag? {
+    let Tag.Compound(m) = s else return none
+    let parts = m.find("components") else return none
+    let Tag.Compound(p) = parts else return none
+    if let v = p.find(name) { return some(v.copy()) }
+    return none
+}
+
+fn named_as(s: Tag, name: str) -> bool {
+    return component(s, "minecraft:custom_name") == some(Tag.Str(String(name)))
+}
+
+fn content(t: Tools, stacks: List<Tag?>, carried: Tag?) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetContent.id(State.Play))
+    w.varint(3)
+    w.varint(9)
+    w.count(stacks.len())
+    for s in stacks { w.raw(wire(t, s.copy())) }
+    w.raw(wire(t, carried))
+    return w.into_bytes()
+}
+
+// What the client has in the container and on its cursor once it's read `packets`.
+fn taken_in(t: mut Tools, packets: List<List<u8>>) -> (List<Tag?>, Tag?) {
+    var slots = List<Tag?>()
+    var carried: Tag? = none
+    for p in packets {
+        assert(p.len() <= SURE, "a packet has {p.len()} bytes")
+        var r = Reader.new(p.copy())
+        let id = r.varint()!
+        if id == ClientboundContainerSetContent.id(State.Play) {
+            assert(r.varint()! == 3 and r.varint()! == 9)
+            let n = r.count(200)!
+            slots = List<Tag?>()
+            for _ in 0..n { slots.push(read(mut t, mut r)) }
+            carried = read(mut t, mut r)
+        } else if id == ClientboundContainerSetSlot.id(State.Play) {
+            assert(r.varint()! == 3 and r.varint()! == 9)
+            let at = usize.wrap(i32(r.i16()!))
+            slots[at] = read(mut t, mut r)
+        } else {
+            assert(id == ClientboundSetCursorItem.id(State.Play), "packet {id}")
+            carried = read(mut t, mut r)
+        }
+        assert(r.left() == 0, "bytes are left")
+    }
+    return (slots, carried)
+}
+
+fn ordinary(t: Tools, fit: Fit) {
+    var stacks = List<Tag?>()
+    for i in 0..27 { stacks.push(some(stack("stone", [("minecraft:custom_data", blob(5000, u32.wrap(i)))]))) }
+    assert(not fit.unreadable(content(t, stacks, none)), "a chest the client can read is taken for one it can't")
+    println("ok ordinary")
+}
+
+fn container(t: mut Tools, fit: Fit) {
+    var stacks = List<Tag?>()
+    for i in 0..27 { stacks.push(if i % 5 == 4 { none } else { some(stack("stone", [("minecraft:custom_data", blob(90000 + usize.wrap(i) * 1000, u32.wrap(i)))], count: i + 1)) }) }
+    let carried = some(stack("dirt", [("minecraft:custom_data", blob(300000, 99))]))
+    let parts = fit.fitted(content(t, stacks, carried.copy()), true) else panic("nothing's sent for a full chest")
+    assert(parts.whole.is_empty(), "a stack was shortened that fits a packet")
+    let (got, held) = taken_in(mut t, parts.packets)
+    assert(got.len() == 27 and held! == carried!, "the cursor's stack is another")
+    for i in 0..stacks.len() { assert(got[i] == stacks[i], "slot {i} has another stack") }
+    println("ok container")
+}
+
+// As a creative client sends a stack back: each component after its length.
+fn sent_back(t: Tools, packet: List<u8>, skip: usize) -> List<u8> {
+    var r = Reader.new(packet.copy())
+    for _ in 0..skip { _ = r.varint()! }
+    _ = r.i16()!
+    var w = Writer.new()
+    w.varint(r.varint()!)
+    w.varint(r.varint()!)
+    let added = r.varint()!
+    let removed = r.varint()!
+    w.varint(added)
+    w.varint(removed)
+    for _ in 0..added {
+        let kind = r.varint()!
+        let from = r.position()
+        t.items.skip_component(t.items.builtin_name("data_component_type", kind)!, mut r, t.streams)!
+        let n = r.position() - from
+        r.rewind(from)
+        w.varint(kind)
+        w.count(n)
+        w.raw(r.bytes(n)!)
+    }
+    w.raw(r.rest())
+    return w.into_bytes()
+}
+
+fn one_stack(t: mut Tools, fit: Fit) {
+    let given = stack("stone", [("minecraft:custom_name", Tag.Str(String("Drive"))), ("minecraft:custom_data", blob(2050000, 5))], count: 3)
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetSlot.id(State.Play))
+    w.varint(3)
+    w.varint(9)
+    w.i16(0)
+    w.raw(wire(t, some(given.copy())))
+    let parts = fit.fitted(w.into_bytes(), true) else panic("nothing's sent for a large stack")
+    assert(parts.packets.len() == 1 and parts.whole.len() == 1)
+    var r = Reader.new(parts.packets[0].copy())
+    for _ in 0..3 { _ = r.varint()! }
+    _ = r.i16()!
+    let shown = read(mut t, mut r) else panic("the slot's empty")
+    assert(named_as(shown, "Drive"), "it lost its name")
+    let Tag.Compound(data) = component(shown, "minecraft:custom_data")! else panic("it has no mark")
+    assert(data.len() == 1 and data.contains(MARK), "it's shown with {Tag.Compound(data.copy()).to_snbt().len()} characters of data")
+    // Back from the client with another count, alone and in a box.
+    var kept = Shortened()
+    assert(kept.whole(shown, mut t.items, t.streams) == (true, none), "a stack nobody knows is taken")
+    for x in parts.whole { kept.keep(x.copy()) }
+    let Tag.Compound(m) = shown else panic("not a stack")
+    var more = m.copy()
+    more.insert(String("count"), Tag.Int(7))
+    let Tag.Compound(g) = given else panic("not a stack")
+    var want = g.copy()
+    want.insert(String("count"), Tag.Int(7))
+    assert(kept.whole(Tag.Compound(more.copy()), mut t.items, t.streams) == (true, some(Tag.Compound(want.copy()))), "it isn't the whole stack again")
+    let box = |inner: JavaHashMap<String, Tag>| stack("shulker_box", [("minecraft:container", Tag.List([compound([("slot", Tag.Int(0)), ("item", Tag.Compound(inner.copy()))])]))])
+    assert(kept.whole(box(more), mut t.items, t.streams) == (true, some(box(want))), "it isn't whole in a box")
+    assert(kept.whole(given, mut t.items, t.streams) == (false, none), "an ordinary stack is taken for a shortened one")
+    println("ok one_stack")
+}
+
+// A stack as a client has the shortened one named `name`.
+fn marked(name: str) -> Tag {
+    return stack("stone", [("minecraft:custom_data", compound([(MARK, Tag.Str(String(name)))]))])
+}
+
+// A box with `inside`.
+fn boxed(inside: List<Tag>) -> Tag {
+    var slots = List<Tag>()
+    for i in 0..inside.len() { slots.push(compound([("slot", Tag.Int(i32.wrap(i))), ("item", inside[i].copy())])) }
+    return stack("shulker_box", [("minecraft:container", Tag.List(slots))])
+}
+
+fn limits() {
+    var known = Shortened()
+    known.keep(Whole { name: String("part"), bytes: [0u8; WHOLE_MOST / 8] })
+    known.keep(Whole { name: String("huge"), bytes: [0u8; WHOLE_MOST + 1] })
+    var eight = List<Tag>()
+    for _ in 0..8 { eight.push(marked("part")) }
+    var nine = eight.copy()
+    nine.push(marked("part"))
+    let pair = boxed([marked("part"), marked("part")])
+    let nested = boxed([boxed([pair.copy(), pair.copy()]), boxed([pair.copy(), pair.copy()]), marked("part")])
+    assert(not known.allows(boxed(nine), 1, 5) and not known.allows(nested, 1, 5), "a stack named nine times is read nine times")
+    assert(known.allows(boxed(eight), 1, 5), "a box of eight isn't read")
+    assert(not known.allows(marked("part"), 1, 5) and known.allows(marked("part"), 2, 5) and known.allows(marked("part"), 1, 6), "it isn't counted by connection and tick")
+    assert(known.allows(marked("huge"), 1, 7) and not known.allows(marked("huge"), 1, 7), "a larger stack is read more than once in a tick, or not at all")
+    assert(not known.allows(boxed([marked("huge"), marked("huge")]), 1, 8), "two of a larger stack are read")
+    assert(known.allows(stack("dirt", []), 1, 7), "an ordinary stack is refused")
+    // Few bytes may be a lot of NBT, which counts then.
+    known.keep(Whole { name: String("deep"), bytes: [0u8; 1000], nbt: WHOLE_MOST / 2 + 1 })
+    assert(known.allows(marked("deep"), 1, 9) and not known.allows(marked("deep"), 1, 9), "a stack counts for its bytes alone")
+    // In a replay the box is looked at, then again once the rest of it is known: 6 MB of it, then 11 MB.
+    known.keep(Whole { name: String("six"), bytes: [0u8; 6000000] })
+    let box = boxed([marked("six"), marked("five")])
+    assert(known.allows(box, 1, 10), "a box with 6 MB known isn't read")
+    known.keep(Whole { name: String("five"), bytes: [0u8; 5000000] })
+    known.take_back()
+    assert(known.allows(box, 1, 10), "what was known of it counts twice")
+    assert(not known.allows(marked("six"), 1, 10), "the box doesn't count")
+    println("ok limits")
+}
+
+// A small stack as `Fit` keeps it: as sent, without its count.
+fn as_kept(t: Tools, name: str, i: u32) -> Whole {
+    var bytes = wire(t, some(stack("stone", [("minecraft:custom_data", blob(100, i))])))
+    _ = bytes.remove(0)
+    return Whole { name: String(name), bytes: bytes }
+}
+
+fn stays_known(t: mut Tools) {
+    var known = Shortened()
+    known.keep(as_kept(t, "shown", 1))
+    known.keep(as_kept(t, "sent", 2))
+    known.keep(as_kept(t, "idle", 3))
+    // 320 MB of others, where 256 are kept.
+    for i in 0..40 {
+        known.keep(Whole { name: "other {i}", bytes: [0u8; 8000000] })
+        if i < 32 { known.keep(as_kept(t, "shown", 1)) }
+        assert(known.whole(marked("sent"), mut t.items, t.streams).1 != none, "a stack that's sent back isn't known after {i} others")
+    }
+    assert(known.whole(marked("shown"), mut t.items, t.streams).1 != none, "a stack that was shown again after each of 32 others isn't known after 40")
+    assert(known.whole(marked("idle"), mut t.items, t.streams) == (true, none), "a stack nobody has used is still known")
+    println("ok stays_known")
+}
+
+fn unreadable(t: mut Tools, fit: Fit) {
+    var cells = List<Tag>()
+    for _ in 0..60000 { cells.push(compound([])) }
+    let cell = stack("stone", [("minecraft:custom_name", Tag.Str(String("Cell"))), ("minecraft:custom_data", compound([("cells", Tag.List(cells))]))])
+    let plain = stack("dirt", [("minecraft:custom_name", Tag.Str(String("Dirt")))], count: 5)
+    let box = stack("shulker_box", [("minecraft:container", Tag.List([compound([("slot", Tag.Int(0)), ("item", cell)]), compound([("slot", Tag.Int(4)), ("item", plain.copy())])]))])
+    let packet = content(t, [some(box.copy()), some(plain.copy())], none)
+    assert(packet.len() < 100000, "the packet has {packet.len()} bytes")
+    assert(fit.unreadable(packet), "a chest the client can't read isn't found")
+    let parts = fit.fitted(packet, true) else panic("nothing's sent for it")
+    assert(not fit.unreadable(parts.packets[0]), "the client still can't read it")
+    let (got, _) = taken_in(mut t, parts.packets)
+    let Tag.List(inside) = component(got[0]!, "minecraft:container")! else panic("the box is empty")
+    assert(inside.len() == 2 and got[1]! == plain, "the rest of the chest is another")
+    let Tag.Compound(first) = inside[0] else panic("no stack")
+    let Tag.Compound(second) = inside[1] else panic("no stack")
+    assert(named_as(first["item"], "Cell") and second["item"] == plain, "the box holds {inside[0].to_snbt().len()} characters")
+    // The box is the whole one again as well.
+    var kept = Shortened()
+    for x in parts.whole { kept.keep(x.copy()) }
+    assert(kept.whole(got[0]!, mut t.items, t.streams) == (true, some(box)), "the box isn't whole again")
+    // 60,000 empty compounds are 52 bytes each to the client, in the box and in the stack in it.
+    for x in parts.whole { assert(x.nbt > 60000 * 52 and x.nbt < 60000 * 60 and x.bytes.len() < 100000, "{x.bytes.len()} bytes count for {x.nbt}") }
+    println("ok unreadable")
+}
+
+fn others(t: mut Tools, fit: Fit) {
+    let big = stack("stone", [("minecraft:custom_name", Tag.Str(String("Big"))), ("minecraft:custom_data", blob(400000, 7))])
+    // Six pieces of it are 2.4 MB, each of which would fit alone.
+    var w = Writer.new()
+    w.varint(ClientboundSetEquipment.id(State.Play))
+    w.varint(77)
+    for i in 0..6 {
+        w.u8(u8.wrap(if i == 5 { 5 } else { i | 128 }))
+        w.raw(wire(t, some(big.copy())))
+    }
+    let worn = fit.fitted(w.into_bytes(), true) else panic("nothing's sent for what's worn")
+    assert(worn.packets.len() == 1 and worn.packets[0].len() <= SURE)
+    assert(worn.whole.is_empty(), "stacks no client can send back are kept")
+    var r = Reader.new(worn.packets[0].copy())
+    assert(r.varint()! == ClientboundSetEquipment.id(State.Play) and r.varint()! == 77)
+    for _ in 0..6 {
+        _ = r.u8()!
+        assert(named_as(read(mut t, mut r)!, "Big"), "what's worn has no name")
+    }
+    // An entity's data: its flags, a stack of 2 MB, and its flags again.
+    let huge = stack("stone", [("minecraft:custom_name", Tag.Str(String("Huge"))), ("minecraft:custom_data", blob(2050000, 8))])
+    var e = Writer.new()
+    e.varint(ClientboundSetEntityData.id(State.Play))
+    e.varint(78)
+    e.raw([0u8, u8.wrap(BYTE), 2, 8, u8.wrap(ITEM_STACK)])
+    e.raw(wire(t, some(huge)))
+    e.raw([9u8, u8.wrap(BYTE), 4, 255])
+    let data = fit.fitted(e.into_bytes(), true) else panic("nothing's sent for the entity")
+    var d = Reader.new(data.packets[0].copy())
+    assert(d.varint()! == ClientboundSetEntityData.id(State.Play) and d.varint()! == 78 and d.bytes(5)! == [0u8, u8.wrap(BYTE), 2, 8, u8.wrap(ITEM_STACK)])
+    assert(named_as(read(mut t, mut d)!, "Huge") and d.rest() == [9u8, u8.wrap(BYTE), 4, 255], "the entity's data is another")
+    // A client with item IDs of its own isn't sent a guess.
+    assert(fit.fitted(content(t, [some(big)], none), false) == none, "stacks with other IDs are read")
+    println("ok others")
+}
+
+fn block_data(fit: Fit) {
+    let item = |slot: i32, components: Tag| compound([("Slot", Tag.Byte(i8.wrap(slot))), ("id", Tag.Str(String("minecraft:stone"))), ("count", Tag.Int(1)), ("components", components.copy())])
+    let name = ("minecraft:custom_name", Tag.Str(String("Shelved")))
+    let small = item(1, compound([name.copy()]))
+    let tag = compound([("Items", Tag.List([item(0, compound([name.copy(), ("minecraft:custom_data", blob(9000000, 3))])), small.copy()])), ("align_items_to_bottom", Tag.Byte(1))])
+    var w = Writer.new()
+    w.varint(ClientboundBlockEntityData.id(State.Play))
+    ClientboundBlockEntityData { pos: BlockPos { x: 1, y: 2, z: 3 }, kind: 40, tag: tag }.write(mut w)
+    let parts = fit.fitted(w.into_bytes(), true) else panic("nothing's sent for the shelf")
+    assert(parts.packets.len() == 1 and parts.packets[0].len() < 1000, "the shelf's update has {parts.packets[0].len()} bytes")
+    var r = Reader.new(parts.packets[0].copy())
+    _ = r.varint()!
+    let got = ClientboundBlockEntityData.read(mut r)!
+    let want = compound([("Items", Tag.List([item(0, compound([name.copy()])), small.copy()])), ("align_items_to_bottom", Tag.Byte(1))])
+    assert(got.pos == BlockPos { x: 1, y: 2, z: 3 } and got.kind == 40 and got.tag == want, "the shelf shows {got.tag.to_snbt()}")
+    println("ok block_data")
+}
+
+fn chunk(fit: Fit) {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let table = block_states(Registries { synced: [biomes], builtin: builtin_registries() })!
+    let light = LightData { sky_mask: [1u8], block_mask: [], empty_sky_mask: [2u8], empty_block_mask: [], sky: [LightLayer { data: [7u8; 2048] }], block: [] }
+    var infos = List<BlockEntityInfo>()
+    for i in 0..600 { infos.push(BlockEntityInfo { packed_xz: u8.wrap(i), y: i16.wrap(-55 + i / 256), kind: 7, data: some(blob(20000, u32.wrap(i))) }) }
+    infos.push(BlockEntityInfo { packed_xz: 0x9A, y: 319, kind: 40, data: some(compound([("Items", blob(9000000, 6)), ("align_items_to_bottom", Tag.Byte(1))])) })
+    infos.push(BlockEntityInfo { packed_xz: 0x11, y: 5, kind: 1, data: none })
+    let packet = encode_chunk_packet(ChunkPos { x: -3, z: 2 }, Chunk.new(table, -64, 24, 0u32), light.copy(), infos.copy(), none)
+    let parts = fit.fitted(packet, false) else panic("nothing's sent for the chunk")
+    var r = Reader.new(parts.packets[0].copy())
+    _ = r.varint()!
+    let got = ClientboundLevelChunkWithLight.read(mut r)!
+    assert(parts.packets[0].len() <= SURE and r.left() == 0 and got.x == -3 and got.z == 2 and got.light == light, "the chunk is another")
+    assert(got.chunk.block_entities.len() == infos.len(), "{got.chunk.block_entities.len()} of {infos.len()} block entities are in the chunk")
+    var data = List<Tag?>()
+    for i in 0..infos.len() {
+        let (a, b) = (got.chunk.block_entities[i].copy(), infos[i].copy())
+        assert(a.packed_xz == b.packed_xz and a.y == b.y and a.kind == b.kind, "block entity {i} is another")
+        data.push(a.data.copy())
+    }
+    var shelf: Tag? = none
+    for j in 1..parts.packets.len() {
+        assert(parts.packets[j].len() <= SURE)
+        var late = Reader.new(parts.packets[j].copy())
+        assert(late.varint()! == ClientboundBlockEntityData.id(State.Play))
+        let p = ClientboundBlockEntityData.read(mut late)!
+        assert(p.pos.x >> 4 == -3 and p.pos.z >> 4 == 2, "it's for {p.pos.x}, {p.pos.z}")
+        if p.kind == 40 {
+            assert(p.pos == BlockPos { x: -48 + 9, y: 319, z: 32 + 10 })
+            shelf = some(p.tag.copy())
+            continue
+        }
+        let i = usize.wrap((p.pos.y + 55) * 256 + (p.pos.x & 15) * 16 + (p.pos.z & 15))
+        assert(data[i] == none, "sign {i} is sent twice")
+        data[i] = some(p.tag.copy())
+    }
+    for i in 0..600usize { assert(data[i] == infos[i].data, "sign {i}'s data isn't sent") }
+    assert(shelf == some(compound([("align_items_to_bottom", Tag.Byte(1))])), "the shelf shows something else")
+    println("ok chunk")
+}
+
+fn text(fit: Fit) {
+    let hover = compound([("action", Tag.Str(String("show_item"))), ("id", Tag.Str(String("minecraft:stone"))), ("components", compound([("minecraft:custom_data", blob(9000000, 4))]))])
+    var w = Writer.new()
+    w.varint(ClientboundSystemChat.id(State.Play))
+    w.nbt(compound([("text", Tag.Str(String("[Drive]"))), ("hover_event", hover)]))
+    w.bool(false)
+    let parts = fit.fitted(w.into_bytes(), true) else panic("nothing's sent for the message")
+    var r = Reader.new(parts.packets[0].copy())
+    _ = r.varint()!
+    let Tag.Compound(m) = r.nbt(Accounter.unlimited())! else panic("no text")
+    assert(m["text"] == Tag.Str(String("[Drive]")) and not r.bool()! and r.left() == 0, "the message is another")
+    println("ok text")
+}
+
+// The last `container_set_slot` or `container_set_content` the client had, its slot `slot` as sent.
+fn creative(t: Tools) {
+    let v = load_vanilla_data()
+    let (made, c) = one_player(v, RsaKey.generate(1024), String("packet-fit"), String("Prober"))
+    var rig = made
+    rig.console(String("gamemode creative Prober"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    // 3 MB of text, which the client counts as 6 MB of NBT.
+    var texts = List<String>()
+    for _ in 0..60 { texts.push("\"{"x".repeat(50000)}\"") }
+    rig.console("item replace entity Prober hotbar.0 with minecraft:stone[custom_name=\"Drive\",custom_data=\{a:[{texts.join(",")}]\}] 2")
+    rig.tick()
+    rig.tick()
+    var shown: List<u8>? = none
+    for (id, body) in rig.clients[c].play_bytes! {
+        if id == ClientboundContainerSetSlot.id(State.Play) { shown = some(body.copy()) }
+    }
+    let packet = shown else panic("the client isn't sent the slot")
+    assert(packet.len() < 1000, "the client's sent {packet.len()} bytes")
+    let back = sent_back(t, packet, 2)
+    // The client takes it off its slot, then puts it in another.
+    let empty: List<u8> = [0]
+    for (slot, bytes) in [(36i16, empty), (40i16, back.copy())] {
+        var w = Writer.new()
+        w.i16(slot)
+        w.raw(bytes)
+        rig.send(c, named(String("set_creative_mode_slot"), w))
+        rig.tick()
+    }
+    assert(not rig.clients[c].closed, "the client's disconnected")
+    let last = String("data get entity Prober Inventory[\{Slot:4b\}].components.\"minecraft:custom_data\".a[59]")
+    assert(answer(mut rig, last.copy()).len() > 50000, "the stack has lost data")
+    assert(answer(mut rig, "data get entity Prober Inventory[\{Slot:4b\}].components.\"minecraft:custom_data\".\"{MARK}\"").contains("Found no elements"), "the mark is kept")
+    // One with a mark the server doesn't know leaves the slot as it was.
+    var forged = back.copy()
+    let at = forged.len() - 3
+    forged[at] = if forged[at] == 48u8 { 49 } else { 48 }
+    var w = Writer.new()
+    w.i16(40)
+    w.raw(forged)
+    rig.send(c, named(String("set_creative_mode_slot"), w))
+    rig.tick()
+    assert(not rig.clients[c].closed and answer(mut rig, last).len() > 50000, "a stack with an unknown mark took its place")
+    stopped(mut rig)
+    println("ok creative")
+}
+
+pub fn main() {
+    let registries = Shared(Registries { synced: [], builtin: builtin_registries() })
+    var t = Tools { items: ItemCodecs.new(registries.copy()), streams: Streams.new(), registries: registries }
+    let fit = Fit.new(t.items)
+    ordinary(t, fit)
+    container(mut t, fit)
+    one_stack(mut t, fit)
+    limits()
+    stays_known(mut t)
+    unreadable(mut t, fit)
+    others(mut t, fit)
+    block_data(fit)
+    chunk(fit)
+    text(fit)
+    creative(t)
+    println("ok")
+}
