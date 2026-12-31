@@ -5,6 +5,9 @@
 /// - `container`: 27 stacks that come to more than a packet all arrive whole, each in its slot.
 /// - `one_stack`: a stack that fits no packet arrives with its name and without its largest component,
 ///   and is the whole one again when the client sends it back. One with an unknown mark isn't taken.
+/// - `limits`: what a client sends names a large stack many times, in one stack, in boxes in boxes and in one
+///   packet after another. Past `WHOLE_MOST` it isn't read. One larger stack by itself is.
+/// - `stays_known`: a stack that's shown or sent back stays known, however many others come.
 /// - `unreadable`: a stack in a shulker box has NBT past the client's quota, in a packet of ordinary
 ///   size. The client gets the box, and what else is in it.
 /// - `others`: equipment, an entity's data, trades and the cursor.
@@ -25,7 +28,7 @@ import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.packet_fit.{Fit, MARK, SURE, Shortened}
+import server.packet_fit.{Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
 import server.play.{block_states}
 import server.sending.{encode_chunk_packet}
 import std.crypto.{RsaKey}
@@ -199,6 +202,60 @@ fn one_stack(t: mut Tools, fit: Fit) {
     println("ok one_stack")
 }
 
+// A stack as a client has the shortened one named `name`.
+fn marked(name: str) -> Tag {
+    return stack("stone", [("minecraft:custom_data", compound([(MARK, Tag.Str(String(name)))]))])
+}
+
+// A box with `inside`.
+fn boxed(inside: List<Tag>) -> Tag {
+    var slots = List<Tag>()
+    for i in 0..inside.len() { slots.push(compound([("slot", Tag.Int(i32.wrap(i))), ("item", inside[i].copy())])) }
+    return stack("shulker_box", [("minecraft:container", Tag.List(slots))])
+}
+
+fn limits() {
+    var known = Shortened()
+    known.keep(Whole { name: String("part"), bytes: [0u8; WHOLE_MOST / 8] })
+    known.keep(Whole { name: String("huge"), bytes: [0u8; WHOLE_MOST + 1] })
+    var eight = List<Tag>()
+    for _ in 0..8 { eight.push(marked("part")) }
+    var nine = eight.copy()
+    nine.push(marked("part"))
+    let pair = boxed([marked("part"), marked("part")])
+    let nested = boxed([boxed([pair.copy(), pair.copy()]), boxed([pair.copy(), pair.copy()]), marked("part")])
+    assert(not known.allows(boxed(nine), 1, 5) and not known.allows(nested, 1, 5), "a stack named nine times is read nine times")
+    assert(known.allows(boxed(eight), 1, 5), "a box of eight isn't read")
+    assert(not known.allows(marked("part"), 1, 5) and known.allows(marked("part"), 2, 5) and known.allows(marked("part"), 1, 6), "it isn't counted by connection and tick")
+    assert(known.allows(marked("huge"), 1, 7) and not known.allows(marked("huge"), 1, 7), "a larger stack is read more than once in a tick, or not at all")
+    assert(not known.allows(boxed([marked("huge"), marked("huge")]), 1, 8), "two of a larger stack are read")
+    assert(known.allows(stack("dirt", []), 1, 7), "an ordinary stack is refused")
+    println("ok limits")
+}
+
+// A small stack as `Fit` keeps it: as sent, without its count.
+fn as_kept(t: Tools, name: str, i: u32) -> Whole {
+    var bytes = wire(t, some(stack("stone", [("minecraft:custom_data", blob(100, i))])))
+    _ = bytes.remove(0)
+    return Whole { name: String(name), bytes: bytes }
+}
+
+fn stays_known(t: mut Tools) {
+    var known = Shortened()
+    known.keep(as_kept(t, "shown", 1))
+    known.keep(as_kept(t, "sent", 2))
+    known.keep(as_kept(t, "idle", 3))
+    // 320 MB of others, where 256 are kept.
+    for i in 0..40 {
+        known.keep(Whole { name: "other {i}", bytes: [0u8; 8000000] })
+        if i < 32 { known.keep(as_kept(t, "shown", 1)) }
+        assert(known.whole(marked("sent"), mut t.items, t.streams).1 != none, "a stack that's sent back isn't known after {i} others")
+    }
+    assert(known.whole(marked("shown"), mut t.items, t.streams).1 != none, "a stack that was shown again after each of 32 others isn't known after 40")
+    assert(known.whole(marked("idle"), mut t.items, t.streams) == (true, none), "a stack nobody has used is still known")
+    println("ok stays_known")
+}
+
 fn unreadable(t: mut Tools, fit: Fit) {
     var cells = List<Tag>()
     for _ in 0..60000 { cells.push(compound([])) }
@@ -235,6 +292,7 @@ fn others(t: mut Tools, fit: Fit) {
     }
     let worn = fit.fitted(w.into_bytes(), true) else panic("nothing's sent for what's worn")
     assert(worn.packets.len() == 1 and worn.packets[0].len() <= SURE)
+    assert(worn.whole.is_empty(), "stacks no client can send back are kept")
     var r = Reader.new(worn.packets[0].copy())
     assert(r.varint()! == ClientboundSetEquipment.id(State.Play) and r.varint()! == 77)
     for _ in 0..6 {
@@ -389,6 +447,8 @@ pub fn main() {
     ordinary(t, fit)
     container(mut t, fit)
     one_stack(mut t, fit)
+    limits()
+    stays_known(mut t)
     unreadable(mut t, fit)
     others(mut t, fit)
     block_data(fit)

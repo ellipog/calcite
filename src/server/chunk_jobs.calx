@@ -1273,6 +1273,10 @@ pub enum Done {
     /// The chunk isn't written while the server runs, `Ask.Hold`, so the rescue journal is to have
     /// nothing of it either (D3039).
     NeverSaved(ChunkPos)
+    /// The chunk's newest save has more data than the server reads. What's shown in its place isn't saved,
+    /// nor in the rescue journal, which keeps what it has of the chunk (D3039). Before what its read comes
+    /// to, so nothing of that is.
+    TooLarge(ChunkPos)
     /// The chunk, what the IO thread logged reading it and what it read, then what the workers
     /// logged making it, and what they made.
     Chunk(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Loaded)
@@ -2456,6 +2460,9 @@ pub enum Ask {
     /// bytes are kept, or one whose generation panicked, which is made again at the next start
     /// (CAL-1046).
     Hold(ChunkPos)
+    /// A chunk whose newest save has too much data to read: it stays as that is, and no other is taken while
+    /// the server runs (D3039).
+    Refuse(ChunkPos)
     /// With the rescue journal: from now on, a chunk saved at a game time is written only once the
     /// journal has said, `Durable`, that a batch after that time is on the disk, unless something
     /// asks for it first (CAL-1040).
@@ -2931,6 +2938,8 @@ pub struct IoState {
     sync_failed: bool = false
     // The chunks never written while the server runs, `Ask.Hold` (CAL-1046).
     kept: Set<i64> = Set<i64>()
+    // Those of them with too much data to read, `Ask.Refuse`, which aren't read again either (D3039).
+    too_large: Set<i64> = Set<i64>()
     // The changed pieces of starts waiting for a save of their chunk being encoded, in the order
     // they came, with the latest game time they're of (CAL-2554).
     late_waiting: Map<i64, (List<Shared<List<StartPatch>>>, u64)> = Map<i64, (List<Shared<List<StartPatch>>>, u64)>()
@@ -3043,6 +3052,7 @@ fn mutating_ask_key(ask: Ask) -> i64? {
         Ask.ParkBiomes(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.ParkLate(pos, _, _) => some(chunk_key(pos.x, pos.z)),
         Ask.Hold(pos) => some(chunk_key(pos.x, pos.z)),
+        Ask.Refuse(pos) => some(chunk_key(pos.x, pos.z)),
         Ask.Unstored(pos, _, _, _) => some(chunk_key(pos.x, pos.z)),
         _ => none,
     }
@@ -3961,6 +3971,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             }
         },
         Ask.Hold(pos) => s.hold(pos),
+        Ask.Refuse(pos) => s.refuse(pos),
     }
     s.answer_registry_probe()
     return true
@@ -4779,6 +4790,8 @@ impl IoState {
 
     // The newest save of the chunk at `pos` that isn't in its store yet, if there's one.
     fn pending_stored(mut self, pos: ChunkPos) -> ChunkRead? {
+        // Read once, it's known to be too large, and nothing's saved over it.
+        if not self.too_large.is_empty() and self.too_large.contains(chunk_key(pos.x, pos.z)) { return some(ChunkRead.Absent) }
         let (held, _) = self.unwritten_bytes(chunk_key(pos.x, pos.z)) else {
             let stored = self.unstored_read(pos) else return none
             return some(ChunkRead.Stored(stored))
@@ -4846,6 +4859,20 @@ impl IoState {
                 }
             }
         }
+    }
+
+    // Takes no more saves of the chunk at `pos` while the server runs, as its newest has too much data to
+    // read and what's shown in its place isn't it (D3039). That newest save may still wait to be written, for
+    // the rescue journal or for its turn, and be the only copy there is, so it goes on to its store.
+    fn refuse(mut self, pos: ChunkPos) {
+        let key = chunk_key(pos.x, pos.z)
+        self.too_large.insert(key)
+        self.kept.insert(key)
+        if self.unwritten(key) { return }
+        self.parking.remove(key)
+        _ = self.latest_park.remove(key)
+        _ = self.late_parks.remove(key)
+        self.gen.send(GenIn.Written([(key, HELD_GEN)], []))
     }
 
     // Never writes the chunk at `pos` again while the server runs, nor what's waiting to be
@@ -6379,7 +6406,7 @@ impl Task for ChunkWorker {
                 },
                 Work.Proto(pos, io, read, starts) => {
                     let made = states.take() ?? shared.value.light.copy() ?? LightStates.with_table(some(shared.value.table.copy()))
-                    let (told, returned) = proto_done(shared, pos, io, read, starts, made, load_cache, mut generate, mut decodes, mut to_io)
+                    let (told, returned) = proto_done(shared, pos, io, read, starts, made, load_cache, mut generate, mut decodes, mut to_io, mut done)
                     load_cache = returned
                     states = some(made)
                     if let d = told {
@@ -6405,7 +6432,7 @@ impl Task for ChunkWorker {
                     }
                     var lines = logged
                     var p = got
-                    if not p.started { lines.extend(too_large_kept(shared.value, pos, read, mut to_io)) }
+                    if not p.started { lines.extend(too_large_kept(shared.value, pos, read, mut to_io, mut done)) }
                     states = some(made)
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     if not p.started and not p.unavailable {
@@ -6437,7 +6464,7 @@ impl Task for ChunkWorker {
                             },
                         }
                         if let Saved.Nothing = saved {
-                            for e in too_large_kept(shared.value, pos, ChunkRead.Stored(stored.copy()), mut to_io) {
+                            for e in too_large_kept(shared.value, pos, ChunkRead.Stored(stored.copy()), mut to_io, mut done) {
                                 done.send(Done.Logged(e.copy()))
                                 self.waker.wake()
                             }
@@ -6490,7 +6517,7 @@ impl Task for ChunkWorker {
                         },
                     }
                     var lines = logged
-                    if let Loaded.Generate = loaded { lines.extend(too_large_kept(shared.value, pos, read, mut to_io)) }
+                    if let Loaded.Generate = loaded { lines.extend(too_large_kept(shared.value, pos, read, mut to_io, mut done)) }
                     states = some(made)
                     var handed = false
                     var ask_done_sent = false
@@ -6525,7 +6552,7 @@ impl Task for ChunkWorker {
                             done.send(Done.Proto(pos, io.copy(), read.copy(), List<Entry>(), p))
                         } else {
                             let light = states.copy() ?? LightStates.with_table(some(shared.value.table.copy()))
-                            let (told, returned) = proto_done(shared, pos, io, read, starts, light, load_cache, mut generate, mut decodes, mut to_io)
+                            let (told, returned) = proto_done(shared, pos, io, read, starts, light, load_cache, mut generate, mut decodes, mut to_io, mut done)
                             load_cache = returned
                             if let d = told { done.send(d) }
                         }
@@ -6573,7 +6600,7 @@ impl Task for ChunkWorker {
 
 // The chunk at `pos`, read as `read`, for its starts, made where `starts` and it has none saved, for the
 // server; none where the generator makes them and tells it. With the reader's cache back.
-fn proto_done(context: Shared<ChunkContext>, pos: ChunkPos, io: List<Entry>, read: ChunkRead, starts: bool, light: LightStates, cache: own LoadCache, generate: mut Sender<GenIn>?, decodes: mut Budget, to_io: mut Sender<Ask>) -> (Done?, LoadCache) {
+fn proto_done(context: Shared<ChunkContext>, pos: ChunkPos, io: List<Entry>, read: ChunkRead, starts: bool, light: LightStates, cache: own LoadCache, generate: mut Sender<GenIn>?, decodes: mut Budget, to_io: mut Sender<Ask>, done: mut Sender<Done>) -> (Done?, LoadCache) {
     var returned = LoadCache.new()
     let (got, logged) = match isolate_owned(ProtoJob { context: context.copy(), pos: pos, read: read.copy(), light: light.copy(), cache: cache }, proto_job) {
         ok((r, l, c)) => {
@@ -6584,7 +6611,7 @@ fn proto_done(context: Shared<ChunkContext>, pos: ChunkPos, io: List<Entry>, rea
     }
     var lines = logged
     var p = got
-    if not p.started { lines.extend(too_large_kept(context.value, pos, read, mut to_io)) }
+    if not p.started { lines.extend(too_large_kept(context.value, pos, read, mut to_io, mut done)) }
     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
     p.starts = proto_starts(mut generate, context.value, pos, p.starts.copy(), mut lines)
     // Its starts, where it's to have them and has none saved, the generator's.
@@ -7119,11 +7146,13 @@ fn past_limit(pos: ChunkPos, stored: Stored) -> bool {
 // What the chunk at `pos`, of which nothing could be used, logs where that's as it has more data in
 // it than the server reads (D3039). Vanilla would generate a chunk and save it over this one. Here
 // the IO thread is told never to write it while the server runs, as for one that panicked
-// (`quarantined`), so everything in it stays in the world's files.
-fn too_large_kept(context: ChunkContext, pos: ChunkPos, read: ChunkRead, to_io: mut Sender<Ask>) -> List<Entry> {
+// (`quarantined`), so everything in it stays in the world's files, or gets there where its save still waits
+// to be written.
+fn too_large_kept(context: ChunkContext, pos: ChunkPos, read: ChunkRead, to_io: mut Sender<Ask>, done: mut Sender<Done>) -> List<Entry> {
     let ChunkRead.Stored(stored) = read else return List<Entry>()
     if not past_limit(pos, stored) { return List<Entry>() }
-    to_io.send(Ask.Hold(pos))
+    to_io.send(Ask.Refuse(pos))
+    done.send(Done.TooLarge(pos))
     let world = if let r = context.io_report { r.level.copy() } else { String() }
     let line = StoreLine { event: StoreEvent.ChunkTooLarge(pos.x, pos.z), kind: String("region"), dimension: context.dimension.copy() ?? String("minecraft:overworld"), world: world }
     return [Entry.error(line.words(Locale.En)).calcite(Look.Store(line))]
@@ -14438,7 +14467,7 @@ impl ChunkJobs {
                 Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
-                Done.Wrote(_) | Done.DrainLogs(_) | Done.LetGo(_) | Done.NeverSaved(_) => {},
+                Done.Wrote(_) | Done.DrainLogs(_) | Done.LetGo(_) | Done.NeverSaved(_) | Done.TooLarge(_) => {},
                 Done.NotSaved(_) => {},
                 Done.SavePressure(_) | Done.Dropped(_, _) => {},
                 Done.Blended(_, _) => {},

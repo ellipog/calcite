@@ -65073,8 +65073,9 @@ impl Network {
         return ClickRead.Read(click)
     }
 
-    // A creative slot's stack, read as the packet's codec reads it.
-    fn creative_stack(mut self, c: ServerboundSetCreativeModeSlot) -> CreativeStack {
+    // A creative slot's stack, read as the packet's codec reads it. Without the slot `who` of the connection
+    // that sent it, only whether it reads: one shortened for the client stays as it's sent.
+    fn creative_stack(mut self, c: ServerboundSetCreativeModeSlot, who: usize? = none) -> CreativeStack {
         if not self.items_ready() {
             return CreativeStack.Unready
         }
@@ -65094,7 +65095,7 @@ impl Network {
                     // known any more is kept from the slot (D3039).
                     var whole: Tag? = none
                     if let s = sent {
-                        let (short, back) = self.shortened.whole(s, mut items, streams)
+                        let (short, back) = self.whole_stack(s, who, mut items, streams)
                         if short and back == none {
                             self.items = some(items)
                             self.streams = some(streams)
@@ -65141,6 +65142,20 @@ impl Network {
         return out
     }
 
+    // The stack `s` whole again where it was shortened for the client that sent it, the connection `who`, as
+    // `Shortened.whole` has it; as it is without one (D3039).
+    fn whole_stack(mut self, s: Tag, who: usize?, items: mut ItemCodecs, streams: Streams) -> (bool, Tag?) {
+        let slot = who else return (false, none)
+        if not self.shortened.allows(s, slot, i64(self.ticks)) { return (true, none) }
+        let (short, back) = self.shortened.whole(s, mut items, streams)
+        // A replay may come to it before the codec threads have shortened what the client was shown.
+        if not short or back != none or not self.link.replaying() or self.sending.away() == 0 { return (short, back) }
+        self.sending.settle()
+        self.keep_whole()
+        if not self.shortened.allows(s, slot, i64(self.ticks)) { return (true, none) }
+        return self.shortened.whole(s, mut items, streams)
+    }
+
     // `handleSetCreativeModeSlot`, its stack read first as the packet's codec reads it, which
     // stops the connection where it doesn't read: a player with infinite materials puts a stack
     // in a slot of their inventory menu, from 1 to 45, where it's no more than its item stacks
@@ -65158,7 +65173,7 @@ impl Network {
         }
         var stack: Tag? = none
         var kept = false
-        match self.creative_stack(c) {
+        match self.creative_stack(c, some(con.conn.slot())) {
             CreativeStack.Unready => return true,
             CreativeStack.Unread(why) => {
                 self.logs.push(Entry.warn("{player_name(con)} set a creative slot to a stack {why}"))
@@ -178626,6 +178641,7 @@ impl Network {
                 // generator never drains, so its level takes it here (CAL-1321).
                 Done.Drained => self.level_drained(dim),
                 Done.NeverSaved(pos) => self.levels[dim].never_saved(pos),
+                Done.TooLarge(pos) => self.levels[dim].shown_instead(pos),
                 Done.LetGo(chunks) => { if not self.link.recording() { self.levels[dim].save_again(chunks) } },
                 Done.Wrote(lines) => self.writes_logged(lines),
                 Done.DrainLogs(lines) => {
@@ -179361,7 +179377,7 @@ impl Network {
     }
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
-    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false, replay_check: bool = true) {
+    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false, replay_check: bool = true, part: bool = false) {
         self.drain_fast_send(mut con)
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
@@ -179548,10 +179564,11 @@ impl Network {
         // the client's own IDs: every packet but a plugin's own, and what a replay doesn't send,
         // the rig's tick ends and syncs and what's `unreplayed`. A packet already `translated`
         // is a chunk no interception was on for. With none, one test (CAL-2072).
-        if con.outbound == State.Play and not translated and shown.len() >= MAX_PREFRAMED and mapped_stacks(con.hooks, self.net_hooks) {
-            // Its stacks get the client's IDs here, so what it can't be sent is seen to first (D3039).
+        if con.outbound == State.Play and not translated and not part and shown.len() >= MAX_PREFRAMED and mapped_stacks(con.hooks, self.net_hooks) {
+            // Its stacks get the client's IDs here, so what it can't be sent is seen to first (D3039). A part
+            // of it that doesn't fit either fails as any other packet does.
             if let parts = self.fitted_here(con, shown) {
-                for p in parts { self.send_bytes_as(mut con, p.copy(), false, hud: hud, virtual_view: virtual_view, replay_check: replay_check) }
+                for p in parts { self.send_bytes_as(mut con, p.copy(), false, hud: hud, virtual_view: virtual_view, replay_check: replay_check, part: true) }
                 return
             }
         }
@@ -181056,11 +181073,16 @@ impl Network {
         return some(parts.packets)
     }
 
+    // Keeps the stacks the codec threads shortened, for a creative client that sends one back (D3039).
+    fn keep_whole(mut self) {
+        while let w = self.sending.whole.pop() { self.shortened.keep(w) }
+    }
+
     // Gives the level the chunk packets kept for players that an encoder compressed, to send the
     // others as they are; and what chunks' packets encoded send as another but to a player near
     // it (D2490).
     fn keep_compressed(mut self) {
-        while let w = self.sending.whole.pop() { self.shortened.keep(w) }
+        self.keep_whole()
         if self.sending.has_reveals() {
             let xr = unsafe { Instant.now() }
             self.keep_reveals()

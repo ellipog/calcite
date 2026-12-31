@@ -82,12 +82,16 @@ impl Fit {
     /// client's quota. `false` for one this can't walk.
     pub fn unreadable(self, packet: List<u8>) -> bool {
         if packet.len() < UNREADABLE_FROM { return false }
-        var r = Reader.new(packet.copy())
-        let id = match r.varint() {
+        // Its ID first, as most packets this long, such as chunks, have no stacks.
+        var head = Reader.new(packet[..5].copy())
+        let id = match head.varint() {
             ok(n) => n,
             err(_) => return false,
         }
         if not has_stacks(id) { return false }
+        let start = head.position()
+        var r = Reader.new(packet.copy())
+        r.rewind(start)
         var walk = Walk { most: LATE_BYTES * 8 }
         return match self.stacks(mut walk, id, mut r) {
             ok(_) => walk.cut,
@@ -131,7 +135,7 @@ impl Fit {
                 ok(p) => p,
                 err(_) => return none,
             }
-            if parts.all(|p| p.len() <= SURE) { return some(Fitted { packets: parts, whole: walk.whole }) }
+            if parts.all(|p| p.len() <= SURE) { return some(Fitted { packets: parts, whole: if comes_back(id) { walk.whole } else { List<Whole>() } }) }
         }
         // An entity's data with too much besides its stacks, such as text: it keeps what it had.
         return if id == ClientboundSetEntityData.id(State.Play) { some(Fitted { packets: [] }) } else { none }
@@ -457,37 +461,105 @@ impl Fit {
     }
 }
 
-/// The whole stacks of those shortened, by name, the latest used last, till they take more than
-/// `KEPT_BYTES`.
+/// The whole stacks of those shortened, by name. Past `KEPT_BYTES` the one that's longest neither shown
+/// nor sent back goes.
 pub struct Shortened {
-    by_name: Map<String, List<u8>> = Map<String, List<u8>>()
-    order: Deque<String> = Deque<String>()
+    by_name: Map<String, Known> = Map<String, Known>()
+    // Each use, the latest last. Only a name's last one counts.
+    order: Deque<(String, u64)> = Deque<(String, u64)>()
+    uses: u64 = 0
     bytes: usize = 0
+    // How many bytes of whole stacks each connection had read in the tick `tick`.
+    tick: i64 = 0
+    spent: Map<usize, usize> = Map<usize, usize>()
+}
+
+struct Known {
+    bytes: List<u8>
+    used: u64
 }
 
 const KEPT_BYTES: usize = 268435456
+/// The most bytes of whole stacks that what a client sends in a tick is made of. One stack by itself may
+/// have more, as one that large was shown to it.
+pub const WHOLE_MOST: usize = 16777216
 
 impl Shortened {
     pub fn keep(mut self, w: own Whole) {
-        if self.by_name.contains(w.name) { return }
+        if self.by_name.contains(w.name) {
+            self.touch(w.name)
+            return
+        }
         self.bytes += w.bytes.len()
-        self.order.push_last(w.name.copy())
-        self.by_name.insert(w.name, w.bytes)
-        while self.bytes > KEPT_BYTES and self.order.len() > 1 {
-            let oldest = self.order.pop_first() else break
-            if let gone = self.by_name.remove(oldest) { self.bytes -= gone.len() }
+        self.by_name.insert(w.name.copy(), Known { bytes: w.bytes, used: 0 })
+        self.touch(w.name)
+        while self.bytes > KEPT_BYTES and self.by_name.len() > 1 {
+            let (oldest, used) = self.order.pop_first() else break
+            if self.used(oldest) != some(used) { continue }
+            if let gone = self.by_name.remove(oldest) { self.bytes -= gone.bytes.len() }
+        }
+    }
+
+    fn used(self, name: String) -> u64? {
+        let k = self.by_name.find(name) else return none
+        return some(k.used)
+    }
+
+    // The stack `name` is the latest used.
+    fn touch(mut self, name: String) {
+        self.uses += 1
+        if let k = mut self.by_name.find(name) { k.used = self.uses }
+        self.order.push_last((name.copy(), self.uses))
+        if self.order.len() < self.by_name.len() * 2 + 64 { return }
+        var order = Deque<(String, u64)>()
+        while let (its, used) = self.order.pop_first() {
+            if self.used(its) == some(used) { order.push_last((its, used)) }
+        }
+        self.order = order
+    }
+
+    /// Whether what the connection `who` sent, `stack`, may be made whole in the tick `tick`: a few bytes can
+    /// name a large stack many times, and each is read anew on the tick thread.
+    pub fn allows(mut self, stack: Tag, who: usize, tick: i64) -> bool {
+        var (bytes, marks) = (0usize, 0usize)
+        self.count(stack, 0, mut bytes, mut marks)
+        if marks == 0 { return true }
+        if tick != self.tick {
+            self.tick = tick
+            self.spent.clear()
+        }
+        let before = self.spent.get(who) ?? 0
+        if before + bytes > WHOLE_MOST and (before > 0 or marks > 1) { return false }
+        self.spent.insert(who, before + bytes)
+        return true
+    }
+
+    // Adds how many stacks of `tag` are to be made whole, one that comes twice twice, and their bytes.
+    fn count(self, tag: Tag, depth: i32, bytes: mut usize, marks: mut usize) {
+        if depth >= DEEPEST { return }
+        match tag {
+            Tag.List(l) => { for t in l { self.count(t, depth + 1, mut bytes, mut marks) } },
+            Tag.Compound(m) => {
+                if let name = marked(m) {
+                    marks += 1
+                    if let k = self.by_name.find(name) { bytes += k.bytes.len() }
+                    return
+                }
+                for (_, v) in m { self.count(v, depth + 1, mut bytes, mut marks) }
+            },
+            _ => {},
         }
     }
 
     /// The stack `stack`, which a client sent, with itself and each stack in it whole again that was
     /// shortened for it: whether any was, and the stack, none where one isn't known any more, so what the
     /// client sent isn't the stack it stands for.
-    pub fn whole(self, stack: Tag, items: mut ItemCodecs, streams: Streams) -> (bool, Tag?) {
+    pub fn whole(mut self, stack: Tag, items: mut ItemCodecs, streams: Streams) -> (bool, Tag?) {
         if not has_mark(stack, 0) { return (false, none) }
         return (true, self.restored(stack, mut items, streams, 0))
     }
 
-    fn restored(self, tag: Tag, items: mut ItemCodecs, streams: Streams, depth: i32) -> Tag? {
+    fn restored(mut self, tag: Tag, items: mut ItemCodecs, streams: Streams, depth: i32) -> Tag? {
         if depth >= DEEPEST { return none }
         match tag {
             Tag.List(l) => {
@@ -500,12 +572,13 @@ impl Shortened {
             },
             Tag.Compound(m) => {
                 if let name = marked(m) {
-                    let bytes = self.by_name.find(name) else return none
+                    if self.by_name.contains(name) { self.touch(name) }
+                    let known = self.by_name.find(name) else return none
                     var w = Writer.new()
                     var count = 1
                     if let n = m.find("count") { count = n.number_int() ?? 1 }
                     w.varint(count)
-                    w.raw(bytes)
+                    w.raw(known.bytes)
                     var r = Reader.new(w.into_bytes())
                     r.unbounded = true
                     return match items.read_trusted(mut r, streams) {
@@ -546,6 +619,12 @@ fn has_mark(t: Tag, depth: i32) -> bool {
         },
         _ => false,
     }
+}
+
+// Whether a creative client can send the stacks of the packet `id` back: those in its own menus.
+fn comes_back(id: i32) -> bool {
+    let play = State.Play
+    return id == ClientboundContainerSetContent.id(play) or id == ClientboundContainerSetSlot.id(play) or id == ClientboundSetPlayerInventory.id(play) or id == ClientboundSetCursorItem.id(play)
 }
 
 fn has_stacks(id: i32) -> bool {
