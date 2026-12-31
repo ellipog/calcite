@@ -9,6 +9,8 @@ Calcite doesn't load Fabric mods. It isn't written in Java, so there's no class 
 
 This page is for people who know Fabric API and want to find the same thing here. The Fabric names are those of Fabric API for Minecraft 26.4.1. Build [your first plugin](first-plugin.md) before you start. Check the mod's license too: a port is based on the mod's code.
 
+The [Fabric scanner](https://github.com/ellipog/calcite/pull/2556) lists the Fabric API calls a mod uses and their Calcite counterparts.
+
 ## Pick the kind of plugin
 
 | The mod | Port it as |
@@ -96,7 +98,7 @@ A Fabric callback that returns `false` or `InteractionResult.FAIL` becomes a han
 | --- | --- |
 | `Registry.register` for blocks, items, entity types and fluids | [`@block`, `@item`, `@entity` and `@fluid`](registries.md#example), or `registry_register` for the other keys and registries |
 | Overriding methods of `Block`, `Item` or `Entity` | A `template` or `base` for vanilla behavior, and [callbacks](registries.md#callbacks) for your own |
-| `FlammableBlockRegistry` | The `ignite` and `burn` keys of the block (Only for your own blocks) |
+| `FlammableBlockRegistry` | The `ignite` and `burn` keys apply only to blocks your plugin defines |
 | Recipes, tags, advancements and loot tables in `data/` | The same files in the [plugin's `data/`](registries.md#in-a-data-pack) |
 | Recipes added in code | [`recipe_register`](registries.md#recipes) |
 | Changing vanilla recipes | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |

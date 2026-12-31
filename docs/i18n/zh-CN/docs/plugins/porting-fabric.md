@@ -9,6 +9,8 @@ Calcite 无法加载 Fabric 模组。Calcite 并非用 Java 编写，因此没�
 
 如果你熟悉 Fabric API，想在 Calcite 中找到对应的功能，可以参考本页。这里的 Fabric 名称取自 Minecraft 26.4.1 对应的 Fabric API。动手前，先构建[你的第一个插件](first-plugin.md)。移植时会用到原模组的代码，所以也要查看模组的许可证。
 
+[Fabric 扫描工具](https://github.com/ellipog/calcite/pull/2556) 会列出模组使用的 Fabric API 调用及其在 Calcite 中对应的功能。
+
 ## 选择插件类型 {#pick-the-kind-of-plugin}
 
 | 模组的功能 | 插件类型 |
@@ -79,7 +81,7 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`、`UseItemCallback`、`UseEntityCallback` | `"player_interact_block"`、`"player_use_item"`、`"player_interact_entity"` |
 | `AttackBlockCallback`、`AttackEntityCallback` | `"player_attack_block"`、`"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE` | 要阻止破坏方块，请取消 X。这需要 `protect_mining`。使用 `"block_break"` 修改掉落物和经验值。 |
+| `PlayerBlockBreakEvents.BEFORE` | 要阻止破坏方块，请取消 `"player_break_check"`。这需要 `protect_mining`。使用 `"block_break"` 修改掉落物和经验值。 |
 | `PlayerBlockBreakEvents.AFTER` | `"block_break"`，其中 `AFTER` 对应 `Observe` 处理函数。如果需要等方块消失后再处理，请用 `"block_break_committed"`，需要 `action_audit` 能力。 |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`，还可以更改伤害值 |
 | `ServerLivingEntityEvents.AFTER_DEATH` | 生物用 `"entity_death"`，玩家用 `"player_death"` |

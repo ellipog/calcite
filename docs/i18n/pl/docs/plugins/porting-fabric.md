@@ -9,6 +9,8 @@ Calcite nie ładuje modów z platformy Fabric. Ponieważ Calcite nie powstał w 
 
 Jeśli znasz Fabric API, na tej stronie znajdziesz odpowiedniki jego funkcji w Calcite. Nazwy po stronie Fabric pochodzą z Fabric API dla Minecrafta 26.4.1. Zanim zaczniesz, zbuduj [swoją pierwszą wtyczkę](first-plugin.md). Sprawdź też licencję moda, bo przy przenoszeniu korzystasz z jego kodu.
 
+[Skaner Fabric](https://github.com/ellipog/calcite/pull/2556) wyświetla wywołania Fabric API używane przez mod i ich odpowiedniki w Calcite.
+
 ## Wybór rodzaju wtyczki {#pick-the-kind-of-plugin}
 
 | Co robi mod | Jaką wtyczkę wybrać |
