@@ -1,0 +1,172 @@
+module jrt.minecraft_bodies
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENVIRONMENT_ATTRIBUTE, ENVIRONMENT_ATTRIBUTES, MINECRAFT_REMOVAL_REASON}
+import jrt.entities.{is_so, uuid_of}
+import jrt.entity_host.{strike}
+import jrt.entity_values.{set_saved_float}
+import jrt.enums_bukkit.{constant_name, find_constant}
+import jrt.minecraft_handles.{craft_of, own_state}
+import jrt.minecraft_levels.{world_of_level}
+import jrt.minecraft_living.{set_number}
+import jrt.minecraft_places.{vec_of}
+import jrt.minecraft_tags.{tag_id}
+import jrt.mob_deeds.{ranged_attack}
+import jrt.object.{box_bool}
+import jrt.removals.{removal_reason}
+import jrt.traits.{set_state, state_decimal, state_int, state_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of as world_id}
+import std.nbt.{Tag}
+
+// What a plugin that moves and steers mobs by itself asks of their bodies by Minecraft's names: how deep they stand in
+// water, how light it is where they are, how far their heads turn, and that they hit or shoot somebody.
+
+// Why it's gone.
+
+/// Null for one that's still there. The names are Paper's too.
+//@ net/minecraft/world/entity/Entity.getRemovalReason()Lnet/minecraft/world/entity/Entity$RemovalReason;
+pub fn why_gone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try own_state(vm, this)) != NULL { return NULL }
+    let craft = try craft_of(mut vm, this)
+    let reason = try removal_reason(mut vm, craft)
+    if reason == NULL { return NULL }
+    let name = try constant_name(vm, reason)
+    return find_constant(mut vm, MINECRAFT_REMOVAL_REASON, name)
+}
+
+/// Whether it's kept with its chunk: only one that goes because its chunk does.
+//@ net/minecraft/world/entity/Entity$RemovalReason.shouldSave()Z
+pub fn is_kept(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try constant_name(vm, this)) == "UNLOADED_TO_CHUNK"
+}
+
+// Where it stands.
+
+/// How deep it is in what a tag of fluids has, which is water or lava.
+//@ net/minecraft/world/entity/Entity.getFluidHeight(Lnet/minecraft/tags/TagKey;)D
+pub fn depth_in(vm: mut Vm, this: Ref, tag: Ref) -> f64 ! Thrown {
+    let id = try tag_id(vm, tag)
+    let craft = try craft_of(mut vm, this)
+    let List(depths) = (try state_of(mut vm, craft, "depths")) ?? Tag.End else return 0.0
+    let at: usize = match id {
+        "minecraft:water" => 0,
+        "minecraft:lava" => 1,
+        _ => return 0.0,
+    }
+    return if at < depths.len() { depths[at].as_float() ?? 0.0 } else { 0.0 }
+}
+
+/// How deep a fluid has to be for it to swim rather than walk.
+//@ net/minecraft/world/entity/Entity.getFluidJumpThreshold()D
+pub fn swims_from(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return ((try state_of(mut vm, craft, "swims_from")) ?? Tag.End).as_float() ?? 0.4
+}
+
+/// How light it is at its eyes, from 0 to 1.
+//@ net/minecraft/world/entity/Entity.getLightLevelDependentMagicValue()F
+pub fn eye_light(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try state_decimal(mut vm, "eye_light", craft)
+}
+
+//@ net/minecraft/world/entity/Entity.isInPowderSnow:Z
+pub fn is_in_snow(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try is_so(mut vm, "snow", craft)
+}
+
+/// In the tick before.
+//@ net/minecraft/world/entity/Entity.wasInPowderSnow:Z
+pub fn was_in_snow(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return (try state_int(mut vm, craft, "was_in_snow", 0)) != 0
+}
+
+//@ net/minecraft/world/entity/Entity.fallDistance=:D
+pub fn set_fall_distance(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_saved_float(mut vm, "fall_distance d", craft, f32.nearest(to))
+}
+
+// How it moves.
+
+/// How far its head turns from its body, in degrees.
+//@ net/minecraft/world/entity/Mob.getMaxHeadYRot()I
+pub fn head_turn(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try state_int(mut vm, craft, "head_turn", 75)
+}
+
+/// How far its paths are looked for at least.
+//@ net/minecraft/world/entity/ai/navigation/PathNavigation.setRequiredPathLength(F)V
+pub fn set_path_reach(vm: mut Vm, this: Ref, far: f32) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    try set_state(mut vm, craft, "path_reach", Tag.Float(far))
+}
+
+fn wrapped(degrees: f32) -> f32 {
+    let rest = degrees % 360.0f32
+    return if rest >= 180.0f32 { rest - 360.0f32 } else if rest < -180.0f32 { rest + 360.0f32 } else { rest }
+}
+
+/// The angle `from` turned toward `to` the short way, by `most` degrees at most.
+//@ net/minecraft/world/entity/ai/control/MoveControl.rotlerp(FFF)F
+pub fn turned(_this: Ref, from: f32, to: f32, most: f32) -> f32 {
+    let way = wrapped(to - from)
+    let now = from + (if way > most { most } else if way < -most { -most } else { way })
+    return if now < 0.0f32 { now + 360.0f32 } else if now > 360.0f32 { now - 360.0f32 } else { now }
+}
+
+// What it does to others.
+
+/// It hits in its next turn, as the server has mobs do, so this says whether it's going to and not what comes of it.
+//@ net/minecraft/world/entity/Mob.doHurtTarget(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;)Z
+pub fn hits(vm: mut Vm, this: Ref, _level: Ref, target: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let other = try craft_of(mut vm, target)
+    let (who, whom) = (try uuid_of(vm, craft), try uuid_of(vm, other))
+    return strike(mut vm.host, who, whom, false)
+}
+
+//@ net/minecraft/world/entity/monster/RangedAttackMob.performRangedAttack(Lnet/minecraft/world/entity/LivingEntity;F)V
+pub fn shoots(vm: mut Vm, this: Ref, target: Ref, power: f32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let other = try craft_of(mut vm, target)
+    try ranged_attack(mut vm, craft, other, power)
+}
+
+/// The place of a creeper's way among the values its clients are told of: 1 as it swells, and -1 as it doesn't.
+const SWELL_WAY: i32 = 16
+
+//@ net/minecraft/world/entity/monster/Creeper.setSwellDir(I)V
+pub fn set_swelling(vm: mut Vm, this: Ref, way: i32) ! Thrown {
+    try set_number(mut vm, this, SWELL_WAY, way)
+}
+
+// What a place is like. refs of a level's: Bukkit's world.
+
+/// Whether the sun burns monsters there now.
+//@ net/minecraft/world/attribute/EnvironmentAttributes.MONSTERS_BURN:Lnet/minecraft/world/attribute/EnvironmentAttribute;
+pub fn monsters_burn(vm: mut Vm) -> Ref {
+    return vm.single(ENVIRONMENT_ATTRIBUTE)
+}
+
+//@ net/minecraft/world/level/Level.environmentAttributes()Lnet/minecraft/world/attribute/EnvironmentAttributeSystem;
+pub fn attributes_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try world_of_level(vm, this)
+    let made = vm.new_object(ENVIRONMENT_ATTRIBUTES)
+    vm.put_r(made, 0, world)
+    return made
+}
+
+/// The server has it for a whole world, which is so wherever no data pack gives a biome its own.
+//@ net/minecraft/world/attribute/EnvironmentAttributeSystem.getValue(Lnet/minecraft/world/attribute/EnvironmentAttribute;Lnet/minecraft/world/phys/Vec3;)Ljava/lang/Object;
+pub fn value_at(vm: mut Vm, this: Ref, which: Ref, at: Ref) -> Ref ! Thrown {
+    try vm.not_null(which)
+    let world = try world_id(vm, try vm.get_r(this, 0))
+    _ = try vec_of(vm, at)
+    let burns = vm.host.world_says(world, "time", "burns").as_int() == some(1)
+    return box_bool(mut vm, burns)
+}

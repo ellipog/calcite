@@ -2,12 +2,13 @@ module jrt.minecraft_recipe_table
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{HASH_MAP, MINECRAFT_RECIPE_BOOK, MINECRAFT_RECIPE_HOLDER, MINECRAFT_RECIPE_MANAGER, MINECRAFT_RECIPE_MAP, MINECRAFT_SELECTABLE}
+import jrt.enums_bukkit.{whole_key}
 import jrt.game.{log_thrown}
-import jrt.lists.{add as add_item}
 import jrt.minecraft_ids.{id_in}
 import jrt.minecraft_recipes.{kind_of, recipe_tag, recipe_type}
 import jrt.minecraft_registries.{key_in}
 import jrt.object.{new_table}
+import jrt.recipes.{recipe_ref}
 import jrt.stack.{text_in}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -17,6 +18,8 @@ import std.nbt.{Tag}
 
 /// The recipe's place in a holder, after its key. One of the server's own has none.
 pub const HELD: usize = 1
+// Whether a map is the server's own table, so that what's done to it is done to the server's.
+const LIVE: usize = 0
 // Its type's, once somebody has asked for it.
 const TYPE: usize = 2
 
@@ -78,9 +81,32 @@ pub fn table(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let kept = vm.new_list(all.copy())
     vm.put_r(this, 0, kept)
     let made = vm.new_object(MINECRAFT_RECIPE_MAP)
+    vm.put_i(made, LIVE, 1)
     let list = vm.new_list(all)
     vm.put_r(made, 0, list)
     return made
+}
+
+/// Gives the server a recipe of the plugin's, in the place of one by its ID if `is_there`. Whether it took it: one that
+/// it can't use is said in the log and left out.
+fn give(vm: mut Vm, name: String, recipe: Ref, is_there: bool) -> bool {
+    let tag = match recipe_tag(mut vm, recipe) {
+        ok(t) => t,
+        err(e) => {
+            log_thrown(mut vm, "ERROR", "Can't add the recipe {name}", e)
+            return false
+        },
+    }
+    if is_there { _ = vm.host.bags.remove_recipe(name) }
+    let why = vm.host.bags.add_recipe(name.copy(), tag) else return true
+    let said = if why == "there" { String("there's one with its ID") } else { why }
+    vm.host.log("ERROR", "Can't add the recipe {name}: {said}")
+    return false
+}
+
+// Whether the server has a recipe by the ID now.
+fn has_recipe(vm: Vm, name: String) -> bool {
+    return vm.host.bags.recipe_names().any(|n| n == name)
 }
 
 /// Puts another table in its place. A recipe that isn't in it goes, and one that's new to the server, or that the
@@ -105,21 +131,11 @@ pub fn set_table(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
         if not stays.contains(name) { _ = vm.host.bags.remove_recipe(name) }
     }
     for (name, recipe) in comes {
-        let tag = match recipe_tag(mut vm, recipe) {
-            ok(t) => t,
-            err(e) => {
-                log_thrown(mut vm, "ERROR", "Can't add the recipe {name}", e)
-                continue
-            },
-        }
-        if there.contains(name) { _ = vm.host.bags.remove_recipe(name) }
-        if let why = vm.host.bags.add_recipe(name.copy(), tag) {
-            let said = if why == "there" { String("there's one with its ID") } else { why }
-            vm.host.log("ERROR", "Can't add the recipe {name}: {said}")
-        }
+        _ = give(mut vm, name, recipe, there.contains(name))
     }
     let kept = vm.new_list(wanted)
     vm.put_r(this, 0, kept)
+    vm.put_i(to, LIVE, 1)
 }
 
 /// The holders a plugin put in, in the table's order.
@@ -140,17 +156,69 @@ pub fn empty_map(vm: mut Vm) -> Ref {
     return vm.new_object(MINECRAFT_RECIPE_MAP)
 }
 
-/// One with the ID of another takes its place, which the server's table does too.
+/// One with the ID of another takes its place, which the server's table does too. The server has what's put in its own
+/// table at once.
 //@ net/minecraft/world/item/crafting/RecipeMap.addRecipe(Lnet/minecraft/world/item/crafting/RecipeHolder;)V
 pub fn add_to_map(vm: mut Vm, this: Ref, holder: Ref) ! Thrown {
     try vm.not_null(holder)
-    let list = try vm.get_r(this, 0)
-    if list == NULL {
-        let made = vm.new_list([holder])
-        vm.put_r(this, 0, made)
-        return
+    try put_in(mut vm, this, holder)
+    if vm.peek_i(this, LIVE) == 0 { return }
+    let (name, recipe) = try named_recipe(vm, holder)
+    if recipe == NULL { return }
+    let is_there = has_recipe(vm, name)
+    if give(mut vm, name, recipe, is_there) {
+        let whole = vm.single(MINECRAFT_RECIPE_MANAGER)
+        try put_in(mut vm, whole, holder)
     }
-    _ = try add_item(mut vm, list, holder)
+}
+
+// The map's or the manager's holders without the one of an ID, and whether there was one.
+fn without(vm: Vm, map: Ref, name: String) -> (List<Ref>, bool) ! Thrown {
+    let had = try held(vm, map)
+    var left: List<Ref> = []
+    for one in had {
+        if (try name_in(vm, one)) != name { left.push(one) }
+    }
+    let was_in = left.len() < had.len()
+    return (left, was_in)
+}
+
+fn put_in(vm: mut Vm, map: Ref, holder: Ref) ! Thrown {
+    let name = try name_in(vm, holder)
+    var (all, _) = try without(vm, map, name)
+    all.push(holder)
+    let list = vm.new_list(all)
+    vm.put_r(map, 0, list)
+}
+
+/// Paper's own way to take one out. Whether there was one.
+//@ net/minecraft/world/item/crafting/RecipeMap.removeRecipe(Lnet/minecraft/resources/ResourceKey;)Z
+pub fn remove_from_map(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let name = try id_in(vm, try vm.get_r(key, 1))
+    let (left, was_in) = try without(vm, this, name)
+    if was_in {
+        let list = vm.new_list(left)
+        vm.put_r(this, 0, list)
+    }
+    // The server can have got one since the plugin asked for its table.
+    return if vm.peek_i(this, LIVE) == 0 { was_in } else { vm.host.bags.remove_recipe(name) }
+}
+
+/// Bukkit's form of it, which Paper gives. Null for a kind Bukkit doesn't have.
+//@ net/minecraft/world/item/crafting/RecipeHolder.toBukkitRecipe()Lorg/bukkit/inventory/Recipe;
+pub fn holder_to_bukkit(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (name, recipe) = try named_recipe(vm, this)
+    let tag = if recipe == NULL { vm.host.bags.recipe(name) ?? Tag.End } else { try recipe_tag(mut vm, recipe) }
+    return try recipe_ref(mut vm, name, tag)
+}
+
+/// The same for a recipe by itself, with the key it's to have.
+//@ net/minecraft/world/item/crafting/Recipe.toBukkitRecipe(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/inventory/Recipe;
+pub fn to_bukkit(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(key)
+    let tag = try recipe_tag(mut vm, this)
+    let name = try whole_key(vm, key)
+    return try recipe_ref(mut vm, name, tag)
 }
 
 /// The recipes by their type. This says how the table is now: what's changed of it isn't changed in the table.
