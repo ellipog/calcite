@@ -338,7 +338,7 @@ Zgłasza obsługę wybranych etapów przez kompletny generator. Podstawowa wersj
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.181 | global, tylko w fazie wczytywania | `providers` | `worldgen` | odporne na zmiany wersji |
+| 613 | 1.182 | global, tylko w fazie wczytywania | `providers` | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
@@ -358,7 +358,7 @@ Blok generowanego chunka, z uwzględnieniem sekcji i bloków zapisanych w tym wy
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 614 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -376,7 +376,7 @@ Ustawia blok w dekorowanym chunku lub w jednym z ośmiu sąsiednich, tylko w `fe
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 615 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -396,7 +396,7 @@ Cała sekcja, odczytana tak, jak `worldgen_block_get` czyta bloki. W `features` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 616 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 616 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -416,7 +416,7 @@ Planuje tick bloku lub płynu, który wykona się po wczytaniu chunka w świecie
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 617 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -436,7 +436,7 @@ Umieszcza rozmieszczony element terenu albo, jeśli nie ma takiego o tym identyf
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 618 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 618 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -456,7 +456,7 @@ Umieszcza szablon struktury, tylko w `features`, po zakończeniu wywołania i w 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 619 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 619 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -480,7 +480,7 @@ Wykonuje części pracy podstawowej wersji gry na wyniku wywołania. `structures
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 620 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -498,7 +498,7 @@ Zleca rozpoczęcie struktury w chunku, tylko w `structure_starts`. Podstawowa we
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 621 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -517,7 +517,7 @@ Biom, który standardowy generator wymiaru ma w miejscu bloku, w dowolnym punkci
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 622 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -535,7 +535,7 @@ Klimat, który standardowy generator wymiaru ma w miejscu bloku, w dowolnym punk
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 623 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -553,7 +553,7 @@ Wysokość podstawowego terenu gry w kolumnie, w dowolnym punkcie świata, przed
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 624 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -573,7 +573,7 @@ Bloki podstawowego terenu gry w kolumnie, w dowolnym punkcie świata, przed regu
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 625 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -592,7 +592,7 @@ Poziom morza w standardowym generatorze wymiaru.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 626 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -606,7 +606,7 @@ Zachowuje dane tej wtyczki z generowanym chunkiem. Późniejsze etapy odczytują
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 627 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 627 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -625,7 +625,7 @@ Odczytuje dane, które wcześniejszy etap lub to wywołanie zachowały z chunkie
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 628 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 628 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -645,7 +645,7 @@ Bajty, które dowolny wątek roboczy generatora zachował funkcją `worldgen_cac
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 629 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 629 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -663,7 +663,7 @@ Udostępnia bajty wszystkim wątkom roboczym generatora dla tego zgłoszenia i �
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.181 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+| 630 | 1.182 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
