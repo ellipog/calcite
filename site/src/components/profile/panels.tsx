@@ -495,6 +495,9 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 	const shown = kind === 'functions' ? fns.length : rows.length;
 	const of = kind === 'functions' ? profile.functions.length : source.length;
 	const topShare = Math.max(0.001, ...(kind === 'functions' ? fns : rows).map((r) => (r.total_ns / total) * 100));
+	const p95 = (kind === 'functions' ? profile.functions : source).some((r) => r.p95_ns !== undefined);
+	const p95Col = p95 ? [{ label: <><span className="normal-case">{microSymbol}</span> <span className="normal-case">p95</span></>, num: true }] : [];
+	const p95Cell = (ns: number | undefined) => p95 ? [ns === undefined ? '–' : fixed(ns / 1e3, 1)] : [];
 
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-5">
@@ -538,7 +541,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 					<Empty>{profile.functions.length === 0 ? ui.noFunctions : ui.noMatchFn}</Empty>
 				) : (
 					<DataTable
-						cols={[{ label: ui.fn }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.perCall}</>, num: true }, { label: ui.slow, num: true }, { label: ui.calls, num: true }]}
+						cols={[{ label: ui.fn }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.perCall}</>, num: true }, ...p95Col, { label: ui.slow, num: true }, { label: ui.calls, num: true }]}
 						rows={fns.map((f) => {
 							const share = (f.total_ns / total) * 100;
 							return {
@@ -552,6 +555,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 										{fixed(f.total_ns / 1e6 / ticks, 3)}
 									</b>,
 									fixed(f.calls > 0 ? f.total_ns / 1e3 / f.calls : 0, 1),
+									...p95Cell(f.p95_ns),
 									`${fixed(f.max_ns / 1e6, 2)} ${milli}`,
 									fixed(f.calls),
 								],
@@ -563,7 +567,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 				<Empty>{source.length === 0 ? kind === 'be' ? ui.noBlocks : ui.noEntities : ui.noMatch}</Empty>
 			) : (
 				<DataTable
-					cols={[{ label: ui.type }, { label: ui.dimension }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: ui.count, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.each}</>, num: true }, { label: ui.slow, num: true }]}
+					cols={[{ label: ui.type }, { label: ui.dimension }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: ui.count, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.each}</>, num: true }, ...p95Col, { label: ui.slow, num: true }]}
 					rows={rows.map((e) => {
 						const share = (e.total_ns / total) * 100;
 						return {
@@ -579,6 +583,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 								</b>,
 								fixed(e.count),
 								fixed(e.calls > 0 ? e.total_ns / 1e3 / e.calls : 0, 1),
+								...p95Cell(e.p95_ns),
 								e.max_ns > 0 ? `${fixed(e.max_ns / 1e6, 2)} ${milli}` : '–',
 							],
 						};
