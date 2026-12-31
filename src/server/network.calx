@@ -11750,12 +11750,20 @@ struct ClickParts {
 // 1.20.6 came since, which say where they are right before each use of an item by itself: 1 for
 // that move, 2 for its tick's end behind it, which a translator adds, else 0. `held`
 // is what the hand of `step` held before the use that ended it, which may have taken its last.
+// `aimed` is whether that use was on a block or an entity, and `swung` whether the client has swung
+// since, as it does where its own game takes the click.
 struct EndedClick {
     tick: i32
     step: i32
     held: Tag?
     still: i32 = 0
+    aimed: bool = false
+    swung: bool = false
 }
+
+// How many ticks later the rest of a click still counts as its rest: half a second, in which a
+// packet the line lost is sent again (D3041).
+const LATE_USE_TICKS: i32 = 10
 
 impl EndedClick {
     // It at the use `step`, none where that can't be its rest.
@@ -11780,7 +11788,19 @@ impl EndedClick {
     }
 
     fn with_still(self, still: i32) -> EndedClick {
-        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: still }
+        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: still, aimed: self.aimed, swung: self.swung }
+    }
+
+    fn after_swing(self) -> EndedClick {
+        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: self.still, aimed: self.aimed, swung: true }
+    }
+
+    // How many ticks after the use that ended it its rest may come. Behind a use on a block or an
+    // entity nothing at all in between means that the client's own game went on: had it taken the
+    // click, it had swung. So that's the rest of it also when it comes late. An item used by itself
+    // says less: the next click may begin with the other hand's.
+    fn lasts(self) -> i32 {
+        return if self.aimed and not self.swung { LATE_USE_TICKS } else { 1 }
     }
 
     // What the hand of the use `step` held before the click ended, where it was that hand's use
@@ -11805,7 +11825,7 @@ impl ScheduledPacket {
                 Inbound.Play(PlayIn.UseItem(u)) => c.at(use_step(u.hand, true)),
                 Inbound.Play(PlayIn.UseItemOn(u)) => if c.still == 0 { c.at(use_step(u.hand, false)) } else { none },
                 Inbound.Play(PlayIn.Interact(i)) => if c.still == 0 { c.at(use_step(i.hand, false)) } else { none },
-                Inbound.Play(PlayIn.Punch(_)) => some(c.copy()),
+                Inbound.Play(PlayIn.Punch(_)) => some(c.after_swing()),
                 Inbound.Play(PlayIn.KeepAlive(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.Pong(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c.copy()),
@@ -117019,7 +117039,7 @@ impl Network {
                 }
             }
             if con.hooks.use_once and (consumed or self.use_ends) {
-                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy() })
+                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy(), aimed: true })
             }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
@@ -117085,7 +117105,7 @@ impl Network {
         var before: Tag? = none
         if let c = con.use_taken.take() {
             before = c.held_at(step)
-            con.use_taken = some(EndedClick { tick: c.tick, step: step, held: before.copy() })
+            con.use_taken = some(EndedClick { tick: c.tick, step: step, held: before.copy(), aimed: c.aimed, swung: c.swung })
         }
         if let (pos, direction) = on {
             if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
@@ -128370,7 +128390,7 @@ impl Network {
                 let open = self.interact_with(mut con, i)
                 end_use_cooled(mut con, was_using, cooled)
                 if con.hooks.use_once and self.use_ends {
-                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step, held: before })
+                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step, held: before, aimed: true })
                 }
                 return open
             },
@@ -182556,11 +182576,11 @@ fn use_step(hand: i32, alone: bool) -> i32 {
 }
 
 // Whether a use `c`'s client sends now is the rest of a click that's over, with
-// `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and in the
-// same tick or the next, as a client that stands still may send nothing between two clicks.
+// `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and no later
+// than `EndedClick.lasts`, as a client that stands still may send nothing between two clicks.
 fn use_is_over(c: Connection) -> bool {
     let ended = c.use_taken else return false
-    return c.hooks.use_once and c.player.tick_count - ended.tick <= 1
+    return c.hooks.use_once and c.player.tick_count - ended.tick <= ended.lasts()
 }
 
 fn pending_quit(c: Connection) -> bool {
