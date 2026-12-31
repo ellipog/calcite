@@ -5,9 +5,9 @@
 // refuses about one shelf shows beside that shelf.
 
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { INTL_LOCALE, LOCALES } from '@/lib/i18n/config';
+import { INTL_LOCALE } from '@/lib/i18n/config';
 import { ApiError, eventFaults, featured as loadFeatured, listed, placeOf, saveFeatured, SHELF_TITLE_MAX, SHELVES_MAX, shelfFaults, type Faults, type Pickable } from '@/lib/store/admin';
-import type { FeaturedTitle, Shelf, StoreEvent } from '@/lib/store/listing';
+import { DIRECTORY_LOCALES, type FeaturedTitle, type Shelf, type StoreEvent } from '@/lib/store/listing';
 import { useStore } from '../context';
 import { Icon } from '../icons';
 import { LeaveGuard } from '../leave-guard';
@@ -50,7 +50,7 @@ function TitleFields({ title, wrong, onChange, children }: { title: FeaturedTitl
 					{d.studio.translations} <Icon name="down" size={12} />
 				</summary>
 				<div className="titles">
-					{LOCALES.filter((l) => l !== 'en').map((l) => (
+					{DIRECTORY_LOCALES.slice(1).map((l) => (
 						<label key={l}>
 							{languages.of(l)}
 							<input lang={l} value={title[l] ?? ''} maxLength={SHELF_TITLE_MAX} placeholder={title.en} onChange={(e) => onChange({ ...title, [l]: e.target.value })} />

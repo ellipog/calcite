@@ -1,0 +1,170 @@
+module test.mob_crowds
+
+// Compare the order and effect of the pushes with and without the section index.
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import std.time.{Timestamp}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+struct Run {
+    trace: String
+    health: String
+    packets: List<(i32, List<u8>)>
+}
+
+fn pen(rig: mut Rig, x: i32, width: i32) {
+    let lo = x - 1
+    let hi = x + width
+    for side in [lo, hi] { rig.console("fill {side} -60 7 {side} -58 {8 + width} glass") }
+    for side in [7, 8 + width] { rig.console("fill {lo} -60 {side} {hi} -58 {side} glass") }
+}
+
+fn run(v: Vanilla, rsa: RsaKey, threads: usize, hot: bool) -> Run {
+    set_workers(threads)
+    let (made, at) = one_player(v, rsa, "mob-crowds-{threads}-{hot}", String("Atlas"), true, some(100))
+    var rig = made
+    rig.server.seed_entities(73652)
+    rig.server.reseed_levels(0, 73652)
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    rig.server.set_hot_reads(hot)
+    rig.server.check_entities(true)
+    rig.console("gamerule advance_time false")
+    rig.console("time set 18000")
+    pen(mut rig, 8, 1)
+    pen(mut rig, 15, 8)
+    rig.console("tp Atlas 8.5 -57 7.5")
+    rig.accept_pending(at)
+    rig.tick_n(10)
+
+    // A mob never counts itself. Of 264 cows at exactly the same spot, none
+    // should take damage at a limit of 264. At 263 some should lose six health
+    // points even though no push can separate them.
+    rig.console("gamerule max_entity_cramming 264")
+    for _ in 0..264 { rig.console_fast("summon cow 8.5 -60 8.5 \{NoAI:1b\}") }
+    rig.settle()
+    assert(rig.server.mob_rows_for_test(0).len() == 264, "missing cows")
+    rig.clients[at].play_bytes = some([])
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    rig.tick_n(2)
+    let hurt = String("execute if entity @e[type=cow,nbt=\{Health:4.0f\}]")
+    assert(not answer(mut rig, hurt.copy()).contains("Test passed"), "the cows counted themselves")
+    rig.console("gamerule max_entity_cramming 263")
+    rig.tick()
+    assert(answer(mut rig, hurt).contains("Test passed"), "there was no cramming damage")
+    let health = answer(mut rig, "execute as @e[type=cow] run data get entity @s Health")
+
+    // Check counting after holes and new arrivals, including slots in a new word.
+    rig.console("gamerule max_entity_cramming 0")
+    rig.console("kill @e[type=cow,limit=83]")
+    rig.tick_n(21)
+    for _ in 0..150 { rig.console_fast("summon cow 8.5 -60 8.5 \{NoAI:1b\}") }
+    rig.settle()
+    assert(rig.server.mob_rows_for_test(0).len() == 331, "replacement cows")
+    rig.tick_n(2)
+    rig.console("tp @e[type=cow,limit=1] 8.53 -60 8.5")
+    rig.tick_n(2)
+
+    // Two piles in one section. A cow in the block next to the second
+    // pile reaches into it, so it must count and push there too.
+    rig.console("tp @e[type=cow] 8.5 -60 8.5")
+    rig.console("tp @e[type=cow,limit=73] 11.5 -60 8.5")
+    rig.tick_n(2)
+    // Spawn it last so it cannot push the pile apart before the
+    // first cow in the pile tests for neighbors.
+    rig.console("summon cow 10.75 -60 8.5 \{NoAI:1b\}")
+    assert(rig.server.mob_rows_for_test(0).len() == 332, "missing cow next to the second pile")
+    rig.tick_n(2)
+
+    // Count a stack by the edge, then put one of its cows just across it.
+    // Its box still reaches the stack and it can now push the others.
+    rig.console("tp @e[type=cow] 0.5 -60 8.5")
+    rig.tick_n(2)
+    rig.console("tp @e[type=cow,limit=1] -0.25 -60 8.5")
+    rig.tick_n(2)
+
+    // Live animals cross a section boundary and move within the same tick.
+    // A passenger, team rules and players have their own push checks.
+    for i in 0..336 {
+        let kind = if i % 5 == 0 { "chicken" } else { "pig" }
+        rig.console_fast("summon {kind} {15 + i % 8}.5 -60 {8 + i / 8 % 8}.5")
+    }
+    assert(answer(mut rig, "summon minecart 17.5 -60 9.5 \{Passengers:[\{id:pig\}]\}").contains("Summoned"), "minecart summon")
+    assert(rig.server.mob_rows_for_test(0).len() == 669, "missing animals or passenger")
+    // A cramming hit can come before the pushes. Offset some pigs
+    // so the ones still standing have a push to give and take.
+    rig.console("tp @e[type=pig,limit=10] 19.8 -60 12.5")
+    rig.console("gamerule max_entity_cramming 3")
+    rig.tick_n(2)
+    assert(answer(mut rig, "execute if entity @e[type=pig,nbt=\{Health:4.0f\}]").contains("Test passed"), "missing cramming hit in the mixed pen")
+    rig.console("gamerule max_entity_cramming 0")
+    rig.tick_n(4)
+    rig.console("team add quiet")
+    rig.console("team modify quiet collisionRule never")
+    rig.console("team join quiet @e[type=chicken]")
+    rig.console("tp Atlas 17.5 -60 10.5")
+    rig.accept_pending(at)
+    rig.tick_n(5)
+    rig.console("kill @e[type=chicken]")
+    rig.tick_n(22)
+    // At the Y origin the packed section order is 0, -1. Push from both sides
+    // and compare movement and packets with the general section walk.
+    for (x, y) in [(7.5, 0.0), (7.2, -0.5), (7.8, 0.25), (7.3, -0.25)] {
+        rig.console("summon cow {x} {y} 8.5 \{NoGravity:1b\}")
+    }
+    rig.tick_n(2)
+    let packets = rig.clients[at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    let trace = rig.server.take_trace()
+    stopped(mut rig)
+    return Run { trace: trace, health: health, packets: packets }
+}
+
+fn climbable(v: Vanilla, rsa: RsaKey) {
+    let (made, at) = one_player(v, rsa, String("mob-crowds-climb"), String("Atlas"), true)
+    var rig = made
+    rig.server.seed_entities(73652)
+    rig.server.reseed_levels(0, 73652)
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    rig.server.set_hot_reads(true)
+    rig.server.check_entities(true)
+    rig.console("tp Atlas 8.5 -57 7.5")
+    rig.accept_pending(at)
+    rig.tick_n(10)
+    // A ladder and the matching open trapdoor above it stop pushes.
+    // Water does not. Keep the same 128 mobs for all three checks.
+    pen(mut rig, 4, 1)
+    rig.console("setblock 3 -60 8 stone")
+    rig.console("setblock 4 -60 8 ladder[facing=east]")
+    rig.console("setblock 4 -59 8 oak_trapdoor[facing=east,open=true]")
+    rig.console("gamerule max_entity_cramming 127")
+    for _ in 0..128 { rig.console_fast("summon sheep 4.5 -60 8.5 \{NoAI:1b,NoGravity:1b\}") }
+    rig.settle()
+    let hit = String("execute if entity @e[type=sheep,nbt=\{Health:2.0f\}]")
+    rig.tick()
+    assert(not answer(mut rig, hit.copy()).contains("Test passed"), "sheep counted on the ladder")
+    rig.console("tp @e[type=sheep] 4.5 -59 8.5")
+    rig.tick()
+    assert(not answer(mut rig, hit.copy()).contains("Test passed"), "sheep counted in the open trapdoor")
+    rig.console("fill 4 -60 8 4 -59 8 water")
+    rig.console("tp @e[type=sheep] 4.5 -60 8.5")
+    rig.tick()
+    assert(answer(mut rig, hit).contains("Test passed"), "no cramming damage in water")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let before = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let live = run(v, rsa, 1, false)
+    assert(not live.packets.is_empty() and not live.trace.is_empty(), "missing packet or movement trace")
+    for count in [1usize, 4usize] {
+        let hot = run(v, rsa, count, true)
+        assert(hot.health == live.health, "cramming changed with {count} workers")
+        assert(hot.trace == live.trace, "movement changed with {count} workers")
+        assert(hot.packets == live.packets, "packets changed with {count} workers")
+    }
+    climbable(v, rsa)
+    set_workers(before)
+    println("ok")
+}

@@ -122,3 +122,59 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Los bytes del archivo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## loot_table_add
+
+Añade grupos a una tabla de botín durante la carga. Se tiran después de los de la tabla, en el orden de carga de los plugins, y se vuelven a añadir cada vez que se cargan los paquetes de datos. No se ejecuta código del plugin al tirar la tabla. El servidor registra una adición que no puede usar y carga la tabla sin ella. De forma predeterminada, los cambios requieren reiniciar el servidor. Con `plugin-reload-registry-policy=reconfigure`, una recarga sustituye toda la lista de este plugin y las tablas cambian en el siguiente `/reload`. Máximo de 256 adiciones por plugin y 1024 en total.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `table` | `str` | El ID de la tabla, como `minecraft:chests/simple_dungeon` o `minecraft:blocks/stone`, de hasta 256 bytes. |
+| `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes: un objeto que solo contiene `pools`, una lista no vacía de grupos de botín. |
+| `flags` | `u32` | Indicadores de `LootAdd`. Con 0 no se toca una tabla que viene de uno de los paquetes de datos del mundo, y con `data_packs` se añaden los grupos también ahí. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## advancement_list
+
+Enumera los progresos que el servidor ha cargado, una vez aplicados todos los paquetes de datos. Lee todas las páginas en una sola llamada, ya que una recarga puede cambiar la lista. Devuelve `bad_argument` si `after` no es válido, `not_found` si ya no está cargado y `unsupported` en una llamada sin acceso a los datos del servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `after` | `str` | Empieza con una cadena vacía. Para la página siguiente, pasa el último ID recibido. La lectura comienza después de él. |
+
+Resultado: `str`. IDs completos en el orden del servidor, uno por línea, hasta 1024 y 1 MiB. Vacío al final de la lista.
+
+## advancement_info
+
+Lee un progreso cargado, una vez aplicados todos los paquetes de datos. Nunca lee un archivo. Devuelve `bad_argument` si el ID no es válido, `not_found` si el progreso no existe, `budget_exceeded` si supera 1 MiB y `unsupported` en una llamada sin acceso a los datos del servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. `id`, `parent` y `root` son cadenas, `children` y `criteria` son listas de cadenas y `requirements` es una lista de listas así, en las que basta un criterio de cada una. `name` es el componente de texto que muestra el chat. `display` es un compuesto con `title`, `description`, `icon`, `frame` (`task`, `goal` o `challenge`), `background` y los indicadores de tipo byte `show_toast`, `announce_to_chat` y `hidden`. `parent` falta en una raíz o si el progreso superior no está cargado, `root` si algún antecesor no está cargado, `display` si el progreso nunca se muestra y `background` si no hay ninguno. Las versiones posteriores pueden añadir campos.

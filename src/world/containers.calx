@@ -133,7 +133,7 @@ impl Opening {
 pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String, state: u32, x: i32, y: i32, z: i32, spectator: bool) -> Opening? ! Thrown {
     let block = f.block(state)
     if kind == "ChestBlock" {
-        return try chest_opening(f, level, state, x, y, z)
+        return try chest_opening(f, mut level, state, x, y, z)
     }
     if kind == "CraftingTableBlock" {
         return some(Opening { kind: CRAFTING_MENU, menu_type: String("minecraft:crafting"), title: named("container.crafting"), parts: List<Part>(), at: some((x, y, z)) })
@@ -163,15 +163,23 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
         return some(Opening { kind: ANVIL_MENU, menu_type: String("minecraft:anvil"), title: named("container.repair"), parts: List<Part>(), at: some((x, y, z)) })
     }
     if kind == "EnchantingTableBlock" {
-        // `EnchantingTableBlock.getMenuProvider` (CAL-338): with its block entity, its menu, titled
+        // `EnchantingTableBlock.getMenuProvider` (CAL-338): it looks its block entity up, making
+        // one where it's missing, `EntityCreationType.IMMEDIATE`; with its own, its menu, titled
         // with its custom name, else `container.enchant`, at where it is, for anyone.
+        if not ensure_own_entity(f, mut level, block, x, y, z) {
+            return none
+        }
         let tags = own_tags_opt(f, level, block, x, y, z) else return none
         return some(Opening { kind: ENCHANTMENT_MENU, menu_type: String("minecraft:enchantment"), title: title_of(tags, "container.enchant"), parts: List<Part>(), at: some((x, y, z)) })
     }
     if kind == "LecternBlock" {
-        // `LecternBlock.getMenuProvider`: with a book and its block entity, the block entity's
-        // menu, titled `container.lectern`, at where it is.
-        if not f.get_bool(state, "has_book") or not has_own(f, level, block, x, y, z) {
+        // `LecternBlock.getMenuProvider`: with a book, it looks its block entity up, making one
+        // where it's missing, `EntityCreationType.IMMEDIATE`, and with its own opens the block
+        // entity's menu, titled `container.lectern`, at where it is.
+        if not f.get_bool(state, "has_book") {
+            return none
+        }
+        if not ensure_own_entity(f, mut level, block, x, y, z) {
             return none
         }
         return some(Opening { kind: LECTERN_MENU, menu_type: String("minecraft:lectern"), title: named("container.lectern"), parts: List<Part>(), at: some((x, y, z)) })
@@ -181,9 +189,13 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
         return some(Opening { kind: STONECUTTER_MENU, menu_type: String("minecraft:stonecutter"), title: named("container.stonecutter"), parts: List<Part>(), at: some((x, y, z)) })
     }
     if kind == "BeaconBlock" {
-        // `BeaconBlock.useWithoutItem`, and a spectator's `getMenuProvider` (D521): its block
-        // entity's menu, `createMenu`, titled with its custom name, else `container.beacon`, at
-        // where it is, `ContainerLevelAccess.create`; none without its block entity.
+        // `BeaconBlock.useWithoutItem`, and a spectator's `getMenuProvider` (D521): it looks its
+        // block entity up, making one where it's missing, `EntityCreationType.IMMEDIATE`; with its
+        // own, its menu, `createMenu`, titled with its custom name, else `container.beacon`, at
+        // where it is, `ContainerLevelAccess.create`.
+        if not ensure_own_entity(f, mut level, block, x, y, z) {
+            return none
+        }
         let tags = own_tags_opt(f, level, block, x, y, z) else return none
         return some(Opening { kind: BEACON_MENU, menu_type: String("minecraft:beacon"), title: title_of(tags, "container.beacon"), parts: List<Part>(), at: some((x, y, z)), locks: lock_of(tags), locked_at: middle(x, y, z) })
     }
@@ -192,6 +204,15 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
             return none
         }
         return some(Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: named("container.enderchest"), parts: [Part { x: x, y: y, z: z, slots: 27 }], ender: true })
+    }
+    let is_container = kind == "BarrelBlock" or kind == "ShulkerBoxBlock" or kind == "DispenserBlock" or kind == "CrafterBlock" or kind == "HopperBlock" or kind == "AbstractFurnaceBlock" or kind == "BrewingStandBlock"
+    if not is_container {
+        return none
+    }
+    // `useWithoutItem` and `BaseEntityBlock.getMenuProvider` look the block entity up, making one
+    // where it's missing, `EntityCreationType.IMMEDIATE`.
+    if not ensure_own_entity(f, mut level, block, x, y, z) {
+        return none
     }
     let tags = own_tags_opt(f, level, block, x, y, z) else return none
     var menu = CHEST_MENU
@@ -259,9 +280,31 @@ pub fn opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, kind: String
 // large chest's six rows, its halves the right's first, named for the first's custom name, else
 // the second's, else `container.chestDouble`, where both may be opened; else the chest's own
 // three rows.
-fn chest_opening<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32) -> Opening? ! Thrown {
-    let halves = try chest_halves(f, level, state, x, y, z) else return none
+fn chest_opening<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> Opening? ! Thrown {
     let block = f.block(state)
+    if not ensure_own_entity(f, mut level, block, x, y, z) {
+        return none
+    }
+    // `DoubleBlockCombiner.combineWithNeigbour` looks the other half up before checking its block
+    // entity's type, making one where it's missing, unless this half or that one is blocked. Do
+    // this only when the other half has no block entity: `chest_halves` reads the same blocks and
+    // cats again otherwise.
+    let kind = f.get_name(state, String("type")) ?? String("single")
+    if kind != "single" {
+        if let (ox, oy, oz) = try chest_connected_pos(f, state, x, y, z) {
+            if level.block_entity_tag(ox, oy, oz) == none and not (redstone_conductor_at(f, level, try level.state(f, x, oy + 1, z), x, oy + 1, z) or level.cat_sitting_on(x, oy, z)) {
+                let facing = try facing_of(f, state)
+                let other = try level.state(f, ox, oy, oz)
+                let other_kind = f.get_name(other, String("type")) ?? String("single")
+                if f.block(other) == block and other_kind != "single" and other_kind != kind and try facing_of(f, other) == facing {
+                    if not (redstone_conductor_at(f, level, try level.state(f, ox, oy + 1, oz), ox, oy + 1, oz) or level.cat_sitting_on(ox, oy, oz)) {
+                        _ = ensure_own_entity(f, mut level, block, ox, oy, oz)
+                    }
+                }
+            }
+        }
+    }
+    let halves = try chest_halves(f, level, state, x, y, z) else return none
     if halves.len() == 1 {
         let tags = own_tags(f, level, block, x, y, z)
         let is_single = (f.get_name(state, "type") ?? String("single")) == "single"
@@ -364,6 +407,16 @@ fn has_own<R: BlockAccess>(f: Facts, r: R, block: u32, x: i32, y: i32, z: i32) -
     let Tag.Compound(tags) = saved else return false
     let Tag.Str(id) = tags.find("id") else return false
     return f.block_entity_kind_is(block, id)
+}
+
+// Whether the block entity at x, y, z is `block`'s own, making a missing one as
+// `Level.getBlockEntity` does with `EntityCreationType.IMMEDIATE`, and leaving one of another type
+// as it is.
+pub fn ensure_own_entity<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32, x: i32, y: i32, z: i32) -> bool {
+    if level.block_entity_tag(x, y, z) == none {
+        level.get_block_entity(x, y, z)
+    }
+    return has_own(f, level, block, x, y, z)
 }
 
 fn push_lock(out: mut List<Tag>, tags: JavaHashMap<String, Tag>) {

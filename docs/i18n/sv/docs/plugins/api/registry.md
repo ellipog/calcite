@@ -122,3 +122,59 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Filens byte. |
 
 Returnerar 0 vid framgång.
+
+## loot_table_add
+
+Lägger till pooler i en loot-tabell vid laddningen. De slås efter tabellens egna, i den ordning pluginerna laddas, och läggs till på nytt varje gång datapaketen laddas. Ingen pluginkod körs när tabellen slås. Servern loggar ett tillägg som den inte kan använda och laddar tabellen utan det. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätter en omladdning hela listan för denna plugin, och tabellerna följer efter vid nästa `/reload`. Gränserna är 256 tillägg per plugin och 1024 totalt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `table` | `str` | Tabellens id, till exempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, högst 256 byte. |
+| `definition` | `str` | Datapaket-JSON på högst 8192 byte: ett objekt som bara innehåller `pools`, en lista med loot-pooler som inte är tom. |
+| `flags` | `u32` | `LootAdd`-flaggor. 0 lämnar en tabell från ett av världens datapaket orörd, och `data_packs` lägger till poolerna även där. |
+
+Returnerar 0 vid framgång.
+
+## advancement_list
+
+Listar de framsteg som servern har laddat, efter att alla datapaket har tillämpats. Läs alla sidor i ett anrop, eftersom en omladdning kan ändra listan. Returnerar `bad_argument` för ett felaktigt `after`, `not_found` om det inte längre är laddat och `unsupported` i ett anrop som inte når serverns data.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `after` | `str` | Börja med en tom sträng. För nästa sida anger du det senast returnerade id:t. Läsningen fortsätter efter det. |
+
+Resultat: `str`. Fullständiga id:n i serverns ordning, ett per rad, högst 1 024 stycken och 1 MiB. Tomt i slutet av listan.
+
+## advancement_info
+
+Läser ett laddat framsteg, efter att alla datapaket har tillämpats. Ingen fil läses. Returnerar `bad_argument` för ett felaktigt id, `not_found` för ett okänt framsteg, `budget_exceeded` över 1 MiB och `unsupported` i ett anrop som inte når serverns data.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg utan namn. `id`, `parent` och `root` är strängar, `children` och `criteria` är listor med strängar och `requirements` är en lista med sådana listor, där ett kriterium ur varje räcker. `name` är textkomponenten som chatten visar. `display` är en sammansatt tagg med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` och byteflaggorna `show_toast`, `announce_to_chat` och `hidden`. `parent` saknas för en rot eller om det överordnade framsteget inte är laddat, `root` om en föregångare inte är laddad, `display` om framsteget aldrig visas och `background` om det inte finns någon. Senare versioner kan lägga till fält.

@@ -62,7 +62,7 @@ export const STORE_SV: StoreDict = {
 		browseAll: 'Visa alla',
 	},
 	card: { downloads: 'Nedladdningar', updated: 'Uppdaterad {when}', save: 'Spara', saved: 'Sparad', unsave: 'Ta bort från sparade', saveNamed: 'Spara {name}', more: '+{n} till', less: 'Visa färre' },
-	translation: { start: 'Översätt till svenska', rest: 'Översätt resten', loading: 'Förbereder språket: {n}', translating: 'Översätter…', done: 'Översatt av webbläsaren', original: 'Visa originalet', again: 'Visa översättningen', failed: 'Texterna kunde inte översättas.' },
+	translation: { start: 'Översätt till svenska', rest: 'Översätt resten', notes: 'Översätt versionsinformationen', loading: 'Förbereder språket: {n}', translating: 'Översätter…', partial: 'Delvis översatt av webbläsaren', done: 'Översatt av webbläsaren', original: 'Visa originalet', again: 'Visa översättningen', failed: 'Texterna kunde inte översättas.' },
 	clients: { vanilla: 'Vanilla-klient' },
 	port: { tag: 'Porterad modd', unofficial: 'Inofficiell', confirmed: 'Bekräftat officiell' },
 	byline: 'Pluginer och porterade moddar från {name}.',
@@ -161,6 +161,7 @@ export const STORE_SV: StoreDict = {
 		web: 'Lägger ut webbsidor från ett program på den här maskinen på serverns adress',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 		ore_settings: 'Ändrar hur servern döljer malm från och med nästa start',
+		broadcast_filter: 'Läser och filtrerar tilläggens utskick och deras mottagare',
 		pause_hold: 'Håller servern igång utan spelare',
 	},
 	targets: {

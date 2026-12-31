@@ -5,13 +5,15 @@ module blocks
 
 import abi
 import calcite.{
-    AbiError, BLOCK_FLAG_AIR, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_LIQUID, BLOCK_SHAPE_KIND_COLLISION,
-    BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, PUSH_REACTION_MOVES, PUSH_REACTION_PUSHES,
+    Aabb, AbiError, BLOCK_FLAG_AIR, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_LIQUID,
+    BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, PUSH_REACTION_MOVES, PUSH_REACTION_PUSHES,
     BlockPos, RegistryEntry, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, Vec3,
 }
-import kit.{Ctx, checked, one_tag}
-import std.bytes.{f64_le}
-import std.nbt.{Tag}
+import geometry.{enclose}
+import kit.{Ctx, checked, one_tag, to_bytes}
+import sounds.{BlockSoundSet, SoundEvent}
+import std.bytes.{f64_le, put_f64_le}
+import std.nbt.{Tag, parse_snbt}
 
 /// The faces of a block, as `sturdy` and the server number them.
 pub const DOWN: u32 = 0
@@ -167,6 +169,23 @@ pub fn burns(info: BlockInfo) -> bool {
     return info.ignite_odds > 0 or info.burn_odds > 0
 }
 
+/// Whether a fire can spread to it. A waterlogged block never catches fire.
+pub fn catches_fire(info: BlockInfo) -> bool {
+    return info.ignite_odds > 0
+}
+
+/// Whether a fire next to it can burn it away. In vanilla that's every block that catches fire, but
+/// a plugin's block can do just one of the two.
+pub fn burns_away(info: BlockInfo) -> bool {
+    return info.burn_odds > 0
+}
+
+/// Whether lava nearby can set fire to it. Lava lights a chest, which fire doesn't spread to, but not
+/// a hay bale, which burns.
+pub fn lit_by_lava(info: BlockInfo) -> bool {
+    return has(info, BLOCK_FLAG_LAVA_BURNS)
+}
+
 /// Whether it's a block with a fluid in it, such as a waterlogged fence. Water, lava and a bubble
 /// column aren't: they're the fluid itself.
 pub fn waterlogged(info: BlockInfo) -> bool {
@@ -227,6 +246,98 @@ pub fn point_of_interest<C: Ctx>(c: C, state: u32) -> PointOfInterest? ! AbiErro
     return some(PointOfInterest { kind: kind.copy(), max_tickets: tickets, valid_range: distance })
 }
 
+/// What a face has to hold up.
+pub enum Support {
+    /// A block that needs the whole face, such as a lever or a ladder.
+    Full
+    /// One that needs only the middle, such as a standing torch or a lantern.
+    Center
+    /// One that needs the rim, such as a rail or a repeater.
+    Rigid
+}
+
+/// What a block asks of a piston. `BlockInfo.push` is what the piston then does: a chest asks for
+/// nothing special and still stays, because of its block entity.
+pub enum PistonReaction {
+    /// Pushed and pulled.
+    PushPull
+    /// Pushed but never pulled, as glazed terracotta.
+    Push
+    /// Broken, as a torch.
+    Popped
+    /// Never moved, as obsidian.
+    Immoveable
+    /// Moved without the entities on it.
+    IgnoreEntity
+    /// One a later version of the server added.
+    Other(String)
+}
+
+/// Everything about a state that needs no world: its `BlockInfo` with what `block_traits` adds.
+pub struct BlockTraits {
+    pub info: BlockInfo
+    pub reaction: PistonReaction
+    /// Whether it can hide the faces of the blocks beside it. Glass can't.
+    pub occludes: bool
+    /// The key of its sound set, or none for the game's silent one.
+    pub sound_set: String?
+    /// The sounds in that set, as the loaded data packs have them.
+    pub sounds: BlockSoundSet
+    center: u32
+    rigid: u32
+}
+
+impl BlockTraits {
+    pub fn read<C: Ctx>(c: C, state: u32) -> BlockTraits ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        var row = List<u8>()
+        _ = try checked(abi.block_info(c.token_of(), state, mut row))
+        let info = BlockInfo.decode(row) else fail bad
+        var bytes = List<u8>()
+        _ = try checked(abi.block_traits(c.token_of(), state, mut bytes))
+        return try BlockTraits.decode(info, bytes)
+    }
+
+    fn decode(info: own BlockInfo, bytes: List<u8>) -> BlockTraits ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(fields) = try one_tag(bytes) else fail bad
+        let Tag.String(push) = fields.find("push") else fail bad
+        let Tag.Byte(hides) = fields.find("occludes") else fail bad
+        let Tag.Int(center) = fields.find("center") else fail bad
+        let Tag.Int(rigid) = fields.find("rigid") else fail bad
+        let set = fields.find("sounds") else fail bad
+        var key: String? = none
+        if let field = fields.find("sound_set") {
+            let Tag.String(name) = field else fail bad
+            key = some(name.copy())
+        }
+        if center < 0 or center > 63 or rigid < 0 or rigid > 63 { fail bad }
+        return BlockTraits {
+            info: info, occludes: hides != 0, sound_set: key, sounds: try BlockSoundSet.from_tag(set),
+            center: u32.wrap(center), rigid: u32.wrap(rigid),
+            reaction: match push.copy() {
+                "push_pull" => PistonReaction.PushPull,
+                "push" => PistonReaction.Push,
+                "popped" => PistonReaction.Popped,
+                "immoveable" => PistonReaction.Immoveable,
+                "ignore_entity" => PistonReaction.IgnoreEntity,
+                _ => PistonReaction.Other(push.copy()),
+            },
+        }
+    }
+
+    /// Whether the face is sturdy for `support`. This tests the shape alone. A block's placement
+    /// rules can still reject it, for example on the underside of an `unstable_bottom_center` block.
+    pub fn supports(self, face: u32, support: Support) -> bool {
+        let faces = match support {
+            Support.Full => self.info.sturdy,
+            Support.Center => self.center,
+            Support.Rigid => self.rigid,
+        }
+        return face < 6 and (faces >> face) & 1 == 1
+    }
+}
+
 /// Whether its face `face`, such as `UP` for its top, holds up a block that needs a whole one: a
 /// lever, a ladder or a wall torch. A standing torch or a lantern needs only the middle of a face,
 /// so it can be on a fence too, where this is false.
@@ -250,9 +361,22 @@ pub struct ShapeBox {
     pub max_z: f64
 }
 
+impl ShapeBox {
+    /// The same box in the world, for the block at `pos`.
+    pub fn at(self, pos: BlockPos) -> Aabb {
+        let (x, y, z) = (f64(pos.x), f64(pos.y), f64(pos.z))
+        return Aabb { min_x: self.min_x + x, min_y: self.min_y + y, min_z: self.min_z + z, max_x: self.max_x + x, max_y: self.max_y + y, max_z: self.max_z + z }
+    }
+}
+
 fn shape<C: Ctx>(c: C, state: u32, kind: u32) -> List<ShapeBox> ! AbiError {
     var bytes = List<u8>()
     _ = try checked(abi.block_shape(c.token_of(), state, kind, mut bytes))
+    return try read_boxes(bytes)
+}
+
+/// Read the result of `block_shape` or `block_shape_at`.
+pub fn read_boxes(bytes: List<u8>) -> List<ShapeBox> ! AbiError {
     if bytes.len() % 48 != 0 { fail AbiError { code: STATUS_BAD_LAYOUT } }
     var out = List<ShapeBox>()
     var at = 0usize
@@ -282,4 +406,64 @@ pub fn top(boxes: List<ShapeBox>) -> f64? {
     var high: f64? = none
     for b in boxes { high = some(if let h = high { h.max(b.max_y) } else { b.max_y }) }
     return high
+}
+
+// The traits written so, of a state whose top alone is whole.
+fn traits_from(snbt: str) -> BlockTraits ! AbiError {
+    return try BlockTraits.decode(BlockInfo { sturdy: 2 }, to_bytes(parse_snbt(snbt)!))
+}
+
+@test
+fn traits_keep_what_they_dont_know_apart() {
+    let ok(anvil) = traits_from("\{push:'ignore_entity',occludes:0b,center:3,rigid:2,sound_set:'minecraft:anvil',sounds:\{volume:0.3f,place_sound:'minecraft:block.anvil.place',hit_sound:\{sound_id:'a:clang',range:9.5f\}\},later:1\}") else panic("a full answer")
+    assert(anvil.reaction == PistonReaction.IgnoreEntity and not anvil.occludes and anvil.sound_set == some("minecraft:anvil"))
+    // Up holds a whole face, a lantern and a rail. Down holds only a lantern.
+    assert(anvil.supports(UP, Support.Full) and anvil.supports(UP, Support.Center) and anvil.supports(UP, Support.Rigid))
+    assert(anvil.supports(DOWN, Support.Center) and not anvil.supports(DOWN, Support.Rigid) and not anvil.supports(DOWN, Support.Full))
+    assert(not anvil.supports(6, Support.Center))
+    assert(anvil.sounds.volume == 0.3f32 and anvil.sounds.pitch == 1.0f32 and anvil.sounds.step_sound == none)
+    assert(anvil.sounds.place_sound == some(SoundEvent.Named("minecraft:block.anvil.place")))
+    let SoundEvent.Inline(clang, reach) = anvil.sounds.hit_sound else panic("lost a sound of its own")
+    assert(clang == "a:clang" and reach == some(9.5f32))
+    // The silent set has no key and no sounds. That isn't an error, and neither is a new reaction.
+    let ok(silent) = traits_from("\{push:'sideways',occludes:1b,center:0,rigid:0,sounds:\{\}\}") else panic("a silent block")
+    assert(silent.reaction == PistonReaction.Other("sideways") and silent.sound_set == none and silent.sounds.break_sound == none)
+    for broken in [
+        "\{occludes:1b,center:0,rigid:0,sounds:\{\}\}", "\{push:'push',occludes:1b,center:64,rigid:0,sounds:\{\}\}",
+        "\{push:'push',occludes:1b,center:0,rigid:-1,sounds:\{\}\}", "\{push:'push',occludes:1b,center:0,rigid:0\}",
+        "\{push:'push',occludes:1b,center:0,rigid:0,sounds:\{pitch:0.0f\}\}", "\{push:'push',occludes:1b,center:0,rigid:0,sounds:\{\},sound_set:3\}", "[1b]",
+    ] {
+        let err(e) = traits_from(broken) else panic(broken)
+        assert(e.code < 0)
+    }
+}
+
+@test
+fn boxes_keep_their_parts_and_stand_where_their_block_does() {
+    var bytes = List<u8>()
+    // A stair: a slab with half a block on its east side.
+    for n in [0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.5, 0.5, 0.0, 1.0, 1.0, 1.0] { put_f64_le(mut bytes, n) }
+    let stair = read_boxes(bytes)!
+    assert(stair.len() == 2 and top(stair) == some(1.0))
+    var placed = List<Aabb>()
+    for b in stair { placed.push(b.at(BlockPos { x: -3, y: -60, z: -17 })) }
+    assert(placed[0].min_x == -3.0 and placed[0].max_y == -59.5 and placed[0].max_z == -16.0)
+    assert(placed[1].min_x == -2.5 and placed[1].min_y == -59.5 and placed[1].min_z == -17.0)
+    let whole = enclose(placed)!
+    assert(whole.min_x == -3.0 and whole.min_y == -60.0 and whole.min_z == -17.0 and whole.max_x == -2.0 and whole.max_y == -59.0 and whole.max_z == -16.0)
+    assert(enclose([]) == none and read_boxes([])!.is_empty() and top([]) == none)
+    for n in [1usize, 47, 95] {
+        let err(cut) = read_boxes(bytes[0..n]) else panic("read {n} bytes")
+        assert(cut.code == STATUS_BAD_LAYOUT)
+    }
+}
+
+@test
+fn fire_and_lava_are_asked_about_separately() {
+    let chest = BlockInfo { flags: BLOCK_FLAG_LAVA_BURNS }
+    let hay = BlockInfo { ignite_odds: 60, burn_odds: 20 }
+    let ember = BlockInfo { ignite_odds: 60 }
+    assert(lit_by_lava(chest) and not burns(chest) and not catches_fire(chest) and not burns_away(chest))
+    assert(burns(hay) and catches_fire(hay) and burns_away(hay) and not lit_by_lava(hay))
+    assert(burns(ember) and catches_fire(ember) and not burns_away(ember))
 }

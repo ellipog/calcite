@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har, vilket kräver `whole_world`). |
+| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har, vilket kräver `whole_world`). Du kan också ange `help`, valfri oformaterad text för `/help` på upp till åtta rader och 2048 byte i UTF-8. Av styrtecknen i C0 och C1 är bara radmatningen LF tillåten. Tabbar, DEL och paragraftecknet (`U+00A7`) som inleder färgkoder är förbjudna. `@command` kontrollerar hjälptexten när pluginen byggs. Värden kontrollerar den när kommandot registreras. |
 
 Resultat: [`handle:command`](README.md#handles). Kommandot.
 

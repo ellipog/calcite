@@ -361,14 +361,14 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `player_join` | 21 | A player joined and is in the world, or was there as the instance started. Input: their handle as a little-endian `u64`. |
 | `player_leave` | 22 | A player is about to leave, before they're saved: they can still be read and changed. Input: their handle as a little-endian `u64`. |
 | `payload` | 23 | A player's client sent a custom payload on a channel whose namespace is the plugin's ID, registered or not. Input: the player's handle as a little-endian `u64`, the channel with its length before it as a little-endian `u32`, then the payload's data. |
-| `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from; or it came into the world without its block's `place`, as `strict` of `/setblock`, `/fill`, `/clone` and `/place template` leaves that out, with NBT or without. It comes after the block's `place` where there's one, as the step that did it ends. What a structure put there has `calcite:placed`, a byte of 1, in a chunk that's generated too, until `live_block_entity_write` puts something else there. What `live_block_entity_write` puts there isn't told. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
+| `block_entity_data` | 24 | The server put NBT into one of the plugin's block entities: `/data`, `/setblock`, `/fill` and `/clone`, a structure, or the item it was placed from; or it came into the world without its block's `place`, as `strict` of `/setblock`, `/fill`, `/clone` and `/place template` leaves that out, with NBT or without. It comes after the block's `place` where there's one, as the step that did it ends. What a structure put there has `calcite:placed`, a byte of 1, in a chunk that's generated too, until `live_block_entity_write` puts something else there. What the plugin's own `live_block_entity_write` puts there isn't told; what another plugin's does is, since 1.173. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`, then what it holds now as `live_block_entity_read` gives it. |
 | `container_read` | 25 | A hopper, hopper minecart, dropper or crafter wants to put a stack into one of the plugin's blocks whose definition has `container`, or take one out, or another plugin's live instance reaches it with `live_container` and the like when its definition also has `container_shared`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32` and the side it's reached from as a little-endian `u32`, 6 where another plugin names none, for all slots. Answer nothing where there's no container now, else the byte 1, then for each slot that side reaches, in order, its number and its stack's length as little-endian `u32`s and the stack. |
 | `container_may` | 26 | Whether a stack may go into a slot `container_read` gave, `canPlaceItem` and `canPlaceItemThroughFace`, or be taken from it, `canTakeItem` and `canTakeItemThroughFace`. Input as for `container_read`, then the slot and 1 to take or 0 to put as little-endian `u32`s, and the stack: one that's put, or all of the slot's. Answer the byte 1 if it may, or 0. A plugin that answers `container_fits` is asked this only for a stack to take. |
 | `container_set` | 27 | A slot `container_read` gave holds another stack now. Input as for `container_read`, then the slot as a little-endian `u32` and the stack. |
 | `chunk_watch` | 28 | A player's client is about to get a chunk with block entities of the plugin's: `live_block_entity_write` what changed in them since, and the client gets that. Input: the player's handle as a little-endian `u64`, then as for `chunk_load`. |
 | `block_fit` | 29 | `/setblock` or `/fill` is about to put down one of the plugin's blocks whose definition has the `shape` callback, or a structure just did, `updateFromNeighbourShapes`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s and the block state as a little-endian `u32`. Answer the state it has among the blocks around it as a little-endian `u32`, or nothing to leave it. Properties the command names keep their values. |
 | `projectile_hit` | 30 | A projectile hit a block, any block, where one of the plugin's has the `projectile` callback. It comes as the step that did it ends: a thrown item is gone by then, and what came of it, though nothing did where the block's definition `absorbs` it. Input: the world's, the projectile's and its owner's handles as little-endian `u64`s, the last 0 where that isn't a player here, X, Y and Z of the block as little-endian `i32`s, its state and the side as little-endian `u32`s, where it hit as three little-endian `f64`s, the projectile's type with its length before it as a little-endian `u32`, then the stack a thrown item or an arrow is, if any. |
-| `block_entity_read` | 31 | The server is about to read one of the plugin's block entities: `/data`, `/clone`, `/loot`, `/execute if`, a player who saves a structure block, picks the block with its data or copies it with F3+I. `live_block_entity_write` what changed in it. A structure block that redstone has save finds what was written last. Input as for `block_fit`. No answer. |
+| `block_entity_read` | 31 | The server is about to read one of the plugin's block entities: `/data`, `/clone`, `/loot`, `/execute if`, a player who saves a structure block, picks the block with its data or copies it with F3+I. `live_block_entity_write` what changed in it. Since 1.173 also another plugin's `live_block_entity_read`, which may come in the middle of a tick. A structure block that redstone has save finds what was written last. Input as for `block_fit`. No answer. |
 | `block_mined` | 32 | A player broke a block, right after `mineBlock` wore what they hold and before the block drops anything. Input: the player's and the world's handles as little-endian `u64`s, X, Y and Z as little-endian `i32`s, the state the block had as a little-endian `u32`, 1 as a little-endian `u32` where `mineBlock` was called or 0 in creative, then the stack in their main hand now. No answer. |
 | `entity_hit` | 33 | A player's attack hit a living entity, or a spear's stab did, right before the weapon's `hurtEnemy`: the damage is done, the weapon isn't worn yet. The hand is the weapon's. An armor stand can't be read or changed during the call. Input `EntityInteractCall`. No answer. |
 | `entity_seen` | 40 | A player starts to see an entity whose `live_entity_spawn_data` asked for it. Input `LiveEntityCall`, then the player's handle as a little-endian `u64`. Answer the payload they get with it, or nothing for one who gets no more than any entity's packets. |
@@ -381,6 +381,9 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
 | `storage_read` | 61 | Another plugin's live instance reads the resource storage of the plugin's block whose definition has `storage`, with `live_storage_read`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32`, the side as a little-endian `u32` (6 where none is named), and the resource kind as a little-endian `u32` (`StorageKind`). Answer nothing where the block has no storage of that kind at that side, else the byte 1, then each view with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. Every view, including empty ones, carries its capacity. |
 | `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `service_failed` when this call fails, even if the resource moved before that. Answer 0 where nothing moves: no answer to a real move counts as a failure. |
+| `storage_slot_move` | 63 | Another plugin's live instance puts a resource into, or takes it out of, one slot or tank of the plugin's block whose definition has `storage`, with `live_storage_slot_move`. Input as for `storage_move`, with the slot as a little-endian `u32` before the variant. Slots are counted from 0 as the plugin lists its views in `storage_read` for the same side, so list empty ones too: a slot has to keep its number. Answer the byte 0 alone, and move nothing, where the storage can't be reached by slot, else the byte 1 and the amount moved, or that would move, as a little-endian `i64`: 0 for a slot it doesn't have. The rest is as for `storage_move`. |
+| `item_storage_read` | 64 | Another plugin's live instance reads what one of the plugin's items holds, whose definition has `storage`, with `live_item_storage_read`. Input: the kind as a little-endian `u32` (`StorageKind`), then a stack of one, as in the live calls. Answer as `storage_read` does: nothing where the item holds nothing of that kind, else the byte 1 and its views. |
+| `item_storage_move` | 65 | Another plugin's live instance wants to know what one of the plugin's items becomes as a resource is put into it or taken out, whose definition has `storage`, with `live_item_storage_move`. Input: the kind as a little-endian `u32` (`StorageKind`), the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, the stack of one with its length before it as a little-endian `u32`, and the variant as in `storage_move`. Answer nothing where the item holds nothing of that kind, else the byte 1, the amount moved as a little-endian `i64` and the stack as it is then, of one or empty. Change nothing else: the caller may drop the answer, and then nothing happened. |
 
 ### LiveWatch
 
@@ -840,6 +843,7 @@ What holds for a block state, as the bits of `BlockInfo.flags`. Test the bits yo
 | `random_ticks` | 1024 | It gets random ticks, as crops do. |
 | `collides` | 2048 | Something can bump into it: its collision shape isn't empty. |
 | `falls` | 4096 | It falls when nothing holds it up, as sand, an anvil, scaffolding and hanging pointed dripstone do. |
+| `held_by_block_entity` | 8192 | Only its block entity keeps a piston from moving it, so `BlockInfo.push` is `blocked` though the block itself would move, as a chest's does. What moves blocks with their data can take it along; obsidian or a block that says it's `immoveable` it can't. |
 
 ### PushReaction
 
@@ -993,7 +997,7 @@ A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 | `gliding` | 64 | Whether a living entity glides, with an elytra or not. The server stops a player who can't glide on their next tick. |
 | `closed` | 65 | Whether nothing gets on it but by `live_entity_ride` with `force` or `/ride`. The plugin's own entities are always so. It isn't saved. |
 | `shaken` | 66 | A boat or a minecart shakes as one that's hit does, with this damage on it, which goes down by 1 a tick: it breaks as the next hit takes it past 40. |
-| `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. |
+| `sitting` | 67 | Whether a wolf, a cat, a parrot or a nautilus is in its sitting pose. Since 1.175 also whether a fox or a panda sits. |
 | `float_ticks` | 68 | For how many ticks a player has floated in the air, by themselves and on what they steer: the server kicks one who floats for longer than 80. Set 0 each tick for one who's held up. |
 | `furnace_fuel` | 69 | A furnace minecart's fuel, in ticks. |
 | `step_height` | 70 | The base value of a living entity's step height attribute, in blocks. It's saved. |
@@ -1012,6 +1016,52 @@ A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 | `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
 | `default_gravity` | 84 | Read only. Gravity in blocks per tick squared, whether or not it's turned off. Includes current attribute modifiers and a minecart's lower gravity in water. |
 | `gravity` | 85 | Read only. The same number, or 0 while gravity is turned off. Effects such as slow falling aren't included. |
+| `interested` | 86 | Whether a fox or a wolf tilts its head. A fox with AI and no living target stops on its next tick. |
+| `crouching` | 87 | Whether a fox crouches. With AI and no living target it stops on its next tick. |
+| `sleeping` | 88 | Whether a fox sleeps. With AI, water, thunder or a target wakes it. |
+| `pouncing` | 89 | Whether a fox is pouncing. This sets its pose and doesn't make it leap. |
+| `faceplanted` | 90 | Whether a fox has its head stuck in the snow. With AI it gets out after about 2 seconds. |
+| `defending` | 91 | Whether a fox defends someone it trusts. Losing its target ends that. |
+| `rolling` | 92 | Whether a panda rolls. A roll takes 32 ticks and then ends. |
+| `on_back` | 93 | Whether a panda lies on its back. |
+| `sneezing` | 94 | Whether a panda is about to sneeze. Writing 0 stops it and sets `sneeze_ticks` to 0. |
+| `sneeze_ticks` | 95 | How many ticks into its sneeze a panda is, 0 to 20. While `sneezing` is on, it sneezes on the tick after 20. |
+| `eating_ticks` | 96 | For how many ticks a panda has been eating, 0 to 32767, or 0 while it isn't. It stops on its next tick unless it sits and holds something. |
+| `unhappy_ticks` | 97 | For how many more ticks a panda shakes its head, 0 to 32767. |
+| `lying` | 98 | Whether a cat lies down. |
+| `head_up` | 99 | Whether a cat is relaxed with its head up, as it is just before it lies down on a bed. |
+| `rearing` | 100 | Whether a horse, a donkey, a mule, an undead horse or a polar bear stands on its hind legs. A horse stays up until you write 0, someone mounts it or it rears by itself. |
+| `dashing` | 101 | Whether a camel or a nautilus dashes. Writing 1 starts its dash cooldown and doesn't push it. |
+| `dancing` | 102 | Whether an allay or a piglin dances. Writing 0 stops it. Writing 1 has a piglin dance until you stop it. `live_mob_spot_set` with a jukebox starts an allay. |
+| `playing_dead` | 103 | Whether an axolotl plays dead. With AI, writing 1 lasts 200 ticks, as after a hit. |
+| `shivering` | 104 | Whether a strider shivers and is slowed. With AI it checks what it stands in again each tick. |
+| `resting` | 105 | Whether a bat hangs at rest. With AI it takes off without a solid block above it. |
+| `sniffer_state` | 106 | What a sniffer does: 0 idle, 1 happy, 2 scenting, 3 sniffing, 4 searching, 5 digging, 6 rising. Becoming 1, 2, 3 or 6 is heard. Digging drops a seed after 120 ticks. |
+| `golem_state` | 107 | What a copper golem does at a chest: 0 nothing, 1 takes an item, 2 finds none to take, 3 puts one in, 4 has no room for it. |
+| `wet` | 108 | Read only. Whether a wolf is wet, until it has shaken itself dry. |
+| `max_temper` | 109 | Read only. The highest temper a horse, camel or llama of its kind can have. The closer its temper is to it, the likelier it lets itself be tamed. |
+| `going_home` | 110 | Read only. Whether a turtle is on its way to its home beach. |
+| `laying_egg` | 111 | Read only. Whether a turtle is digging to lay its eggs. |
+| `school_size` | 112 | Read only. How many fish are in the school this cod, salmon or tropical fish leads, itself included, or 1. |
+| `max_school_size` | 113 | Read only. How many fish of its kind a school can have. |
+| `shearable` | 114 | Read only. Whether shears would do something now, for a sheep, mooshroom, bogged, snow golem, sulfur cube or copper golem. |
+| `can_explode` | 115 | Read only. Whether a sulfur cube holds a block that explodes and isn't primed yet. |
+| `aggressive` | 116 | Whether a mob is aggressive, as while it attacks: a zombie raises its arms and a skeleton aims. With AI, its attack changes it again. |
+| `screaming` | 117 | Whether an enderman has its mouth open and screams instead of its usual sounds. With AI, taking up or losing a target changes it. |
+| `stared_at` | 118 | Whether an enderman noticed a player's stare. With AI, losing its target ends that. |
+| `charging` | 119 | Whether a vex charges, a ghast is about to shoot, or a piglin or a pillager loads its crossbow. Turning it on changes how the mob looks and starts no attack. |
+| `spell` | 120 | The spell an evoker or an illusioner shows: 0 none, 1 summoning vexes, 2 fangs, 3 turning a sheep red, 4 disappearing, 5 blinding. This casts nothing. With AI, the end of its next spell sets it to 0. |
+| `celebrating` | 121 | Whether a witch, an illager or a ravager celebrates, as raiders do when a village falls. |
+| `laser` | 122 | Whether a guardian's laser is on. Writing 1 puts it on the guardian's target, or gives `conflict` while it has none. |
+| `portals` | 123 | Whether a wither can go through portals. It can't unless you turn this on, and that isn't saved. |
+| `drinking_ticks` | 124 | For how many more ticks a witch drinks its potion, 0 to 32767, or 0 while it doesn't drink. Writing it gives `conflict` while the witch doesn't drink. |
+| `laser_ticks` | 125 | How many ticks into its attack a guardian is, starting at -10, and -10 while it isn't attacking. Its laser comes on at 0 and hits at 80, or at 60 for an elder guardian. Writing it gives `conflict` while it isn't attacking. |
+| `dance_ticks` | 126 | For how many more ticks a piglin dances. Writing 0 stops it, and 2147483647 lasts until you stop it. |
+| `ticks_outside_raid` | 127 | A raider's count toward leaving its raid, 0 to 32767. Its raid adds to it while the raider idles outside a village, and lets it go at 30. |
+| `gone_in_peaceful` | 128 | Read only. Whether peaceful difficulty removes a mob of its kind. |
+| `moving` | 129 | Read only. Whether a guardian is swimming somewhere. |
+| `active` | 130 | Read only. Whether a creaking is active, as it is once a player close by has looked at it. |
+| `drinking` | 131 | Read only. Whether a witch is drinking a potion, including the last tick when the count has reached zero. |
 
 ### LiveSlot
 
@@ -1164,6 +1214,7 @@ What the `flags` of `live_explode_with_source` are made of. Later versions may a
 | Value | Number | Means |
 | --- | --- | --- |
 | `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+| `require_owner` | 2 | Credit the loaded owner of primed TNT or a projectile in the same world. Refuse the blast if the owner is missing. |
 
 ### PauseHold
 
@@ -1173,6 +1224,91 @@ The two special values for `ticks` in `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Ends this plugin's hold. |
 | `until_released` | 4294967295 | Holds until the plugin releases it. |
+
+### NetPayloadKind
+
+What started a network callback. Later versions can add more cases, but an input that has one of these keeps it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
+| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
+| `login_declined` | 3 | The client declined a login query. The input is empty. |
+| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
+| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
+| `play_payload` | 6 | A channel received a payload in play. |
+
+### SoundFlag
+
+What `flags` of `SoundOptions` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `seed` | 1 | Use `seed`, including zero. |
+| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
+| `range` | 4 | Use `range`. Needs `inline`. |
+
+### StatisticEdit
+
+A direct change to a player's statistic.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 1 | Replace the count with a nonnegative value. |
+| `increase` | 2 | Add a positive amount. |
+| `decrease` | 3 | Subtract a positive amount. |
+
+### LootAdd
+
+What `flags` of `loot_table_add` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
+
+### LiveMobLink
+
+Another entity a mob keeps to or is after, for `live_mob_link`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `tongue_target` | 0 | What a frog's tongue goes for. |
+| `caravan_head` | 1 | The llama this llama follows. |
+| `caravan_tail` | 2 | Read only. The llama that follows this llama. |
+| `school_leader` | 3 | Read only. The fish this cod, salmon or tropical fish follows. |
+| `target` | 4 | Read only. Whom a mob is after. |
+| `wololo_target` | 5 | The sheep an evoker turns red with its spell. |
+| `head_target` | 6 | Whom a wither's middle head is after. With AI, its next tick puts it back on the wither's own target. |
+| `left_head_target` | 7 | Whom a wither's left head is after. With AI, the head shoots at them while they're in sight within 30 blocks, and lets go otherwise. |
+| `right_head_target` | 8 | The same for a wither's right head. |
+
+### LiveMobSpot
+
+A block a mob keeps in mind, for `live_mob_spot`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `jukebox` | 0 | The jukebox an allay dances to. |
+| `flight` | 1 | The block a bat flies toward. It often picks another by itself. |
+| `treasure` | 2 | The treasure a dolphin leads to. It looks for a new one when it's fed and sets out. |
+
+### LiveRaidCount
+
+What `live_raid_set` changes of a raid.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `omen` | 0 | Its raid omen level, 0 to 5. Over 1 it has a bonus wave, and once that has come it stays over 1. |
+| `waves` | 1 | How many waves it has before the bonus one, 1 to 32767, and no fewer than have come. A wave past the seventh has few raiders or none, and so does the bonus wave after it. |
+
+### BlockCheck
+
+How a block state would do at a position, as the bits of `block_check`. Test the bits you need, as later versions may set more. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `survives` | 1 | It can stay there, as a torch can on top of stone. Something else in the way doesn't count. |
+| `suffocates` | 2 | Someone with their head in it suffocates. A shulker box has to be shut. |
 
 ## Layouts
 
@@ -1994,3 +2130,197 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### BlockConditions
+
+The state, biome and climate at one loaded block. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | The resolved biome's registry entry handle at this exact block. |
+| `temperature` | `f32` | 8 | Temperature after the biome's modifier and the height adjustment for this world's sea level. |
+| `downfall` | `f32` | 12 | The same biome's downfall, independent of current weather. |
+| `state` | `u32` | 16 | The runtime block-state ID. |
+| `suffocating` | `u32` | 20 | 1 if the block suffocates here, 0 otherwise. A shulker box must have its lid closed. |
+
+### LiveRayHit
+
+One contact with a block or a fluid along the line. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | The X coordinate of the contact. |
+| `y` | `f64` | 8 | The Y coordinate of the contact. |
+| `z` | `f64` | 16 | The Z coordinate of the contact. |
+| `block_x` | `i32` | 24 | The X coordinate of the cell. |
+| `block_y` | `i32` | 28 | The Y coordinate of the cell. |
+| `block_z` | `i32` | 32 | The Z coordinate of the cell. |
+| `side` | `u32` | 36 | The side it met (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). |
+| `fluid` | `u32` | 40 | 1 for a fluid, 0 for a block. |
+| `inside` | `u32` | 44 | 1 if the point one thousandth along the original line lies inside the shape, otherwise 0. When 1, that point is the reported contact. |
+
+### WorldVoid
+
+Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+| `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
+
+### SoundOptions
+
+Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
+| `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
+| `flags` | `u32` | 12 | Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |
+
+### LiveProjectile
+
+Current projectile state. Unused fields are zero. Signed values are returned as stored, even for unusual counters. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | High 64 bits of the owner UUID. `flags & 1` marks a present owner even for an all-zero UUID. |
+| `owner_least` | `u64` | 8 | Low 64 bits of the owner UUID. |
+| `base_damage` | `f64` | 16 | Base damage for ordinary and spectral arrows. |
+| `grounded_ticks` | `i32` | 24 | Grounded despawn counter for arrows and tridents. It can reset and does not measure age. |
+| `glow_ticks` | `i32` | 28 | How many ticks a spectral arrow makes its target glow. |
+| `family` | `u32` | 32 | 1 arrow, 2 spectral arrow, 3 trident, 4 thrown (including hooks and rockets), 5 fireball (including bullets). Later versions may add families. |
+| `flags` | `u32` | 36 | 1 owner present, 2 left owner, 4 shot, 8 in ground (arrows and tridents), 16 critical (arrows only). |
+| `pickup` | `i32` | 40 | Arrows and tridents use 0 for never, 1 for allowed and 2 for creative only. |
+| `pierce` | `i32` | 44 | Piercing level for ordinary and spectral arrows. |
+
+### LiveArrowEdit
+
+Selected changes to an ordinary or spectral arrow. Unselected values are ignored. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Finite, from 0 to 2147483647 inclusive. |
+| `fields` | `u32` | 8 | Combine 1 pickup, 2 critical, 4 pierce, 8 base damage and 16 glow ticks. Select at least one field and no other bits. |
+| `pickup` | `i32` | 12 | 0 never, 1 allowed, 2 creative only. |
+| `critical` | `u32` | 16 | 0 off, 1 on. |
+| `pierce` | `i32` | 20 | Piercing level from 0 to 127. |
+| `glow_ticks` | `i32` | 24 | Nonnegative duration in ticks, spectral arrows only. |
+| `reserved` | `u32` | 28 | Must be zero even when other fields are ignored. |
+
+### LiveConversion
+
+One conversion track on a living mob. A running timer can have zero ticks left. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | The high half of the player UUID for the cure, or zero. |
+| `player_least` | `u64` | 8 | The low half of the player UUID for the cure, or zero. |
+| `elapsed` | `i32` | 16 | Exposure ticks for water, powder snow or zombification, and zero for a cure. Exposure can be -1 when clear. |
+| `remaining` | `i32` | 20 | Ticks on the running countdown, or -1 for an idle track or zombification. |
+| `flags` | `u32` | 24 | Bits 1 running, 2 immune to zombification, 4 AI disabled, 8 cure player present, 16 exposed. For zombification, running means the mob qualifies here now. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Change selected fields of one conversion track. Unselected fields must be zero. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | The high half of the cure player's UUID. |
+| `player_least` | `u64` | 8 | The low half of the cure player's UUID. |
+| `ticks` | `i32` | 16 | Countdown ticks, -1 to stop and clear exposure, or 0 to 300 elapsed ticks for zombification. |
+| `fields` | `u32` | 20 | Bits 1 set ticks, 2 set or clear cure player, 4 player present, 8 set immunity, 16 immune, 32 quiet cure start. A cure needs a running timer to keep a player. |
+
+### LiveMobTimer
+
+One mob timer. The meaning of ticks depends on the kind of timer. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticks left on a vex's life limit, ticks lived by an endermite or an allay's duplication cooldown. |
+| `flags` | `u32` | 4 | Bits 1 timer present, 2 persistence required, 4 allay ready to duplicate, 8 AI disabled. A vex with no limit reports zero ticks and clears bit 1. |
+
+### LiveCreeperFuse
+
+A creeper's current fuse, before its next tick. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks already spent swelling. A fall can leave this negative on a short fuse. |
+| `duration` | `i32` | 4 | Ticks at which the creeper explodes. |
+| `radius` | `i32` | 8 | Base explosion radius, before power doubles it. |
+| `direction` | `i32` | 12 | Current swelling direction. |
+| `flags` | `u32` | 16 | Bits 1 ignited, 2 powered, 4 AI disabled. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Change a creeper's fuse in place. Fields left out must be zero. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Elapsed ticks from zero through the resulting duration. |
+| `duration` | `i32` | 4 | Fuse duration from 1 to 32767 ticks. |
+| `radius` | `i32` | 8 | Base radius from 0 to 64. |
+| `fields` | `u32` | 12 | Bits 1 set elapsed, 2 set duration, 4 set radius, 8 set ignition, 16 ignited, 32 set power, 64 powered. Clearing ignition also starts defusing. |
+
+### LiveBeeTimers
+
+A bee's counters and flags before its next tick. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks without nectar since pollination. |
+| `hive_delay` | `i32` | 4 | Ticks until the bee may enter a hive. |
+| `crops` | `i32` | 8 | Crops grown since pollination. |
+| `since_sting` | `i32` | 12 | Ticks since the bee stung. |
+| `anger_ticks` | `i32` | 16 | Remaining anger in ticks, at most 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 nectar, 2 stung, 4 rolling, 8 pollinating, 16 AI disabled. |
+
+### LiveBeeEdit
+
+Change a bee's counters and flags together. Unselected fields must be zero. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Nonnegative ticks without nectar. Use zero if the bee will have nectar. |
+| `hive_delay` | `i32` | 4 | Nonnegative delay before entering a hive. |
+| `crops` | `i32` | 8 | Nonnegative crop count. |
+| `since_sting` | `i32` | 12 | Ticks since stinging from 0 to 1200. |
+| `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the anger, and a bee with AI drops its target on its next tick. |
+| `fields` | `u32` | 20 | Bits 1 set ticks without nectar, 2 set hive delay, 4 set crops, 8 set sting ticks, 16 set anger, 32 set nectar, 64 nectar present, 128 set stung, 256 stung. |
+
+### LiveRaid
+
+A raid of a world. 64 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | How many ticks it's been going. |
+| `id` | `i32` | 8 | Its ID in its world. Zero can be one. |
+| `raid_status` | `u32` | 12 | A `LiveRaidStatus`. |
+| `x` | `i32` | 16 | Its center's x. |
+| `y` | `i32` | 20 | Its center's y. |
+| `z` | `i32` | 24 | Its center's z. |
+| `omen` | `i32` | 28 | Its raid omen level, 0 to 5. |
+| `waves` | `i32` | 32 | How many waves it has before the bonus one. |
+| `spawned` | `i32` | 36 | How many waves have come, the bonus one included. |
+| `raiders` | `i32` | 40 | How many raiders are in it. |
+| `heroes` | `i32` | 44 | How many players `live_raid_heroes` gives. |
+| `health` | `f32` | 48 | The health of its raiders that are loaded, together. |
+| `started` | `u32` | 52 | 1 once it has begun to spawn waves. |
+| `active` | `u32` | 56 | 1 while its center is loaded. |
+| `bonus` | `u32` | 60 | 1 if it has a bonus wave. |
+
+### BlockSignals
+
+The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in the lowest 4, then up, north, south, west and east. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | What the block on each side gives this one. |
+| `direct` | `u32` | 4 | What the block on each side powers this one with directly, as a repeater does the block in front of it. |
+| `given` | `u32` | 8 | What this block gives the block on each side. |
+| `dust` | `u32` | 12 | The power of the redstone dust on each side, 0 for any other block. |

@@ -22,7 +22,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 | `/plugin rollback` | Forteller hva som skjer hvis du angrer siste endring. `/plugin rollback confirm` gjør det |
 | `/plugin reload <id>`, `/plugin reload all` | Laster inn filen til en plugin på nytt mens serveren kjører ([Laste inn på nytt](../plugins/reloading.md)) |
 
-I chatten åpner navnet på en plugin siden den har i butikken, og knappene etter navnet tar deg til neste steg. En knapp som endrer serveren, setter bare kommandoen inn i chatfeltet. Ingenting skjer før du sender den.
+I chatten viser navnet på en plugin mer om den, og tittelen på det svaret åpner siden den har i butikken. Knappen til høyre tar deg til neste steg. En knapp som endrer serveren, setter bare kommandoen inn i chatfeltet. Ingenting skjer før du sender den.
 
 Bruker du RCON, kommer svarene i serverloggen. RCON kan bare installere, oppdatere, fjerne eller tilbakestille plugins med `restart-into-from-rcon=true`.
 

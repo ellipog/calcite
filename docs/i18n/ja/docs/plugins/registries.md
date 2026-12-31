@@ -34,7 +34,7 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まり、`i32` 内から始まるなら 2,147,483,647 を超えない `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base`、`crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings`、`breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（リテラルの `List<String>`）、`storage`、`reloadable`、`retired`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `template`、`display`（`String`）、`width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable`、`ignore_rider_moves`（`bool`）、`pick_item`（`String`）、`held`（3 個の数値のリストの SNBT を書いた `String`）、`mob`（コンパウンドの SNBT を書いた `String`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 | `@fluid(id)` | フィールドとその既定値を定義のキーとする液体：`block`、`bucket`（`String`）、`tick_rate`、`spread`、`slope_distance`（`i32`）、`source_conversion`（`bool`）、`turns_lava`（`List<String>`）、`physics`（`String`: `none`、`water`、`lava`）、`fall_distance`（`f32`）、`translation_key`（`String`、クライアントが名前の翻訳に使うキー。既定はブロックのもの）。`REGISTRY_FLUID` の定義も同じキーを使います。 |
 
@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## 呼び出し {#calls}
 
-これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` は[専用の節](#recipes)で説明しています。
+これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` と `loot_table_add` は、それぞれ専用の節で説明しています：[レシピ](#recipes)、[ルートテーブル](#loot-tables)。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
@@ -99,6 +99,24 @@ import calcite.registry_sets.{RegistrySet}
 fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
     let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
     return try logs.contains(ctx, block)
+}
+```
+
+ネイティブプラグインのライブインスタンスでは、`set.snapshot(ctx)` がタグをパックの順序で展開し、明示的なリストは追加順に検証します。得られた `RegistrySnapshot` には各名前が一度だけ入ります。空のタグは読み取れます。存在しないタグは `not_found`、ルートテーブルとディメンションは `unsupported` を返します。タグのスナップショットでは無効化されたアイテムを飛ばし、残りのエントリの順序を保ちます。明示的なリストには WebAssembly を含むすべてのスコープで `set.explicit_snapshot(ctx)` を使えます。
+
+`len()` で件数を取得し、`names()` で名前を順にたどれます。保存した名前は `contains_name`、現在のハンドルは `contains(ctx, entry)` で確認します。`entries(ctx)` はすべての名前を解決し直します。一つでも失敗すると途中までのリストは返しません。ライブインスタンスに保存したスナップショットの名前は `/reload` 後も変わりません。変更を確認するには元の集合のスナップショットを取り直してください。`/plugin reload` はライブインスタンスを置き換え、保存していたスナップショットを破棄します。
+
+`intersection` と `difference` は左側の順序を保ちます。`union` は右側で初めて現れる名前をその順に追加します。異なるレジストリを組み合わせると、空のスナップショットでも `bad_argument` になります。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
 }
 ```
 
@@ -139,6 +157,10 @@ API 1.122 から、プラグイン独自のイベントに範囲と周波数を�
 
 以前の API や `notification` のない定義は名前だけを保持します。設定を読むと `unsupported`、送信すると `not_found` を返します。
 
+## 効果とポーション {#effects-and-potions}
+
+`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色と分類が得られます。`modifiers` のリストで移動速度の変化量を確認できます。`potion_effects(ctx, potion, 0.5f32)` は持続時間を半分にした `List<ItemEffect>` を返します。端数は切り捨て、最短は 1 ティックです。`effect(ctx, dose)` でその強さに応じた効果の定義を読み取れます。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
+
 ## タグファイル {#tag-files}
 
 `calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
 
+## ダイアログの一覧 {#dialog-lists}
+
+`calcite.dialog_lists` でデータパックのメニューを作れます。返された JSON を `data/garden/dialog/guide.json` に保存し、タグを `data/garden/tags/dialog/trails.json` に定義します。回答をプラグインで受け取るには[仮想ダイアログ](virtual-objects.md#dialogs)を参照してください。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` には一覧全体を表すタグ ID を `#` なしで渡します。`Dialogs.Entries` は名前で参照したダイアログとインラインのダイアログの順序や重複を保ちます。`DialogList.read` は空の一覧や単独の項目も受け付けます。項目が一つだけなら `json` はその項目を直接書き出します。名前とタグで名前空間を省略すると `minecraft` になります。
+
+`columns` の既定値は 2 で、正の値が必要です。`button_width` の既定値は 150 で、範囲は 1～1024 です。`after_action` を `none` にするには `pause` を false にします。`DialogList.live` は ID で選択されたパックのファイルを読みます。サーバーはパックの読み込み時に ID とタグを解決し、リッチテキスト、アクション、本文の要素、入力欄を検証します。
+
+`/reload` はタグを読み直しますが、ダイアログには起動時に読み込んだ定義を使い続けます。ダイアログファイルを編集すると `DialogList.live` で新版を読めても、サーバーを再起動するまでプレイヤーには旧版が送られます。
+
+一覧を [`dialog_show`](virtual-objects.md#pause-screen-dialogs) で表示する場合や Esc 画面から開く場合は、`to_bytes(parse_snbt("{json}")!)` で JSON を NBT に変換します。`to_bytes` は `calcite.kit`、`parse_snbt` は `std.nbt` にあります。どちらの呼び出しも入れ子は 64 段までです。データパックのファイルではさらに深くできます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
-| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
+| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。`modifiers` は効果が続く間の変更のリストです。各項目の `attribute` はバニラの属性で、同じものは一度しか指定できません。`amount` はレベルごとの量、`operation` は `add_value`（既定）、`add_multiplied_base`、`add_multiplied_total` のいずれかです。それ以外の働きはプラグインが行います。プレイヤーとモブは保存後も効果を保ち、`/effect` では ID で付与できます。クライアントには、再マッピングに含まれる場合だけ伝えられます。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
@@ -189,6 +243,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
+
+アイテムの定義にも `storage: 1b` を入れられます。ほかのプラグインのライブインスタンスは、`live_item_storage_read` と `live_item_storage_move` でその中身を読み取り、変更できます。[ライブインスタンス](live-instance.md#containers-and-stacks)を参照してください。
 
 ### 回転するブロック {#blocks-that-turn}
 
@@ -251,6 +307,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
+
+ロード後は `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) でアイテムの種類を確認できます。この関数は `calcite.enchantments` にあります。`primary: true` を付けると、アイテムが優先対象かどうかを確認できます。レベルに応じた抽選では、通常の本（`minecraft:book`）に対してこの確認を省略します。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) は双方の排他条件を調べ、同じエンチャントも競合と判定します。有効なレベルや保存されたレベルには `levels.conflicts(ctx, id)` を使います。競合がすでにあっても、存在しない名前があればエラーになります。
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) はコスト 20、シード 42 で選んだ組（エンチャントの完全な ID、レベル）を抽選順に並べた独立した `List` を返します。スタックの `enchantable` の値と `minecraft:in_enchanting_table` を使います。`tag: ""` を指定するとすべてのエンチャントが対象です。存在しないタグはエラーになります。該当するものがなければリストは空です。通常の本では、選ばれたレベルが保存の候補になります。組み合わせる前に既存のレベルを別途確認してください。プレビューはアイテム、インベントリ、経験値、プレイヤーのシードを変更しません。プレビューはエンチャントテーブルの最後の処理の前までを示します。通常の本に複数のエンチャントが選ばれた場合、テーブルはその中から無作為に 1 つを取り除きます。候補が残っていればヒントを抽選します。
 
 バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
 
@@ -504,6 +564,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `ItemEdit` の `ArmorTrim.set` と `ArmorTrim.read` は、名前による参照とインライン定義の両方に対応しています。`set_banner_layers` と `banner_layers` も同様です。インラインの装飾の説明には `Tag` を使います。鍛冶の材料には `TrimMaterialRef.set` を使ってください。`set_painting` と `set_pottery_pattern` はレジストリキーを受け取ります。`build` を呼び出すと参照を検証できます。
 
+### 設置した旗と飾り壺 {#placed-banners-and-decorated-pots}
+
+自分のリージョン内で読み込み済みのブロックを参照できます。サーバースコープでは `whole_world` を使います。同じブロックの変更をキューに入れる前に読み取ってください。`PlacedBanner.read` はブロック状態から地色を取得し、名前の書式と模様の重なり順を保持します。`DecoratedPot.read` は壺を開かずにスナップショットを取得します。どちらも `decode(ctx, state, bytes)` で保存済みデータを読み取れます。
+
+`back`、`left`、`right`、`front` は壺の向きを基準にします。各面には省略可能な `ItemEdit` テンプレートがあり、未指定の面とレンガを指定した面は区別されます。アイテムから同じ四面を読み取るには `pot_decorations(ctx, item)` を使います。装飾には無効になっているエンチャントも残ります。各面のテンプレートと壺の中のスタックは、現在のスタック上限が低くても、保存済みの数量が 1～99 個ならそのまま保持します。書き込む前に `build(ctx)` で各スタックを検証してください。
+
+`PotContents.Empty` は空の壺、`PotContents.Item` は中のスタック、`PotContents.Loot` は抽選前のルートテーブルとそのシードを表します。`LootTableSeed` の数値は小数点以下を切り下げ、省略時は 0 とします。`LootTable` がなければシードは無視されます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## レシピ {#recipes}
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
@@ -567,11 +647,84 @@ impl Part for Recipes {
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 
+`calcite.recipes` には必要に応じて使えるヘルパーが 4 種類あります。いずれも `.json()` で `Json` を返します。ロード時に `.register(ctx)` を呼ぶと `recipe_register` でレシピを登録します。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` の `Cooker` には `Furnace`、`BlastFurnace`、`Smoker`、`Campfire` のいずれかを指定します。`ticks` は 1～32767、`experience` は 0～32767 です。焚き火では経験値を 0 にします。
+
+`CraftingRecipe` には `CraftingGrid.Shaped(rows, keys)`、`Shapeless(ingredients)`、`Transmute(input, material, count)` のいずれかを使います。定形と不定形のレシピでは `GridIngredient` でアイテムタグやコンポーネントを照合できます。
+
+石切台には `StonecuttingRecipe` を使います。`SmithingRecipe` には `SmithingResult.Transform(RecipeResult)` または `SmithingResult.Trim(pattern)` を指定します。装飾には `template`、`base`、`addition` の 3 組の入力がすべて必要です。調理、石切り、鍛冶、変換の材料には、Minecraft 標準のアイテム名を 1 つ以上含むリストを使います。タグは使えません。
+
+`RecipeResult` には `item`、`count` と、省略可能な `components` を指定します。コンポーネントには `IngredientPart` の値を使います。サーバーは引き続きレジストリの項目、所有権、スタック上限、模様、レシピのサイズを確認します。`Transmute` の `count` は素材スロットの数で、1～8 です。完成品は個数を 1 にし、コンポーネントは付けられません。入力、素材、完成品に同じアイテムは使えません。`SmithingResult.Transform` の完成品も個数は 1 です。1 つのリストに同じアイテムを 2 回書くことはできません。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
+
+## ルートテーブル {#loot-tables}
+
+`loot_table_add(table, definition, flags)` は、プラグインの読み込み中にルートテーブルへプールを追加します。対象はバニラ、データパック、プラグイン自身のどのテーブルでもかまいません。`registries` と API 1.157 が必要です。
+
+`definition` は `pools` だけを含む JSON テキストで、データパックのテーブルと同じ書き方をします。追加したプールは、テーブル自身のプールの後に、プラグインの読み込み順で抽選されます。サーバーは起動時と `/reload` のたびに、データパックを読み込むときに追加します。そのため、抽選時にプラグインのコードは実行されません。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+`flags` が 0 の場合、ワールドのデータパックが提供するテーブルはそのまま残ります。そこにも追加するには `LOOT_ADD_DATA_PACKS` を渡します。
+
+使えない追加は除外され、理由がプラグイン名とともにログに記録されます。テーブルが存在しない場合、プールを読み取れない場合、存在しないものを参照している場合です。自分自身を含むテーブルのように、プラグインのプールが原因でデータパックを読み込めなくなる場合は、そのプラグインの追加がすべて除外されます。
+
+既定では、プラグインのリロード時に同じ追加を同じ順序で宣言する必要があります。`plugin-reload-registry-policy=reconfigure` の場合は、新しい一覧が古い一覧を置き換え、テーブルは次の `/reload` で変わります。
+
+追加があるサーバーは起動キャッシュを使わないため、起動に時間がかかります。各テーブルが次のテーブルを何度も参照する長い連鎖があると、読み込みが非常に遅くなることがあります。テーブルが 512 階層を超えるプールは除外されます。無効になったプラグインのプールは、次の `/reload` でなくなります。
+
+テーブルが ID でないか 256 バイトを超える場合、定義が 8192 バイトを超えるか空でない `pools` のリスト以外を含む場合、その他のフラグを渡した場合は `bad_argument` で失敗します。プラグインの追加が 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 
 ## 楽器とジュークボックスの曲 {#instruments-and-jukebox-songs}
 

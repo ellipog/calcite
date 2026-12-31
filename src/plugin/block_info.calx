@@ -1,21 +1,24 @@
-/// What `block_info`, `block_shape` and `block_poi` answer from: the facts and shapes the server's own rules go
-/// by, for vanilla's states and the custom blocks'. They're made when a plugin first asks and kept
-/// for every call after it, so a server where none asks has none.
+/// What `block_info`, `block_traits`, `block_shape` and `block_poi` answer from: the facts and shapes the
+/// server's own rules go by, for vanilla's states and the custom blocks'. They're made when a plugin
+/// first asks and kept for every call after it, so a server where none asks has none. The calls that
+/// read a block where it stands take its shapes from here too.
 module plugin.block_info
 
-import plugin.abi_v1.{BLOCK_FLAG_AIR, BLOCK_FLAG_COLLIDES, BLOCK_FLAG_CONDUCTOR, BLOCK_FLAG_FALLS, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_LIQUID, BLOCK_FLAG_NEEDS_TOOL, BLOCK_FLAG_OPAQUE, BLOCK_FLAG_RANDOM_TICKS, BLOCK_FLAG_REPLACEABLE, BLOCK_FLAG_SOLID, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM}
+import plugin.abi_v1.{BLOCK_FLAG_AIR, BLOCK_FLAG_COLLIDES, BLOCK_FLAG_CONDUCTOR, BLOCK_FLAG_FALLS, BLOCK_FLAG_FLUID_SOURCE, BLOCK_FLAG_FULL_CUBE, BLOCK_FLAG_HELD_BY_BLOCK_ENTITY, BLOCK_FLAG_LAVA_BURNS, BLOCK_FLAG_LIQUID, BLOCK_FLAG_NEEDS_TOOL, BLOCK_FLAG_OPAQUE, BLOCK_FLAG_RANDOM_TICKS, BLOCK_FLAG_REPLACEABLE, BLOCK_FLAG_SOLID, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockInfo, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM}
 import plugin.registries.{PluginRegistries, entry_handle}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import std.bytes.{put_f64_le}
-import world.block_facts.{items_of_blocks, needs_tool_blocks, state_map_colors}
-import world.block_flags.{RANDOMLY_TICKING}
+import world.block_facts.{block_sound_set_keys, break_sound_names, fall_sound_names, hit_sound_names, items_of_blocks, needs_tool_blocks, place_sound_names, place_sound_pitches, place_sound_volumes, state_map_colors, step_sound_names}
+import world.block_flags.{CAN_OCCLUDE, RANDOMLY_TICKING}
 import world.chunk.{BlockStates}
-import world.movement.{BlockFactors}
-import world.outline.{Outlines}
+import world.collision.{Aabb}
+import world.digging.{properties_match}
+import world.movement.{MovementStates}
 import world.pistons.{push_of}
-import world.state_shapes.{ShapeTable}
 import world.states.{StateCodec}
-import worldgen.facts.{BlockSet, FULL, Facts}
+import worldgen.facts.{BlockSet, CENTER, FULL, Facts, IGNORE_ENTITY, PUSH_PULL, RIGID}
 
 /// The bytes of one of `block_shape`'s boxes: its least corner, then its greatest, an `f64` each.
 pub const SHAPE_BOX_SIZE: usize = 48
@@ -29,16 +32,18 @@ pub struct BlockTables {
     entities: Map<u32, u64>
     // The ID of the item each block is placed from, `asItem`, 0 for none.
     items: List<u32>
-    factors: BlockFactors
     colors: List<u32>
     falling: BlockSet
     // The blocks that fall only where they hang, as pointed dripstone does.
     hanging: BlockSet
-    collision: ShapeTable
-    outlines: Outlines
+    /// Every state's shapes, also where it stands, and how blocks are to walk on.
+    pub movement: MovementStates
 }
 
 impl BlockTables {
+    /// The facts they were made from, which turn and mirror states too.
+    pub fn turns(self) -> Facts { return self.facts.copy() }
+
     /// The tables of vanilla's blocks, as `vanilla` has them, with `custom`'s after them, `states`
     /// numbering them all.
     pub fn new(vanilla: Registries, custom: PluginRegistries, states: StateCodec) -> BlockTables {
@@ -72,8 +77,7 @@ impl BlockTables {
         table.extend_colors(mut colors)
         return BlockTables {
             total: states.total(), needs_tool: needs_tool, entities: entities, items: items,
-            factors: BlockFactors.new(facts), colors: colors, falling: falling, hanging: hanging,
-            collision: facts.movement_shapes(), outlines: Outlines.with_table(some(table)), facts: facts,
+            colors: colors, falling: falling, hanging: hanging, movement: MovementStates.new(facts), facts: facts,
         }
     }
 
@@ -87,11 +91,48 @@ impl BlockTables {
         return if state < self.total { some(self.facts.poi(state)) } else { none }
     }
 
+    /// How many layers the composter `state` holds, none for any other block.
+    pub fn composter_level(self, state: u32) -> i32? {
+        if state >= self.total or not self.facts.is_a_str(self.facts.block(state), "ComposterBlock") { return none }
+        return self.facts.get_int(state, "level")
+    }
+
+    /// Whether `state` matches `wanted`, a `BlockPredicate`. Tags are read from `packs`, as the tables
+    /// outlast a data reload. None where it asks for the data of a block entity.
+    pub fn matches(self, packs: Registries, wanted: JavaHashMap<String, Tag>, state: u32) -> bool? {
+        if state >= self.total { return none }
+        if let blocks = wanted.find("blocks") {
+            if not self.is_among(packs, blocks, self.facts.block(state)) { return some(false) }
+        }
+        if let values = wanted.find("state") {
+            if not properties_match(self.facts, values, state) { return some(false) }
+        }
+        for key in ["nbt", "components", "predicates"] {
+            if wanted.contains(key) { return if self.facts.has_block_entity(state) { none } else { some(false) } }
+        }
+        return some(true)
+    }
+
+    // Whether the block is in a `HolderSet`: an ID, a tag or a list.
+    fn is_among(self, packs: Registries, blocks: Tag, block: u32) -> bool {
+        match blocks {
+            Tag.Str(name) => {
+                if not name.starts_with("#") { return self.facts.block_named(name) == some(block) }
+                let at = packs.find_builtin(String("block")) else return false
+                return packs.builtin[at].tag_has(name[1..].copy(), i32.wrap(block))
+            },
+            Tag.List(each) => return each.any(|one| self.is_among(packs, one, block)),
+            _ => return false,
+        }
+    }
+
     fn described(self, f: Facts, state: u32) -> BlockInfo {
         let block = f.block(state)
         var flags = 0u32
         if f.is_air(state) { flags |= BLOCK_FLAG_AIR }
         if f.is_solid(state) { flags |= BLOCK_FLAG_SOLID }
+        let reaction = f.push_reaction(block)
+        if f.has_block_entity(state) and not f.unbreakable(block) and (reaction == PUSH_PULL or reaction == IGNORE_ENTITY) { flags |= BLOCK_FLAG_HELD_BY_BLOCK_ENTITY }
         if f.replaceable(state) { flags |= BLOCK_FLAG_REPLACEABLE }
         if f.is_liquid(state) { flags |= BLOCK_FLAG_LIQUID }
         if f.is_source(state) { flags |= BLOCK_FLAG_FLUID_SOURCE }
@@ -126,7 +167,7 @@ impl BlockTables {
             burn_odds: u32.wrap(f.burn_odds(state)),
             sturdy: sturdy,
             item: if self.items[usize(block)] == 0 { 0u64 } else { entry_handle(REGISTRY_ITEM, self.items[usize(block)]).raw },
-            slipperiness: f.own_friction(state) ?? self.factors.friction(block),
+            slipperiness: f.own_friction(state) ?? self.movement.friction(block),
             map_color: self.colors[usize(state)],
         }
     }
@@ -136,17 +177,65 @@ impl BlockTables {
     pub fn shape(self, state: u32, kind: u32, out: mut List<u8>) -> bool {
         if state >= self.total { return false }
         if kind == BLOCK_SHAPE_KIND_COLLISION {
-            let shape = usize(self.collision.shapes[usize(state)])
-            for at in usize(self.collision.starts[shape]) * 6..usize(self.collision.starts[shape + 1]) * 6 {
-                put_f64_le(mut out, self.collision.boxes[at])
-            }
+            put_boxes(mut out, self.movement.plain_boxes(state))
             return true
         }
         if kind != BLOCK_SHAPE_KIND_OUTLINE { return false }
-        for b in self.outlines.plain_boxes(state) {
-            for c in [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z] { put_f64_le(mut out, c) }
-        }
+        put_boxes(mut out, self.movement.plain_outline(state))
         return true
+    }
+
+    /// What `block_traits` says of `state`, none for a number that isn't a state. Its sounds are its
+    /// set's entry in the data packs `items` was loaded with (D3033).
+    pub fn traits(self, state: u32, items: ItemCodecs) -> Tag? {
+        return if state < self.total { some(traits_of(self.facts, state, items)) } else { none }
+    }
+}
+
+fn traits_of(f: Facts, state: u32, items: ItemCodecs) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    // In `PushReaction`'s order, as a custom block's definition names them.
+    let reactions = ["push_pull", "push", "popped", "immoveable", "ignore_entity"]
+    fields.insert(String("push"), Tag.Str(String(reactions[usize(f.push_reaction(f.block(state)))])))
+    fields.insert(String("occludes"), Tag.Byte(if f.flags(state) & CAN_OCCLUDE != 0 { 1 } else { 0 }))
+    for (name, support) in [("center", CENTER), ("rigid", RIGID)] {
+        var faces = 0
+        for d in 0..6 {
+            if f.sturdy(state, d, support) { faces |= 1 << d }
+        }
+        fields.insert(String(name), Tag.Int(faces))
+    }
+    let at = f.sound_index(state)
+    let key = String(block_sound_set_keys()[at])
+    var sounds: Tag? = none
+    if not key.is_empty() {
+        sounds = items.synced_entry_tag("minecraft:block_sound_set", key)
+        fields.insert(String("sound_set"), Tag.Str(key))
+    }
+    fields.insert(String("sounds"), sounds ?? own_sounds(at))
+    return Tag.Compound(fields)
+}
+
+// The sound set at `at` as the server plays it where no data pack has an entry for it, `BlockSounds.new`,
+// written as an entry.
+fn own_sounds(at: usize) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("volume"), Tag.Float(place_sound_volumes()[at]))
+    fields.insert(String("pitch"), Tag.Float(place_sound_pitches()[at]))
+    let named: List<(str, List<str>)> = [
+        ("break_sound", break_sound_names()), ("step_sound", step_sound_names()), ("place_sound", place_sound_names()),
+        ("hit_sound", hit_sound_names()), ("fall_sound", fall_sound_names()),
+    ]
+    for (field, names) in named {
+        if not names[at].is_empty() { fields.insert(String(field), Tag.Str("minecraft:{names[at]}")) }
+    }
+    return Tag.Compound(fields)
+}
+
+/// Writes `boxes` onto `out`, `SHAPE_BOX_SIZE` bytes each.
+pub fn put_boxes(out: mut List<u8>, boxes: List<Aabb>) {
+    for b in boxes {
+        for c in [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z] { put_f64_le(mut out, c) }
     }
 }
 

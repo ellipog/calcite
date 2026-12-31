@@ -204,7 +204,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_block_entity_read
 
-Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`.
+Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`. Seit 1.173 wird das andere Plugin vorher mit `block_entity_read` gefragt, sodass auch enthalten ist, was es nur im Speicher hielt. Nicht gefragt wird ein Plugin, das mitten in einem Aufruf ist oder dessen Instanz nicht läuft. Solange ein anderes Plugin dieses hier fragt, wird keines gefragt: Dann kommt, was zuletzt geschrieben wurde. Hielten andere Plugins den Tick schon so lange auf, wie der Watchdog es zulässt, lautet das Ergebnis `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound.
 
 ## live_block_entity_write
 
-Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla.
+Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla. Seit 1.173 erfährt das Plugin einer fremden Blockentität davon durch `block_entity_data`, nach `place` des Blocks. Bis dahin ergeben Container- und Speicheraufrufe für diesen Block `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_set
 
-Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück.
+Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück. Die Felder ab `interested` nehmen 0 oder 1 oder eine ganze Zahl aus ihrem Bereich an. Sie wirken so, wie es die KI des Mobs selbst täte, und diese kann sie im nächsten Tick wieder ändern. Es gelten dieselben Fehler wie bei `live_entity_get`. `conflict` kommt zurück, wenn ein anderes Plugin den Mob schützt oder er dafür erst etwas tun muss, zum Beispiel trinken.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_get
 
-Liest `fishing_max_distance`, `air_drag`, `default_gravity` oder `gravity`. Andere Felder und nicht verfügbare Bewegungswerte ergeben `unsupported`, unbekannte Felder und die Abfrage der Schnurlänge ohne Angelhaken `bad_argument`, fehlende Entitäten `stale_handle`.
+Liest `fishing_max_distance`, `air_drag`, `default_gravity` und `gravity`, seit 1.175 auch `sitting` und was ein Mob gerade tut, also `interested` und die Felder danach. Andere Felder, nicht verfügbare Bewegungswerte und `sitting` bei allem, was nicht sitzen kann, ergeben `unsupported`, unbekannte Felder und solche, die es bei dieser Art von Entität nicht gibt, `bad_argument`, fehlende Entitäten `stale_handle`. Was ein Mob gerade tut, kann außerdem `not_found` ergeben, wenn sein Chunk nicht vollständig geladen ist, und `conflict` oder `out_of_region`, solange eine Region ihn bearbeitet.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2874,3 +2874,1052 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_entity_sounds
+
+Liest auch bei stummgeschalteten Entitäten die Geräusche. Die Abfrage spielt nichts ab, ändert keinen Zustand und zieht keine Zufallszahlen. `ambient` richtet sich nach dem aktuellen Zustand und liefert bei einer Zufallsauswahl den üblichen Laut.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine aktive Entität. |
+| `damage` | `str` | Schadensart für das Verletzungsgeräusch des Spielers und die Prüfung der Wolfsrüstung. Eine unbekannte Art ergibt `not_found`. |
+
+Ergebnis: `bytes`. Ein NBT-Compound enthält immer `source` (Int, ein Wert aus `SoundSource`), `step_from_block` (Byte, 0 oder 1) und die Geräusch-IDs `swim`, `splash`, `fast_splash` (String). Weitere mögliche IDs vom Typ String sind `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Nicht verfügbare oder abgeschaltete Geräusche fehlen. Fehlt `step`, bestimmt bei 1 der Block unter den Füßen das Geräusch. Bei 0 gibt es kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` (Float) und `ambient_interval` (Int, in Ticks). Eine Schaufensterpuppe hat beides nicht. Ignoriere unbekannte Schlüssel, die später hinzukommen.
+
+## live_clip_hits
+
+Durchläuft die Zellen in der Reihenfolge von `live_clip` mit den ursprünglichen Endpunkten, höchstens 4096 Blöcke je Achse. Trifft die Strecke in einer Zelle Block und Flüssigkeit, kommen beide Treffer zurück, der nähere zuerst. Bei genau gleichem Abstand kommt der Block zuerst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Der Startpunkt. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Der Endpunkt. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form jedes Blocks zählt. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
+
+Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treffer. Ohne Flüssigkeiten bleiben nur Blocktreffer. Ohne Treffer oder bei einer Strecke der Länge null bleibt die Liste leer.
+
+## live_entity_weapon
+
+Liest den Angriffsstapel zum Zeitpunkt des Live-Aufrufs einschließlich früherer Live-Änderungen. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Entität in einer beliebigen geladenen Welt. |
+
+Ergebnis: `bytes`. Derselbe Verbund und dieselbe Größenbegrenzung wie bei `entity_weapon`. Zum Lesen dient `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Ändert eine Statistik sofort, ohne Punkte zu vergeben oder ein Ziel zurückzusetzen. Berücksichtigt ausstehende Änderungen. Liefert `conflict` bei abweichendem Zählerstand oder mehrdeutigem Schlüssel, `not_found` bei unbekannter Statistik und `bad_argument` bei ungültiger Änderung oder einem Ergebnis außerhalb von 0 bis 2147483647.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `kind` | `str` | Der Typ der Statistik, `minecraft:custom` oder `minecraft:used` zum Beispiel. |
+| `name` | `str` | Was gezählt wird. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Die gewünschte Änderung. |
+| `amount` | `i32` | Der neue Zählerstand oder der zu addierende oder abzuziehende Betrag. |
+| `expected` | `i32` | Der erwartete Zählerstand oder -1, um den Vergleich auszulassen. |
+
+Gibt die Anzahl zurück. Der neue Zählerstand.
+
+## live_team
+
+Liest ein bestehendes Scoreboard-Team. Fehlt das Team, ergibt der Aufruf `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 256 KiB. Es enthält die Zeichenkette `name` und die Ganzzahlen `serial` (positiv) und `count` (Mitgliederzahl). `title`, `prefix` und `suffix` sind Textkomponenten. Die Ganzzahl `color` reicht von 0 bis 15. -1 steht für keine Farbe. `friendly_fire` und `see_friendly_invisibles` sind Bytes mit dem Wert 0 oder 1. Die Zeichenketten `name_tag_visibility` und `death_message_visibility` sind `always`, `never`, `hideForOtherTeams` oder `hideForOwnTeam`, `collision_rule` ist `always`, `never`, `pushOtherTeams` oder `pushOwnTeam`. Spätere Versionen können Farben und Regeln ergänzen.
+
+## live_team_of
+
+Ermittelt das Team eines Scoreboard-Eintrags.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `holder` | `str` | Der genaue, nicht leere Eintrag. Mehr als 1.024 UTF-8-Bytes ergeben `budget_exceeded`. |
+
+Ergebnis: `bytes`. Die Momentaufnahme wie bei `live_team` oder null Bytes, wenn der Eintrag keinem Team angehört.
+
+## live_team_entry
+
+Ermittelt den Scoreboard-Eintrag einer Entität. Ein veraltetes Handle ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, auch ein Spieler. |
+
+Ergebnis: `str`. Der Spielername oder die UUID einer anderen Entität als Text. Ein Teil eines Enderdrachen ergibt die UUID des Drachen.
+
+## live_team_members
+
+Liest alle Mitglieder in der Reihenfolge des Spiels. Fehlt das Team, ergibt der Aufruf `not_found`, bei abweichender Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Größere Listen ergeben `budget_exceeded`.
+
+## live_team_edit
+
+Ändert ein bestehendes Team sofort. Ausgelassene Einstellungen behalten ihren Wert. Gibt nur dann true zurück, wenn sich ein Wert ändert. Fehlt das Team, ergibt der Aufruf `not_found`, bei abweichender Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+| `changes` | `bytes` | Ein nicht leeres, unbenanntes NBT-Compound mit höchstens 256 KiB. Verwende die Einstellungen aus `live_team`. Die Felder `name`, `serial` und `count` lassen sich nur lesen. Unbekannte Felder oder fehlerhafte Daten ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_team_move
+
+Prüft vor dem Verschieben beide Teams und alle Einträge, auch bei gleichem Ausgangs- und Zielteam. Fehlt ein Team, ergibt der Aufruf `not_found`. Eine abweichende Seriennummer oder Teamzugehörigkeit ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `source` | `str` | Der genaue Name des Ausgangsteams. Eine leere Zeichenkette setzt voraus, dass die Einträge keinem Team angehören. |
+| `source_serial` | `i32` | Die positive Seriennummer des Teams oder 0 bei leerem Namen. |
+| `destination` | `str` | Der genaue Name des Zielteams oder eine leere Zeichenkette zum Verlassen des Teams. |
+| `destination_serial` | `i32` | Die positive Seriennummer des Teams oder 0 bei leerem Namen. |
+| `entries` | `bytes` | Eine unbenannte NBT-Liste mit 1 bis 256 verschiedenen, nicht leeren Zeichenketten von je höchstens 1.024 UTF-8-Bytes und insgesamt höchstens 1 MiB. Ungültige Daten ergeben `bad_argument`, eine Überschreitung der Grenzen `budget_exceeded`. Das gilt auch, wenn Name, Einstellungen und Mitglieder des Zielteams danach zusammen mehr als 1 MiB belegen würden. |
+
+Gibt die Anzahl zurück. Die Zahl der Einträge, deren Teamzugehörigkeit sich geändert hat.
+
+## live_spawner
+
+Liest die aktuellen Werte eines gewöhnlichen Monsterspawners. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler sind Int-Werte. Enthält `SpawnData` und `SpawnPotentials`, falls vorhanden, sowie die Bytes `player_in_range` und `spawner_blocks_work`. Beim Lesen wird kein Zufallswert gezogen.
+
+## live_cart_spawner
+
+Liest die aktuellen Werte einer Lore mit Spawner. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler sind Int-Werte. Enthält `SpawnData` und `SpawnPotentials`, falls vorhanden, sowie die Bytes `player_in_range` und `spawner_blocks_work`. Beim Lesen wird kein Zufallswert gezogen.
+
+## live_spawner_edit
+
+Ändert einen gewöhnlichen Monsterspawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | Ein unbenanntes NBT-Compound bis 512 Byte. Mindestens einen der Werte `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` und `SpawnRange` als Short angeben. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_cart_spawner_edit
+
+Ändert eine Lore mit Spawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+| `changes` | `bytes` | Ein unbenanntes NBT-Compound bis 512 Byte. Mindestens einen der Werte `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` und `SpawnRange` als Short angeben. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_spawner_reset
+
+Setzt einen gewöhnlichen Monsterspawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_cart_spawner_reset
+
+Setzt eine Lore mit Spawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_trial_spawner
+
+Liest beide Regelsätze eines Prüfungsspawners mit den aktuellen Datenpaketen dieser Welt. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Jeder Modus liefert die wirksamen Einstellungen, die Quelle und gegebenenfalls den gespeicherten Schlüssel. Enthält auch `target_cooldown_length`, `required_player_range` und `can_spawn`. Die Quelle ist `named`, `inline`, `default` oder `missing`. Spätere Versionen können weitere hinzufügen.
+
+## live_entity_active_item
+
+Liest den bei der letzten Aktualisierung der Live-Instanz verwendeten Gegenstand. Ausstehende Änderungen an Slots beeinflussen die Abfrage nicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1 MiB. Es ist leer, wenn gerade kein Gegenstand benutzt wird oder kein nutzbarer Stapel vorliegt. Sonst enthält es `hand` (Int, 0 für die Haupthand oder 1 für die Nebenhand), `item` (Compound), `duration` und `remaining` (Int) sowie optional `block_delay` (Int, nur bei Spielern). Alle Zeiten sind Tickzahlen mit Vorzeichen. `remaining` kann negativ sein.
+
+## live_actor_controls
+
+Liest mit der Berechtigung `live` die aktuellen Steuereingaben und Kollisionsflags. Bei fehlenden Daten entfällt `climbing`. Die Abfrage fordert keine Chunks an.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1024 Byte. `horizontal_collision`, `vertical_collision` und das optionale Feld `climbing` haben den Typ Byte (0 oder 1). Spieler haben `input_flags` (Int, 0–127). Mobs und Rüstungsständer haben `body_yaw`, `sideways`, `upward`, `forward` (Float) und `jumping` (Byte, 0 oder 1).
+
+## live_projectile_state
+
+Liest ein Projektil in der Live-Instanz, ohne einen Treffer oder ein Ereignis auszulösen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+
+Ergebnis: [`layout:LiveProjectile`](types.md#liveprojectile). Eine Momentaufnahme von Familie, Besitzer, Flags und zutreffenden Feldern.
+
+## live_arrow_edit
+
+Prüft alle Änderungen, bevor der Pfeil direkt aktualisiert wird. Gibt bei Änderungen true und bei gleichwertigen Werten false zurück. Ein späterer Pluginfehler macht die Änderung nicht rückgängig.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Ein lokaler normaler Pfeil oder Spektralpfeil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Die zu ändernden Felder. Bei pausierter Kontaktverarbeitung wird `conflict` gemeldet. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_projectile_can_hit
+
+Prüft unter Berücksichtigung von Besitzer, Fahrzeug, Team, bisherigen Kontakten und Drachenteilen, ob das fliegende Projektil jetzt treffen kann. Löst keinen Treffer aus und erteilt keine Berechtigung. Reichweite, Schutz und Schaden werden gesondert geprüft.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+| `target` | [`handle:entity`](README.md#handles) | Die mögliche Zielentität in derselben Welt. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_objective
+
+Liest ein Ziel der Hauptanzeigetafel, ohne Punktestände aufzulisten. Fehlt das Ziel, gibt der Aufruf `not_found` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+
+Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` und optional `format`. Die Anleitung zur Live-Instanz nennt Typen und Grenzen. Spätere Versionen können Felder, Plätze und Formate hinzufügen.
+
+## live_objective_edit
+
+Ändert Titel, Darstellung, automatische Aktualisierung oder Zahlenformat eines Ziels. Gibt bei einer Änderung true zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die seit dem letzten Serverstart von `live_objective` zurückgegebene Seriennummer. Wurde das Ziel ersetzt, ergibt der Aufruf `conflict`. |
+| `changes` | `bytes` | Ein namenloser NBT-Verbund mit einer beliebigen Kombination aus `title`, `hearts`, `auto_update`, `format` und `clear_format`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_score
+
+Liest den Punktestand eines Eintrags. Ein fehlender Punktestand wird dabei nicht angelegt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+
+Ergebnis: `bytes`. Bei fehlendem Punktestand null Byte. Sonst ein namenloser NBT-Verbund mit `value`, `locked` und den optionalen Feldern `label` und `format`.
+
+## live_score_edit
+
+Ändert einen Punktestand, wenn der Wert noch übereinstimmt. Gibt bei einer Änderung true zurück. Ein abweichender Wert oder ein Schreibversuch auf einen schreibgeschützten Wert ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+| `changes` | `bytes` | Ein namenloser NBT-Verbund mit dem aktuellen Wert in `expected` und einer beliebigen Kombination aus `value`, `label`, `clear_label`, `format` und `clear_format`. Um einen fehlenden Punktestand anzulegen, lass `expected` weg und gib `value` an. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_score_reset
+
+Entfernt einen Punktestand, wenn der Wert noch übereinstimmt, auch einen schreibgeschützten. Gibt bei fehlendem Punktestand false zurück. Ein abweichender Wert ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+| `expected` | `i32` | Der abzugleichende Punktestand. Sperre, Beschriftung und Zahlenformat bleiben beim Vergleich außer Betracht. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_equipment_apply
+
+Ändert die Ausrüstung einer Kreatur oder eines Rüstungsständers in einem Schritt. Welt, UUID, Typ und alle betroffenen Plätze müssen noch übereinstimmen. Hat sich ein Platz geändert, ergibt das `conflict`, ebenso wenn eine Schutzregel ablehnt oder eine Region die Entität gerade bearbeitet. Ergibt `stale_handle`, wenn die Entität weg ist oder nicht die angegebene ist, `not_found` in einem nicht vollständig geladenen Chunk und `bad_argument` bei einem Spieler, einer nicht lebenden Entität oder einem Gegenstand, der nicht auf den Platz passt. Gibt an, ob sich etwas geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, keine Spielerentität. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Der Entitätstyp. |
+| `changes` | `bytes` | Eine NBT-Liste mit 1 bis 8 Verbundtags, insgesamt höchstens 1 MiB, sowohl gesendet als auch im Speicher, und höchstens 64 Ebenen tief verschachtelt. Mehr ergibt `budget_exceeded`. Jeder Eintrag enthält einen eigenen `slot` (`LiveSlot` als Ganzzahl) und die gespeicherten Stapel `before` und `after`. Ein leerer Verbundtag steht für einen leeren Platz. |
+| `quiet` | `bool` | Unterdrückt die Geräusche dieser Änderung. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_conversion_state
+
+Liest einen Umwandlungsvorgang bei einer lokalen Kreatur.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `track` | `u32` | 1 Wasser, 2 Pulverschnee, 3 Heilung eines Zombiedorfbewohners, 4 Zombifizierung. |
+
+Ergebnis: [`layout:LiveConversion`](types.md#liveconversion). Aktueller Timer, Einwirkzeit und Flags.
+
+## live_conversion_edit
+
+Ändert die Umwandlung einer lokalen Kreatur sofort. Gibt zurück, ob sich etwas geändert hat. Ob die Kreatur sich umwandelt, entscheidet weiterhin der normale Tick.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `track` | `u32` | 1 Wasser, 2 Pulverschnee, 3 Heilung eines Zombiedorfbewohners, 4 Zombifizierung. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | Eine geprüfte Änderung für diesen Umwandlungsvorgang. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_mob_timer
+
+Liest einen Timer einer lokalen Kreatur.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `timer` | `u32` | 1 Zeitlimit eines Plagegeists, 2 bisherige Lebenszeit einer Endermite, 3 Wartezeit bis zur Verdopplung eines Hilfsgeists. |
+
+Ergebnis: [`layout:LiveMobTimer`](types.md#livemobtimer). Der Timer und die Flags der Kreatur.
+
+## live_mob_timer_set
+
+Setzt einen Timer einer lokalen Kreatur. Gibt zurück, ob sich der Wert geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `timer` | `u32` | 1 Zeitlimit eines Plagegeists, 2 bisherige Lebenszeit einer Endermite, 3 Wartezeit bis zur Verdopplung eines Hilfsgeists. |
+| `ticks` | `i32` | Mindestens null Ticks. Endermiten erlauben bis zu 2400. Mit -1 hebst du das Zeitlimit eines Plagegeists auf oder pausierst die Wartezeit eines Hilfsgeists. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_creeper_fuse
+
+Liest den Zündstand eines lokalen Creepers.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Vanilla-Creeper in einem geladenen Chunk. |
+
+Ergebnis: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Der aktuelle Zündstand und die Flags.
+
+## live_creeper_fuse_edit
+
+Ändert den Zündstand eines Creepers. Gibt zurück, ob sich etwas geändert hat. Der nächste Tick verarbeitet den Countdown und eine mögliche Explosion.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Vanilla-Creeper in einem geladenen Chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | Eine zusammenhängende, geprüfte Änderung der Zündung. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_bee_timers
+
+Liest die Timer einer lokalen Biene.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Biene in einem geladenen Chunk. |
+
+Ergebnis: [`layout:LiveBeeTimers`](types.md#livebeetimers). Die aktuellen Zähler und Flags der Biene.
+
+## live_bee_timers_edit
+
+Ändert die Timer einer Biene direkt. Gibt zurück, ob sich etwas geändert hat. Beim Geben von Nektar wird die Zeit ohne Nektar zurückgesetzt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Biene in einem geladenen Chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Eine zusammenhängende, geprüfte Änderung der Biene. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_explode_at
+
+Löst eine Explosion ohne verursachende Entität aus. Andere Plugins können sie absagen, die Stärke ändern oder Blöcke verschonen. Der Chunk mit dem Mittelpunkt muss geladen sein. Gibt true zurück, wenn es zur Explosion kam, auch wenn sie nichts getroffen hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 581 | 1.168 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
+| `power` | `f32` | Stärke von 0 bis 128, bei TNT 4. |
+| `fire` | `bool` | Ob die Explosion Feuer entfacht. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Die Auswirkung auf Blöcke. |
+| `damage` | `str` | Die ID der Schadensart oder ein leerer Wert für die Standard-Schadensart der Explosion. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_storage_slot_move
+
+Legt eine Ressource in einen einzelnen Slot oder Tank im Speicher anderer Plugins an einer Position oder entnimmt sie daraus, wie `SlottedStorage.getSlot` von Fabric und die Handler für Gegenstände und Flüssigkeiten von NeoForge und Forge. Die Slots werden ab 0 gezählt, in der Reihenfolge, in der `live_storage_read` die Ansichten derselben Seite auflistet. Sonst gilt alles wie bei `live_storage_move`, auch die Ergebnisse. Liefert `unsupported`, wenn der Speicher nicht nach Slots erreichbar ist, und `0` für einen Slot, den es nicht gibt. Mit `simulate` kommt `unsupported` auch, wenn das Plugin des Speichers `storage_slot_move` nicht beantwortet, etwa weil der Block auf dieser Seite keinen Speicher dieser Art hat. Das zeigt `live_storage_read`. Eine echte Bewegung, die nicht beantwortet wird, ergibt `service_failed`, denn sie kann stattgefunden haben. Simuliere sie deshalb zuerst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 585 | 1.170 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `slot` | `u32` | Der Slot oder Tank, ab 0 gezählt, wie `live_storage_read` sie für diese Seite auflistet. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+| `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
+
+Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_player_revoke
+
+Entzieht einem Spieler ein Kriterium eines Fortschritts. Gibt zurück, ob er es hatte. Was ihm der Fortschritt gegeben hat, bleibt erhalten. Gibt `bad_argument` bei einer ungültig formatierten ID und `not_found` bei einem unbekannten Fortschritt oder Kriterium zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `advancement` | `str` | Die ID des Fortschritts. |
+| `criterion` | `str` | Das Kriterium oder ein leerer Wert für alle Kriterien. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_scoreboard_names
+
+Listet Namen der Hauptanzeigetafel in der Reihenfolge des Spiels auf. Lies alle Seiten in einem Aufruf. Eine unbekannte Art ergibt `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `kind` | `u32` | 1 die Ziele, 2 die Teams, 3 die Einträge, für die die Anzeigetafel Punktestände führt. |
+| `offset` | `u32` | Wie viele Namen übersprungen werden. Beginne bei 0 und addiere die Länge jeder Seite. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Null Bytes am Ende.
+
+## live_display_slot
+
+Zeigt ein Ziel in einem Anzeigeslot oder leert den Slot. Gibt true zurück, wenn sich der Slot geändert hat. Ein unbekannter Slot ergibt `bad_argument`, ein fehlendes Ziel `not_found` und ein ersetztes `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` oder `sidebar.team.` mit einer Teamfarbe, etwa `sidebar.team.red`. |
+| `objective` | `str` | Der Name des Ziels oder eine leere Zeichenkette, um den Slot zu leeren. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective` oder 0 bei leerem Namen. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_objective_remove
+
+Entfernt ein Ziel mit seinen Punkteständen und nimmt es aus allen Anzeigeslots. Ein fehlendes Ziel ergibt `not_found`, ein ersetztes `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_team_page
+
+Liest eine Seite der Mitglieder eines Teams, auch wenn es die Grenzen von `live_team_members` überschreitet. Ein fehlendes Team ergibt `not_found`, eine abweichende Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+| `offset` | `u32` | Wie viele Namen übersprungen werden. Beginne bei 0 und addiere die Länge jeder Seite. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Null Bytes am Ende.
+
+## live_entry_reset
+
+Entfernt einen Eintrag mit allen Punkteständen aus der Hauptanzeigetafel, auch mit schreibgeschützten. Gibt true zurück, wenn die Anzeigetafel den Eintrag hatte.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_item_storage_read
+
+Was ein Gegenstand eines anderen Plugins enthält, etwa ein mitgeführter Tank oder Akku, so wie es `ItemStorage.ITEM` und Ähnliches bei Fabric und die Item-Capabilities von NeoForge und Forge lesen. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_read`. Antwort und Fehler sind wie bei `live_storage_read`: `not_found` für Vanilla-Gegenstände, die des eigenen Plugins und solche ohne Speicher dieser Art. `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+
+Ergebnis: `bytes`. Die Ansichten, wie `live_storage_read` sie liefert.
+
+## live_item_storage_move
+
+Was aus einem Gegenstand eines anderen Plugins wird, wenn eine Ressource hineingelegt oder entnommen wird. **Der Aufruf selbst ändert nichts**: Er liefert, wie viel bewegt würde, und den Stapel, wie er dann ist. Das Plugin legt ihn an die Stelle des alten oder verwirft ihn, und dann ist nichts geschehen. Darum gibt es kein `simulate`. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_move`. Fehler sind wie bei `live_storage_move`, aber nie `conflict`. `not_found` kommt, wenn sein Plugin nichts antwortet, und `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+
+Ergebnis: `bytes`. Die Menge als `i64` in Little-Endian-Reihenfolge, dann der Stapel, wie er dann ist, nichts für einen leeren.
+
+## live_mob_link
+
+Liest, an welche Entität sich ein Mob hält. Ergibt `not_found`, wenn es keine gibt oder sie nicht mehr da ist, und `bad_argument` bei einem Mob, der keine solche Verbindung kennt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Welche Verbindung. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Die andere Entität.
+
+## live_mob_link_set
+
+Ändert, an welche Entität sich ein Mob hält. Die Zunge eines Froschs nimmt jede andere Entität in seiner Welt als Ziel. Ein Lama verlässt seine Karawane und schließt sich einem anderen Lama an, dem noch keines folgt. Folgt diesem schon eines oder schützt ein anderes Plugin ein Lama, das sich dabei ändert, kommt `conflict` zurück. Ein Lama, das bereits hinter diesem läuft, ergibt `bad_argument`. Der Zauber eines Magiers nimmt ein lebendes Schaf, ein Kopf eines Withers einen lebenden Mob oder Spieler. Eine Verbindung, die sich nur lesen lässt, ergibt `unsupported`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Welche Verbindung. |
+| `other` | [`handle:entity`](README.md#handles) | Die andere Entität oder 0 für keine. Kann das Null-Handle sein. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_mob_spot
+
+Liest einen Block, den sich ein Mob merkt. Ergibt `not_found`, wenn er sich keinen merkt, und `bad_argument` bei einem Mob, der das nie tut.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Welcher Block. |
+
+Ergebnis: [`layout:BlockPos`](types.md#blockpos). Die Position des Blocks.
+
+## live_mob_spot_set
+
+Ändert einen Block, den sich ein Mob merkt. Ein Hilfsgeist beginnt zu einem Plattenspieler zu tanzen, der weniger als 10 Blöcke entfernt ist. Jeder andere Block ergibt `bad_argument`, ein Hilfsgeist ohne KI oder in Panik `conflict`. Löschst du seinen Plattenspieler, hört er auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Mob in einem geladenen Chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Welcher Block. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block in der Welt des Mobs. |
+| `present` | `bool` | True, um `pos` zu übernehmen, false, um den Block zu löschen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_raids
+
+Liest die Überfälle einer Welt. Einer, dessen Tick gerade läuft, fehlt darin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+
+Ergebnis: [`layouts:LiveRaid`](types.md#liveraid). Die Überfälle.
+
+## live_raid_heroes
+
+Liest, wer in einem Überfall gekämpft hat und zum Helden wird, wenn die Spieler gewinnen. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Überfalls. |
+| `raid` | `i32` | Die ID des Überfalls. |
+
+Ergebnis: [`layouts:Uuid`](types.md#uuid). Die Spieler.
+
+## live_raid_set
+
+Ändert die Omenstufe eines Überfalls oder wie viele Wellen er hat. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert, `bad_argument` bei einer Zahl, die er nicht haben kann, und `conflict` bei einem Überfall, der vorbei ist, bei einer Omenstufe unter 2, sobald die Bonuswelle gekommen ist, und wenn ein anderes Plugin sein Zentrum schützt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt des Überfalls. |
+| `raid` | `i32` | Die ID des Überfalls. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Die Auswahl. |
+| `value` | `i32` | Der neue Wert. |
+
+Gibt bei Erfolg 0 zurück.

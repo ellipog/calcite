@@ -965,8 +965,9 @@ fn counts(host: PluginHost, ids: List<str>) -> String {
 // A host on the plugins in `dir` with these tick budgets, in milliseconds, and room for the
 // desk's faults; a WebAssembly plugin gets `fuel_per_ms` fuel a millisecond, if it isn't 0. With
 // `set_clock`, its calls are timed on a set clock, where each takes only what `takes` says.
-fn budgeted(dir: String, name: str, budgets: List<(str, i32)>, fuel_per_ms: u64 = 0, set_clock: bool = false) -> PluginHost {
-    let plugins = join(dir.copy(), name)
+// Its folder is `name`, with the `round` after it where a part makes the same host again.
+fn budgeted(dir: String, name: str, budgets: List<(str, i32)>, fuel_per_ms: u64 = 0, set_clock: bool = false, round: i32 = 0) -> PluginHost {
+    let plugins = join(dir.copy(), if round == 0 { String(name) } else { "{name}-{round}" })
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
     var caps = String()
     for (id, ms) in budgets { caps = "{caps}[plugins.{id}]\ntick-budget-ms = {ms}\n\n" }
@@ -1247,8 +1248,8 @@ fn held(dir: String) {
 // set clock, where no call takes any time, so each cap is what the budgets leave and a stall can't
 // fault the desk or refuse a hop. Fuel still stops the service at that cap; the CPU clock measures
 // its work without counting time spent waiting to run (CAL-2054, CAL-2403).
-fn stop_ms(dir: String, name: str, budgets: List<(str, i32)>, target: u64, input: str, want: List<String>, faults: List<String>, tries: u32 = 3) -> f64 {
-    var host = budgeted(dir.copy(), name, budgets, set_clock: true)
+fn stop_ms(dir: String, round: i32, name: str, budgets: List<(str, i32)>, target: u64, input: str, want: List<String>, faults: List<String>, tries: u32 = 3) -> f64 {
+    var host = budgeted(dir.copy(), name, budgets, set_clock: true, round: round)
     var least = 1000000.0
     for _ in 0..tries {
         var lines = List<String>()
@@ -1277,31 +1278,49 @@ fn stop_bound(cap_ms: f64, rate_ms: f64) -> f64 {
 // fast this machine runs the loop: a debug-built bank takes several times its cap on a slow runner.
 // So the bank's loop is timed uncapped first, and each stop is judged against that. Stopping it
 // costs no fault report: a caught stop that wrote one took over half a second.
+//
+// A shared machine can be slow for all the tries of one stop and not for another's, so it's all
+// timed again where something is off, `STOP_ROUNDS` times at most: a stop that does cost more is
+// off each time (CAL-3218).
 fn stops(dir: String) {
+    var all = List<String>()
+    for round in 1..=STOP_ROUNDS {
+        let (wrong, took) = stops_once(dir, round)
+        println("stops (thread CPU time), round {round}: {took}")
+        if wrong.is_empty() { return }
+        println("stops, round {round}: {wrong}")
+        all.push("{wrong}: {took}")
+    }
+    panic("stops, in each of {STOP_ROUNDS} rounds:\n{all.join("\n")}")
+}
+
+const STOP_ROUNDS: i32 = 5
+
+// What's off with the stops, timed once as `stops` has it, and what each took.
+fn stops_once(dir: String, round: i32) -> (List<String>, String) {
     let none_faulted = List<String>()
     // Nine milliseconds of fuel's turns, run to the end on budgets of a second.
-    let rate = stop_ms(dir.copy(), "stop-rate", [("desk", 1000), ("bank", 1000)], 22, "spin,9000000", [String("spun [1, 13]")], none_faulted.copy())
+    let rate = stop_ms(dir.copy(), round, "stop-rate", [("desk", 1000), ("bank", 1000)], 22, "spin,9000000", [String("spun [1, 13]")], none_faulted.copy())
     // The bank capped at the desk's nine milliseconds past its reserve, on its own budget of a
     // second, then of 100 ms with six times the work; then at the one millisecond a relay on two
     // has past its reserve.
-    let spin = stop_ms(dir.copy(), "stop-spin", [("desk", 10), ("bank", 1000)], 22, "spin,500000000", [String("spun [1, 15]")], none_faulted.copy())
-    let more = stop_ms(dir.copy(), "stop-more", [("desk", 10), ("bank", 100)], 22, "spin,3000000000", [String("spun [1, 15]")], none_faulted.copy())
-    let relayed = stop_ms(dir.copy(), "stop-relayed", [("desk", 1000), ("hop1", 2), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
+    let spin = stop_ms(dir.copy(), round, "stop-spin", [("desk", 10), ("bank", 1000)], 22, "spin,500000000", [String("spun [1, 15]")], none_faulted.copy())
+    let more = stop_ms(dir.copy(), round, "stop-more", [("desk", 10), ("bank", 100)], 22, "spin,3000000000", [String("spun [1, 15]")], none_faulted.copy())
+    let relayed = stop_ms(dir.copy(), round, "stop-relayed", [("desk", 1000), ("hop1", 2), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
     // Two and three deep, each on the desk's ten.
-    let two = stop_ms(dir.copy(), "stop-two", [("desk", 10), ("hop1", 1000), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
-    let three = stop_ms(dir.copy(), "stop-three", [("desk", 10), ("hop1", 1000), ("hop2", 1000), ("bank", 1000)], 22, "hop1,hop2,spin,500000000", [String("spun [1, 1, 1, 15]")], none_faulted.copy())
+    let two = stop_ms(dir.copy(), round, "stop-two", [("desk", 10), ("hop1", 1000), ("bank", 1000)], 22, "hop1,spin,500000000", [String("spun [1, 1, 15]")], none_faulted.copy())
+    let three = stop_ms(dir.copy(), round, "stop-three", [("desk", 10), ("hop1", 1000), ("hop2", 1000), ("bank", 1000)], 22, "hop1,hop2,spin,500000000", [String("spun [1, 1, 1, 15]")], none_faulted.copy())
     // A stop that ignored its cap would run on past it: twenty times the turns of the cap at 9 ms,
     // on budgets of 30 seconds so nothing stops it.
-    let ignored = stop_ms(dir.copy(), "stop-ignored", [("desk", 30000), ("bank", 30000)], 22, "spin,180000000", [String("spun [1, 13]")], none_faulted, 1)
+    let ignored = stop_ms(dir.copy(), round, "stop-ignored", [("desk", 30000), ("bank", 30000)], 22, "spin,180000000", [String("spun [1, 13]")], none_faulted, 1)
     let nine = stop_bound(9.0, rate)
     let one = stop_bound(1.0, rate)
     let took = "{rate:.1} ms uncapped for 9 ms of fuel, so at most {nine:.1} ms at a 9 ms cap and {one:.1} ms at 1 ms; capped at 9 ms {spin:.1} and {more:.1} ms, at 1 ms {relayed:.1} ms, two deep {two:.1} ms, three {three:.1} ms; twenty times the turns {ignored:.1} ms"
-    println("stops (thread CPU time): {took}")
     var wrong = List<String>()
     if spin > nine or more > nine or relayed > one or two > nine or three > nine { wrong.push(String("a capped stop takes too long past its cap")) }
     if two > spin * 1.2 + 20.0 or three > spin * 1.2 + 20.0 { wrong.push(String("a deeper stop takes longer")) }
     if ignored <= nine { wrong.push(String("the bound passes twenty times a cap's turns, so it can't tell a stop that ignores its cap")) }
-    assert(wrong.is_empty(), "stops: {wrong}: {took}")
+    return (wrong, took)
 }
 
 // The parts that record what the clock decided of service calls and replay it, in pairs: the
@@ -1597,19 +1616,31 @@ fn repeated_faults(dir: String) {
     var settings = settings_for(dir, plugins)
     settings.fault_limit = 100
     var host = started(settings)
-    var lines = List<String>()
-    let begun = unsafe { Instant.now() }
-    let faulted = task(mut host, 33, [], mut lines)
-    let elapsed = unsafe { Instant.now() }.nanos_since(begun)
-    let calls = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls
     let sleep_ns = 100000000u64
-    assert(calls >= 2 and calls <= NATIVE_ROUTED_WALL_MIN_NS / sleep_ns + 1, "repeated faults: admitted {calls} services")
-    assert(elapsed < NATIVE_ROUTED_WALL_MIN_NS + sleep_ns + 100000000, "repeated faults: took {elapsed / 1000000} ms")
-    assert(lines.is_empty() and faulted.len() == usize.wrap(calls + 1), "repeated faults: answered {lines}, faulted {faulted}")
-    var sleepers = 0u64
-    for f in faulted { if f == "sleeper OverBudget" { sleepers += 1 } }
-    assert(sleepers == calls and faulted.contains(String("desk OverBudget")), "repeated faults: wrong fault attribution: {faulted}")
-    host.shutdown()
+    // What a call's thread waits for a processor is taken off its time, and Linux now and then counts part of a sleep
+    // as such a wait (CAL-3191). The desk may then ask once more, and a busy machine makes a round longer. So one
+    // round that keeps to the limit is enough, and none does where the limit is gone (CAL-3815).
+    var over = List<String>()
+    for _ in 0..10 {
+        var lines = List<String>()
+        let before = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls
+        let begun = unsafe { Instant.now() }
+        let faulted = task(mut host, 33, [], mut lines)
+        let elapsed = unsafe { Instant.now() }.nanos_since(begun)
+        let calls = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls - before
+        if calls < 2 or calls > NATIVE_ROUTED_WALL_MIN_NS / sleep_ns + 1 or elapsed >= NATIVE_ROUTED_WALL_MIN_NS + sleep_ns + 100000000 {
+            over.push("{calls} services in {elapsed / 1000000} ms")
+            continue
+        }
+        assert(lines.is_empty() and faulted.len() == usize.wrap(calls + 1), "repeated faults: answered {lines}, faulted {faulted}")
+        var sleepers = 0u64
+        for f in faulted { if f == "sleeper OverBudget" { sleepers += 1 } }
+        assert(sleepers == calls and faulted.contains(String("desk OverBudget")), "repeated faults: wrong fault attribution: {faulted}")
+        if not over.is_empty() { println("repeated faults: past the limit on a busy machine first: {over}") }
+        host.shutdown()
+        return
+    }
+    panic("repeated faults: no round kept to the limit: {over}")
 }
 
 fn settings_for(dir: String, plugins: own String) -> Settings {

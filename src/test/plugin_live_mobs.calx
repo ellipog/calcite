@@ -1,0 +1,380 @@
+/// A live plugin reads and changes what passive mobs are doing (D3030): how they sit, lie and rear, a
+/// panda's sneeze, a sniffer's digging, an allay's dance and a llama's caravan. What their next ticks and
+/// a client make of that, that a guard keeps them as they are, that a replay goes the same way and that
+/// a plugin in the sandbox can't do any of it.
+module test.plugin_live_mobs
+
+import plugin.abi_v1.{CAP_LIVE, CtxToken, FEATURES_ALL, FN_LIVE_ENTITY_GET, FN_LIVE_ENTITY_SET, FN_LIVE_MOB_LINK, FN_LIVE_MOB_LINK_SET, FN_LIVE_MOB_SPOT, FN_LIVE_MOB_SPOT_SET, Invocation, SCOPE_LIVE, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_SCOPE, check_call}
+
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{answer, stopped}
+import test.support.live_probe.{guard, holds, joined, probe, probe_server, probe_settings, recorded_server, replaying_server, says, server_on, shown, step, there}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const SEED: i64 = 29021
+
+const IMPORTS: str = "AbiError, BlockPos, Entity, Location, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_UNSUPPORTED"
+
+const CODE: str = #"
+import calcite.{LIVE_FIELD_CAN_EXPLODE, LIVE_FIELD_DANCING, LIVE_FIELD_DASHING, LIVE_FIELD_GOING_HOME, LIVE_FIELD_HEAD_UP, LIVE_FIELD_INTERESTED, LIVE_FIELD_LAYING_EGG, LIVE_FIELD_LYING, LIVE_FIELD_MAX_TEMPER, LIVE_FIELD_PLAYING_DEAD, LIVE_FIELD_REARING, LIVE_FIELD_RESTING, LIVE_FIELD_ROLLING, LIVE_FIELD_SHEARABLE, LIVE_FIELD_SHIVERING, LIVE_FIELD_SNEEZE_TICKS, LIVE_FIELD_SNIFFER_STATE, LIVE_FIELD_WET}
+import calcite.mob_states.{AllayDance, Caravan, FoxEdit, FoxState, GolemState, MobState, PandaEdit, PandaState, School, SnifferState, aim_frog_tongue, bat_flight, dolphin_treasure, fly_bat, frog_tongue, lead_dolphin}
+
+const JUKEBOX: BlockPos = BlockPos { x: 10, y: -60, z: 27 }
+const STILL: str = "NoAI:1b,Silent:1b"
+// It thinks but goes nowhere.
+const ROOTED: str = "Silent:1b,attributes:[\{id:movement_speed,base:0.0\},\{id:flying_speed,base:0.0\}]"
+
+struct Probe {
+    mobs: List<(String, u64)> = []
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn refuses(ctx: LiveCtx, mob: Entity, what: u32, value: f64, code: i32) {
+    let err(e) = ctx.live_entity_set(mob, what, value) else panic("field {what} took {value}")
+    assert(e.code == code, "field {what} at {value}: {e.name()}")
+}
+
+fn same(a: Entity?, b: Entity?) -> bool {
+    let first = a else return b == none
+    let second = b else return false
+    return first.raw == second.raw
+}
+
+fn blocks(a: BlockPos?, b: BlockPos) -> bool {
+    let at = a else return false
+    return at.x == b.x and at.y == b.y and at.z == b.z
+}
+
+impl Probe {
+    fn mob(self, name: str) -> Entity {
+        for (who, raw) in self.mobs {
+            if who == name { return Entity { raw: raw } }
+        }
+        panic("no {name}")
+    }
+
+    fn spawn(mut self, ctx: LiveCtx, world: World) ! AbiError {
+        for (name, kind, x, z, more) in [
+            ("panda", "panda", 6.5, 6.5, "{STILL},equipment:\{mainhand:\{id:bamboo\}\}"), ("fox", "fox", 9.5, 6.5, String(STILL)),
+            ("cat", "cat", 12.5, 6.5, String(STILL)), ("wolf", "wolf", 15.5, 6.5, String(STILL)), ("horse", "horse", 18.5, 6.5, String(STILL)),
+            ("bear", "polar_bear", 21.5, 6.5, String(STILL)), ("camel", "camel", 25.5, 6.5, String(ROOTED)),
+            ("strider", "strider", 6.5, 10.5, String(STILL)), ("bat", "bat", 9.5, 10.5, String(STILL)), ("golem", "copper_golem", 12.5, 10.5, String(STILL)),
+            ("flowered", "copper_golem", 15.5, 10.5, "{STILL},equipment:\{saddle:\{id:poppy\}\}"), ("happy", "sniffer", 3.5, 10.5, String("NoAI:1b")),
+            ("digger", "sniffer", 25.5, 10.5, String(STILL)), ("turtle", "turtle", 6.5, 14.5, String(STILL)), ("sheep", "sheep", 9.5, 14.5, String(STILL)),
+            ("shorn", "sheep", 12.5, 14.5, "{STILL},Sheared:1b"), ("cube", "sulfur_cube", 15.5, 14.5, String(STILL)), ("cod", "cod", 18.5, 14.5, String(STILL)),
+            ("first", "llama", 6.5, 18.5, String(STILL)), ("second", "llama", 9.5, 18.5, String(STILL)), ("third", "trader_llama", 12.5, 18.5, String(STILL)),
+            ("frog", "frog", 15.5, 18.5, String(STILL)), ("dolphin", "dolphin", 19.5, 18.5, String(STILL)), ("allay", "allay", 10.5, 24.5, String(ROOTED)),
+            ("still allay", "allay", 14.5, 24.5, String(STILL)), ("axolotl", "axolotl", 6.5, 28.5, String(ROOTED)), ("cold", "strider", 20.5, 28.5, String(ROOTED)),
+        ] {
+            let at = Location { x: x, y: -60.0, z: z, yaw: 0.0f32, pitch: 0.0f32 }
+            let e = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(kind)), at, nbt("\{Invulnerable:1b,PersistenceRequired:1b,{more}\}"))
+            self.mobs.push((String(name), e.raw))
+        }
+        say(ctx, "{world.raw}")
+        for name in ["panda", "cat", "horse", "digger"] { say(ctx, "{(try ctx.live_entity(self.mob(name))).id}") }
+    }
+
+    fn change(self, ctx: LiveCtx) ! AbiError {
+        let (panda, fox, sheep) = (self.mob("panda"), self.mob("fox"), self.mob("sheep"))
+        try PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(18), eating_ticks: some(10), unhappy_ticks: some(40) }.apply(ctx, panda)
+        let p = try PandaState.read(ctx, panda)
+        assert(p.sitting and not p.rolling and not p.on_back and p.sneezing and p.sneeze_ticks == 18 and p.eating_ticks == 10 and p.unhappy_ticks == 40)
+        try FoxEdit { sleeping: some(true), interested: some(true) }.apply(ctx, fox)
+        let f = try FoxState.read(ctx, fox)
+        assert(f.sleeping and f.interested and not f.sitting and not f.crouching and not f.pouncing and not f.faceplanted and not f.defending)
+        for (name, what) in [
+            ("cat", LIVE_FIELD_LYING), ("cat", LIVE_FIELD_HEAD_UP), ("wolf", LIVE_FIELD_INTERESTED), ("horse", LIVE_FIELD_REARING),
+            ("bear", LIVE_FIELD_REARING), ("camel", LIVE_FIELD_DASHING), ("strider", LIVE_FIELD_SHIVERING), ("bat", LIVE_FIELD_RESTING),
+        ] {
+            assert(not (try MobState.is_on(ctx, self.mob(name), what)), "{name} {what}")
+            try MobState.turn(ctx, self.mob(name), what, true)
+            assert(try MobState.is_on(ctx, self.mob(name), what), "{name} {what}")
+        }
+        try GolemState.PuttingItem.set(ctx, self.mob("golem"))
+        if let GolemState.PuttingItem = try GolemState.read(ctx, self.mob("golem")) {} else { panic("golem") }
+        try SnifferState.Happy.set(ctx, self.mob("happy"))
+        if let SnifferState.Happy = try SnifferState.read(ctx, self.mob("happy")) {} else { panic("happy") }
+        try SnifferState.Digging.set(ctx, self.mob("digger"))
+
+        refuses(ctx, fox, LIVE_FIELD_ROLLING, 1.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, panda, LIVE_FIELD_SNEEZE_TICKS, 21.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, panda, LIVE_FIELD_ROLLING, 0.5, STATUS_BAD_ARGUMENT)
+        refuses(ctx, self.mob("happy"), LIVE_FIELD_SNIFFER_STATE, 7.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, self.mob("camel"), LIVE_FIELD_REARING, 1.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, self.mob("allay"), LIVE_FIELD_DANCING, 1.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, self.mob("wolf"), LIVE_FIELD_WET, 1.0, STATUS_UNSUPPORTED)
+        assert((try PandaState.read(ctx, panda)).sneeze_ticks == 18)
+
+        for (name, what, want) in [
+            ("horse", LIVE_FIELD_MAX_TEMPER, 100), ("first", LIVE_FIELD_MAX_TEMPER, 30), ("wolf", LIVE_FIELD_WET, 0), ("turtle", LIVE_FIELD_GOING_HOME, 0),
+            ("turtle", LIVE_FIELD_LAYING_EGG, 0), ("shorn", LIVE_FIELD_SHEARABLE, 0), ("golem", LIVE_FIELD_SHEARABLE, 0), ("flowered", LIVE_FIELD_SHEARABLE, 1),
+            ("cube", LIVE_FIELD_SHEARABLE, 0), ("cube", LIVE_FIELD_CAN_EXPLODE, 0),
+        ] { assert((try MobState.count(ctx, self.mob(name), what)) == want, "{name} {what}") }
+        assert(try MobState.is_on(ctx, sheep, LIVE_FIELD_SHEARABLE))
+        let school = try School.read(ctx, self.mob("cod"))
+        assert(school.leader == none and school.size == 1 and school.most == 8)
+        say(ctx, "changed")
+    }
+
+    // Some ticks after. A mob without AI keeps what it was told, but its own tick counts on.
+    fn later(self, ctx: LiveCtx) ! AbiError {
+        let p = try PandaState.read(ctx, self.mob("panda"))
+        assert(p.sitting and not p.sneezing and p.sneeze_ticks == 0, "it sneezed")
+        assert(p.unhappy_ticks > 20 and p.unhappy_ticks < 40 and p.eating_ticks > 10 and p.eating_ticks < 40, "{p.unhappy_ticks} {p.eating_ticks}")
+        let f = try FoxState.read(ctx, self.mob("fox"))
+        assert(f.sleeping and f.interested)
+        for (name, what) in [("cat", LIVE_FIELD_LYING), ("wolf", LIVE_FIELD_INTERESTED), ("horse", LIVE_FIELD_REARING), ("strider", LIVE_FIELD_SHIVERING), ("bat", LIVE_FIELD_RESTING)] {
+            assert(try MobState.is_on(ctx, self.mob(name), what), "{name} {what}")
+            try MobState.turn(ctx, self.mob(name), what, false)
+            assert(not (try MobState.is_on(ctx, self.mob(name), what)), "{name} {what}")
+        }
+        assert(not (try MobState.is_on(ctx, self.mob("camel"), LIVE_FIELD_DASHING)), "its dash ended")
+        say(ctx, "later")
+    }
+
+    fn link(self, ctx: LiveCtx, player: Player) ! AbiError {
+        let (first, second, third) = (self.mob("first"), self.mob("second"), self.mob("third"))
+        try Caravan.join(ctx, second, first)
+        try Caravan.join(ctx, third, second)
+        let middle = try Caravan.read(ctx, second)
+        assert(same(middle.head, some(first)) and same(middle.tail, some(third)))
+        let err(taken) = Caravan.join(ctx, third, first) else panic("two behind one")
+        let err(round) = Caravan.join(ctx, first, third) else panic("a ring")
+        assert(taken.code == STATUS_CONFLICT and round.code == STATUS_BAD_ARGUMENT)
+        try Caravan.leave(ctx, second)
+        let front = try Caravan.read(ctx, first)
+        let left = try Caravan.read(ctx, second)
+        assert(front.head == none and front.tail == none and left.head == none and same(left.tail, some(third)))
+
+        let frog = self.mob("frog")
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        for prey in [self.mob("sheep"), me] {
+            try aim_frog_tongue(ctx, frog, some(prey))
+            assert(same(try frog_tongue(ctx, frog), some(prey)))
+        }
+        try aim_frog_tongue(ctx, frog, none)
+        assert((try frog_tongue(ctx, frog)) == none)
+
+        let there = BlockPos { x: 9, y: -50, z: 12 }
+        try fly_bat(ctx, self.mob("bat"), some(there))
+        try lead_dolphin(ctx, self.mob("dolphin"), some(there))
+        assert(blocks(try bat_flight(ctx, self.mob("bat")), there) and blocks(try dolphin_treasure(ctx, self.mob("dolphin")), there))
+        try lead_dolphin(ctx, self.mob("dolphin"), none)
+        assert((try dolphin_treasure(ctx, self.mob("dolphin"))) == none)
+
+        let allay = self.mob("allay")
+        for (who, x, code) in [("allay", 11, STATUS_BAD_ARGUMENT), ("allay", 30, STATUS_BAD_ARGUMENT), ("still allay", 10, STATUS_CONFLICT)] {
+            let err(e) = AllayDance.start(ctx, self.mob(who), BlockPos { x: x, y: -60, z: 27 }) else panic("{who} danced at {x}")
+            assert(e.code == code, "{who} at {x}: {e.name()}")
+        }
+        assert(not (try AllayDance.read(ctx, allay)).dancing)
+        try AllayDance.start(ctx, allay, JUKEBOX)
+        try AllayDance.stop(ctx, allay)
+        let stopped = try AllayDance.read(ctx, allay)
+        assert(not stopped.dancing and stopped.jukebox == none)
+        try AllayDance.start(ctx, allay, JUKEBOX)
+        let dance = try AllayDance.read(ctx, allay)
+        assert(dance.dancing and blocks(dance.jukebox, JUKEBOX))
+        say(ctx, "linked")
+    }
+
+    // A guard over them all.
+    fn guarded(self, ctx: LiveCtx) ! AbiError {
+        refuses(ctx, self.mob("fox"), LIVE_FIELD_INTERESTED, 1.0, STATUS_CONFLICT)
+        assert(not (try MobState.is_on(ctx, self.mob("fox"), LIVE_FIELD_INTERESTED)))
+        let err(caravan) = Caravan.join(ctx, self.mob("second"), self.mob("first")) else panic("caravan")
+        let err(tongue) = aim_frog_tongue(ctx, self.mob("frog"), some(self.mob("sheep"))) else panic("tongue")
+        let err(flight) = fly_bat(ctx, self.mob("bat"), some(JUKEBOX)) else panic("flight")
+        let err(dance) = AllayDance.start(ctx, self.mob("allay"), JUKEBOX) else panic("dance")
+        for e in [caravan, tongue, flight, dance] { assert(e.code == STATUS_CONFLICT, "{e.name()}") }
+        assert((try Caravan.read(ctx, self.mob("first"))).tail == none and (try bat_flight(ctx, self.mob("bat"))) == none)
+        say(ctx, "kept")
+    }
+
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            try self.spawn(ctx, world)
+        } else if n == 1 {
+            try self.change(ctx)
+        } else if n == 2 {
+            try self.later(ctx)
+        } else if n == 3 {
+            try self.link(ctx, player)
+        } else if n == 4 or n == 5 {
+            let dance = try AllayDance.read(ctx, self.mob("allay"))
+            say(ctx, "dances {dance.dancing} {dance.jukebox != none}")
+        } else if n == 6 {
+            try MobState.turn(ctx, self.mob("axolotl"), LIVE_FIELD_PLAYING_DEAD, true)
+            try MobState.turn(ctx, self.mob("cold"), LIVE_FIELD_SHIVERING, false)
+            say(ctx, "dead {try MobState.is_on(ctx, self.mob("axolotl"), LIVE_FIELD_PLAYING_DEAD)} cold {try MobState.is_on(ctx, self.mob("cold"), LIVE_FIELD_SHIVERING)}")
+        } else if n == 7 or n == 8 {
+            say(ctx, "dead {try MobState.is_on(ctx, self.mob("axolotl"), LIVE_FIELD_PLAYING_DEAD)} cold {try MobState.is_on(ctx, self.mob("cold"), LIVE_FIELD_SHIVERING)}")
+            if n == 7 { try MobState.turn(ctx, self.mob("axolotl"), LIVE_FIELD_PLAYING_DEAD, false) }
+        } else if n == 9 {
+            try self.guarded(ctx)
+        }
+    }
+}
+"#
+
+const GUEST: str = #"
+import calcite.{BlockBox, BlockPos, Entity, LIVE_FIELD_SLEEPING, LIVE_MOB_LINK_TONGUE_TARGET, LIVE_MOB_SPOT_FLIGHT, LiveCtx, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "guest", api: "1.20")
+pub struct Guest {
+    poke: Poke
+}
+
+/// Tries each call for what a mob is doing on the fox near the middle.
+@command("poke")
+pub fn poke(ctx: ServerCtx) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let near = try ctx.entities_in_box(w, BlockBox { min_x: 6, min_y: -64, min_z: 6, max_x: 12, max_y: -50, max_z: 12 })
+    if near.len() != 1 { fail Text.plain("{near.len()} there") }
+    let fox = Entity { raw: near[0].entity }
+    let live = LiveCtx { token: ctx.token }
+    var out = List<String>()
+    out.push(match live.live_entity_get(fox, LIVE_FIELD_SLEEPING) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_entity_set(fox, LIVE_FIELD_SLEEPING, 0.0) { ok => String("set"), err(e) => String(e.name()) })
+    out.push(match live.live_mob_link(fox, LIVE_MOB_LINK_TONGUE_TARGET) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_mob_link_set(fox, LIVE_MOB_LINK_TONGUE_TARGET, none) { ok => String("set"), err(e) => String(e.name()) })
+    out.push(match live.live_mob_spot(fox, LIVE_MOB_SPOT_FLIGHT) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_mob_spot_set(fox, LIVE_MOB_SPOT_FLIGHT, BlockPos {}, true) { ok => String("set"), err(e) => String(e.name()) })
+    return Text.plain(out.join(" "))
+}
+"#
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    let steve = joined(mut rig, "Steve")
+    for x in [10, 30] { rig.console("setblock {x} -60 27 jukebox") }
+    let made = step(mut rig, steve, 0)
+    assert(made.len() == 5, "{made}")
+    let ids = made[1..].map(|n| i32.parse(n) ?? -1)
+    rig.tick_n(3)
+
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    says(mut rig, steve, 1, ["changed"])
+    rig.tick_n(2)
+    let sent = rig.clients[steve].play_bytes.take()!
+    // Each synced value is its place, its type and itself: a panda about to sneeze as it sits, a cat that
+    // lies with its head up and a horse on its hind legs.
+    let (panda, _) = shown(sent, ids[0])
+    let (cat, _) = shown(sent, ids[1])
+    let (horse, _) = shown(sent, ids[2])
+    assert(holds(panda, [23, 0, 10]) and holds(cat, [21, 8, 1]) and holds(cat, [22, 8, 1]) and holds(horse, [18, 0, 32]), "{panda} {cat} {horse}")
+    let (_, dug) = shown(sent, ids[3])
+    assert(dug == [63], "what a client starts a sniffer's digging by: {dug}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    assert(sent.any(|p| names[usize.wrap(p.0)] == "sound"), "the happy one is heard, the others are silent")
+
+    rig.tick_n(8)
+    says(mut rig, steve, 2, ["later"])
+    says(mut rig, steve, 3, ["linked"])
+    rig.tick_n(45)
+    says(mut rig, steve, 4, ["dances true true"])
+    rig.console("setblock 10 -60 27 air")
+    rig.tick_n(25)
+    says(mut rig, steve, 5, ["dances false false"])
+
+    // With AI, an axolotl goes on and a strider finds that it's cold.
+    says(mut rig, steve, 6, ["dead true cold false"])
+    rig.tick_n(10)
+    says(mut rig, steve, 7, ["dead true cold true"])
+    rig.tick_n(5)
+    says(mut rig, steve, 8, ["dead false cold true"])
+
+    assert(not there(mut rig, "@e[type=item]"), "too early for a seed")
+    rig.tick_n(30)
+    assert(there(mut rig, "@e[type=item,x=25.5,y=-60,z=12.5,distance=..5]"), "what the sniffer dug up")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+// Even with a grant a server command cannot borrow a live instance.
+fn live_only() {
+    let server = CtxToken.make(SCOPE_SERVER, false, 1, 1)
+    let live = CtxToken.make(SCOPE_LIVE, false, 1, 1)
+    let grant = 1u64 << u64(CAP_LIVE)
+    for call in [FN_LIVE_ENTITY_GET, FN_LIVE_ENTITY_SET, FN_LIVE_MOB_LINK, FN_LIVE_MOB_LINK_SET, FN_LIVE_MOB_SPOT, FN_LIVE_MOB_SPOT_SET] {
+        assert(check_call(call, server, Invocation { token: server, granted: grant, features: FEATURES_ALL }) == STATUS_WRONG_SCOPE)
+        assert(check_call(call, live, Invocation { token: live, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(call, live, Invocation { token: live, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+    }
+}
+
+pub fn main() {
+    live_only()
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_MOBS_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_MOBS_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same(), report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_MOBS_GUARD") {
+        var rig = probe_server(dir, ID)
+        let steve = joined(mut rig, "Steve")
+        rig.console("setblock 10 -60 27 jukebox")
+        let world = u64.parse(step(mut rig, steve, 0)[0])!
+        rig.tick_n(3)
+        guard(mut rig, world, "wards", GuardBox { min_x: 4, min_y: -64, min_z: 4, max_x: 30, max_y: 0, max_z: 31, deny: cause_bit(CAUSE_PLUGIN) })
+        says(mut rig, steve, 9, ["kept"])
+        stopped(mut rig)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_MOBS_GUEST") {
+        var settings = probe_settings(dir, ID, false, ["guest"])
+        settings.wasm = some(WasmConfig { allow_download: true })
+        var rig = server_on(settings, ID, ["guest"])
+        // Keep this chunk visible to command selectors. The player stands outside the box.
+        _ = joined(mut rig, "Steve")
+        rig.console("summon minecraft:fox 8.5 -60 8.5 \{NoAI:1b,Sleeping:1b,Tags:[\"napping\"]\}")
+        rig.tick_n(2)
+        let query = String("data get entity @e[type=minecraft:fox,tag=napping,limit=1] Sleeping")
+        let before = answer(mut rig, query.copy())
+        assert(before.contains("1b"), "before the guest tried to wake it: {before}")
+        let said = answer(mut rig, "guest:poke")
+        // The sandbox checks the grant before it dispatches a command's imports.
+        assert(said == "missing_capability missing_capability missing_capability missing_capability missing_capability missing_capability", said)
+        let after = answer(mut rig, query)
+        assert(after == before, "after the guest tried to wake it: {after}")
+        stopped(mut rig)
+        return
+    }
+    let code = probe(IMPORTS, CODE)
+    let mobs = live_fixture("mobs", ID, code.copy(), "\"live\"", api: "1.175")
+    let sandbox = variable("CALCITE_LIVE_INSTANCE_FIXTURES") != none or has_wasm_ld()
+    let beside = if sandbox { live_fixture("mob_guest", ID, code, "\"live\"", [("guest", String(GUEST), "\"commands\", \"whole_world\"")], api: "1.175") } else { none }
+    let built = mobs else return
+    run_child_on("plugin_live_mobs", "CALCITE_LIVE_MOBS_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_mobs", "CALCITE_LIVE_MOBS_REPLAY", built, workers, true) }
+    run_child("plugin_live_mobs", "CALCITE_LIVE_MOBS_GUARD", built)
+    if let dir = beside { run_child("plugin_live_mobs", "CALCITE_LIVE_MOBS_GUEST", dir) }
+    println("ok")
+}

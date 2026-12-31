@@ -1,0 +1,212 @@
+/// How likely a context int provider is to give more than 0, worked out instead of rolled (D3034).
+/// It knows the providers `block_int` rolls, and `binomial` and `conditional`. One that does
+/// arithmetic or reads a score, storage or an attribute has no answer here.
+module world.int_odds
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import std.java.math.{pow}
+
+/// What a provider asks beyond its own numbers.
+pub interface OddsRules {
+    /// The provider the data packs have as `id`, none where they have none.
+    fn provider(self, id: String) -> Tag?
+
+    /// Whether `condition` holds, none where that can't be told.
+    fn holds(self, condition: Tag) -> bool?
+}
+
+// How many providers one answer may go through: one can name itself, or branch without end.
+const MOST_PROVIDERS: i32 = 256
+
+/// The chance from 0 to 1, none where the provider goes by something `rules` can't tell. A name the
+/// packs don't have gives 0, as `ResolvableInt.get` does with a default of 0.
+pub fn positive_chance<R: OddsRules>(rules: R, provider: Tag) -> f64? {
+    var left = MOST_PROVIDERS
+    return chance(rules, provider, mut left)
+}
+
+fn chance<R: OddsRules>(rules: R, provider: Tag, left: mut i32) -> f64? {
+    let given = settled(rules, provider, mut left) else return none
+    let Tag.Compound(m) = given else return some(certain(given.number_int() ?? 0))
+    match kind_of(m) {
+        "minecraft:uniform" => {
+            let low = fixed(rules, part(m, "min"), mut left) else return none
+            let high = fixed(rules, part(m, "max"), mut left) else return none
+            // `Mth.nextInt` gives the least where the range is one number or none.
+            if low >= high { return some(certain(low)) }
+            let above = (i64(high) - i64(low).max(1) + 1).max(0)
+            return some(f64.nearest(above) / f64.nearest(i64(high) - i64(low) + 1))
+        },
+        "minecraft:binomial" => {
+            let tries = fixed(rules, part(m, "n"), mut left) else return none
+            let p = part(m, "p").number_float() else return none
+            if tries <= 0 or not (p > 0.0f32) { return some(0.0) }
+            if p >= 1.0f32 { return some(1.0) }
+            return some(1.0 - pow(1.0 - f64(p), f64(tries)))
+        },
+        "minecraft:weighted_list" => {
+            let Tag.List(all) = part(m, "distribution") else return some(0.0)
+            // Whole weights add up without rounding, so what always works gives 1 and not almost 1.
+            var hits = 0.0
+            var total = 0.0
+            for each in all {
+                let Tag.Compound(entry) = each else continue
+                let weight = part(entry, "weight").number_int() ?? 0
+                if weight <= 0 { continue }
+                total += f64(weight)
+                let each_chance = chance(rules, part(entry, "data"), mut left) else return none
+                hits += f64(weight) * each_chance
+            }
+            return some(if total > 0.0 { hits / total } else { 0.0 })
+        },
+        _ => return none,
+    }
+}
+
+// Follows names, cases and conditions to a number or to the provider that draws one.
+fn settled<R: OddsRules>(rules: R, provider: Tag, left: mut i32) -> Tag? {
+    var at = provider.copy()
+    while at.number_int() == none {
+        if left <= 0 { return none }
+        left -= 1
+        let next = match at {
+            Tag.Str(id) => rules.provider(id.copy()) ?? Tag.Int(0),
+            Tag.Compound(m) => match kind_of(m) {
+                "minecraft:constant" => part(m, "value"),
+                "minecraft:conditional" => {
+                    let holds = rules.holds(part(m, "condition")) else return none
+                    part(m, if holds { "on_true" } else { "on_false" })
+                },
+                "minecraft:number_dispatcher" => {
+                    let value = chosen(rules, m) else return none
+                    value
+                },
+                _ => return some(at.copy()),
+            },
+            _ => Tag.Int(0),
+        }
+        at = next
+    }
+    return some(at)
+}
+
+// The value of the first case whose condition holds, else the default.
+fn chosen<R: OddsRules>(rules: R, m: JavaHashMap<String, Tag>) -> Tag? {
+    if let Tag.List(cases) = part(m, "cases") {
+        for each in cases {
+            let Tag.Compound(case) = each else continue
+            let holds = rules.holds(part(case, "condition")) else return none
+            if holds { return some(part(case, "value")) }
+        }
+    }
+    return some(part(m, "default"))
+}
+
+// The number a provider always gives, none where it draws one.
+fn fixed<R: OddsRules>(rules: R, provider: Tag, left: mut i32) -> i32? {
+    let number = settled(rules, provider, mut left) else return none
+    return number.number_int()
+}
+
+// What isn't there counts as 0.
+fn part(m: JavaHashMap<String, Tag>, key: str) -> Tag {
+    return if let value = m.find(key) { value.copy() } else { Tag.Int(0) }
+}
+
+fn kind_of(m: JavaHashMap<String, Tag>) -> String {
+    if let Tag.Str(kind) = part(m, "type") { return kind }
+    return String()
+}
+
+fn certain(value: i32) -> f64 { return if value > 0 { 1.0 } else { 0.0 } }
+
+// A pack with a few named providers, on a composter of the level `level`.
+struct Pack {
+    level: i32
+}
+
+impl OddsRules for Pack {
+    fn provider(self, id: String) -> Tag? {
+        let text = match id {
+            "test:low" => "\{type:'minecraft:number_dispatcher',cases:[\{condition:\{level:0\},value:1\}],default:\{type:'minecraft:weighted_list',distribution:[\{data:1,weight:30\},\{data:0,weight:70\}]\}\}",
+            "test:one" => "1",
+            "test:loop" => "'test:loop'",
+            "test:tree" => "\{type:'minecraft:weighted_list',distribution:[\{data:'test:tree',weight:1\},\{data:'test:tree',weight:1\}]\}",
+            _ => return none,
+        }
+        return some(parse(String(text))!)
+    }
+
+    fn holds(self, condition: Tag) -> bool? {
+        let Tag.Compound(m) = condition else return none
+        let level = m.find("level") else return none
+        return some(level.number_int() == some(self.level))
+    }
+}
+
+fn odds_of(text: String, level: i32 = 1) -> f64? {
+    return positive_chance(Pack { level: level }, parse(text)!)
+}
+
+@test
+fn plain_numbers_always_or_never_count() {
+    for (text, want) in [("1", 1.0), ("7", 1.0), ("0", 0.0), ("-3", 0.0), ("\{type:'minecraft:constant',value:2\}", 1.0), ("'test:one'", 1.0), ("'test:missing'", 0.0)] {
+        assert(odds_of(text) == some(want), text)
+    }
+}
+
+@test
+fn a_dispatcher_goes_by_the_composter() {
+    assert(odds_of("'test:low'", 0) == some(1.0))
+    assert(odds_of("'test:low'", 1) == some(0.3))
+    assert(odds_of("'test:low'", 6) == some(0.3))
+    let shown = "\{type:'minecraft:conditional',condition:\{level:2\},on_true:3\}"
+    assert(odds_of(shown, 2) == some(1.0) and odds_of(shown, 3) == some(0.0))
+}
+
+@test
+fn draws_are_worked_out() {
+    for (text, want) in [
+        ("\{type:'minecraft:uniform',min:0,max:3\}", 0.75),
+        ("\{type:'minecraft:uniform',min:-3,max:0\}", 0.0),
+        ("\{type:'minecraft:uniform',min:1,max:9\}", 1.0),
+        ("\{type:'minecraft:uniform',min:2,max:'test:one'\}", 1.0),
+        ("\{type:'minecraft:uniform',min:-2147483648,max:2147483647\}", 2147483647.0 / 4294967296.0),
+        ("\{type:'minecraft:binomial',n:1,p:0.5f\}", 0.5),
+        ("\{type:'minecraft:binomial',n:2,p:0.5f\}", 0.75),
+        ("\{type:'minecraft:binomial',n:0,p:1.0f\}", 0.0),
+        ("\{type:'minecraft:binomial',n:3,p:0.0f\}", 0.0),
+        ("\{type:'minecraft:binomial',n:3,p:1.5f\}", 1.0),
+        ("\{type:'minecraft:weighted_list',distribution:[]\}", 0.0),
+        ("\{type:'minecraft:weighted_list',distribution:[\{data:1,weight:0\}]\}", 0.0),
+        ("\{type:'minecraft:weighted_list',distribution:[\{data:1,weight:1\},\{data:2,weight:1\},\{data:3,weight:1\}]\}", 1.0),
+        ("\{type:'minecraft:weighted_list',distribution:[\{data:'test:low',weight:1\},\{data:0,weight:1\}]\}", 0.15),
+    ] {
+        assert(odds_of(text) == some(want), "{text}: {odds_of(text)}")
+    }
+}
+
+@test
+fn a_long_list_of_numbers_is_fine() {
+    var entries = List<String>()
+    for i in 0..1000 { entries.push("\{data:{i % 4},weight:1\}") }
+    assert(odds_of("\{type:'minecraft:weighted_list',distribution:[{entries.join(",")}]\}") == some(0.75))
+}
+
+@test
+fn what_needs_the_world_has_no_answer() {
+    for text in [
+        "\{type:'minecraft:score',target:'this',score:'x'\}",
+        "\{type:'minecraft:add',inputs:[1,2]\}",
+        "\{type:'minecraft:binomial',n:1,p:'test:half'\}",
+        "\{type:'minecraft:uniform',min:0,max:'test:low'\}",
+        "\{type:'minecraft:conditional',condition:\{type:'minecraft:random_chance'\},on_true:1\}",
+        "\{type:'minecraft:number_dispatcher',cases:[\{condition:\{type:'minecraft:weather_check'\},value:1\}],default:1\}",
+        "\{type:'minecraft:weighted_list',distribution:[\{data:1,weight:1\},\{data:\{type:'minecraft:score'\},weight:1\}]\}",
+        "'test:loop'",
+        "'test:tree'",
+    ] {
+        assert(odds_of(text) == none, text)
+    }
+}

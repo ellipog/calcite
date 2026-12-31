@@ -9,14 +9,15 @@ Disse kallene arbeider på klientens tilkobling før og utenfor ticken. De hånd
 
 ## Eksempel {#example}
 
-En mod annonserer kanalen `hello_mod:version`. Klienter med denne moden får tilsendt serverens versjon av den under konfigureringen.
+En klient som melder fra om `hello_mod:version`, må sende serverens versjonsbyte tilbake på samme kanal. Andre klienter kan bli med med én gang.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-Pluginen ber om `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=true` må operatøren også gi rettigheten i `plugins/capabilities.toml`. Klienter med moden mottar én byte med serverens versjon. Alle klienter går videre inn i spillet. SDK-et har ennå ikke noe attributt for nettverkskall, så delen implementerer `Part` manuelt.
+Pluginen ber om `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=true` må operatøren også gi rettigheten i `plugins/capabilities.toml`.
+
+Send de opprinnelige bytene fra `Part.part_call` til `NetPayload.from_input(ctx, data)` eller les dem fra verten med `NetPayload.read(ctx)`. De samme bytene kan være en kanalliste eller et svar. Bruk `current_connection()` bare under nettverkskallet.
 
 ## Nettverkets virkeområde {#the-net-scope}
 
@@ -77,7 +79,7 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | Kall | Rettighet | Funksjon |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
@@ -245,12 +247,13 @@ Et lerret blir bare liggende i minnet i en aktiv instans eller i en `Global` i e
 
 Data klienten sender på pluginens kanal i en tilstand der kanalen er åpen, kommer som et `CALL_KIND_MESSAGE`-kall i nettverkets virkeområde med dataene som inndata. Mens pluginens egen konfigurasjonsoppgave kjører, går de i stedet til oppgaven (se nedenfor). Data på kanaler ingen har registrert, forkastes som i vanilla.
 
-Under pålogging sendes data fra pluginen som en påloggingsforespørsel. Klientens svar kommer som et meldingskall på samme kanal med tomme inndata hvis klienten ikke forsto forespørselen.
+Ved innlogging sender serveren data som en forespørsel. Hvis klienten avslår, får du `NetPayload.LoginDeclined`. Et svar gir `NetPayload.LoginReply` selv om det inneholder null byte. Begge har med kanalnavnet.
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registrerer en kanal ved innlasting. Navn uten navnerom får `minecraft:`. Gjentatt registrering av samme kanal med samme tilstander har ingen virkning. | `bad_argument` ved ugyldig ID med navnerom, ingen tilstander eller en annen tilstand enn pålogging, konfigurering eller spill. `conflict` for en annen plugins kanal, samme kanal med andre tilstander, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` og `velocity:player_info`. `wrong_phase` etter innlasting. |
 | `custom_payload_channel()` | Les hele kanalnavnet til den innkommende meldingen. Tallet som angir målet og bytene er uendret. | `wrong_phase` utenfor nettverksmeldinger på pluginens egen kanal. |
+| `net_payload_kind()` | Skiller mellom start og svar på en oppgave, svar ved innlogging og meldinger under konfigurasjon eller spill uten å endre inndataene. | `wrong_phase` utenfor en oppgave eller melding for denne pluginen. |
 | `custom_payload_send(connection, channel, payload)` | Sender data på en av pluginens kanaler. I et nettverkskall sendes dataene når kallet returnerer. | `bad_argument` ved mer enn 1 MiB. `not_found` for en uregistrert kanal. `denied` for en annen plugins kanal. I et nettverkskall gir en kanal som er lukket i gjeldende tilstand, `wrong_phase` og en annen tilkobling gir `stale_handle`. |
 | `connection_player(connection)` | Spilleren på gjeldende tilkobling under spill, for eksempel den som sendte dataene. | `wrong_phase` utenfor spill. `stale_handle` for en annen tilkobling. |
 

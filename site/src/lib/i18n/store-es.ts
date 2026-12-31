@@ -62,7 +62,7 @@ export const STORE_ES: StoreDict = {
 		browseAll: 'Ver todo',
 	},
 	card: { downloads: 'Descargas', updated: 'Actualizado {when}', save: 'Guardar', saved: 'Guardado', unsave: 'Quitar de guardados', saveNamed: 'Guardar {name}', more: '+{n} más', less: 'Menos' },
-	translation: { start: 'Traducir al español', rest: 'Traducir el resto', loading: 'Preparando el idioma: {n}', translating: 'Traduciendo…', done: 'Traducido por el navegador', original: 'Ver el original', again: 'Ver la traducción', failed: 'No se pudieron traducir los textos.' },
+	translation: { start: 'Traducir al español', rest: 'Traducir el resto', notes: 'Traducir las notas de versión', loading: 'Preparando el idioma: {n}', translating: 'Traduciendo…', partial: 'Traducido en parte por el navegador', done: 'Traducido por el navegador', original: 'Ver el original', again: 'Ver la traducción', failed: 'No se pudieron traducir los textos.' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { tag: 'Port de mod', unofficial: 'No oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins y ports de mods de {name}.',
@@ -166,6 +166,7 @@ export const STORE_ES: StoreDict = {
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
+		broadcast_filter: 'Lee y filtra los anuncios de plugins y sus destinatarios',
 		pause_hold: 'Mantiene los ticks del servidor cuando no hay jugadores',
 	},
 	targets: {

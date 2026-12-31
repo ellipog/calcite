@@ -1,0 +1,378 @@
+/// Blocks where they stand, read by one plugin in a region and by another in the server scope, on
+/// both plugin runtimes (D3033): shapes in parts, off center, open and shut, lines, fluids, signals,
+/// also near a block whose power a plugin decides, what would stay, also in the dark, and a plugin's
+/// own block. Signals and what would stay go by the blocks from before the call that asks. Nothing
+/// loads for it, and a recorded run replays the same on 1 and on 4 workers.
+module test.plugin_placed_blocks
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped, use_on}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+import world.pos.{BlockPos}
+
+// A plugin with `whole_world` has all its calls in the server scope, so the one that reads from a
+// region is another. Both start with these imports and end with `CHECKS`.
+const USES: str = ##"
+import calcite.{AbiError, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockPos, LIVE_CLIP_FLUID_ANY, LIVE_CLIP_OUTLINE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, Vec3, World}
+import calcite.attrs.{command, plugin}
+import calcite.block_data.{BlockCtx}
+import calcite.blocks.{BlockTraits, DOWN, EAST, PistonReaction, Support, UP, WEST}
+import calcite.geometry.{enclose}
+import calcite.placed_blocks.{Signals, bounding_box, boxes_of, collision_at, fit, outline_at, passable}
+import calcite.rays.{Ray}
+import calcite.sounds.{SoundEvent}
+"##
+
+const ASSAYER: str = ##"
+import calcite.{GlobalCtx, REGISTRY_BLOCK, RegionCtx}
+import calcite.attrs.{override}
+import calcite.kit.{Part, Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "assayer", api: "1.176")
+pub struct Assayer {
+    joinery: Joinery
+    gems: Gems
+    assay: Assay
+    lid: Lid
+}
+
+pub struct Joinery {}
+
+impl Part for Joinery {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let cabinet = parse_snbt(#"{template:'minecraft:oak_planks',sound:'minecraft:anvil',push:'ignore_entity',collision:[[0,0,0,16,8,16],[4,8,4,12,16,12]],outline:[[0,0,0,16,16,16]]}"#)!
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "cabinet", to_bytes(cabinet))
+    }
+}
+
+// An emerald block gives 7 everywhere, whatever the game says of it.
+@override("block_rules", target: "minecraft:emerald_block", replace: true, ops: 4)
+pub fn gems(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return [7u8, 0, 0, 0]
+}
+
+@command("assay")
+pub fn assay(ctx: RegionCtx, src: Source) -> Text ! Text {
+    _ = src
+    let world = try ctx.world_by_name("minecraft:overworld")
+    // The only region owns even the unloaded chunks in this world.
+    assert(try ctx.region_owns_chunks(world, 31250, 31250, 31250, 31250))
+    try all(ctx, world)
+    // The stone the other plugin put down.
+    let put = try line((-29.5, -50.0, -29.5), (-29.5, -63.0, -29.5)).on_block(ctx, world, at(-30, -60, -30))
+    assert(put.len() == 1, "expected the stone set by appraise")
+    assert(put[0].y == -59.0, "expected the top of the stone")
+    assert((try counts(ctx, world)) == (true, true), "expected a torch to stay on that stone, and a signal from the redstone")
+    return Text.plain("read in a region")
+}
+
+@command("lid")
+pub fn lid(ctx: RegionCtx, src: Source) -> Text ! Text {
+    _ = src
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let pos = at(-10, -60, -20)
+    let state = try ctx.block_get(world, pos)
+    let top = (try bounding_box(ctx, world, pos))!.max_y
+    assert(enclose(try collision_at(ctx, world, pos))!.max_y == top)
+    let shut = (try fit(ctx, world, pos, state)).suffocates
+    return Text.plain("lid at {i32.saturate((top + 60.0) * 16.0)}, {if shut { "shut" } else { "open" }}")
+}
+"##
+
+const APPRAISER: str = ##"
+import calcite.{BLOCK_UPDATE_CLIENTS, ServerCtx}
+import calcite.kit.{Text}
+
+@plugin(id: "appraiser", api: "1.176")
+pub struct Appraiser {
+    appraise: Appraise
+}
+
+@command("appraise")
+pub fn appraise(ctx: ServerCtx) -> Text ! Text {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    try all(ctx, world)
+    let pos = at(-30, -60, -30)
+    let down = line((-29.5, -50.0, -29.5), (-29.5, -63.0, -29.5))
+    assert((try down.on_block(ctx, world, pos)).is_empty())
+    try ctx.block_set(world, pos, 1, BLOCK_UPDATE_CLIENTS)
+    let err(waiting) = down.on_block(ctx, world, pos) else panic("hit a block that isn't there yet")
+    assert(waiting.code == STATUS_CONFLICT)
+    let err(pending) = down.first_loaded(ctx, world, |_hit| true) else panic("looked past a pending block")
+    assert(pending.code == STATUS_CONFLICT)
+    try ctx.block_set(world, pos, 0, BLOCK_UPDATE_CLIENTS)
+    let ground = (try down.first_loaded(ctx, world, |_hit| true))!
+    assert(ground.block_y == -61)
+    // Leave stone for the region command after the tick commits these writes.
+    try ctx.block_set(world, pos, 1, BLOCK_UPDATE_CLIENTS)
+    // And a block of redstone near it. Neither counts yet for the reads that look around a block.
+    try ctx.block_set(world, at(-28, -60, -29), try ctx.block_state_resolve("minecraft:redstone_block"), BLOCK_UPDATE_CLIENTS)
+    assert((try counts(ctx, world)) == (false, false), "a write of this call counted already")
+    return Text.plain("read in the server scope")
+}
+"##
+
+const CHECKS: str = ##"
+fn at(x: i32, y: i32, z: i32) -> BlockPos { return BlockPos { x: x, y: y, z: z } }
+
+fn line(from: (f64, f64, f64), to: (f64, f64, f64)) -> Ray {
+    return Ray { start: Vec3 { x: from.0, y: from.1, z: from.2 }, end: Vec3 { x: to.0, y: to.1, z: to.2 } }
+}
+
+fn shapes<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    let region = ctx.blocks_ctx()
+    // Half a slab in the ground, under water.
+    let slab = at(-20, -61, -20)
+    assert((try bounding_box(ctx, world, slab))!.max_y == -60.5 and not (try passable(ctx, world, slab)))
+    // A stair keeps its parts, and around them all is a whole block.
+    let stair = at(-18, -60, -20)
+    let whole = (try bounding_box(ctx, world, stair))!
+    assert((try collision_at(ctx, world, stair)).len() >= 2 and whole.min_x == -18.0 and whole.max_x == -17.0)
+    assert(whole.min_y == -60.0 and whole.max_y == -59.0 and whole.min_z == -20.0 and whole.max_z == -19.0)
+    // A fence stops who walks half a block above what a player points at.
+    let fence = at(-16, -60, -20)
+    assert(enclose(try collision_at(ctx, world, fence))!.max_y == -58.5 and (try bounding_box(ctx, world, fence))!.max_y == -59.0)
+    // An open gate stops nobody and can still be pointed at. Air has nothing at all.
+    let gate = at(-14, -60, -20)
+    assert((try passable(ctx, world, gate)) and (try outline_at(ctx, world, gate)).len() == 1)
+    let air = at(-14, -58, -20)
+    assert((try passable(ctx, world, air)) and (try bounding_box(ctx, world, air)) == none)
+    // Bamboo is off center by its column, here and tried where the stair stands.
+    let stalk = at(-12, -60, -20)
+    let bamboo = try region.block_get(world, stalk)
+    let here = try boxes_of(ctx, world, stalk, bamboo, BLOCK_SHAPE_KIND_COLLISION)
+    let there = try boxes_of(ctx, world, stair, bamboo, BLOCK_SHAPE_KIND_COLLISION)
+    assert(here.len() == 1 and there.len() == 1 and here[0].min_x != there[0].min_x and here[0].min_z != there[0].min_z)
+}
+
+fn lines<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    var down = line((-19.5, -58.0, -19.5), (-19.5, -63.0, -19.5))
+    down.blocks = LIVE_CLIP_OUTLINE
+    down.fluids = LIVE_CLIP_FLUID_ANY
+    let wet = try down.on_block(ctx, world, at(-20, -61, -20))
+    assert(wet.len() == 2 and wet[0].fluid == 1 and wet[0].y < -60.1 and wet[0].y > -60.2)
+    assert(wet[1].fluid == 0 and wet[1].y == -60.5 and wet[1].side == UP and wet[1].block_x == -20)
+    // Lower where it's climbed from, to the west.
+    for (x, y) in [(-17.75, -59.5), (-17.25, -59.0)] {
+        let step = try line((x, -57.0, -19.5), (x, -63.0, -19.5)).on_block(ctx, world, at(-18, -60, -20))
+        assert(step.len() == 1 and step[0].y == y)
+    }
+    let along = line((-25.0, -59.75, -19.5), (-5.0, -59.75, -19.5))
+    let first = (try along.first_loaded(ctx, world, |_hit| true))!
+    assert(first.block_x == -18 and first.x == -18.0 and first.side == WEST)
+    let next = (try along.first_loaded(ctx, world, |hit| hit.block_x != -18))!
+    assert(next.block_x == -16 and next.x == -15.625)
+    // A line out of the loaded chunks ends in an error, not in a miss.
+    let away = line((-19.5, 100.5, -19.5), (-19.5, 100.5, -400.5))
+    let err(gap) = away.first_loaded(ctx, world, |_hit| true, 512) else panic("looked past the last loaded chunk")
+    assert(gap.code == STATUS_NOT_FOUND or gap.code == STATUS_OUT_OF_REGION)
+    let err(long) = away.first_loaded(ctx, world, |_hit| true) else panic("walked more blocks than allowed")
+    assert(long.code == STATUS_BAD_ARGUMENT)
+}
+
+fn power<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    // A block of redstone, two dusts and the stone they point at.
+    let source = try Signals.read(ctx, world, at(-20, -60, -12))
+    assert(source.given(EAST) == 15 and source.given(UP) == 15 and source.dust(EAST) == 15)
+    let stone = try Signals.read(ctx, world, at(-17, -60, -12))
+    assert(stone.received(WEST) == 14 and stone.direct(WEST) == 14 and stone.dust(WEST) == 14)
+    assert(stone.powered() and stone.powered_directly() and stone.strongest() == 14 and stone.power() == 14 and stone.power_from(EAST) == 15)
+    let quiet = try Signals.read(ctx, world, at(-14, -58, -20))
+    assert(not quiet.powered() and quiet.power() == 0)
+}
+
+fn standing<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    let region = ctx.blocks_ctx()
+    let post = at(-16, -59, -20)
+    let stem = try region.block_state_resolve("minecraft:bamboo")
+    assert((try fit(ctx, world, at(-12, -60, -20), stem)).survives)
+    assert(not (try fit(ctx, world, post, stem)).survives)
+    let torch = try fit(ctx, world, post, try region.block_state_resolve("minecraft:torch"))
+    assert(torch.survives and not torch.suffocates)
+    assert(not (try fit(ctx, world, post, try region.block_state_resolve("minecraft:repeater"))).survives)
+    let stone = try fit(ctx, world, post, try region.block_state_resolve("minecraft:stone"))
+    assert(stone.survives and stone.suffocates)
+}
+
+fn joined<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    let region = ctx.blocks_ctx()
+    let pos = at(-12, -60, -12)
+    let state = try region.block_get(world, pos)
+    assert((try region.block_state_name(state)) == "assayer:cabinet")
+    let traits = try BlockTraits.read(region, state)
+    assert(traits.reaction == PistonReaction.IgnoreEntity and traits.sound_set == some("minecraft:anvil"))
+    assert(traits.sounds.break_sound == some(SoundEvent.Named("minecraft:block.anvil.break")))
+    assert(traits.sounds.step_sound == some(SoundEvent.Named("minecraft:block.anvil.step")))
+    assert(traits.sounds.place_sound == some(SoundEvent.Named("minecraft:block.anvil.place")))
+    assert(traits.sounds.hit_sound == some(SoundEvent.Named("minecraft:block.anvil.hit")))
+    assert(traits.sounds.fall_sound == some(SoundEvent.Named("minecraft:block.anvil.fall")))
+    assert(traits.supports(DOWN, Support.Full) and traits.supports(UP, Support.Center) and not traits.supports(UP, Support.Rigid))
+    let boxes = try collision_at(ctx, world, pos)
+    assert(boxes.len() == 2 and boxes[0].min_x == -12.0 and boxes[0].max_y == -59.5 and boxes[1].min_z == -11.75 and boxes[1].max_y == -59.0)
+    for (x, y) in [(-11.5, -59.0), (-11.9, -59.5)] {
+        let met = try line((x, -57.0, -11.5), (x, -63.0, -11.5)).on_block(ctx, world, pos)
+        assert(met.len() == 1 and met[0].y == y)
+    }
+}
+
+// A plugin decides what an emerald block gives, so there's no telling the signals up to two steps
+// from one. Three steps off it can't matter.
+fn ruled<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    for pos in [at(-14, -60, -28), at(-15, -60, -28), at(-14, -58, -28), at(-13, -60, -29)] {
+        let err(e) = Signals.read(ctx, world, pos) else panic("signals near the ruled block, at {pos.x} {pos.y} {pos.z}")
+        assert(e.code == STATUS_CONFLICT, "{e.code} at {pos.x} {pos.y} {pos.z}")
+    }
+    assert(not (try Signals.read(ctx, world, at(-17, -60, -28))).powered())
+}
+
+// Wheat and a pumpkin stem both need farmland, but only wheat needs light: in the open, and in a
+// hole under the grass.
+fn crops<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    let region = ctx.blocks_ctx()
+    let wheat = try region.block_state_resolve("minecraft:wheat")
+    let stem = try region.block_state_resolve("minecraft:pumpkin_stem")
+    for (pos, lit) in [(at(-24, -60, -20), true), (at(-24, -62, -28), false)] {
+        assert((try fit(ctx, world, pos, stem)).survives, "no farmland under {pos.y}")
+        assert((try fit(ctx, world, pos, wheat)).survives == lit, "wheat at {pos.y}")
+    }
+}
+
+// Whether the stone and the redstone that `appraise` leaves count: a torch could stay on the stone,
+// and the redstone gives a signal to the block west of it.
+fn counts<C: BlockCtx>(ctx: C, world: World) -> (bool, bool) ! AbiError {
+    let torch = try ctx.blocks_ctx().block_state_resolve("minecraft:torch")
+    let stays = (try fit(ctx, world, at(-30, -59, -30), torch)).survives
+    return (stays, (try Signals.read(ctx, world, at(-29, -60, -29))).received(EAST) == 15)
+}
+
+// The four reads at `pos` all fail, each with `code`.
+fn refused<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, code: i32) {
+    let err(shape) = boxes_of(ctx, world, pos, 1, BLOCK_SHAPE_KIND_OUTLINE) else panic("a shape at {pos.x} {pos.y}")
+    let err(ray) = line((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)).on_block(ctx, world, pos) else panic("a line at {pos.x} {pos.y}")
+    let err(signals) = Signals.read(ctx, world, pos) else panic("signals at {pos.x} {pos.y}")
+    let err(stays) = fit(ctx, world, pos, 1) else panic("a fit at {pos.x} {pos.y}")
+    for e in [shape, ray, signals, stays] { assert(e.code == code, "{e.code} at {pos.x} {pos.y}") }
+}
+
+fn all<C: BlockCtx>(ctx: C, world: World) ! AbiError {
+    try shapes(ctx, world)
+    try lines(ctx, world)
+    try power(ctx, world)
+    try standing(ctx, world)
+    try joined(ctx, world)
+    try ruled(ctx, world)
+    try crops(ctx, world)
+    refused(ctx, world, at(500000, 0, 500000), STATUS_NOT_FOUND)
+    for y in [-65, 320] { refused(ctx, world, at(-20, y, -20), STATUS_BAD_ARGUMENT) }
+    let region = ctx.blocks_ctx()
+    for (state, kind) in [(4294967295u32, BLOCK_SHAPE_KIND_OUTLINE), (1u32, 2u32)] {
+        let err(bad) = region.block_shape_at(world, at(-20, -60, -20), state, kind) else panic("a shape of {state}, {kind}")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+}
+"##
+
+fn no_faults(rig: mut Rig) {
+    let driver = mut rig.server.driver.value else panic("no plugin host")
+    for n in driver.host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("{f.handler} failed with {f.message}") }
+    }
+}
+
+fn says(rig: mut Rig, player: usize, command: str, want: str) {
+    let said = typed(mut rig, player, String(command))
+    no_faults(mut rig)
+    assert(said.contains(want), "{command}: {said}")
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add -48 -48 31 31")
+    let p = rig.join("Watcher")
+    rig.console("op Watcher")
+    rig.console("gamemode creative Watcher")
+    rig.tick_n(10)
+    rig.console("tp Watcher -9.5 -60 -17.5")
+    rig.tick()
+    rig.accept_pending(p)
+    for (x, y, z, block) in [
+        (-20, -61, -20, "oak_slab[type=bottom,waterlogged=true]"), (-18, -60, -20, "oak_stairs[facing=east,half=bottom]"), (-16, -60, -20, "oak_fence"),
+        (-14, -60, -20, "oak_fence_gate[open=true]"), (-12, -60, -20, "bamboo"), (-10, -60, -20, "shulker_box[facing=up]"),
+        (-20, -60, -12, "redstone_block"), (-19, -60, -12, "redstone_wire"), (-18, -60, -12, "redstone_wire"), (-17, -60, -12, "stone"),
+        (-12, -60, -12, "assayer:cabinet"), (-14, -60, -28, "emerald_block"),
+        // Wet farmland in the open, and in a hole that never had light.
+        (-24, -61, -20, "farmland[moisture=7]"), (-24, -62, -28, "air"), (-24, -63, -28, "farmland[moisture=7]"),
+    ] {
+        let put = answer(mut rig, "setblock {x} {y} {z} {block}")
+        assert(put.contains("Changed the block"), "{block}: {put}")
+    }
+    rig.tick_n(4)
+    let server = answer(mut rig, "appraise")
+    no_faults(mut rig)
+    assert(server.contains("read in the server scope"), server)
+    rig.tick()
+    says(mut rig, p, "assay", "read in a region")
+    let loaded = answer(mut rig, "execute if loaded 500000 0 500000")
+    assert(loaded.contains("Test failed"), loaded)
+
+    says(mut rig, p, "lid", "lid at 16, shut")
+    rig.send(p, use_on(BlockPos { x: -10, y: -60, z: -20 }, 2))
+    rig.send(p, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(12)
+    assert(rig.clients[p].container > 0, "the shulker box didn't open")
+    says(mut rig, p, "lid", "lid at 24, open")
+}
+
+fn trusted() -> List<String> { return ["assayer", "appraiser"] }
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLACED_BLOCKS_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), exists("{dir}/plugins/assayer.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_PLACED_BLOCKS_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/assayer.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_PLACED_BLOCKS_FIXTURES")
+    let publish = "CALCITE_BUILD_PLACED_BLOCKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["assayer", "appraiser"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for (id, code, capabilities) in [
+                ("assayer", ASSAYER, "\"commands\", \"modded_clients\", \"providers\", \"registries\""), ("appraiser", APPRAISER, "\"commands\", \"whole_world\", \"world_write\""),
+            ] {
+                assert(build_plugin(dir.copy(), id, "{USES}\n{code}\n{CHECKS}", capabilities, runtime == "wasm", "1.176"), "building the fixture needs calx")
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_placed_blocks", "CALCITE_PLACED_BLOCKS_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_placed_blocks", "CALCITE_PLACED_BLOCKS_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} region and server reads, replayed on 1 and 4 workers")
+    }
+    println("ok")
+}

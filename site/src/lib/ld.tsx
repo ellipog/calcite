@@ -91,12 +91,14 @@ export function article({
 	description,
 	path,
 	locale = DEFAULT_LOCALE,
+	language = locale,
 	modified,
 }: {
 	title: string;
 	description: string;
 	path: string;
 	locale?: Locale;
+	language?: Locale;
 	modified?: string;
 }): Thing {
 	return {
@@ -104,7 +106,7 @@ export function article({
 		headline: title,
 		description,
 		url: abs(localePath(locale, path)),
-		inLanguage: HTML_LANG[locale],
+		inLanguage: HTML_LANG[language],
 		...(modified ? { dateModified: modified } : {}),
 		isPartOf: { '@id': id('site') },
 		about: { '@id': id('software') },

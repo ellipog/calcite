@@ -1,0 +1,351 @@
+/// What the host refuses before it reads a block where it stands, and what it hands on (D3033): a
+/// chunk in reach that isn't full or is another region's, a height, state or line that isn't one, a
+/// write still waiting there, and a call with no world to read. A plugin's own block has the shapes,
+/// sounds and piston reaction it was given. `test.placed_shapes` has the answers for the game's.
+module test.placed_reads
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag, read_any, Accounter}
+import plugin.abi_v1.{AbiHandle, BLOCK_CHECK_SURVIVES, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockBox, BlockPos, BlockSignals, CAP_MODDED_CLIENTS, CAP_REGISTRIES, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, LIVE_CLIP_FLUID_WATER, LIVE_CLIP_OUTLINE, LiveRayHit, Location, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_REGION, SCOPE_SERVER, Uuid, Vec3}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.host.{Bindings, HostBox, LentWorlds, MobCall, MobView, PermissionSubject, collect_effects}
+import plugin.registries.{PluginRegistries}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.layout.{Layout, Placed}
+import server.regions.{Owners}
+import std.bytes.{f64_le}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.movement.{MovementStates}
+import worldgen.facts.{Facts}
+
+// Two worlds from -64 to 320 with 100 states, or more for a plugin's own. Chunks 3, 0 and -2, -2
+// aren't full, and 2, -2 is unloading. A plugin rules the power of the block at 5, 0, 5.
+struct Worlds {
+    total: u32 = 100
+}
+
+impl LentWorlds for Worlds {
+    fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32? { return some(1u32) }
+    fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool { return false }
+    fn top(self, dim: usize, kind: i32, x: i32, z: i32) -> i32? { return some(0) }
+    fn height(self, dim: usize) -> (i32, i32)? { return if dim < 2 { some((-64, 320)) } else { none } }
+    fn chunk_ready(self, dim: usize, cx: i32, cz: i32, with_entities: bool) -> bool { return not ((cx, cz) == (3, 0) or (cx, cz) == (-2, -2)) }
+    fn writable(self, dim: usize, cx: i32, cz: i32) -> bool { return (cx, cz) != (2, -2) and self.full(dim, cx, cz) }
+    fn states(self, dim: usize) -> u32 { return self.total }
+    fn loot_container(self, dim: usize, state: u32) -> bool { return false }
+
+    // The number of the state tried is how wide its box is, in hundredths. A plugin's state is as
+    // the tables the host handed over have it.
+    fn shape_at(self, dim: usize, m: MovementStates, pos: BlockPos, state: u32, outline: bool) -> List<Aabb>? {
+        if state == 0 { return some(List<Aabb>()) }
+        if state >= STATE_COUNT { return some(if outline { m.plain_outline(state) } else { m.plain_boxes(state) }) }
+        return some([Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: f64(state) / 100.0, max_y: if outline { 1.0 } else { 0.5 }, max_z: 1.0 }])
+    }
+
+    fn ray_at(self, dim: usize, m: MovementStates, pos: BlockPos, line: (Vec3, Vec3), blocks: u32, fluids: u32) -> List<LiveRayHit>? {
+        return some([LiveRayHit { x: line.0.x, y: line.1.y, block_x: pos.x, block_y: pos.y, block_z: pos.z, side: blocks, fluid: fluids }])
+    }
+
+    fn signals_at(self, dim: usize, pos: BlockPos) -> BlockSignals ! i32 {
+        if (pos.x, pos.y, pos.z) == (5, 0, 5) { fail STATUS_CONFLICT }
+        return BlockSignals { received: 1, direct: 2, given: 3, dust: 4 }
+    }
+
+    fn check_at(self, dim: usize, pos: BlockPos, state: u32) -> u32 ! i32 {
+        if state == 99 { fail STATUS_UNSUPPORTED }
+        return BLOCK_CHECK_SURVIVES
+    }
+}
+
+fn overworld() -> AbiHandle { return AbiHandle.make(HANDLE_WORLD, 0, 1) }
+
+fn nether() -> AbiHandle { return AbiHandle.make(HANDLE_WORLD, 1, 1) }
+
+// Region 1 of the overworld, chunks -4 to 4 each way. Region 2 has chunks 26 to 34 along X.
+fn bindings() -> Bindings {
+    let regs = Shared(Registries { builtin: builtin_registries(), synced: [] })
+    var b = Bindings.empty(some(regs.copy()))
+    b.custom = Shared(PluginRegistries.of(regs.value, STATE_COUNT))
+    b.items = some(Shared(ItemCodecs.new(regs)))
+    b.prepare_states()
+    b.worlds = some(Shared([(overworld().raw, String("minecraft:overworld")), (nether().raw, String("minecraft:the_nether"))]))
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4, slot: 1 },
+        Placed { player: 2, dim: 0, x: 30, z: 0, simulation: 4, slot: 2 },
+    ]
+    var layout = Layout.new()
+    _ = layout.update(placed)
+    b.owners = some(Shared(Owners.of_layout(layout, placed)))
+    b.region = 1
+    b.region_world = overworld().raw
+    b.levels = some(Worlds {})
+    return b
+}
+
+// The statuses of the four reads at one place.
+fn at(h: mut HostBox, b: Bindings, x: i32, y: i32, z: i32, in_world: AbiHandle? = none, scope: u32 = SCOPE_REGION) -> (i32, i32, i32, i32) {
+    let world = in_world ?? overworld()
+    _ = h.attach(b.copy())
+    let ctx = h.begin(scope, false, [])
+    var host = h.wasm_host()
+    let pos = BlockPos { x: x, y: y, z: z }
+    var boxes = List<u8>()
+    var hits = List<LiveRayHit>()
+    var signals = BlockSignals {}
+    var bits = 0u32
+    let shape = host.block_shape_at(ctx, world, pos, 50, BLOCK_SHAPE_KIND_OUTLINE, mut boxes)
+    let ray = host.block_ray(ctx, world, pos, Vec3 { x: 7.0 }, Vec3 { y: 9.0 }, LIVE_CLIP_OUTLINE, LIVE_CLIP_FLUID_WATER, mut hits)
+    let sides = host.block_signals(ctx, world, pos, mut signals)
+    let fit = host.block_check(ctx, world, pos, 50, mut bits)
+    h.end()
+    // A refusal says nothing else, and an answer is the world's own.
+    assert(if shape == STATUS_OK { boxes.len() == 48 and f64_le(boxes, 24) == 0.5 and f64_le(boxes, 32) == 1.0 } else { boxes.is_empty() })
+    assert(if ray == STATUS_OK { hits.len() == 1 and hits[0].x == 7.0 and hits[0].y == 9.0 and hits[0].block_x == x and hits[0].side == LIVE_CLIP_OUTLINE and hits[0].fluid == LIVE_CLIP_FLUID_WATER } else { hits.is_empty() })
+    assert((signals.received, signals.direct, signals.given, signals.dust) == (if sides == STATUS_OK { (1u32, 2u32, 3u32, 4u32) } else { (0u32, 0u32, 0u32, 0u32) }))
+    assert(bits == (if fit == STATUS_OK { BLOCK_CHECK_SURVIVES } else { 0u32 }))
+    return (shape, ray, sides, fit)
+}
+
+fn all(status: i32) -> (i32, i32, i32, i32) { return (status, status, status, status) }
+
+fn places(h: mut HostBox) {
+    let b = bindings()
+    assert(at(mut h, b, 8, 64, 8) == all(STATUS_OK) and at(mut h, b, -40, -64, 23) == all(STATUS_OK) and at(mut h, b, 0, 319, 0) == all(STATUS_OK))
+
+    // Chunk 3, 0 begins at x 48. Signals come from three blocks off and a block stays by what's beside it.
+    assert(at(mut h, b, 44, 0, 8) == all(STATUS_OK))
+    assert(at(mut h, b, 45, 0, 8) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_OK))
+    assert(at(mut h, b, 47, 0, 8) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_NOT_FOUND))
+    assert(at(mut h, b, 48, 0, 8) == all(STATUS_NOT_FOUND))
+    // Chunk -2, -2 meets this one only at its corner, which one step along an axis never gets to.
+    assert(at(mut h, b, -16, 0, -16) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_OK))
+    assert(at(mut h, b, -15, 0, -16) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_OK))
+    assert(at(mut h, b, -15, 0, -14) == all(STATUS_OK))
+
+    // `block_get` still reads a chunk that's unloading. These don't.
+    assert(at(mut h, b, 40, 0, -24) == all(STATUS_NOT_FOUND))
+    assert(at(mut h, b, 40, 0, -33) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_NOT_FOUND))
+
+    // The region ends at x 80.
+    assert(at(mut h, b, 76, 0, 8) == all(STATUS_OK))
+    assert(at(mut h, b, 79, 0, 8) == (STATUS_OK, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_OUT_OF_REGION))
+    assert(at(mut h, b, 80, 0, 8) == all(STATUS_OUT_OF_REGION) and at(mut h, b, 480, 0, 8) == all(STATUS_OUT_OF_REGION))
+    assert(at(mut h, b, 8, 64, 8, some(nether())) == all(STATUS_OUT_OF_REGION))
+    assert(at(mut h, b, 8, 64, 8, some(AbiHandle { raw: 0 })) == all(STATUS_STALE_HANDLE))
+
+    // Below, above and at the ends of what a number can say.
+    for y in [-65, 320, i32.MIN, i32.MAX] { assert(at(mut h, b, 8, y, 8) == all(STATUS_BAD_ARGUMENT), "at height {y}") }
+    for n in [i32.MIN, i32.MAX] {
+        assert(at(mut h, b, n, 0, 8) == all(STATUS_OUT_OF_REGION) and at(mut h, b, 8, 0, n) == all(STATUS_OUT_OF_REGION), "at {n}")
+    }
+
+    // The server scope reads any region and world, and stops at the same missing chunk.
+    var whole = b.copy()
+    whole.whole = true
+    whole.region = 0
+    assert(at(mut h, whole, 480, 0, 8, scope: SCOPE_SERVER) == all(STATUS_OK) and at(mut h, whole, 8, 0, 8, some(nether()), SCOPE_SERVER) == all(STATUS_OK))
+    assert(at(mut h, whole, 47, 0, 8, scope: SCOPE_SERVER) == (STATUS_OK, STATUS_OK, STATUS_NOT_FOUND, STATUS_NOT_FOUND))
+
+    // No worlds at hand, a permission vote and a mob's own call.
+    var bare = b.copy()
+    bare.levels = none
+    assert(at(mut h, bare, 8, 64, 8) == all(STATUS_UNSUPPORTED))
+    var vote = b.copy()
+    vote.subject = some(PermissionSubject { player: 1, mode: 0, uuid: Uuid {}, location: Location {}, dimension: String("minecraft:overworld") })
+    assert(at(mut h, vote, 8, 64, 8) == all(STATUS_WRONG_PHASE))
+    var mob = b.copy()
+    mob.mob = some(MobCall { entity: 1, acting: true, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+    assert(at(mut h, mob, 8, 64, 8) == all(STATUS_WRONG_PHASE))
+    // Without registries there are no shapes. Signals and staying go by the level's own.
+    var early = b.copy()
+    early.vanilla = none
+    assert(at(mut h, early, 8, 64, 8) == (STATUS_WRONG_PHASE, STATUS_WRONG_PHASE, STATUS_OK, STATUS_OK))
+    println("ok places")
+}
+
+fn arguments(h: mut HostBox) {
+    let b = bindings()
+    _ = h.attach(b.copy())
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    let pos = BlockPos { x: 5, y: 0, z: 5 }
+    var boxes = List<u8>()
+    for (state, kind, want) in [
+        (0u32, BLOCK_SHAPE_KIND_COLLISION, STATUS_OK), (99, BLOCK_SHAPE_KIND_OUTLINE, STATUS_OK), (100, BLOCK_SHAPE_KIND_OUTLINE, STATUS_BAD_ARGUMENT),
+        (u32.MAX, BLOCK_SHAPE_KIND_COLLISION, STATUS_BAD_ARGUMENT), (1, 2, STATUS_BAD_ARGUMENT),
+    ] {
+        boxes.clear()
+        assert(host.block_shape_at(ctx, overworld(), pos, state, kind, mut boxes) == want, "state {state} kind {kind}")
+        // An empty shape is an answer, not an error.
+        assert(boxes.len() == (if want == STATUS_OK and state != 0 { 48usize } else { 0usize }))
+    }
+    var hits = List<LiveRayHit>()
+    let here = Vec3 { x: 5.0, y: 0.0, z: 5.0 }
+    for (to, blocks, fluids) in [
+        (here, 4u32, 0u32), (here, 0, 4), (Vec3 { x: f64.NAN }, 0, 0), (Vec3 { y: f64.INFINITY }, 0, 0), (Vec3 { z: 3.0e7 }, 0, 0), (Vec3 { y: -2.1e7 }, 0, 0),
+    ] {
+        assert(host.block_ray(ctx, overworld(), pos, here, to, blocks, fluids, mut hits) == STATUS_BAD_ARGUMENT)
+        assert(host.block_ray(ctx, overworld(), pos, to, here, blocks, fluids, mut hits) == STATUS_BAD_ARGUMENT)
+    }
+    assert(hits.is_empty())
+    var bits = 0u32
+    assert(host.block_check(ctx, overworld(), pos, 100, mut bits) == STATUS_BAD_ARGUMENT and host.block_check(ctx, overworld(), pos, 99, mut bits) == STATUS_UNSUPPORTED and bits == 0)
+    var sides = BlockSignals {}
+    assert(host.block_signals(ctx, overworld(), pos, mut sides) == STATUS_CONFLICT and sides.received == 0)
+    h.end()
+
+    // A block the server's own call has set isn't there for a line yet. Others are, and a shape is
+    // asked by its state.
+    var whole = b.copy()
+    whole.whole = true
+    let state = h.attach(whole)
+    let server = h.begin(SCOPE_SERVER, false, [])
+    assert(host.block_set(server, overworld(), pos, 7, 3) == STATUS_OK)
+    assert(host.block_ray(server, overworld(), pos, here, Vec3 {}, 0, 0, mut hits) == STATUS_CONFLICT and hits.is_empty())
+    boxes.clear()
+    assert(host.block_shape_at(server, overworld(), pos, 7, BLOCK_SHAPE_KIND_OUTLINE, mut boxes) == STATUS_OK and f64_le(boxes, 24) == 0.07)
+    assert(host.block_ray(server, overworld(), BlockPos { x: 6, y: 0, z: 5 }, here, Vec3 {}, 0, 0, mut hits) == STATUS_OK and hits.len() == 1)
+    assert(collect_effects(state, true).blocks.len() == 1, "asking changed what the call sets")
+    h.end()
+    println("ok arguments")
+}
+
+// `block_traits` needs no world, but it does need the data packs.
+fn traits(h: mut HostBox) {
+    var b = bindings()
+    b.levels = none
+    b.worlds = none
+    for scope in [SCOPE_REGION, SCOPE_GLOBAL, SCOPE_SERVER] {
+        _ = h.attach(b.copy())
+        let ctx = h.begin(scope, false, [])
+        var host = h.wasm_host()
+        var out = List<u8>()
+        assert(host.block_traits(ctx, 1, mut out) == STATUS_OK)
+        var from: usize = 0
+        var limit = Accounter.unlimited()
+        let Tag.Compound(fields) = read_any(out, mut from, mut limit)! else panic("not a compound")
+        assert(from == out.len() and fields["push"] == Tag.Str(String("push_pull")) and fields["sound_set"] == Tag.Str(String("minecraft:stone")))
+        out.clear()
+        assert(host.block_traits(ctx, STATE_COUNT, mut out) == STATUS_BAD_ARGUMENT and out.is_empty())
+        h.end()
+    }
+    var packless = b.copy()
+    packless.items = none
+    var early = b.copy()
+    early.vanilla = none
+    for given in [packless, early] {
+        _ = h.attach(given)
+        let ctx = h.begin(SCOPE_REGION, false, [])
+        var host = h.wasm_host()
+        var out = List<u8>()
+        assert(host.block_traits(ctx, 1, mut out) == STATUS_WRONG_PHASE and out.is_empty())
+        h.end()
+    }
+    println("ok traits")
+}
+
+// A cabinet: a wide box with a narrow one on top, that sounds as an anvil and leaves behind what
+// stands on it when it's pushed.
+const CABINET: str = "\{template:'minecraft:oak_planks',sound:'minecraft:anvil',push:'ignore_entity',collision:[[0,0,0,16,8,16],[4,8,4,12,16,12]],outline:[[0,0,0,16,16,16]]\}"
+
+// The registries of a plugin that defines a block of its own, `definition`.
+fn defining(definition: str) -> PluginRegistries {
+    let regs = Shared(Registries { builtin: builtin_registries(), synced: [] })
+    var maker = HostBox.new(String("quarry"), (1u64 << u64(CAP_REGISTRIES)) | (1u64 << u64(CAP_MODDED_CLIENTS)), FEATURES_ALL)
+    var before = Bindings.empty(some(regs))
+    before.before_packs = true
+    let state = maker.attach(before)
+    let load = maker.begin_load()
+    var loading = maker.wasm_host()
+    var bytes = List<u8>()
+    parse(String(definition))!.write_any(mut bytes)!
+    var made = AbiHandle { raw: 0 }
+    assert(loading.registry_register(load, REGISTRY_BLOCK, String("cabinet"), bytes, mut made) == STATUS_OK)
+    let effects = collect_effects(state, true)
+    maker.end()
+    var custom = effects.load!.custom.copy()
+    custom.freeze()
+    return custom
+}
+
+fn cabinet(h: mut HostBox) {
+    var b = bindings()
+    b.custom = Shared(defining(CABINET))
+    b.prepare_states()
+    b.levels = some(Worlds { total: STATE_COUNT + 1 })
+    _ = h.attach(b)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    var out = List<u8>()
+    assert(host.block_traits(ctx, STATE_COUNT, mut out) == STATUS_OK)
+    var from: usize = 0
+    var limit = Accounter.unlimited()
+    let Tag.Compound(fields) = read_any(out, mut from, mut limit)! else panic("not a compound")
+    assert(fields["push"] == Tag.Str(String("ignore_entity")) and fields["sound_set"] == Tag.Str(String("minecraft:anvil")), "{fields}")
+    // Its whole bottom holds anything, its narrow top a lantern, and its sides nothing.
+    assert(fields["center"] == Tag.Int(3) and fields["rigid"] == Tag.Int(1), "{fields}")
+    let Tag.Compound(sounds) = fields["sounds"] else panic("no sounds")
+    assert(sounds["place_sound"] == Tag.Str(String("minecraft:block.anvil.place")) and sounds["volume"] == Tag.Float(0.3f32), "{sounds}")
+
+    let pos = BlockPos { x: -12, y: -60, z: -12 }
+    let parts: List<f64> = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.25, 0.5, 0.25, 0.75, 1.0, 0.75]
+    let whole: List<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    for (kind, want) in [(BLOCK_SHAPE_KIND_COLLISION, parts), (BLOCK_SHAPE_KIND_OUTLINE, whole)] {
+        out.clear()
+        assert(host.block_shape_at(ctx, overworld(), pos, STATE_COUNT, kind, mut out) == STATUS_OK)
+        var numbers = List<f64>()
+        for i in 0..out.len() / 8 { numbers.push(f64_le(out, i * 8)) }
+        assert(numbers == want, "kind {kind}: {numbers}")
+    }
+    // The next number is no state.
+    assert(host.block_traits(ctx, STATE_COUNT + 1, mut out) == STATUS_BAD_ARGUMENT)
+    assert(host.block_shape_at(ctx, overworld(), pos, STATE_COUNT + 1, BLOCK_SHAPE_KIND_OUTLINE, mut out) == STATUS_BAD_ARGUMENT)
+    h.end()
+    println("ok cabinet")
+}
+
+// Boxes that a plugin's live block worked out for itself, a tall one here.
+struct Grown {}
+
+impl CollisionBlocks for Grown {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? { return some(STATE_COUNT) }
+    fn own_shape(self, x: i32, y: i32, z: i32) -> List<Aabb>? {
+        return some([Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.5, max_z: 1.0 }])
+    }
+}
+
+// They hold for the block that's there. Another state tried in its place has its own shape, and so
+// has this one where another block stands.
+fn grown() {
+    let custom = defining("\{template:'minecraft:stone',own_shape:1b,collision:[[0,0,0,16,8,16]],outline:[[0,0,0,16,4,16]]\}")
+    var b = bindings()
+    b.custom = Shared(custom.copy())
+    b.prepare_states()
+    let r = Registries { builtin: builtin_registries(), synced: [] }
+    let table = custom.states_table(BlockStates.new([], [], 1), b.states!.value)
+    let game = Facts.new(r.builtin[r.find_builtin(String("block"))!], r.builtin[r.find_builtin(String("fluid"))!], BlockStates.new([], [], 1))!
+    let f = custom.world_facts(game, b.states!.value, table)
+    let m = MovementStates.new(f)
+    assert(f.own_shaped(STATE_COUNT) and not f.own_shaped(1))
+    for (state, there, outline, high) in [
+        (STATE_COUNT, STATE_COUNT, false, 1.5), (STATE_COUNT, STATE_COUNT, true, 1.5), (STATE_COUNT, 1u32, false, 0.5), (STATE_COUNT, 1u32, true, 0.25),
+        (1u32, STATE_COUNT, false, 1.0), (1u32, STATE_COUNT, true, 1.0),
+    ] {
+        let boxes = m.boxes_tried(f, Grown {}, state, there, -12, -60, -12, outline)
+        assert(boxes.len() == 1 and boxes[0].max_y == high, "{state} where {there} is, outline {outline}")
+    }
+    println("ok grown")
+}
+
+pub fn main() {
+    var h = HostBox.new(String("surveyor"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    places(mut h)
+    arguments(mut h)
+    traits(mut h)
+    cabinet(mut h)
+    grown()
+    println("ok")
+}

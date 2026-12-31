@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## inventory_size
 
-インベントリのスロット数を取得します。
+インベントリのスロット数を取得します。プラグインが API 1.174 以降を宣言している場合、追跡中のメニューの編集で書き込みが一度失敗すると、その編集には `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 ## inventory_get
 
-スロット内のアイテムスタック。
+スロット内のアイテムスタック。プラグインが API 1.174 以降を宣言している場合、追跡中のメニューの編集で書き込みが一度失敗すると、その編集には `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_grant_items` または `player_item_transaction` を使った後のプレイヤーのインベントリには `conflict` を返します。`item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
+スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_drop_slot`、`player_drop_stack`、`player_grant_items` または `player_item_transaction` を使った後のプレイヤーのインベントリには `conflict` を返します。`item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -393,3 +393,143 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | 村の英雄の増幅度は 0 から 255、効果がなければ -1 です。保存価格の場合は -1 を指定します。 |
 
 結果: `i32`. 最初の支払い個数。1 からスタック上限までです。
+
+## enchantment_conflicts
+
+同じエンチャントか、一方が他方を排除するかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | 1 つ目のエンチャント。 |
+| `second` | [`handle:registry_entry`](README.md#handles) | 2 つ目のエンチャント。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## enchantment_supports
+
+現在のルールでこの種類のアイテムに付与できるかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 調べるエンチャント。 |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+| `primary` | `bool` | レベルに応じた抽選で優先対象になるアイテムであることも求めます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## item_enchantment_preview
+
+エンチャントを抽選します。結果は適用せず、プレイヤーのシードも使いません。既存のレベルは無視します。ロード中は `wrong_phase`、タグが存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | `enchantable` の変更を含む、空でないアイテムスタックの NBT。 |
+| `cost` | `i32` | ランダムな調整を加える前のコスト。1 ～ 238609311 レベルです。 |
+| `seed` | `i64` | 新しい従来方式の乱数生成器に渡すシード。 |
+| `tag` | `str` | `#` を除いたエンチャントタグ。空文字列ならすべてのエンチャントが対象です。 |
+
+結果: `bytes`. 選択順に並んだ NBT リスト。各コンパウンドには文字列の `id` と Int 型の `level` が入ります。該当するものがなければリストは空です。
+
+## item_defaults
+
+スタックによる上書きや削除を適用する前の、アイテムの種類ごとに登録された既定値。エラー `wrong_phase` は、プラグインの再ロード時も含め、`on_load` 内で呼び出すと返されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+
+結果: `bytes`. 完全なコンポーネント ID をキーとするバイナリ NBT の複合タグ。
+
+## player_drop_slot
+
+コマンドの送信者のインベントリからアイテムを投げる操作を一度だけ予約します。空のスロットには `not_found` を返します。同じ呼び出しで二度目の予約、アイテムの付与、アイテム取引、または送信者のインベントリへの書き込みを行うと、順序にかかわらず `conflict` を返します。コマンドの送信者以外のプレイヤーと紐付いたアイテムには `denied`、コマンドが別のドロップやインベントリの変更の途中で実行されている場合は `wrong_phase`、退出中のプレイヤーには `stale_handle`、呼び出しには大きすぎるスタックには `budget_exceeded` を返します。コマンドが成功しても、`item_drop` と `entity_spawn` の両方で許可されるまでアイテムは投げられません。呼び出しの後に送信者が移動したり、ワールド、ゲームモード、選択中のスロットを変えたり、メニューを開閉したりすると、コマンド自身による変更でも `changed` として拒否されます。`player_drop_result` を参照してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを実行しているプレイヤー。 |
+| `request` | `i64` | 結果と照合するためにプラグインが選ぶ正の数。同じ番号を再利用しても、再びアイテムを投げることは防げません。 |
+| `slot` | `u32` | 防具とオフハンドを含む、0 から 40 までのインベントリのスロット番号。 |
+| `amount` | `i32` | 取り出す個数。一つ以上を指定してください。スロットにある個数が上限です。投げるアイテムを編集しても、取り出す個数は変わりません。 |
+| `scatter` | `bool` | true ならランダムな方向に、false ならプレイヤーが見ている方向にアイテムを投げます。 |
+
+成功時は 0 を返します。
+
+## player_drop_stack
+
+コマンドの送信者が新しいスタックを投げる操作を予約します。インベントリからは取り出しません。回数制限は `player_drop_slot` と共通で、同じチェックを受けます。呼び出しが成功しても、リクエストがキューに入っただけです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを実行しているプレイヤー。 |
+| `request` | `i64` | 結果と照合するためにプラグインが選ぶ正の数。同じ番号を再利用しても、再びアイテムを投げることは防げません。 |
+| `stack` | `bytes` | 名前のないアイテムの複合タグ一つ。最大 262144 バイト。個数はそのアイテムのスタック上限以内に収めてください。 |
+| `scatter` | `bool` | true ならランダムな方向に、false ならプレイヤーが見ている方向にアイテムを投げます。 |
+
+成功時は 0 を返します。
+
+## item_compost_chance
+
+スタック内のアイテムひとつがコンポスターに層を加える確率。範囲は 0 から 1 です。スタックの `compostable` コンポーネントと、読み込まれているデータパックに従います。7 層以上のコンポスターは何も受け取らないため、確率は 0 です。空のスタックやコンポスターが受け取らないアイテムでは `not_found`、データパックが確率をコンポスターのブロック状態以外にも依存させている場合は `unsupported`、スタックや状態が無効な場合は `bad_argument`、ロード中は `wrong_phase` を返します。NBT の形式が不正な場合や末尾に余分なバイトがある場合は `bad_layout` を返します。コンポスターの状態だけが有効です。算術演算やプロバイダーの処理が 256 ステップを超えるルールでも `unsupported` を返します。名前付きの述語、範囲や試行回数がそれ自体抽選で決まる `uniform` や `binomial`、`p` が単純な数値でない `binomial` も同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 形式のアイテムスタック。 |
+| `state` | `u32` | コンポスターのブロック状態。バニラでは、空のコンポスターには必ず最初の層ができます。 |
+
+結果: `f64`. 確率。コンポスターが受け取っても層が増えないアイテムも 0 です。

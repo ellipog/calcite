@@ -1,0 +1,287 @@
+module test.chat_cards
+
+// What Calcite's own commands say in a player's chat is one card each: an edge down its left side in
+// the color of how it went, and no line wider than chat is. The console and RCON read the same as
+// plain lines, and vanilla's commands answer as they always do, and so do the short ones for `gamemode`.
+
+import chat.component.{Component, Contents}
+import chat.language.{Language}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.build_info.{current_target}
+import server.card.{ChatCard, Tone, text_width}
+import server.i18n.{Locale}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name}
+import std.crypto.{RsaKey}
+import std.env.{args}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.http.server.{Response, Server}
+import std.path
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, one_player, packet, stopped}
+
+const CHAT_WIDTH: i32 = 320
+const EDGE: str = "▌ "
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+// The chat messages, and what's said above the hotbar, that the player `at` is sent over some ticks.
+fn heard(rig: mut Rig, at: usize) -> (List<Component>, List<String>) {
+    for _ in 0..3 { rig.tick_step() }
+    var chat = List<Component>()
+    var bar = List<String>()
+    if let packets = mut rig.clients[at].command_packets {
+        for (name, body) in packets {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            let said = ClientboundSystemChat.read(mut r)!
+            if said.overlay { bar.push(said.content.get_string(Language.empty())) } else { chat.push(said.content) }
+        }
+        packets.clear()
+    }
+    return (chat, bar)
+}
+
+fn types(rig: mut Rig, at: usize, command: String) -> (List<Component>, List<String>) {
+    rig.send(at, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    return heard(mut rig, at)
+}
+
+// How wide each line of `c` is.
+fn widths(c: Component, bold: bool, out: mut List<i32>) {
+    let thick = c.style.bold ?? bold
+    if let Contents.Text(text) = c.contents {
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            if i > 0 { out.push(0) }
+            out[out.len() - 1] += text_width(lines[i].copy(), thick)
+        }
+    }
+    for e in c.extra { widths(e, thick, mut out) }
+}
+
+// Checks that `c` is a card, and gives its lines without the edge.
+fn read_card(c: Component, what: String) -> List<String> {
+    let lines = c.get_string(Language.empty()).split("\n")
+    var out = List<String>()
+    for i in 0..lines.len() {
+        check(lines[i].starts_with(EDGE), "{what} has no edge at line {i}: {lines}")
+        check(lines[i].len() > EDGE.len(), "{what} has an empty line {i}: {lines}")
+        out.push(lines[i][EDGE.len()..].copy())
+    }
+    var wide: List<i32> = [0]
+    widths(c, false, mut wide)
+    for w in wide { check(w <= CHAT_WIDTH, "{what} is {w} pixels wide: {lines}") }
+    return out
+}
+
+// Checks that `chat` is what vanilla says, with no card.
+fn no_card(chat: List<Component>, what: String) {
+    check(not chat.is_empty(), "{what} says nothing")
+    for c in chat { check(not c.get_string(Language.empty()).contains("▌"), "{what} answers in a card: {c.to_json()}") }
+}
+
+// Each of Calcite's commands, as an owner types it, answers in one card, in the player's language.
+fn commands(rig: mut Rig, steve: usize) {
+    for word in ["en", "de", "ja"] {
+        // A plain answer is the words alone.
+        let (named, _) = types(mut rig, steve, "language {word}")
+        check(named.len() == 1 and read_card(named[0], "/language {word}").len() == 1, "/language {word}: {named.len()} messages")
+        for command in [
+            "language", "flyspeed", "flyspeed 2", "quarantine list", "quarantine release 4",
+            "agents", "agents add BAD look", "moment list", "moment delete nowhere",
+            "pregen progress", "pregen pause", "pregen selection", "pregen center 0 0", "pregen radius 500",
+            "pregen shape circle", "pregen pattern spiral", "pregen spawn", "pregen worldborder", "pregen quiet 30",
+            "pregen silent", "pregen silent", "profile status", "profile stop", "profile cancel",
+            "profile monitor 500", "profile monitor stop", "profile spikes", "profile entities", "profile chunks",
+            "profile plugins", "profile xray", "tps", "mspt", "health", "plugin reload nowhere",
+        ] {
+            let (chat, bar) = types(mut rig, steve, String(command))
+            check(chat.len() == 1 and bar.is_empty(), "/{command}: {chat.len()} messages and {bar}")
+            _ = read_card(chat[0], "/{command} in {word}")
+        }
+        // Each of these changes the mode, but the last, which finds no one.
+        for command in [
+            "gamemode adventure", "gamemode creative", "gmsp", "gma", "gms", "gmc", "gamemode survival Nobody", "gms Nobody",
+        ] {
+            let (chat, bar) = types(mut rig, steve, String(command))
+            check(bar.is_empty(), "/{command} says {bar} above the hotbar")
+            no_card(chat, "/{command} in {word}")
+        }
+        // What's answered later says so above the hotbar, till it's answered.
+        var asker: u64 = 0
+        for command in ["update check", "update", "upgrade check", "plugin", "plugin browse 2", "plugin install atlas", "plugin remove atlas"] {
+            let (chat, bar) = types(mut rig, steve, String(command))
+            check(chat.is_empty() and bar.len() == 1, "/{command}: {chat.len()} messages and {bar}")
+            if rig.server.take_update() != none { asker = rig.server.update_asker() }
+            _ = rig.server.take_upgrade()
+        }
+        for _ in 0..60 { rig.tick_step() }
+        let (_, again) = heard(mut rig, steve)
+        check(not again.is_empty(), "what's under way isn't said again")
+        rig.server.tell_asker(asker, String("Done"), Tone.Done)
+        let (told, _) = heard(mut rig, steve)
+        check(told.len() == 1 and read_card(told[0], "the answer") == ["Done"], "the answer: {told.len()} messages")
+        for _ in 0..60 { rig.tick_step() }
+        let (_, after) = heard(mut rig, steve)
+        check(after.is_empty(), "it's answered, but {after} is still said")
+    }
+    _ = types(mut rig, steve, String("language auto"))
+}
+
+// Two owners who wait at once each go on seeing that it's under way, till each has their answer.
+fn two_wait(rig: mut Rig, steve: usize, alex: usize) {
+    var askers = List<u64>()
+    for at in [steve, alex] {
+        let (chat, bar) = types(mut rig, at, String("update check"))
+        check(chat.is_empty() and bar.len() == 1, "/update check: {chat.len()} messages and {bar}")
+        check(rig.server.take_update() != none, "no update was asked for")
+        askers.push(rig.server.update_asker())
+    }
+    for _ in 0..60 { rig.tick_step() }
+    for at in [steve, alex] {
+        let (_, again) = heard(mut rig, at)
+        check(not again.is_empty(), "client {at} no longer sees that it's under way")
+    }
+    rig.server.tell_asker(askers[0], String("Done"), Tone.Done)
+    _ = heard(mut rig, steve)
+    _ = heard(mut rig, alex)
+    for _ in 0..60 { rig.tick_step() }
+    let (_, first) = heard(mut rig, steve)
+    let (_, second) = heard(mut rig, alex)
+    check(first.is_empty() and not second.is_empty(), "one has their answer, and they see {first} and {second}")
+    // An answer with nothing to read is no message, but nothing's waited for any more.
+    rig.server.tell_asker(askers[1], String("   "), Tone.Done)
+    let (blank, _) = heard(mut rig, alex)
+    check(blank.is_empty(), "spaces alone were said")
+    for _ in 0..60 { rig.tick_step() }
+    let (_, after) = heard(mut rig, alex)
+    check(after.is_empty(), "it's answered, but {after} is still said")
+}
+
+// What can take minutes in a big world is said in chat as it begins, and above the hotbar.
+fn long_ones(rig: mut Rig, steve: usize) {
+    let (chat, bar) = types(mut rig, steve, String("moment save before"))
+    check(chat.len() == 1 and bar.len() == 1 and read_card(chat[0], "/moment save") == ["Saving the moment before"], "/moment save: {chat.len()} messages and {bar}")
+}
+
+// What `/update` and `/upgrade` tell the player who asked, from a release of a server on this machine.
+pub fn updates() -> List<(String, ChatCard)> {
+    let root = temp_dir()!
+    let exe = path.join(root.copy(), "calcite")
+    write_text(exe.copy(), String("OLD"))!
+    let target = current_target() ?? String("linux-x64")
+    let archive = archive_name(target.copy())!
+    var srv = Server.listen(0)!
+    srv.log = false
+    let lines = #"{"version":"27.1","kind":"nightly","tag":"nightly-2026-12-29","commit":"ccccccc1234567","built":"2026-12-29T04:00:00Z","changes":3,"builds":[]},{"version":"26.4.1","kind":"nightly","tag":"nightly-2026-12-30","commit":"aaaaaaa1234567","built":"2026-12-30T04:00:00Z","changes":12,"builds":[]}"#
+    let setup = UpdaterSetup {
+        manifest_url: "{srv.url()}api/releases.json",
+        release_base: "{srv.url()}releases/download",
+        exe_path: exe,
+        world_dir: path.join(root.copy(), "world"),
+        backups_dir: path.join(root.copy(), "backups"),
+        auto_update: String("off"),
+        initial_delay_ms: 600000,
+        check_interval_ms: 600000,
+        current_version: String("26.4.1"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-26"),
+        target: target,
+    }
+    var own_build = setup.copy()
+    own_build.current_commit = String()
+    own_build.current_tag = String()
+    var out = List<(String, ChatCard)>()
+    for (name, msg, from) in [
+        ("/update check", UpdateMsg.CheckUpdate, setup.copy()),
+        ("/upgrade check", UpdateMsg.CheckUpgrade, setup.copy()),
+        ("/update", UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false }, setup.copy()),
+        ("/update", UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false }, own_build),
+        ("/update rollback", UpdateMsg.Rollback, setup.copy()),
+    ] {
+        var up = Updater.start_with(from.copy())
+        up.send(UpdateMsg.ReplyTo(7, Locale.En))
+        up.send(msg.copy())
+        let began = unsafe { Instant.now() }
+        while up.busy() {
+            check(unsafe { Instant.now() }.secs_since(began) < 20.0, "{name} never ends")
+            if let req = srv.next(5) {
+                if req.path == "/api/releases.json" {
+                    srv.respond(req, Response.json("\{\"latest_version\":\"27.1\",\"lines\":[{lines}]\}"))
+                } else if req.path.ends_with("SHA256SUMS") {
+                    srv.respond(req, Response.text("{"a".repeat(64)}  {archive}\n"))
+                } else {
+                    srv.respond(req, Response.new(200, String("application/octet-stream"), String("not a release").to_bytes()))
+                }
+            }
+            while let ev = up.next_event() {
+                if let UpdateEvent.PluginLog(_, _, _, card) = ev {
+                    if let c = card { out.push((String(name), c)) }
+                }
+            }
+        }
+        up.stop()
+    }
+    remove_dir_all(root)!
+    return out
+}
+
+// What's new and what failed are told in a few lines with a title, and a click away.
+fn check_updates() {
+    let got = updates()
+    var said = List<(String, List<String>)>()
+    for (name, card) in got { said.push((name.copy(), read_card(card.shown(Language.empty()), name))) }
+    let want = [
+        ("/update check", "Update ready 12 changes", "nightly-2026-12-26 → nightly-2026-12-30"),
+        ("/update check", "Upgrade ready", "Minecraft 26.4.1 → 27.1"),
+        ("/upgrade check", "Upgrade ready", "Minecraft 27.1 nightly-2026-12-29"),
+        ("/update", "Downloading nightly-2026-12-30 ", ""),
+        ("/update", "Update failed", "SHA-256 mismatch for"),
+        ("/update", "This is a development build. An update replaces it.", ""),
+        ("/update rollback", "Rollback failed: ", ""),
+    ]
+    check(said.len() == want.len(), "the updater said {said}")
+    for i in 0..want.len() {
+        let (name, first, second) = want[i]
+        let (asked, told) = said[i].copy()
+        check(asked == name and told.len() <= 5 and told[0].starts_with(first), "{asked} says {told}")
+        check(told.len() == 1 or told[1].starts_with(second), "{asked} says {told}")
+    }
+    for i in 0..got.len() {
+        if i == 3 or i == 4 or i == 6 { continue }
+        let (name, card) = got[i].copy()
+        check(card.shown(Language.empty()).to_json().contains("suggest_command"), "{name} has no button")
+    }
+}
+
+pub fn main() {
+    // Only prints the updater's cards, for a look at them.
+    if args().len() > 0 and args()[0] == "cards" {
+        for (name, card) in updates() { println("CARD\t{name}\t{card.shown(Language.empty()).to_json()}") }
+        return
+    }
+    check_updates()
+    let v = load_vanilla_data()
+    let (made, steve) = one_player(v, RsaKey.generate(1024), "chat-cards", "Steve", disable_spawns: true)
+    var rig = made
+    rig.clients[steve].command_packets = some([])
+    // No profile leaves this machine.
+    rig.server.configure_profiler(false, String("http://127.0.0.1:9"), 50)
+    rig.console("op Steve")
+    _ = heard(mut rig, steve)
+    commands(mut rig, steve)
+    let alex = rig.join(String("Alex"))
+    rig.clients[alex].command_packets = some([])
+    rig.console("op Alex")
+    _ = heard(mut rig, steve)
+    _ = heard(mut rig, alex)
+    two_wait(mut rig, steve, alex)
+    long_ones(mut rig, steve)
+    stopped(mut rig)
+    println("ok")
+}

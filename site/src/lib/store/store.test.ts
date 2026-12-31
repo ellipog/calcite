@@ -412,7 +412,7 @@ test('shelves and events keep the translations their titles have', () => {
 		assert.deepEqual(shelfOf({ ...SHELVES[0], title })?.title, title);
 		assert.deepEqual(eventOf({ ...JAM, title })?.title, title);
 	}
-	const invalid = { ...JAM.title, nb: 42 };
+	const invalid = { ...JAM.title, nb: 42, ru: 'Reader only' };
 	assert.deepEqual(shelfOf({ ...SHELVES[0], title: invalid })?.title, JAM.title, 'a translation that is no text is left out');
 	assert.deepEqual(eventOf({ ...JAM, title: invalid })?.title, JAM.title);
 });
@@ -597,28 +597,26 @@ test('a newly issued creator key starts masked with reveal and copy controls', (
 	assert.match(html, />Copy<\/button>/);
 });
 
-test('the store has one list of projects and one of creators, without counts', () => {
-	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+test('the store has tabs for plugins, creators and forums, without counts', () => {
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {}, forumMode: 'on' as const };
 	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
-	for (const tab of ['plugins', 'creators'] as const) {
+	for (const [tab, active] of [['plugins', '/plugins'], ['creators', '/plugins/creators'], ['forums', '/forums']] as const) {
 		const nav = render(createElement(StoreTabs, { current: tab }));
-		const active = tab === 'plugins' ? '/plugins' : `/plugins/${tab}`;
 		assert.match(nav, /^<nav class="tabs"/);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="page")(?=[^>]*href="${active}")[^>]*>`));
 		assert.equal(nav.match(/aria-current/g)?.length, 1);
-		assert.match(nav, />Plugins <\/a>.*>Creators <\/a>/);
+		assert.match(nav, />Plugins <\/a>.*>Creators <\/a>.*>Forums <\/a>/);
 		assert.doesNotMatch(nav, /Mod ports/i);
 		assert.doesNotMatch(nav, /<small|target="_blank"/);
 		// a page inside a list marks the list, not itself
 		assert.match(render(createElement(StoreTabs, { current: tab, inside: true })), new RegExp(`<a(?=[^>]*aria-current="true")(?=[^>]*href="${active}")[^>]*>`));
-		// the bar over the page has the tabs, so the page has none of its own
-		const html = render(tab === 'creators' ? createElement(CreatorList, { creators: [] }) :
-			createElement(Shop, { tab, projects: [], shelves: [], event: null }));
-		assert.doesNotMatch(html, /<nav class="tabs"/);
 	}
+	// The bar over the page has the tabs, so the lists have none of their own.
+	assert.doesNotMatch(render(createElement(CreatorList, { creators: [] })), /<nav class="tabs"/);
 	const catalogued = catalogueOf(NEWEST);
 	for (const tab of ['plugins', 'ports'] as const) {
 		const html = render(createElement(Shop, { tab, projects: catalogued, shelves: [], event: null }));
+		assert.doesNotMatch(html, /<nav class="tabs"/);
 		const tools = html.match(/<div class="tools">.*?<div class="layouts"/)?.[0] ?? '';
 		assert.match(tools, /<h2>Browse<\/h2>/);
 		assert.match(tools, /class="toggle saved-filter"/);
@@ -678,13 +676,14 @@ test("a port's page has its tag, the original mod and who made it, in every lang
 test('the store distinguishes capabilities that always need the owner’s approval from per-player visibility', () => {
 	const project = catalogueOf(NEWEST)[0];
 	const first = project.releases[0];
-	first.entry = { ...first.entry, capabilities: [], owner_granted_capabilities: ['ore_settings', 'pause_hold', 'visibility_control'] };
+	first.entry = { ...first.entry, capabilities: [], owner_granted_capabilities: ['ore_settings', 'pause_hold', 'visibility_control', 'broadcast_filter'] };
 	for (const locale of LOCALES) {
 		const d = getStoreDict(locale);
 		const html = renderToStaticMarkup(createElement(StoreProvider, { d, categories: [] }, createElement(AppRouterContext.Provider, { value: {} as never }, createElement(ProjectPage, { project, publisher: null, description: null }))));
 		assert.ok(html.includes(`${d.capabilities.ore_settings}<small> ${d.page.alwaysGrant}</small>`), locale);
 		assert.ok(html.includes(`${d.capabilities.pause_hold}<small> ${d.page.alwaysGrant}</small>`), locale);
 		assert.ok(html.includes(`${d.capabilities.visibility_control}<small> ${d.page.ownerGrant}</small>`), locale);
+		assert.ok(html.includes(`${d.capabilities.broadcast_filter}<small> ${d.page.ownerGrant}</small>`), locale);
 	}
 });
 
@@ -698,6 +697,10 @@ test('a store page marks the list it is, or the one it belongs to', () => {
 	assert.deepEqual(at('/plugins/ports'), ['plugins', false]);
 	assert.deepEqual(at('/plugins/creators'), ['creators', false]);
 	assert.deepEqual(at('/plugins/creators/github/4242'), ['creators', true]);
+	assert.deepEqual(at('/forums'), ['forums', false]);
+	assert.deepEqual(at('/forums/42'), ['forums', true]);
+	assert.deepEqual(at('/forums-extra'), [undefined, false]);
+	assert.deepEqual(at('/plugins/forums'), ['plugins', true]);
 	assert.deepEqual(at('/plugins/studio'), [undefined, false]);
 	assert.deepEqual(at('/plugins/studio/new'), [undefined, false]);
 	assert.deepEqual(at('/plugins/admin'), [undefined, false]);

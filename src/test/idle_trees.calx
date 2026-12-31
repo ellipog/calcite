@@ -1,0 +1,236 @@
+/// A tree after a quiet spell is the same placement as the one before it,
+/// down to the world random and the journal replayed on the server thread.
+module test.idle_trees
+
+import json.tree.{Json}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import random.taped.{TapedRandom}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GEN_WAIT_ENTER, GenSeqDiag, INIT_WANT}
+import server.counters.{Seeds}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import world.blocks.{default_offsets, first_states}
+import world.difficulty.{Moon}
+import world.modes.{Difficulty}
+import world.pos.{ChunkPos}
+import world.structure_mobs.{LiveMobs}
+import worldgen.facts.{Facts}
+import worldgen.flat_gen.{flat_terrain}
+import worldgen.generator.{GenSetup, PlaceBack, PlaceJob, Placement, Worker}
+import worldgen.region.{RegionChunk}
+
+const DEADLINE_NS: u64 = 60000000000
+
+fn since(start: Instant) -> u64 { return unsafe { Instant.now() }.nanos_since(start) }
+
+fn plot(facts: Facts, soil: u32, id: str, seed: i64, y: i32) -> PlaceJob {
+    var chunks = List<RegionChunk>()
+    var around = List<List<i32>>()
+    for _ in 0..9 {
+        chunks.push(RegionChunk.of(facts, flat_terrain([soil; 64], facts.table, -64, 384)))
+        around.push([0; 1536])
+    }
+    let live = LiveMobs { base: Difficulty.Normal, moon: Moon { dimension: 1.0f32 }, total: 7500, halloween: false, seeds: Seeds { base: some(1024), next: 5 } }
+    return PlaceJob { what: Placement.Feature(Json.Str(String(id))), x: -1, y: y, z: 16, cx: -1, cz: 1, reach: 1, chunks: chunks, biomes: around, random: TapedRandom.new(seed), live: some(live) }
+}
+
+fn same(a: PlaceBack, b: PlaceBack) {
+    assert(a.placed == b.placed and a.unread == b.unread)
+    assert(a.done == b.done, "placement changed the journal")
+    assert(a.wg_read == b.wg_read and a.numbered == b.numbered)
+    assert(a.size == b.size and a.piece_chunks == b.piece_chunks)
+    assert(a.bounds == none and b.bounds == none and a.template == none and b.template == none)
+    assert(a.start == none and b.start == none)
+    assert(a.problems == b.problems and a.logged == b.logged and a.thrown == b.thrown)
+    assert(a.random.given_back() == b.random.given_back(), "random changed")
+}
+
+fn tree_cases(worker: mut Worker, setup: GenSetup, dirt: u32, stone: u32) {
+    var trees = worker.trees()!
+    assert(not trees.awake())
+    assert(trees.wake(setup))
+    let facts = setup.block_facts()!
+    var tried = 0
+    for name in ["minecraft:oak", "oak", "minecraft:fancy_oak", "minecraft:oak_bees_005", "minecraft:birch", "minecraft:spruce", "minecraft:dark_oak", "minecraft:mangrove", "minecraft:cherry", "minecraft:azalea_tree"] {
+        let job = plot(facts, dirt, name, 103, 0)
+        let fi = trees.index(job) else continue
+        for seed in [1i64, 2i64, 4701i64] {
+            var trial = plot(facts, dirt, name, seed, 0)
+            if seed == 4701 { trial.random.tape(String("minecraft:overworld")) }
+            if seed == 2 { trial.live = none }
+            same(trees.place(fi, trial.copy()), worker.place(trial))
+            tried += 1
+        }
+    }
+    assert(tried >= 15, "only {tried} tree placements tried")
+    // Start the trunk inside solid stone. Stone beneath the trunk alone can turn to dirt.
+    let bad = plot(facts, stone, "minecraft:oak", 9, -3)
+    let fail_at = trees.index(bad)!
+    let failed = trees.place(fail_at, bad.copy())
+    assert(not failed.placed)
+    same(failed, worker.place(bad))
+    var other = plot(facts, dirt, "minecraft:ore_diamond", 8, 0)
+    assert(trees.index(other) == none)
+    other.what = Placement.Feature(Json.Str(String("minecraft:pale_oak")))
+    assert(trees.index(other) == none)
+    other.what = Placement.Feature(Json.Object([]))
+    assert(trees.index(other) == none)
+    other.what = Placement.Feature(Json.Str(String("Bad Name")))
+    assert(trees.index(other) == none)
+    other.what = Placement.PlacedFeature(Json.Str(String("minecraft:oak")))
+    assert(trees.index(other) == none)
+    other.what = Placement.BoneMeal
+    assert(trees.index(other) == none)
+    trees.release()
+    assert(not trees.awake())
+}
+
+fn close_jobs(net: Net, jobs: mut ChunkJobs) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var drained = false
+    jobs.close()
+    loop {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            match d {
+                Done.Drained => {
+                    drained = true
+                    jobs.close_io()
+                },
+                Done.Closed(_, _) => return,
+                _ => {},
+            }
+        }
+        assert(since(start) < DEADLINE_NS, "the jobs didn't close, drained: {drained}")
+        net.poll(20, mut events)
+    }
+}
+
+// Jobs that keep their chunks in the folder `root`, emptied first.
+fn jobs_in(net: Net, root: String, ctx: ChunkContext, setup: GenSetup) -> ChunkJobs {
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    make_dir_all(root.copy())!
+    var jobs = ChunkJobs.new(root, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    jobs.close_permanently_on_stop()
+    return jobs
+}
+
+fn wait_for_chunks(net: Net, jobs: mut ChunkJobs, wanted: List<ChunkPos>) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var left = wanted.len()
+    while left > 0 {
+        var done = jobs.take_done()
+        while let d = done.pop_first() {
+            if let Done.Chunk(_, _, _, _, _) = d { left -= 1 }
+        }
+        assert(since(start) < DEADLINE_NS, "{left} of the chunks didn't come back")
+        net.poll(20, mut events)
+    }
+}
+
+fn state(jobs: ChunkJobs) -> GenSeqDiag {
+    var reply = jobs.gen_diag()!.ask()
+    let report = unsafe { reply.wait_for(DEADLINE_NS) } else panic("no generator report")
+    return report
+}
+
+// The scheduler can retire its workers, then ask for starts and biomes around
+// the chunk it kept (CAL-1751). One report with no workers can come in between.
+fn wait_for_idle(net: Net, jobs: mut ChunkJobs, waits: mut Receiver<u8>, stay_idle: bool) {
+    let start = unsafe { Instant.now() }
+    var confirming = false
+    var events = List<Event>()
+    loop {
+        // A diagnostic can be answered before the scheduler takes its turn.
+        // Wait until the generator has gone back to waiting, then ask again.
+        let waited = confirming and waits.next() == some(GEN_WAIT_ENTER)
+        let d = state(jobs)
+        if stay_idle {
+            assert(d.workers == 0, "a second idle spell started chunk workers")
+        }
+        if d.settled and d.workers == 0 and d.tasks_out == 0 {
+            if waited { return }
+            if not confirming {
+                while waits.next() != none {}
+                confirming = true
+            }
+        } else {
+            confirming = false
+        }
+        assert(since(start) < DEADLINE_NS, "the generator didn't settle")
+        _ = jobs.take_done()
+        net.poll(25, mut events)
+    }
+}
+
+fn after_idle(net: Net, ctx: ChunkContext, setup: GenSetup, dirt: u32, held: bool) {
+    let root = join(temp_dir()!, "calcite-test-idle-trees")
+    var jobs = jobs_in(net, root.copy(), ctx, setup)
+    var waits = jobs.observe_gen_dispatch()
+    let facts = setup.block_facts()!
+    let oak = plot(facts, dirt, "minecraft:oak", 103, 0)
+    if held {
+        // Leave a chunk at the edge of the view. The scheduler stays but its workers go.
+        let pos = ChunkPos { x: 0, z: 0 }
+        jobs.init_only(pos, INIT_WANT)
+        jobs.ask_chunk(pos)
+        wait_for_chunks(net, mut jobs, [pos])
+    }
+    let first = jobs.place(oak.copy())!
+    assert(first.placed and not first.done.is_empty())
+    assert(jobs.gen_inits() == 1usize)
+    wait_for_idle(net, mut jobs, mut waits, false)
+    same(first, jobs.place(oak.copy())!)
+    same(first, jobs.place(oak.copy())!)
+    assert(jobs.gen_inits() == 1usize, "an idle tree started the generator")
+    assert(state(jobs).workers == 0, "the tree brought workers back")
+    if held {
+        // Growing trees needs no new starts or biomes around the held chunk.
+        wait_for_idle(net, mut jobs, mut waits, true)
+        same(first, jobs.place(oak.copy())!)
+        assert(state(jobs).workers == 0)
+        // An edit to the templates invalidates the shortcut even with the scheduler still there.
+        jobs.template_saved("minecraft:old_house", none)
+        same(first, jobs.place(oak.copy())!)
+        assert(state(jobs).workers > 0, "template change ignored")
+    } else {
+        let missing = jobs.place(plot(facts, dirt, "minecraft:absent_tree", 103, 0))!
+        assert(not missing.placed and missing.unread != none)
+        assert(jobs.gen_inits() == 2usize, "an unknown feature skipped the generator")
+    }
+    close_jobs(net, mut jobs)
+    remove_dir_all(root)!
+}
+
+pub fn main() {
+    let net = Net.new()!
+    let regs = load_vanilla()!.registries
+    let table = block_states(regs)!
+    let blocks = regs.builtin[regs.find_builtin("block")!].copy()
+    let d = usize.wrap(blocks.id_named("minecraft:dirt")!)
+    let s = usize.wrap(blocks.id_named("minecraft:stone")!)
+    let dirt = first_states()[d] + default_offsets()[d]
+    let stone = first_states()[s] + default_offsets()[s]
+    let data = Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: 1751, structures: true,
+        data: some(data.copy()),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.builtin[regs.find_builtin("fluid")!].copy(),
+        biomes: regs.synced[regs.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    var worker = Worker.new_shared(data, setup)!
+    tree_cases(mut worker, setup, dirt, stone)
+    after_idle(net, ctx, setup, dirt, false)
+    after_idle(net, ctx, setup, dirt, true)
+    println("ok")
+}

@@ -178,6 +178,26 @@ A call to an exported service arrives as a `service` call: its target is the ser
 
 ## Calling
 
+Look up a service when your plugin loads. To follow later changes, use `@on("service_change")` with `GlobalCtx`, `events` and `messaging`. Match both `plugin` and `name`. The notification describes a registration and gives no handle. Call `service_lookup` with your version requirement to find the current service.
+
+Use `ServiceChange.read(e)` from `calcite.services` to get the provider, name, version and reason. Check `matches` before calling `lookup`. On reload, even a removal notification looks up the new registration. If the provider no longer exports that name or the new version does not match, `lookup` returns `not_found`. Handle that case so the host does not count it as a fault.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` finds the service and `service_call` calls one of its functions, as a typed call does underneath. This shop deposits 5 coins in the bank above when a player runs `/sell`:
 
 ```calx

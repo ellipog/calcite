@@ -8,7 +8,9 @@ module test.scoreboard
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK}
 import rig.registries.{load_vanilla}
+import server.live_scores.{objective_details, objective_edit, score_details, score_edit}
 import server.log.{Entry}
 import world.lent_world.{LentBoard}
 import world.scoreboard.{Change, Objective, RULE_ALWAYS, RULE_NEVER, RULE_OTHER_TEAMS, RULE_OWN_TEAM, Scoreboard, color_rgb, custom_criteria, format_on_wire, read_only, slot_name, team_pushes}
@@ -227,8 +229,116 @@ fn trigger_locks() {
     }
 }
 
+fn scoreboard_patch(source: String) -> List<u8> {
+    var bytes = List<u8>()
+    parse(source)!.write_any(mut bytes)!
+    return bytes
+}
+
+// Check the saved form and the number of changes sent. Two slots can
+// show one objective. A reader must never create a zero score.
+fn live_presentations() {
+    let vanilla = load_vanilla()!
+    let items = some(vanilla.items.value.copy())
+    var board = Scoreboard.fresh()
+    board.create(Objective { name: "race", criteria: "trigger", display_name: Tag.Str("Stage") })
+    let serial = board.objectives["race"].serial
+    _ = board.set_display(1, some(String("race")))
+    _ = board.set_display(0, some(String("race")))
+    _ = board.take_save()
+    var wire = List<u8>()
+    assert(objective_details(board, "race", mut wire) == STATUS_OK and not wire.is_empty())
+    let title = scoreboard_patch(#"{title:'Time',hearts:1b,auto_update:1b,format:{type:blank}}"#)
+    let settings = objective_edit(board, "race", serial, title, items)!
+    let (told, changed) = board.present_objective(settings.copy())
+    assert(changed and board.follows_names())
+    check(described(told), "objective race 2")
+    assert(score_details(board, "race", serial, "Ann", mut wire) == STATUS_OK and wire.is_empty())
+    assert(board.score_value("Ann", "race") == none)
+    let zero = scoreboard_patch(#"{value:0}"#)
+    let row = score_edit(board, "race", serial, "Ann", zero, items)!
+    let (made, added) = board.put_score("Ann", "race", row)
+    check(described(made), "score Ann race 0")
+    assert(added and board.score_locked("Ann", "race") == some(true))
+    _ = board.unlock("Ann", "race", false)
+    let patch = scoreboard_patch(#"{expected:0,value:-9,label:{text:'Lead',color:red},format:{type:fixed,value:'First'}}"#)
+    let updated = score_edit(board, "race", serial, "Ann", patch, items)!
+    let (sent, moved) = board.put_score("Ann", "race", updated.copy())
+    check(described(sent), "score Ann race -9")
+    assert(moved and board.score_locked("Ann", "race") == some(false))
+    let pending = board.take_save() else panic("expected the new presentation")
+    let (again, edited) = board.put_score("Ann", "race", updated)
+    assert(again.is_empty() and not edited)
+    let (same, different) = board.present_objective(settings)
+    assert(same.is_empty() and not different and board.take_save() == none)
+
+    var root = JavaHashMap<String, Tag>()
+    root.insert("data", pending)
+    var logs = List<Entry>()
+    var loaded_board = Scoreboard.load_with(root, items, mut logs)
+    let score = loaded_board.score("Ann", "race")!
+    assert(logs.is_empty() and loaded_board.follows_names())
+    assert(score.value == -9 and not score.locked and score.display != none)
+    assert(format_on_wire(score.format)!.0 == 2 and format_on_wire(loaded_board.objectives["race"].format)!.0 == 0)
+    let id = loaded_board.objectives["race"].serial
+    let clear = scoreboard_patch(#"{expected:-9,clear_label:1b,clear_format:1b}"#)
+    let cleared = score_edit(loaded_board, "race", id, "Ann", clear, items)!
+    assert(cleared.format == none and cleared.display == none and not cleared.locked and cleared.value == -9)
+    let (changed_row, _) = loaded_board.put_score("Ann", "race", cleared)
+    check(described(changed_row), "score Ann race -9")
+    let plain = objective_edit(loaded_board, "race", id, scoreboard_patch(#"{auto_update:0b,clear_format:1b}"#), items)!
+    _ = loaded_board.present_objective(plain)
+    assert(not loaded_board.follows_names() and loaded_board.objectives["race"].format == none)
+}
+
+fn live_score_rejections() {
+    let vanilla = load_vanilla()!
+    let items = some(vanilla.items.value.copy())
+    var board = Scoreboard.fresh()
+    let made = Objective { name: "round", criteria: "dummy", display_name: Tag.Str("Round") }
+    board.create(made.copy())
+    let serial = board.objectives["round"].serial
+    let before = board.take_save()!
+    var bad = List<List<u8>>()
+    for value in [#"{hearts:1b,title:{text:'Oops',color:no_such_color}}"#, #"{hearts:1b,auto_update:2b}"#, #"{hearts:1b,format:{type:fixed}}"#, #"{format:{type:blank},clear_format:1b}"#, #"{clear_format:0b}"#, #"{unknown:1b}"#, #"{}"#] {
+        bad.push(scoreboard_patch(String(value)))
+    }
+    var repeated = scoreboard_patch(#"{hearts:1b}"#)
+    let copy = repeated[1..].copy()
+    repeated.truncate(repeated.len() - 1)
+    repeated.extend(copy)
+    bad.push(repeated)
+    var trailing = scoreboard_patch(#"{hearts:1b}"#)
+    trailing.push(0)
+    bad.push(trailing)
+    for input in bad {
+        let err(code) = objective_edit(board, "round", serial, input, items) else panic("accepted bad edit")
+        assert(code == STATUS_BAD_ARGUMENT)
+    }
+    let err(too_big) = objective_edit(board, "round", serial, "a".repeat(262145).to_bytes(), items) else panic("accepted oversized edit")
+    assert(too_big == STATUS_BUDGET_EXCEEDED)
+    let mutating = scoreboard_patch(#"{value:9,label:'Test',format:{type:fixed,value:{text:'a',color:invalid}}}"#)
+    let err(invalid) = score_edit(board, "round", serial, "A", mutating, items) else panic("partial format")
+    assert(invalid == STATUS_BAD_ARGUMENT and board.score("A", "round") == none)
+    let patch = scoreboard_patch(#"{expected:0,value:5}"#)
+    let err(stale) = score_edit(board, "round", serial, "A", patch, items) else panic("guessed zero")
+    assert(stale == STATUS_CONFLICT and board.pack() == before)
+    var wire = List<u8>()
+    assert(score_details(board, "round", serial, "x".repeat(32768), mut wire) == STATUS_BAD_ARGUMENT)
+    assert(score_details(board, "round", serial, "x".repeat(32767), mut wire) == STATUS_OK)
+    assert(score_details(board, "round", serial, "水".repeat(21846), mut wire) == STATUS_BAD_ARGUMENT)
+    assert(score_details(board, "round", serial, "🎯".repeat(10923), mut wire) == STATUS_BAD_ARGUMENT)
+    assert(board.take_save() == none)
+    _ = board.remove("round")
+    assert(score_details(board, "round", serial, "A", mut wire) == STATUS_NOT_FOUND)
+    board.create(made)
+    assert(score_details(board, "round", serial, "A", mut wire) == STATUS_CONFLICT)
+}
+
 pub fn main() {
     trigger_locks()
+    live_presentations()
+    live_score_rejections()
     saved()
     criteria()
     formats()

@@ -2,18 +2,21 @@
 /// `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side. Amounts are item
 /// counts, fluid droplets (81000 a bucket) or energy units.
 ///
-/// `move_to` takes from one storage and puts in another, and says what became of it.
+/// `HeldItems`, `HeldFluids` and `HeldEnergy` are the same for what an item holds.
+/// `move_to` takes from one storage and puts in another, and says what became of it. `slot` narrows
+/// a storage down to one of its slots or tanks.
 ///
 /// This is the calling side only: a block's own instance answers `storage_read` and
-/// `storage_move` itself. A plugin's own storage and vanilla blocks give `not_found`. Every call
+/// `storage_move` itself, and `storage_slot_move` for `slot`. A plugin's own storage and vanilla
+/// blocks give `not_found`. Every call
 /// gives `budget_exceeded` where the tick's time for other plugins was used up, so the block wasn't
 /// asked: try again next tick. It gives `service_failed` where the block was asked and its plugin
 /// failed, and a real move may have moved something before that. The calls are
 /// from plugin API 1.69, so a plugin for older servers checks `ctx.abi_version()` is at least
-/// `0x10045` first.
+/// `0x10045` first. `slot` is from 1.170, `0x100aa`.
 module transfer
 
-import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_FLUID, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, World}
+import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_FLUID, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, World}
 import item_nbt.{same_item_tag}
 import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
@@ -114,6 +117,12 @@ impl ItemStorage {
         return ItemStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ITEM } }
     }
 
+    /// One slot of it alone, counted from 0 as `views` lists them, as Fabric's
+    /// `SlottedStorage.getSlot`. All the rest then goes for that slot. Trying to move gives
+    /// `unsupported` where the block's plugin has no slots to reach one by one, and 0 for a slot
+    /// it doesn't have; `views` gives `not_found` for that. From plugin API 1.170.
+    pub fn slot(self, n: u32) -> ItemStorage { return ItemStorage { spot: self.spot.only(n) } }
+
     /// Reads what the side reaches. Gives `not_found` where there's no item storage.
     pub fn views(self, ctx: LiveCtx) -> List<StorageView<ItemVariant>> ! AbiError {
         var out = List<StorageView<ItemVariant>>()
@@ -166,6 +175,12 @@ impl FluidStorage {
     pub fn at(world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> FluidStorage {
         return FluidStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_FLUID } }
     }
+
+    /// One slot of it alone, counted from 0 as `views` lists them, as Fabric's
+    /// `SlottedStorage.getSlot`. All the rest then goes for that slot. Trying to move gives
+    /// `unsupported` where the block's plugin has no slots to reach one by one, and 0 for a slot
+    /// it doesn't have; `views` gives `not_found` for that. From plugin API 1.170.
+    pub fn slot(self, n: u32) -> FluidStorage { return FluidStorage { spot: self.spot.only(n) } }
 
     /// Reads what the side reaches. Gives `not_found` where there's no fluid storage.
     pub fn views(self, ctx: LiveCtx) -> List<StorageView<FluidVariant>> ! AbiError {
@@ -220,6 +235,12 @@ impl EnergyStorage {
         return EnergyStorage { spot: Spot { world: world, x: x, y: y, z: z, side: side, kind: STORAGE_KIND_ENERGY } }
     }
 
+    /// One slot of it alone, counted from 0 as `views` lists them, as Fabric's
+    /// `SlottedStorage.getSlot`. All the rest then goes for that slot. Trying to move gives
+    /// `unsupported` where the block's plugin has no slots to reach one by one, and 0 for a slot
+    /// it doesn't have; `views` gives `not_found` for that. From plugin API 1.170.
+    pub fn slot(self, n: u32) -> EnergyStorage { return EnergyStorage { spot: self.spot.only(n) } }
+
     /// Reads what the side reaches. Gives `not_found` where there's no energy storage.
     pub fn views(self, ctx: LiveCtx) -> List<EnergyView> ! AbiError {
         var out = List<EnergyView>()
@@ -261,6 +282,150 @@ impl EnergyStorage {
     }
 }
 
+/// The items in an item, such as a backpack. It works on `stack`, a stack of one in the
+/// live calls' form, and changes only that: put it back in its slot afterwards.
+/// `fill_from` and `empty_into` have already changed the block when they return, so use them only
+/// with an item that's yours to put back. Its plugin answers `item_storage_read` and `item_storage_move`. Vanilla's items
+/// and the plugin's own give `not_found`. From plugin API 1.172.
+pub struct HeldItems {
+    pub stack: List<u8>
+}
+
+impl HeldItems {
+    /// What it holds. Gives `not_found` where the item can't hold any.
+    pub fn views(self, ctx: LiveCtx) -> List<StorageView<ItemVariant>> ! AbiError {
+        var out = List<StorageView<ItemVariant>>()
+        for v in try parse_views(try ctx.live_item_storage_read(self.stack.copy(), STORAGE_KIND_ITEM), STORAGE_KIND_ITEM) { out.push(StorageView { variant: ItemVariant { id: v.id, components: v.components.copy() }, amount: v.amount, capacity: v.capacity }) }
+        return out
+    }
+
+    /// Puts in up to `amount`, and gives how much went in.
+    pub fn insert(mut self, ctx: LiveCtx, item: ItemVariant, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_ITEM, encoded(item.id, item.components), amount, false)
+        self.stack = stack
+        return moved
+    }
+
+    /// Takes out up to `amount`, and gives how much came out.
+    pub fn extract(mut self, ctx: LiveCtx, item: ItemVariant, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_ITEM, encoded(item.id, item.components), amount, true)
+        self.stack = stack
+        return moved
+    }
+
+    /// Fills it from a block's storage with up to `most`. `stack` is the filled one then. It fails
+    /// and leaves things as `move_to` does.
+    pub fn fill_from(mut self, ctx: LiveCtx, from: ItemStorage, item: ItemVariant, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_fill(ctx, self.stack, from.spot, encoded(item.id, item.components), most)
+        self.stack = stack
+        return moved
+    }
+
+    /// Empties up to `most` of it into a block's storage. `stack` is what's left of it then. It
+    /// fails and leaves things as `move_to` does.
+    pub fn empty_into(mut self, ctx: LiveCtx, to: ItemStorage, item: ItemVariant, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_empty(ctx, self.stack, to.spot, encoded(item.id, item.components), most)
+        self.stack = stack
+        return moved
+    }
+}
+
+/// The fluids in an item, such as a tank carried along. It works on `stack`, a stack of one in the
+/// live calls' form, and changes only that: put it back in its slot afterwards.
+/// `fill_from` and `empty_into` have already changed the block when they return, so use them only
+/// with an item that's yours to put back. Its plugin answers `item_storage_read` and `item_storage_move`. Vanilla's items
+/// and the plugin's own give `not_found`. From plugin API 1.172.
+pub struct HeldFluids {
+    pub stack: List<u8>
+}
+
+impl HeldFluids {
+    /// What it holds. Gives `not_found` where the item can't hold any.
+    pub fn views(self, ctx: LiveCtx) -> List<StorageView<FluidVariant>> ! AbiError {
+        var out = List<StorageView<FluidVariant>>()
+        for v in try parse_views(try ctx.live_item_storage_read(self.stack.copy(), STORAGE_KIND_FLUID), STORAGE_KIND_FLUID) { out.push(StorageView { variant: FluidVariant { id: v.id, components: v.components.copy() }, amount: v.amount, capacity: v.capacity }) }
+        return out
+    }
+
+    /// Puts in up to `amount`, and gives how much went in.
+    pub fn insert(mut self, ctx: LiveCtx, fluid: FluidVariant, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_FLUID, encoded(fluid.id, fluid.components), amount, false)
+        self.stack = stack
+        return moved
+    }
+
+    /// Takes out up to `amount`, and gives how much came out.
+    pub fn extract(mut self, ctx: LiveCtx, fluid: FluidVariant, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_FLUID, encoded(fluid.id, fluid.components), amount, true)
+        self.stack = stack
+        return moved
+    }
+
+    /// Fills it from a block's storage with up to `most`. `stack` is the filled one then. It fails
+    /// and leaves things as `move_to` does.
+    pub fn fill_from(mut self, ctx: LiveCtx, from: FluidStorage, fluid: FluidVariant, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_fill(ctx, self.stack, from.spot, encoded(fluid.id, fluid.components), most)
+        self.stack = stack
+        return moved
+    }
+
+    /// Empties up to `most` of it into a block's storage. `stack` is what's left of it then. It
+    /// fails and leaves things as `move_to` does.
+    pub fn empty_into(mut self, ctx: LiveCtx, to: FluidStorage, fluid: FluidVariant, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_empty(ctx, self.stack, to.spot, encoded(fluid.id, fluid.components), most)
+        self.stack = stack
+        return moved
+    }
+}
+
+/// The energy in an item, such as a battery. It works on `stack`, a stack of one in the
+/// live calls' form, and changes only that: put it back in its slot afterwards.
+/// `fill_from` and `empty_into` have already changed the block when they return, so use them only
+/// with an item that's yours to put back. Its plugin answers `item_storage_read` and `item_storage_move`. Vanilla's items
+/// and the plugin's own give `not_found`. From plugin API 1.172.
+pub struct HeldEnergy {
+    pub stack: List<u8>
+}
+
+impl HeldEnergy {
+    /// What it holds. Gives `not_found` where the item can't hold any.
+    pub fn views(self, ctx: LiveCtx) -> List<EnergyView> ! AbiError {
+        var out = List<EnergyView>()
+        for v in try parse_views(try ctx.live_item_storage_read(self.stack.copy(), STORAGE_KIND_ENERGY), STORAGE_KIND_ENERGY) { out.push(EnergyView { amount: v.amount, capacity: v.capacity }) }
+        return out
+    }
+
+    /// Puts in up to `amount`, and gives how much went in.
+    pub fn insert(mut self, ctx: LiveCtx, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_ENERGY, [], amount, false)
+        self.stack = stack
+        return moved
+    }
+
+    /// Takes out up to `amount`, and gives how much came out.
+    pub fn extract(mut self, ctx: LiveCtx, amount: i64) -> i64 ! AbiError {
+        let (moved, stack) = try held_move(ctx, self.stack, STORAGE_KIND_ENERGY, [], amount, true)
+        self.stack = stack
+        return moved
+    }
+
+    /// Fills it from a block's storage with up to `most`. `stack` is the filled one then. It fails
+    /// and leaves things as `move_to` does.
+    pub fn fill_from(mut self, ctx: LiveCtx, from: EnergyStorage, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_fill(ctx, self.stack, from.spot, [], most)
+        self.stack = stack
+        return moved
+    }
+
+    /// Empties up to `most` of it into a block's storage. `stack` is what's left of it then. It
+    /// fails and leaves things as `move_to` does.
+    pub fn empty_into(mut self, ctx: LiveCtx, to: EnergyStorage, most: i64) -> Moved ! AbiError {
+        let (moved, stack) = try held_empty(ctx, self.stack, to.spot, [], most)
+        self.stack = stack
+        return moved
+    }
+}
+
 // A side of a block and the kind of storage asked for there.
 struct Spot {
     world: World
@@ -269,11 +434,21 @@ struct Spot {
     z: i32
     side: u32
     kind: u32
+    slot: u32? = none
 }
 
 impl Spot {
+    // A slot of a slot is the same one, or none.
+    fn only(self, n: u32) -> Spot {
+        let at = if let now = self.slot { if n == 0 { now } else { u32.MAX } } else { n }
+        return Spot { world: self.world, x: self.x, y: self.y, z: self.z, side: self.side, kind: self.kind, slot: some(at) }
+    }
+
     fn read(self, ctx: LiveCtx) -> List<RawView> ! AbiError {
-        return try parse_views(try ctx.live_storage_read(self.world, self.x, self.y, self.z, self.side, self.kind), self.kind)
+        let all = try parse_views(try ctx.live_storage_read(self.world, self.x, self.y, self.z, self.side, self.kind), self.kind)
+        let n = self.slot else return all
+        if usize(n) >= all.len() { fail AbiError { code: STATUS_NOT_FOUND } }
+        return [all[usize(n)].copy()]
     }
 
     fn guarded(self, ctx: LiveCtx) -> bool ! AbiError {
@@ -281,6 +456,7 @@ impl Spot {
     }
 
     fn move(self, ctx: LiveCtx, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64 ! AbiError {
+        if let n = self.slot { return try ctx.live_storage_slot_move(self.world, self.x, self.y, self.z, self.side, self.kind, n, variant, amount, take, simulate) }
         return try ctx.live_storage_move(self.world, self.x, self.y, self.z, self.side, self.kind, variant, amount, take, simulate)
     }
 }
@@ -303,8 +479,9 @@ fn carry(ctx: LiveCtx, from: Spot, to: Spot, variant: List<u8>, most: i64) -> Mo
     let put = match to.move(ctx, variant.copy(), taken, false, false) {
         ok(n) => n,
         err(e) => {
-            // Only these two say that its plugin wasn't asked. After any other it may have kept it.
-            if e.code != STATUS_CONFLICT and e.code != STATUS_BUDGET_EXCEEDED { return Moved { amount: 0, unconfirmed: taken } }
+            // The first two say that its plugin wasn't asked, the last that it has no slots after all.
+            // After any other it may have kept it.
+            if e.code != STATUS_CONFLICT and e.code != STATUS_BUDGET_EXCEEDED and e.code != STATUS_UNSUPPORTED { return Moved { amount: 0, unconfirmed: taken } }
             0i64
         },
     }
@@ -315,6 +492,64 @@ fn carry(ctx: LiveCtx, from: Spot, to: Spot, variant: List<u8>, most: i64) -> Mo
         err(_) => 0i64,
     }
     return Moved { amount: put, unconfirmed: rest - back }
+}
+
+// What an item becomes, and how much went. The stack given stays as it is.
+fn held_move(ctx: LiveCtx, stack: List<u8>, kind: u32, variant: List<u8>, amount: i64, take: bool) -> (i64, List<u8>) ! AbiError {
+    let said = try ctx.live_item_storage_move(stack.copy(), kind, variant, amount, take)
+    if said.len() < 8 { fail bad_layout() }
+    return (i64_le(said, 0), said[8..].copy())
+}
+
+// The item comes after the block in both: what it becomes is only kept once the block has moved.
+fn held_fill(ctx: LiveCtx, stack: List<u8>, from: Spot, variant: List<u8>, most: i64) -> (Moved, List<u8>) ! AbiError {
+    let nothing = Moved { amount: 0, unconfirmed: 0 }
+    let there = try from.move(ctx, variant.copy(), most, true, true)
+    if there == 0 { return (nothing, stack.copy()) }
+    let (fits, full) = try held_move(ctx, stack, from.kind, variant.copy(), there, false)
+    if fits == 0 { return (nothing, stack.copy()) }
+    let taken = try from.move(ctx, variant.copy(), fits, true, false)
+    if taken == fits { return (Moved { amount: fits, unconfirmed: 0 }, full) }
+    if taken == 0 { return (nothing, stack.copy()) }
+    // It gave less than it said, so what the item becomes with that is asked anew.
+    let (put, some_of_it) = match held_move(ctx, stack, from.kind, variant.copy(), taken, false) {
+        ok(now) => now,
+        err(_) => (0i64, stack.copy()),
+    }
+    if put == taken { return (Moved { amount: put, unconfirmed: 0 }, some_of_it) }
+    let back = match from.move(ctx, variant, taken - put, false, false) { ok(n) => n, err(_) => 0i64 }
+    return (Moved { amount: put, unconfirmed: taken - put - back }, some_of_it)
+}
+
+fn held_empty(ctx: LiveCtx, stack: List<u8>, to: Spot, variant: List<u8>, most: i64) -> (Moved, List<u8>) ! AbiError {
+    let nothing = Moved { amount: 0, unconfirmed: 0 }
+    let (there, _) = try held_move(ctx, stack, to.kind, variant.copy(), most, true)
+    if there == 0 { return (nothing, stack.copy()) }
+    let fits = try to.move(ctx, variant.copy(), there, false, true)
+    if fits == 0 { return (nothing, stack.copy()) }
+    let (gives, less) = try held_move(ctx, stack, to.kind, variant.copy(), fits, true)
+    if gives == 0 { return (nothing, stack.copy()) }
+    let put = match to.move(ctx, variant.copy(), gives, false, false) {
+        ok(n) => n,
+        err(e) => {
+            // The first two say that its plugin wasn't asked, the last that it has no slots after all.
+            // After any other it may have stored it, so the item doesn't keep it.
+            if e.code != STATUS_CONFLICT and e.code != STATUS_BUDGET_EXCEEDED and e.code != STATUS_UNSUPPORTED { return (Moved { amount: 0, unconfirmed: gives }, less) }
+            fail e
+        },
+    }
+    if put == gives { return (Moved { amount: put, unconfirmed: 0 }, less) }
+    if put == 0 { return (nothing, stack.copy()) }
+    // It took less than it said, so the item loses only that, where it can give just that much.
+    if let ok((gone, left)) = held_move(ctx, stack, to.kind, variant.copy(), put, true) {
+        if gone == put { return (Moved { amount: put, unconfirmed: 0 }, left) }
+    }
+    // Otherwise the rest goes back into it, as far as it takes it.
+    let rest = gives - put
+    if let ok((back, kept)) = held_move(ctx, less, to.kind, variant, rest, false) {
+        return (Moved { amount: put, unconfirmed: rest - back }, kept)
+    }
+    return (Moved { amount: put, unconfirmed: rest }, less)
 }
 
 struct RawView {

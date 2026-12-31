@@ -62,7 +62,7 @@ export const STORE_JA: StoreDict = {
 		browseAll: 'すべて表示',
 	},
 	card: { downloads: 'ダウンロード数', updated: '更新: {when}', save: '保存', saved: '保存済み', unsave: '保存を解除', saveNamed: '{name} を保存', more: 'ほか {n} 件', less: '閉じる' },
-	translation: { start: '日本語に翻訳', rest: '残りも翻訳', loading: '言語データを準備中: {n}', translating: '翻訳中…', done: 'ブラウザーによる翻訳', original: '原文を表示', again: '翻訳を表示', failed: '翻訳できませんでした。' },
+	translation: { start: '日本語に翻訳', rest: '残りも翻訳', notes: 'リリースノートを翻訳', loading: '言語データを準備中: {n}', translating: '翻訳中…', partial: 'ブラウザーが一部を翻訳しました', done: 'ブラウザーによる翻訳', original: '原文を表示', again: '翻訳を表示', failed: '翻訳できませんでした。' },
 	clients: { vanilla: 'バニラクライアント' },
 	port: { tag: 'Mod 移植', unofficial: '非公式', confirmed: '公式と確認済み' },
 	byline: '{name} のプラグインと Mod 移植。',
@@ -161,6 +161,7 @@ export const STORE_JA: StoreDict = {
 		web: 'このマシンのプログラムのウェブページをサーバーのアドレスで公開する',
 		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
 		ore_settings: '次回の起動時から適用されるサーバーの鉱石の非表示設定を変更する',
+		broadcast_filter: 'プラグインの一斉送信と宛先を読み取り、配信を制御します',
 		pause_hold: 'プレイヤーがいなくてもサーバーのティックを継続します',
 	},
 	targets: {

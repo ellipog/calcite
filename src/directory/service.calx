@@ -7,8 +7,9 @@
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
 /// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
 /// own, as many at once as the limits allow. An image's thread starts a process of its own to
-/// decode it (`directory.media_process`). Nothing waits in a queue: what's over a limit is
-/// refused, with when to try again.
+/// decode it (`directory.media_process`). When the forum is enabled, its pages have a separate
+/// thread, read-only catalog connection and 32 waiting slots. Forum writes go through the store
+/// with publication and ownership changes. A request over a limit is refused with when to retry.
 ///
 /// With a `[media]` table, listing images are served by a second listener on a thread of its own
 /// (`directory.media_host`), at an origin apart from the directory's, so an image can never run
@@ -43,16 +44,20 @@
 ///
 /// - refuse a body over `upload_bytes` on `POST /api/v1/uploads` and `POST /api/v1/ci/uploads`,
 ///   over `4 * ceil(50 MiB / 3) + 16 KiB` on `POST /mcp`, which takes trailers too,
-///   over 8 MiB on `POST /api/v1/ids/<id>/media`, and over 16 KiB on every other route;
-/// - hold a body of up to 16 KiB until it's whole, so a client that sends one slowly takes none
-///   of its connections to the service, and keep fewer than `CONNECTIONS_MAX` of those, with more
+///   over 8 MiB on `POST /api/v1/ids/<id>/media`, over 64 KiB on `POST /api/v1/forum`
+///   and `POST /api/v1/forum/<thread>`, and over 16 KiB on every other route;
+/// - buffer forum writes up to 64 KiB and other short requests up to 16 KiB in full so a slow
+///   client uses no service connection. Keep both in the same pool. Across all pools, keep
+///   fewer than `CONNECTIONS_MAX` connections to the service, with more
 ///   for the long bodies than the service takes, so what's over gets the service's answer;
 /// - end an answer its client doesn't read, since the service no longer knows of it once the
 ///   proxy has it all;
 /// - limit the connections and requests from one address, to `GET /api/v1/sign-in` and `/blobs/`
 ///   above all, since those need no account;
-/// - not cache `/blobs/` in a shared cache: each blob served whole counts as a download, and a
+/// - not cache `/blobs/` in a shared cache: a blob served whole counts as a download, and a
 ///   cache would hide them. Its answers say `private`, so a cache that follows them doesn't;
+/// - end `X-Forwarded-For` with the address its client connected from, as Caddy does, since a
+///   release's downloads count once per client (`directory.routes.downloader`);
 /// - serve the media host at its own host name, take no body there, and cache `/media/` as its
 ///   answers say: a year for an image, a minute for a 404, and never a `/preview/` address. A
 ///   takedown or revoke doesn't reach an image a cache keeps: purge its `/media/` address.
@@ -65,6 +70,8 @@ import directory.blob_log.{BlobLog}
 import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
 import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, ci_token_problem, official, verify_ci_token}
+import directory.forum.{ForumRequest, ForumResult, read_forum as read_forum_page}
+import directory.live_db.{LiveDb}
 import directory.limits.{Inspections, Over, Usage}
 import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
@@ -75,9 +82,9 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
+import directory.routes.{Document, FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, downloader, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, forum_answer, forum_query, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
-import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
+import directory.settings.{Account, Backend, CiSettings, ForumMode, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
 import directory.webhooks.{EventKind, LIST_MAX, Saved, WebhookDb, answer_status, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
@@ -88,9 +95,9 @@ import plugin.directory_listing.{field_problem}
 import plugin.directory_members.{Creator}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
+import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, catalog_path, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_forum_read_only, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -126,6 +133,8 @@ const SIGN_INS_MAX: i64 = 10000
 const SIGN_IN_CALLS_MAX: usize = 32
 // Requests that need no account waiting for the store, past which another is answered busy.
 const PUBLIC_WAITING_MAX: usize = 32
+// Forum pages have their own reader and waiting slots. They cannot fill the catalog writer's queue.
+const FORUM_WAITING_MAX: usize = 32
 // CI uploads waiting for the key set, past which another is answered busy.
 const CI_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
@@ -345,8 +354,9 @@ fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
-    // The published blob under this digest, or only its metadata, for `HEAD`.
-    Download(u64, String, i64)
+    // The published blob under this digest, for this client, as `downloader` names it, or only its
+    // metadata, for `HEAD`.
+    Download(u64, String, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
     // did, and the uploader's language, and whether an admin verified the uploader, whose
@@ -358,6 +368,7 @@ enum StoreAsk {
     // A page of the reviews staged for this publisher.
     Uploads(u64, Owner, String?, usize)
     Studio(u64, StudioAsk)
+    ForumWrite(u64, ForumRequest)
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
@@ -443,6 +454,7 @@ enum StoreAnswer {
     BlobHead(u64, (i64, String, String)?)
     Staged(u64, Staged)
     Mcp(u64, McpResult)
+    Forum(u64, ForumResult)
     // Only the service thread knows the logins for these accounts.
     Credits(u64, List<Credit>)
     // The review asked for, or none when there's none the asker may see, with the feedback its
@@ -475,8 +487,8 @@ enum StoreAnswer {
     Found(u64, List<(Listed, Creator?)>, bool)
     // The plugin ID's hand-over records, or none when no one owns it.
     Handovers(u64, HandoverPage?)
-    // A new index: its text, and when it was issued and expires.
-    Index(String, i64, i64, i64?)
+    // A new index, which the store's thread has compressed, and when it was issued and expires.
+    Index(Document, i64, i64, i64?)
     // Signing an index failed: why, in English, for the operator's log.
     Unsigned(String)
     // Something the webhooks are sent happened: sent before the answer to the ask that did it.
@@ -505,6 +517,7 @@ impl StoreAnswer {
             StoreAnswer.BlobHead(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
             StoreAnswer.Mcp(t, _) => t,
+            StoreAnswer.Forum(t, _) => t,
             StoreAnswer.Credits(t, _) => t,
             StoreAnswer.Review(t, _, _) => t,
             StoreAnswer.Details(t, _) => t,
@@ -638,6 +651,106 @@ impl ImageFetches {
     }
 }
 
+// Only the reader touches these read-only connections. It serializes the response here too,
+// so a large results page cannot hold up the service loop or the writer.
+struct ForumTask {
+    root: String
+    asks: Receiver<(ForumRequest, Locale)>
+    answers: Sender<ForumPage>
+    opened: Sender<String?>
+    waker: Waker
+    log: Locale
+}
+
+enum ForumPage {
+    Ready(Response)
+    Failed(String)
+}
+
+impl Task for ForumTask {
+    fn run(own self) {
+        thread_name("Dir forum")
+        var opened = self.opened
+        let path = catalog_path(self.root)
+        var reader = match LiveDb.open_read(path) {
+            ok(db) => db,
+            err(e) => {
+                opened.send(some("{path}: {e}"))
+                return
+            },
+        }
+        let logins = match Logins.open("{self.root}/service.sqlite") {
+            ok(names) => some(names),
+            err(e) => {
+                if let err(_) = reader.close() {}
+                opened.send(some("{self.root}/service.sqlite: {e}"))
+                return
+            },
+        }
+        opened.send(none)
+        var asks = self.asks
+        var answers = self.answers
+        while let (request, loc) = asks.wait() {
+            reader.mend()
+            answers.send(match read_forum_page(reader, logins, request) {
+                ok(result) => ForumPage.Ready(forum_answer(result, loc)),
+                err(e) => ForumPage.Failed("{e}"),
+            })
+            self.waker.wake()
+        }
+        if let names = logins {
+            if let err(e) = names.close() { eprintln(directory_log_error(self.log, "{e}")) }
+        }
+        if let err(e) = reader.close() { eprintln(directory_log_error(self.log, "{e}")) }
+    }
+}
+
+struct ForumWait {
+    at: Parked
+    request: ForumRequest
+}
+
+// Keep the bounded FIFO on the service loop. Only its head is handed to the reader, so
+// shutting down need not wait for a backlog of searches and no ticket lookup is needed.
+struct ForumReader {
+    asks: Sender<(ForumRequest, Locale)>
+    answers: Receiver<ForumPage>
+    thread: Thread
+    waiting: List<ForumWait> = List<ForumWait>()
+}
+
+impl ForumReader {
+    fn start(root: own String, waker: Waker, log: Locale) -> ForumReader ! String {
+        let asks = Receiver<(ForumRequest, Locale)>()
+        let to = asks.sender()
+        let answers = Receiver<ForumPage>()
+        var opened = Receiver<String?>()
+        let thread = unsafe { Thread.spawn(ForumTask { root: root, asks: asks, answers: answers.sender(), opened: opened.sender(), waker: waker, log: log }) }
+        if let why = opened.wait() ?? some(String("the forum reader stopped")) {
+            thread.join()
+            fail why
+        }
+        return ForumReader { asks: to, answers: answers, thread: thread }
+    }
+
+    fn send_first(mut self) {
+        self.asks.send((self.waiting[0].request.copy(), self.waiting[0].at.loc))
+    }
+
+    fn next(mut self) -> (Parked, ForumPage)? {
+        let reply = self.answers.next() else return none
+        let done = self.waiting.remove(0)
+        if not self.waiting.is_empty() { self.send_first() }
+        return some((done.at, reply))
+    }
+
+    fn stop(own self) -> List<ForumWait> {
+        self.asks.close()
+        self.thread.join()
+        return self.waiting
+    }
+}
+
 struct StoreTask {
     root: String
     blobs: Backend
@@ -736,17 +849,17 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
     }
     let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no issue time"))
     let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no expiry"))
-    return StoreAnswer.Index(text, issued, expires, reset)
+    return StoreAnswer.Index(Document.new(text.to_bytes()), issued, expires, reset)
 }
 
 // What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed what
 // the index lists, a new index first, so the loop serves it before it answers.
 fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match ask {
-        StoreAsk.Download(t, digest, now) => match store.download(digest) {
+        StoreAsk.Download(t, digest, client, now) => match store.download(digest) {
             ok(some(d)) => {
                 // A count that fails doesn't keep the bytes from the client.
-                if let err(_) = store.count_download(d.release.copy(), now) {}
+                if let err(_) = store.count_download(d.release.copy(), client, now) {}
                 // Its bytes were checked just now, so they're served from their file, and aren't
                 // held for as long as a client takes to read them.
                 let from = match store.blob_file(digest) {
@@ -968,6 +1081,11 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
                 ok(false) => [StoreAnswer.Changed(t, some(false))],
                 err(e) => [failed(t, e)],
             }
+        },
+        StoreAsk.ForumWrite(t, request) => match store.forum(request) {
+            ok(ForumResult.Reported(data)) => [StoreAnswer.Event(EventKind.ForumReported, data), StoreAnswer.Changed(t, some(true))],
+            ok(result) => [StoreAnswer.Forum(t, result)],
+            err(e) => [failed(t, e)],
         },
         StoreAsk.Featured(t) => match store.featured() {
             ok(set) => [StoreAnswer.Featured(t, set)],
@@ -1745,7 +1863,7 @@ struct Loop {
     waker: Waker
     db: ServiceDb
     sign_in: SignIn
-    keys_json: List<u8>
+    keys_json: Document
     // The sign-in redirect's path, and whether cookies need HTTPS.
     callback: String
     secure: bool
@@ -1759,6 +1877,7 @@ struct Loop {
     store_asks: Sender<StoreAsk>
     store_answers: Receiver<StoreAnswer>
     store_thread: Thread
+    forum_reader: ForumReader? = none
     // What the store notes about its blobs, and the log's lines about them.
     blob_notes: Receiver<BlobNote>
     blob_log: BlobLog
@@ -1769,7 +1888,7 @@ struct Loop {
     tickets: u64 = 0
     // The index served, or none before one is signed, when it was issued, and when the loop asks
     // for the next one.
-    index: List<u8>? = none
+    index: Document? = none
     index_issued: i64 = 0
     timer: SignTimer
     // The latest time the database was swept at. A CI token is checked at no earlier time, so a
@@ -1912,7 +2031,7 @@ impl Loop {
             db: db,
             sweep_clock: SweepClock.new(swept_max),
             sign_in: sign_in,
-            keys_json: keys_json,
+            keys_json: Document.new(keys_json),
             ring: KeyRing.new(),
             key_fetch: none,
             inspected: inspected,
@@ -1927,6 +2046,15 @@ impl Loop {
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        if l.settings.forum_mode != ForumMode.Off {
+            match ForumReader.start(l.settings.store.copy(), waker, l.log) {
+                ok(reader) => l.forum_reader = some(reader),
+                err(e) => {
+                    l.close()
+                    fail e
+                },
+            }
+        }
         // A stop between the catalog's change and the upload log's leaves an upload counted that was
         // rejected, withdrawn or removed. Asked before any request is taken, so an upload of the same
         // bytes is logged after the answer.
@@ -1960,6 +2088,16 @@ impl Loop {
             }
             let now = unix_now()
             self.store_done(now)
+            let completed = if let reader = mut self.forum_reader { reader.next() } else { none }
+            if let (at, page) = completed {
+                match page {
+                    ForumPage.Ready(reply) => self.send(at, reply),
+                    ForumPage.Failed(why) => {
+                        self.note(why)
+                        self.unavailable(at)
+                    },
+                }
+            }
             while let note = self.blob_notes.next() {
                 if let line = self.blob_log.line(self.log, note, now) { eprintln(line) }
             }
@@ -1997,6 +2135,13 @@ impl Loop {
             h.stop()
         }
         l.store_asks.send(StoreAsk.Stop)
+        if let reader = l.forum_reader.take() {
+            var waiting = reader.stop()
+            while not waiting.is_empty() {
+                let w = waiting.remove(0)
+                l.unavailable(w.at)
+            }
+        }
         while not l.uploads.is_empty() {
             let u = l.uploads.remove(0)
             u.thread.join()
@@ -2132,6 +2277,22 @@ impl Loop {
         self.send(at, too_busy(loc))
     }
 
+    // Enforce the operator's switch before accepting a body or asking for a session.
+    fn forum_denied(self, r: Route, loc: Locale) -> Response? {
+        match r {
+            Route.Forum(_) | Route.PostForum(_) => {
+                if self.settings.forum_mode == ForumMode.Off {
+                    return some(refusal(404, "not_found", directory_not_found(loc)))
+                }
+                if r.writes() and self.settings.forum_mode == ForumMode.ReadOnly {
+                    return some(refusal(403, "forum_read_only", directory_forum_read_only(loc)))
+                }
+            },
+            _ => {},
+        }
+        return none
+    }
+
     // A request whose body hasn't been read: refused if it would be whatever the body says, else
     // its body read, up to what its route takes. `take` has it next, and checks it again, as a key
     // may have been revoked while the body came.
@@ -2139,10 +2300,14 @@ impl Loop {
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
         let loc = locale_of(req.header(String("Accept-Language")))
         let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
         match r {
             Route.Unknown | Route.WrongMethod(_) => self.take(at.req, now),
             // Routes for everyone, whose bodies are short.
-            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
+            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.ForumStatus | Route.Forum(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
             Route.CiUpload => self.ci_upload(at, false, now),
             Route.Mcp => {
                 match self.key_holder(at.req, loc, now) {
@@ -2385,6 +2550,10 @@ impl Loop {
         let loc = locale_of(req.header(String("Accept-Language")))
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
         let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
         if public_wait(r) and self.waiting.len() >= PUBLIC_WAITING_MAX {
             self.busy(at)
             return
@@ -2393,22 +2562,22 @@ impl Loop {
             Route.Unknown => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             Route.WrongMethod(allowed) => self.send(at, refusal(405, "wrong_method", directory_wrong_method(loc, String(allowed))).with_header(String("Allow"), String(allowed))),
             Route.Keys => {
-                let keys = document(self.keys_json.copy())
+                let keys = self.keys_json.answer(at.req.header(String("Accept-Encoding")))
                 self.send(at, keys)
             },
             Route.IndexDoc => {
-                if let text = self.index.copy() {
-                    self.send(at, document(text))
-                } else {
+                let index = self.index?.answer(at.req.header(String("Accept-Encoding"))) else {
                     self.unavailable(at)
+                    return
                 }
+                self.send(at, index)
             },
             Route.Blob(digest) => {
                 let t = self.ticket()
                 if at.req.method == "HEAD" {
                     self.store_asks.send(StoreAsk.Head(t, digest))
                 } else {
-                    self.store_asks.send(StoreAsk.Download(t, digest, now))
+                    self.store_asks.send(StoreAsk.Download(t, digest, downloader(at.req.headers, at.req.client), now))
                 }
                 self.park(t, at, Then.Blob)
             },
@@ -2426,6 +2595,15 @@ impl Loop {
                 self.store_asks.send(StoreAsk.Listing(t, id.copy(), now))
                 self.park(t, at, Then.Listing(id))
             },
+            Route.ForumStatus => {
+                let mode = match self.settings.forum_mode {
+                    ForumMode.Off => "off",
+                    ForumMode.ReadOnly => "read_only",
+                    ForumMode.On => "on",
+                }
+                self.send(at, answer(200, wrapped("mode", Json.Str(String(mode)))))
+            },
+            Route.Forum(thread) => self.read_forum(at, thread, now),
             Route.Search => {
                 let (text, limit) = search_of(at.req.query.copy()) else {
                     self.bad_request(at)
@@ -2483,6 +2661,55 @@ impl Loop {
             },
             _ => self.signed_in_route(at, r, now),
         }
+    }
+
+    // The moderator view and the write checks must agree on accounts protected from blocks.
+    fn forum_admins(self) -> List<Owner> {
+        var admins: List<Owner> = []
+        for account in self.settings.admins { admins.push(owner_of(account)) }
+        return admins
+    }
+
+    // A missing or expired session may still read public posts. The caller cannot
+    // put an identity or an admin flag into either the URL or the request body.
+    fn read_forum(mut self, at: own Parked, thread: i64, now: i64) {
+        let query = forum_query(at.req.query.copy(), thread) else {
+            self.bad_request(at)
+            return
+        }
+        let token = cookie(at.req.header(String("Cookie")), SESSION_COOKIE) ?? String()
+        let session = match self.db.session(token, now) {
+            ok(found) => found,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let loc = at.loc
+        let admin = if let s = session { self.settings.is_admin(s.account.copy()) } else { false }
+        if (query.filter == "reported" or query.filter == "hidden" or query.filter == "blocked") and not admin {
+            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+            return
+        }
+        if (query.filter == "mine" or query.filter == "following") and session == none {
+            self.send(at, refusal(401, "signed_out", directory_signed_out(loc)))
+            return
+        }
+        let actor = if let s = session { some(owner_of(s.account)) } else { none }
+        let full = if let r = self.forum_reader { r.waiting.len() >= FORUM_WAITING_MAX } else { false }
+        if full {
+            self.busy(at)
+            return
+        }
+        let admins = if admin { self.forum_admins() } else { List<Owner>() }
+        let reader = mut self.forum_reader else {
+            self.unavailable(at)
+            return
+        }
+        let request = ForumRequest { actor: actor, admin: admin, admins: admins, thread: thread, query: query, now: now }
+        reader.waiting.push(ForumWait { at: at, request: request })
+        if reader.waiting.len() == 1 { reader.send_first() }
     }
 
     // Waits for the store's answer to the ask with ticket `t`, then does `then` with it.
@@ -2816,6 +3043,29 @@ impl Loop {
                         self.unavailable(at)
                     },
                 }
+            },
+            Route.PostForum(thread) => {
+                let body = long_body_json(at.req.body, LONG_BODY_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                if not at.req.query.is_empty() {
+                    self.bad_request(at)
+                    return
+                }
+                let action = field(body, "action")
+                let restricted = match action {
+                    "moderate" | "dismiss" | "block" | "unblock" | "hide_all" | "lock" | "erase_account" => true,
+                    _ => false,
+                }
+                if restricted and not admin {
+                    self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+                    return
+                }
+                let request = ForumRequest { actor: some(owner_of(session.account)), admin: admin, admins: self.forum_admins(), thread: thread, body: some(body), now: now }
+                let ticket = self.ticket()
+                self.store_asks.send(StoreAsk.ForumWrite(ticket, request))
+                self.park(ticket, at, Then.Plain)
             },
             Route.SignOut => {
                 if let err(e) = self.db.end_session(token) {
@@ -3950,9 +4200,9 @@ impl Loop {
     // the timer says when to ask for the next.
     fn signed(mut self, a: own StoreAnswer, now: i64) {
         match a {
-            StoreAnswer.Index(text, issued, expires, reset) => {
+            StoreAnswer.Index(index, issued, expires, reset) => {
                 if let was = reset { eprintln(directory_log_index_reset(self.log, was, issued)) }
-                self.index = some(text.to_bytes())
+                self.index = some(index)
                 self.index_issued = issued
                 self.timer.signed(now, issued, expires)
             },
@@ -4012,6 +4262,7 @@ impl Loop {
                     _ => self.unavailable(at),
                 }
             },
+            StoreAnswer.Forum(_, result) => self.send(at, forum_answer(result, loc)),
             StoreAnswer.Mcp(_, value) => {
                 match then {
                     Then.Mcp(id, resource) => self.send(at, mcp.result(id, value, resource)),

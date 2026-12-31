@@ -1,0 +1,112 @@
+module rig.full_pickup_bench
+
+// Times the server's tick with players whose inventories are full standing among dropped stacks they
+// have no room for, as at a farm left running. `blocks` has 36 stacks of cobblestone, `boxes` has four
+// filled shulker boxes among them, `all_boxes` has 36, and `room` has empty inventories and no drops.
+//
+//     calx run --release src/rig/full_pickup_bench.calx -- [--cases room,blocks,boxes,all_boxes] [--players 5,20] [--drops 30] [--rounds 100]
+//
+// Each case runs in a process of its own.
+
+import resources.identifier.{Identifier}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped}
+import world.pos.{BlockPos}
+
+fn box_stack() -> String {
+    var slots = List<String>()
+    for i in 0..27 { slots.push("\{slot:{i},item:\{id:\"minecraft:diamond\",count:64\}\}") }
+    let inside = slots.join(",")
+    return "minecraft:shulker_box[container=[{inside}]]"
+}
+
+fn run(case: String, dir: String, players: usize, drops: usize, rounds: usize) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.max_players = 1000
+    let net = Net.new()!
+    let world = join(dir, "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    let filled = box_stack()
+    for i in 0..players {
+        assert(rig.join("Farmer{i}") == i and not rig.clients[i].closed, "Farmer{i} was refused")
+        rig.console("tp Farmer{i} {i % 8 * 5}.5 -60 {i / 8 * 5}.5")
+        rig.tick()
+        rig.accept_pending(i)
+    }
+    for _ in 0..40 { rig.tick() }
+    for i in 0..players {
+        if case == "room" { continue }
+        for n in 0..36 {
+            let stack = if case == "all_boxes" or (case == "boxes" and n % 9 == 8) { filled.copy() } else { String("minecraft:cobblestone 64") }
+            rig.console("item replace entity Farmer{i} container.{n} with {stack}")
+        }
+        rig.console("item replace entity Farmer{i} weapon.offhand with minecraft:shield")
+        for _ in 0..drops {
+            rig.console("summon item {i % 8 * 5}.5 -60 {i / 8 * 5}.5 \{Item:\{id:\"minecraft:rotten_flesh\",count:64\},Motion:[0d,0d,0d]\}")
+        }
+    }
+    for _ in 0..40 { rig.tick() }
+    var taken = List<f64>()
+    for _ in 0..rounds {
+        rig.settle()
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        taken.push(unsafe { Instant.now() }.secs_since(began) * 1000000.0)
+    }
+    let left = answer(mut rig, "execute if entity @e[type=item]")
+    assert(case == "room" or left.contains("{players * drops}"), "drops were taken: {left}")
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{case},{players},{taken[taken.len() / 2]:.1},{taken[0]:.1}")
+    stopped(mut rig)
+}
+
+@cli(name: "full-pickup")
+struct Args {
+    /// The cases to run.
+    cases: String = "room,blocks,boxes,all_boxes"
+    /// How many players there are, each count a run of its own.
+    players: String = "5,20"
+    /// How many stacks lie at each player's feet.
+    drops: i64 = 30
+    /// Ticks timed.
+    rounds: i64 = 100
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PICKUP_BENCH_DIR") {
+        let spec = variable("CALCITE_PICKUP_BENCH_CASE")!.split(",")
+        run(spec[0].copy(), dir, usize.parse(spec[1])!, usize.parse(spec[2])!, usize.parse(spec[3])!)
+        return
+    }
+    let args = Args.parse()
+    println("case,players,median us a tick,best us a tick")
+    for case in args.cases.split(",") {
+        for n in args.players.split(",") {
+            let dir = temp_dir()!
+            let child = Command.new(current_exe()).env("CALCITE_PICKUP_BENCH_DIR", dir.copy()).env("CALCITE_PICKUP_BENCH_CASE", "{case},{n},{args.drops},{args.rounds}").output()!
+            if not child.status.success() {
+                println("{case} with {n}: {child.text()}{child.error_text()}")
+                exit(1)
+            }
+            print(child.text())
+            remove_dir_all(dir)!
+        }
+    }
+}

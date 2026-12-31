@@ -776,3 +776,185 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
 
 结果： `bytes`. NBT 列表，每个特性 ID 是一个字符串。顺序可能变化。
+
+## world_void_damage
+
+读取规则，包括本次调用已排队的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： [`layout:WorldVoid`](types.md#worldvoid). 已加载世界中生物受到的虚空伤害。
+
+## world_set_void_damage
+
+在刻边界应用规则，直到世界卸载。伤害为负数或数值非有限时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `enabled` | `bool` | 是否造成虚空伤害。 |
+| `amount` | `f32` | 应用常规伤害规则之前的单次伤害。设为零时跳过攻击。 |
+| `offset` | `f64` | 相对于世界最低建筑高度的偏移量。负值表示伤害阈值位于最低建筑高度下方。默认值为 -64。只有低于阈值才会受伤。 |
+
+成功时返回 0。
+
+## world_sound_with
+
+在 `world_sound` 的基础上指定播放选项。固定范围或插件注册该声音时指定的范围，会取代根据音量计算的半径。只有距离小于该半径的玩家才会收到声音，客户端仍会按音量逐渐减弱声音。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，即此区域所在的世界。 |
+| `sound` | `str` | 声音的 ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量，1 为正常。大于 1 时传得更远。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | 可选的声音变体、编码和可听距离设置。未使用的字段设为零。 |
+
+成功时返回 0。
+
+## world_clock
+
+读取此世界中正在运行或暂停的时钟，包括本次调用中已排队的时间更改。键格式错误时返回 `bad_argument`，键不存在时返回 `not_found`。`paused` 表示时钟自身的暂停。`/tick freeze` 使时钟停住时，它仍为假。世界已移除时返回 `stale_handle`，世界仍在打开时返回 `pending`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `name` | `str` | `world_clock` 的键。空字符串表示默认时钟。 |
+
+结果： `bytes`. NBT 复合标签，包含 `name`（字符串）、`ticks`（长整数）、`fraction` 和设置的 `rate`（浮点数），以及字节标志 `paused`、`advance_time`、`is_default` 和 `own_clocks`。未指定时钟且世界没有默认时钟时，返回空复合标签。
+
+## terrain_request_batch
+
+为所有区块一起申请临时加载票。申请失败时不会保留部分请求。加载时可能生成地形。请先订阅 `terrain_result`。加载票上限与 `terrain_request` 共用。该上限由整个服务器共用。已就绪的区块会保持加载，直到结果送达。插件重新加载后不会再收到结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `chunks` | `bytes` | 1 至 16 对区块坐标。每对先写 X，再写 Z，均为小端序 `i32`，取值范围为 -1875000 至 1874999（含两端）。 |
+| `flags` | `u32` | 填 0。设置其他位时返回 `bad_argument`。 |
+
+结果： `i64`. 此请求的正数编号，对应的 `terrain_result` 中也有该编号。
+
+## region_owns_chunks
+
+检查当前调用是否拥有矩形范围内的全部区块，包含两个端点。最小坐标不得大于最大坐标，方块坐标必须在 32 位有符号整数范围内，最多可检查 1,024 个区块。此操作不会加载或预留区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `min_x` | `i32` | 区块 X 坐标下限。 |
+| `min_z` | `i32` | 区块 Z 坐标下限。 |
+| `max_x` | `i32` | 区块 X 坐标上限。 |
+| `max_z` | `i32` | 区块 Z 坐标上限。 |
+
+结果： `bool`. 在服务器作用域内，或区域拥有所有区块（包括临时借用的区块）时为真。全局调用和实时调用均返回假。
+
+## world_drop_item
+
+将提供的物品堆作为掉落物加入生成队列，不改动物品栏。预留 ID 前会检查物品堆及其内容的绑定，并确认物品堆可以保存。作用域、保护和取消规则与 `entity_spawn` 相同。不会触发玩家丢弃物品的事件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 所在世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 调用方所在区域内的位置。 |
+| `stack` | `bytes` | 非空物品堆的 NBT，最多 262144 字节。 |
+| `settings` | `bytes` | 可选的 NBT 复合标签，最多 1024 字节。`Health`、`Age` 和 `PickupDelay` 使用短整型，`Owner` 和 `Thrower` 使用 UUID。默认拾取延迟为十刻。 |
+
+结果： [`handle:entity`](README.md#handles). 预留的实体。如果生成请求随后被拒绝，此句柄可能会失效。
+
+## world_set_biome_remap
+
+只在数据包中替换群系 ID，让玩家在所选世界看到别的群系。该表在刻屏障处生效，并通过 `chunks_biomes` 发送给拥有该世界区块的玩家。所有映射对同时生效，因此可以互换两个群系；同一个 `from_id` 出现多次时，以最后一个为准。每个世界只有一张表：新表会取代旧表，包括其他插件的表，对方不会收到通知，其表也不会恢复。保存的区块不会改变，所属插件卸载或禁用时该表自动清除。传入空缓冲区或不改变任何群系的缓冲区，会清除本插件的表。每次更改都会向该世界的每名玩家发送其所有区块的群系，因此不要每刻都更改。距离玩家超过 33 个区块的区块可能保留发送时的群系，直到再次发送。当 `pairs` 超过 65,536 字节、长度不是 8 字节的倍数或包含越界的群系 ID 时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `pairs` | `bytes` | 打包的小端 `[u32 from_id, u32 to_id]` 运行时群系 ID 对，最多 8,192 对。ID 是 `id_resolve` 所返回句柄的低 32 位。 |
+
+成功时返回 0。
+
+## world_clear_biome_remap
+
+在刻屏障处清除本插件用 `world_set_biome_remap` 为所选世界设置的群系表，并向拥有该世界区块的玩家重新发送真实群系。其他插件的表保持不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+成功时返回 0。

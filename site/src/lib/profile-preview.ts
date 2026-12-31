@@ -4,7 +4,7 @@
 
 import { INTL_LOCALE, type Locale } from './i18n/config';
 import { profilePhases } from './i18n/profile-charts';
-import { polishProfileNoun, profileNumbers, unitsOf } from './i18n/profile';
+import { countedProfileNoun, profileNumbers, unitsOf } from './i18n/profile';
 import { fmtDuration, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
 
 export interface PhaseShare {
@@ -107,11 +107,20 @@ const WORDS: Record<Locale, Words> = {
 	pl: {
 		comma: ', ',
 		title: (tps, mean) => `Profil · ${tps} TPS, ${mean} ms na tick`,
-		ticks: (count, n) => `${n} ${polishProfileNoun(count, 'tick')}`,
-		players: (count, n) => `${n} ${polishProfileNoun(count, 'player')}`,
+		ticks: (count, n) => `${n} ${countedProfileNoun('pl', count, 'tick')}`,
+		players: (count, n) => `${n} ${countedProfileNoun('pl', count, 'player')}`,
 		head: (length, players, version) => `${length}${version && ` · ${version}`} · ${players}.`,
 		shares: (phases) => ` ${list(phases, ' · ')}.`,
 		slowest: (ms) => ` Najwolniejszy tick: ${ms} ms.`,
+	},
+	ru: {
+		comma: ', ',
+		title: (tps, mean) => `Профиль · ${tps} TPS, ${mean} мс за тик`,
+		ticks: (count, n) => `${n} ${countedProfileNoun('ru', count, 'tick')}`,
+		players: (count, n) => `${n} ${countedProfileNoun('ru', count, 'player')}`,
+		head: (length, players, version) => `${length}${version && ` · ${version}`} · ${players}.`,
+		shares: (phases) => ` ${list(phases, ' · ')}.`,
+		slowest: (ms) => ` Самый долгий тик занял ${ms} мс.`,
 	},
 	de: {
 		comma: ', ',

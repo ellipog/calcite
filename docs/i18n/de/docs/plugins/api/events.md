@@ -1870,3 +1870,118 @@ Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis 
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## structure_placed
+
+Ein Befehl `/place structure` hat alle Chunks fehlerfrei bearbeitet. Das Ereignis tritt einmal in der Region der angegebenen Position auf. Natürliche Generierung und andere Platzierungsbefehle sind ausgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Befehls. |
+| `structure` | `str` | nein | Die ID der Struktur mit Namensraum. |
+| `pos` | `block_pos` | nein | Die angegebene Blockposition. |
+| `min` | `block_pos` | nein | Die kleinsten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `max` | `block_pos` | nein | Die größten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `piece_count` | `i32` | nein | Die Anzahl der Teile im fertigen Strukturstart. |
+
+## plugin_broadcast
+
+Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broadcast_filter`. Ein Abbruch verhindert die Zustellung an Spieler und Konsole.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | ID des sendenden Plugins. Ein Plugin erhält auch seine eigenen Ankündigungen. |
+| `message` | `text` | ja | Die zu sendende Textkomponente. |
+| `permission` | `str` | nein | Der ursprüngliche Berechtigungsknoten. Eine leere Zeichenfolge steht für alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Diese Spieler auslassen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Unbekannte oder doppelte Handles wirken sich nicht aus. Optional. |
+| `console` | `bool` | ja | Ob die Konsole eine Kopie erhält. Anfangs wahr. |
+
+## service_change
+
+Ein anderes Plugin hat einen Dienst bereitgestellt oder zurückgezogen. Erfordert `events` und `messaging`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nein | `services` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins, das den Dienst bereitstellt. |
+| `name` | `str` | nein | Der öffentliche Name des Dienstes ohne das Präfix `live:`. |
+| `version` | `str` | nein | Die exportierte Version ohne Build-Metadaten. |
+| `reason` | `str` | nein | `export` meldet eine Registrierung an. `reload`, `unload`, `faults` oder `budget` melden sie ab. |
+
+## terrain_result
+
+Meldet die Ergebnisse nur der anfragenden Plugin-Instanz. Jede Zeile beschreibt eine frühere Prüfung. Prüfe den Chunk vor der Verwendung erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die `terrain_request_batch` zurückgibt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die angefragte Welt. Ihr Handle kann abgelaufen sein. |
+| `chunks` | `nbt` | nein | In der Reihenfolge der Anfrage, einschließlich Duplikaten. Jeder Verbund enthält die Chunk-Koordinaten `x` und `z`, den Server-`tick` und den `status` `ready`, `expired` oder `closed`. `tick` ist die Zeit der Prüfung, wie `server_tick` sie angibt. Spätere Versionen können weitere Status ergänzen. |
+
+## player_profile_result
+
+Ergebnis für die anfragende Plugin-Instanz. Erfordert `net_http`. Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die die Abfrage zurückgibt. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen. |
+| `cached` | `bool` | nein | Treffer im gemeinsamen, größenbegrenzten Profilcache, auch bei einem gespeicherten negativen Ergebnis. |
+| `status` | `i32` | nein | `ok` bei Erfolg, `not_found`, wenn kein Konto passt oder eine reine Cacheabfrage nichts findet, `io_error`, wenn die Kontodienste ausfallen oder nach Fehlern pausieren, `budget_exceeded` bei einem zu großen Profil. |
+| `profile` | `nbt` | nein | UUID, Name und Eigenschaften mit optionalen Signaturen. Der Server kann Eigenschaften im Ereignis nach Namen gruppieren. Optional. |
+
+## portal_exit
+
+Wird einmal für die Entität ausgelöst, die das Portal durchquert. Nach `portal_use` und etwaigen Änderungen in `player_teleport` stehen Landepunkt und Geschwindigkeit fest. Ein Filter wählt diese Entität aus. Die Reise kann noch scheitern. Für das Setzen und Löschen von `velocity` ist `world_write` nötig. Das Ereignis lässt sich nicht abbrechen. Brich `portal_use` ab, um eine Reise zu stoppen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die reisende Entität in der Ausgangswelt. Alles außer Spielern liest du mit `entity_snapshot`. Die NBT-Daten sind hier nicht lesbar, und auf dem Weg in eine andere Welt liefern die übrigen Aufrufe `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
+| `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt nach etwaigen Änderungen. |
+| `portal` | `str` | nein | Der ursprüngliche Weg, `nether`, `end` oder `gateway`. |
+| `destination` | `vec3` | nein | Die endgültigen Landekoordinaten in `to`. |
+| `before` | `vec3` | nein | Die Bewegung, die in die Berechnung eingeht. Bei Spielern ist das die letzte dem Server bekannte Bewegung. Bei einem Fahrzeug kann es die des Fahrers sein. Sie kann von der gespeicherten Geschwindigkeit abweichen. |
+| `proposed` | `vec3` | nein | Die übliche absolute Geschwindigkeit nach einer Drehung oder einem Zurücksetzen, in Blöcken pro Tick. Sie kann außerhalb dessen liegen, was `velocity` annimmt. |
+| `velocity` | `vec3` | ja | Absolute Geschwindigkeit für diese Reise. Das Feld fehlt anfangs. Jede Komponente muss endlich sein und zwischen -10 und 10 Blöcken pro Tick liegen, beide Grenzen eingeschlossen. Auch beim Wert von `proposed` gilt die Geschwindigkeit als absolut. Entferne das Feld, um die üblichen relativen Flags beizubehalten. Optional. |
+
+## player_drop_result
+
+Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende Plugininstanz erhält das Ergebnis, solange sie und die Sitzung des Spielers noch aktiv sind. Schlägt der Befehl fehl, wird die Anfrage verworfen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Befehl ausgeführt hat. |
+| `request` | `i64` | nein | Die beim Aufruf übergebene Zahl. |
+| `slot` | `i32` | nein | Der Quellslot oder -1, wenn das Plugin den Stapel bereitgestellt hat. |
+| `removed` | `i32` | nein | Anzahl der aus dem Inventar entnommenen Gegenstände. Null bei Ablehnung oder wenn das Plugin den Stapel bereitgestellt hat. |
+| `emitted` | `i32` | nein | Anzahl der Gegenstände, die nach allen Änderungen in der Welt erschienen sind. Null bei Ablehnung. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die neue Gegenstandsentität, nur bei Erfolg. Optional. |
+| `reason` | `str` | nein | `dropped` bei Erfolg, `denied` bei Ablehnung oder `changed`, wenn die Voraussetzungen nicht mehr erfüllt sind. |

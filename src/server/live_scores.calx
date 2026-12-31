@@ -1,0 +1,211 @@
+/// Keyed reads and guarded edits on the live scoreboard. Work on a copy of
+/// the objective or score until every field and the final size have passed.
+module server.live_scores
+
+import nbt.tag.{Accounter, CompoundScan, DEFAULT_QUOTA, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import protocol.wire.{MAX_STRING}
+import registry.components.{ItemCodecs}
+import std.text.mutf8
+import world.scoreboard.{Objective, Score, Scoreboard, read_only, slot_name}
+
+const MAX_DETAILS: usize = 262144
+
+// Names must fit both the packet and the saved data. At most two bytes
+// of modified UTF-8 per byte of UTF-8, even for an embedded NUL.
+fn name_ok(name: String) -> bool {
+    if name.is_empty() { return false }
+    if name.len() <= usize.wrap(MAX_STRING) { return true }
+    return name.len() <= 65535 and name.utf16_len() <= usize.wrap(MAX_STRING) and mutf8.encoded_len(name) <= 65535
+}
+
+fn flag(on: bool) -> Tag { return Tag.Byte(if on { 1i8 } else { 0i8 }) }
+
+fn encode(fields: own JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+    let saved = Tag.Compound(fields)
+    if not saved.fits_depth(64) { return STATUS_BUDGET_EXCEEDED }
+    var bytes = List<u8>()
+    if let err(_) = saved.write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_DETAILS { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+fn encode_objective(board: Scoreboard, o: Objective, out: mut List<u8>) -> i32 {
+    var slots = List<Tag>()
+    for (i, name) in board.display.enumerate() {
+        if let objective = name {
+            if objective == o.name { slots.push(Tag.Str(slot_name(i))) }
+        }
+    }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("serial", Tag.Int(o.serial))
+    fields.insert("criterion", Tag.Str(o.criteria.copy()))
+    fields.insert("title", o.display_name.copy())
+    fields.insert("hearts", flag(o.hearts))
+    fields.insert("auto_update", flag(o.auto_update))
+    fields.insert("read_only", flag(read_only(o.criteria)))
+    fields.insert("slots", Tag.List(slots))
+    if let format = o.format { fields.insert("format", format.copy()) }
+    return encode(fields, mut out)
+}
+
+fn encode_score(score: Score, out: mut List<u8>) -> i32 {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("value", Tag.Int(score.value))
+    fields.insert("locked", flag(score.locked))
+    if let label = score.display { fields.insert("label", label.copy()) }
+    if let format = score.format { fields.insert("format", format.copy()) }
+    return encode(fields, mut out)
+}
+
+pub fn objective_details(board: Scoreboard, name: String, out: mut List<u8>) -> i32 {
+    if not name_ok(name) { return STATUS_BAD_ARGUMENT }
+    let o = board.objectives.find(name) else return STATUS_NOT_FOUND
+    return encode_objective(board, o, mut out)
+}
+
+// Return whether the game owns the objective's values. A name can be reused after
+// an objective is removed, so every operation checks its serial.
+pub fn objective_key(board: Scoreboard, name: String, serial: i32) -> bool ! i32 {
+    if serial <= 0 or not name_ok(name) { fail STATUS_BAD_ARGUMENT }
+    let o = board.objectives.find(name) else fail STATUS_NOT_FOUND
+    if o.serial != serial { fail STATUS_CONFLICT }
+    return read_only(o.criteria)
+}
+
+pub fn score_key(board: Scoreboard, name: String, serial: i32, holder: String) -> bool ! i32 {
+    if not name_ok(holder) { fail STATUS_BAD_ARGUMENT }
+    return try objective_key(board, name, serial)
+}
+
+pub fn score_details(board: Scoreboard, name: String, serial: i32, holder: String, out: mut List<u8>) -> i32 {
+    if let err(e) = score_key(board, name, serial, holder) { return e }
+    if let held = board.scores.find(holder) {
+        if let score = held.find(name) { return encode_score(score, mut out) }
+    }
+    out.clear()
+    return STATUS_OK
+}
+
+fn boolean(tag: Tag) -> bool ! i32 {
+    let Tag.Byte(b) = tag else fail STATUS_BAD_ARGUMENT
+    if b != 0 and b != 1 { fail STATUS_BAD_ARGUMENT }
+    return b == 1
+}
+
+// Count keys before a map can collapse two settings into one.
+fn changes(bytes: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
+    if bytes.len() > MAX_DETAILS { fail STATUS_BUDGET_EXCEEDED }
+    let ok(opened) = CompoundScan.open(bytes, DEFAULT_QUOTA) else fail STATUS_BAD_ARGUMENT
+    var scan = opened
+    var count = 0usize
+    loop {
+        let ok(entry) = scan.next(bytes) else fail STATUS_BAD_ARGUMENT
+        if entry == none { break }
+        count += 1
+        if count > 6 { fail STATUS_BAD_ARGUMENT }
+    }
+    var at = 0usize
+    var limit = Accounter.new(DEFAULT_QUOTA, 64)
+    let ok(Tag.Compound(m)) = read_any(bytes, mut at, mut limit) else fail STATUS_BAD_ARGUMENT
+    if count == 0 or m.len() != count or at != bytes.len() { fail STATUS_BAD_ARGUMENT }
+    if (m.contains("format") and m.contains("clear_format")) or (m.contains("label") and m.contains("clear_label")) { fail STATUS_BAD_ARGUMENT }
+    return m
+}
+
+// Use the save codecs, including their errors. A partially readable
+// component or number format would change again on the next load.
+fn component(items: ItemCodecs, input: Tag) -> Tag ! i32 {
+    let (value, problem) = items.name_text_reporting(input)
+    if problem != none { fail STATUS_BAD_ARGUMENT }
+    let saved = value else fail STATUS_BAD_ARGUMENT
+    return saved
+}
+
+fn number_format(items: ItemCodecs, input: Tag) -> Tag ! i32 {
+    let (value, problem) = items.number_format_reporting(input)
+    if problem != none { fail STATUS_BAD_ARGUMENT }
+    let saved = value else fail STATUS_BAD_ARGUMENT
+    return saved
+}
+
+pub fn objective_edit(board: Scoreboard, name: String, serial: i32, bytes: List<u8>, codecs: ItemCodecs?) -> Objective ! i32 {
+    let items = codecs else fail STATUS_UNSUPPORTED
+    if serial <= 0 or not name_ok(name) { fail STATUS_BAD_ARGUMENT }
+    let current = board.objectives.find(name) else fail STATUS_NOT_FOUND
+    if current.serial != serial { fail STATUS_CONFLICT }
+    let patch = try changes(bytes)
+    var next = current.copy()
+    for (key, value) in patch {
+        match key {
+            "title" => next.display_name = try component(items, value),
+            "hearts" => next.hearts = try boolean(value),
+            "auto_update" => next.auto_update = try boolean(value),
+            "format" => next.format = some(try number_format(items, value)),
+            "clear_format" => {
+                if not try boolean(value) { fail STATUS_BAD_ARGUMENT }
+                next.format = none
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    var check = List<u8>()
+    let status = encode_objective(board, next, mut check)
+    if status != STATUS_OK { fail status }
+    return next
+}
+
+pub fn score_edit(board: Scoreboard, name: String, serial: i32, holder: String, bytes: List<u8>, codecs: ItemCodecs?) -> Score ! i32 {
+    let items = codecs else fail STATUS_UNSUPPORTED
+    let managed = try score_key(board, name, serial, holder)
+    let patch = try changes(bytes)
+    var expected: i32? = none
+    if let given = patch.find("expected") {
+        let Tag.Int(n) = given else fail STATUS_BAD_ARGUMENT
+        if patch.len() == 1 { fail STATUS_BAD_ARGUMENT }
+        expected = some(n)
+    }
+    let old = board.score(holder, name)
+    if old.map(|score| score.value) != expected { fail STATUS_CONFLICT }
+    if old == none and not patch.contains("value") { fail STATUS_BAD_ARGUMENT }
+    var next = old ?? Score()
+    for (key, value) in patch {
+        match key {
+            "expected" => {},
+            "value" => {
+                let Tag.Int(n) = value else fail STATUS_BAD_ARGUMENT
+                if managed { fail STATUS_CONFLICT }
+                next.value = n
+            },
+            "label" => next.display = some(try component(items, value)),
+            "clear_label" => {
+                if not try boolean(value) { fail STATUS_BAD_ARGUMENT }
+                next.display = none
+            },
+            "format" => next.format = some(try number_format(items, value)),
+            "clear_format" => {
+                if not try boolean(value) { fail STATUS_BAD_ARGUMENT }
+                next.format = none
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    var check = List<u8>()
+    let status = encode_score(next, mut check)
+    if status != STATUS_OK { fail status }
+    return next
+}
+
+@test
+fn a_replaced_objective_has_another_key() {
+    var board = Scoreboard.fresh()
+    board.create(Objective { name: String("hp"), criteria: String("health"), display_name: Tag.Str("Health") })
+    let serial = board.objectives["hp"].serial
+    assert(objective_key(board, "hp", serial)! and score_key(board, "hp", serial, "Steve")!)
+    let refused = |b: Scoreboard, name: str, n: i32| match objective_key(b, String(name), n) { ok(_) => 0, err(e) => e }
+    assert(refused(board, "hp", 0) == STATUS_BAD_ARGUMENT and refused(board, "", serial) == STATUS_BAD_ARGUMENT and refused(board, "mp", serial) == STATUS_NOT_FOUND)
+    _ = board.remove("hp")
+    board.create(Objective { name: String("hp"), criteria: String("dummy"), display_name: Tag.Str("Health") })
+    assert(refused(board, "hp", serial) == STATUS_CONFLICT)
+}

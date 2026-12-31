@@ -1,0 +1,568 @@
+/// A block's shapes where it stands and what a line meets of it, as plugins ask for them (D3033):
+/// moved off center, in several parts, with a lid, pushed by a piston, holding a fluid, and tried
+/// where another block is. The signals on a block's sides, read from no further than `SIGNAL_REACH`,
+/// and what `block_traits` says of vanilla's states.
+module test.placed_shapes
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE}
+import plugin.block_info.{BlockTables}
+import plugin.registries.{PluginRegistries}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import registry.songs.{JukeboxSong}
+import std.bytes.{put_f64_le}
+import world.block_level.{MovingPiston}
+import world.block_rules.{BlockRules, PowerAsk, RULE_NEIGHBOR, RULE_POWER}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.clip.{BlockHit, clip_block, clip_chosen}
+import world.collision.{Aabb, CollisionBlocks}
+import world.movement.{MovementStates}
+import world.outline.{Outlines}
+import world.pistons.{moving_pieces}
+import world.pos.{BlockPos}
+import world.states.{StateCodec}
+import worldgen.access.{BlockAccess}
+import worldgen.facts.{DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST}
+import worldgen.interval.{Thrown}
+import worldgen.providers.{GenContext}
+import worldgen.signals.{SIGNAL_REACH, power_ruled, side_signals}
+import worldgen.survive.{Env, can_survive}
+
+// `LiveClip` and `LiveClipFluid`, which the clips take as numbers.
+const COLLIDER: u32 = 0
+const OUTLINE: u32 = 1
+const NO_FLUID: u32 = 0
+const SOURCES: u32 = 1
+const ANY_FLUID: u32 = 2
+
+// Air but for one block, with water above it if `deep`. What its block entity would say is here too.
+struct One {
+    at: (i32, i32, i32)
+    state: u32
+    above: u32 = 0
+    lid: f32 = 0.0f32
+    moving: List<(u32, f64, f64, f64)>? = none
+}
+
+impl CollisionBlocks for One {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if (x, y, z) == self.at { return some(self.state) }
+        return some(if (x, y - 1, z) == self.at { self.above } else { 0u32 })
+    }
+
+    fn shulker_open(self, x: i32, y: i32, z: i32) -> bool {
+        return (x, y, z) == self.at and self.lid > 0.0f32
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        return if (x, y, z) == self.at { self.lid } else { 0.0f32 }
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        return if (x, y, z) == self.at { self.moving.copy() } else { none }
+    }
+}
+
+struct Game {
+    registries: Registries
+    codec: StateCodec
+    f: Facts
+    m: MovementStates
+}
+
+fn game() -> Game {
+    let r = Registries { builtin: builtin_registries(), synced: [] }
+    let blocks = r.builtin[r.find_builtin(String("block"))!].copy()
+    let fluids = r.builtin[r.find_builtin(String("fluid"))!].copy()
+    let f = Facts.new(blocks, fluids, BlockStates.new([], [], 1))!
+    return Game { registries: r, codec: StateCodec.new(blocks), m: MovementStates.new(f), f: f }
+}
+
+impl Game {
+    // The state of `name` with each `key=value` of `with`.
+    fn state(self, name: str, with: str = "") -> u32 {
+        var out = self.f.default_state(self.f.block_named("minecraft:{name}")!)
+        if with.is_empty() { return out }
+        for part in with.split(",") {
+            let (key, value) = part.split_once("=")!
+            out = self.f.with_name(out, key.copy(), value.copy())!
+        }
+        return out
+    }
+
+    fn boxes(self, w: One, state: u32, outline: bool) -> List<Aabb> {
+        let (x, y, z) = w.at
+        return self.m.boxes_tried(self.f, w, state, w.state, x, y, z, outline)
+    }
+
+    // The contacts of a line with `w`'s block, each with whether it's the fluid's.
+    fn contacts(self, w: One, from: (f64, f64, f64), to: (f64, f64, f64), shape: u32, fluids: u32) -> List<(BlockHit, bool)> {
+        let (x, y, z) = w.at
+        var out = List<(BlockHit, bool)>()
+        _ = clip_block(self.f, self.m, w, from, to, x, y, z, shape, fluids, |hit, fluid| {
+            out.push((hit, fluid))
+            false
+        })
+        return out
+    }
+}
+
+fn row(b: Aabb) -> List<f64> {
+    return [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z]
+}
+
+fn rows(boxes: List<Aabb>) -> List<List<f64>> {
+    var out = List<List<f64>>()
+    for b in boxes { out.push(row(b)) }
+    return out
+}
+
+const HERE: (i32, i32, i32) = (-120, -60, -45)
+
+fn shapes(g: Game) {
+    let whole: List<List<f64>> = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
+    let nothing = List<List<f64>>()
+    // The collision and the outline of blocks that look the same anywhere.
+    for (name, with, bump, point) in [
+        ("air", "", nothing.copy(), nothing.copy()), ("stone", "", whole.copy(), whole.copy()), ("water", "", nothing.copy(), nothing.copy()),
+        ("oak_slab", "type=bottom", [[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]], [[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]]),
+        // Walked through, though a player can point at them.
+        ("powder_snow", "", nothing.copy(), whole.copy()),
+        ("oak_fence_gate", "open=true,facing=north", nothing.copy(), [[0.0, 0.0, 0.375, 1.0, 1.0, 0.625]]),
+        ("oak_fence_gate", "open=false,facing=north", [[0.0, 0.0, 0.375, 1.0, 1.5, 0.625]], [[0.0, 0.0, 0.375, 1.0, 1.0, 0.625]]),
+        // A moving piston without a block entity is nothing at all.
+        ("moving_piston", "", nothing.copy(), nothing.copy()),
+    ] {
+        let state = g.state(name, with)
+        let w = One { at: HERE, state: state }
+        assert(rows(g.boxes(w, state, false)) == bump, "{name} {with}: collision {rows(g.boxes(w, state, false))}")
+        assert(rows(g.boxes(w, state, true)) == point, "{name} {with}: outline {rows(g.boxes(w, state, true))}")
+    }
+
+    // A stair keeps its parts. Together they fill three quarters of the block.
+    let stairs = g.state("oak_stairs", "facing=east,half=bottom,shape=straight")
+    let parts = g.boxes(One { at: HERE, state: stairs }, stairs, false)
+    var volume = 0.0
+    for b in parts { volume += (b.max_x - b.min_x) * (b.max_y - b.min_y) * (b.max_z - b.min_z) }
+    assert(parts.len() >= 2 and volume == 0.75, "{rows(parts)}")
+
+    // Bamboo is off center by its place, both shapes alike, and not the same everywhere.
+    let bamboo = g.state("bamboo")
+    let (dx, dy, dz) = g.f.offset(bamboo, HERE.0, HERE.2)
+    assert(dx != 0.0 and dz != 0.0 and dy == 0.0, "bamboo stands in the middle at {HERE.0} {HERE.2}")
+    let here = g.boxes(One { at: HERE, state: bamboo }, bamboo, false)
+    let still = g.m.plain_boxes(bamboo)
+    assert(here.len() == 1 and here[0].min_x == still[0].min_x + dx and here[0].max_z == still[0].max_z + dz and here[0].min_y == 0.0)
+    let away = g.boxes(One { at: (3, -60, 7), state: bamboo }, bamboo, false)
+    assert(row(away[0]) != row(here[0]))
+    // Trying it where stone stands gives the same place's answer.
+    assert(rows(g.boxes(One { at: HERE, state: g.state("stone") }, bamboo, false)) == rows(here))
+
+    // A lid moves both shapes, the way the tried state faces.
+    let up = g.state("shulker_box", "facing=up")
+    let west = g.state("red_shulker_box", "facing=west")
+    for outline in [false, true] {
+        assert(rows(g.boxes(One { at: HERE, state: up }, up, outline)) == whole)
+        let open = One { at: HERE, state: up, lid: 1.0f32 }
+        assert(rows(g.boxes(open, up, outline)) == [[0.0, 0.0, 0.0, 1.0, 1.5, 1.0]])
+        assert(rows(g.boxes(open, west, outline)) == [[-0.5, 0.0, 0.0, 1.0, 1.0, 1.0]])
+    }
+
+    // Halfway out, stone pushed east still has half a block to go.
+    let piston = g.state("moving_piston")
+    let pushed = MovingPiston { moved: g.state("stone"), facing: EAST, extending: true, source: false, progress: 0.5f32 }
+    let w = One { at: HERE, state: piston, moving: some(moving_pieces(g.f, pushed, -1)!) }
+    assert(rows(g.boxes(w, piston, false)) == [[-0.5, 0.0, 0.0, 0.5, 1.0, 1.0]])
+    assert(g.boxes(w, piston, true).is_empty())
+    println("ok shapes")
+}
+
+fn rays(g: Game) {
+    let (x, y, z) = (f64(HERE.0), f64(HERE.1), f64(HERE.2))
+    let above = (x + 0.25, y + 3.0, z + 0.5)
+    let below = (x + 0.25, y - 2.0, z + 0.5)
+    // Straight down onto a slab.
+    let slab = One { at: HERE, state: g.state("oak_slab", "type=bottom") }
+    let top = g.contacts(slab, above, below, OUTLINE, ANY_FLUID)
+    assert(top.len() == 1 and top[0].0.y == y + 0.5 and top[0].0.face == UP and not top[0].1 and not top[0].0.inside)
+    assert((top[0].0.bx, top[0].0.by, top[0].0.bz) == HERE)
+    let under = g.contacts(slab, below, above, OUTLINE, NO_FLUID)
+    assert(under.len() == 1 and under[0].0.y == y and under[0].0.face == DOWN)
+
+    // A stair is lower on the side it's climbed from.
+    let stairs = One { at: HERE, state: g.state("oak_stairs", "facing=east,half=bottom,shape=straight") }
+    for (dx, high) in [(0.25, 0.5), (0.75, 1.0)] {
+        let step = g.contacts(stairs, (x + dx, y + 3.0, z + 0.5), (x + dx, y - 2.0, z + 0.5), COLLIDER, NO_FLUID)
+        assert(step.len() == 1 and step[0].0.y == y + high and step[0].0.face == UP)
+    }
+
+    // The water in it stands higher, so it's met first, and only where fluids count.
+    let wet = One { at: HERE, state: g.state("oak_slab", "type=bottom,waterlogged=true") }
+    let both = g.contacts(wet, above, below, OUTLINE, SOURCES)
+    assert(both.len() == 2 and both[0].1 and not both[1].1 and both[1].0.y == y + 0.5)
+    assert((both[0].0.y - (y + 8.0 / 9.0)).abs() < 1.0e-6 and both[0].0.face == UP)
+    assert(g.contacts(wet, above, below, OUTLINE, NO_FLUID).len() == 1)
+    // From below, the slab comes first.
+    let rising = g.contacts(wet, below, above, COLLIDER, ANY_FLUID)
+    assert(rising.len() == 2 and not rising[0].1 and rising[1].1 and rising[0].0.y == y)
+    // With water over it, the water fills its block. A flowing one is no source.
+    let deep = One { at: HERE, state: g.state("water"), above: g.state("water") }
+    let surface = g.contacts(deep, above, below, COLLIDER, SOURCES)
+    assert(surface.len() == 1 and surface[0].1 and surface[0].0.y == y + 1.0)
+    let stream = One { at: HERE, state: g.state("water", "level=3") }
+    assert(g.contacts(stream, above, below, OUTLINE, SOURCES).is_empty() and g.contacts(stream, above, below, OUTLINE, ANY_FLUID).len() == 1)
+
+    // A fence bumps into what goes over it, half a block above its own space, where a line that
+    // looks block by block never finds it.
+    let fence = One { at: HERE, state: g.state("oak_fence") }
+    let (from, to) = ((x - 1.0, y + 1.25, z + 0.5), (x + 2.0, y + 1.25, z + 0.5))
+    let over = g.contacts(fence, from, to, COLLIDER, NO_FLUID)
+    assert(over.len() == 1 and over[0].0.x == x + 0.375 and over[0].0.face == WEST)
+    assert(g.contacts(fence, from, to, OUTLINE, NO_FLUID).is_empty())
+    assert(clip_chosen(g.f, g.m, fence, from, to, COLLIDER, NO_FLUID, |_hit, _fluid| true).missed)
+
+    // From inside, a thousandth along. A line of no length and one that passes by meet nothing.
+    let stone = One { at: HERE, state: g.state("stone") }
+    let inside = g.contacts(stone, (x + 0.5, y + 0.5, z + 0.5), (x + 3.5, y + 0.5, z + 0.5), OUTLINE, NO_FLUID)
+    assert(inside.len() == 1 and inside[0].0.inside and inside[0].0.x == x + 0.5 + 3.0 * 0.001 and inside[0].0.face == WEST)
+    assert(g.contacts(stone, above, above, OUTLINE, ANY_FLUID).is_empty())
+    assert(g.contacts(stone, (x + 1.5, y + 3.0, z), (x + 1.5, y - 2.0, z), OUTLINE, ANY_FLUID).is_empty())
+    assert(g.contacts(One { at: HERE, state: 0 }, above, below, OUTLINE, ANY_FLUID).is_empty())
+
+    // Where a line does go through the block's space, this is what the game's own clip finds.
+    var met = 0
+    var s = 0u32
+    while s < STATE_COUNT {
+        let w = One { at: HERE, state: s }
+        for (start, end) in [
+            ((x - 0.7, y + 1.8, z - 0.4), (x + 1.6, y - 0.9, z + 1.3)), ((x + 0.5, y + 0.5, z - 2.0), (x + 0.5, y + 0.5, z + 2.0)),
+            ((x + 2.0, y + 0.05, z + 0.4), (x - 1.0, y + 0.3, z + 0.6)),
+        ] {
+            for shape in 0u32..4 {
+                let first = clip_chosen(g.f, g.m, w, start, end, shape, ANY_FLUID, |_hit, _fluid| true)
+                let alone = g.contacts(w, start, end, shape, ANY_FLUID)
+                assert(alone.is_empty() == first.missed, "{s} by {shape}: {alone.len()} contacts")
+                if first.missed { continue }
+                met += 1
+                let hit = alone[0].0
+                assert((hit.x, hit.y, hit.z, hit.face, hit.inside) == (first.x, first.y, first.z, first.face, first.inside), "{s} by {shape}")
+            }
+        }
+        s += 23
+    }
+    assert(met > 5000, "{met} contacts")
+    println("ok rays")
+}
+
+// Air but for the blocks put in it around `HERE`. A read further off along X and Z than `reach`
+// fails the test, and so does a question to a rule about the power of a block over two steps away.
+struct Wired {
+    states: Map<i64, u32> = Map<i64, u32>()
+    tags: Map<i64, Tag> = Map<i64, Tag>()
+    rules: BlockRules? = none
+    reach: i32 = SIGNAL_REACH
+}
+
+impl Wired {
+    fn put(mut self, dx: i32, dy: i32, dz: i32, state: u32) {
+        let (x, y, z) = HERE
+        self.states.insert(BlockPos { x: x + dx, y: y + dy, z: z + dz }.pack(), state)
+    }
+
+    fn near(self, x: i32, z: i32) {
+        let away = (x - HERE.0).abs() + (z - HERE.2).abs()
+        assert(away <= self.reach, "a read {away} blocks away")
+    }
+}
+
+impl BlockAccess for Wired {
+    fn state(self, facts: Facts, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+        _ = facts
+        self.near(x, z)
+        return self.states.get(BlockPos { x: x, y: y, z: z }.pack()) ?? 0u32
+    }
+
+    fn block_rules(self) -> BlockRules? {
+        return self.rules.copy()
+    }
+
+    fn has_power_rule(self) -> bool {
+        return self.rules != none
+    }
+
+    fn redstone_power(self, ask: PowerAsk) -> i32? {
+        let steps = (ask.x - HERE.0).abs() + (ask.y - HERE.1).abs() + (ask.z - HERE.2).abs()
+        assert(steps <= 2, "a rule asked {steps} steps away")
+        return none
+    }
+
+    fn block_entity_tag(self, x: i32, y: i32, z: i32) -> Tag? {
+        self.near(x, z)
+        let k = BlockPos { x: x, y: y, z: z }.pack()
+        return if self.tags.contains(k) { some(self.tags[k].copy()) } else { none }
+    }
+
+    fn hive_fire(mut self, facts: Facts, state: u32, x: i32, y: i32, z: i32) ! Thrown {}
+    fn schedule_block(mut self, block: u32, x: i32, y: i32, z: i32, delay: i32, priority: i32) {}
+    fn schedule_fluid(mut self, fluid: u32, x: i32, y: i32, z: i32) {}
+    fn has_block_tick(self, block: u32, x: i32, y: i32, z: i32) -> bool { return false }
+    fn block_entity(mut self, facts: Facts, x: i32, y: i32, z: i32) -> String? ! Thrown { return none }
+    fn raw_brightness(self, sky_light: bool, x: i32, y: i32, z: i32) -> i32 { return 15 }
+    fn jukebox_song(self, record: Tag) -> JukeboxSong? { return none }
+    fn open_count(self, x: i32, y: i32, z: i32) -> i32 { return 0 }
+    fn frame_signal(self, x: i32, y: i32, z: i32, dir: i32) -> i32? { return none }
+    fn detector_output(self, x: i32, y: i32, z: i32) -> i32 { return 0 }
+}
+
+// A field with `power` on the sides `sides`.
+fn on(power: u32, sides: List<i32>) -> u32 {
+    var out = 0u32
+    for d in sides { out |= power << (u32.wrap(d) * 4) }
+    return out
+}
+
+fn sides_of(g: Game, w: Wired) -> (u32, u32, u32, u32) {
+    return side_signals(g.f, w, HERE.0, HERE.1, HERE.2)!
+}
+
+// One of `kinds` in each block near `HERE`, another way each time.
+fn crowd(kinds: List<u32>, seed: mut u32) -> Wired {
+    var w = Wired {}
+    for dx in -4..=4 {
+        for dy in -4..=4 {
+            for dz in -4..=4 {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+                w.put(dx, dy, dz, kinds[usize((seed >> 16) % u32.wrap(kinds.len()))])
+            }
+        }
+    }
+    return w
+}
+
+fn signals(g: Game) {
+    let every: List<i32> = [DOWN, UP, NORTH, SOUTH, WEST, EAST]
+    let stone = g.state("stone")
+    var w = Wired {}
+    assert(sides_of(g, w) == (0u32, 0u32, 0u32, 0u32))
+
+    // A block of redstone gives a signal and powers nothing directly, so stone beside it gives none on.
+    w.put(0, 0, 0, stone)
+    w.put(1, 0, 0, g.state("redstone_block"))
+    assert(sides_of(g, w) == (on(15, [EAST]), 0u32, 0u32, 0u32))
+
+    // A lever does power the block it's on, which then gives it to every side.
+    w = Wired {}
+    w.put(0, 0, 0, stone)
+    w.put(0, 1, 0, g.state("lever", "face=floor,powered=true"))
+    assert(sides_of(g, w) == (on(15, [UP]), on(15, [UP]), on(15, every), 0u32))
+    // The same lever on glass, which passes nothing on.
+    w.put(0, 0, 0, g.state("glass"))
+    assert(sides_of(g, w) == (on(15, [UP]), on(15, [UP]), 0u32, 0u32))
+
+    // A repeater powers only the block it points to, here to its east.
+    w = Wired {}
+    w.put(0, 0, 0, stone)
+    w.put(-1, 0, 0, g.state("repeater", "facing=west,powered=true"))
+    assert(sides_of(g, w) == (on(15, [WEST]), on(15, [WEST]), on(15, every), 0u32))
+    w.put(-1, 0, 0, g.state("repeater", "facing=east,powered=true"))
+    assert(sides_of(g, w).0 == 0)
+
+    // What the repeater itself gives goes that way only.
+    w = Wired {}
+    w.put(0, 0, 0, g.state("repeater", "facing=west,powered=true"))
+    assert(sides_of(g, w) == (0u32, 0u32, on(15, [EAST]), 0u32))
+
+    // Dust that points at it, in line with a block of redstone behind.
+    w = Wired {}
+    w.put(0, 0, 0, stone)
+    w.put(0, 0, -1, g.state("redstone_wire", "power=7,north=side,south=side"))
+    w.put(0, 0, -2, g.state("redstone_block"))
+    assert(sides_of(g, w) == (on(7, [NORTH]), on(7, [NORTH]), on(7, every), on(7, [NORTH])))
+    // Dust that runs past it, between two of them. It has power and gives this block none.
+    w = Wired {}
+    w.put(0, 0, 0, stone)
+    w.put(1, 0, 0, g.state("redstone_wire", "power=12,north=side,south=side"))
+    w.put(1, 0, -1, g.state("redstone_block"))
+    w.put(1, 0, 1, g.state("redstone_block"))
+    assert(sides_of(g, w) == (0u32, 0u32, 0u32, on(12, [EAST])))
+
+    // Dust two blocks off comes through the stone between, and isn't beside it.
+    w = Wired {}
+    w.put(1, 0, 0, stone)
+    w.put(2, 0, 0, g.state("redstone_wire", "power=9,west=side,east=side"))
+    assert(sides_of(g, w) == (on(9, [EAST]), 0u32, 0u32, 0u32))
+
+    // What a comparator gives is in its block entity.
+    w = Wired {}
+    w.put(0, -1, 0, stone)
+    w.put(0, 0, 1, g.state("comparator", "facing=south,powered=true"))
+    assert(sides_of(g, w).0 == 0)
+    var saved = JavaHashMap<String, Tag>()
+    saved.insert(String("id"), Tag.Str(String("minecraft:comparator")))
+    saved.insert(String("OutputSignal"), Tag.Int(4))
+    w.tags.insert(BlockPos { x: HERE.0, y: HERE.1, z: HERE.2 + 1 }.pack(), Tag.Compound(saved))
+    assert(sides_of(g, w).0 == on(4, [SOUTH]) and sides_of(g, w).1 == on(4, [SOUTH]))
+
+    // Whatever stands around, `Wired` checks how far off each read and each question to a rule is.
+    var all = List<u8>()
+    for _ in 0..g.f.block_count { all.push(RULE_POWER) }
+    let ruled_all = BlockRules.of(all)
+    var seed = 7u32
+    let kinds: List<u32> = [
+        stone, g.state("redstone_wire", "power=15"), g.state("redstone_block"), g.state("lever", "powered=true"), g.state("redstone_torch"),
+        g.state("repeater", "powered=true"), g.state("comparator", "powered=true"), g.state("observer", "powered=true"), g.state("target"), 0u32,
+    ]
+    for _ in 0..400 {
+        var around = crowd(kinds, mut seed)
+        around.rules = some(ruled_all.copy())
+        _ = sides_of(g, around)
+    }
+
+    // A rule for the power of a block two steps away counts. One further off can't change these
+    // signals, and one for something else isn't a rule for power.
+    let lever = g.f.block(g.state("lever"))
+    for (op, steps, ruled) in [(RULE_POWER, 2, true), (RULE_POWER, 3, false), (RULE_NEIGHBOR, 1, false)] {
+        var ops = List<u8>()
+        for b in 0..g.f.block_count { ops.push(if b == lever { op } else { 0u8 }) }
+        var claimed = Wired { rules: some(BlockRules.of(ops)) }
+        claimed.put(0, 0, -steps, g.state("lever"))
+        assert(power_ruled(g.f, claimed, HERE.0, HERE.1, HERE.2)! == ruled, "a rule {steps} steps off")
+    }
+    println("ok signals")
+}
+
+fn stays(g: Game) {
+    let e = Env { facts: g.f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 }
+    // What's under it, what's to its north, what's tried, and whether it stays. It looks no
+    // further than a block along X and Z.
+    for (under, north, tried, with, want) in [
+        ("stone", "air", "torch", "", true), ("air", "stone", "torch", "", false), ("oak_fence", "air", "torch", "", true),
+        ("oak_fence", "air", "repeater", "", false), ("stone", "air", "repeater", "", true), ("hopper", "air", "redstone_wire", "", true),
+        ("air", "stone", "ladder", "facing=south", true), ("stone", "air", "ladder", "facing=south", false),
+        ("water", "air", "lily_pad", "", false), ("air", "air", "stone", "", true), ("air", "air", "air", "", true),
+    ] {
+        var w = Wired { reach: 1 }
+        w.put(0, -1, 0, g.state(under))
+        w.put(0, 0, -1, g.state(north))
+        // Another block where it would go is no reason against it.
+        w.put(0, 0, 0, g.state("bedrock"))
+        assert(can_survive(e, w, g.state(tried, with), HERE.0, HERE.1, HERE.2)! == want, "{tried} on {under}, south of {north}")
+    }
+    // The rule of no state there is looks past the blocks beside it, which is as far as a plugin's
+    // call makes sure of, and the server knows them all.
+    let kinds: List<u32> = [
+        0u32, g.state("stone"), g.state("grass_block"), g.state("sand"), g.state("water"), g.state("oak_fence"), g.state("scaffolding", "distance=3"),
+        g.state("chorus_plant"), g.state("bamboo"), g.state("farmland"), g.state("oak_leaves"), g.state("soul_sand"),
+    ]
+    var seed = 11u32
+    var kept = 0
+    for s in 0..STATE_COUNT {
+        var around = crowd(kinds, mut seed)
+        around.reach = 1
+        if can_survive(e, around, s, HERE.0, HERE.1, HERE.2)! { kept += 1 }
+    }
+    assert(kept > 0 and kept < i32.wrap(STATE_COUNT), "{kept} states stay")
+    println("ok stays")
+}
+
+// The sound sets of a data pack: stone's with its own volume and a sound that no registry has,
+// none for wood, which then sounds as the server has it built in.
+fn packs(g: Game) -> ItemCodecs {
+    var sets = Registry.new(Identifier { namespace: "minecraft", path: "block_sound_set" }, true)
+    sets.add(Identifier { namespace: "minecraft", path: "stone" }, none)
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("volume"), Tag.Float(0.25f32))
+    fields.insert(String("break_sound"), Tag.Str(String("minecraft:block.bell.use")))
+    var thud = JavaHashMap<String, Tag>()
+    thud.insert(String("sound_id"), Tag.Str(String("quarry:thud")))
+    thud.insert(String("range"), Tag.Float(12.0f32))
+    fields.insert(String("fall_sound"), Tag.Compound(thud))
+    var bytes = List<u8>()
+    Tag.Compound(fields).write_any(mut bytes)!
+    sets.contents.push(bytes)
+    var synced = List<Registry>()
+    synced.push(sets)
+    return ItemCodecs.new(Shared(Registries { builtin: g.registries.builtin.copy(), synced: synced }))
+}
+
+fn field(t: Tag, key: str) -> Tag? {
+    let Tag.Compound(m) = t else return none
+    return if m.contains(key) { some(m[key].copy()) } else { none }
+}
+
+fn traits(g: Game) {
+    let tables = BlockTables.new(g.registries, PluginRegistries.of(g.registries, STATE_COUNT), g.codec)
+    let items = packs(g)
+    // The reaction is the block's own: a chest says nothing of one, though a piston can't move it.
+    // Its bottom is a little in from the edge, so only its middle holds.
+    for (name, with, push, hides, center, rigid, set) in [
+        ("stone", "", "push_pull", 1i8, 63, 63, "minecraft:stone"), ("glass", "", "push_pull", 0i8, 63, 63, "minecraft:glass"),
+        ("chest", "", "push_pull", 1i8, 1, 0, "minecraft:wood"), ("torch", "", "popped", 0i8, 0, 0, "minecraft:wood"),
+        ("obsidian", "", "immoveable", 1i8, 63, 63, "minecraft:stone"), ("white_glazed_terracotta", "", "push", 1i8, 63, 63, "minecraft:stone"),
+        // A fence holds a lantern on its top and bottom and nothing that needs more.
+        ("oak_fence", "", "push_pull", 1i8, 3, 0, "minecraft:wood"),
+    ] {
+        let t = tables.traits(g.state(name, with), items) else panic("no traits of {name}")
+        let got = (field(t, "push"), field(t, "occludes"), field(t, "center"), field(t, "rigid"), field(t, "sound_set"))
+        let want = (some(Tag.Str(String(push))), some(Tag.Byte(hides)), some(Tag.Int(center)), some(Tag.Int(rigid)), some(Tag.Str(String(set))))
+        assert(got == want, "{name}: {t}")
+    }
+    // The pack's own words for stone, and the built-in sounds for a set the pack lacks.
+    let stone = field(tables.traits(g.state("stone"), items)!, "sounds")!
+    assert(field(stone, "volume") == some(Tag.Float(0.25f32)) and field(stone, "step_sound") == none and field(stone, "pitch") == none)
+    assert(field(stone, "break_sound") == some(Tag.Str(String("minecraft:block.bell.use"))))
+    assert(field(field(stone, "fall_sound")!, "sound_id") == some(Tag.Str(String("quarry:thud"))))
+    let wood = field(tables.traits(g.state("oak_planks"), items)!, "sounds")!
+    assert(field(wood, "volume") == some(Tag.Float(1.0f32)) and field(wood, "place_sound") == some(Tag.Str(String("minecraft:block.wood.place"))))
+    assert(tables.traits(STATE_COUNT, items) == none and tables.traits(u32.MAX, items) == none)
+    var silent = 0
+    for s in 0..STATE_COUNT {
+        let t = tables.traits(s, items)!
+        let Tag.Int(center) = field(t, "center")! else panic("{s}")
+        let Tag.Int(rigid) = field(t, "rigid")! else panic("{s}")
+        // A face that holds up a whole block holds up the rest too.
+        let full = i32.wrap(tables.info(s)!.sturdy)
+        assert(center & full == full and rigid & full == full, "{s} holds {full}, {center} and {rigid}")
+        if field(t, "sound_set") == none { silent += 1 }
+        assert(field(t, "sounds") != none, "{s} has no sounds")
+    }
+    assert(silent < i32.wrap(STATE_COUNT) / 10, "{silent} silent states")
+    println("ok traits")
+}
+
+// `block_shape` gives every state the boxes in the game's own tables.
+fn plain(g: Game) {
+    let tables = BlockTables.new(g.registries, PluginRegistries.of(g.registries, STATE_COUNT), g.codec)
+    let bumps = g.f.movement_shapes()
+    let points = Outlines.new()
+    for s in 0..STATE_COUNT {
+        let shape = usize(bumps.shapes[usize(s)])
+        var want = List<u8>()
+        for at in usize(bumps.starts[shape]) * 6..usize(bumps.starts[shape + 1]) * 6 { put_f64_le(mut want, bumps.boxes[at]) }
+        var got = List<u8>()
+        assert(tables.shape(s, BLOCK_SHAPE_KIND_COLLISION, mut got) and got == want, "the collision of {s}")
+        want.clear()
+        for b in points.plain_boxes(s) {
+            for c in row(b) { put_f64_le(mut want, c) }
+        }
+        got.clear()
+        assert(tables.shape(s, BLOCK_SHAPE_KIND_OUTLINE, mut got) and got == want, "the outline of {s}")
+    }
+    println("ok plain")
+}
+
+pub fn main() {
+    let g = game()
+    plain(g)
+    shapes(g)
+    rays(g)
+    signals(g)
+    stays(g)
+    traits(g)
+    println("ok")
+}

@@ -76,7 +76,7 @@ curl -fsS "https://plugins.calcitemc.com/blobs/$sha.calcite" -o caledit.calcite
 echo "$sha  caledit.calcite" | sha256sum -c
 ```
 
-En fil endres aldri, så ta vare på den i stedet for å laste den ned på nytt. Hver fullførte nedlasting telles i `downloads`. `HEAD` gir størrelsen og telles ikke. Bruk [`/plugin install`](../guide/installing-plugins.md) for å installere en plugin på en server. Den sjekker også signaturene.
+En fil endres aldri, så ta vare på den i stedet for å laste den ned på nytt. Hver fullførte nedlasting telles i `downloads`, men bare én gang per utgave fra samme IP-adresse i løpet av 30 dager. `HEAD` gir størrelsen og telles ikke. Bruk [`/plugin install`](../guide/installing-plugins.md) for å installere en plugin på en server. Den sjekker også signaturene.
 
 ### Feil {#errors}
 

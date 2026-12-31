@@ -122,3 +122,59 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | ファイルのバイト列です。 |
 
 成功時は 0 を返します。
+
+## loot_table_add
+
+読み込み時にルートテーブルへプールを追加します。テーブル自身のプールの後に、プラグインの読み込み順で抽選され、データパックを読み込むたびに追加し直されます。抽選時にプラグインのコードは実行されません。使えない追加はログに記録され、テーブルはそれを除いて読み込まれます。既定では変更に再起動が必要です。`plugin-reload-registry-policy=reconfigure` の場合、リロードするとこのプラグインの一覧が丸ごと置き換わり、テーブルは次の `/reload` で変わります。上限はプラグインごとに256件、全体で1024件です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `table` | `str` | テーブルの ID。`minecraft:chests/simple_dungeon` や `minecraft:blocks/stone` など、最大 256 バイト。 |
+| `definition` | `str` | 最大 8192 バイトのデータパックの JSON。`pools`（空でないルートプールのリスト）だけを含むオブジェクト。 |
+| `flags` | `u32` | `LootAdd` のフラグ。0 ではワールドのデータパックが提供するテーブルをそのままにし、`data_packs` ではそこにも追加します。 |
+
+成功時は 0 を返します。
+
+## advancement_list
+
+すべてのデータパックを適用した後にサーバーが読み込んでいる進捗を一覧します。再読み込みで一覧が変わることがあるため、すべてのページを 1 回の呼び出しで読み取ってください。`after` の形式が正しくない場合は `bad_argument`、もう読み込まれていない場合は `not_found`、サーバーのデータに届かない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `after` | `str` | 最初は空文字列を指定します。次のページを取得するときは、最後に返された ID を渡します。その ID の次から読み取ります。 |
+
+結果: `str`. サーバーの順序に従った完全な ID。1 行に 1 つ、最大 1,024 個かつ 1 MiB。一覧の終わりでは空です。
+
+## advancement_info
+
+すべてのデータパックを適用した後の、読み込まれている進捗を 1 つ読み取ります。ファイルは読みません。ID の形式が正しくない場合は `bad_argument`、進捗が存在しない場合は `not_found`、1 MiB を超える場合は `budget_exceeded`、サーバーのデータに届かない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. 名前のない NBT 複合タグ。`id`、`parent`、`root` は文字列、`children` と `criteria` は文字列のリスト、`requirements` はそのようなリストのリストで、それぞれから達成基準を 1 つ満たせば十分です。`name` はチャットに表示されるテキストコンポーネントです。`display` は `title`、`description`、`icon`、`frame`（`task`、`goal`、`challenge`）、`background` と、バイトのフラグ `show_toast`、`announce_to_chat`、`hidden` を持つ複合タグです。`parent` はルートの場合と親が読み込まれていない場合、`root` は祖先が読み込まれていない場合、`display` は進捗が表示されない場合、`background` は背景がない場合に省かれます。今後のバージョンでフィールドが追加されることがあります。

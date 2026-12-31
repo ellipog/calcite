@@ -137,3 +137,59 @@ int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, 
 | `name` | `str` | 要查找的条目，例如 `black`。 |
 
 结果： `str`. 完整的 ID，例如 `minecraft:black`。
+
+## effect_info
+
+读取效果定义及指定强度下的属性修饰符。未知条目返回 `bad_handle`。增幅等级超出 0 到 255 的范围时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 内置或插件注册的 `mob_effect` 条目。 |
+| `amplifier` | `i32` | 从零开始的增幅等级，范围为 0 到 255。 |
+
+结果： `bytes`. NBT 复合标签，包含 `id` 和 `category`（字符串）、`color`（int）、`instant`（byte）以及 `modifiers` 列表。每个修饰符都是复合标签，包含 `id`、`attribute`、`operation`（字符串）和 `amount`（double）。没有修饰符时列表为空。效果还可能包含成对出现的 `particle`（字符串）和 `tinted`（byte），以及 `sound`（字符串）。后续版本可能会增加新键。
+
+## potion_effects
+
+按顺序读取基础药水的效果。未知条目返回 `bad_handle`。已注册的名称没有内置定义时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | `potion` 条目。 |
+| `scale` | `f32` | 持续时间倍率。设为 1 时保持原时长。负数、NaN 或无穷大将返回 `bad_argument`。设为 0 时，所有大于 0 的持续时间都会变为 1 刻。 |
+
+结果： `bytes`. 包含 `effects` 列表的 NBT 复合标签。水的效果列表为空。每个效果都有 `id`。`duration`（单位为刻，-1 表示永久）或 `amplifier` 缺失时为 0，`ambient` 缺失时为 false，`show_particles` 缺失时为 true，`show_icon` 缺失时与 `show_particles` 相同。`amplifier` 是一个字节，应按无符号数读取，范围为 0 到 255。后续版本可能会增加新键。
+
+## id_translation_key
+
+方块、物品或实体类型名称的翻译键，例如 `block.minecraft.stone`。墙上的火把、告示牌、头颅和旗帜与立着的那种方块使用相同的键。物品的键取自 `item_name` 的默认值。插件条目的键位于插件的命名空间中，可由资源包翻译。物品名称为直接写出的文本时返回 `not_found`。其他注册表返回 `unsupported`。句柄未指向任何条目时返回 `bad_handle`。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | 方块、物品或实体类型。 |
+
+结果： `str`. 翻译键。
