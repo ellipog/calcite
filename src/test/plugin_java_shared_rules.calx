@@ -1,0 +1,127 @@
+/// Converted plugins that note a game rule world by world, set it, and give each world its old value back (CAL-2839). On Paper each world has its own
+/// rules. Here all share them, so from the second world on the old value was the plugin's own, and the rule stayed off for good (round 196).
+module test.plugin_java_shared_rules
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const FIELDS: str = #"
+field Boolean first
+field Boolean second
+field Boolean third
+"#
+
+// `off` notes the rule in each world and sets it there before it looks at the next, `back` gives them back in that order and `turned` in the other.
+// `kept` gives back what `off` wrote in the plugin's own file. `alone` sets it in the nether only.
+const RULES: str = #"
+command NAMEoff
+  World over = Bukkit.getWorlds().get(0) as World
+  World nether = Bukkit.getWorlds().get(1) as World
+  World end = Bukkit.getWorlds().get(2) as World
+  first = over.getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS) as Boolean
+  over.setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(false))
+  second = nether.getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS) as Boolean
+  nether.setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(false))
+  third = end.getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS) as Boolean
+  end.setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(false))
+  getConfig().set("first", first)
+  getConfig().set("second", second)
+  getConfig().set("third", third)
+  saveConfig()
+  log "noted", first, second, third
+command NAMEback
+  (Bukkit.getWorlds().get(0) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, first)
+  (Bukkit.getWorlds().get(1) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, second)
+  (Bukkit.getWorlds().get(2) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, third)
+command NAMEturned
+  (Bukkit.getWorlds().get(2) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, third)
+  (Bukkit.getWorlds().get(1) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, second)
+  (Bukkit.getWorlds().get(0) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, first)
+command NAMEkept
+  (Bukkit.getWorlds().get(0) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(getConfig().getBoolean("first")))
+  (Bukkit.getWorlds().get(1) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(getConfig().getBoolean("second")))
+  (Bukkit.getWorlds().get(2) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(getConfig().getBoolean("third")))
+command NAMEalone
+  (Bukkit.getWorlds().get(1) as World).setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, Boolean.valueOf(false))
+command NAMEreads
+  log "reads", (Bukkit.getWorlds().get(0) as World).getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS), (Bukkit.getWorlds().get(1) as World).getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS), (Bukkit.getWorlds().get(2) as World).getGameRuleValue(GameRule.ANNOUNCE_ADVANCEMENTS)
+"#
+
+fn rules(name: str) -> String {
+    return "{FIELDS}\n{RULES.replace("NAME", name)}"
+}
+
+// `/line` has a plugin log `said`, and leaves the server's rule at `now`.
+fn plays(s: mut Server, line: str, said: List<str>, now: bool, when: str) {
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(2)
+    s.listen()
+    let got = s.log.map(|l| l[(l.find("] ") ?? 0) + 2..].copy())
+    s.want(got == said.map(|w| String(w)), "{when}, /{line}: {got}")
+    let rule = answer(mut s.rig, "gamerule show_advancement_messages")
+    s.want(rule.contains("{now}"), "{when}, after /{line}: {rule}, not {now}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, word) in [("One", "one"), ("Two", "two")] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, rules(word)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2, saves: true)
+    // A test server begins with it off.
+    s.rig.console("gamerule show_advancement_messages true")
+    s.rig.tick_n(1)
+    plays(mut s, "oneoff", ["noted true true true"], false, "one plugin")
+    plays(mut s, "onereads", ["reads false false false"], false, "one plugin")
+    plays(mut s, "oneback", [], true, "one plugin")
+    plays(mut s, "oneoff", ["noted true true true"], false, "the other way round")
+    plays(mut s, "oneturned", [], true, "the other way round")
+
+    // Two at once, each a plugin of its own: the second finds the first one's, and what's given back last counts.
+    plays(mut s, "oneoff", ["noted true true true"], false, "two plugins")
+    plays(mut s, "twooff", ["noted false false false"], false, "two plugins")
+    plays(mut s, "twoback", [], false, "two plugins")
+    plays(mut s, "oneback", [], true, "two plugins")
+
+    // Somebody else's change ends what's remembered.
+    plays(mut s, "oneoff", ["noted true true true"], false, "with a command")
+    plays(mut s, "gamerule show_advancement_messages true", [], true, "with a command")
+    plays(mut s, "onereads", ["reads true true true"], true, "with a command")
+    plays(mut s, "oneoff", ["noted true true true"], false, "after the command")
+    plays(mut s, "oneback", [], true, "after the command")
+
+    // One world alone, and never given back: it counts everywhere, and the plugin reads what it would on Paper.
+    plays(mut s, "onealone", [], false, "one world alone")
+    plays(mut s, "onereads", ["reads true false true"], false, "one world alone")
+    plays(mut s, "gamerule show_advancement_messages true", [], true, "one world alone")
+
+    // The server ends in between. What the plugin wrote down is given back then, though nobody remembers the rest.
+    plays(mut s, "oneoff", ["noted true true true"], false, "before a restart")
+    s.stop()
+    s.all_well()
+    var next = Server.start(dir.copy(), plugins: 2, saves: true)
+    // The world has kept the rule on a real server.
+    next.rig.console("gamerule show_advancement_messages false")
+    next.rig.tick_n(1)
+    plays(mut next, "onereads", ["reads false false false"], false, "after a restart")
+    plays(mut next, "onekept", [], true, "after a restart")
+    next.stop()
+    next.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
