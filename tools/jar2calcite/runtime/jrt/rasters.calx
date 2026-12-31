@@ -4,7 +4,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array}
 import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, AWT_RECTANGLE, BYTE_ARRAY, COLOR_SPACE, COMPONENT_COLOR_MODEL, DATA_BUFFER_BYTE, DATA_BUFFER_INT, DIRECT_COLOR_MODEL, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_COLOR_MODEL, INT_ARRAY, WRITABLE_RASTER}
 import jrt.data.{Data}
-import jrt.images.{ACROSS, BYTES_ABGR, BYTES_BGR, FIRST, GRAY, HEIGHT, INDEXED, INT_ARGB, INT_BGR, INT_RGB, MODEL, PIXELS, RASTER, TYPE, WIDTH, cannot, check_place, is_solid, new_image, put_back, taken}
+import jrt.images.{ACROSS, BYTES_ABGR, BYTES_BGR, FIRST, GRAY, HEIGHT, INDEXED, INT_ARGB, INT_BGR, INT_RGB, MODEL, PIXELS, PRE_ARGB, RASTER, TYPE, WIDTH, cannot, check_place, is_solid, new_image, put_back, taken, worked_out}
 import jrt.vm.{Vm}
 
 // The numbers behind a `BufferedImage`: its `Raster`, the `DataBuffer` that holds them, and the `ColorModel` that says
@@ -12,7 +12,7 @@ import jrt.vm.{Vm}
 
 /// How many numbers a pixel has: red, green and blue, then alpha, or the one of a gray or a palette's.
 fn bands(kind: i32) -> i32 {
-    return if is_solid(kind) { 3 } else if kind == INT_ARGB or kind == BYTES_ABGR { 4 } else { 1 }
+    return if is_solid(kind) { 3 } else if kind == INT_ARGB or kind == PRE_ARGB or kind == BYTES_ABGR { 4 } else { 1 }
 }
 
 // Where a band is in a color as `taken` gives it.
@@ -28,12 +28,13 @@ fn shift_of(kind: i32, band: i32) -> u32 {
 }
 
 fn is_known(kind: i32) -> bool {
-    return [INT_RGB, INT_ARGB, INT_BGR, BYTES_BGR, BYTES_ABGR, GRAY, INDEXED].contains(kind)
+    return [INT_RGB, INT_ARGB, PRE_ARGB, INT_BGR, BYTES_BGR, BYTES_ABGR, GRAY, INDEXED].contains(kind)
 }
 
+// A raster has the numbers as they are, so one doesn't know that colors have their alpha worked into them: only the model does.
 fn new_raster(vm: mut Vm, w: i32, h: i32, kind: i32, array: Ref) -> Ref {
     let made = vm.new_object(WRITABLE_RASTER)
-    new_image(mut vm, made, w, h, kind, array)
+    new_image(mut vm, made, w, h, if kind == PRE_ARGB { INT_ARGB } else { kind }, array)
     return made
 }
 
@@ -74,6 +75,15 @@ pub fn raster_copy(vm: mut Vm, image: Ref) -> Ref ! Thrown {
     return made
 }
 
+/// What of the picture is in the raster that's given, copied into that, or all of it in one of its own where there's none.
+//@ java/awt/image/BufferedImage.copyData(Ljava/awt/image/WritableRaster;)Ljava/awt/image/WritableRaster;
+pub fn copy_data(vm: mut Vm, image: Ref, to: Ref) -> Ref ! Thrown {
+    if to == NULL { return try raster_copy(mut vm, image) }
+    let from = try raster_of(mut vm, image)
+    try set_rect(mut vm, to, 0, 0, from)
+    return to
+}
+
 fn bytes_in(kind: i32) -> i32 {
     return match kind {
         BYTES_BGR => 3,
@@ -108,6 +118,13 @@ pub fn raster_like_whole(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let a2 = vm.peek_i(this, HEIGHT)
     let a3 = vm.peek_i(this, TYPE)
     return try fresh(mut vm, w, a2, a3)
+}
+
+/// An empty raster for pictures of this model.
+//@ java/awt/image/ColorModel.createCompatibleWritableRaster(II)Ljava/awt/image/WritableRaster;
+pub fn raster_for(vm: mut Vm, model: Ref, w: i32, h: i32) -> Ref ! Thrown {
+    let kind = try vm.get_i(model, 0)
+    return try fresh(mut vm, w, h, kind)
 }
 
 // The numbers an `int[]` holds.
@@ -428,9 +445,14 @@ pub fn set_rect(vm: mut Vm, this: Ref, x: i32, y: i32, from: Ref) ! Thrown {
 }
 
 //@ java/awt/image/WritableRaster.setRect(Ljava/awt/image/Raster;)V
-//@ java/awt/image/BufferedImage.setData(Ljava/awt/image/Raster;)V
 pub fn set_whole(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
     try set_rect(mut vm, this, 0, 0, from)
+}
+
+//@ java/awt/image/BufferedImage.setData(Ljava/awt/image/Raster;)V
+pub fn set_data(vm: mut Vm, image: Ref, from: Ref) ! Thrown {
+    let its = try raster_of(mut vm, image)
+    try set_rect(mut vm, its, 0, 0, from)
 }
 
 // `DataBuffer`. refs: its array.
@@ -540,7 +562,7 @@ const TRANSLUCENT: i32 = 3
 fn new_model(vm: mut Vm, kind: i32) -> Ref {
     let made = vm.new_object(if bytes_in(kind) == 0 { DIRECT_COLOR_MODEL } else { COMPONENT_COLOR_MODEL })
     vm.put_i(made, 0, kind)
-    vm.put_i(made, 1, if bytes_in(kind) == 0 { if kind == INT_ARGB { 32 } else { 24 } } else { bytes_in(kind) * 8 })
+    vm.put_i(made, 1, if bytes_in(kind) == 0 { if bands(kind) == 4 { 32 } else { 24 } } else { bytes_in(kind) * 8 })
     vm.put_i(made, CLEAR_ONE, -1)
     vm.put_i(made, HOW_CLEAR, if bands(kind) == 4 { TRANSLUCENT } else { OPAQUE })
     return made
@@ -570,10 +592,13 @@ pub fn model_has_alpha(vm: Vm, this: Ref) -> bool ! Thrown {
 }
 
 //@ java/awt/image/ColorModel.isAlphaPremultiplied()Z
+pub fn model_worked_in(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == PRE_ARGB
+}
+
 //@ java/awt/image/BufferedImage.isAlphaPremultiplied()Z
-pub fn never_worked_in(vm: Vm, this: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    return false
+pub fn image_worked_in(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, TYPE)) == PRE_ARGB
 }
 
 //@ java/awt/image/ColorModel.getTransparency()I
@@ -637,6 +662,7 @@ fn meant(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
         INT_RGB => pixel | i32.wrap(0xff000000u32),
         INT_BGR => raw(INT_BGR, pixel) | i32.wrap(0xff000000u32),
         INT_ARGB => pixel,
+        PRE_ARGB => worked_out(pixel),
         _ => fail cannot(mut vm, "java/awt/image/ColorModel.getRGB of a gray"),
     }
 }
@@ -865,7 +891,7 @@ pub fn image_over(vm: mut Vm, this: Ref, model: Ref, raster: Ref, _worked_in: bo
     let is_palette = vm.is_a(model, INDEX_COLOR_MODEL)
     let wanted = if is_palette { INDEXED } else { try vm.get_i(model, 0) }
     // A raster of one byte each is a gray's as well as a palette's.
-    let fits = wanted == its_kind or (bytes_in(wanted) == 1 and bytes_in(its_kind) == 1)
+    let fits = wanted == its_kind or (wanted == PRE_ARGB and its_kind == INT_ARGB) or (bytes_in(wanted) == 1 and bytes_in(its_kind) == 1)
     if not fits {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Raster of the type {its_kind} is incompatible with ColorModel of the type {wanted}")
     }
@@ -877,7 +903,7 @@ pub fn image_over(vm: mut Vm, this: Ref, model: Ref, raster: Ref, _worked_in: bo
     vm.put_i(this, FIRST, its_first)
     let its_across = vm.peek_i(raster, ACROSS)
     vm.put_i(this, ACROSS, its_across)
-    vm.put_i(raster, TYPE, wanted)
+    if wanted != PRE_ARGB { vm.put_i(raster, TYPE, wanted) }
     vm.put_r(this, RASTER, raster)
     if is_palette {
         vm.put_r(this, MODEL, model)
