@@ -25,7 +25,6 @@ import plugin.stats.{HandlerStat, PluginRow, handlers_since, slot_name}
 import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_age, thread_sched}
 import server.pool_use.{POOL_COUNT, PoolUse, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
 import server.profile_facts.{RunFacts, write_facts}
-import server.profile_summary.{summary_text}
 import json.gson.{JsonWriter}
 import std.env.{arch, os}
 import std.http.{Header, Version, post}
@@ -79,6 +78,8 @@ const SECOND_NS: u64 = 1000000000
 const HISTORY_CAP: usize = 18000
 const DETAIL_CAP: usize = 600
 const SPIKE_CAP: usize = 32
+// The most slow ticks a session keeps.
+const SESSION_SPIKES: usize = 128
 const MAX_TIMELINE: usize = 6000
 const MAX_UPLOAD_RESPONSE: usize = 65536
 const HIST_BUCKETS: usize = 256
@@ -860,7 +861,7 @@ pub fn plugins_since(end: List<PluginRow>, start: List<PluginRow>) -> List<Plugi
 }
 
 // How many buckets the times of a type's calls are counted in: four for each doubling, from 64 ns to
-// about a second.
+// about a second. The first has all the shorter ones too, and the last all the longer.
 const CALL_BUCKETS: usize = 96
 
 /// Aggregated timing for an entity type, block entity type, or datapack function.
@@ -869,16 +870,23 @@ pub struct EntryStat {
     pub max_ns: u64 = 0
     pub calls: u64 = 0
     // The calls by how long they took, `call_bucket`.
-    spread: [u32; 96] = [0u32; 96]
+    spread: [u64; 96] = [0u64; 96]
 }
 
 impl EntryStat {
     /// Counts a call that took `ns`.
     pub fn add(mut self, ns: u64) {
+        self.add_run(ns, 1)
+    }
+
+    // Counts `calls` made one after the other and timed as one, `ns` in all. Each counts as the mean,
+    // so a slow one among them doesn't show in the p95 or the longest.
+    fn add_run(mut self, ns: u64, calls: u64) {
+        let each = ns / calls.max(1)
         self.total_ns += ns
-        self.max_ns = self.max_ns.max(ns)
-        self.calls += 1
-        self.spread[call_bucket(ns)] += 1
+        self.max_ns = self.max_ns.max(each)
+        self.calls += calls
+        self.spread[call_bucket(each)] += calls
     }
 
     fn merge(mut self, other: EntryStat) {
@@ -893,12 +901,13 @@ impl EntryStat {
         return if self.calls > 0 { self.total_ns / self.calls } else { 0 }
     }
 
-    /// What 95 of 100 of its calls took at most, to within an eighth, 0 without any (CAL-4082).
+    /// What 95 of 100 of its calls took at most, 0 without any (CAL-4082). It's to within an eighth
+    /// from 80 ns to 900 ms. Under that it's 72 ns or the longest call, over it the longest.
     pub fn p95_ns(self) -> u64 {
         let want = (self.calls * 95 + 99) / 100
         var seen: u64 = 0
         for i in 0..CALL_BUCKETS - 1 {
-            seen += u64(self.spread[i])
+            seen += self.spread[i]
             if seen >= want { return call_bucket_ns(i).min(self.max_ns) }
         }
         return self.max_ns
@@ -996,8 +1005,6 @@ pub struct ProfileOptions {
 /// Summary returned when a deep profiling session finishes.
 pub struct ProfileResult {
     pub json: String
-    /// What the JSON says but for its ticks, in plain text (CAL-4082).
-    pub summary: String = String()
     pub vanilla_dump: String
     pub duration_ms: f64
     pub tick_rate: f64
@@ -1569,13 +1576,13 @@ fn add_plugins(s: mut ActiveSession, inside: u64, outside: u64) {
     s.plugin_ns += inside - early
 }
 
-fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64) {
+fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64, calls: u64) {
     if let cur = mut m.find(key) {
-        cur.add(ns)
+        cur.add_run(ns, calls)
         return
     }
     var fresh = EntryStat()
-    fresh.add(ns)
+    fresh.add_run(ns, calls)
     m.insert(key, fresh)
 }
 
@@ -2004,16 +2011,21 @@ impl Profiler {
 
     /// Records one entity or block-entity tick (`is_be`: false=entity, true=block entity).
     pub fn record_actor(mut self, is_be: bool, dim_idx: usize, kind_id: i32, cx: i32, cz: i32, ns: u64) {
+        self.record_actors(is_be, dim_idx, kind_id, cx, cz, ns, 1)
+    }
+
+    /// `record_actor` for `count` of one kind that ticked one after the other and were timed as one.
+    pub fn record_actors(mut self, is_be: bool, dim_idx: usize, kind_id: i32, cx: i32, cz: i32, ns: u64, count: usize) {
         if not self.active {
             return
         }
         if let s = mut self.session {
             let key = pack_pair(dim_idx, kind_id)
             if is_be {
-                add_entry_i64(mut s.block_entities, key, ns)
+                add_entry_i64(mut s.block_entities, key, ns, u64(count))
                 add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 1, ns)
             } else {
-                add_entry_i64(mut s.entities, key, ns)
+                add_entry_i64(mut s.entities, key, ns, u64(count))
                 add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 0, ns)
             }
         }
@@ -2135,7 +2147,15 @@ impl Profiler {
             }
             if is_spike {
                 s.total_spikes += 1
-                if s.spikes.len() < 128 {
+                // The slowest are kept, in the order they came.
+                if s.spikes.len() == SESSION_SPIKES {
+                    var least = 0usize
+                    for i in 1..s.spikes.len() {
+                        if s.spikes[i].total_ns < s.spikes[least].total_ns { least = i }
+                    }
+                    if s.spikes[least].total_ns < total_ns { _ = s.spikes.remove(least) }
+                }
+                if s.spikes.len() < SESSION_SPIKES {
                     s.spikes.push(with_xray(with_plugins(SpikeEntry {
                         tick: self.cur.tick_num,
                         at_ms: self.cur.at_ms,
@@ -2342,7 +2362,6 @@ impl Profiler {
         let share = override_share ?? s.options.share
         let local_only = override_local ?? s.options.local_only
         return some(ProfileResult {
-            summary: summary_text(json),
             json: json,
             vanilla_dump: vanilla_dump,
             duration_ms: duration_ms,

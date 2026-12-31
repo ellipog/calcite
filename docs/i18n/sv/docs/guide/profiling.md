@@ -124,7 +124,7 @@ Calcites deterministiska uppspelningsläge kan köras under den inbyggda profile
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på **Jämför med fil** med `after.calcite-profile.json` för att granska exakta skillnader per fas och per entitet med identiska indata.
+Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på **Jämför med fil** med `after.calcite-profile.json` för att granska exakta skillnader per fas och per entitet med identiska indata. Innehållet i ren text ligger bredvid, i `before.calcite-profile.txt` och `after.calcite-profile.txt`.
 
 ## Varningar om överbelastning {#overload-warnings}
 

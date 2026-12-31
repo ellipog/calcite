@@ -1,15 +1,25 @@
 /// A profile in plain text (CAL-4082), for an agent or a person who reads a file rather than the viewer.
 /// It's made from the profile's JSON alone, in English, with the unit beside each number, and says what
-/// was measured, not what to do about it. What an older profile doesn't have is left out.
+/// was measured, not what to do about it. The parts an older profile doesn't have are left out.
 module server.profile_summary
 
 import java.text.{format_fixed}
+import std.fs.{write as write_bytes}
 import std.json.{Json, parse}
 
 // The most rows of each kind it has, and the most of a slow tick's parts.
 const ROWS: usize = 15
 const SLOW_TICKS: usize = 10
 const PARTS: usize = 4
+
+/// Writes the summary of the profile `json`, saved as `path`, beside it: the same name with `.txt` for
+/// `.json`. The profile is saved without one where that fails.
+pub fn save_summary(path: String, json: String) {
+    match write_bytes("{path.trim_suffix(".json")}.txt", summary_text(json).to_bytes()) {
+        ok => {},
+        err(_) => {},
+    }
+}
 
 /// The summary of the profile `json`, or empty where that isn't one.
 pub fn summary_text(json: String) -> String {
@@ -27,7 +37,8 @@ pub fn summary_text(json: String) -> String {
     types_part(mut out, p, "entities", "Entities by type", ticks, work)
     types_part(mut out, p, "block_entities", "Block entities by type", ticks, work)
     functions_part(mut out, p, ticks, work)
-    plugins_part(mut out, p)
+    plugins_part(mut out, p, ticks, work)
+    xray_part(mut out, p, ticks, work)
     chunks_part(mut out, p, ticks, work)
     slow_part(mut out, p)
     threads_part(mut out, p)
@@ -86,7 +97,7 @@ fn per_tick(ns: f64, ticks: f64, work: f64) -> String {
 }
 
 fn title(out: mut String, name: str) {
-    out.push_str("\n== {name} ==\n\n")
+    out.push_str("\n## {name}\n\n")
 }
 
 // What's left of `all` rows past the first `shown`.
@@ -95,6 +106,7 @@ fn more(out: mut String, all: usize, shown: usize) {
 }
 
 fn server_part(out: mut String, p: Json) {
+    if not has(p, "server") { return }
     title(mut out, "Server")
     let tag = text(p, "/server/calcite_tag")
     out.push_str("Calcite {text(p, "/server/calcite_commit")}{if tag.is_empty() { String() } else { " ({tag})" }}, Minecraft {text(p, "/server/mc_version")}\n")
@@ -110,12 +122,17 @@ fn server_part(out: mut String, p: Json) {
     out.push_str("Machine: {text(p, "/server/os")} {text(p, "/server/arch")}, {whole(num(p, "/server/cpus"))} processors{limits}{if model.is_empty() { String() } else { ", {model}" }}{boxed}\n")
     let limit = num(p, "/server/memory_limit_bytes")
     out.push_str("Memory at the end: {mb(num(p, "/server/rss_bytes"))}{if limit > 0.0 { " of {mb(limit)}" } else { String() }}\n")
-    out.push_str("Processor use at the end: {format_fixed(num(p, "/server/cpu_pct"), 1)}% of all processors\n")
+    // Only Linux says what the recording's own ticks used.
+    let used = num(p, "/cpu/process_ns")
+    if used > 0.0 {
+        out.push_str("Processors in use while recording: {format_fixed(used / (num(p, "/duration_ms") * 1000000.0).max(1.0), 2)} on average\n")
+    }
     out.push_str("Players: {whole(num(p, "/server/players"))} of {whole(num(p, "/server/max_players"))}. View distance {whole(num(p, "/server/view_distance"))}, simulation distance {whole(num(p, "/server/sim_distance"))}\n")
     out.push_str("Up for {whole(num(p, "/server/uptime_ms") / 1000.0)} s when it ended\n")
 }
 
 fn ticks_part(out: mut String, p: Json) {
+    if not has(p, "summary") { return }
     title(mut out, "Ticks")
     let rate = num(p, "/server/tick_rate").max(0.1)
     out.push_str("Recorded: {whole(num(p, "/tick_count"))} ticks from #{whole(num(p, "/first_tick"))} in {format_fixed(num(p, "/duration_ms") / 1000.0, 1)} s\n")
@@ -154,10 +171,14 @@ fn call_times(r: Json) -> String {
     return "mean {us(num(r, "/total_ns") / calls.max(1.0))}{p95}, longest {ms(num(r, "/max_ns"))}"
 }
 
+// What an entity's time also has, before the rows of a part that has entities.
+const ON_THREADS: str = "Entities that other threads ticked are added up here too, so these can come to more than the phase took.\n"
+
 fn types_part(out: mut String, p: Json, key: str, name: str, ticks: f64, work: f64) {
     let all = ranked(rows(p, key), "/total_ns")
     if all.is_empty() { return }
     title(mut out, name)
+    if key == "entities" { out.push_str("{ON_THREADS}Dropped items and falling blocks that tick in a row are timed as one, so for those a slow one doesn't show in the p95 or the longest.\n\n") }
     for r in all[..all.len().min(ROWS)] {
         out.push_str("- {text(r, "/type")} in {text(r, "/dim")}: {per_tick(num(r, "/total_ns"), ticks, work)}, {whole(num(r, "/count"))} at the end. One: {call_times(r)}\n")
     }
@@ -174,13 +195,17 @@ fn functions_part(out: mut String, p: Json, ticks: f64, work: f64) {
     more(mut out, all.len(), ROWS)
 }
 
-fn plugins_part(out: mut String, p: Json) {
-    let all = ranked(rows(p, "plugins"), "/self_ns")
+fn plugins_part(out: mut String, p: Json, ticks: f64, work: f64) {
+    var all = rows(p, "plugins")
+    all.retain(|r| num(r, "/self_ns") + num(r, "/worker_ns") > 0.0)
     if all.is_empty() { return }
+    all.sort_by(|a, b| (num(b, "/self_ns") + num(b, "/worker_ns")).total_cmp(num(a, "/self_ns") + num(a, "/worker_ns")))
     title(mut out, "Plugins")
-    out.push_str("In the ticks: {format_fixed(num(p, "/summary/plugin_share"), 1)}% of the work, which the phases have too\n")
+    out.push_str("In the ticks: {per_tick(num(p, "/summary/plugin_ns"), ticks, work)}, which the phases have too. Between them: {ms(num(p, "/summary/plugin_between_ns") / ticks)} a tick. A plugin's row has both.\n\n")
     for r in all[..all.len().min(ROWS)] {
-        out.push_str("- {text(r, "/id")} {text(r, "/version")}: {format_fixed(num(r, "/ms_per_tick"), 3)} ms a tick, {whole(num(r, "/calls"))} calls, longest {ms(num(r, "/max_ns"))}, over budget {whole(num(r, "/budget_hits"))}, faults {whole(num(r, "/faults"))}\n")
+        let worker = num(r, "/worker_ns")
+        let away = if worker > 0.0 { ". On worker threads: {ms(worker)} in {whole(num(r, "/worker_calls"))} calls, over budget {whole(num(r, "/worker_budget_hits"))}, faults {whole(num(r, "/worker_faults"))}" } else { String() }
+        out.push_str("- {text(r, "/id")} {text(r, "/version")}: {format_fixed(num(r, "/self_ns") / 1000000.0 / ticks, 3)} ms a tick, {whole(num(r, "/calls"))} calls, longest {ms(num(r, "/max_ns"))}, over budget {whole(num(r, "/budget_hits"))}, faults {whole(num(r, "/faults"))}{away}\n")
         let handlers = ranked(rows(r, "handlers"), "/self_ns")
         for h in handlers[..handlers.len().min(3)] {
             out.push_str("  - {text(h, "/handler")}: {ms(num(h, "/self_ns"))} in {whole(num(h, "/calls"))} calls, longest {ms(num(h, "/max_ns"))}\n")
@@ -189,10 +214,18 @@ fn plugins_part(out: mut String, p: Json) {
     more(mut out, all.len(), ROWS)
 }
 
+fn xray_part(out: mut String, p: Json, ticks: f64, work: f64) {
+    if num(p, "/hide_ores/tick_ns") + num(p, "/hide_ores/ray_threads_ns") + num(p, "/hide_ores/chunk_writers_ns") <= 0.0 { return }
+    title(mut out, "Anti-xray")
+    out.push_str("In the ticks: {per_tick(num(p, "/hide_ores/tick_ns"), ticks, work)}, longest {ms(num(p, "/hide_ores/tick_max_ns"))}\n")
+    out.push_str("On other threads: line of sight {ms(num(p, "/hide_ores/ray_threads_ns") / ticks)} a tick, chunks being sent {ms(num(p, "/hide_ores/chunk_writers_ns") / ticks)} a tick\n")
+}
+
 fn chunks_part(out: mut String, p: Json, ticks: f64, work: f64) {
     let all = ranked(rows(p, "chunks"), "/total_ns")
     if all.is_empty() { return }
     title(mut out, "Busiest chunks")
+    out.push_str("{ON_THREADS}\n")
     for r in all[..all.len().min(5)] {
         out.push_str("- chunk {whole(num(r, "/x"))}, {whole(num(r, "/z"))} in {text(r, "/dim")}: {per_tick(num(r, "/total_ns"), ticks, work)}, {whole(num(r, "/entities"))} entities, {whole(num(r, "/block_entities"))} block entities\n")
     }
@@ -268,6 +301,14 @@ fn world_part(out: mut String, p: Json) {
 }
 
 fn settings_part(out: mut String, p: Json) {
+    var packs = List<String>()
+    for id in rows(p.pointer(String("/server")) ?? Json.Null, "packs") { packs.push(id.as_str() ?? String()) }
+    let others = num(p, "/server/other_packs")
+    if others > 0.0 { packs.push("{whole(others)} that aren't named here") }
+    if not packs.is_empty() {
+        title(mut out, "Data packs")
+        out.push_str("{packs.join(", ")}\n")
+    }
     for (key, name) in [("settings", "Settings"), ("game_rules", "Game rules")] {
         let Json.Object(facts) = p.pointer("/server/{key}") ?? Json.Null else continue
         if facts.is_empty() { continue }

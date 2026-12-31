@@ -39,7 +39,7 @@ El informe también incluye lo que hicieron los demás hilos del servidor. De ca
 
 Al detenerla:
 
-- El informe completo se guarda en local, en `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Al lado hay un archivo con el mismo nombre que termina en `.txt` y dice en texto plano qué se llevó el tiempo, para un agente de IA o para quien prefiera leer a abrir el visor.
+- El informe completo se guarda en local, en `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Al lado hay un archivo con el mismo nombre que termina en `.txt` y dice en texto plano en qué se fue el tiempo, para un agente de IA o para quien prefiera leer a abrir el visor.
 - Salvo que uses `--local` o `profile-upload=false` en `calcite.properties`, Calcite sube una copia comprimida con gzip en segundo plano (sin bloquear nunca un tick) a `profile-url` (`https://calcitemc.com` por defecto) y muestra un enlace en el que se puede hacer clic.
 - Por defecto, los perfiles subidos son **efímeros**: cualquiera que tenga la URL aleatoria puede leer el enlace mientras está abierto (hasta 2 horas), y la primera pestaña del navegador que lo abre es la dueña de la sesión y elimina el perfil 15 segundos después de cerrarse. Un enlace que nadie abre se elimina a los 15 minutos. Haz clic en **Compartir 24 horas** en el visor (o ejecuta `/profile stop --share`) para crear un enlace que cualquiera puede leer y que dura 24 horas.
 - Los perfiles nunca incluyen nombres de jugadores, UUID ni direcciones IP. Sí incluyen las coordenadas de los chunks con más actividad, los ID de dimensiones y de funciones de datapacks, los datos de sistema operativo, CPU y RAM, y el commit del servidor.
@@ -124,7 +124,7 @@ El modo de reproducción determinista de Calcite puede ejecutarse con el profile
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Arrastra `before.calcite-profile.json` a `calcitemc.com/profile` y haz clic en **Comparar con un archivo** con `after.calcite-profile.json` para ver las diferencias exactas por fase y por entidad con las mismas entradas.
+Arrastra `before.calcite-profile.json` a `calcitemc.com/profile` y haz clic en **Comparar con un archivo** con `after.calcite-profile.json` para ver las diferencias exactas por fase y por entidad con las mismas entradas. El contenido en texto plano queda al lado, en `before.calcite-profile.txt` y `after.calcite-profile.txt`.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

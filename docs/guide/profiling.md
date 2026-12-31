@@ -124,7 +124,7 @@ Calcite's deterministic replay mode can run under the built-in profiler:
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Drop `before.calcite-profile.json` onto `calcitemc.com/profile` and click **Compare file** with `after.calcite-profile.json` to inspect exact per-phase and per-entity deltas on identical inputs.
+Drop `before.calcite-profile.json` onto `calcitemc.com/profile` and click **Compare file** with `after.calcite-profile.json` to inspect exact per-phase and per-entity deltas on identical inputs. What each of them says in plain text is beside it, in `before.calcite-profile.txt` and `after.calcite-profile.txt`.
 
 ## Overload warnings
 

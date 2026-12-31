@@ -124,7 +124,7 @@ Calcite 的确定性回放模式可以配合内置性能分析器运行：
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-将 `before.calcite-profile.json` 拖到 `calcitemc.com/profile`，再点击 **与文件对比** 选择 `after.calcite-profile.json`，即可查看相同输入下各阶段和各类实体的精确差异。
+将 `before.calcite-profile.json` 拖到 `calcitemc.com/profile`，再点击 **与文件对比** 选择 `after.calcite-profile.json`，即可查看相同输入下各阶段和各类实体的精确差异。两者的纯文本说明分别保存在同一文件夹的 `before.calcite-profile.txt` 和 `after.calcite-profile.txt` 中。
 
 ## 过载警告说明 {#overload-warnings}
 

@@ -39,7 +39,7 @@ Calcite には、内蔵プロファイラー、常時動作するラグスパイ
 
 停止すると次のようになります。
 
-- レポート全体が `debug/profiling/calcite-<timestamp>.calcite-profile.json` としてローカルに保存されます。同じ名前で末尾が `.txt` のファイルも隣に作られ、何に時間がかかったかがテキストで書かれています。AI エージェントや、ビューアーを開かずに読みたい人向けです。
+- レポート全体が `debug/profiling/calcite-<timestamp>.calcite-profile.json` としてローカルに保存されます。同じフォルダーに、同じ名前で末尾が `.txt` のファイルも作られ、何に時間がかかったかがテキストで書かれています。AI エージェントや、ビューアーを開かずに読みたい人向けです。
 - `--local` を付けるか `calcite.properties` で `profile-upload=false` を設定していない限り、gzip で圧縮したコピーをバックグラウンドで（ティックを止めずに）`profile-url`（既定値 `https://calcitemc.com`）へアップロードし、クリックできるリンクを表示します。
 - 既定では、アップロードしたプロファイルは**一時的**なものです。ランダムな URL を知っている人なら誰でも、リンクが開いている間（最長 2 時間）は読めます。最初に開いたブラウザーのタブがセッションの所有者になり、そのタブを閉じると 15 秒後に削除されます。誰も開かなかったリンクは 15 分後に削除されます。誰でも読める 24 時間有効なリンクを作るには、ビューアーで **24時間共有** をクリックするか、`/profile stop --share` を実行します。
 - プロファイルにプレイヤー名、UUID、IP アドレスが含まれることはありません。負荷の高いチャンクの座標、ディメンション ID、データパックのファンクション ID、OS・CPU・RAM の情報、サーバーのコミットは含まれます。
@@ -124,7 +124,7 @@ Calcite の決定的なリプレイモードは、内蔵プロファイラーで
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-`before.calcite-profile.json` を `calcitemc.com/profile` にドロップし、**ファイルと比較** をクリックして `after.calcite-profile.json` を選ぶと、同じ入力でのフェーズごと、エンティティごとの正確な差を確認できます。
+`before.calcite-profile.json` を `calcitemc.com/profile` にドロップし、**ファイルと比較** をクリックして `after.calcite-profile.json` を選ぶと、同じ入力でのフェーズごと、エンティティごとの正確な差を確認できます。それぞれの内容をテキストで書いたものが、同じフォルダーの `before.calcite-profile.txt` と `after.calcite-profile.txt` にあります。
 
 ## 過負荷警告の見方 {#overload-warnings}
 
