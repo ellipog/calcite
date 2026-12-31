@@ -15,7 +15,7 @@ import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.isolation.{FaultKind, MAX_CONNECTION_HEAPS, REFUSAL_WINDOW, connection_heap_count}
+import plugin.isolation.{FaultKind, REFUSAL_WINDOW, connection_heap_count, connection_heaps_for}
 import plugin.abi_v1.{
     STATUS_NOT_FOUND,
     AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CAP_EVENTS, CAP_NET_HTTP,
@@ -30,7 +30,7 @@ import plugin.abi_v1.{
 }
 import plugin.block_views.{BlockView}
 import plugin.bundle.{native_ext}
-import plugin.host.{Bindings, ConnSnapshot, HostBox, NetCall, collect_effects, parse_login_profile}
+import plugin.host.{Bindings, ConnSnapshot, HostBox, LATE_USES_MINOR, NetCall, collect_effects, parse_login_profile}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.net_hooks.{
     ConnHooks, FrameOp, FrameResult, NetActions, NetHooks, NetPlugins, body, connection_handle,
@@ -2268,6 +2268,13 @@ fn exercise_native_translator(dir: String) {
         World.defaults(),
     )
     server.install_plugins(host)
+    // A plugin that's loaded has the heaps `max-players` gives it, and is told as that changes (D3048).
+    if let d = mut server.driver.value {
+        yes(d.host.plugins[0].guard.connection_heap_limit == 276, "a server for 20 players has heaps for 276 connections")
+        d.host.know_max_players(300)
+        yes(d.host.plugins[0].guard.connection_heap_limit == 556, "the plugin isn't told that the server is for 300 players now")
+        d.host.know_max_players(20)
+    }
     let port = server.listen("127.0.0.1", 0)!
 
     // 7a. Status ping with protocol 778 -> plugin reads config.toml in net scope & overrides status protocol to 778!
@@ -2697,7 +2704,7 @@ fn exercise_native_translator(dir: String) {
     rig.close(c_cap1)
     rig.settle()
     rig.tick(50)
-    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.connection_heap_limit = MAX_CONNECTION_HEAPS }
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.connection_heap_limit = connection_heaps_for(20) }
     yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing c_cap1")
     yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing c_cap1")
     _ = plugin_logs(mut rig)
@@ -2708,6 +2715,27 @@ fn exercise_native_translator(dir: String) {
         counted.extend(plugin_logs(mut rig))
     }
     yes(counted == [String("closed 4 more connections that got no connection heap")], "the connections counted: {counted}")
+    _ = rig.server.take_logs()
+
+    // 7h5. As many translated clients as the port lets in have a heap at once, each its own, and every
+    //      one is given back (D3048): 276 on a server for 20 players.
+    yes(rig.server.driver.value!.host.plugins[0].guard.connection_heap_limit == 276, "a server for 20 players has heaps for 276 connections")
+    let first = rig.clients.len()
+    for i in 0..270usize {
+        // No more than `NET_EVENTS_PER_TICK` handshakes start in a tick.
+        if i % 10 == 0 { rig.tick(50) }
+        let c = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c)
+        rig.send(packet_bytes(0x56, [u8.wrap(i)]), c)
+        yes(not rig.clients[c].closed and rig.took(c, 0x79), "client {i} has a heap")
+    }
+    yes(connection_heap_count() == 270, "270 clients have {connection_heap_count()} heaps")
+    for i in 0..270usize { rig.close(first + i) }
+    rig.settle()
+    rig.tick(50)
+    yes(connection_heap_count() == 0, "{connection_heap_count()} heaps are left of 270 clients")
+    rig.clients = []
+    _ = plugin_logs(mut rig)
     _ = rig.server.take_logs()
 
     // 7i. Native SDK 1.7 FRAME_DIRECTION_ACCEPTED: player_login refusal suppresses accepted,
@@ -2826,6 +2854,13 @@ fn exercise_native_translator(dir: String) {
     yes(rig.server.server_steers_for_test(notch) == some(true), "the server moves what a translated client's player steers, as the plugin said in the login's frame")
     yes(rig.server.clicks_by_item_for_test(notch) == some(true), "a translated client's clicks are compared by item, as the plugin said there too")
     yes(rig.server.use_once_for_test(notch) == some(true), "a translated client's click uses one thing, as the plugin said there too")
+    // The rest of a click may come late only where the plugin was built for API 1.179 or newer,
+    // whatever `api_version` in its `plugin.toml` says, 1.16 here.
+    check("{rig.server.late_uses_told_for_test()}", "{(1, 1)}", "translated clients, and those of them whose click may end late")
+    for (minor, late) in [(LATE_USES_MINOR - 1, 0), (LATE_USES_MINOR, 1)] {
+        if let d = mut rig.server.driver.value { d.host.plugins[0].set_built_minor_for_test(minor) }
+        check("{rig.server.late_uses_told_for_test()}", "{(1, late)}", "the same with a plugin built for API 1.{minor}")
+    }
 
     // The plugin has what its client has sent once more, once.
     let inventory = ClientboundContainerSetContent.id(State.Play)

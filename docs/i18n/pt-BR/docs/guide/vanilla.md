@@ -107,6 +107,7 @@ Estas diferenças podem mudar algo no próprio jogo:
 | Quando muita TNT explode de uma vez, [ela pode ser dividida em vários ticks](../../../../../rig/differences/tnt-max-tick-time.md) | Desligado | `tnt-max-tick-time=0`, o padrão |
 | Em pilhas de carrinhos e barcos, [cada um pode empurrar menos dos outros](../../../../../rig/differences/vehicle-crowd-limit.md) | Desligado | `vehicle-crowd-limit=0`, o padrão |
 | Quando muitos blocos caem de uma vez, [eles podem esperar a vez](../../../../../rig/differences/falling-block-limit.md) | Desligado | `falling-block-limit=0`, o padrão |
+| Jogadores na 1.19.2 e anteriores que um plugin deixa entrar [podem usar o chat sem assinar](../../../../../rig/differences/unsigned-chat-for-older-versions.md) mesmo com o chat seguro exigido | Desligado | `unsigned-chat-for-older-versions=false`, o padrão |
 
 As opções ficam em `calcite.properties`. Reinicie o servidor depois de mudá-las. Onde árvores, minérios ou estruturas de chunks vizinhos se sobrepõem, os blocos [também podem variar](../../../../../rig/differences/chunk-generation-pipeline.md), como entre dois servidores vanilla com a mesma seed.
 

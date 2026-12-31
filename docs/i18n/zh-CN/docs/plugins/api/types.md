@@ -442,7 +442,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
 | `own_login` | 1 | 由插件接管登录阶段的线协议交互，替代 Calcite 的 26.4.1 X25519 登录流程。Calcite 将所有登录入站帧转发到 `frame` 调用，并等待 `connection_login_complete` 或 `connection_disconnect`。 |
-| `connection_heap` | 2 | 仅限原生 Calx SDK。`calcite.abi.connection_frame` 在每个连接的独立堆中保存状态（整个服务器最多同时保留 256 个连接堆），使用插件的堆大小上限。连接关闭、调用失败或插件卸载时释放。其他运行时返回 unsupported。 |
+| `connection_heap` | 2 | 仅限原生 Calx SDK。`calcite.abi.connection_frame` 在每个连接的独立堆中保存状态（整个服务器最多同时保留 `max-players` + 256 个连接堆，且不超过 768 个），使用插件的堆大小上限。连接关闭、调用失败或插件卸载时释放。其他运行时返回 unsupported。 |
 | `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 | `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
 | `resume` | 16 | 热重启后，插件可以在 play 状态下重新接管连接，玩家因此保持在线。新进程会把客户端的握手再次交给插件。使用此选项认领连接的插件会先收到 `play` 状态下发往客户端、用于清除 Boss 栏和玩家列表的帧，然后是 `start_configuration`，随后像新玩家一样收到配置阶段和 `login`。`connection_state_read` 会返回 ID 相同的插件在旧进程中最后保存的内容。没有此选项时，玩家需要重新加入。 |

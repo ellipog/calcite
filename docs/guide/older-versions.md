@@ -29,13 +29,13 @@ Players join on the address they always use. There's no proxy or extra port.
 
 ### Chat for 1.19.2 and older
 
-With `online-mode=true`, players on 1.19.2 and older can join and play, but not chat, because their game can't sign messages the way 26.4 asks for. To let them, set this in `server.properties` and restart:
+With `online-mode=true`, players on 1.19.2 and older can join and play, but not chat, because their game can't sign messages the way 26.4 asks for. To let them, set this in `calcite.properties` and restart:
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-Accounts are still checked with Mojang. The older players' messages are unsigned, so they can't be reported to Mojang.
+Everyone else still signs their messages. Those of the older players are unsigned, so they can't be reported to Mojang or hidden in the game's Social Interactions screen. Anyone can join with an older version, so with this on, signing is a player's choice. [Unsigned chat](configuration.md#unsigned-chat) says more.
 
 ### What players on older versions see
 

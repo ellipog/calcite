@@ -107,6 +107,7 @@ Calcite 的目标是玩起来与原版完全一样。有意保留的差异都列
 | 大量 TNT 同时爆炸时，[可以分散到多个刻中处理](../../../../../rig/differences/tnt-max-tick-time.md) | 关闭 | 默认值 `tnt-max-tick-time=0` |
 | 矿车和船成堆时，[可以减少相互推挤的数量](../../../../../rig/differences/vehicle-crowd-limit.md) | 关闭 | 默认值 `vehicle-crowd-limit=0` |
 | 大量方块同时下落时，[可以依次等待](../../../../../rig/differences/falling-block-limit.md) | 关闭 | 默认值 `falling-block-limit=0` |
+| 强制安全聊天时，通过插件加入的 1.19.2 及更早版本玩家[可以不签名就聊天](../../../../../rig/differences/unsigned-chat-for-older-versions.md) | 关闭 | 默认值 `unsigned-chat-for-older-versions=false` |
 
 这些设置位于 `calcite.properties`，修改后请重启服务器。相邻区块的树木、矿石或结构重叠时，方块[也可能不同](../../../../../rig/differences/chunk-generation-pipeline.md)，种子相同的两个原版服务器之间也会有类似差异。
 

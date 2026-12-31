@@ -19,7 +19,7 @@ import protocol.common.{ChatVisibility, ClientboundUpdateTags, ClientInformation
 import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
-import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundGameEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSound, PlayIn, ServerboundConfigurationAcknowledged}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -39,6 +39,7 @@ import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.hash.{hmac_sha256}
 import std.net.{Conn, Net}
 import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
@@ -351,10 +352,12 @@ pub fn open_server_with_plugins(v: Vanilla, net: Net, host: own PluginHost, fold
     return open_server_in(v, Link.live(net), folder, true, true, none, none, -1, false, none, some(host))
 }
 
-/// A new server in online mode, which has the services' keys and so enforces secure chat (CAL-3710).
-pub fn open_secure_server(v: Vanilla, net: Net, folder: String) -> Network {
+/// A new server in online mode, which has the services' keys and so enforces secure chat (CAL-3710),
+/// behind Velocity with the forwarding secret `velocity`, where given. Its folder is kept where not
+/// `wipe`.
+pub fn open_secure_server(v: Vanilla, net: Net, folder: String, velocity: String? = none, wipe: bool = true) -> Network {
     let services = Services.with_keys(KeySet { profile_property: [], player_certificate: [[1, 2, 3]] })
-    return open_server_as(v, Link.live(net), folder, true, true, none, none, -1, false, none, none, 0, some(services))
+    return open_server_as(v, Link.live(net), folder, wipe, true, none, velocity, -1, false, none, none, 0, some(services))
 }
 
 /// `open_server_with`, with the chunks, entities and points of interest of the dimension `d`, the
@@ -428,6 +431,8 @@ pub struct Client {
     pub got: usize = 0
     pub finished: bool = false
     pub login_finishes: usize = 0
+    // The transaction ID of the last question it was asked in the login.
+    pub query: i32? = none
     // Opt in to keeping every packet before play, by name, with what it holds.
     pub early_bytes: List<(String, List<u8>)>? = none
     pub configuration_packets: List<String>? = none
@@ -580,6 +585,8 @@ impl Peer for Client {
                         self.finished = true
                     } else if self.state == State.Login and before[id] == "setup_compression" {
                         self.compression = r.varint()!
+                    } else if self.state == State.Login and before[id] == "custom_query" {
+                        self.query = some(r.varint()!)
                     }
                 }
                 continue
@@ -708,6 +715,10 @@ pub struct Rig {
     pub loud: bool
     // What the clients were shown of `DEEP`, by name.
     pub events: List<String> = List<String>()
+    /// The protocol the next client says it speaks.
+    pub protocol: i32 = 779
+    /// The forwarding secret of the Velocity proxy the next client comes through, where it does.
+    pub velocity: String? = none
 }
 
 impl Rig {
@@ -875,11 +886,35 @@ impl Rig {
         let at = self.clients.len() - 1
         let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
         self.clients[at].server_conn = some(peer)
-        let intention = ClientIntention { protocol_version: 779, host_name: String(host), port: 25565, intention: ClientIntent.Login }
+        let intention = ClientIntention { protocol_version: self.protocol, host_name: String(host), port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+        if let secret = self.velocity.copy() { self.forward(at, secret) }
         return at
+    }
+
+    // Answers the server's question as Velocity does, with the client's offline profile signed with
+    // `secret`.
+    fn forward(mut self, at: usize, secret: String) {
+        let start = unsafe { Instant.now() }
+        while self.clients[at].query == none {
+            assert(not self.clients[at].closed and unsafe { Instant.now() }.secs_since(start) < 30.0, "{self.clients[at].name} wasn't asked for Velocity's data")
+            self.tick()
+        }
+        let name = self.clients[at].name.copy()
+        var w = Writer.new()
+        w.varint(1)
+        w.string("127.0.0.1", 32767)
+        w.uuid(Uuid.name_based("OfflinePlayer:{name}".to_bytes()))
+        w.string(name, 16)
+        w.varint(0)
+        let data = w.into_bytes()
+        var payload: List<u8> = [1]
+        payload.extend(hmac_sha256(secret.to_bytes(), data))
+        payload.extend(data)
+        let id = self.clients[at].query!
+        self.send(at, packet(ServerboundCustomQueryAnswer { transaction_id: id, payload: payload }, State.Login))
     }
 
     /// Starts Configuration without waiting for the server's first packet.

@@ -208,7 +208,7 @@ The control channel is a socket pair, not a file or a named socket, so no other 
 - Things vanilla doesn't save reset as they would on a stop and start: an item being used, such as a bow being drawn or food being eaten, `/tick freeze`. Clients are told the new process's tick rate and that it isn't frozen.
 - Entities other than the players get new IDs, since the world is loaded fresh, so clients are sent them again. They may jump back to their exact position.
 - Connections that are still logging in or configuring are told to join again.
-- A player connected through a plugin that translates their protocol version sees the world load again for a moment. What the plugin knew of their connection is in the old process, so the new one sends their client through configuration and lets them in where they were.
+- A player connected through a plugin that translates their protocol version sees the world load again for a moment. What the plugin knew of their connection is in the old process, so the new one sends their client through configuration and lets them in where they were. They log in again, so a change to `unsigned-chat-for-older-versions` applies to them right away.
 - That needs a plugin that can begin in the middle of a connection. With one that can't, they're told to join again. They leave as the server freezes, saved as on any disconnect, and if the restart then fails they still have to join again.
 
 ## Restarting by transfer

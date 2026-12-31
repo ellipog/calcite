@@ -107,6 +107,7 @@ Te różnice mogą zmienić coś w samej grze:
 | Gdy naraz wybucha dużo TNT, [można to rozłożyć na kilka ticków](../../../../../rig/differences/tnt-max-tick-time.md) | Wyłączone | `tnt-max-tick-time=0`, wartość domyślna |
 | W stosach wagoników i łodzi [każdy pojazd może popychać mniej innych](../../../../../rig/differences/vehicle-crowd-limit.md) | Wyłączone | `vehicle-crowd-limit=0`, wartość domyślna |
 | Gdy naraz spada dużo bloków, [mogą na siebie czekać](../../../../../rig/differences/falling-block-limit.md) | Wyłączone | `falling-block-limit=0`, wartość domyślna |
+| Gracze z wersją 1.19.2 i starszymi, których wpuszcza plugin, [mogą pisać na czacie bez podpisu](../../../../../rig/differences/unsigned-chat-for-older-versions.md), nawet gdy bezpieczny czat jest wymagany | Wyłączone | `unsigned-chat-for-older-versions=false`, wartość domyślna |
 
 Ustawienia są w pliku `calcite.properties`. Po ich zmianie uruchom serwer ponownie. Tam, gdzie nakładają się drzewa, rudy lub struktury sąsiednich chunków, [bloki też mogą się różnić](../../../../../rig/differences/chunk-generation-pipeline.md), tak jak między dwoma serwerami vanilla z tym samym ziarnem.
 

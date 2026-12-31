@@ -101,6 +101,22 @@ Quando o servidor ou a conexão de um jogador trava por um instante, vários mov
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Quantos ticks de movimentos atrasados são aceitos de uma vez, de 0 a 20. Um número maior ajuda jogadores com conexão ruim, mas deixa clientes modificados irem mais longe de uma vez. `0` verifica os movimentos exatamente como o vanilla |
 
+## Chat sem assinatura {#unsigned-chat}
+
+Com `enforce-secure-profile=true`, toda mensagem de chat precisa ser assinada pelo jogo de quem escreve. Jogadores na 1.19.2 e anteriores, que um plugin como o [Refract](older-versions.md#calcite) deixa entrar, não conseguem assinar de um jeito que possa ser verificado, então as mensagens deles são recusadas.
+
+| Configuração | Padrão | O que define |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Deixa jogadores na 1.19.2 e anteriores usarem o chat sem assinar. Todos os outros ainda precisam assinar |
+
+Do que você abre mão:
+
+- Qualquer jogador pode ter isso entrando com uma versão mais antiga, ou com um jogo modificado que diz ser uma. Com isso ligado, assinar é escolha de cada jogador.
+- As mensagens deles não podem ser denunciadas à Mojang nem ocultadas na tela de interações sociais do jogo. Elas também chegam a quem escolheu “Apenas chat seguro” ou tem uma conta que só permite chat com amigos. Banimentos, `/msg` e plugins de chat funcionam como para todos os outros.
+- Só o login do próprio servidor mostra quem escreveu. O log marca o chat deles e o `/me` com `[Not Secure]`. Sussurros e mensagens de equipe não são registrados.
+
+Com `enforce-secure-profile=false` ou `online-mode=false`, ninguém precisa assinar e esta configuração não faz nada.
+
 ## Anti-xray {#anti-xray}
 
 Um cliente de x-ray desenha o mundo sem a pedra, então mostra cada minério e cada baú enterrado que o servidor envia. O anti-xray do Calcite para de enviar o que nenhum jogador consegue ver. Vem desligado e funciona em camadas, cada uma ligada em `calcite.properties`; as outras precisam de `hide-ores=true`.

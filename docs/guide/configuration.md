@@ -101,6 +101,22 @@ When the server or a player's connection hitches for a moment, several of the pl
 | --- | --- | --- |
 | `late-move-ticks` | `10` | How many ticks of late moves are taken at once, from 0 to 20. A higher number is easier on players with a bad connection, but lets modified clients move further at once. `0` checks moves exactly as vanilla does |
 
+## Unsigned chat
+
+With `enforce-secure-profile=true`, every chat message has to be signed by the player's game. Players on 1.19.2 and older, whom a plugin such as [Refract](older-versions.md#calcite) lets in, can't sign in a way that can be checked, so their messages are refused.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Lets players on 1.19.2 and older chat without signing. Everyone else still has to sign |
+
+What you give up:
+
+- Any player can get this by joining with an older version, or with a changed game that says it is one. With this on, signing is a player's choice.
+- Their messages can't be reported to Mojang, and players can't hide them in the game's Social Interactions screen. They also reach players who chose Only Show Secure Chat, or whose account only allows chat with friends. Bans, `/msg` and chat plugins work as for everyone else.
+- Only the server's own login shows who wrote them. The log marks their chat and `/me` with `[Not Secure]`. Whispers and team messages aren't logged.
+
+With `enforce-secure-profile=false` or `online-mode=false`, nobody has to sign and this setting does nothing.
+
 ## Anti-xray
 
 An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
