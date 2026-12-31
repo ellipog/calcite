@@ -32,7 +32,7 @@ import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
-import server.packet_counts.{PacketTally, Dialect, Traffic, body_kind, id_at}
+import server.packet_counts.{Dialect, PacketTally, SeenIds, Traffic, body_kind, id_at}
 import server.packet_fit.{Fit, Whole}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, LET_GO, THRESHOLD, record, threshold_body}
 import server.link.{Link}
@@ -646,6 +646,9 @@ pub struct Outbox {
     pub fits: Fits = Fits.All
     /// What its packets are, for a profile to count them (CAL-4084).
     pub speaks: Dialect = Dialect()
+    /// Whether the packet that starts configuration is queued. Nothing follows it till the client answers,
+    /// so what goes with it is still play's (CAL-4084).
+    pub turned: bool = false
     // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
     gated: bool = false
     // Whether its client goes on to another server of the network as it ends.
@@ -1370,6 +1373,7 @@ struct WorkerScratch {
     // its bytes.
     counted: Counted? = none
     packet: (u32, usize)? = none
+    ids: SeenIds = SeenIds()
 }
 
 // What the batch being encoded sends for a packet its client can't be sent (D3039).
@@ -1617,21 +1621,15 @@ fn encode_or_fit(encoder: mut Encoder, packet: List<u8>, kept: bool, gated: bool
     }
     let had = problems.len()
     var body: List<u8>? = none
-    var began: Instant? = none
     let speaks: Dialect? = if let c = ws.counted { some(c.speaks) } else { none }
-    if let said = speaks {
-        ws.packet = some((said.kind(id_at(packet, 0, packet.len())), packet.len()))
-        let threshold = encoder.compression()
-        if threshold >= 0 and packet.len() >= usize.wrap(threshold) { began = some(unsafe { Instant.now() }) }
-    }
+    if let said = speaks { ws.packet = some((said.kind(id_at(packet, 0, packet.len())), packet.len())) }
+    let began = compress_begins(ws, encoder, packet.len())
     if kept {
         body = encode_packet_and_extract_body(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
     } else {
         encode_packet_step(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
     }
-    if let t = began {
-        if let c = mut ws.counted { c.compress_ns += unsafe { Instant.now() }.nanos_since(t) }
-    }
+    compress_ends(mut ws, began)
     if problems.len() == had + 1 and problems[had].starts_with("Packet too ") and encode_fitted(mut encoder, packet, gated, mut w, mut enc_buf, mut ws, mut problems) {
         _ = problems.remove(had)
     }
@@ -1643,8 +1641,17 @@ fn encode_fitted(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Env
     if ws.fitting.fits == Fits.Off { return false }
     let f = ws.fitting.fit.copy() else return false
     let parts = f.value.fitted(packet, ws.fitting.fits == Fits.All) else return false
+    // They're what a profile counts, and not `packet`.
+    ws.packet = none
     for p in parts.packets {
+        let from = framed_len(w, enc_buf)
+        let began = compress_begins(ws, encoder, p.len())
         encode_packet_step(mut encoder, p, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+        compress_ends(mut ws, began)
+        let len = framed_len(w, enc_buf)
+        if let c = mut ws.counted {
+            if len > from { c.packets.add(c.speaks.kind(id_at(p, 0, p.len())), p.len(), len - from) }
+        }
     }
     ws.fitting.whole.extend(parts.whole)
     return true
@@ -1705,10 +1712,27 @@ fn encode_body_step(encoder: mut Encoder, body: List<u8>, gated: bool, w: mut En
     }
 }
 
+// Where a profile counts a batch, when a packet of `len` bytes that `encoder` compresses begins to be.
+fn compress_begins(ws: WorkerScratch, encoder: Encoder, len: usize) -> Instant? {
+    let threshold = encoder.compression()
+    if ws.counted == none or threshold < 0 or len < usize.wrap(threshold) { return none }
+    return some(unsafe { Instant.now() })
+}
+
+fn compress_ends(ws: mut WorkerScratch, began: Instant?) {
+    let from = began else return
+    if let c = mut ws.counted { c.compress_ns += unsafe { Instant.now() }.nanos_since(from) }
+}
+
+// The bytes framed so far, without the headers of the gate's records.
+fn framed_len(w: Enveloped, enc_buf: List<u8>) -> usize {
+    return w.bytes.len() + enc_buf.len() - w.headers
+}
+
 // Has the packet whose frame's body is `body`, compressed already, counted once it's encoded.
 fn count_body(ws: mut WorkerScratch, body: List<u8>, threshold: i32) {
     let speaks: Dialect? = if let c = ws.counted { some(c.speaks) } else { none }
-    if let said = speaks { ws.packet = some(body_kind(body, 0, body.len(), threshold, said)) }
+    if let said = speaks { ws.packet = some(body_kind(body, 0, body.len(), threshold, said, mut ws.ids)) }
 }
 
 // Counts the packet encoded last, with the bytes written since `from`, of which there are now `len`.
@@ -1720,7 +1744,7 @@ fn count_packet(ws: mut WorkerScratch, from: usize, len: usize) {
 }
 
 fn count_frames(ws: mut WorkerScratch, bytes: List<u8>, threshold: i32) {
-    if let c = mut ws.counted { c.packets.frames(bytes, 0, threshold, c.speaks) }
+    if let c = mut ws.counted { c.packets.frames(bytes, 0, threshold, c.speaks, mut ws.ids) }
 }
 
 fn encode_cached_body(encoder: mut Encoder, body: List<u8>, threshold: i32, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, ws: mut WorkerScratch, problems: mut List<String>) {
@@ -1728,12 +1752,16 @@ fn encode_cached_body(encoder: mut Encoder, body: List<u8>, threshold: i32, gate
     if threshold == encoder.compression() {
         encode_body_step(mut encoder, body, gated, mut w, mut enc_buf, mut problems)
     } else if threshold < 0 {
+        let began = compress_begins(ws, encoder, body.len())
         encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+        compress_ends(mut ws, began)
     } else {
+        let began = compress_begins(ws, encoder, if let (_, n) = ws.packet { n } else { 0 })
         match decompress_borrowed(body, threshold) {
             ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems),
             err(e) => problems.push(e.message),
         }
+        compress_ends(mut ws, began)
     }
 }
 
@@ -1828,7 +1856,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
     var packet_from = 0usize
     while let s = steps.pop_first() {
         if ws.counted != none {
-            let len = w.bytes.len() + enc_buf.len()
+            let len = framed_len(w, enc_buf)
             count_packet(mut ws, packet_from, len)
             packet_from = len
         }
@@ -1975,7 +2003,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
     if in_chunk {
         ws.chunk_wire += u64((w.bytes.len() + enc_buf.len()).max(chunk_from) - chunk_from)
     }
-    if ws.counted != none { count_packet(mut ws, packet_from, w.bytes.len() + enc_buf.len()) }
+    if ws.counted != none { count_packet(mut ws, packet_from, framed_len(w, enc_buf)) }
     if not gated and w.bytes.is_empty() and not enc_buf.is_empty() {
         encoder.encrypt_bytes(mut enc_buf)
         let elen = enc_buf.len()
@@ -2145,11 +2173,17 @@ impl Sending {
         }
     }
 
-    // Counts what a batch encoded for a profile had, on the tick thread itself where `inline`.
-    fn add_counted(mut self, conn: Conn, counted: own Counted?, inline: bool) {
+    // Counts the packets a batch encoded for a profile had, as they go.
+    fn add_packets(mut self, conn: Conn, counted: Counted?) {
+        if let c = counted {
+            if let t = mut self.traffic { t.sent(conn, c.speaks, c.packets) }
+        }
+    }
+
+    // Counts the time a batch took, on the tick thread itself where `inline`.
+    fn add_times(mut self, counted: Counted?, inline: bool) {
         let c = counted else return
         if let t = mut self.traffic {
-            t.sent(conn, c.speaks, c.packets)
             t.compress_ns += c.compress_ns
             t.encode_ns += c.ns.saturating_sub(c.compress_ns)
             if inline { t.inline_ns += c.ns }
@@ -2212,8 +2246,8 @@ impl Sending {
             self.write_fast_on(conn, mut raw_buf, gated, link)
             return
         }
-        let began = self.timed()
         self.count_raw(conn, raw_buf, gated, threshold, Dialect { state: State.Play })
+        let began = self.timed()
         self.write_fast_on(conn, mut raw_buf, gated, link)
         let inline = self.inline_so_far()
         self.flushed_since(began, inline)
@@ -2244,14 +2278,11 @@ impl Sending {
     /// connection's encoder already, it waits for it. Once everything is sent, a connection
     /// that's ending is closed. Why any packet couldn't be sent goes in `problems`.
     pub fn dispatch(mut self, conn: Conn, out: mut Outbox, problems: mut List<String>, link: Link) {
-        if self.traffic == none {
-            self.dispatch_on(conn, mut out, mut problems, link)
-            return
-        }
         let began = self.timed()
         let inline = self.inline_so_far()
         self.dispatch_on(conn, mut out, mut problems, link)
         self.flushed_since(began, inline)
+        if out.turned and not out.waiting() { out.turned = false }
     }
 
     fn dispatch_on(mut self, conn: Conn, out: mut Outbox, problems: mut List<String>, link: Link) {
@@ -2323,11 +2354,15 @@ impl Sending {
                                 },
                                 Step.Raw(raw) => self.inline_buf.extend(raw),
                                 Step.Preframed(raw) => {
-                                    if let t = mut counted { t.frames(raw, 0, threshold, speaks) }
+                                    if let t = mut counted {
+                                        if let all = mut self.traffic { t.frames(raw, 0, threshold, speaks, mut all.ids) }
+                                    }
                                     self.inline_buf.extend(raw)
                                 },
                                 Step.SharedPreframed(raw) => {
-                                    if let t = mut counted { t.frames(raw.value, 0, threshold, speaks) }
+                                    if let t = mut counted {
+                                        if let all = mut self.traffic { t.frames(raw.value, 0, threshold, speaks, mut all.ids) }
+                                    }
                                     if not out.gated {
                                         if self.inline_buf.len() > hdr_len {
                                             self.wire_bytes += u64(self.inline_buf.len())
@@ -2439,7 +2474,8 @@ impl Sending {
                 },
             }
             let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, reveals: shown, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, chunk_wire: chunk_wire, whole: whole, counted: counted, .. } = e
-            self.add_counted(conn, counted, true)
+            self.add_packets(conn, counted)
+            self.add_times(counted, true)
             self.whole.extend(whole)
             self.codec_chunks += chunks
             self.codec_ns += chunk_ns
@@ -2521,7 +2557,7 @@ impl Sending {
                 self.big_bytes -= e.size
             }
             var got = e
-            self.add_counted(got.conn, got.counted.take(), false)
+            self.add_times(got.counted, false)
             self.codec_chunks += got.chunks
             self.codec_ns += got.chunk_ns
             self.codec_bytes += got.chunk_bytes
@@ -2590,6 +2626,7 @@ impl Sending {
 
     /// `written`, its time counted for a profile.
     pub fn write_back(mut self, e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) -> usize {
+        if e.encoder != none { self.add_packets(e.conn, e.counted) }
         let began = self.timed()
         let n = written(e, mut out, mut problems, link)
         let inline = self.inline_so_far()

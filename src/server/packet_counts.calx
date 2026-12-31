@@ -101,13 +101,13 @@ impl PacketTally {
 
     /// Counts the frames in `bytes` from `from` on, each its length and then its body, as a connection that
     /// compresses with `threshold`, or doesn't where that's negative, is sent them.
-    pub fn frames(mut self, bytes: List<u8>, from: usize, threshold: i32, speaks: Dialect) {
+    pub fn frames(mut self, bytes: List<u8>, from: usize, threshold: i32, speaks: Dialect, ids: mut SeenIds) {
         var at = from
         while at < bytes.len() {
             let (len, start) = varint(bytes, at, bytes.len()) else return
             let end = start + usize.wrap(len.max(0))
             if end > bytes.len() or end == start { return }
-            let (kind, size) = body_kind(bytes, start, end, threshold, speaks)
+            let (kind, size) = body_kind(bytes, start, end, threshold, speaks, mut ids)
             self.add(kind, size, end - at)
             at = end
         }
@@ -122,16 +122,45 @@ impl PacketTally {
     }
 }
 
+// The compressed packets remembered, and the most bytes one of them has.
+const IDS_KEPT: usize = 16
+const LONGEST_KEPT: usize = 4096
+
+/// The IDs of the last few packets that came compressed, as one that goes to many players is inflated only
+/// once for it.
+pub struct SeenIds {
+    // By their lengths, over `IDS_KEPT`.
+    kept: List<(List<u8>, i32)> = List<(List<u8>, i32)>()
+}
+
+impl SeenIds {
+    // The ID of the packet compressed in `bytes` from `at` to `to`.
+    fn id(mut self, bytes: List<u8>, at: usize, to: usize) -> i32 {
+        let len = to - at
+        if len > LONGEST_KEPT { return inflated_id(bytes, at, to) }
+        while self.kept.len() < IDS_KEPT { self.kept.push((List<u8>(), -1)) }
+        let place = len % IDS_KEPT
+        if self.kept[place].0.len() == len and self.kept[place].0[..] == bytes[at..to] { return self.kept[place].1 }
+        let id = inflated_id(bytes, at, to)
+        self.kept[place] = (bytes[at..to].copy(), id)
+        return id
+    }
+}
+
+fn inflated_id(bytes: List<u8>, at: usize, to: usize) -> i32 {
+    var first = List<u8>()
+    if let err(_) = decompress_into(bytes, at, to, Format.Zlib, 3, mut first) {}
+    return id_at(first, 0, first.len())
+}
+
 /// The kind of the packet in a frame's body, `bytes` from `from` to `to`, and how many bytes it has before
 /// compression. Of one that's compressed only the first few bytes are inflated.
-pub fn body_kind(bytes: List<u8>, from: usize, to: usize, threshold: i32, speaks: Dialect) -> (u32, usize) {
+pub fn body_kind(bytes: List<u8>, from: usize, to: usize, threshold: i32, speaks: Dialect, ids: mut SeenIds) -> (u32, usize) {
     if threshold < 0 { return (speaks.kind(id_at(bytes, from, to)), to - from) }
     let (declared, at) = varint(bytes, from, to) else return (UNKNOWN, to - from)
     if declared <= 0 { return (speaks.kind(id_at(bytes, at, to)), to - at) }
     if not speaks.known { return (UNKNOWN, usize.wrap(declared)) }
-    var first = List<u8>()
-    if let err(_) = decompress_into(bytes, at, to, Format.Zlib, 3, mut first) {}
-    return (speaks.kind(id_at(first, 0, first.len())), usize.wrap(declared))
+    return (speaks.kind(ids.id(bytes, at, to)), usize.wrap(declared))
 }
 
 /// The ID that leads a packet, `bytes` from `from` to `to`, or -1.
@@ -164,6 +193,8 @@ pub struct Traffic {
     number_of: Map<Conn, usize> = Map<Conn, usize>()
     // The connections that are no player's, and those of players past `MOST_PLAYERS`.
     others: PlayerPackets = PlayerPackets()
+    /// What the tick thread knows of the packets that come compressed.
+    pub ids: SeenIds = SeenIds()
     /// The time encoding took but for compressing, and compressing, added up over the threads that do it.
     pub encode_ns: u64 = 0
     pub compress_ns: u64 = 0
@@ -193,9 +224,9 @@ impl Traffic {
     /// Counts the frames `c` was sent, `bytes` from `from` on, as `PacketTally.frames` does.
     pub fn sent_frames(mut self, c: Conn, speaks: Dialect, bytes: List<u8>, from: usize, threshold: i32) {
         if let n = self.player(c, speaks) {
-            self.players[n].sent.frames(bytes, from, threshold, speaks)
+            self.players[n].sent.frames(bytes, from, threshold, speaks, mut self.ids)
         } else {
-            self.others.sent.frames(bytes, from, threshold, speaks)
+            self.others.sent.frames(bytes, from, threshold, speaks, mut self.ids)
         }
     }
 

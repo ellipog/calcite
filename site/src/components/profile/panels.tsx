@@ -974,14 +974,14 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 						<Head level={3} title={sent.sent} />
 						<DataTable
 							cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.bytes, num: true }, { label: sent.wire, num: true }]}
-							rows={packets.sent.map((p) => ({ key: p.id, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes), size(p.wire_bytes)] }))}
+							rows={packets.sent.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes), size(p.wire_bytes)] }))}
 						/>
 					</section>
 					<section>
 						<Head level={3} title={sent.players} />
 						<DataTable
 							cols={[{ label: '' }, { label: sent.sent, num: true }, { label: sent.wire, num: true }, { label: sent.read, num: true }, { label: sent.received, num: true }, { label: sent.most }]}
-							rows={senders.map((p) => ({ key: p.name, cells: [p.name, fixed(p.sent ?? 0), size(p.wire_bytes), fixed(p.read ?? 0), size(p.read_bytes), p.most.slice(0, 2).map((m) => packetName(m.id)).join(', ')] }))}
+							rows={senders.map((p, i) => ({ key: `${i} ${p.name}`, cells: [p.name, fixed(p.sent ?? 0), size(p.wire_bytes), fixed(p.read ?? 0), size(p.read_bytes), p.most.slice(0, 2).map((m) => packetName(m.id)).join(', ')] }))}
 						/>
 					</section>
 					<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
@@ -989,7 +989,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 							<Head level={3} title={sent.read} />
 							<DataTable
 								cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.size, num: true }]}
-								rows={packets.read.map((p) => ({ key: p.id, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes)] }))}
+								rows={packets.read.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes)] }))}
 							/>
 						</section>
 						<section className="min-w-0">
