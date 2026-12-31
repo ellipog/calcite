@@ -6621,6 +6621,15 @@ struct Player {
     last_good: (f64, f64, f64)? = none
     move_packets: i32 = 0
     known_packets: i32 = 0
+    // The moves of what they steer since their last tick ended; the time, in nanoseconds, their
+    // client has had to move in and hasn't, up to `MOST_MOVES_OWED` ticks of it, as that tick ended,
+    // and when it did (`moves_let`, D3038).
+    vehicle_moves: i32 = 0
+    move_time_owed: i64 = 0
+    move_time_at: u64 = 0
+    // When the log last said they, or what they steer, moved too quickly, and wrongly.
+    quick_logged: u64? = none
+    wrong_logged: u64? = none
     floating: bool = false
     floating_ticks: i32 = 0
     // What they steered as their last tick ended, `lastVehicle`, where it was then,
@@ -12549,6 +12558,12 @@ const CHANGE_GAME_MODE: u8 = 3
 
 // Vanilla's flying speed, which `flyspeed` multiplies.
 const FLYING_SPEED: f32 = 0.05f32
+
+// The most ticks' moves a client that sent none may send at once, and have each count (D3038).
+const MOST_MOVES_OWED: i64 = 40
+
+// How long the log says nothing more of a player's moves too quick, or wrong, once it has.
+const MOVE_LOG_NS: u64 = 30000000000
 
 // What a move's limit before it's too quick, `moved too quickly`, is multiplied by for a player
 // with these abilities: 1 but for one flying faster than vanilla, with `flyspeed`
@@ -66189,7 +66204,9 @@ impl Network {
         con.player.old_z = con.player.z
         self.do_tick(mut con)
         con.player.tick_count += 1
+        self.count_moves(mut con)
         con.player.known_packets = con.player.move_packets
+        con.player.vehicle_moves = 0
         if self.kick_floating(mut con) {
             return none
         }
@@ -162091,6 +162108,40 @@ impl Network {
         self.take_lent(mut con, lent)
     }
 
+    // How many of the `sent` moves a player's client has sent since their last tick ended count, each
+    // for 10 blocks: as many as it has had ticks' time for, and one. After a hitch, here or on the way,
+    // its moves come together. Vanilla lets five go little further than two, and counts six as one,
+    // so whoever is fast is sent back (D3038).
+    fn moves_let(self, con: Connection, sent: i32) -> f64 {
+        if sent <= 1 or self.world.settings.rig_gate { return 1.0 }
+        let tick = self.tick_rate.nanos.max(1)
+        let since = if self.now > con.player.move_time_at { i64.wrap(self.now - con.player.move_time_at) } else { 0 }
+        let owed = (con.player.move_time_owed + since).max(0).min(tick * MOST_MOVES_OWED) / tick
+        return f64.nearest((owed + 1).min(i64(sent)))
+    }
+
+    // What their client is owed as their tick ends, its moves since the last taken off (`moves_let`).
+    fn count_moves(self, con: mut Connection) {
+        let tick = self.tick_rate.nanos.max(1)
+        let since = if self.now > con.player.move_time_at { i64.wrap(self.now - con.player.move_time_at) } else { 0 }
+        let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
+        con.player.move_time_owed = ((con.player.move_time_owed + since).min(tick * MOST_MOVES_OWED) - sent * tick).max(0)
+        // One that stood still sent nothing though nothing was late, which its moves, coming one a tick
+        // now, soon make it owed nothing for.
+        if sent == 1 { con.player.move_time_owed /= 2 }
+        con.player.move_time_at = self.now
+    }
+
+    // Whether the log says a player's move was too quick, or wrong, having last said so at `last`: not
+    // again for a while, as one who's fast or whose connection is poor has many (D3038).
+    fn logs_move(self, last: mut u64?) -> bool {
+        if let at = last {
+            if not self.world.settings.rig_gate and self.now >= at and self.now - at < MOVE_LOG_NS { return false }
+        }
+        last = some(self.now)
+        return true
+    }
+
     // `handlePlayerPositionChange` (D420): a move of the player's client to x, y, z turned `y_rot`
     // and `x_rot`, on the ground or not, `ground`, and into something across or not, `horizontal`.
     // Unless their moves aren't checked, `player_movement_check`, one further from where their
@@ -162142,6 +162193,7 @@ impl Network {
             con.player.move_packets += 1
         }
         var packets = con.player.move_packets - con.player.known_packets
+        let let_go = self.moves_let(con, packets)
         if packets > 5 {
             packets = 1
         }
@@ -162152,9 +162204,11 @@ impl Network {
         let glides = gliding(con)
         let checks = self.world.movement_check and (not glides or self.world.game_rules.flag("elytra_movement_check"))
         let limit = if glides { 300.0 } else { 100.0 }
-        if runs and checks and not con.player.changing_dimension and xd * xd + yd * yd + zd * zd - expected > limit * f64(packets) * fly_margin(con.player.abilities) {
-            let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}"))
+        if runs and checks and not con.player.changing_dimension and xd * xd + yd * yd + zd * zd - expected > (limit * f64(packets)).max(limit * let_go * let_go) * fly_margin(con.player.abilities) {
+            if self.logs_move(mut con.player.quick_logged) {
+                let name = con.name.copy() ?? String()
+                self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}"))
+            }
             let (pyr, pxr) = (con.player.y_rot, con.player.x_rot)
             self.teleport(mut con, sx, sy, sz, pyr, pxr)
             return true
@@ -162191,7 +162245,7 @@ impl Network {
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
         let wrong = not con.player.changing_dimension and wx * wx + wz * wz > 0.0625 and mode != GameType.Creative and not spectator and con.player.impulse_grace == 0
-        if wrong {
+        if wrong and self.logs_move(mut con.player.wrong_logged) {
             let name = con.name.copy() ?? String()
             self.logs.push(Entry.warn("{name} moved wrongly!"))
         }
@@ -162561,6 +162615,7 @@ impl Network {
                     }
                 }
             }
+            if self.tick_rate.runs { con.player.vehicle_moves += 1 }
             let steered = self.steer(d, mut con, vehicle, to, wrap_degrees(v.y_rot), wrap_degrees(v.x_rot), v.on_ground, first, last)
             // Its name as text, `getPlainTextName`, its custom name or its type's (CAL-1398).
             let es = self.take_entities(d)
@@ -162574,7 +162629,7 @@ impl Network {
                 Steered.TooQuick(at, yr, xr) => {
                     let (tx, ty, tz) = to
                     let (fx, fy, fz) = con.player.vehicle_first_good
-                    self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}"))
+                    if self.logs_move(mut con.player.quick_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}")) }
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
@@ -162582,14 +162637,14 @@ impl Network {
                 // (CAL-1398).
                 Steered.Refused(at, yr, xr, missed) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
                     }
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
                 Steered.Taken(from, now, missed, floating) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162608,7 +162663,7 @@ impl Network {
                 },
                 Steered.TakenLiving(from, now, missed, rests) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        if self.logs_move(mut con.player.wrong_logged) { self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}")) }
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162711,7 +162766,7 @@ impl Network {
                 }
             }
         }
-        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, flight, fast, rider, players, mut sounds)
+        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, self.moves_let(con, con.player.vehicle_moves), flight, fast, rider, players, mut sounds)
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
