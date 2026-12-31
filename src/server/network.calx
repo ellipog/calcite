@@ -129,7 +129,7 @@ import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, Entity
 import plugin.abi_v1.{BLOCK_CHECK_SUFFOCATES, BLOCK_CHECK_SURVIVES, BlockBox, BlockConditions, BlockPos as PluginBlockPos, BlockSignals, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
-import plugin.isolation.{Clocked, tick_cutoff_ns}
+import plugin.isolation.{Clocked, MAX_CONNECTION_HEAPS, SPARE_CONNECTION_HEAPS, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
@@ -270,6 +270,7 @@ import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGa
 import server.live_spawners.{can_reset_spawner, running_spawner, spawner_changes, spawner_reply}
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.post_effects.{PostEffects}
+import server.profile_samples.{WorldSize}
 import server.pool_use.{CHUNKS_ASKED, CHUNKS_SENT, CHUNKS_UNSENT, LIGHT_ASKED, POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, SpikeEntry, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
@@ -12783,7 +12784,6 @@ struct CondReqs {
     scores: bool
     stores: List<StorageRead>
     attributes: List<String>
-    texts: List<(String, Tag)>
     mentions_looking: bool
     completion: (String, bool)?
 }
@@ -20109,6 +20109,7 @@ impl Network {
                 self.pools_ticked()
                 if self.profiler.active and self.levels_ready {
                     _ = self.profiler.end_tick_with(took, plugin_ns, between, top)
+                    self.sample_profile()
                 } else {
                     self.profiler.plugins_outside(plugin_ns + between)
                 }
@@ -25657,6 +25658,7 @@ impl Network {
                 }
             }
         }
+        self.sample_profile()
         if not self.halted and self.profiler.should_auto_stop(self.now) {
             let src = self.live_profile_source()
             let outer = self.open_card(src)
@@ -43539,7 +43541,10 @@ impl Network {
         // Put in where a window of `block_rules` calls is open, it goes on with this host's claims
         // (CAL-2203).
         self.reframe_rules()
-        // A handshake can run before the first gameplay tick, even on reload.
+        // A handshake can run before the first gameplay tick, even on reload, and a hot restart takes up
+        // every translated connection it was handed.
+        let most = self.world.settings.max_players
+        if let d = mut self.driver.value { d.host.know_max_players(most) }
         if self.net_callbacks() {
             var joined = List<usize>()
             let slots = self.by_joining()
@@ -55974,7 +55979,7 @@ impl Network {
                 continue
             }
             if c.location != Tag.End {
-                // What it reads of the world and of the player, `give_context_with` (CAL-674).
+                // What it reads of the world and of the player, `give_asked_with` (CAL-674).
                 var given = params.copy()
                 self.give_asked_with(con, d, c.reads, mut given)
                 var random = self.levels[d].lend_level_random()
@@ -56972,7 +56977,7 @@ impl Network {
     fn location_criterion(loot: Loot, key: Listener, source: List<u8>) -> LocationCriterion {
         let conditions = decode_conditions_nbt(source)
         let location = field_of(conditions, "location")
-        return LocationCriterion { key: key.copy(), conditions: conditions, location: location.copy(), reads: Network.world_asks(loot, location) }
+        return LocationCriterion { key: key.copy(), conditions: conditions, location: location.copy(), reads: Network.condition_asks(loot, location) }
     }
 
     // Named loot table `name`, its `random_sequence`, and its `WorldAsks`, decoded once and kept
@@ -57010,11 +57015,21 @@ impl Network {
     // `world_asks` of `t`, which `key` tells from others, `loot_key`: read once, then kept till the
     // packs are read again. Macro functions may give no end of inline ones, so there's a most kept.
     fn kept_asks(mut self, loot: Loot, key: String, t: Tag) -> Shared<WorldAsks> {
+        return self.kept_asks_as(loot, key, t, false)
+    }
+
+    // `kept_asks` of the condition `t`, `condition_asks`, kept apart from a table or modifier of
+    // the same ID.
+    fn kept_condition_asks(mut self, loot: Loot, key: String, t: Tag) -> Shared<WorldAsks> {
+        return self.kept_asks_as(loot, "if {key}", t, true)
+    }
+
+    fn kept_asks_as(mut self, loot: Loot, key: String, t: Tag, condition: bool) -> Shared<WorldAsks> {
         self.fit_conditions(loot)
         if let found = self.asks_kept.find(key) {
             return found.copy()
         }
-        let reads = Shared(Network.world_asks(loot, t))
+        let reads = Shared(if condition { Network.condition_asks(loot, t) } else { Network.world_asks(loot, t) })
         if self.asks_kept.len() >= MOST_ASKS_KEPT {
             self.asks_kept.clear()
         }
@@ -57031,13 +57046,22 @@ impl Network {
     }
 
     fn world_asks(loot: Loot, t: Tag) -> WorldAsks {
+        var out = Network.condition_asks(loot, t)
+        out.texts = texts_to_resolve(loot, t.copy())
+        out.place_alone = out.place_alone and out.texts.is_empty()
+        return out
+    }
+
+    // `world_asks` of the condition `t`, which has no texts to resolve: only item modifiers do. One
+    // with the ID of a predicate `t` names isn't part of it, and resolving its texts would search
+    // the entities, which may be out as a condition is tested (CAL-3405).
+    fn condition_asks(loot: Loot, t: Tag) -> WorldAsks {
         let stores = storage_reads(loot, t)
         var attributes = List<String>()
         provider_attributes(loot, t, mut attributes)
         let asks = asks_of(loot, t.copy())
-        let texts = texts_to_resolve(loot, t.copy())
-        let alone = not entities_asked(asks) and not asks.scores and stores.is_empty() and attributes.is_empty() and texts.is_empty() and reads_place_alone(loot, t)
-        var out = WorldAsks { asks: asks.copy(), stores: stores, attributes: attributes, texts: texts, place_alone: alone }
+        let alone = not entities_asked(asks) and not asks.scores and stores.is_empty() and attributes.is_empty() and reads_place_alone(loot, t)
+        var out = WorldAsks { asks: asks.copy(), stores: stores, attributes: attributes, texts: [], place_alone: alone }
         if asks.data and not asks.related and not asks.looking and not asks.components and asks.slots.is_empty() {
             out.fields = nbt_fields(loot, t)
             out.beside = asks
@@ -57101,14 +57125,12 @@ impl Network {
         let stores = storage_reads(loot, condition)
         var attributes = List<String>()
         provider_attributes(loot, condition, mut attributes)
-        let texts = texts_to_resolve(loot, condition.copy())
         return CondReqs {
             asks: asks.copy(),
             entities_needed: entities_asked(asks),
             scores: asks.scores,
             stores: stores,
             attributes: attributes,
-            texts: texts,
             mentions_looking: mentions(condition, "looking_at"),
             completion: advancement_completion(condition),
         }
@@ -57143,16 +57165,6 @@ impl Network {
             }
         }
         params.clocks = clocks
-        if not reqs.texts.is_empty() {
-            let lent = self.lend_player(con)
-            for (target, text) in reqs.texts {
-                let e = looted_entity(params, target.copy()) else continue
-                let resolved = self.resolve_for_looted(d, e, text.copy())
-                params.resolved_texts.push((target.copy(), text.copy(), resolved))
-            }
-            var back = con.copy()
-            self.take_lent(mut back, lent)
-        }
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(loot, f, self.levels[d], mut random, condition, params, mut missing)
@@ -57168,7 +57180,7 @@ impl Network {
     // What `condition` asks beyond it is given for its test alone, but for the scores, which stay,
     // as nothing changes them till the trigger has gone over its criteria.
     fn held_condition(mut self, con: Connection, d: usize, loot: Loot, f: Facts, condition: Tag, given: mut LootParams, reqs: CondReqs) -> bool {
-        let own_context = reqs.completion != none or reqs.asks.data or reqs.asks.components or reqs.asks.related or reqs.asks.looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty()
+        let own_context = reqs.completion != none or reqs.asks.data or reqs.asks.components or reqs.asks.related or reqs.asks.looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty()
         if own_context or given.this == none {
             let me = given.this else return false
             return self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy())
@@ -57910,8 +57922,8 @@ impl Network {
         condition.insert(String("type"), Tag.Str(String("minecraft:damage_source_properties")))
         condition.insert(String("predicate"), p["type"].copy())
         var params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), damage_source: true, attacker: hit.attacker.copy(), direct_attacker: hit.direct.copy(), direct: hit.is_direct, damage_tags: some(hit.tags), damage_kind: hit.kind }
-        // What it reads of the world and of those who hurt, `give_context_with` (CAL-674).
-        self.give_context_with(con, d, shared.value, Tag.Compound(condition.copy()), mut params)
+        // What it reads of the world and of those who hurt, `give_asked_with` (CAL-674).
+        self.give_asked_with(con, d, Network.condition_asks(shared.value, Tag.Compound(condition.copy())), mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, Tag.Compound(condition), params, mut missing)
@@ -93331,7 +93343,7 @@ impl Network {
     // Whether `condition`, a criterion's condition of another entity than the player, holds of
     // `entity`, tested in `EntityPredicate.createContext(player, entity)`, `entity` as `this`
     // where the player is, with the level's random (CAL-164), and what it reads of the world and
-    // of `entity`, `give_context_with` (CAL-674).
+    // of `entity`, `give_asked_with` (CAL-674).
     fn entity_condition(mut self, con: Connection, condition: Tag, entity: LootEntity) -> bool {
         return self.entity_condition_at(con, con.player.dim, (con.player.x, con.player.y, con.player.z), condition, entity)
     }
@@ -93345,7 +93357,7 @@ impl Network {
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some(at), this_entity: true, this: some(entity.copy()) }
-        self.give_context_with(con, d, shared.value, condition.copy(), mut params)
+        self.give_asked_with(con, d, Network.condition_asks(shared.value, condition), mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, condition, params, mut missing)
@@ -112321,7 +112333,7 @@ impl Network {
             self.levels[d].give_back_random(level_random)
         }
         con.player.random = some(random)
-        let missing = durability_component(items, stack, "minecraft:damage")
+        let missing = mend_damage(stack, items)
         var slot = mending_slot(con, picked)
         var (repair, left) = mend_plan(amount, to_repair, missing)
         self.items = some(items)
@@ -112338,7 +112350,7 @@ impl Network {
         if asked and repair == 0 { return left }
         let codecs = self.items.take() else return amount
         let worn = mended_at(con, slot)
-        let damage = if asked { durability_component(codecs, stack, "minecraft:damage") } else { missing }
+        let damage = if asked { mend_damage(stack, codecs) } else { missing }
         let most = durability_component(codecs, stack, "minecraft:max_damage")
         let mended = with_damage(stack, damage - repair, codecs)
         let at = worn ?? equipment_names().len()
@@ -119766,9 +119778,13 @@ impl Network {
 
     // Every chunk forced in the level `d` let go, as a batch done lets them go (CAL-365).
     fn unforce_all(mut self, d: usize) {
-        for k in self.levels[d].forced_chunks() {
-            _ = self.levels[d].set_forced(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }, false)
+        let keys = self.levels[d].forced_chunks()
+        if keys.is_empty() { return }
+        _ = self.levels[d].dm.tickets.begin_clearing_forced()
+        for k in keys {
+            _ = self.levels[d].set_forced(forced_chunk(k), false)
         }
+        self.levels[d].dm.tickets.end_clearing_forced()
     }
 
     // `TestSummaryDisplayer.showTestSummaryIfAllDone` (CAL-365): once every test tracked is done,
@@ -122518,10 +122534,9 @@ impl Network {
             // `updateCustomBlockEntityTag` and `updateBlockEntityComponents` (CAL-399), whether or
             // not the stack has a patch (CAL-1400).
             if f.has_block_entity(placed) {
-                var items: Shared<ItemCodecs>? = none
-                if let set = self.commands {
-                    items = set.tree.items.copy()
-                }
+                // As for a dispenser, use the level's item codecs. The command tree can still
+                // be absent on the first placement after startup or a reload (#2706).
+                let items = self.levels[d].shared_items.copy()
                 let op = con.player.abilities.instabuild and con.player.level >= GAMEMASTERS
                 match self.levels[d].take_item_components(c.x, c.y, c.z, held.copy(), items, op) {
                     ok => {
@@ -137225,7 +137240,7 @@ impl Network {
                 self.update_sign_text(mut con, s, results)
                 self.levels[d].end_cause(was)
             },
-            Then.Book(b) => edit_book(mut con, b, results, self.items.copy()),
+            Then.Book(b) => edit_book(mut con, b, results, self.packet_items),
             Then.Command(_, _, _) => {},
             Then.Session(_) => {},
         }
@@ -138378,7 +138393,7 @@ impl Network {
         let slot = conn.slot()
         var con = self.take_conn(slot) else return
         if not con.closing and not con.gone and con.phase == Phase.Play {
-            edit_book(mut con, p, contents, self.items.copy())
+            edit_book(mut con, p, contents, self.packet_items)
         }
         self.put_conn(slot, con)
     }
@@ -142685,6 +142700,25 @@ impl Network {
         // till now was in its time.
         self.tick_waits.restart()
         for d in self.all_levels() { self.levels[d].restart_waits() }
+        self.profiler.sample(self.world_size())
+    }
+
+    // How much there is of the world, and what's known to hold memory, for a profile's samples (CAL-4085).
+    fn world_size(self) -> WorldSize {
+        var size = WorldSize { players: u64(self.players_online()) }
+        for d in self.all_levels() {
+            size.chunks += u64(self.levels[d].chunk_count().0)
+            size.ticking += u64(self.levels[d].ticking_chunk_count())
+            size.block_entities += u64(self.levels[d].active_be_count())
+            size.chunk_bytes += self.levels[d].chunk_bytes()
+            if d >= self.entities.len() { continue }
+            if let cx = self.entities[d] {
+                if let es = cx.value { size.entities += u64(es.list.live_count()) }
+            }
+        }
+        if let d = self.driver.value { size.plugin_bytes = d.host.heap_peaks() }
+        if self.world.settings.anti_xray.on { size.xray_bytes = self.xray_memory().bytes() }
+        return size
     }
 
     // How long the tick thread has waited since this was last asked, by `WAIT_*`, none where no profile
@@ -142729,6 +142763,12 @@ impl Network {
             if in_world(c) and not c.player.removed { work[CHUNKS_UNSENT] += u64(c.player.sender.unsent()) }
         }
         self.profiler.pools_ticked(waited, queued, work)
+    }
+
+    // Takes a sample for the profile being taken where one is due, once a tick's own time on a CPU has
+    // been taken, so it's in no tick's (CAL-4085).
+    fn sample_profile(mut self) {
+        if self.profiler.sample_due() { self.profiler.sample(self.world_size()) }
     }
 
     // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
@@ -142825,6 +142865,7 @@ impl Network {
             plugin_pending: self.plugins_pending(),
             xray: self.xray_report(Locale.En),
             run: self.run_facts(),
+            size: self.world_size(),
         }
     }
 
@@ -145207,7 +145248,7 @@ impl Network {
         let shared = self.levels[d].world_loot() else fail Failure.alone(Component.literal(cmd_cant_test_predicates_no_loot(self.active_cmd_locale)))
         let env = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_test_predicates_no_blocks(self.active_cmd_locale)))
         let Env { facts: f, .. } = env.value
-        let reads = self.kept_asks(shared.value, key, p)
+        let reads = self.kept_condition_asks(shared.value, key, p)
         var params = LootParams { origin: some((s.x, s.y, s.z)) }
         if let who = source_picked(s) {
             params.this = self.looted_for(who, reads.value)
@@ -156670,10 +156711,7 @@ impl Network {
             ForceLoadAction.RemoveAll => {
                 // `removeAll`: each forced chunk let go, in their set's order; told to all the
                 // operators; it gives 0.
-                for k in self.levels[d].forced_chunks() {
-                    let c = forced_chunk(k)
-                    _ = self.levels[d].set_forced(ChunkPos { x: c.x, z: c.z }, false)
-                }
+                self.unforce_all(d)
                 self.level_lines()
                 self.levels[d].dispatch()
                 self.success(source, Component.translatable_args(String("commands.forceload.removed.all"), [Argument.Text(Component.literal(dimension))]), true)
@@ -160606,7 +160644,7 @@ impl Network {
             preds.insert(id_str, PreparedSelectorPred { found: false })
             return
         }
-        let reads = self.kept_asks(shared.value, id_str, Tag.Str(id_str.copy())).value.copy()
+        let reads = self.kept_condition_asks(shared.value, id_str, Tag.Str(id_str.copy())).value.copy()
         let players = if reads.asks.related { self.players_looted(d, reads.asks) } else { List<(i32, LootEntity)>() }
         let board = if reads.asks.scores { some(self.lent_board()) } else { none }
         var storages = List<(String, Tag)>()
@@ -160629,7 +160667,7 @@ impl Network {
     }
 
     // Runs a prepared selector predicate for one candidate entity `this` at `at`, filling only the
-    // per-entity fields (`asked_again`, origin-dependent attributes, resolved texts) and drawing
+    // per-entity fields (`asked_again`, origin-dependent attributes) and drawing
     // from the level's random. Mirrors `selector_predicate` + `give_asked`.
     fn selector_predicate_prepared(mut self, d: usize, id_str: String, inverted: bool, this: own LootEntity?, at: (f64, f64, f64), prep: PreparedSelectorPred) -> bool {
         let shared = prep.shared else return false
@@ -160653,11 +160691,6 @@ impl Network {
             if let v = self.attribute_where(d, name, x, y, z) {
                 params.attributes.push(v)
             }
-        }
-        for (target, text) in prep.reads.texts {
-            let e = looted_entity(params, target.copy()) else continue
-            let resolved = self.resolve_for_looted(d, e, text.copy())
-            params.resolved_texts.push((target.copy(), text.copy(), resolved))
         }
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
@@ -160684,7 +160717,8 @@ impl Network {
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some(at), this_entity: true, this: this }
         // The scores, storages, attributes and clocks it reads (CAL-494).
-        self.give_context(d, shared.value, Tag.Str(id.to_string()), mut params)
+        let reads = self.kept_condition_asks(shared.value, id.to_string(), Tag.Str(id.to_string()))
+        self.give_reads(d, reads.value, mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, Tag.Str(id.to_string()), params, mut missing)
@@ -184084,7 +184118,7 @@ fn advancement_completion(condition: Tag) -> (String, bool)? {
 // A biome-only condition needs the player's current position, not a copy of
 // their inventory, effects and passengers for each biome in the advancement.
 fn biome_location(condition: Tag, reqs: CondReqs) -> Tag? {
-    if reqs.entities_needed or reqs.scores or reqs.mentions_looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty() {
+    if reqs.entities_needed or reqs.scores or reqs.mentions_looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() {
         return none
     }
     let root = match condition {
@@ -188419,65 +188453,41 @@ fn moded_state(f: Facts, state: u32, mode: String) -> u32? {
     }
 }
 
-// `updateBookContents` or `signBook` of the book in the packet's slot, with its title, where
-// it's signed, and its pages as the text filter left them, `contents` (CAL-446): the book there,
-// where it has `writable_book_content`, each text as `filterableFromOutgoing` keeps it: without a
-// title, its pages set, none the item's own default; with one, signed: made a written book with
-// the rest of what it had, `transmuteCopy`, without `writable_book_content`, and
-// `written_book_content` its title, the player's name its author, its pages as text and resolved.
-fn edit_book(con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>, items: ItemCodecs?) {
+// `updateBookContents` and `signBook` check the stack in the slot after filtering (CAL-446).
+// A plugin item can supply writable pages by default, and a stack can remove them.
+fn edit_book(con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>, codecs: ItemCodecs?) {
+    let items = codecs else return
     let id = if p.slot == 40 { 99 } else { p.slot }
     let held = con.player.inventory.slot(id, con.player.selected) else return
-    let Tag.Compound(m) = held else return
-    let item = match (if m.contains("id") { m["id"].copy() } else { Tag.End }) {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
-    }
-    var components = match (if m.contains("components") { m["components"].copy() } else { Tag.End }) {
-        Tag.Compound(c) => c.copy(),
-        _ => JavaHashMap<String, Tag>(),
-    }
-    let writable = components.contains("minecraft:writable_book_content") or (item == "minecraft:writable_book" and not components.contains("!minecraft:writable_book_content"))
-    if not writable {
+    if items.component(held, "minecraft:writable_book_content") == none {
         return
     }
-    let titled = p.title != none
+    // The title, if supplied, is the first filtered text. Only the rest are pages.
+    let signing = p.title != none and not contents.is_empty()
     let filtering = con.information.text_filtering_enabled
+    var content = JavaHashMap<String, Tag>()
+    if signing {
+        content.insert(String("title"), filterable_tag(contents[0], filtering))
+        content.insert(String("author"), Tag.Str(player_name(con)))
+    }
     var pages = List<Tag>()
     for i in 0..contents.len() {
-        if not titled or i > 0 {
+        if not signing or i > 0 {
             pages.push(filterable_tag(contents[i], filtering))
         }
     }
-    var top = m.copy()
-    if titled and not contents.is_empty() {
-        _ = components.remove("minecraft:writable_book_content")
-        var content = JavaHashMap<String, Tag>()
-        content.insert(String("title"), filterable_tag(contents[0], filtering))
-        content.insert(String("author"), Tag.Str(player_name(con)))
-        if not pages.is_empty() {
-            content.insert(String("pages"), Tag.List(pages))
-        }
+    if not pages.is_empty() {
+        content.insert(String("pages"), Tag.List(pages))
+    }
+    let made = if signing {
+        // `transmuteCopy` carries the stack's patch over to a written book before the two edits.
+        let book = with_item(held, "minecraft:written_book", items)
+        let bound = remove_component_named(book, "minecraft:writable_book_content", items)
         content.insert(String("resolved"), Tag.Byte(1i8))
-        components.insert(String("minecraft:written_book_content"), Tag.Compound(content))
-        top.insert(String("id"), Tag.Str(String("minecraft:written_book")))
-    } else if pages.is_empty() and item == "minecraft:writable_book" {
-        _ = components.remove("minecraft:writable_book_content")
+        set_component(bound, "minecraft:written_book_content", Tag.Compound(content), items)
     } else {
-        var content = JavaHashMap<String, Tag>()
-        if not pages.is_empty() {
-            content.insert(String("pages"), Tag.List(pages))
-        }
-        components.insert(String("minecraft:writable_book_content"), Tag.Compound(content))
-    }
-    if components.is_empty() {
-        _ = top.remove("components")
-    } else {
-        top.insert(String("components"), Tag.Compound(components))
-    }
-    var made = Tag.Compound(top)
-    if titled and not contents.is_empty() {
-        if let codecs = items { made = with_item(made, "minecraft:written_book", codecs) }
+        // Even a blank book needs an override when the item starts with pages.
+        set_component(held, "minecraft:writable_book_content", Tag.Compound(content), items)
     }
     con.player.inventory.set_slot(id, con.player.selected, some(made))
 }
@@ -190195,6 +190205,7 @@ impl Admin for Network {
                 self.write_setting("max-players", "{n}")
                 self.world.settings.max_players = n
                 self.status.status.max_players = n
+                if let d = mut self.driver.value { d.host.know_max_players(n) }
             },
             Setting.PauseWhenEmpty => {
                 self.write_setting("pause-when-empty-seconds", "{n}")
@@ -194306,6 +194317,24 @@ fn turned_away(server: Network) -> List<String> {
         if e.message.starts_with("Turned away a connection from ") { out.push(e.message.copy()) }
     }
     return out
+}
+
+@test
+fn a_translator_has_heaps_for_everyone_the_port_lets_in() {
+    let net = Net.new()!
+    var server = network_for_test(Link.live(net))
+    assert(EXTRA_CLIENTS == SPARE_CONNECTION_HEAPS)
+    server.world.settings.max_players = 400
+    server.install_plugins(PluginHost.empty())
+    assert(server.driver.value!.host.connection_heaps == 656, "the plugins put in don't know of max-players")
+    for players in [1, 300, 512] {
+        assert(server.rpc_set(Setting.MaxPlayers, SettingValue.Int(players)))
+        let heaps = server.driver.value!.host.connection_heaps
+        assert(heaps == server.client_limit(), "{heaps} heaps for {server.client_limit()} connections")
+    }
+    // Past that some of the runtime's heaps stay with worldgen, storage and the plugins themselves.
+    assert(server.rpc_set(Setting.MaxPlayers, SettingValue.Int(5000)))
+    assert(server.driver.value!.host.connection_heaps == MAX_CONNECTION_HEAPS)
 }
 
 @test

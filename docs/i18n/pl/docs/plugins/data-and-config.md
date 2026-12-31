@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 Jeśli piszesz wtyczkę dla Calcite, lepiej skorzystaj z opisanych wyżej rekordów i konfiguracji lub z funkcji [`async_file`](async-io.md), która nie blokuje ticka.
 
-Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków. Dozwolone są litery, cyfry oraz znaki `_`, `-` i `.`. Serwer nie wczyta wtyczki, jeśli wskazany katalog należy do innej wtyczki lub zawiera kod źródłowy którejś z wtyczek. Przy tym porównaniu wielkość liter nie ma znaczenia. Jeśli dwie wtyczki wskazują ten sam katalog, serwer nie wczyta żadnej z nich. Usuń jedną albo dodaj dla niej `data_folder` do listy `deny` w pliku `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` operator musi przyznać wtyczce to uprawnienie lub oznaczyć ją jako zaufaną.
+Nazwa musi być zapisana tak samo jak nazwa katalogu i mieć od 1 do 64 znaków. Dozwolone są litery, cyfry oraz znaki `_`, `-` i `.`. Serwer nie wczyta wtyczki, jeśli wskazany katalog należy do innej wtyczki lub zawiera kod źródłowy którejś z wtyczek. Przy tym porównaniu wielkość liter nie ma znaczenia. Jeśli dwie wtyczki wskazują ten sam katalog, serwer nie wczyta żadnej z nich. Usuń jedną albo dodaj dla niej `data_folder` do listy `deny` w pliku `plugins/capabilities.toml`. Przy ustawieniu `require-trusted-plugins=true` operator musi przyznać wtyczce to uprawnienie lub oznaczyć ją jako zaufaną. Calcite umieszcza w katalogu plik `.calcite-owner` z ID wtyczki. Wtyczka nie widzi tego pliku i nie może go zmienić. Konsola raz informuje, który katalog otrzymała wtyczka.
+
+Serwer nie wczyta wtyczki także wtedy, gdy w `plugins/<id>/` jest plik `.calcite-owner` innej wtyczki. W przeciwnym razie potraktowałaby pliki tamtej wtyczki jako własną konfigurację i własny pakiet danych. Przenieś lub usuń ten katalog. Aby zostawić pliki nowej wtyczce, usuń tylko `.calcite-owner`.
 
 | Wywołanie | Działanie |
 | --- | --- |
