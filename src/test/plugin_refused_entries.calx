@@ -1,0 +1,109 @@
+/// A plugin that registers an entry the server refuses reads why in `last_error`, whatever the registry:
+/// the entry, the key of its definition and what was wrong with it (CAL-3133). On native and WASM.
+module test.plugin_refused_entries
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, remove_dir_all, temp_dir}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+
+const NAME: str = "plugin_refused_entries"
+
+// Registers each definition as it loads and logs what `last_error` says after it.
+const GUEST: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    let asked: List<(u32, str, List<u8>)> = [@ASKED@]
+    for (registry, name, definition) in asked {
+        var handle = 0u64
+        let status = abi.registry_register(ctx, registry, name, definition, mut handle)
+        var said = List<u8>()
+        if status < 0 { _ = abi.last_error(ctx, mut said) }
+        _ = abi.log(ctx, 2, "{name}={status} {String.from_utf8(said) ?? String("not text")}")
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 { return 0 }
+"#
+
+// Each entry's registry, name and definition, and what the plugin is told of it.
+fn cases() -> List<(u32, str, str, str)> {
+    return [
+        // The card's own example, whose display is an ID: what a client would be shown is refused.
+        (REGISTRY_BLOCK, "glow", "\{template:'minecraft:light',display:'x:y'\}", "0 "),
+        (REGISTRY_BLOCK, "shout", "\{display:'x:Y'\}", "-1 registry_register: bad_argument: refused:shout's definition: display: Non [a-z0-9/._-] character in path of location: x:Y"),
+        (REGISTRY_BLOCK, "hard", "\{hardness:'very'\}", "-1 registry_register: bad_argument: refused:hard's definition: hardness isn't a number"),
+        (REGISTRY_BLOCK, "soaks", "\{absorbs:['minecraft:water','no way']\}", "-1 registry_register: bad_argument: refused:soaks's definition: absorbs: Non [a-z0-9/._-] character in path of location: minecraft:no way"),
+        (REGISTRY_ITEM, "stack", "\{base:'minecraft:stick',max_stack:300\}", "-1 registry_register: bad_argument: refused:stack's definition: max_stack 300 isn't from 1 to 99"),
+        (REGISTRY_ENTITY_TYPE, "ghost", "\{width:-1.0f\}", "-1 registry_register: bad_argument: refused:ghost's definition: an entity's width and height are 0 or more and finite"),
+        (REGISTRY_MOB_EFFECT, "odd", "\{category:'strange'\}", "-1 registry_register: bad_argument: refused:odd's definition: category strange isn't beneficial, harmful or neutral"),
+        (REGISTRY_MENU, "small", "\{slots:-1\}", "-1 registry_register: bad_argument: refused:small's definition: a menu has at least 0 slots"),
+        (REGISTRY_SOUND_EVENT, "other:beep", "\{\}", "-1 registry_register: bad_argument: other:beep isn't in the namespace refused"),
+    ]
+}
+
+fn build(dir: String, wasm: bool) {
+    var asked = List<String>()
+    for (registry, name, definition, _) in cases() {
+        var bytes = List<u8>()
+        parse(String(definition))!.write_any(mut bytes)!
+        let numbers = bytes.map(|b| "{b}").join(", ")
+        asked.push("({registry}, \"{name}\", [{numbers}])")
+    }
+    assert(build_plugin(dir.copy(), "refused", String(GUEST).replace("@ASKED@", asked.join(", ")), "", wasm), "building the plugin needs calx")
+}
+
+fn exercise(dir: String) {
+    var settings = Settings { dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: "{dir}/universe", trusted: ["refused"] }
+    if is_file("{dir}/plugins/refused.wasm") { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    var told = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Log(_, _, text) => told.push(text.copy()),
+            _ => {},
+        }
+    }
+    let wanted = cases()
+    assert(told.len() == wanted.len(), "{told}")
+    for i in 0..wanted.len() {
+        let want = "{wanted[i].1}={wanted[i].3}"
+        assert(told[i] == want, "{wanted[i].2}: `{told[i]}`, not `{want}`")
+    }
+    host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_REFUSED_ENTRIES") {
+        exercise(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_REFUSED_ENTRIES_FIXTURES")
+    let publish = "CALCITE_BUILD_REFUSED_ENTRIES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["plugins/refused"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all("{root}/{runtime}", dir.copy())!
+        } else {
+            build(dir.copy(), runtime == "wasm")
+        }
+        if let root = variable(publish) {
+            copy_dir_all("{dir}/plugins", "{root}/{runtime}/plugins")!
+            remove_dir_all(dir)!
+            continue
+        }
+        run_child(NAME, "CALCITE_REFUSED_ENTRIES", dir)
+        println("{runtime}: each refusal says why")
+    }
+    println("ok")
+}
