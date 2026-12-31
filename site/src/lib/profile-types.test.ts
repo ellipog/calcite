@@ -102,6 +102,18 @@ test('keeps the steps and the CPU readings, and adds none to an older profile', 
 	for (const key of ['revision', 'steps', 'cpu']) assert.equal(key in older, false);
 });
 
+test("keeps the p95 of a type's calls, and adds none to an older profile", () => {
+	const sample = makeSampleProfile();
+	const row = { type: 'minecraft:zombie', dim: 'minecraft:overworld', total_ns: 6_000_000, calls: 100, max_ns: 1_000_000, count: 5 };
+	const fn = { id: 'pack:tick', total_ns: 200_000, calls: 10, max_ns: 30_000 };
+	const parsed = validateProfile({ ...sample, revision: 5, entities: [{ ...row, p95_ns: 90_000 }, row], block_entities: [{ ...row, p95_ns: 80_000 }], functions: [{ ...fn, p95_ns: 25_000 }, fn] });
+	assert.ok(parsed);
+	assert.deepEqual(parsed.entities.map((e) => e.p95_ns), [90_000, undefined]);
+	assert.equal('p95_ns' in parsed.entities[1], false);
+	assert.equal(parsed.block_entities[0].p95_ns, 80_000);
+	assert.deepEqual(parsed.functions.map((f) => f.p95_ns), [25_000, undefined]);
+});
+
 test('keeps what the pools did and what ticks waited for, and adds none to an older profile', () => {
 	const sample = makeSampleProfile();
 	const pools = [

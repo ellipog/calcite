@@ -93,6 +93,14 @@ An address can also have at most 32 connections open whose players haven't joine
 
 `127.0.0.1` and the addresses of private networks, Tailscale's `100.64.0.0/10` included, have no limit, since a proxy or tunnel you run may give every player one of those. With `velocity-forwarding` on, no address has one. If a proxy or tunnel elsewhere gives all players one public address, raise the limit.
 
+## Late moves
+
+When the server or a player's connection hitches for a moment, several of the player's moves come at once. Vanilla then sends back whoever is fast, such as with a riptide trident or an elytra. Calcite takes those moves if they're no more than the player had time for, each no longer than a single move may be.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | How many ticks of late moves are taken at once, from 0 to 20. A higher number is easier on players with a bad connection, but lets modified clients move further at once. `0` checks moves exactly as vanilla does |
+
 ## Anti-xray
 
 An x-ray client draws the world without its stone, so it shows every ore and buried chest the server sends it. Calcite's anti-xray stops sending what no player can see. It's off by default and comes in layers, each turned on in `calcite.properties`; the others need `hide-ores=true`.
@@ -146,6 +154,18 @@ When thousands of TNT go off together, vanilla works out every explosion in the 
 - While all TNT fits in the time it has, everything goes off in the tick it would in vanilla. Past that, a TNT cannon may miss. Leave the setting off where that matters more than lag.
 
 It's off by default, and does nothing while the server records its inputs.
+
+## Lag machines
+
+Some machines are built to slow a server down, and some farms do it by accident. Two settings in `calcite.properties` limit what vanilla has no limit for. Both are off by default.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | How many other minecarts and boats each one pushes in a tick. In vanilla, every one in a pile pushes all the others, so twice as many take four times as long. `24` suits most servers. `0` means no limit |
+| `falling-block-limit` | `0` | How many blocks, such as sand, gravel and anvils, can be falling in a dimension at once. More stay where they are until others have landed. `5000` suits most servers. `0` means no limit |
+
+- With `vehicle-crowd-limit`, minecarts and boats past the limit pass through each other for that tick. Fewer in one place act as in vanilla.
+- With `falling-block-limit`, all the sand still falls, only later. Until the limit is reached, blocks fall as in vanilla. A stalactite that falls while the limit is reached may break into pieces, and each drops an item.
 
 ## Multithreading
 

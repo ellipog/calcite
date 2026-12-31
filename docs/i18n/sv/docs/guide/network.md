@@ -235,11 +235,14 @@ Varje rad börjar med servern den kommer från, till exempel `[survival]`. Det d
 | `use network` | Går tillbaka till nätverket |
 | `start survival`, `stop survival` | Startar eller stoppar en server. En som du stoppar förblir stoppad tills du startar den |
 | `restart survival`, `restart` | Startar om en server, eller alla i tur och ordning. Spelarna är kvar på den |
+| `update` | Installerar den senaste Calcite. En server kör den först, och sedan startar de andra också om, i tur och ordning. Spelarna är kvar på dem |
 | `stop` | Stoppar allt |
 
 För att göra dig själv till operatör på `survival` skriver du `use survival` och sedan `op YourName`.
 
-`update` och `upgrade` byter ut programmet som alla servrar kör, men startar bara om den server du skriver dem till. Skriv `stop` efteråt och starta nätverket igen, så att allt kör det nya.
+`update` gör samma sak när du skriver det till en server eller som `/update` i spelet. Om det nya bygget inte startar är de andra servrarna kvar på det de har. Själva nätverket, som håller porten, går över till det nya bygget sist, och ingen kopplas från. Resten, till exempel `update check` och `update rollback`, står i [Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades).
+
+`upgrade`, som går till en nyare Minecraft-version, och `update --plugins` gäller en server, så välj den med `use` först. `upgrade` byter också programmet för alla: säkerhetskopiera de andra servrarna före, och stoppa nätverket med `stop` och starta det igen efteråt.
 
 ## Ändra filen {#changing-the-file}
 

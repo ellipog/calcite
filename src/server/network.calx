@@ -294,13 +294,14 @@ import server.cpu_probe.{cpu_limits, cpu_model, in_container}
 import server.cpu_room.{CpuRoom, Rush}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
 import server.sleep.{Slept}
-import server.i18n.{log_sleeping}
+import server.i18n.{log_moves_left_out, log_sleeping}
 import server.stall.{STALL_GAP_NS, STALL_NS, StallJob, TICKS_BEFORE, long_tick_line, write_stall}
 import server.written.{STOP_WAIT_NS, Writing, Written}
 import server.ore_settings.{OreJob, write_ores}
 import server.i18n.{ore_settings_failed}
 import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started, stall_kept, stall_not_kept}
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
+import server.profile_summary.{save_summary}
 import server.threads.{FlushSavers, here as thread_plan}
 import server.sending.{ChunkReveal, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, encode_pending, unsaid_reason, written as write_encoded}
 import world.anti_xray.{Scratch as HideScratch}
@@ -6621,6 +6622,20 @@ struct Player {
     last_good: (f64, f64, f64)? = none
     move_packets: i32 = 0
     known_packets: i32 = 0
+    // Since their last tick ended, the moves of what they steer, the ticks their client ended, and
+    // whether they, or what they steer, went further than vanilla lets them (`moves_late`, D3038).
+    vehicle_moves: i32 = 0
+    tick_ends: i32 = 0
+    moved_late: bool = false
+    // The time, in nanoseconds, their client was owed to move in as that tick ended, less than none
+    // where it moved ahead of it, and when that was, 0 before the first (`move_time`).
+    move_time_owed: i64 = 0
+    move_time_at: u64 = 0
+    // What the log last said of them moving too quickly, and wrongly, and of what they steer.
+    quick_logged: MoveLog = MoveLog()
+    wrong_logged: MoveLog = MoveLog()
+    vehicle_quick_logged: MoveLog = MoveLog()
+    vehicle_wrong_logged: MoveLog = MoveLog()
     floating: bool = false
     floating_ticks: i32 = 0
     // What they steered as their last tick ended, `lastVehicle`, where it was then,
@@ -12550,6 +12565,16 @@ const CHANGE_GAME_MODE: u8 = 3
 // Vanilla's flying speed, which `flyspeed` multiplies.
 const FLYING_SPEED: f32 = 0.05f32
 
+// How long the log says nothing more of a player's moves too quick, or wrong, once it has.
+const MOVE_LOG_NS: u64 = 30000000000
+
+// When the log last said that a player's move was too quick, or wrong, and how many it has left out
+// since (`log_move`, D3038).
+struct MoveLog {
+    at: u64? = none
+    left_out: i32 = 0
+}
+
 // What a move's limit before it's too quick, `moved too quickly`, is multiplied by for a player
 // with these abilities: 1 but for one flying faster than vanilla, with `flyspeed`
 // (D239), the square of how many times vanilla's speed they fly, since the limit is on a move's
@@ -16038,9 +16063,11 @@ impl Network {
         let snap = self.profile_snapshot()
         let res = self.profiler.finish(self.now, snap, some(false), some(true)) else return none
         match write_bytes(path.copy(), res.json.to_bytes()) {
-            ok => return some(path),
+            ok => {},
             err(_) => return none,
         }
+        save_summary(path, res.json)
+        return some(path)
     }
 
     /// Whether a restart that was asked for may begin. While players configure again for a plugin's new
@@ -27981,6 +28008,11 @@ impl Network {
             self.levels[d].runs_commands = true
             // As the functions `schedule` had due may have changed them (CAL-802).
             self.relend_world()
+            self.levels[d].falls_left = -1
+            if self.world.settings.falling_block_limit > 0 {
+                let falling = if let held = self.entities[d] { if let es = held.value { es.list.falling_live(self.levels[d]) } else { 0usize } } else { 0usize }
+                self.levels[d].falls_left = i32.wrap(usize.wrap(self.world.settings.falling_block_limit).saturating_sub(falling))
+            }
             self.levels[d].start_block_ticks()
             var due_by_region = List<(u32, u64)>()
             if self.weather_loan_audit { self.count_due(d, self.levels[d].due_block_ticks(), mut due_by_region) }
@@ -39065,7 +39097,7 @@ impl Network {
         self.refresh_entity_place(d)
     }
 
-    /// Count of successful in-place `try_hopper_pull` fast-path transfers on level `d`.
+    /// Count of `try_hopper_pull`s on level `d` done in place, whether or not one moved an item.
     pub fn hopper_pull_fast_hits(self, d: usize) -> u64 {
         return self.levels[d].hopper_pull_fast_hits
     }
@@ -45202,7 +45234,10 @@ impl Network {
             all = self.pass_fall_left(all, d, left)
         } else if let f = self.block_facts(d) {
             let counted = self.levels[d].counted_at(f, ask.state, ask.x, ask.y, ask.z)
-            if let (fell, modifier, stalagmite) = fall_taken(f, MovementStates.new(f), ask.amount, counted) {
+            let m = self.movement.take() ?? MovementStates.new(f)
+            let taken = fall_taken(f, m, ask.amount, counted)
+            self.movement = some(m)
+            if let (fell, modifier, stalagmite) = taken {
                 all = self.pass_fall(all, d, id, fell, modifier, stalagmite)
             }
         }
@@ -57007,6 +57042,56 @@ impl Network {
         return holds
     }
 
+    // `entity_condition_cached` of the player, whose context `given` one trigger's conditions share,
+    // so what they read of the player isn't copied for each of the thousands a data pack may have.
+    // What `condition` asks beyond it is given for its test alone, but for the scores, which stay,
+    // as nothing changes them till the trigger has gone over its criteria.
+    fn held_condition(mut self, con: Connection, d: usize, loot: Loot, f: Facts, condition: Tag, given: mut LootParams, reqs: CondReqs) -> bool {
+        let own_context = reqs.completion != none or reqs.asks.data or reqs.asks.components or reqs.asks.related or reqs.asks.looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty()
+        if own_context or given.this == none {
+            let me = given.this else return false
+            return self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy())
+        }
+        if reqs.scores and not given.scores_given {
+            given.scores_given = true
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    given.scores.push((holder.copy(), objective.copy(), s.value))
+                }
+            }
+        }
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                given.this = some(self.player_asked_of(con, me, reqs.asks))
+            }
+        }
+        var missing = List<String>()
+        var random = self.levels[d].lend_level_random()
+        let holds = condition_holds(loot, f, self.levels[d], mut random, condition, given, mut missing)
+        self.levels[d].give_back_level_random(random)
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                var e = me
+                e.slots = none
+                e.stats = none
+                e.recipes = none
+                e.advancements = none
+                given.this = some(e)
+            }
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return holds
+    }
+
+    // The context `held_condition` tests the player's conditions in, their entity and the clocks as
+    // they are now, or none where the player can't be read.
+    fn held_context(mut self, con: Connection, d: usize) -> LootParams? {
+        let raw = self.looted(con) else return none
+        return some(LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: self.teamed(some(raw)), clocks: self.clock_totals(d) })
+    }
+
     fn simple_trigger_plan(mut self, loot: Loot, trigger: str, entries: JavaHashMap<Listener, Shared<List<u8>>>) -> Shared<SimpleTriggerPlan> {
         self.fit_conditions(loot)
         if let found = self.simple_trigger_plans.find(trigger) {
@@ -57072,9 +57157,8 @@ impl Network {
         struct_checked: mut bool,
         cur_no_structs: mut bool,
         looted_failed: mut bool,
-        cached_me: mut LootEntity?,
+        held: mut LootParams?,
         cached_looked: mut List<LootEntity>?,
-        cached_clocks: mut List<(String, i64)>?,
         matched_ord: mut List<(usize, Listener)>,
     ) {
         for (ord, key, entry) in list {
@@ -57107,33 +57191,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy()) {
                             matched_ord.push((ord, key.copy()))
                         }
-                    } else if self.entity_condition_cached(con, d, loot, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, loot, f, condition, mut given, reqs) {
                         matched_ord.push((ord, key.copy()))
                     }
                 }
@@ -57175,10 +57251,9 @@ impl Network {
                 }
             }
             var matched_ord = List<(usize, Listener)>()
-            var cached_me: LootEntity? = none
+            var held: LootParams? = none
             var looted_failed = false
             var cached_looked: List<LootEntity>? = none
-            var cached_clocks: List<(String, i64)>? = none
             var biome_checked = false
             var cur_loaded = false
             var cur_biome_id = -1
@@ -57251,7 +57326,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, dim_list,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if not plan.value.any_dim_general.is_empty() {
@@ -57259,7 +57334,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, plan.value.any_dim_general,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if matched_ord.is_empty() {
@@ -57295,10 +57370,9 @@ impl Network {
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
         var matched = List<Listener>()
-        var cached_me: LootEntity? = none
+        var held: LootParams? = none
         var looted_failed = false
         var cached_looked: List<LootEntity>? = none
-        var cached_clocks: List<(String, i64)>? = none
         var biome_checked = false
         var cur_loaded = false
         var cur_biome_id = -1
@@ -57367,33 +57441,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, given.clocks.copy()) {
                             matched.push(key.copy())
                         }
-                    } else if self.entity_condition_cached(con, d, shared.value, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, shared.value, f, condition, mut given, reqs) {
                         matched.push(key.copy())
                     }
                 }
@@ -58131,21 +58197,12 @@ impl Network {
             self.award_recipes(mut con, adv.rewards.recipes)
         }
         if let name = adv.rewards.function {
-            for f in self.library_base..self.functions_loaded {
-                if self.functions[f].id.is_named(name) {
+            if let ok(id) = Identifier.parse(name) {
+                if let f = self.library_function(id) {
                     let slot = con.conn.slot()
-                    var lent = false
-                    if slot < self.connections.len() and self.connections[slot] == none {
-                        self.put_conn(slot, con.copy())
-                        lent = true
-                    }
+                    let lent = self.lend_moved(mut con)
                     self.reward_function(slot, f)
-                    if lent {
-                        if let back = self.take_conn(slot) {
-                            con = back
-                        }
-                    }
-                    break
+                    self.take_lent(mut con, lent)
                 }
             }
         }
@@ -66189,7 +66246,7 @@ impl Network {
         con.player.old_z = con.player.z
         self.do_tick(mut con)
         con.player.tick_count += 1
-        con.player.known_packets = con.player.move_packets
+        self.count_moves(mut con)
         if self.kick_floating(mut con) {
             return none
         }
@@ -68601,6 +68658,8 @@ impl Network {
                 }
             }
             es.list.carts_experimental = self.world_features() & MINECART_IMPROVEMENTS != 0
+            es.list.vehicle_crowd = self.world.settings.vehicle_crowd_limit
+            es.list.note_crowds()
             es.list.max_cart_speed = self.world.game_rules.value_of(String("max_minecart_speed")) ?? 8
             es.list.mob_griefing = self.world.mob_griefing
             es.list.structures = self.structures_on
@@ -69698,6 +69757,11 @@ impl Network {
         }
         let fast = self.levels[d].fast_lava
         let now = self.levels[d].game_time
+        // Where blocks fall as compact ones, which only what meets one makes entities of.
+        var falling = OpenHashSet<i64>()
+        if let held = self.entities[d] {
+            if let es = held.value { falling = es.list.compact_columns() }
+        }
         for push in pushes {
             var lid: (Aabb, (f64, f64, f64))? = none
             var pushed: PistonPush? = none
@@ -69720,6 +69784,17 @@ impl Network {
                 }
                 self.movement = some(states)
                 players = self.piston_players_in(d, p, boxes.copy(), top)
+                // Most moving blocks have nothing in their way.
+                if not players {
+                    var in_way = true
+                    if let held = self.entities[d] {
+                        if let es = held.value { in_way = es.list.piston_meets(p, boxes, top, falling) }
+                    }
+                    if not in_way {
+                        self.send_level_events(d)
+                        continue
+                    }
+                }
             }
             if players {
                 // The players in its way moved first, the level's random and its entities theirs
@@ -69959,7 +70034,7 @@ impl Network {
                         }
                         if cf_ran > 0usize and self.profiler.active and cf_ekind >= 0 {
                             let dt = self.profiler.clock_ns() - p_cf_0
-                            self.profiler.record_actor(false, d, cf_ekind, cf_cx, cf_cz, dt)
+                            self.profiler.record_actors(false, d, cf_ekind, cf_cx, cf_cz, dt, cf_ran)
                         }
                         if let cf = cf_promoted {
                             let tag = self.falling_block_tag_with(codecs, cf.state)
@@ -70020,7 +70095,7 @@ impl Network {
                         if fs_ran > 0usize {
                             if self.profiler.active and fs_ekind >= 0 {
                                 let dt = self.profiler.clock_ns() - p_fs_0
-                                self.profiler.record_actor(false, d, fs_ekind, fs_cx, fs_cz, dt)
+                                self.profiler.record_actors(false, d, fs_ekind, fs_cx, fs_cz, dt, fs_ran)
                             }
                             if fs_dirty or not fast_es.list.is_quiet_after_tick(none) {
                                 pending_ticking = none
@@ -70040,7 +70115,7 @@ impl Network {
                         if is_ran > 0usize {
                             if self.profiler.active and is_ekind >= 0 {
                                 let dt = self.profiler.clock_ns() - p_is_0
-                                self.profiler.record_actor(false, d, is_ekind, is_cx, is_cz, dt)
+                                self.profiler.record_actors(false, d, is_ekind, is_cx, is_cz, dt, is_ran)
                             }
                             if let stop_id = item_stop {
                                 pending_ticking = some(stop_id)
@@ -112919,6 +112994,7 @@ impl Network {
         // `CriteriaTriggers.LOCATION`, every 20 of their ticks (CAL-164).
         if con.player.own_ticks % 20 == 0 {
             self.trigger_simple(mut con, "minecraft:location")
+            self.levels[con.player.dim].expect_map_loot(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
         }
         if self.tracing {
             self.trace_player(con)
@@ -127770,6 +127846,7 @@ impl Network {
                 // `handleClientTickEnd`: a client's tick without a move leaves no known movement
                 // (D417).
                 if not Network.apply_simple_play_state(mut con, p) {
+                    con.player.tick_ends += 1
                     if not con.player.moved_this_tick {
                         con.player.known_x = 0.0
                         con.player.known_y = 0.0
@@ -137353,6 +137430,7 @@ impl Network {
                 if con.player.vehicle != none {
                     return false
                 }
+                con.player.tick_ends += 1
                 if not con.player.moved_this_tick {
                     con.player.known_x = 0.0
                     con.player.known_y = 0.0
@@ -137579,6 +137657,7 @@ impl Network {
                             if let cx_cb_99603 = mut self.connections[slot] {
                                 if let con = mut cx_cb_99603.value {
                                     if not con.held and con.player.vehicle == none {
+                                        con.player.tick_ends += 1
                                         if not con.player.moved_this_tick {
                                             con.player.known_x = 0.0
                                             con.player.known_y = 0.0
@@ -143488,7 +143567,7 @@ impl Network {
         self.disown_profile()
         let snap = self.profile_snapshot()
         let res = self.profiler.finish(self.now, snap, override_share, override_local) else return
-        let saved = self.save_profile_json(res.json.copy())
+        let saved = self.save_profile(res.json.copy())
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
@@ -143504,7 +143583,8 @@ impl Network {
         }
     }
 
-    fn save_profile_json(self, json: String) -> String? {
+    // Writes the profile `json`, and beside it what it says in plain text.
+    fn save_profile(self, json: String) -> String? {
         let folder = "{self.access.server_folder()}/debug/profiling"
         let stem = "calcite-{file_stamp(self.clock)}"
         var name = "{stem}.calcite-profile.json"
@@ -143519,9 +143599,11 @@ impl Network {
         }
         let full = "{folder}/{name}"
         match write_bytes(full.copy(), json.to_bytes()) {
-            ok => return some("debug/profiling/{name}"),
+            ok => {},
             err(_) => return none,
         }
+        save_summary(full, json)
+        return some("debug/profiling/{name}")
     }
 
     // Delivers completed background profile uploads between ticks without ever blocking a tick.
@@ -162092,6 +162174,59 @@ impl Network {
         self.take_lent(mut con, lent)
     }
 
+    // The time, in nanoseconds, the player's client has had to move in and hasn't: what it was owed as
+    // their last tick ended and what's passed since, at most `late-move-ticks` (D3038).
+    fn move_time(self, con: Connection) -> i64 {
+        let at = con.player.move_time_at
+        let since = if at != 0 and self.now > at { i64.wrap(self.now - at) } else { 0 }
+        return (con.player.move_time_owed + since).min(self.tick_rate.nanos.max(1) * i64(self.world.settings.late_move_ticks))
+    }
+
+    // Whether the moves the player's client has sent since their last tick ended, its vehicle's with
+    // them, are more than one and no more than it has had ticks' time for, and one. After a hitch,
+    // here or on the way, its moves come together. Vanilla lets five go little further than two, and
+    // counts six as one, so whoever is fast is sent back. These may go further than that, each no
+    // further from the one before than a single move may (D3038). Never with `late-move-ticks` 0.
+    fn moves_late(self, con: Connection) -> bool {
+        let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
+        return sent > 1 and not self.world.settings.rig_gate and self.world.settings.late_move_ticks > 0 and sent <= self.move_time(con) / self.tick_rate.nanos.max(1) + 1
+    }
+
+    // What their client is owed as their tick ends: its moves since the last taken off, or the ticks it
+    // ended where those are more, as one that stands still sends no moves and isn't late. The one move
+    // more that `moves_late` lets it make is taken off the next tick's.
+    fn count_moves(self, con: mut Connection) {
+        let tick = self.tick_rate.nanos.max(1)
+        // Frozen, no moves are counted, so no time is either.
+        if self.tick_rate.runs {
+            let sent = i64(con.player.move_packets - con.player.known_packets) + i64(con.player.vehicle_moves)
+            let came = sent.max(i64(con.player.tick_ends))
+            con.player.move_time_owed = (self.move_time(con) - came * tick).max(-tick)
+            // A client that froze never sends the ticks it missed, so what's left goes bit by bit while
+            // its ticks come: all of it in four seconds.
+            if came > 0 and con.player.move_time_owed > 0 { con.player.move_time_owed = (con.player.move_time_owed - tick / 4).max(0) }
+        }
+        con.player.move_time_at = self.now
+        con.player.known_packets = con.player.move_packets
+        con.player.vehicle_moves = 0
+        con.player.tick_ends = 0
+        con.player.moved_late = false
+    }
+
+    // Logs `line`, that a move was too quick or wrong, unless such a one was logged a while ago, as who's
+    // fast or whose connection is poor has many. The next one logged says how many weren't (D3038).
+    fn log_move(mut self, last: mut MoveLog, line: own String) {
+        if let at = last.at {
+            if not self.world.settings.rig_gate and self.now >= at and self.now - at < MOVE_LOG_NS {
+                last.left_out += 1
+                return
+            }
+        }
+        let more = if last.left_out > 0 { " {log_moves_left_out(self.locale, last.left_out)}" } else { String() }
+        last = MoveLog { at: some(self.now), left_out: 0 }
+        self.logs.push(Entry.warn("{line}{more}"))
+    }
+
     // `handlePlayerPositionChange` (D420): a move of the player's client to x, y, z turned `y_rot`
     // and `x_rot`, on the ground or not, `ground`, and into something across or not, `horizontal`.
     // Unless their moves aren't checked, `player_movement_check`, one further from where their
@@ -162153,13 +162288,20 @@ impl Network {
         let glides = gliding(con)
         let checks = self.world.movement_check and (not glides or self.world.game_rules.flag("elytra_movement_check"))
         let limit = if glides { 300.0 } else { 100.0 }
-        if runs and checks and not con.player.changing_dimension and xd * xd + yd * yd + zd * zd - expected > limit * f64(packets) * fly_margin(con.player.abilities) {
+        let margin = fly_margin(con.player.abilities)
+        let far = xd * xd + yd * yd + zd * zd - expected > limit * f64(packets) * margin
+        // Further than vanilla lets them, or already further this tick, a move that came late is no
+        // further from the last one than a single move may be, so none goes through what it wouldn't.
+        let (gx, gy, gz) = con.player.last_good ?? (sx, sy, sz)
+        let leaps = step_squared((gx, gy, gz), (tx, ty, tz)) > limit * margin
+        if runs and checks and not con.player.changing_dimension and ((far and (leaps or not self.moves_late(con))) or (con.player.moved_late and leaps)) {
             let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved too quickly! {xd},{yd},{zd}"))
+            self.log_move(mut con.player.quick_logged, "{name} moved too quickly! {xd},{yd},{zd}")
             let (pyr, pxr) = (con.player.y_rot, con.player.x_rot)
             self.teleport(mut con, sx, sy, sz, pyr, pxr)
             return true
         }
+        if runs and checks and far and not con.player.changing_dimension { con.player.moved_late = true }
         let old = box_of(con.player, sx, sy, sz)
         let (lx, ly, lz) = con.player.last_good ?? (sx, sy, sz)
         let dy = ty - ly
@@ -162194,7 +162336,7 @@ impl Network {
         let wrong = not con.player.changing_dimension and wx * wx + wz * wz > 0.0625 and mode != GameType.Creative and not spectator and con.player.impulse_grace == 0
         if wrong {
             let name = con.name.copy() ?? String()
-            self.logs.push(Entry.warn("{name} moved wrongly!"))
+            self.log_move(mut con.player.wrong_logged, "{name} moved wrongly!")
         }
         let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
         if blocked_new {
@@ -162562,6 +162704,7 @@ impl Network {
                     }
                 }
             }
+            if self.tick_rate.runs { con.player.vehicle_moves += 1 }
             let steered = self.steer(d, mut con, vehicle, to, wrap_degrees(v.y_rot), wrap_degrees(v.x_rot), v.on_ground, first, last)
             // Its name as text, `getPlainTextName`, its custom name or its type's (CAL-1398).
             let es = self.take_entities(d)
@@ -162575,7 +162718,8 @@ impl Network {
                 Steered.TooQuick(at, yr, xr) => {
                     let (tx, ty, tz) = to
                     let (fx, fy, fz) = con.player.vehicle_first_good
-                    self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}"))
+                    let line = "{name} (vehicle of {player_name(con)}) moved too quickly! {tx - fx},{ty - fy},{tz - fz}"
+                    self.log_move(mut con.player.vehicle_quick_logged, line)
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
@@ -162583,14 +162727,16 @@ impl Network {
                 // (CAL-1398).
                 Steered.Refused(at, yr, xr, missed) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     let (ax, ay, az) = at
                     self.send(mut con, ClientboundMoveVehicle { x: ax, y: ay, z: az, y_rot: yr, x_rot: xr }, State.Play)
                 },
                 Steered.Taken(from, now, missed, floating) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162609,7 +162755,8 @@ impl Network {
                 },
                 Steered.TakenLiving(from, now, missed, rests) => {
                     if missed > 0.0625 {
-                        self.logs.push(Entry.warn("{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"))
+                        let line = "{name} (vehicle of {player_name(con)}) moved wrongly! {missed.sqrt()}"
+                        self.log_move(mut con.player.vehicle_wrong_logged, line)
                     }
                     self.chunk_move(mut con)
                     let (ox, oy, oz) = from
@@ -162712,7 +162859,13 @@ impl Network {
                 }
             }
         }
-        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, first_good, last_good, flight, fast, rider, players, mut sounds)
+        // Too quick as a player's move is (`position_change`), and 10 blocks however many came is what
+        // vanilla lets it go, `handleMoveVehicle`.
+        let far = es.list.steered_far(vehicle, to, first_good)
+        let leaps = step_squared(last_good, to) > 100.0
+        let quick = (far and (leaps or not self.moves_late(con))) or (con.player.moved_late and leaps)
+        if far and not quick { con.player.moved_late = true }
+        let got = es.list.steered_move(lf, f, m, t, self.levels[d], vehicle, to, y_rot, x_rot, ground, last_good, quick, flight, fast, rider, players, mut sounds)
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -166406,6 +166559,7 @@ impl Network {
             self.living_facts = some(lf)
             return none
         }
+        let m = self.movement.take() ?? MovementStates.new(f)
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
@@ -166417,7 +166571,7 @@ impl Network {
             // Its hurt by its share, its `combat` calls (CAL-2186).
             let lent_turn = self.lend_goal_turn(d, false, entities: entities_address(all))
             var wake_ctx = all.list.take_wake_ctx(some(write_mob_wake_bed))
-            mob.passed_fall_in(lf, f, mut self.levels[d], items, fell, modifier, stalagmite, mut sounds, mut all.list, mut wake_ctx, on)
+            mob.passed_fall_in(lf, f, m, mut self.levels[d], items, fell, modifier, stalagmite, mut sounds, mut all.list, mut wake_ctx, on)
             all.list.path_types = some(wake_ctx.cache)
             if lent_turn { self.end_goal_turn(d) }
             self.give_back_mob_random(d, mut mob, lent_random)
@@ -166436,6 +166590,7 @@ impl Network {
             mob.living.shown_after = kept_after
             all.list.give_back_mob(mob)
         }
+        self.movement = some(m)
         self.items = some(items)
         self.living_facts = some(lf)
         return some(FallShown { id: id, sounds: sounds, shown: shown, after: after })
@@ -166457,7 +166612,9 @@ impl Network {
             var stand = lent
             let before = stand.living.shown.len()
             if let (state, at) = on {
-                stand.living.held_fall(lf, f, MovementStates.new(f), self.levels[d], state, at, fell, mut sounds)
+                let m = self.movement.take() ?? MovementStates.new(f)
+                stand.living.held_fall(lf, f, m, self.levels[d], state, at, fell, mut sounds)
+                self.movement = some(m)
             } else {
                 _ = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
             }
@@ -168423,6 +168580,21 @@ impl Network {
             return false
         }
         self.put_conn(slot, con.copy())
+        return true
+    }
+
+    // `lend_player` with nothing copied: `con` itself put back among the others, and a blank one of
+    // the same slot left in its place until `take_lent` gives it back, closing in case it's never.
+    // Whether it was lent. Until then only its slot and its plugin handle, `plugin_player`, may be
+    // read.
+    fn lend_moved(mut self, con: mut Connection) -> bool {
+        let slot = con.conn.slot()
+        if slot >= self.connections.len() or self.connections[slot] != none {
+            return false
+        }
+        var whole = Connection { conn: con.conn, codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Play, started: true, status_requested: false, last_read: self.now, accepted: con.accepted, closing: true, peer: none, address: String(), ban_ip: String(), ip: String(), login: LoginState.Accepted, login_ticks: 0, transferred: false, query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Play, player: Player() }
+        swap_values(mut whole, mut con)
+        self.put_conn(slot, whole)
         return true
     }
 
@@ -181973,6 +182145,12 @@ fn uncollided(con: mut Connection, dx: f64, dy: f64, dz: f64) {
     con.player.z = con.player.z + dz
 }
 
+// How far `to` is from `from`, squared.
+fn step_squared(from: (f64, f64, f64), to: (f64, f64, f64)) -> f64 {
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    return dx * dx + dy * dy + dz * dz
+}
+
 // `resetPosition` (D420): where the player is kept as where their tick began and where the
 // server last took them.
 fn reset_position(con: mut Connection) {
@@ -183024,7 +183202,7 @@ fn respawned_player(old: Player, information: ClientInformation, random: own Leg
     status.sent_xp = -1
     let inventory = if keeps { old.inventory.copy() } else { Inventory.empty() }
     let selected = if keeps { old.selected } else { 0 }
-    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), told_level: old.told_level, advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
+    return Player { entity_id: old.entity_id, tick_count: old.tick_count, teleport_id: old.teleport_id, awaiting: old.awaiting, awaiting_time: old.awaiting_time, position_this_tick: old.position_this_tick, moved_this_tick: old.moved_this_tick, center_x: old.center_x, center_z: old.center_z, view: old.view, sender: old.sender.copy(), asked: old.asked, last_seen: old.last_seen.copy(), next_chat_index: old.next_chat_index, chat_spam: old.chat_spam, command_spam: old.command_spam, drop_spam: old.drop_spam, session: old.session.copy(), chain: old.chain, signatures: old.signatures.copy(), data: respawn_kept(old.data.copy()), mode: old.mode, previous_mode: old.previous_mode, abilities: abilities, level: old.level, joined: old.joined, dim: dim, selected: selected, inventory: inventory, ender: old.ender.copy(), attributes: attributes, worn: unworn(), ack: old.ack, entity_data: data, status: status, random: some(random), last_death: old.last_death.copy(), told_level: old.told_level, advancements: old.advancements.copy(), recipe_book: old.recipe_book.copy(), stats: old.stats.copy(), first_good: old.first_good, last_good: old.last_good, move_packets: old.move_packets, known_packets: old.known_packets, vehicle_moves: old.vehicle_moves, tick_ends: old.tick_ends, moved_late: old.moved_late, move_time_owed: old.move_time_owed, move_time_at: old.move_time_at, quick_logged: old.quick_logged, wrong_logged: old.wrong_logged, vehicle_quick_logged: old.vehicle_quick_logged, vehicle_wrong_logged: old.vehicle_wrong_logged, floating: old.floating, floating_ticks: old.floating_ticks, entered_nether: old.entered_nether, blast_at: old.blast_at, blast_cause: old.blast_cause.copy(), portal: if keep_all { old.portal } else { none }, seen_credits: old.seen_credits, warden_tracker: old.warden_tracker, shoulder_left: old.shoulder_left.copy(), shoulder_right: old.shoulder_right.copy(), debug_subscriptions: old.debug_subscriptions.copy(), post_effects: old.post_effects.copy() }
 }
 
 // What a respawned player keeps of the data `data` read as they joined (CAL-1135): their tags,

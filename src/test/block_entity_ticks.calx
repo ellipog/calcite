@@ -4379,6 +4379,106 @@ fn edge_java_reads(f: Facts, merging: bool, eager: bool, local: bool) {
     }
 }
 
+// Asks for the chunks one `setChanged` reads of a block in `center`: its own, then those of its
+// neighbours over an edge.
+fn preload_touch(level: Level, center: (i32, i32), over: List<(i32, i32)>) {
+    level.preload_asked_chunk(center.0, center.1)
+    for (cx, cz) in over { level.preload_asked_chunk(cx, cz) }
+}
+
+// Empties the chunks read last, then has the hopper's own chunk be the oldest of the 4, which
+// the first read over an edge evicts.
+fn stale_center(level: Level) {
+    level.clear_reads()
+    for cx in [0, 3, 4, 5] { level.preload_asked_chunk(cx, 0) }
+    level.clear_pending_chunk_tickets()
+}
+
+// A hopper with something in every slot, under containers on a chunk edge. A stack it has no room for is taken out,
+// `setChanged`, and the last of a stack is set back, which is another. Each reads the chunks
+// around it, in turn, also before a later stack that fits.
+fn refused_edge_reads(f: Facts, eager: bool) {
+    var level = flat_level(f)
+    level.profile_be = eager
+    level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    var stone = List<Tag>()
+    for i in 0..5 { stone.push(hopper_slot(i, "minecraft:stone", 1)) }
+    set(mut level, 0, -60, 4, named(f, "hopper"), "hopper at the west edge")
+    set(mut level, 0, -59, 4, named(f, "barrel"), "barrel at the west edge")
+    let held: List<List<i32>> = [[1], [2], [1, 1], [2, 1], [2, 2, 2]]
+    for counts in held {
+        var stacks = List<Tag>()
+        var touches = 0
+        for (i, n) in counts.enumerate() {
+            stacks.push(hopper_slot(i32.wrap(i), "minecraft:dirt", n))
+            touches += if n == 1 { 2 } else { 1 }
+        }
+        level.set_block_entity_value(0, -60, 4, "Items", Tag.List(stone.copy()))
+        level.set_block_entity_value(0, -60, 4, "TransferCooldown", Tag.Int(0))
+        level.set_block_entity_value(0, -59, 4, "Items", Tag.List(stacks.copy()))
+        stale_center(level)
+        level.preload_asked_chunk(0, 0)
+        for _ in 0..touches { preload_touch(level, (0, 0), [(-1, 0)]) }
+        let want = level.asked_chunks_snapshot()
+        stale_center(level)
+        run(mut level, 1)
+        let got = level.asked_chunks_snapshot()
+        assert(got == want, "refused {counts}, profile {eager}, got {got}, wanted {want}")
+        let Tag.Compound(left) = level.block_entity_tag(0, -59, 4) ?? Tag.End else panic("missing barrel")
+        check(left["Items"].java_equals(Tag.List(stacks)), "the barrel's stacks moved")
+    }
+    set(mut level, 0, -59, 4, 0u32, "no barrel")
+    set(mut level, 0, -60, 4, 0u32, "no hopper")
+    let chest = with(f, named(f, "chest"), "facing", "south")
+    set(mut level, 15, -60, 15, named(f, "hopper"), "hopper at a corner")
+    set(mut level, 15, -59, 15, with(f, chest, "type", "right"), "first half")
+    set(mut level, 16, -59, 15, with(f, chest, "type", "left"), "second half")
+    stone[4] = hopper_slot(4, "minecraft:oak_log", 1)
+    level.set_block_entity_value(15, -60, 15, "Items", Tag.List(stone.copy()))
+    level.set_block_entity_value(15, -60, 15, "TransferCooldown", Tag.Int(0))
+    level.set_block_entity_value(15, -59, 15, "Items", Tag.List([hopper_slot(0, "minecraft:dirt", 2)]))
+    level.set_block_entity_value(16, -59, 15, "Items", Tag.List([hopper_slot(0, "minecraft:oak_log", 2)]))
+    stale_center(level)
+    let first: List<(i32, i32)> = [(1, 0), (0, 1)]
+    let second: List<(i32, i32)> = [(1, 1), (0, 0)]
+    // The container found, its other half too, then the dirt refused, the log taken, the hopper
+    // changed, both halves, and the hopper at the end of its turn.
+    level.preload_asked_chunk(0, 0)
+    level.preload_asked_chunk(1, 0)
+    preload_touch(level, (0, 0), first)
+    preload_touch(level, (1, 0), second)
+    preload_touch(level, (0, 0), first)
+    preload_touch(level, (0, 0), first)
+    preload_touch(level, (1, 0), second)
+    preload_touch(level, (0, 0), first)
+    let want = level.asked_chunks_snapshot()
+    stale_center(level)
+    run(mut level, 1)
+    let got = level.asked_chunks_snapshot()
+    assert(got == want, "refused, then taken, profile {eager}, got {got}, wanted {want}")
+    let Tag.Compound(left) = level.block_entity_tag(16, -59, 15) ?? Tag.End else panic("missing chest")
+    check(left["Items"].java_equals(Tag.List([hopper_slot(0, "minecraft:oak_log", 1)])), "the log wasn't taken")
+    // The other half's slots come first here. `suckInItems` looks the chest up once, so the
+    // hopper's own chunk, evicted by the read of that half, is next read by the refused touch.
+    set(mut level, 15, -59, 15, 0u32, "no first half")
+    set(mut level, 16, -59, 15, 0u32, "no second half")
+    let north = with(f, named(f, "chest"), "facing", "north")
+    set(mut level, 15, -59, 15, with(f, north, "type", "left"), "half above the hopper")
+    set(mut level, 16, -59, 15, with(f, north, "type", "right"), "half beside it")
+    level.set_block_entity_value(15, -60, 15, "Items", Tag.List(stone))
+    level.set_block_entity_value(15, -60, 15, "TransferCooldown", Tag.Int(0))
+    level.set_block_entity_value(16, -59, 15, "Items", Tag.List([hopper_slot(0, "minecraft:dirt", 2)]))
+    stale_center(level)
+    level.preload_asked_chunk(0, 0)
+    level.preload_asked_chunk(1, 0)
+    preload_touch(level, (1, 0), second)
+    let beside = level.asked_chunks_snapshot()
+    stale_center(level)
+    run(mut level, 1)
+    let read = level.asked_chunks_snapshot()
+    assert(read == beside, "refused beside, profile {eager}, got {read}, wanted {beside}")
+}
+
 // The receiver ticks first after a run of empty turns. Its failed pull
 // is fast, but the named stone makes the later push use the ordinary
 // transfer. Restoring the previous clock must not undo the receiver's turn.
@@ -4703,6 +4803,7 @@ pub fn main() {
             edge_java_reads(facts(), true, eager, local)
         }
     }
+    for eager in [true, false] { refused_edge_reads(facts(), eager) }
     cooling_hearing()
     empty_receiver_turn()
     first_hopper_timers()

@@ -523,6 +523,15 @@ fn tick(ctx: u64) -> i32 {
     return if status == 0 { i32.wrap(t[0]) } else { status }
 }
 
+fn stack_address(ctx: u64) -> i32 {
+    var stamp = 0i64
+    unsafe {
+        let ptr = addr_of(mut stamp)
+        _ = calcite_v1_server_tick(ctx, ptr)
+        return i32.wrap(ptr.addr())
+    }
+}
+
 fn host_spin(ctx: u64) -> i32 {
     var calls = 0
     while tick(ctx) > 0 {
@@ -564,6 +573,7 @@ fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
         15 => if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(0) ?? -2) },
         16 => recurse(u32.wrap(read_input(ctx).len())),
         17 => host_spin(ctx),
+        18 => stack_address(ctx),
         _ => 0,
     }
 }
@@ -719,6 +729,243 @@ fn recursive_call(inst: mut WasmInstance, host: mut HostBox, slot: mut (dyn Host
     }
     host.end()
     return result
+}
+
+// Replay CLOCK_CUTOFF at the first import with a live wasm32 stack frame. Checking
+// its exact address catches even a single leaked frame long before it wraps below zero.
+fn cutoff_stack(rt: WasmRuntime, bytes: List<u8>) {
+    var p = load(rt, "cutoff", bytes, CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    same(p.on_load(mut slot, load_ctx())!, 0, "load before cutoff")
+    let at = p.on_call(mut slot, region_call(18, 0))!
+    p.limits.replay_import = -2
+    p.limits.replay_cutoff = true
+    for _ in 0..32 {
+        match p.on_call(mut slot, region_call(18, 0)) {
+            ok(_) => panic("missed the recorded cutoff"),
+            err(f) => if let FaultKind.Time(_) = f.kind {} else { panic(f.alert(Locale.En)) },
+        }
+        check(p.global_tick_timed_out(), "expected a tick cutoff")
+    }
+    p.limits.replay_import = -1
+    p.limits.replay_cutoff = false
+    same(p.on_call(mut slot, region_call(18, 0))!, at, "stack address after repeated cutoffs")
+}
+
+// Regression test: an unrelated defined mutable i32 global 0 initialized to 0 (e.g. a counter)
+// must NOT be treated as `__stack_pointer` or rolled back on a non-poisoning cutoff.
+fn cutoff_keeps_global0_counter(rt: WasmRuntime) {
+    // Module:
+    //   type 0: (i64, i32) -> i32      (server_tick import)
+    //   type 1: () -> i32              (calcite_v1_plugin_abi)
+    //   type 2: (i64) -> i32           (calcite_v1_on_load)
+    //   type 3: (i64, i32, i64, i32) -> i32 (calcite_v1_on_call)
+    //   import func 0: calcite_v1.server_tick (type 0)
+    //   func 1: type 1, func 2: type 2, func 3: type 3
+    //   memory 0: min 1
+    //   global 0: mut i32 = i32.const 0
+    //   export: calcite_v1_plugin_abi (func 1), calcite_v1_on_load (func 2),
+    //           calcite_v1_on_call (func 3), memory (mem 0)
+    //   code:
+    //     func 1: i32.const 0x10000; end
+    //     func 2: i32.const 0; end
+    //     func 3: global.get 0; i32.const 1; i32.add; global.set 0;
+    //             local.get 0; i32.const 0; call 0; drop; global.get 0; end
+    let bytes: List<u8> = [
+        0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // Type section (id 1, len 24)
+        0x01, 0x18, 0x04,
+        0x60, 0x02, 0x7e, 0x7f, 0x01, 0x7f,
+        0x60, 0x00, 0x01, 0x7f,
+        0x60, 0x01, 0x7e, 0x01, 0x7f,
+        0x60, 0x04, 0x7e, 0x7f, 0x7e, 0x7f, 0x01, 0x7f,
+        // Import section (id 2, len 26)
+        0x02, 0x1a, 0x01,
+        0x0a, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31,
+        0x0b, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x5f, 0x74, 0x69, 0x63, 0x6b,
+        0x00, 0x00,
+        // Function section (id 3, len 4)
+        0x03, 0x04, 0x03, 0x01, 0x02, 0x03,
+        // Memory section (id 5, len 3)
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        // Global section (id 6, len 6): mut i32 = 0
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,
+        // Export section (id 7, len 76)
+        0x07, 0x4c, 0x04,
+        // "calcite_v1_plugin_abi" (21) -> func 1
+        0x15, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x70, 0x6c, 0x75, 0x67, 0x69, 0x6e, 0x5f, 0x61, 0x62, 0x69, 0x00, 0x01,
+        // "calcite_v1_on_load" (18) -> func 2
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x6c, 0x6f, 0x61, 0x64, 0x00, 0x02,
+        // "calcite_v1_on_call" (18) -> func 3
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03,
+        // "memory" (6) -> mem 0
+        0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        // Code section (id 10, len 32)
+        0x0a, 0x20, 0x03,
+        // func 1 body (len 6): i32.const 65536; end
+        0x06, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0b,
+        // func 2 body (len 4): i32.const 0; end
+        0x04, 0x00, 0x41, 0x00, 0x0b,
+        // func 3 body (len 18):
+        0x12, 0x00,
+        0x23, 0x00,             // global.get 0
+        0x41, 0x01,             // i32.const 1
+        0x6a,                   // i32.add
+        0x24, 0x00,             // global.set 0
+        0x20, 0x00,             // local.get 0
+        0x41, 0x00,             // i32.const 0
+        0x10, 0x00,             // call 0 (server_tick)
+        0x1a,                   // drop
+        0x23, 0x00,             // global.get 0
+        0x0b,                   // end
+    ]
+    var p = load(rt, "counter", bytes, CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    same(p.on_load(mut slot, load_ctx())!, 0, "load counter guest")
+    same(p.on_call(mut slot, region_call(0, 0))!, 1, "counter before cutoff")
+    p.limits.replay_import = -2
+    p.limits.replay_cutoff = true
+    match p.on_call(mut slot, region_call(0, 0)) {
+        ok(_) => panic("missed the recorded cutoff for counter guest"),
+        err(f) => if let FaultKind.Time(_) = f.kind {} else { panic(f.alert(Locale.En)) },
+    }
+    check(p.global_tick_timed_out(), "expected a tick cutoff for counter guest")
+    p.limits.replay_import = -1
+    p.limits.replay_cutoff = false
+    same(p.on_call(mut slot, region_call(0, 0))!, 3, "counter global 0 must not be rolled back by cutoff")
+}
+
+// Regression test: an unnamed mutable i32 global 0 initialized to 65536 and bumped upward by 16
+// (like a stripped bump allocator's heap pointer) must NOT be rolled back by cutoffs.
+fn cutoff_keeps_global0_bump_allocator(rt: WasmRuntime) {
+    let bytes: List<u8> = [
+        0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // Type section (id 1, len 24)
+        0x01, 0x18, 0x04,
+        0x60, 0x02, 0x7e, 0x7f, 0x01, 0x7f,
+        0x60, 0x00, 0x01, 0x7f,
+        0x60, 0x01, 0x7e, 0x01, 0x7f,
+        0x60, 0x04, 0x7e, 0x7f, 0x7e, 0x7f, 0x01, 0x7f,
+        // Import section (id 2, len 26)
+        0x02, 0x1a, 0x01,
+        0x0a, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31,
+        0x0b, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x5f, 0x74, 0x69, 0x63, 0x6b,
+        0x00, 0x00,
+        // Function section (id 3, len 4)
+        0x03, 0x04, 0x03, 0x01, 0x02, 0x03,
+        // Memory section (id 5, len 3)
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        // Global section (id 6, len 8): mut i32 = 65536 (0x80 0x80 0x04)
+        0x06, 0x08, 0x01, 0x7f, 0x01, 0x41, 0x80, 0x80, 0x04, 0x0b,
+        // Export section (id 7, len 76)
+        0x07, 0x4c, 0x04,
+        0x15, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x70, 0x6c, 0x75, 0x67, 0x69, 0x6e, 0x5f, 0x61, 0x62, 0x69, 0x00, 0x01,
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x6c, 0x6f, 0x61, 0x64, 0x00, 0x02,
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03,
+        0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        // Code section (id 10, len 32)
+        0x0a, 0x20, 0x03,
+        0x06, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0b,
+        0x04, 0x00, 0x41, 0x00, 0x0b,
+        0x12, 0x00,
+        0x23, 0x00,             // global.get 0
+        0x41, 0x10,             // i32.const 16
+        0x6a,                   // i32.add
+        0x24, 0x00,             // global.set 0
+        0x20, 0x00,             // local.get 0
+        0x41, 0x00,             // i32.const 0
+        0x10, 0x00,             // call 0 (server_tick)
+        0x1a,                   // drop
+        0x23, 0x00,             // global.get 0
+        0x0b,                   // end
+    ]
+    var p = load(rt, "bump", bytes, CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    same(p.on_load(mut slot, load_ctx())!, 0, "load bump allocator guest")
+    same(p.on_call(mut slot, region_call(0, 0))!, 65552, "bump pointer before cutoffs")
+    p.limits.replay_import = -2
+    p.limits.replay_cutoff = true
+    for _ in 0..32 {
+        match p.on_call(mut slot, region_call(0, 0)) {
+            ok(_) => panic("missed the recorded cutoff for bump guest"),
+            err(f) => if let FaultKind.Time(_) = f.kind {} else { panic(f.alert(Locale.En)) },
+        }
+        check(p.global_tick_timed_out(), "expected a tick cutoff for bump guest")
+    }
+    p.limits.replay_import = -1
+    p.limits.replay_cutoff = false
+    same(p.on_call(mut slot, region_call(0, 0))!, 66080, "bump pointer global 0 must advance across 32 cutoffs")
+}
+
+// Regression test: a small (2048-byte) stripped stack with a downward LLVM prologue
+// (`global.get 0; i32.const 16; i32.sub`) is still restored across cutoffs.
+fn cutoff_restores_small_stack(rt: WasmRuntime) {
+    let bytes: List<u8> = [
+        0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x18, 0x04,
+        0x60, 0x02, 0x7e, 0x7f, 0x01, 0x7f,
+        0x60, 0x00, 0x01, 0x7f,
+        0x60, 0x01, 0x7e, 0x01, 0x7f,
+        0x60, 0x04, 0x7e, 0x7f, 0x7e, 0x7f, 0x01, 0x7f,
+        0x02, 0x1a, 0x01,
+        0x0a, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31,
+        0x0b, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x5f, 0x74, 0x69, 0x63, 0x6b,
+        0x00, 0x00,
+        0x03, 0x04, 0x03, 0x01, 0x02, 0x03,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        // Global section (id 6, len 7): mut i32 = 2048 (0x80 0x10)
+        0x06, 0x07, 0x01, 0x7f, 0x01, 0x41, 0x80, 0x10, 0x0b,
+        0x07, 0x4c, 0x04,
+        0x15, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x70, 0x6c, 0x75, 0x67, 0x69, 0x6e, 0x5f, 0x61, 0x62, 0x69, 0x00, 0x01,
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x6c, 0x6f, 0x61, 0x64, 0x00, 0x02,
+        0x12, 0x63, 0x61, 0x6c, 0x63, 0x69, 0x74, 0x65, 0x5f, 0x76, 0x31, 0x5f,
+        0x6f, 0x6e, 0x5f, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x03,
+        0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        // Code section (id 10, len 39)
+        0x0a, 0x27, 0x03,
+        0x06, 0x00, 0x41, 0x80, 0x80, 0x04, 0x0b,
+        0x04, 0x00, 0x41, 0x00, 0x0b,
+        // func 3 body (len 25): prologue sub 16, call 0, epilogue add 16, return sp
+        0x19, 0x00,
+        0x23, 0x00,             // global.get 0
+        0x41, 0x10,             // i32.const 16
+        0x6b,                   // i32.sub
+        0x24, 0x00,             // global.set 0
+        0x20, 0x00,             // local.get 0
+        0x41, 0x00,             // i32.const 0
+        0x10, 0x00,             // call 0 (server_tick)
+        0x1a,                   // drop
+        0x23, 0x00,             // global.get 0
+        0x41, 0x10,             // i32.const 16
+        0x6a,                   // i32.add
+        0x24, 0x00,             // global.set 0
+        0x23, 0x00,             // global.get 0
+        0x0b,                   // end
+    ]
+    var p = load(rt, "small_stack", bytes, CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    same(p.on_load(mut slot, load_ctx())!, 0, "load small stack guest")
+    same(p.on_call(mut slot, region_call(0, 0))!, 2048, "small stack before cutoffs")
+    p.limits.replay_import = -2
+    p.limits.replay_cutoff = true
+    for _ in 0..32 {
+        match p.on_call(mut slot, region_call(0, 0)) {
+            ok(_) => panic("missed the recorded cutoff for small stack guest"),
+            err(f) => if let FaultKind.Time(_) = f.kind {} else { panic(f.alert(Locale.En)) },
+        }
+        check(p.global_tick_timed_out(), "expected a tick cutoff for small stack guest")
+    }
+    p.limits.replay_import = -1
+    p.limits.replay_cutoff = false
+    same(p.on_call(mut slot, region_call(0, 0))!, 2048, "small stack global 0 restored after 32 cutoffs")
 }
 
 fn guest_stack(rt: WasmRuntime, bytes: List<u8>) {
@@ -1312,6 +1559,10 @@ fn with_wasmtime(calx: String, root: String) {
     faults_and_budgets(rt, basic.copy())
     begun_before(rt, basic.copy())
     nested_backstop(rt, basic.copy())
+    cutoff_stack(rt, basic.copy())
+    cutoff_keeps_global0_counter(rt)
+    cutoff_keeps_global0_bump_allocator(rt)
+    cutoff_restores_small_stack(rt)
     guest_stack(rt, basic.copy())
     worker_pools(rt, basic.copy())
     worker_stores(rt, basic.copy())

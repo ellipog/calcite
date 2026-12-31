@@ -91,6 +91,20 @@ test('a profile is shown in every language, with no English left in the others',
 	}
 });
 
+test("the entity table shows the p95 of a type's calls only for a profile that has it", () => {
+	const show = (p: CalciteProfile) => renderToStaticMarkup(
+		<LocaleProvider locale="en" dict={getClientDict('en')}>
+			<EntitiesPanel profile={p} ticks={p.tick_count} />
+		</LocaleProvider>,
+	);
+	const p = makeSampleProfile();
+	assert.doesNotMatch(show(p), /p95/);
+	p.entities = p.entities.map((e, i) => (i === 0 ? { ...e, p95_ns: 123_400 } : e));
+	const html = show(p);
+	assert.match(html, /p95/);
+	assert.ok(html.includes('123.4'));
+});
+
 function withReadings(ticks: { run_ns?: number; wait_ns?: number; throttled_us?: number }): CalciteProfile {
 	const p = makeSampleProfile();
 	p.revision = 2;

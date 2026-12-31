@@ -93,6 +93,14 @@ Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos ju
 
 `127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
 
+## Movimientos con retraso {#late-moves}
+
+Cuando el servidor o la conexión de un jugador se atasca un momento, varios de sus movimientos llegan a la vez. Vanilla devuelve entonces a quien va rápido, por ejemplo con un tridente con Propulsión acuática o con élitros. Calcite acepta esos movimientos si no son más de los que el jugador tuvo tiempo de hacer y ninguno es más largo de lo que puede ser uno solo.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Cuántos ticks de movimientos con retraso se aceptan a la vez, de 0 a 20. Un número mayor ayuda a los jugadores con mala conexión, pero permite a los clientes modificados avanzar más de una vez. `0` comprueba los movimientos exactamente como vanilla |
+
 ## Anti-xray {#anti-xray}
 
 Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.
@@ -146,6 +154,18 @@ Cuando miles de bloques de TNT explotan a la vez, vanilla calcula cada explosió
 - Mientras toda la TNT quepa en su tiempo, todo explota en el mismo tick que en vanilla. Si no cabe, un cañón de TNT puede fallar. Deja el ajuste desactivado donde eso importe más que el lag.
 
 Está desactivado por defecto y no hace nada mientras el servidor graba sus entradas.
+
+## Máquinas de lag {#lag-machines}
+
+Algunas máquinas se construyen para ralentizar un servidor, y algunas granjas lo hacen sin querer. Dos ajustes de `calcite.properties` limitan lo que vanilla no limita. Ambos están desactivados por defecto.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | A cuántas otras vagonetas y barcas empuja cada una en un tick. En vanilla, en un montón cada una empuja a todas las demás, así que el doble tarda cuatro veces más. `24` va bien en la mayoría de los servidores. `0` significa sin límite |
+| `falling-block-limit` | `0` | Cuántos bloques, como arena, grava y yunques, pueden estar cayendo a la vez en una dimensión. Los demás se quedan donde están hasta que otros hayan aterrizado. `5000` va bien en la mayoría de los servidores. `0` significa sin límite |
+
+- Con `vehicle-crowd-limit`, las vagonetas y barcas que superan el límite se atraviesan durante ese tick. Si hay menos en un mismo sitio, se comportan como en vanilla.
+- Con `falling-block-limit`, toda la arena acaba cayendo, solo que más tarde. Hasta llegar al límite, los bloques caen como en vanilla. Una estalactita que cae con el límite alcanzado puede romperse en trozos, y cada uno suelta un objeto.
 
 ## Varios hilos {#multithreading}
 
