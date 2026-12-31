@@ -123,7 +123,7 @@ import plugin.host.{ConnSnapshot, MAX_EGG_HATCH, NetCall, NetSubject, Post, pars
 import plugin.host.{BanAction, BanFrame, ClockFrame, PersonalSky, WorldChange, WorldRow, show_player_time}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, SoundOptions, Vec3 as AbiVec3}
-import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position, swap_values}
+import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, LATE_USES_MINOR, PacketFx, SOUND_REGISTERED, gateway_position, swap_values}
 import plugin.host.{InventoryChange, InventoryDrop, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BLOCK_CHECK_SUFFOCATES, BLOCK_CHECK_SURVIVES, BlockBox, BlockConditions, BlockPos as PluginBlockPos, BlockSignals, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
@@ -11759,12 +11759,20 @@ struct ClickParts {
 // 1.20.6 came since, which say where they are right before each use of an item by itself: 1 for
 // that move, 2 for its tick's end behind it, which a translator adds, else 0. `held`
 // is what the hand of `step` held before the use that ended it, which may have taken its last.
+// `aimed` is whether that use was on a block or an entity, and `swung` whether the client has swung
+// since, as it does where its own game takes the click.
 struct EndedClick {
     tick: i32
     step: i32
     held: Tag?
     still: i32 = 0
+    aimed: bool = false
+    swung: bool = false
 }
+
+// How many ticks later the rest of a click still counts as its rest: half a second, in which a
+// packet the line lost is sent again (D3041).
+const LATE_USE_TICKS: i32 = 10
 
 impl EndedClick {
     // It at the use `step`, none where that can't be its rest.
@@ -11789,7 +11797,19 @@ impl EndedClick {
     }
 
     fn with_still(self, still: i32) -> EndedClick {
-        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: still }
+        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: still, aimed: self.aimed, swung: self.swung }
+    }
+
+    fn after_swing(self) -> EndedClick {
+        return EndedClick { tick: self.tick, step: self.step, held: self.held.copy(), still: self.still, aimed: self.aimed, swung: true }
+    }
+
+    // How many ticks after the use that ended it its rest may come. Behind a use on a block or an
+    // entity nothing at all in between means that the client's own game went on: had it taken the
+    // click, it had swung. So that's the rest of it also when it comes late. An item used by itself
+    // says less: the next click may begin with the other hand's.
+    fn lasts(self) -> i32 {
+        return if self.aimed and not self.swung { LATE_USE_TICKS } else { 1 }
     }
 
     // What the hand of the use `step` held before the click ended, where it was that hand's use
@@ -11814,7 +11834,7 @@ impl ScheduledPacket {
                 Inbound.Play(PlayIn.UseItem(u)) => c.at(use_step(u.hand, true)),
                 Inbound.Play(PlayIn.UseItemOn(u)) => if c.still == 0 { c.at(use_step(u.hand, false)) } else { none },
                 Inbound.Play(PlayIn.Interact(i)) => if c.still == 0 { c.at(use_step(i.hand, false)) } else { none },
-                Inbound.Play(PlayIn.Punch(_)) => some(c.copy()),
+                Inbound.Play(PlayIn.Punch(_)) => some(c.after_swing()),
                 Inbound.Play(PlayIn.KeepAlive(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.Pong(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c.copy()),
@@ -14145,6 +14165,8 @@ pub struct Network {
     pub copy_reads_all: bool = false
     pub copy_players_read: u64 = 0
     pub copies_for_test: List<String>? = none
+    // `late_uses` for a player without a translator.
+    late_uses_for_test: bool = false
     pub compact_falling_online_enabled: bool = true
     // How many times a player's been paired with one who came to see them, how many of those
     // encoded them anew, and whether those who come to see them together share what they're sent.
@@ -39320,11 +39342,26 @@ impl Network {
     }
 
     /// Sets `connection_use_once` for the player `entity_id`, as a plugin's call does.
-    pub fn set_use_once_for_test(mut self, entity_id: i32, on: bool) {
+    pub fn set_use_once_for_test(mut self, entity_id: i32, on: bool, late: bool = false) {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         con.hooks.use_once = on
         self.put_conn(slot, con)
+        self.late_uses_for_test = late
+    }
+
+    /// How many connections have a translator, and of how many the rest of a click may come late.
+    pub fn late_uses_told_for_test(self) -> (i32, i32) {
+        var (translated, late) = (0, 0)
+        for cx in self.connections {
+            if let cb = cx { if let con = cb.value {
+                if con.hooks.translator != none {
+                    translated += 1
+                    if self.late_uses(con) { late += 1 }
+                }
+            } }
+        }
+        return (translated, late)
     }
 
     /// How many ticks of their own the player `entity_id` has had, `player_tick`.
@@ -117083,7 +117120,7 @@ impl Network {
                 }
             }
             if con.hooks.use_once and (consumed or self.use_ends) {
-                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy() })
+                con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy(), aimed: true })
             }
             // What it dropped, a full composter's bone meal, is made as it's dropped, before its
             // sound (CAL-160); what the use was heard to do is sent as it's done, before what
@@ -117136,6 +117173,24 @@ impl Network {
         return true
     }
 
+    // Whether a use `c`'s client sends now is the rest of a click that's over, with
+    // `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and no later
+    // than `EndedClick.lasts`, as a client that stands still may send nothing between two clicks.
+    fn use_is_over(self, c: Connection) -> bool {
+        let ended = c.use_taken else return false
+        let since = c.player.tick_count - ended.tick
+        return c.hooks.use_once and (since <= 1 or (since <= ended.lasts() and self.late_uses(c)))
+    }
+
+    // Whether the rest of a click may come late from `c`'s client: only where its translator was
+    // built for an API that says when the client's own game took the click. With an older one a
+    // throw right after a door would look the same as that (D3041).
+    fn late_uses(self, c: Connection) -> bool {
+        let i = c.hooks.translator else return self.late_uses_for_test
+        let d = self.driver.value else return false
+        return d.host.plugins[usize(i)].built_minor() >= LATE_USES_MINOR
+    }
+
     // The use `step` of the hand `hand` left out with `connection_use_once`, as it's the rest of a
     // click that's over, `use_is_over`: vanilla's client wouldn't have sent it,
     // `Minecraft.startUseItem` returning at the first use that's taken, or that fails on a block.
@@ -117149,7 +117204,7 @@ impl Network {
         var before: Tag? = none
         if let c = con.use_taken.take() {
             before = c.held_at(step)
-            con.use_taken = some(EndedClick { tick: c.tick, step: step, held: before.copy() })
+            con.use_taken = some(EndedClick { tick: c.tick, step: step, held: before.copy(), aimed: c.aimed, swung: c.swung })
         }
         if let (pos, direction) = on {
             if in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, pos.x, pos.y, pos.z) {
@@ -128399,7 +128454,7 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
-                if use_is_over(con) and u.sequence >= 0 {
+                if self.use_is_over(con) and u.sequence >= 0 {
                     self.leave_out_use(mut con, u.hand, use_step(u.hand, false), some(u.sequence), some((u.pos, u.direction)))
                     return true
                 }
@@ -128414,7 +128469,7 @@ impl Network {
                     return true
                 }
                 self.mark_carried(mut con)
-                if use_is_over(con) and u.sequence >= 0 {
+                if self.use_is_over(con) and u.sequence >= 0 {
                     self.leave_out_use(mut con, u.hand, use_step(u.hand, true), some(u.sequence), none)
                     return true
                 }
@@ -128426,7 +128481,7 @@ impl Network {
                 }
                 let hand = i.hand
                 let step = use_step(hand, false)
-                if use_is_over(con) {
+                if self.use_is_over(con) {
                     self.leave_out_use(mut con, hand, step, none, none)
                     return true
                 }
@@ -128437,7 +128492,7 @@ impl Network {
                 let open = self.interact_with(mut con, i)
                 end_use_cooled(mut con, was_using, cooled)
                 if con.hooks.use_once and self.use_ends {
-                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step, held: before })
+                    con.use_taken = some(EndedClick { tick: con.player.tick_count, step: step, held: before, aimed: true })
                 }
                 return open
             },
@@ -182786,14 +182841,6 @@ fn fails_on_blocks(stack: Tag, kind: String) -> bool {
 // clicked, then what it holds by itself, the main hand before the other.
 fn use_step(hand: i32, alone: bool) -> i32 {
     return (if hand == 1 { 2 } else { 0 }) + (if alone { 1 } else { 0 })
-}
-
-// Whether a use `c`'s client sends now is the rest of a click that's over, with
-// `connection_use_once`: a later step right behind it, which `run_scheduled` sees to, and in the
-// same tick or the next, as a client that stands still may send nothing between two clicks.
-fn use_is_over(c: Connection) -> bool {
-    let ended = c.use_taken else return false
-    return c.hooks.use_once and c.player.tick_count - ended.tick <= 1
 }
 
 fn pending_quit(c: Connection) -> bool {
