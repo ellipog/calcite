@@ -4,20 +4,20 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array}
 import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, AWT_RECTANGLE, BYTE_ARRAY, COLOR_SPACE, COMPONENT_COLOR_MODEL, DATA_BUFFER_BYTE, DATA_BUFFER_INT, DIRECT_COLOR_MODEL, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_COLOR_MODEL, INT_ARRAY, WRITABLE_RASTER}
 import jrt.data.{Data}
-import jrt.images.{ACROSS, BYTES_ABGR, BYTES_BGR, FIRST, GRAY, HEIGHT, INDEXED, INT_ARGB, INT_BGR, INT_RGB, MODEL, PIXELS, PRE_ARGB, RASTER, TYPE, WIDTH, cannot, check_place, is_solid, new_image, put_back, taken, worked_out}
+import jrt.images.{ACROSS, BYTES_ABGR, BYTES_BGR, CLEAR_ONE, CUSTOM, FEW_COLORS, FIRST, GRAY, HEIGHT, HOW_CLEAR, INDEXED, INT_ARGB, INT_BGR, INT_RGB, MODEL, OPAQUE, PIXELS, PRE_ARGB, RASTER, TRANSLUCENT, TYPE, WIDTH, as_color, cannot, check_place, init_indexed, is_solid, new_image, put_back, put_palette, taken, worked_out}
 import jrt.vm.{Vm}
 
 // The numbers behind a `BufferedImage`: its `Raster`, the `DataBuffer` that holds them, and the `ColorModel` that says
 // what they mean. A raster has the image's own array and the same places in it, so `jrt.images` reads both.
 
-/// How many numbers a pixel has: red, green and blue, then alpha, or the one of a gray or a palette's.
+/// How many numbers a pixel has: red, green and blue, then alpha, a gray and then its alpha, or the one of a gray or a palette's.
 fn bands(kind: i32) -> i32 {
-    return if is_solid(kind) { 3 } else if kind == INT_ARGB or kind == PRE_ARGB or kind == BYTES_ABGR { 4 } else { 1 }
+    return if is_solid(kind) { 3 } else if kind == CUSTOM { 2 } else if kind == INT_ARGB or kind == PRE_ARGB or kind == BYTES_ABGR { 4 } else { 1 }
 }
 
 // Where a band is in a color as `taken` gives it.
 fn shift_of(kind: i32, band: i32) -> u32 {
-    return if bands(kind) == 1 { 0 } else {
+    return if bands(kind) <= 2 { if band == 0 { 0 } else { 24 } } else {
         match band {
             0 => 16,
             1 => 8,
@@ -28,7 +28,7 @@ fn shift_of(kind: i32, band: i32) -> u32 {
 }
 
 fn is_known(kind: i32) -> bool {
-    return [INT_RGB, INT_ARGB, PRE_ARGB, INT_BGR, BYTES_BGR, BYTES_ABGR, GRAY, INDEXED].contains(kind)
+    return [INT_RGB, INT_ARGB, PRE_ARGB, INT_BGR, BYTES_BGR, BYTES_ABGR, GRAY, FEW_COLORS, INDEXED, CUSTOM].contains(kind)
 }
 
 // A raster has the numbers as they are, so one doesn't know that colors have their alpha worked into them: only the model does.
@@ -46,7 +46,7 @@ pub fn raster_of(vm: mut Vm, image: Ref) -> Ref ! Thrown {
     }
     let kind = vm.peek_i(image, TYPE)
     let array = vm.peek_r(image, PIXELS)
-    if not is_known(kind) or (kind == INDEXED and vm.class_at(array) != BYTE_ARRAY) {
+    if not is_known(kind) or (kind == CUSTOM and vm.class_at(array) != BYTE_ARRAY) {
         fail cannot(mut vm, "java/awt/image/BufferedImage.getRaster of an image of the type {kind}")
     }
     let a1 = vm.peek_i(image, WIDTH)
@@ -88,7 +88,8 @@ fn bytes_in(kind: i32) -> i32 {
     return match kind {
         BYTES_BGR => 3,
         BYTES_ABGR => 4,
-        GRAY | INDEXED => 1,
+        CUSTOM => 2,
+        GRAY | FEW_COLORS | INDEXED => 1,
         _ => 0,
     }
 }
@@ -124,7 +125,9 @@ pub fn raster_like_whole(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ java/awt/image/ColorModel.createCompatibleWritableRaster(II)Ljava/awt/image/WritableRaster;
 pub fn raster_for(vm: mut Vm, model: Ref, w: i32, h: i32) -> Ref ! Thrown {
     let kind = try vm.get_i(model, 0)
-    return try fresh(mut vm, w, h, kind)
+    // Of a palette with few bits it's one Java packs.
+    let its = if kind == INDEXED and [1, 2, 4].contains(vm.peek_i(model, 1)) { FEW_COLORS } else { kind }
+    return try fresh(mut vm, w, h, its)
 }
 
 // The numbers an `int[]` holds.
@@ -467,6 +470,8 @@ pub fn buffer_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if had != NULL {
         return had
     }
+    // Java has several pixels in each byte there, which a plugin could change.
+    if vm.peek_i(this, TYPE) == FEW_COLORS { fail cannot(mut vm, "java/awt/image/Raster.getDataBuffer of a picture with fewer than 8 bits a pixel") }
     let array = vm.peek_r(this, PIXELS)
     let class = if vm.class_at(array) == BYTE_ARRAY { DATA_BUFFER_BYTE } else { DATA_BUFFER_INT }
     let made = vm.new_object(class)
@@ -553,18 +558,12 @@ pub fn buffer_set(vm: mut Vm, this: Ref, at: i32, v: i32) ! Thrown {
 // `ColorModel`. refs: a palette, an int[] of colors, or null. prims: the type of image it's for, and of a palette how
 // many bits its places have, which of its colors is the clear one or -1, and how clear any is, as `Transparency` has it.
 
-const CLEAR_ONE: usize = 2
-const HOW_CLEAR: usize = 3
-const OPAQUE: i32 = 1
-const BITMASK: i32 = 2
-const TRANSLUCENT: i32 = 3
-
 fn new_model(vm: mut Vm, kind: i32) -> Ref {
     let made = vm.new_object(if bytes_in(kind) == 0 { DIRECT_COLOR_MODEL } else { COMPONENT_COLOR_MODEL })
     vm.put_i(made, 0, kind)
     vm.put_i(made, 1, if bytes_in(kind) == 0 { if bands(kind) == 4 { 32 } else { 24 } } else { bytes_in(kind) * 8 })
     vm.put_i(made, CLEAR_ONE, -1)
-    vm.put_i(made, HOW_CLEAR, if bands(kind) == 4 { TRANSLUCENT } else { OPAQUE })
+    vm.put_i(made, HOW_CLEAR, if bands(kind) % 2 == 0 { TRANSLUCENT } else { OPAQUE })
     return made
 }
 
@@ -575,7 +574,7 @@ pub fn model_of(vm: mut Vm, image: Ref) -> Ref ! Thrown {
         return model
     }
     let kind = vm.peek_i(image, TYPE)
-    if not is_known(kind) or kind == INDEXED {
+    if not is_known(kind) or kind == INDEXED or (kind == CUSTOM and vm.class_at(vm.peek_r(image, PIXELS)) != BYTE_ARRAY) {
         fail cannot(mut vm, "java/awt/image/BufferedImage.getColorModel of an image of the type {kind}")
     }
     return new_model(mut vm, kind)
@@ -609,7 +608,7 @@ pub fn model_clear(vm: Vm, this: Ref) -> i32 ! Thrown {
 //@ java/awt/image/BufferedImage.getTransparency()I
 pub fn image_clear(vm: Vm, this: Ref) -> i32 ! Thrown {
     let model = try vm.get_r(this, MODEL)
-    return if model != NULL { vm.peek_i(model, HOW_CLEAR) } else if bands(vm.peek_i(this, TYPE)) == 4 { TRANSLUCENT } else { OPAQUE }
+    return if model != NULL { vm.peek_i(model, HOW_CLEAR) } else if bands(vm.peek_i(this, TYPE)) % 2 == 0 { TRANSLUCENT } else { OPAQUE }
 }
 
 //@ java/awt/image/ColorModel.getPixelSize()I
@@ -625,7 +624,7 @@ pub fn model_parts(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 //@ java/awt/image/ColorModel.getNumColorComponents()I
 pub fn model_colors(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return if (try vm.get_i(this, 0)) == GRAY { 1 } else { 3 }
+    return if [GRAY, CUSTOM].contains(try vm.get_i(this, 0)) { 1 } else { 3 }
 }
 
 //@ java/awt/image/ColorModel.getComponentSize(I)I
@@ -653,7 +652,8 @@ fn meant(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
     let kind = try vm.get_i(this, 0)
     if kind == INDEXED {
         let palette = vm.peek_r(this, 0)
-        return try vm.load_i(palette, pixel)
+        let bits = vm.peek_i(this, 1)
+        return try vm.load_i(palette, if bits < 31 { pixel & ((1 << u32.wrap(bits)) - 1) } else { pixel })
     }
     if bytes_in(kind) > 1 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "More than one component per pixel")
@@ -663,7 +663,7 @@ fn meant(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
         INT_BGR => raw(INT_BGR, pixel) | i32.wrap(0xff000000u32),
         INT_ARGB => pixel,
         PRE_ARGB => worked_out(pixel),
-        _ => fail cannot(mut vm, "java/awt/image/ColorModel.getRGB of a gray"),
+        _ => as_color(pixel & 0xff),
     }
 }
 
@@ -712,7 +712,7 @@ pub fn space_named(vm: mut Vm, which: i32) -> Ref ! Thrown {
 
 //@ java/awt/image/ColorModel.getColorSpace()Ljava/awt/color/ColorSpace;
 pub fn model_space(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let is_one = (try vm.get_i(this, 0)) == GRAY
+    let is_one = [GRAY, CUSTOM].contains(try vm.get_i(this, 0))
     return try space_named(mut vm, if is_one { IS_GRAY } else { IS_SRGB })
 }
 
@@ -740,32 +740,6 @@ fn check_palette(vm: mut Vm, bits: i32, size: i32) ! Thrown {
     if size < 1 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Map size ({size}) must be >= 1")
     }
-}
-
-// Sets a palette up from its colors, of which the one at `clear` is clear, whatever it says.
-fn put_palette(vm: mut Vm, this: Ref, bits: i32, colors: own List<i32>, clear: i32) {
-    var all = colors
-    var first_clear = -1
-    var how = OPAQUE
-    for i in 0..all.len() {
-        if i32.wrap(i) == clear {
-            all[i] = all[i] & 0xffffff
-        }
-        let solid = (all[i] >> 24) & 0xff
-        if solid == 0 {
-            how = how.max(BITMASK)
-            if first_clear < 0 { first_clear = i32.wrap(i) }
-        } else if solid != 255 {
-            how = TRANSLUCENT
-        }
-    }
-    let chosen = if clear >= 0 and usize.wrap(clear) < all.len() { clear } else { first_clear }
-    let palette = vm.new_with(INT_ARRAY, Data.Ints(all))
-    vm.put_r(this, 0, palette)
-    vm.put_i(this, 0, INDEXED)
-    vm.put_i(this, 1, bits)
-    vm.put_i(this, CLEAR_ONE, chosen)
-    vm.put_i(this, HOW_CLEAR, how)
 }
 
 fn palette_from(vm: mut Vm, this: Ref, bits: i32, size: i32, reds: Ref, greens: Ref, blues: Ref, alphas: Ref, clear: i32) ! Thrown {
@@ -867,21 +841,22 @@ pub fn palette_alphas(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     try palette_part(mut vm, this, to, 24)
 }
 
-/// Only those with a byte for a pixel: the ones with less pack several into it.
 //@ java/awt/image/BufferedImage.<init>(IIILjava/awt/image/IndexColorModel;)V
 pub fn image_with_palette(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, model: Ref) ! Thrown {
     if kind != INDEXED and kind != 12 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid image type ({kind}).  Image type must be either TYPE_BYTE_BINARY or  TYPE_BYTE_INDEXED")
     }
     try vm.not_null(model)
-    if kind == 12 {
-        fail cannot(mut vm, "a java/awt/image/BufferedImage of the type 12")
+    if kind == FEW_COLORS and (try palette_size(vm, model)) > 16 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Color map for TYPE_BYTE_BINARY must have no more than 16 entries")
     }
-    let raster = try fresh(mut vm, w, h, INDEXED)
-    let a1 = vm.peek_r(raster, PIXELS)
-    new_image(mut vm, this, w, h, INDEXED, a1)
-    vm.put_r(this, MODEL, model)
-    vm.put_r(this, RASTER, raster)
+    if w <= 0 or h <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) must be > 0")
+    }
+    if i64(w) * i64(h) > i64(i32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) are too large")
+    }
+    try init_indexed(mut vm, this, w, h, kind, model)
 }
 
 /// The picture is the raster's from then on.
@@ -889,7 +864,7 @@ pub fn image_with_palette(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, mode
 pub fn image_over(vm: mut Vm, this: Ref, model: Ref, raster: Ref, _worked_in: bool, _about: Ref) ! Thrown {
     let its_kind = try vm.get_i(raster, TYPE)
     let is_palette = vm.is_a(model, INDEX_COLOR_MODEL)
-    let wanted = if is_palette { INDEXED } else { try vm.get_i(model, 0) }
+    let wanted = if is_palette { if its_kind == FEW_COLORS { FEW_COLORS } else { INDEXED } } else { try vm.get_i(model, 0) }
     // A raster of one byte each is a gray's as well as a palette's.
     let fits = wanted == its_kind or (wanted == PRE_ARGB and its_kind == INT_ARGB) or (bytes_in(wanted) == 1 and bytes_in(its_kind) == 1)
     if not fits {

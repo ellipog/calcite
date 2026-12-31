@@ -4,8 +4,7 @@ import jrt.awt_color.{new_color}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{ALPHA_COMPOSITE, AWT_COLOR, AWT_RECTANGLE, BASIC_STROKE, BUFFERED_IMAGE, BYTE_ARRAY, DOUBLE_LINE, DOUBLE_RECTANGLE, FLOAT_ARRAY, FLOAT_LINE, FLOAT_RECTANGLE, GRADIENT_PAINT, GRAPHICS_IMPL, HINT_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, RENDERING_HINTS, RENDERING_KEY}
 import jrt.data.{Data}
-import jrt.images
-import jrt.images.{HEIGHT, TYPE, WIDTH, as_colors, as_drawn, cannot, gray, init as init_image, is_gray, is_solid, put_back, taken}
+import jrt.images.{HEIGHT, TYPE, WIDTH, as_colors, as_drawn, cannot, drawn_gray, gray, init as init_image, is_gray, is_solid, put_back, put_colors, taken}
 import jrt.lang.{library_enum}
 import jrt.maps.{init as init_map, put as map_put, put_all}
 import jrt.gradients
@@ -664,20 +663,14 @@ fn ink_of(vm: Vm, g: Ref) -> Ink {
     return gradients.ink(vm, paint, at_of(vm, g)) ?? ink
 }
 
-fn check_colors(vm: mut Vm, image: Ref) ! Thrown {
-    if is_gray(vm.peek_i(image, TYPE)) {
-        fail cannot(mut vm, "drawing a color onto a gray java/awt/image/BufferedImage")
-    }
-}
-
 // Colors each pixel by how much of it is covered.
 fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, ink: Ink) ! Thrown {
-    try check_colors(mut vm, image)
     let (rule, solid) = rule_of(vm, g)
     let mask = vm.peek_r(g, MASK)
     let across = vm.peek_i(image, WIDTH)
-    let opaque = is_solid(vm.peek_i(image, TYPE))
-    var pixels = taken(vm, image, cover.x, cover.y, cover.w, cover.h)
+    let kind = vm.peek_i(image, TYPE)
+    let opaque = is_solid(kind) or is_gray(kind)
+    var pixels = colors_there(vm, image, cover.x, cover.y, cover.w, cover.h)
     for i in 0..pixels.len() {
         let much = i32(cover.much[i])
         if much == 0 {
@@ -688,22 +681,22 @@ fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, ink: Ink) ! Thrown 
         if mask != NULL and (try vm.load_b(mask, y * across + x)) == 0 {
             continue
         }
-        let color = ink.at(x, y)
+        let color = if is_gray(kind) { grayed(ink.at(x, y)) } else { ink.at(x, y) }
         let v = combined(rule, if solid == 255 { color } else { faded(color, solid) }, pixels[i], much)
         pixels[i] = if opaque { v | i32.wrap(0xff000000u32) } else { v }
     }
     put_colors(mut vm, image, cover.x, cover.y, cover.w, cover.h, pixels)
 }
 
-// Colors back into an image, whose palette may only have some near them.
-fn put_colors(vm: mut Vm, image: Ref, x: i32, y: i32, w: i32, h: i32, colors: List<i32>) {
-    let model = vm.peek_r(image, 1)
-    if model == NULL {
-        put_back(mut vm, image, x, y, w, h, colors)
-        return
-    }
-    let places = colors.map(|v| images.nearest_in(vm, model, v))
-    put_back(mut vm, image, x, y, w, h, places)
+// The colors of part of an image that's drawn on. One of grays has them as its numbers, each a color.
+fn colors_there(vm: Vm, image: Ref, x: i32, y: i32, w: i32, h: i32) -> List<i32> {
+    let there = as_colors(vm, image, taken(vm, image, x, y, w, h))
+    return if is_gray(vm.peek_i(image, TYPE)) { there.map(|v| gray(v)) } else { there }
+}
+
+// A color as a gray image has it once it's drawn onto that, as solid as it is.
+fn grayed(v: i32) -> i32 {
+    return (v & ~0xffffff) | (gray(drawn_gray(v)) & 0xffffff)
 }
 
 // Whether a shape is a rectangle or a line, which Java draws in a way of its own.
@@ -912,9 +905,7 @@ fn draw_part(vm: mut Vm, g: Ref, from: Ref, part: Limits, m: Matrix, under: Ref)
     }
     let gray_from = is_gray(vm.peek_i(from, TYPE))
     let gray_to = is_gray(vm.peek_i(to, TYPE))
-    if gray_to and not gray_from {
-        fail cannot(mut vm, "java/awt/Graphics.drawImage of a color image onto a gray one")
-    }
+
     // The rectangle around where its corners go.
     var (left, top, right, bottom) = (f64.INFINITY, f64.INFINITY, -f64.INFINITY, -f64.INFINITY)
     for (x, y) in [(its.left, its.top), (its.right, its.top), (its.right, its.bottom), (its.left, its.bottom)] {
@@ -928,19 +919,17 @@ fn draw_part(vm: mut Vm, g: Ref, from: Ref, part: Limits, m: Matrix, under: Ref)
     if area.is_empty() {
         return
     }
-    let how = if gray_to { 0 } else { try between(mut vm, g) }
+    let how = if gray_to and gray_from { 0 } else { try between(mut vm, g) }
     let (rule, solid) = rule_of(vm, g)
     let mask = vm.peek_r(g, MASK)
     let across = vm.peek_i(to, WIDTH)
-    let opaque = is_solid(vm.peek_i(to, TYPE))
+    let opaque = is_solid(vm.peek_i(to, TYPE)) or gray_to
     let below = if under == NULL { 0 } else { vm.peek_i(under, 0) }
     var source = as_drawn(vm, from, as_colors(vm, from, taken(vm, from, 0, 0, w, h)))
-    if gray_from and not gray_to {
-        // Drawn onto colors, a gray stays the number it is.
-        source = source.map(|v| gray(v))
-    }
+    // Drawn onto colors or grays, a gray stays the number it is.
+    if gray_from { source = source.map(|v| gray(v)) }
     let (wide, high) = (area.right - area.left, area.bottom - area.top)
-    var pixels = taken(vm, to, area.left, area.top, wide, high)
+    var pixels = colors_there(vm, to, area.left, area.top, wide, high)
     var at: usize = 0
     for row in area.top..area.bottom {
         for column in area.left..area.right {
@@ -955,11 +944,8 @@ fn draw_part(vm: mut Vm, g: Ref, from: Ref, part: Limits, m: Matrix, under: Ref)
                 continue
             }
             var v = sampled(source, w, h, its_x, its_y, how)
-            if gray_to {
-                pixels[at - 1] = v
-                continue
-            }
             if under != NULL { v = combined(OVER, v, below, 255) }
+            if gray_to and not gray_from { v = grayed(v) }
             let made = combined(rule, if solid == 255 { v } else { faded(v, solid) }, pixels[at - 1], 255)
             pixels[at - 1] = if opaque { made | i32.wrap(0xff000000u32) } else { made }
         }
