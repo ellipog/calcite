@@ -104,7 +104,7 @@ import world.portal.{PortalLevel, replaceable_run}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
-import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
+import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
@@ -41466,6 +41466,27 @@ fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
     return true
 }
 
+// Whether each of the container's `slots` slots holds a stack that's full or that none of `offered`
+// goes on.
+fn refuses_all(tag: Tag, offered: List<Tag>, loot: Loot, slots: usize) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    if fields.contains("LootTable") { return false }
+    let Tag.List(items) = fields.find("Items") else return false
+    if items.len() != slots or not ordered_slot_indices(items, i32.wrap(slots)) { return false }
+    for here in items {
+        let Tag.Compound(stack) = here else return false
+        let Tag.Str(id) = stack.find("id") else return false
+        for given in offered {
+            let Tag.Compound(one) = given else return false
+            let Tag.Str(name) = one.find("id") else return false
+            if id != name or not same_held_components(here, given) { continue }
+            let Tag.Int(count) = stack.find("count") else return false
+            if count < loot.items.max_stack_size(here) { return false }
+        }
+    }
+    return true
+}
+
 // slots_of installs a stack for each in-range compound. Later
 // entries can overwrite that slot but cannot leave it empty.
 fn has_hopper_stack(items: List<Tag>) -> bool {
@@ -42691,6 +42712,23 @@ impl Level {
         if other.chunk() != pos.chunk() { return false }
         let there = chunk.find(other) else return false
         return matches(there)
+    }
+
+    // Whether the large chest at `into` has no room for anything the hopper at `from` holds. Each
+    // stack the hopper offers is then taken out and put straight back, which leaves no trace.
+    fn large_chest_refuses(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, loot: Loot) -> bool {
+        if state >= STATE_COUNT or f.get_name(state, "type") == some(String("single")) { return false }
+        if self.replay_old_saves or self.mining_view or self.changes.data { return false }
+        if f.any_callbacks(BLOCK_CONTAINER) or f.any_callbacks(BLOCK_HOLDS) { return false }
+        if self.waits(from.chunk().pack(), from) or self.waits(into.chunk().pack(), into) { return false }
+        let chunk = self.columns.block_entities.find(from.chunk().pack()) else return false
+        let Tag.Compound(hopper) = chunk.find(from) else return false
+        if hopper.contains("LootTable") { return false }
+        let Tag.List(offered) = hopper.find("Items") else return false
+        // Saving the hopper would put slots that are out of order right, and taking a stack out
+        // may number its adventure predicates.
+        if not ordered_slot_indices(offered, 5) or offered.any(|stack| wants_mark(some(stack.copy()))) { return false }
+        return self.chest_matches(f, into, state, |tag: Tag| refuses_all(tag, offered, loot, 27))
     }
 
     fn inspect_hopper_transfer(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, into_ticked: bool) -> (i32, i32, String, i32)? {
@@ -45186,6 +45224,7 @@ impl BlockLevel for Level {
                 if self.chest_matches(f, into, state, |tag: Tag| packed_inventory(tag, loot.value, 27, exact: false)) {
                     return some(false)
                 }
+                if self.large_chest_refuses(f, from, into, state, loot.value) { return some(false) }
             }
             return none
         }
