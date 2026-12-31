@@ -43,7 +43,7 @@ import server.link.{PlayerFileInput, PlayerFileTape}
 import std.env.{os}
 import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
 import std.lz4.{xxh32}
-import std.path.{file_name, join}
+import std.path.{file_name, join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -273,6 +273,18 @@ impl Owner {
     fn text(self) -> String { return "{self.id}\n{self.folder}\n{if self.found { "found\n" } else { "" }}" }
 }
 
+// Whether `one` and `other` in `plugins` are one folder: the same name, or where only the letters' case
+// differs, on a disk that takes the two for one.
+fn one_folder(plugins: String, one: String, other: String) -> bool {
+    if one == other { return true }
+    if one.to_lower_root() != other.to_lower_root() { return false }
+    let ok(names) = list(plugins) else return false
+    if names.contains(one) and names.contains(other) { return false }
+    let ok(some(_)) = kind(join(plugins, one)) else return false
+    let ok(some(_)) = kind(join(plugins, other)) else return false
+    return true
+}
+
 /// Whose the folder at `folder` is, or none where no plugin had it. A copy under another name, or one
 /// that was moved, is nobody's. A link isn't followed.
 pub fn owner_of(folder: String) -> Owner? {
@@ -283,8 +295,7 @@ pub fn owner_of(folder: String) -> Owner? {
     let text = String.from_utf8(bytes) else return none
     let lines = text.trim().split("\n").map(|l| l.trim().copy())
     if lines.len() < 2 or id_problem(lines[0]) != none { return none }
-    let name = file_name(folder) ?? String()
-    if lines[1].to_lower_root() != name.to_lower_root() { return none }
+    if not one_folder(parent_dir(folder) ?? String("."), file_name(folder) ?? String(), lines[1]) { return none }
     return some(Owner { id: lines[0].copy(), folder: lines[1].copy(), found: lines.len() > 2 })
 }
 
@@ -942,6 +953,8 @@ pub struct DataFolders {
     folders: Map<String, String> = Map<String, String>()
     // The plugins whose folder has their ID in it.
     marked: Set<String> = Set<String>()
+    // What `found` was for the ones whose folder couldn't be marked.
+    before: Map<String, bool> = Map<String, bool>()
     // What `take_told` gives.
     told: List<(String, String, String?)> = []
     used: Map<String, Used> = Map<String, Used>()
@@ -973,6 +986,7 @@ impl DataFolders {
     pub fn open(mut self, id: String, folder: String) {
         self.folders.insert(id.copy(), folder.copy())
         self.marked.remove(id)
+        _ = self.before.remove(id)
     }
 
     /// The plugin whose data folder `plugins/<id>/` was, before plugin `id` takes the config and the data
@@ -991,21 +1005,10 @@ impl DataFolders {
         let owner = owner_of(join(self.plugins, id)) else return none
         if owner.id == id { return none }
         if let folder = named {
-            if self.is_own(id, folder) { return none }
+            if one_folder(self.plugins, id, folder) { return none }
         }
         if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: key, data: owner.id.to_bytes() }) }
         return some(owner.id.copy())
-    }
-
-    // Whether `folder` is `plugins/<id>/`: by its name, or where only the letters' case differs, on a disk
-    // that takes the two for one.
-    fn is_own(self, id: String, folder: String) -> bool {
-        if folder == id { return true }
-        if folder.to_lower_root() != id { return false }
-        let ok(names) = list(self.plugins) else return false
-        if names.contains(id) and names.contains(folder) { return false }
-        let ok(some(_)) = kind(join(self.plugins, folder)) else return false
-        return true
     }
 
     /// Plugin `id` has loaded, so the folder is its, if that's there.
@@ -1020,10 +1023,15 @@ impl DataFolders {
 
     // Whether files are in plugin `id`'s folder that may be another plugin's, before it changes any.
     fn found(self, id: String) -> bool {
+        // Its own files may be there by now.
+        if let first = self.before.get(id) { return first }
         let folder = self.folders[id].copy()
         if folder.to_lower_root() == id { return false }
-        let ok(names) = list(join(self.plugins, folder)) else return false
-        return names.any(|n| n != OWNER)
+        return match list(join(self.plugins, folder)) {
+            ok(names) => names.any(|n| n != OWNER),
+            // What can't be seen may be somebody's.
+            err(e) => e != FsError.NotFound,
+        }
     }
 
     // Puts plugin `id`'s ID in its folder, if that's there. What fails is tried again as the folder is
@@ -1040,7 +1048,10 @@ impl DataFolders {
             }
         }
         let now = Owner { id: id.copy(), folder: folder.copy(), found: found }
-        if let err(_) = view.replace(String(OWNER), now.text().to_bytes()) { return }
+        if let err(_) = view.replace(String(OWNER), now.text().to_bytes()) {
+            self.before.insert(id.copy(), found)
+            return
+        }
         self.marked.insert(id.copy())
         self.told.push((id.copy(), folder, if let o = owner { some(o.id.copy()) } else { none }))
     }
