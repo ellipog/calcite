@@ -1,21 +1,27 @@
 // An event the server calls a bundle for more than once, as another bundle's listeners come in between: the listeners at
 // each level get the same object, with what the plugin set on it itself and what others changed since.
 import code.{start}
+import jrt.bags.{Bag}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_events
 import jrt.chat_events
-import jrt.classes.{ASYNC_CHAT_EVENT, BLOCK_BURN_EVENT, EVENT_PRIORITY, EVENT_RESULT, FOOD_LEVEL_CHANGE_EVENT, JAVA_PLUGIN, OBJECT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_ITEM_HELD_EVENT}
+import jrt.classes.{ASYNC_CHAT_EVENT, BLOCK_BURN_EVENT, EVENT_PRIORITY, EVENT_RESULT, FOOD_LEVEL_CHANGE_EVENT, JAVA_PLUGIN, OBJECT, PLAYER_COMMAND_PREPROCESS_EVENT, PLAYER_INTERACT_EVENT, PLAYER_ITEM_BREAK_EVENT, PLAYER_ITEM_HELD_EVENT}
 import jrt.deeds
 import jrt.enums_bukkit.{known}
 import jrt.events
 import jrt.game.{component}
 import jrt.happenings.{Happening, Reply}
 import jrt.hits
+import jrt.inventories.{player_inventory}
 import jrt.item_events
+import jrt.item_use.{worn_by}
 import jrt.player_events.{pass_on, tell_off}
+import jrt.players.{player_ref, uuid_of}
 import jrt.plugins
 import jrt.rounds
 import jrt.server_events
+import jrt.slots.{item_in, stack_of}
+import jrt.stack.{Stack}
 import jrt.vm.{ALL_LEVELS, Vm}
 import std.nbt.{Tag}
 
@@ -29,6 +35,7 @@ fn main() {
     changed_between()
     cancelled_between()
     refused_in_a_field()
+    worn_out()
     own_state()
     once()
     inside()
@@ -246,6 +253,75 @@ fn refused_in_a_field() {
         for (off, level) in [(first, LOWEST), (then, MONITOR)] { _ = call(mut vm, off_by_field, what([("off", Tag.Byte(if off { 1i8 } else { 0i8 }))], false), level, LOWEST | MONITOR) }
         is(heard_of(mut vm, mut objects), want, if turns { "turned round here" } else { "left here" })
     }
+}
+
+// How much damage the broken item has, and what's in the first slot.
+fn sees_break(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let who = try uuid_of(vm, vm.peek_r(event, 1))
+    let broken = try stack_of(vm, vm.peek_r(event, 2))
+    let there = vm.host.bags.slot(Bag.Player(who), 0) ?? Stack()
+    vm.host.done.push("{broken.int_part("damage") ?? 0} of {broken.count}, {there.id} {there.int_part("damage") ?? 0}")
+}
+
+fn replaces_broken(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let who = try uuid_of(vm, vm.peek_r(event, 1))
+    vm.host.bags.put(Bag.Player(who), 0, some(Stack.new("minecraft:stick", 1)))
+    try sees_break(mut vm, executor, listener, event)
+}
+
+// A tool that breaks has all its damage, and its slot too, while the event goes on. What's put there then is what it is, and nothing's written.
+fn worn_out() {
+    for (does, most, sees, left) in [
+        (sees_break, 0, "1561 of 1, minecraft:diamond_pickaxe 1561", "minecraft:diamond_pickaxe 1560"),
+        (sees_break, 2000, "2000 of 1, minecraft:diamond_pickaxe 2000", "minecraft:diamond_pickaxe 1560"),
+        (replaces_broken, 0, "1561 of 1, minecraft:stick 0", "minecraft:stick 0"),
+    ] {
+        var vm = server()
+        let who = what([], false).player(vm, "player")!
+        _ = listen(mut vm, PLAYER_ITEM_BREAK_EVENT, ["NORMAL"])
+        vm.hooks.execute_event = does
+        var pick = Stack.new("minecraft:diamond_pickaxe", 1)
+        pick.put("damage", Tag.Int(1560))
+        if most > 0 { pick.put("max_damage", Tag.Int(most)) }
+        vm.host.bags.put(Bag.Player(who), 0, some(pick.copy()))
+        vm.host.bags.done.clear()
+        vm.host.done.clear()
+        item_events.broke(mut vm, what([("slot", Tag.Int(0)), ("item", pick.or_air())], false))
+        is(heard(mut vm), sees, "as it breaks")
+        let there = vm.host.bags.slot(Bag.Player(who), 0) ?? Stack()
+        is("{there.id} {there.int_part("damage") ?? 0}", left, "after it")
+    }
+    // With another bundle's listener in between it's called twice, and the second finds the same.
+    var vm = server()
+    let who = what([], false).player(vm, "player")!
+    _ = listen(mut vm, PLAYER_ITEM_BREAK_EVENT, ["LOWEST", "MONITOR"])
+    vm.hooks.execute_event = sees_break
+    var pick = Stack.new("minecraft:diamond_pickaxe", 1)
+    pick.put("damage", Tag.Int(1560))
+    vm.host.bags.put(Bag.Player(who), 0, some(pick.copy()))
+    vm.host.done.clear()
+    for level in [LOWEST, MONITOR] { _ = call(mut vm, broke, what([("slot", Tag.Int(0)), ("item", pick.or_air())], false), level, LOWEST | MONITOR) }
+    is(heard(mut vm), "1561 of 1, minecraft:diamond_pickaxe 1561, 1561 of 1, minecraft:diamond_pickaxe 1561", "in two calls")
+    // Where the plugin wears it itself, by the item it got from the hand, that's gone from the slot, though a listener looked there meanwhile.
+    vm.hooks.execute_event = looks_there
+    let player = player_ref(mut vm, who)
+    let bag = player_inventory(mut vm, player)
+    let held = item_in(mut vm, bag, 0)
+    let left = worn_by(mut vm, held, 1, player)!
+    assert(vm.host.done.contains("1561 there"), "what it finds in the hand: {vm.host.done}")
+    assert(vm.host.bags.slot(Bag.Player(who), 0) == none and (stack_of(vm, left)!).is_empty(), "nothing's left of it")
+}
+
+fn looks_there(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let who = vm.peek_r(event, 1)
+    let bag = player_inventory(mut vm, who)
+    let there = item_in(mut vm, bag, 0)
+    vm.host.done.push("{(try stack_of(vm, there)).int_part("damage") ?? 0} there")
+}
+
+fn broke(vm: mut Vm, e: Happening, reply: mut Reply) {
+    item_events.broke(mut vm, e)
+    reply.changes.clear()
 }
 
 fn denies_item(vm: mut Vm, _executor: Ref, listener: Ref, event: Ref) ! Thrown {
