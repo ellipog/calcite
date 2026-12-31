@@ -2,11 +2,11 @@
 /// of the world, the memory and what holds it, and what the process has done with the disk so far. Beside
 /// each is what the ticks' phases had taken by then, so a cost can be held against what it's for.
 ///
-/// A sample is taken on the tick thread, in a tick, and only while a profile is.
+/// A sample is taken on the tick thread, after a tick's time is known, and only while a profile is.
 module server.profile_samples
 
 import json.gson.{JsonWriter}
-import std.c.{CLibrary}
+import server.thread_cpus.{libc_symbol}
 import std.env.{os}
 import std.fs.{read_text}
 import storage.sync_times.{SyncTimes}
@@ -21,11 +21,12 @@ pub struct WorldSize {
     pub chunks: u64 = 0
     pub ticking: u64 = 0
     pub entities: u64 = 0
+    /// Those that tick, as a furnace does and a sign doesn't.
     pub block_entities: u64 = 0
     pub players: u64 = 0
     /// About how many bytes the loaded chunks' blocks, biomes and heightmaps take.
     pub chunk_bytes: u64 = 0
-    /// The most each plugin's heap has held, added up.
+    /// The most each plugin's heap has held since it loaded, added up.
     pub plugin_bytes: u64 = 0
     pub xray_bytes: u64 = 0
 }
@@ -88,19 +89,15 @@ const RUSAGE_WORDS: usize = 18
 
 // `getrusage` of the process, its ended threads among it. It's looked up, as Windows has none to link to.
 fn resources() -> List<u64>? {
-    let library = match unsafe { CLibrary.open(String("libc.so.6")) } {
-        ok(l) => l,
-        err(_) => return none,
-    }
     var words = List<u64>()
     for _ in 0..RUSAGE_WORDS { words.push(0) }
-    var worked = false
-    if library.has(String("getrusage")) {
-        let ask = unsafe { library.symbol(String("getrusage")).to_fn<extern "C" fn(i32, *u64) -> i32>() }
-        worked = unsafe { ask(0, words.as_mut_ptr()) } == 0
+    unsafe {
+        let sym = libc_symbol(String("getrusage"))
+        if sym.is_null() { return none }
+        let getrusage = sym.to_fn<extern "C" fn(i32, *u64) -> i32>()
+        if getrusage(0, words.as_mut_ptr()) != 0 { return none }
     }
-    unsafe { library.close() }
-    return if worked { some(words) } else { none }
+    return some(words)
 }
 
 fn small(path: str) -> String? {
@@ -139,12 +136,14 @@ impl Samples {
     }
 
     pub fn add(mut self, s: own Sample) {
+        // Before it's added, as the last there is has to stay: it may be the profile's end.
+        if self.list.len() >= MOST {
+            var kept = List<Sample>()
+            for i in 0usize..self.list.len() { if i % 2 == 0 { kept.push(self.list[i].copy()) } }
+            self.list = kept
+            self.every *= 2
+        }
         self.list.push(s)
-        if self.list.len() < MOST { return }
-        var kept = List<Sample>()
-        for i in 0usize..self.list.len() { if i % 2 == 0 { kept.push(self.list[i].copy()) } }
-        self.list = kept
-        self.every *= 2
     }
 }
 
@@ -212,8 +211,11 @@ pub fn faster_than_the_world(list: List<Sample>, phases: [(usize, str, str); 4])
     for (name, per, before, after, least) in costs {
         let size_before = mean_size(list, 0, third, per)
         let size_after = mean_size(list, last, list.len(), per)
-        let grew = (size_after.max(1.0) / size_before.max(1.0)).max(1.0)
-        if after - before < least or after * 100.0 < before * grew * FASTER_PERCENT { continue }
+        // Next to nothing says nothing of what more of it should cost, as where the first player joins.
+        if size_before < 1.0 { continue }
+        let grew = (size_after / size_before).max(1.0)
+        // A small cost counts as `least`, or a few microseconds that became more would be a trend.
+        if after - before < least or after * 100.0 < before.max(least) * grew * FASTER_PERCENT { continue }
         out.push(Growth { cost: String(name), per: String(per), cost_before: u64.wrap(i64.saturate(before)), cost_after: u64.wrap(i64.saturate(after)), size_before: size_before, size_after: size_after })
     }
     return out
