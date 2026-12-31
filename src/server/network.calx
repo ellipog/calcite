@@ -3448,6 +3448,15 @@ fn goes_by(player: Player, raw: u64) -> bool {
     return raw != 0 and (player.plugin_entity == raw or (player.removed and player.remains == raw))
 }
 
+// The slot of the menu that `con` has open which shows the slot `n` of the player's own menu, or none where it
+// lists no such slot: what they wear and their off hand are in no other's, and a lectern's has none of theirs.
+fn listed_as(con: Connection, n: usize) -> usize? {
+    let open = con.player.container else return none
+    if n < 9 or n > 44 or open.opening.kind == LECTERN_MENU { return none }
+    let first = if let top = open.virtual_slots { top.value.len() } else { open.opening.slots() }
+    return some(first + n - 9)
+}
+
 // Whether `p` has of `player` what changes in the middle of a tick as they have it now (CAL-2835).
 fn reads_as(p: OnlinePlayer, player: Player) -> bool {
     let known = p.snapshot
@@ -15547,6 +15556,10 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // Whether what a call did is being done, after which `send_told` sends what changed in the inventories of the
+    // players it told of slots, each with what they were told of last in a slot (CAL-2839).
+    telling: bool = false
+    told_slots: List<(u64, List<(i32, Tag?)>)> = []
     // Whether what closes is the menu of a player who dies, so what it held falls (CAL-2835).
     closing_dead: bool = false
     // The player whose death plugins hear of, whether what's to be left of their inventory is in its place, and
@@ -51894,6 +51907,8 @@ impl Network {
         // A nested command cannot see writes detached from the host's queues.
         let was_busy = self.item_drop_busy
         if not inventory.is_empty() or not menus.is_empty() { self.item_drop_busy = true }
+        let was_telling = self.telling
+        self.telling = true
         // Changes plugins made outside the tick and outside a task, as in the tick's first
         // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
         // too, are applied in a frame of their own: a hit one leads to, as an advancement's
@@ -51964,6 +51979,8 @@ impl Network {
         self.apply_virtual_inventory_opens(menus)
         self.apply_recipe_ops()
         self.apply_menu_ops()
+        self.telling = was_telling
+        self.send_told()
         for (owner, change) in sends {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
@@ -53856,9 +53873,23 @@ impl Network {
             let mask = changed.get(slot) ?? 0u64
             changed.insert(slot, mask | (1u64 << u64(change.slot)))
         }
+        // Those the call tells of slots hear of that first, and of what changed once all the call did is done.
+        var hearing = List<u64>()
+        if self.telling {
+            if let d = self.driver.value {
+                for op in d.host.menu_ops {
+                    if let MenuOp.Tell(raw, _, _) = op { if not hearing.contains(raw) { hearing.push(raw) } }
+                }
+            }
+        }
         for slot in touched {
             var c = self.take_conn(slot) else continue
-            self.sync_inventory_changes(mut c, changed[slot])
+            let raw = plugin_player(c)
+            if hearing.contains(raw) {
+                self.note_told(raw, [])
+            } else {
+                self.sync_inventory_changes(mut c, changed[slot])
+            }
             self.put_conn(slot, c)
         }
     }
@@ -53866,6 +53897,132 @@ impl Network {
     fn sync_inventory_changes(mut self, c: mut Connection, mask: u64) {
         self.broadcast_menu(mut c)
         self.send_unlisted_slots(mut c, mask)
+    }
+
+    // Keeps what the player `raw` was told of last in each of the slots `told`, for `send_told`.
+    fn note_told(mut self, raw: u64, told: List<(i32, Tag?)>) {
+        var last = List<(i32, Tag?)>()
+        let at = self.told_slots.position(|t| t.0 == raw)
+        if let i = at {
+            for (n, stack) in self.told_slots[i].1 {
+                if not told.any(|t| t.0 == n) { last.push((n, stack.copy())) }
+            }
+        }
+        last.extend(told.copy())
+        if let i = at { self.told_slots[i] = (raw, last) } else { self.told_slots.push((raw, last)) }
+    }
+
+    // Tells the client of `con` of slots of the player's own inventory with what the call had in them then, as
+    // Paper does while a plugin sets them: by their own menu's numbers and its next state ID, whatever menu is
+    // open. What the server takes the client to have stays as it was, as Paper's does, so a slot whose item
+    // really changed goes out once more in `send_told`; only the cursor doesn't (CAL-2839, round 178). With
+    // `shown` they're told by the menu that's open, whose client has them from then, as `Player.give` does it
+    // (round 179).
+    fn tell_slots(mut self, con: mut Connection, slots: List<(i32, Tag?)>, shown: bool) {
+        let raw = plugin_player(con)
+        self.note_told(raw, [])
+        // A client that has nothing yet gets it all at once. A menu whose clicks are held to what it shows is only
+        // told of the slots it lists, with its own state ID.
+        if not con.player.menu.is_known() or not self.items_ready() { return }
+        if let open = con.player.container { if open.virtual_slots != none { return } }
+        var told = List<(i32, Tag?)>()
+        for (at, stack) in slots {
+            if at < 0 {
+                let carried = match con.player.container {
+                    some(open) => open.menu.carried.copy(),
+                    none => con.player.menu.carried.copy(),
+                }
+                if let open = mut con.player.container { open.menu.carried_told() } else { con.player.menu.carried_told() }
+                let sent = self.viewer_stack(con, carried)
+                self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
+            } else if at >= i32.wrap(PLAYER_SLOTS) {
+                // The body's and the saddle's are in none of the menu's slots.
+                let there = con.player.inventory.slot(105 + at - i32.wrap(PLAYER_SLOTS), con.player.selected)
+                let sent = self.viewer_stack(con, there)
+                self.send(mut con, ClientboundSetPlayerInventory { slot: at, stack: sent }, State.Play)
+            } else {
+                let sent = self.viewer_stack(con, stack)
+                let n = menu_of(usize.wrap(at))
+                if shown and con.player.container != none {
+                    // One the open menu doesn't list goes out with what changed.
+                    let there = listed_as(con, n) else continue
+                    var open = con.player.container.take() else return
+                    open.state = next_container_state(open.state, false, mut con.virtual_state)
+                    open.menu.set_remote(there, stack.copy())
+                    let (menu, state) = (open.id, open.state)
+                    con.player.container = some(open)
+                    self.send(mut con, ClientboundContainerSetSlot { container_id: menu, state_id: state, slot: i16.wrap(there), stack: sent }, State.Play)
+                } else {
+                    if shown { con.player.menu.set_remote(n, stack.copy()) }
+                    con.player.menu_state = (con.player.menu_state + 1) & 32767
+                    let state = con.player.menu_state
+                    self.send(mut con, ClientboundContainerSetSlot { container_id: 0, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
+                }
+                told.push((at, stack.copy()))
+            }
+        }
+        if not told.is_empty() { self.note_told(raw, told) }
+    }
+
+    // What `con` was told of in the slots a whole menu was sent of just now is no longer the last they heard.
+    fn told_all(mut self, con: Connection) {
+        let raw = plugin_player(con)
+        let i = self.told_slots.position(|t| t.0 == raw) else return
+        var last = List<(i32, Tag?)>()
+        if con.player.container != none {
+            for (at, stack) in self.told_slots[i].1 {
+                if listed_as(con, menu_of(usize.wrap(at))) == none { last.push((at, stack.copy())) }
+            }
+        }
+        self.told_slots[i] = (raw, last)
+    }
+
+    // Sends the players a call told of slots what really changed in their inventory, once all that the call did is
+    // done, as their tick on Paper does: the open menu's slots, then for their own menu those it doesn't list. A slot
+    // whose last telling isn't what's in it, as one put there without a word since, goes out too, so no client is left with
+    // another item than the server has (CAL-2839).
+    fn send_told(mut self) {
+        if self.telling or self.applying_menus or self.told_slots.is_empty() { return }
+        let all = self.told_slots.copy()
+        self.told_slots.clear()
+        for (raw, told) in all {
+            let slot = self.plugin_slot(raw) else continue
+            var con = self.take_conn(slot) else continue
+            for (at, stack) in told {
+                let n = menu_of(usize.wrap(at))
+                if same_stack(stack, con.player.inventory.menu_slot(n)) { continue }
+                let listed = listed_as(con, n)
+                if let open = mut con.player.container {
+                    if let there = listed {
+                        open.menu.set_remote(there, stack.copy())
+                        continue
+                    }
+                }
+                con.player.menu.set_remote(n, stack.copy())
+            }
+            self.broadcast_menu(mut con)
+            self.broadcast_unlisted(mut con)
+            self.put_conn(slot, con)
+        }
+    }
+
+    // The slots of the player's own that the menu they have open doesn't list and their client hasn't got as they
+    // are, sent for their own menu, as Paper sends them after a plugin changed them. Vanilla waits until the
+    // menu closes.
+    fn broadcast_unlisted(mut self, con: mut Connection) {
+        if con.player.container == none or not self.items_ready() { return }
+        for n in 5..MENU_SLOTS {
+            if listed_as(con, n) != none { continue }
+            let current = con.player.inventory.menu_slot(n)
+            let taken = self.items.take() else return
+            let is_new = con.player.menu.sync_slot(n, current, taken)
+            self.items = some(taken)
+            if not is_new { continue }
+            let sent = self.viewer_stack(con, current)
+            con.player.menu_state = (con.player.menu_state + 1) & 32767
+            let state = con.player.menu_state
+            self.send(mut con, ClientboundContainerSetSlot { container_id: 0, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
+        }
     }
 
     // Those of the slots `mask` that the menu the player has open doesn't list, sent on their own.
@@ -54533,6 +54690,7 @@ impl Network {
             now = d.host.take_menus(upto)
         }
         self.do_menu_ops(now)
+        self.send_told()
     }
 
     // The same up to the number `upto` of all there were since the server started, for what a call did
@@ -54555,6 +54713,7 @@ impl Network {
             MenuOp.Leave(who) => who,
             MenuOp.Title(who, _) => who,
             MenuOp.Refresh(who) => who,
+            MenuOp.Tell(who, _, _) => who,
             MenuOp.Property(who, _, _) => who,
             MenuOp.Hold(who, _) => who,
             MenuOp.Cooldown(who, _, _) => who,
@@ -54613,8 +54772,15 @@ impl Network {
             MenuOp.Open(o) => self.open_for_plugin(mut con, o),
             MenuOp.Close(_) => self.close_for_plugin(mut con, true),
             MenuOp.Leave(_) => self.close_for_plugin(mut con, false),
-            MenuOp.Title(_, title) => self.retitle_menu(mut con, title),
-            MenuOp.Refresh(_) => if con.player.container != none { self.send_container(mut con) } else { self.send_inventory(mut con) },
+            MenuOp.Title(_, title) => {
+                self.retitle_menu(mut con, title)
+                self.told_all(con)
+            },
+            MenuOp.Refresh(_) => {
+                if con.player.container != none { self.send_container(mut con) } else { self.send_inventory(mut con) }
+                self.told_all(con)
+            },
+            MenuOp.Tell(_, slots, shown) => self.tell_slots(mut con, slots, shown),
             MenuOp.Property(_, which, value) => self.set_menu_property(mut con, usize.wrap(which), value),
             MenuOp.Hold(_, to) => if con.player.selected != to {
                 hand_moving(mut con)
@@ -55015,6 +55181,15 @@ impl Network {
                 let ids = self.entity_bag_ids(con.player.dim, con.player.entity_id, true)
                 if at == 0 { hand_moving(mut con) }
                 if at < ids.len() { con.player.inventory.set_slot(ids[at], con.player.selected, stack.copy()) }
+                // What the menu they have open doesn't list is sent on its own, as what's put in their
+                // inventory is: the hand's, the off hand's and the armor's from the feet up (CAL-2839).
+                let theirs: i32? = match at {
+                    0 => some(con.player.selected),
+                    1 => some(40),
+                    2 | 3 | 4 | 5 => some(34 + i32.wrap(at)),
+                    _ => none,
+                }
+                if let n = theirs { self.send_unlisted_slots(mut con, 1u64 << u64.wrap(n)) }
                 self.put_conn(slot, con)
                 return
             }
@@ -55136,8 +55311,25 @@ impl Network {
                 return
             }
         }
+        let as_paper = self.follows_paper()
+        // And so are the times of a furnace and a brewing stand in the world, which it goes on from: everyone at it is
+        // sent them with what else changed (CAL-2839, round 180).
+        if as_paper and not self.container_gone(con) {
+            var names = List<str>()
+            if kind == FURNACE_MENU { names = ["lit_time_remaining", "lit_total_time", "cooking_time_spent", "cooking_total_time"] }
+            if kind == BREWING_MENU { names = ["BrewTime", "Fuel"] }
+            if let (x, y, z) = at {
+                if which < names.len() {
+                    self.levels[con.player.dim].keep_block_entity_value(x, y, z, names[which], Tag.Int(value))
+                    return
+                }
+            }
+        }
         if let open = mut con.player.container {
             id = open.id
+            // One that's as it was isn't sent again.
+            let was = if which < open.data.len() { open.data[which] } else { 0 }
+            if as_paper and was == value and open.opening.kind != ANVIL_MENU { return }
             if open.opening.kind == ANVIL_MENU {
                 // Only the cost is the client's to know.
                 match which {

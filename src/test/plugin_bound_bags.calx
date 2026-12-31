@@ -1,17 +1,19 @@
 /// Checks that a bound stack stays with its owner (D2771) where a plugin puts it with `inventory_find` and
 /// `inventory_set`, or leaves it in an event: it goes into what's the owner's, and not to another player, into a block,
 /// a crafting grid or on a mob. And that a plugin which hears of a death sees a bound stack with the curse of
-/// vanishing stay. On native and wasm guests.
+/// vanishing stay. And that a player's client hears of what's put in their off hand through what their entity wears
+/// while a menu is open. On native and wasm guests.
 module test.plugin_bound_bags
 
 import auth.profile.{GameProfile}
 import plugin.loader.{Notice}
-import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerAction}
+import protocol.play.{ClientboundOpenScreen, ClientboundSetPlayerInventory, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundContainerClose, ServerboundPlayerAction}
 import protocol.state.{State}
+import protocol.wire.{Reader}
 import std.env.{variable}
 import std.fs.{temp_dir}
 import std.path.{join}
-import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped}
+import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, recorded_server, run_child}
 import world.digging.{SWAP_ITEM_WITH_OFFHAND}
 import world.pos.{BlockPos}
@@ -162,6 +164,35 @@ fn bags(rig: mut Rig) {
     assert(got.contains("put.") and has(mut rig, "block 2 -60 2 container.0"), "an ordinary diamond in a dropper: {got}")
 }
 
+// The off hand is in no other menu, so while one is open it's sent by itself (CAL-2839).
+fn beside_a_menu(rig: mut Rig, steve: usize) {
+    rig.console("clear Steve")
+    rig.tick()
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 2 }, 1))
+    rig.tick_n(2)
+    var menu = 0
+    for (id, body) in rig.clients[steve].play_bytes.copy()! {
+        if id != ClientboundOpenScreen.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        menu = r.varint()!
+    }
+    assert(menu != 0, "the dropper didn't open")
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    let got = answer(mut rig, "keeper:put equipment Steve 1 {stack("diamond", "Steve")}")
+    rig.tick_n(2)
+    var shown = List<(i32, i32)>()
+    for (id, body) in rig.clients[steve].play_bytes.copy()! {
+        if id != ClientboundSetPlayerInventory.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let slot = r.varint()!
+        shown.push((slot, r.varint()!))
+    }
+    assert(got.contains("put.") and shown == [(40, 1)], "the off hand beside a menu: {got} {shown}")
+    rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick_n(2)
+}
+
 fn events(rig: mut Rig, steve: usize) {
     for (owner, said, is_there) in [("Robin", "swap bad_argument", false), ("Steve", "swap ok", true)] {
         rig.console("clear Steve")
@@ -218,6 +249,7 @@ fn exercise(dir: String, wasm: bool) {
     rig.accept_pending(robin)
     rig.tick_n(5)
     bags(mut rig)
+    beside_a_menu(mut rig, steve)
     events(mut rig, steve)
     death(mut rig, steve)
     stopped(mut rig)

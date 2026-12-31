@@ -319,6 +319,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | To, co wtyczka wkłada graczowi do ręki lub z niej zabiera, gdy blok ma zaraz zostać zniszczony | Zmienia się po zniszczeniu bloku | Zmienia się wcześniej: od tego, co jest wtedy w ręce, zależy, co wypadnie z bloku, i to się zużywa |
 | To, co wtyczka umieszcza w ekwipunku gracza, gdy jego przedmiot się zużywa lub jest naprawiany | Nie może wtedy niczego umieścić | Trafia tam, zanim przedmiot się zużyje lub zostanie naprawiony |
 | Co robi przy bloku rzucony przedmiot, kula ognia, pocisk shulkera lub rakieta, gdy taka wtyczka anuluje trafienie | Znika bez efektu, a rakieta leci dalej | Działa jak zawsze, a nienaruszony pozostaje tylko blok |
+| Czasy pieca lub statywu alchemicznego, które wtyczka ustawia przez menu otwarte przez gracza | Są tylko pokazywane, dopóki tick później blok nie wyśle własnych | Są ustawiane w bloku, który działa dalej od tego miejsca |
 
 Wszystko inne pozostaje takie jak w grze, a na serwerze bez takiej wtyczki dotyczy to też powyższych rzeczy. Aby i one pozostały takie jak w grze, ustaw `follow-paper=false` w `calcite.properties`. Wartość domyślna to `true`. Przekonwertowana wtyczka, która na którejś z nich polega, może wtedy działać inaczej niż w Paper.
 

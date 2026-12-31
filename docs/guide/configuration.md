@@ -319,6 +319,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | What a plugin puts in a player's hand, or takes out of it, as a block they break is about to go | It's changed once the block has broken | It's changed first: the block drops by what's in the hand then, and that wears |
 | What a plugin puts in a player's inventory as one of their items wears or is repaired | It can't put anything there then | It's there before the item wears or is repaired |
 | What a thrown item, fireball, bullet or rocket does at a block after such a plugin refuses its hit | It's gone without its effect, and a rocket flies on | It has its effect, and only the block does nothing |
+| The times of a furnace or a brewing stand that a plugin sets through the menu a player has open on it | Only shown, until the block sends its own a tick later | Set in the block, which goes on from there |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 

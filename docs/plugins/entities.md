@@ -610,6 +610,7 @@ These are for players:
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
 | `commands` | Sends them their commands again. | |
+| `show_slots` | Tells their client at once what is in slots of their inventory, as Paper does when a plugin sets them. What really changed is sent once more after the call. It does nothing for a plugin that doesn't follow Paper. | `slots`, an int array: 0 to 40, 41 for their body, 42 for their saddle and -1 for the cursor. With `open`, the menu they have open tells it, and nothing is sent again. |
 | `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
 | `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
 | `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |

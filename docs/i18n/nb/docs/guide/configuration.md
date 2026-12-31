@@ -319,6 +319,7 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Det en plugin legger i en spillers hånd, eller tar ut av den, når en blokk er i ferd med å bli ødelagt | Endres etter at blokken er ødelagt | Endres først: Blokken slipper det den skal etter det som er i hånden da, og det slites |
 | Det en plugin legger i en spillers inventar når en av gjenstandene slites eller repareres | Den kan ikke legge noe der da | Det ligger der før gjenstanden slites eller repareres |
 | Hva et kastet item, en ildkule, en shulkerkule eller en rakett gjør ved en blokk når en slik plugin avbryter treffet | Forsvinner uten virkning, og en rakett flyr videre | Virker som alltid, og bare blokken forblir som den er |
+| Tidene til en ovn eller et bryggestativ som en plugin setter gjennom menyen en spiller har åpen | Vises bare, til blokken sender sine egne en tick senere | Settes i blokken, som fortsetter derfra |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 

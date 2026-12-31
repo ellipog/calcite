@@ -610,6 +610,7 @@ Disse er for spillere:
 | `simulation_distance` | Setter hvor mange chunks unna spilleren verden ticker, uansett hva serverens egen avstand er. | `chunks`, fra 2 til 32, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
 | `commands` | Sender spilleren kommandoene på nytt. | |
+| `show_slots` | Forteller klienten med en gang hva som er i plasser i inventaret til spilleren, slik Paper gjør når en plugin setter dem. Det som virkelig er endret, sendes en gang til etter kallet. Gjør ingenting for en plugin som ikke følger Paper. | `slots`, en int-array: 0 til 40, 41 for kroppen, 42 for salen og -1 for musepekeren. Med `open` er det den åpne menyen som forteller det, og ingenting sendes en gang til. |
 | `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. Det varer til pluginen forsvinner, eller til den som er skjult, går ut eller lastes ut. Med et navn i `by` teller det for en plugin med det navnet, og blir stående når din plugin forsvinner. Gir `changed`, om det endret hva spilleren ser. | `uuid`, `on` og eventuelt `by`. |
 | `list` | Holder en spiller utenfor spillerens spillerliste, eller tar med spilleren der. | `uuid` og `on`. |
 | `tab_name`, `tab_order` | Setter spillerens navn eller plass i spillerlisten. | `name` eller `order`. |

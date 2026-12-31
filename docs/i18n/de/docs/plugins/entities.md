@@ -610,6 +610,7 @@ Diese gelten für Spieler:
 | `simulation_distance` | Legt fest, wie viele Chunks weit um ihn herum die Welt tickt, unabhängig von der eigenen Distanz des Servers. | `chunks`, von 2 bis 32, oder 0 für den Wert des Servers. |
 | `save` | Speichert ihn jetzt. | |
 | `commands` | Sendet ihm seine Befehle erneut. | |
+| `show_slots` | Sagt dem Client des Spielers sofort, was in Slots seines Inventars ist, wie Paper es tut, wenn ein Plugin sie setzt. Was sich wirklich geändert hat, wird nach dem Aufruf noch einmal gesendet. Bei einem Plugin, das Paper nicht folgt, geschieht nichts. | `slots`, ein Int-Array: 0 bis 40, 41 für den Körper, 42 für den Sattel und -1 für den Mauszeiger. Mit `open` sagt es das offene Menü, und nichts wird noch einmal gesendet. |
 | `hide` | Verbirgt einen Spieler oder eine Entität vor ihm oder zeigt sie. Das gilt, bis das Plugin endet oder der oder die Verborgene geht oder entladen wird. Mit einem Namen unter `by` zählt es für ein Plugin dieses Namens und bleibt, wenn dein Plugin endet. Liefert `changed`, ob sich dadurch etwas an seiner Sicht geändert hat. | `uuid`, `on` und eventuell `by`. |
 | `list` | Hält einen Spieler aus seiner Tab-Liste heraus oder nimmt ihn auf. | `uuid` und `on`. |
 | `tab_name`, `tab_order` | Setzt seinen Namen in der Tab-Liste oder seinen Platz. | `name` oder `order`. |

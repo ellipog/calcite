@@ -319,6 +319,7 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | Lo que un plugin pone en la mano de un jugador, o le quita, cuando un bloque está a punto de romperse | Cambia después de que el bloque se rompa | Cambia antes: el bloque suelta según lo que haya entonces en la mano, y eso se desgasta |
 | Lo que un plugin pone en el inventario de un jugador cuando uno de sus objetos se desgasta o se repara | En ese momento no puede poner nada | Ya está ahí antes de que el objeto se desgaste o se repare |
 | Lo que hace en un bloque un objeto lanzado, una bola de fuego, un proyectil de shulker o un cohete cuando un plugin así cancela el impacto | Desaparece sin su efecto, y un cohete sigue volando | Tiene su efecto, y solo el bloque queda como estaba |
+| Los tiempos de un horno o un soporte para pociones que un plugin cambia desde el menú que un jugador tiene abierto | Solo se muestran, hasta que el bloque envía los suyos un tick después | Se cambian en el bloque, que sigue desde ahí |
 
 Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
 

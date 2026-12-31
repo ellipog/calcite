@@ -610,6 +610,7 @@ Estas son para jugadores:
 | `simulation_distance` | Fija a cuántos chunks a su alrededor avanza el mundo, sea cual sea la distancia del servidor. | `chunks`, de 2 a 32, o 0 para tantos como tenga el servidor. |
 | `save` | Guarda al jugador ahora. | |
 | `commands` | Le envía otra vez sus comandos. | |
+| `show_slots` | Dice enseguida a su cliente qué hay en ranuras de su inventario, como hace Paper cuando un plugin las cambia. Lo que de verdad cambió se envía otra vez tras la llamada. No hace nada para un plugin que no sigue a Paper. | `slots`, un array de int: de 0 a 40, 41 para el cuerpo, 42 para la silla de montar y -1 para el cursor. Con `open`, lo dice el menú que tiene abierto y no se envía nada otra vez. |
 | `hide` | Le oculta un jugador o una entidad, o se lo muestra. Dura hasta que se va el plugin, o hasta que quien está oculto sale o se descarga. Con un nombre en `by` cuenta como de un plugin con ese nombre, y sigue así cuando se va tu plugin. Da `changed`, si eso cambió lo que ve. | `uuid`, `on` y quizá `by`. |
 | `list` | Deja a un jugador fuera de su lista de jugadores, o lo pone en ella. | `uuid` y `on`. |
 | `tab_name`, `tab_order` | Fija su nombre en la lista de jugadores, o su lugar. | `name` u `order`. |

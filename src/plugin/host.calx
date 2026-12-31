@@ -2002,6 +2002,9 @@ fn valid_team(name: String) -> bool {
 /// rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand.
 pub const PLAYER_SLOTS: u32 = 41
 
+// How many slots `show_slots` takes at once: all a player has, with what's on the cursor, and some to spare.
+const MOST_TOLD: usize = 64
+
 /// The slot `slot` of a player's own inventory, as plugins number it, as `Player.getSlot`
 /// numbers it, which `world.inventory`'s `slot` and `set_slot` take.
 pub fn player_slot_id(slot: u32) -> i32 {
@@ -7261,11 +7264,18 @@ impl CoreHost {
     }
 
     fn queue_menu(self, op: own MenuOp, bytes: usize) -> i32 {
+        let as_paper = self.follows()
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
-        // What's in a slot is only sent later, or with the menu, so it needs no place.
-        let shows = if let MenuOp.Put(_, _, _) = op { false } else { true }
+        // What's in a slot is only sent later, or with the menu, so it needs no place. On Paper neither do the
+        // numbers a menu shows (round 180).
+        let shows = match op {
+            MenuOp.Put(_, _, _) => false,
+            MenuOp.Tell(_, slots, _) => not slots.is_empty(),
+            MenuOp.Property(_, _, _) => not as_paper,
+            _ => true,
+        }
         let in_order = if let b = s.value.bindings { sends_in_order(b) } else { false }
         if shows and in_order { queue_sent(mut e.value, op) } else { e.value.menus.push(op) }
         return leave(s, e, STATUS_OK)
@@ -8311,6 +8321,47 @@ impl CoreHost {
         var said = JavaHashMap<String, Tag>()
         said.insert(String("later"), Tag.Byte(1))
         return live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
+    }
+
+    // Has a player's client told of slots of their own as the call has them by now, in this place among what it
+    // sends, as Paper tells it of each a plugin sets (CAL-2839). It's only done for a plugin that follows Paper.
+    fn tell_slots(self, entity: AbiHandle, m: JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+        let Tag.IntArray(slots) = m.find("slots")?.copy() ?? Tag.End else return STATUS_BAD_ARGUMENT
+        if slots.len() > MOST_TOLD or slots.any(|n| n < -1 or n >= i32.wrap(PLAYER_SLOTS) + 2) { return STATUS_BAD_ARGUMENT }
+        let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        if player == 0 { return STATUS_BAD_ARGUMENT }
+        if self.follows() {
+            var inventory = AbiHandle { raw: 0 }
+            var s = unsafe { state_at(self.state) }
+            let status = match s.value.grant_inventory(player) {
+                ok(h) => {
+                    inventory = h
+                    STATUS_OK
+                },
+                err(e) => e,
+            }
+            unsafe { _ = s.into_ptr() }
+            if status != STATUS_OK { return status }
+            var told = List<(i32, Tag?)>()
+            var bytes = 0usize
+            for n in slots {
+                // What's on the cursor, and on their body and their saddle, is in no slot the inventory has here.
+                var stack: Tag? = none
+                if n >= 0 and n < i32.wrap(PLAYER_SLOTS) {
+                    stack = match self.slot_value(inventory, u32.wrap(n)) { ok(v) => v, err(e) => return e }
+                }
+                bytes += 8
+                if let there = stack {
+                    var written = List<u8>()
+                    if let err(_) = there.write_any(mut written) { return STATUS_INTERNAL }
+                    bytes += written.len()
+                }
+                told.push((n, stack))
+            }
+            let queued = self.queue_menu(MenuOp.Tell(player, told, m.contains("open")), bytes)
+            if queued != STATUS_OK { return queued }
+        }
+        return live_answer(LiveAnswer.Done(Tag.Compound(JavaHashMap<String, Tag>())), mut out)
     }
 
     // Takes over what the entity `raw` wears and carries by now, for the bags the call has of it: an act
@@ -13547,6 +13598,7 @@ impl HostV1 for CoreHost {
         var given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
         if act == "teleport" { return self.told_teleport(entity, given, mut out) }
         if act == "types" { return self.types_line(ctx, entity, given, mut out) }
+        if act == "show_slots" { return self.tell_slots(entity, given, mut out) }
         // Whether it may put something on a player, which vanilla never does, is the host's to say.
         if act == "ride" {
             _ = given.remove("on_player")

@@ -610,6 +610,7 @@ Te dotyczą graczy:
 | `simulation_distance` | Ustawia, na ile chunków wokół niego świat wykonuje ticki, niezależnie od wartości serwera. | `chunks`, od 2 do 32, lub 0 dla wartości serwera. |
 | `save` | Zapisuje go teraz. | |
 | `commands` | Ponownie wysyła mu listę poleceń. | |
+| `show_slots` | Od razu mówi klientowi gracza, co jest w slotach jego ekwipunku, tak jak robi to Paper, gdy plugin je ustawia. To, co naprawdę się zmieniło, jest wysyłane jeszcze raz po wywołaniu. Dla pluginu, który nie działa jak na Paperze, nic nie robi. | `slots`, tablica int: od 0 do 40, 41 dla ciała, 42 dla siodła i -1 dla kursora. Z `open` mówi o tym otwarte menu i nic nie jest wysyłane ponownie. |
 | `hide` | Ukrywa przed nim gracza lub byt albo go pokazuje. Trwa to do zakończenia działania wtyczki albo do wyjścia lub wyładowania ukrytego. Z nazwą w `by` liczy się dla wtyczki o tej nazwie i pozostaje po zakończeniu działania twojej wtyczki. Zwraca `changed`, czyli czy zmieniło to jego widok. | `uuid`, `on` i ewentualnie `by`. |
 | `list` | Usuwa gracza z jego listy graczy lub go na nią wpisuje. | `uuid` i `on`. |
 | `tab_name`, `tab_order` | Ustawia jego nazwę na liście graczy lub miejsce. | `name` lub `order`. |
