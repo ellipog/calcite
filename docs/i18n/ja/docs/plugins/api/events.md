@@ -2773,7 +2773,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `from` | `nbt` | いいえ | アイテムが出る容器。ブロックなら`pos`（ラージチェストなら最初の半分）、または`entity`。 |
 | `to` | `nbt` | いいえ | アイテムが入る容器。同じ形です。 |
-| `item` | `item` | はい | 移すもの。ここに別のものを入れると、代わりにそれが入り、元の容器の中身は減りません。 |
+| `item` | `item` | はい | 移すもの。ここに別のものを入れると、代わりにそれが入り、元の容器の中身は減りません。Paper 用に作られたプラグインのあるサーバーでは、Paper と同じく、ホッパーの中身は減ります。 |
 | `pushes` | `bool` | いいえ | 入る側ではなく、出る側の容器が移しているかどうか。 |
 
 ## hopper_pickup

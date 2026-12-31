@@ -2773,7 +2773,7 @@ Una tolva, una vagoneta con tolva, un soltador o un fabricador está a punto de 
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `from` | `nbt` | no | El contenedor que deja: `pos` para un bloque, la primera mitad si es un cofre grande, o una `entity`. |
 | `to` | `nbt` | no | El contenedor al que va, de la misma forma. |
-| `item` | `item` | sí | Lo que se mueve. Otra cosa puesta aquí entra en su lugar, y el contenedor que habría dejado conserva lo suyo. |
+| `item` | `item` | sí | Lo que se mueve. Otra cosa puesta aquí entra en su lugar, y el contenedor que habría dejado conserva lo suyo. En un servidor con un plugin hecho para Paper, una tolva gasta igualmente lo suyo, como allí. |
 | `pushes` | `bool` | no | Si lo mueve el contenedor que deja, y no el que lo recibe. |
 
 ## hopper_pickup

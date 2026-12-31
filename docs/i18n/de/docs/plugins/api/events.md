@@ -2773,7 +2773,7 @@ Ein Trichter, eine Trichterlore, ein Spender oder ein Crafter schiebt gleich ein
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `from` | `nbt` | nein | Der Container, aus dem er kommt: `pos` eines Blocks, bei einer großen Truhe die der ersten Hälfte, oder eine `entity`. |
 | `to` | `nbt` | nein | Der Container, in den er kommt, ebenso. |
-| `item` | `item` | ja | Was verschoben wird. Trägst du hier etwas anderes ein, kommt das stattdessen hinein, und der Ausgangscontainer behält seinen Gegenstand. |
+| `item` | `item` | ja | Was verschoben wird. Trägst du hier etwas anderes ein, kommt das stattdessen hinein, und der Ausgangscontainer behält seinen Gegenstand. Auf einem Server mit einem für Paper gemachten Plugin verbraucht ein Trichter seinen trotzdem, wie dort. |
 | `pushes` | `bool` | nein | Ob der Container, aus dem er kommt, ihn verschiebt und nicht der, in den er kommt. |
 
 ## hopper_pickup

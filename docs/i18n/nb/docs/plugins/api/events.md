@@ -2773,7 +2773,7 @@ En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `from` | `nbt` | nei | Beholderen den forlater: `pos` for en blokk, den første halvdelen for en stor kiste, eller en `entity`. |
 | `to` | `nbt` | nei | Beholderen den går inn i, på samme måte. |
-| `item` | `item` | ja | Det som flyttes. Noe annet som settes her, går inn i stedet, og beholderen det ville forlatt, beholder sitt. |
+| `item` | `item` | ja | Det som flyttes. Noe annet som settes her, går inn i stedet, og beholderen det ville forlatt, beholder sitt. På en server med en plugin laget for Paper brukes traktens eget opp likevel, som der. |
 | `pushes` | `bool` | nei | Om det er beholderen den forlater som flytter den, og ikke den den går inn i. |
 
 ## hopper_pickup

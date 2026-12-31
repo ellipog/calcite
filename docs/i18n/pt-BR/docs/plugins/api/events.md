@@ -2773,7 +2773,7 @@ Um funil, um carrinho com funil, um liberador ou um fabricador está prestes a m
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `from` | `nbt` | não | O recipiente que ele deixa: `pos` para um bloco, a primeira metade no caso de um baú grande, ou uma `entity`. |
 | `to` | `nbt` | não | O recipiente para onde ele vai, da mesma forma. |
-| `item` | `item` | sim | O que é movido. Outra coisa colocada aqui entra no lugar, e o recipiente que ele deixaria fica com o seu. |
+| `item` | `item` | sim | O que é movido. Outra coisa colocada aqui entra no lugar, e o recipiente que ele deixaria fica com o seu. Em um servidor com um plugin feito para o Paper, um funil gasta o seu mesmo assim, como lá. |
 | `pushes` | `bool` | não | Se quem move é o recipiente que ele deixa, e não o que o recebe. |
 
 ## hopper_pickup

@@ -2773,7 +2773,7 @@ A hopper, a hopper minecart, a dropper or a crafter is about to move an item fro
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `from` | `nbt` | no | The container it leaves: a block's `pos`, the first half's for a large chest, or an `entity`. |
 | `to` | `nbt` | no | The container it goes into, likewise. |
-| `item` | `item` | yes | What moves. Something else put here goes in instead, and the container it would have left keeps its own. |
+| `item` | `item` | yes | What moves. Something else put here goes in instead, and the container it would have left keeps its own. On a server with a plugin made for Paper, a hopper's own is used up all the same, as it is there. |
 | `pushes` | `bool` | no | Whether the container it leaves moves it, and not the one it goes into. |
 
 ## hopper_pickup

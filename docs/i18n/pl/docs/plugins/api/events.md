@@ -2773,7 +2773,7 @@ Lej, wagonik z lejem, podajnik lub wytwarzacz ma przenieść przedmiot z jednego
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `from` | `nbt` | nie | Pojemnik, z którego wychodzi: `pos` bloku, w przypadku dużej skrzyni jej pierwszej połowy, lub `entity`. |
 | `to` | `nbt` | nie | Pojemnik, do którego trafia, podany w ten sam sposób. |
-| `item` | `item` | tak | Co jest przenoszone. Jeśli wpiszesz tu coś innego, trafi ono do celu zamiast tego, a pojemnik źródłowy zachowa swój przedmiot. |
+| `item` | `item` | tak | Co jest przenoszone. Jeśli wpiszesz tu coś innego, trafi ono do celu zamiast tego, a pojemnik źródłowy zachowa swój przedmiot. Na serwerze z wtyczką stworzoną dla Papera lej i tak zużywa swój, tak jak tam. |
 | `pushes` | `bool` | nie | Czy przenosi go pojemnik źródłowy, a nie docelowy. |
 
 ## hopper_pickup

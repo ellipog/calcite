@@ -2773,7 +2773,7 @@ En tratt, en gruvvagn med tratt, en utmatare eller en tillverkningsmaskin är p�
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `from` | `nbt` | nej | Behållaren det lämnar: `pos` för ett block, den första halvan för en stor kista, eller en `entity`. |
 | `to` | `nbt` | nej | Behållaren det går in i, på samma sätt. |
-| `item` | `item` | ja | Det som flyttas. Något annat som sätts här går in i stället, och behållaren det skulle ha lämnat behåller sitt. |
+| `item` | `item` | ja | Det som flyttas. Något annat som sätts här går in i stället, och behållaren det skulle ha lämnat behåller sitt. På en server med ett plugin gjort för Paper förbrukas trattens eget ändå, som där. |
 | `pushes` | `bool` | nej | Om det är behållaren det lämnar som flyttar det, och inte den det går in i. |
 
 ## hopper_pickup

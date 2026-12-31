@@ -469,6 +469,17 @@ fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
                     }
                     continue
                 },
+                MoveSaid.Swap(other) => {
+                    // Its own is saved as gone as soon as some of the other is in, as below, and put back where not all of it went in.
+                    me.slots[slot] = with_count(stack, had - 1)
+                    if try add_stack(f, mut level, true, me.parts[0], mut target, other.copy(), side, shared.value, hoppers, me.slots) == none {
+                        try touch_store(f, mut level, mut target)
+                        return true
+                    }
+                    me.slots[slot] = some(stack)
+                    try save(f, mut level, me)
+                    continue
+                },
             }
         }
         // Stage `removeItem(slot, 1)` locally. A pending destination can still reject its
@@ -633,24 +644,21 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
                     if try add_stack(f, mut level, source.kind == HOPPER, at, mut me, other.copy(), NO_SIDE, shared.value, hoppers) == none { return true }
                     continue
                 },
+                MoveSaid.Swap(other) => {
+                    let at = if source.parts.is_empty() { Part { x: source.x, y: source.y, z: source.z, slots: 1 } } else { source.parts[part_of(source, slot)] }
+                    if me.kind == ENTITY {
+                        let opened = unpack_box(f, mut level, me.entity) else return false
+                        me.slots = opened
+                    }
+                    if try add_stack(f, mut level, source.kind == HOPPER, at, mut me, other.copy(), NO_SIDE, shared.value, hoppers) != none { continue }
+                    try take_one(f, mut level, mut source, slot, stack, had)
+                    try touch_store(f, mut level, mut source)
+                    return true
+                },
             }
         }
-        // `removeItem(slot, 1)`, which `setChanged`s but for a hopper's and a decorated pot's; a
-        // chiseled bookshelf's `removeItem` ignores the count, clears the slot and returns the
-        // whole stack, `updateState` instead.
         let whole = source.kind == BOOKSHELF
-        if whole {
-            let p = source.parts[0]
-            try set_book(f, mut level, source.state, p.x, p.y, p.z, i32.wrap(slot), none)
-        } else {
-            source.slots[slot] = with_count(stack, had - 1)
-            try save(f, mut level, source)
-            if source.kind == JUKEBOX {
-                try jukebox_set(f, mut level, source, none)
-            } else if source.kind != HOPPER and source.kind != POT {
-                try touch_slot(f, mut level, mut source, slot)
-            }
-        }
+        try take_one(f, mut level, mut source, slot, stack, had)
         // Where it came from, for a hopper's cooldown; a composter's own place.
         let from = if source.parts.is_empty() { Part { x: source.x, y: source.y, z: source.z, slots: 1 } } else { source.parts[part_of(source, slot)] }
         // A hopper minecart's own loot made as its slots are first read, `tryMoveInItem`'s
@@ -694,6 +702,23 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         }
     }
     return false
+}
+
+// `removeItem(slot, 1)` of `source`, which has `had` of `stack` there. It `setChanged`s but for a hopper's and a decorated pot's; a
+// chiseled bookshelf's `removeItem` ignores the count, clears the slot and returns the whole stack, `updateState` instead.
+fn take_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, source: mut Store, slot: usize, stack: Tag, had: i32) ! Thrown {
+    if source.kind == BOOKSHELF {
+        let p = source.parts[0]
+        try set_book(f, mut level, source.state, p.x, p.y, p.z, i32.wrap(slot), none)
+        return
+    }
+    source.slots[slot] = with_count(stack, had - 1)
+    try save(f, mut level, source)
+    if source.kind == JUKEBOX {
+        try jukebox_set(f, mut level, source, none)
+    } else if source.kind != HOPPER and source.kind != POT {
+        try touch_slot(f, mut level, mut source, slot)
+    }
 }
 
 // Whether nothing would see a stack taken out of `source` and put straight back as `me`, all of
@@ -986,7 +1011,7 @@ fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             let remaining = opt_count(left) - n
             set_count(mut left, remaining)
         }
-        // Only a single-item ejection supplies the hopper's staged slots. Commit them
+        // Only an ejection of one item, or of what a plugin puts in its place, supplies the hopper's staged slots. Commit them
         // before the destination's notifications, which can read the hopper again.
         if not ejecting.is_empty() {
             level.keep_block_entity_value(from.x, from.y, from.z, "Items", items_of(ejecting))
@@ -1859,15 +1884,17 @@ pub fn crafter_puts<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     if level.asks_item_moves() {
         let from_place = MovePlace.Block(cx, cy, cz)
         let to_place = place_of(mut level, into)
-        match level.item_moving(ItemMove { from: from_place, to: to_place, stack: stack.copy(), pushes: true }) {
-            MoveSaid.Go => {},
+        let other: Tag? = match level.item_moving(ItemMove { from: from_place, to: to_place, stack: stack.copy(), pushes: true }) {
+            MoveSaid.Go => none,
             MoveSaid.Stop => return (true, left),
-            MoveSaid.Give(other) => {
-                let rest = try add_stack(f, mut level, false, from, mut into, other.copy(), side, shared.value, none_ticked)
-                // A dropper keeps its own, which wasn't what went in. A crafter's was only just made.
-                let maker = f.codec.blocks.name(f.block(try level.state(f, cx, cy, cz)))
-                return (true, if maker == "minecraft:crafter" { rest } else { left })
-            },
+            MoveSaid.Give(put) => some(put.copy()),
+            MoveSaid.Swap(put) => some(put.copy()),
+        }
+        if let put = other {
+            let rest = try add_stack(f, mut level, false, from, mut into, put, side, shared.value, none_ticked)
+            // A dropper keeps its own, which wasn't what went in, also on Paper, recorded on 26.4.1 (round 205b). A crafter's was only just made.
+            let maker = f.codec.blocks.name(f.block(try level.state(f, cx, cy, cz)))
+            return (true, if maker == "minecraft:crafter" { rest } else { left })
         }
     }
     let most = min(most_of(into), shared.value.items.max_stack_size(stack))
