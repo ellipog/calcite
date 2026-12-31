@@ -98,6 +98,7 @@ Für `ServerEntityEvents.ENTITY_LOAD` gibt es keine genaue Entsprechung. `"entit
 | `FlammableBlockRegistry` | Die Schlüssel `ignite` und `burn` des Blocks |
 | Rezepte, Tags, Fortschritte und Beutetabellen in `data/` | Dieselben Dateien im [Ordner `data/` des Plugins](registries.md#in-a-data-pack) |
 | Im Code hinzugefügte Rezepte | [`recipe_register`](registries.md#recipes) |
+| Vanilla-Rezepte ändern | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | Beim Laden der Tabellen Pools hinzufügen mit [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` in `"block_break"` und `"entity_death"` oder ein [`"loot"`-Provider](providers.md#loot) für die Tabellen, die er abdeckt |
 | `BiomeModifications.addSpawn` für einen eigenen Mob | [`spawns`](entities.md#spawning-by-itself) in der Definition des Mobs |
@@ -118,6 +119,7 @@ Die Client-Mod funktioniert weiter, wenn das Plugin dieselben Kanäle verwendet 
 
 | Fabric API | Calcite |
 | --- | --- |
+| Felder lesen und schreiben (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`, `ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels), danach ein Nachrichtenaufruf pro Nutzdatenpaket |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

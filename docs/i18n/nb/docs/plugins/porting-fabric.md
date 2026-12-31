@@ -98,6 +98,7 @@ En Fabric-callback som returnerer `false` eller `InteractionResult.FAIL`, blir e
 | `FlammableBlockRegistry` | Nøklene `ignite` og `burn` på blokken |
 | Oppskrifter, tagger, advancements og loot tables i `data/` | De samme filene i [pluginens `data/`](registries.md#in-a-data-pack) |
 | Oppskrifter som legges til i kode | [`recipe_register`](registries.md#recipes) |
+| Endre oppskrifter fra vanilla | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | Legg til grupper når tabellene lastes med [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` i `"block_break"` og `"entity_death"`, eller en [`"loot"`-leverandør](providers.md#loot) for tabellene den dekker |
 | `BiomeModifications.addSpawn` for en egen mob | [`spawns`](entities.md#spawning-by-itself) i definisjonen av moben |
@@ -118,6 +119,7 @@ Klientmoden fortsetter å virke hvis pluginen bruker de samme kanalene og skrive
 
 | Fabric API | Calcite |
 | --- | --- |
+| Lese og skrive felt (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`, `ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels), deretter ett meldingskall per melding med egendefinerte data |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

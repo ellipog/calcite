@@ -98,6 +98,7 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | `FlammableBlockRegistry` | Klucze `ignite` i `burn` bloku |
 | Receptury, tagi, postępy i tabele łupów w `data/` | Te same pliki w [katalogu `data/` wtyczki](registries.md#in-a-data-pack) |
 | Receptury dodawane w kodzie | [`recipe_register`](registries.md#recipes) |
+| Zmienianie receptur z podstawowej gry | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | Dodaj pule podczas wczytywania tabel za pomocą [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` w zdarzeniach `"block_break"` i `"entity_death"` lub [dostawca `"loot"`](providers.md#loot) dla obsługiwanych przez niego tabel |
 | `BiomeModifications.addSpawn` dla własnego moba | [`spawns`](entities.md#spawning-by-itself) w definicji moba |
@@ -118,6 +119,7 @@ Mod po stronie klienta nadal działa, jeśli wtyczka używa tych samych kanałó
 
 | Fabric API | Calcite |
 | --- | --- |
+| Odczyt i zapis pól (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`, `ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels), a następnie osobne wywołanie obsługi wiadomości dla każdej porcji danych |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

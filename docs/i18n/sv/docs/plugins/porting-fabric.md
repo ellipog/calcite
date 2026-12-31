@@ -98,6 +98,7 @@ Ett återanrop i Fabric som returnerar `false` eller `InteractionResult.FAIL` bl
 | `FlammableBlockRegistry` | Blockets nycklar `ignite` och `burn` |
 | Recept, taggar, framsteg och loot tables i `data/` | Samma filer i [pluginens `data/`](registries.md#in-a-data-pack) |
 | Recept som läggs till i kod | [`recipe_register`](registries.md#recipes) |
+| Ändra vanillas recept | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | Lägg till pooler när tabellerna läses in med [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` i `"block_break"` och `"entity_death"` eller en [`"loot"`-leverantör](providers.md#loot) för de tabeller den täcker |
 | `BiomeModifications.addSpawn` för en egen mobb | [`spawns`](entities.md#spawning-by-itself) i mobbens definition |
@@ -118,6 +119,7 @@ Klientmodden fortsätter att fungera om pluginen använder samma kanaler och skr
 
 | Fabric API | Calcite |
 | --- | --- |
+| Läsa och skriva fält (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`, `ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels), sedan ett meddelandeanrop per payload |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

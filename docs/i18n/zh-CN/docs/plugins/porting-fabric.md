@@ -98,6 +98,7 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | `FlammableBlockRegistry` | 方块的 `ignite` 和 `burn` 键 |
 | `data/` 中的配方、标签、进度和战利品表 | 将相同的文件放在[插件的 `data/`](registries.md#in-a-data-pack) 中 |
 | 在代码中添加的配方 | [`recipe_register`](registries.md#recipes) |
+| 更改原版配方 | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | 加载战利品表时追加池，使用 [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` 和 `"entity_death"` 中的 `drops`，或用 [`"loot"` 提供者](providers.md#loot)处理其支持的战利品表 |
 | 为自定义生物调用 `BiomeModifications.addSpawn` | 在生物定义中设置 [`spawns`](entities.md#spawning-by-itself) |
@@ -118,6 +119,7 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 
 | Fabric API | Calcite |
 | --- | --- |
+| 读写字段 (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`、`ServerPlayNetworking.registerGlobalReceiver` | 先用 [`channel_register`](raw-packets.md#custom-payload-channels) 注册通道，之后每收到一个负载就会有一次消息调用 |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

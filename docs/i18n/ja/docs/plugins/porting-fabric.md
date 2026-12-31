@@ -98,6 +98,7 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 | `FlammableBlockRegistry` | ブロックの `ignite` キーと `burn` キー |
 | `data/` にあるレシピ、タグ、進捗、ルートテーブル | 同じファイルを[プラグインの `data/`](registries.md#in-a-data-pack) に配置 |
 | コードで追加するレシピ | [`recipe_register`](registries.md#recipes) |
+| バニラのレシピを変える | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | テーブルの読み込み時にプールを追加するには [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` と `"entity_death"` の `drops`、または [`"loot"` プロバイダー](providers.md#loot)（対応するテーブルのみ） |
 | 独自の Mob に対する `BiomeModifications.addSpawn` | その Mob の定義にある [`spawns`](entities.md#spawning-by-itself) |
@@ -118,6 +119,7 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 
 | Fabric API | Calcite |
 | --- | --- |
+| フィールドの読み書き (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`、`ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels) で登録すると、ペイロードごとにメッセージの呼び出しが届きます。 |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |

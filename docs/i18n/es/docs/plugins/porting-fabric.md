@@ -98,6 +98,7 @@ Un callback de Fabric que devuelve `false` o `InteractionResult.FAIL` pasa a ser
 | `FlammableBlockRegistry` | Las claves `ignite` y `burn` del bloque |
 | Recetas, etiquetas, progresos y tablas de botín en `data/` | Los mismos archivos en [`data/` del plugin](registries.md#in-a-data-pack) |
 | Recetas añadidas por código | [`recipe_register`](registries.md#recipes) |
+| Cambiar recetas de vanilla | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
 | `LootTableEvents.MODIFY` | Añade grupos al cargar las tablas con [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` en `"block_break"` y `"entity_death"`, o un [proveedor de `"loot"`](providers.md#loot) para las tablas que cubre |
 | `BiomeModifications.addSpawn` para un mob propio | [`spawns`](entities.md#spawning-by-itself) en su definición |
@@ -118,6 +119,7 @@ Un mod de cliente sigue funcionando si el plugin usa los mismos canales y escrib
 
 | Fabric API | Calcite |
 | --- | --- |
+| Leer y escribir campos (`FriendlyByteBuf`) | [`PayloadReader`, `PayloadWriter`](raw-packets.md#reading-and-writing-fields) |
 | `PayloadTypeRegistry`, `ServerPlayNetworking.registerGlobalReceiver` | [`channel_register`](raw-packets.md#custom-payload-channels) y luego una llamada de mensaje por cada payload |
 | `ServerPlayNetworking.send` | `custom_payload_send` |
 | `ServerConfigurationNetworking` | [`config_task_register`](raw-packets.md#configuration-tasks) |
