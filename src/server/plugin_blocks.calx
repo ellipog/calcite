@@ -4,18 +4,20 @@ module server.plugin_blocks
 
 import nbt.tag.{Tag}
 import plugin.abi_v1.{BlockLook, REGISTRY_BIOME}
-import plugin.host.{BlockWork}
+import plugin.host.{BlockWork, GivenFalls}
 import plugin.registries.{entry_handle}
 import server.level.{Level}
 import world.block_entity_ticks.{play_song, playing_song, stop_song}
+import world.block_entity_updates.{has_loot_to_come, holds_same, slots_dropped, slots_held}
 import world.block_level.{BLOCK_BROKEN, legacy_block, remove_block, update_output_signal}
 import world.block_updates.{let_ring, on_place, tick_block}
 import world.block_use.{pop_out_record}
 import world.containers.{hold_open}
-import world.drops.{get_drops, pop_resource, spawn_after_break}
+import world.drops.{get_drops, pop_resource, spawn_after_break, spill_parts}
 import world.event_source.{EventSource}
 import world.flowing.{tick_fluid}
 import world.game_events.{post}
+import world.item_binding.{bound}
 import world.level_writer.{UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_NEIGHBORS, UPDATE_SUPPRESS_DROPS}
 import world.pos.{BlockPos}
 import world.sculk_spread.{add_cursors, bloom}
@@ -71,21 +73,85 @@ pub fn block_items(level: mut Level, x: i32, y: i32, z: i32, state: u32, data: T
     return some(out)
 }
 
+/// What its neighbours change of a block that stays what it was, and nothing it drops goes by.
+const BY_NEIGHBOURS: [str; 10] = ["north", "east", "south", "west", "up", "down", "shape", "snowy", "distance", "in_wall"]
+
+// Whether the block in `now` is the one that was in `was`, but for what its neighbours made of it since, as where the other half of a large chest or
+// the fence beside it went in the same call.
+fn is_yet(f: Facts, was: u32, now: u32) -> bool {
+    if was == now { return true }
+    if was >= f.codec.total() or f.block(was) != f.block(now) { return false }
+    var alike = now
+    for name in BY_NEIGHBOURS {
+        if let had = f.get_name(was, String(name)) { alike = f.try_name(alike, String(name), had) }
+    }
+    if f.is_a(f.block(was), "ChestBlock") {
+        if let had = f.get_name(was, String("type")) { alike = f.try_name(alike, String("type"), had) }
+    }
+    return alike == was
+}
+
+// What the block at x, y, z drops as a plugin has told of it already, with what that plugin gave each.
+fn drop_told(level: mut Level, x: i32, y: i32, z: i32, falls: GivenFalls) {
+    let all = falls.drops else return
+    for (i, stack) in all.enumerate() {
+        let had = level.dropped.len()
+        pop_resource(mut level, x, y, z, some(stack.copy()))
+        if i < falls.drop_data.len() and level.dropped.len() == had + 1 { level.shape_dropped(had, falls.drop_data[i]) }
+    }
+}
+
+/// What a block with the data `saved` would spill as it goes, slot by slot and split as the level's random splits it (D3135). None for one that
+/// isn't a container, whose loot is yet to be rolled, or with an item in it no plugin may give: those fall as they always do.
+pub fn block_spills(level: mut Level, saved: Tag) -> List<Tag>? {
+    let n = slots_dropped(saved)
+    if n == 0 or has_loot_to_come(saved) { return none }
+    let held = slots_held(saved)
+    var out = List<Tag>()
+    for i in 0..n {
+        if not held.contains(i) { continue }
+        if bound(held[i]) { return none }
+        out.extend(spill_parts(mut level, held[i]))
+    }
+    return some(out)
+}
+
 /// The block there broken as Bukkit's `breakNaturally` breaks it: with what it drops for `tool` where
 /// `drop`, seen and heard where `effect`, with its experience where `experience`, and left as the
-/// fluid it held.
-pub fn break_naturally(level: mut Level, x: i32, y: i32, z: i32, tool: Tag?, drop: bool, effect: bool, experience: bool) {
+/// fluid it held. Where a plugin has told of what falls already, `falls`, that falls in its place, but only from the block
+/// it was told of: another state, or another thing in it, and what's there falls as if nothing had been told (D3135).
+pub fn break_naturally(level: mut Level, x: i32, y: i32, z: i32, tool: Tag?, drop: bool, effect: bool, experience: bool, falls: GivenFalls?) {
     let shared = level.shared_env() else return
     let f = shared.value.facts.copy()
     let state = level.read_block(x, y, z) else return
-    if f.is_air(state) or level.change_refused(x, y, z, legacy_block(f, state)) { return }
+    if f.is_air(state) {
+        // A listener took it away as it heard of what drops, which falls all the same.
+        if let told = falls { if drop and f.is_air(told.state) { drop_told(mut level, x, y, z, told) } }
+        return
+    }
+    if level.change_refused(x, y, z, legacy_block(f, state)) { return }
+    let data = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
+    var given = GivenFalls {}
+    if let told = falls { if is_yet(f, told.state, state) and holds_same(told.held, data) { given = told.copy() } }
+    let contents = given.contents.copy()
     if effect { level.level_event(BLOCK_BROKEN, x, y, z, i32.wrap(state)) }
     if drop {
-        let data = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
-        for stack in get_drops(f, mut level, state, x, y, z, data, none, tool) { pop_resource(mut level, x, y, z, stack.copy()) }
+        if given.drops != none {
+            drop_told(mut level, x, y, z, given)
+        } else {
+            for stack in get_drops(f, mut level, state, x, y, z, data, none, tool) { pop_resource(mut level, x, y, z, stack.copy()) }
+        }
         spawn_after_break(f, mut level, state, x, y, z, tool, experience)
     }
+    if contents != none {
+        level.spill_target = some(BlockPos { x: x, y: y, z: z })
+        level.spill_origin = none
+    }
     if let err(thrown) = remove_block(f, mut level, x, y, z) { level.unimplemented(thrown.message) }
+    let all = contents else return
+    level.spill_target = none
+    // It spills as it goes, whatever was told. Only what it did spill is replaced, so nothing falls from one that stayed.
+    if let (first, slots) = level.spill_origin.take() { level.swap_spilled(x, y, z, first, slots.len(), all, given.contents_data) }
 }
 
 /// Bone meal used on the block there, or on the water at its side `face`, `BoneMealItem.useOn`.

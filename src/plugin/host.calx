@@ -950,14 +950,28 @@ impl BlockWrite {
     fn sets(self) -> bool {
         if self.nbt != none or self.loot != none or self.biomes != none { return false }
         let deed = self.deed else return true
-        return if let BlockDeed.Break(_, _, _, _) = deed { true } else { false }
+        return if let BlockDeed.Break(_, _, _, _, _) = deed { true } else { false }
     }
+}
+
+/// What falls from a block a plugin breaks in place of what it would drop and spill itself, as the plugin's own listeners have heard of it
+/// already (D3135).
+pub struct GivenFalls {
+    /// What it drops, and what each of them is given as it spawns, if there's one for each.
+    pub drops: List<Tag>? = none
+    pub drop_data: List<Tag> = []
+    /// What it holds, likewise.
+    pub contents: List<Tag>? = none
+    pub contents_data: List<Tag> = []
+    /// The state it's in and the data it has as the call is made. It's for that block alone.
+    pub state: u32 = 0
+    pub held: Tag? = none
 }
 
 /// What a plugin does to a block besides setting it, as the server does it itself (CAL-2839).
 pub enum BlockDeed {
-    /// Breaks it as someone with this item would, with what it drops, its effects and its experience.
-    Break(Tag?, bool, bool, bool)
+    /// Breaks it as someone with this item would, with what it drops, its effects and its experience, and maybe with what falls told already.
+    Break(Tag?, bool, bool, bool, Shared<GivenFalls>?)
     /// Uses bone meal on this side of it.
     Meal(i32)
     Tick
@@ -1230,6 +1244,10 @@ pub interface LentWorlds {
     /// Whether what a loot table gives can be rolled in world `dim` now: whether its level has the random sequences.
     fn can_roll(self, dim: usize) -> bool {
         return true
+    }
+    /// What a block with the data `data` in world `dim` would spill as it goes, or none where that can't be told before (D3135).
+    fn spills(self, dim: usize, data: Tag) -> List<Tag>? {
+        return none
     }
     fn section(self, dim: usize, cx: i32, sy: i32, cz: i32) -> ChunkSection? {
         return none
@@ -3464,6 +3482,22 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
         drops.push(stack)
     }
     return Tag.List(drops)
+}
+
+// The items under `name`, checked as those of an event are, and what each of them is given, under `data`. None where they aren't there.
+fn given_items(fields: JavaHashMap<String, Tag>, name: str, data: str, bindings: Bindings, event: u32) -> (List<Tag>, List<Tag>)? ! i32 {
+    let tag = fields.find(name) else return none
+    let Tag.List(items) = try checked_drops(tag, bindings, event) else fail STATUS_BAD_ARGUMENT
+    var shapes = List<Tag>()
+    if let its = fields.find(data) {
+        let Tag.List(all) = its else fail STATUS_BAD_ARGUMENT
+        for one in all {
+            let Tag.Compound(_) = one else fail STATUS_BAD_ARGUMENT
+        }
+        // As with an event's, a list of another length does nothing.
+        if all.len() == items.len() { shapes = all.copy() }
+    }
+    return some((items, shapes))
 }
 
 fn checked_result(tag: Tag, bindings: Bindings, depth: i32) -> Tag ! i32 {
@@ -14403,6 +14437,11 @@ impl HostV1 for CoreHost {
         let items = rolled else return STATUS_NOT_FOUND
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("items"), Tag.List(items))
+        if number_in(given, "contents") != 0 {
+            if let its = data {
+                if let spilled = lent.levels!.spills(dim, its) { fields.insert(String("contents"), Tag.List(spilled)) }
+            }
+        }
         out.clear()
         if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
@@ -14429,7 +14468,28 @@ impl HostV1 for CoreHost {
                 "break" => {
                     var tool: Tag? = none
                     if let item = given.find("tool") { tool = some(item.copy()) }
-                    deed = some(BlockDeed.Break(tool, number_in(given, "drop") != 0, number_in(given, "effect") != 0, number_in(given, "experience") != 0))
+                    var falls: Shared<GivenFalls>? = none
+                    if given.contains("drops") or given.contains("contents") {
+                        var told = GivenFalls { state: state, held: self.block_data(b, world, pos) }
+                        match given_items(given, "drops", "drop_data", b, EVENT_BLOCK_BREAK) {
+                            ok(some((items, data))) => {
+                                told.drops = some(items)
+                                told.drop_data = data
+                            },
+                            ok(none) => {},
+                            err(why) => { unsafe { _ = s.into_ptr() }; return why },
+                        }
+                        match given_items(given, "contents", "contents_data", b, 0) {
+                            ok(some((items, data))) => {
+                                told.contents = some(items)
+                                told.contents_data = data
+                            },
+                            ok(none) => {},
+                            err(why) => { unsafe { _ = s.into_ptr() }; return why },
+                        }
+                        falls = some(Shared(told))
+                    }
+                    deed = some(BlockDeed.Break(tool, number_in(given, "drop") != 0, number_in(given, "effect") != 0, number_in(given, "experience") != 0, falls))
                     if let f = b.levels!.state_facts(dim) { after = f.legacy_block(state) }
                 },
                 "meal" => deed = some(BlockDeed.Meal(number_in(given, "face"))),

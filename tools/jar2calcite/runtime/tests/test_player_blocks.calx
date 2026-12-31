@@ -4,8 +4,9 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
 import jrt.block_states.{get_state, number_of, replaced_state, update}
+import jrt.bags.{Bag}
 import jrt.bodies.{merged, tag_at, tag_of, tag_uuid}
-import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EVENT_PRIORITY, ITEM_SPAWN_EVENT, JAVA_PLUGIN, OBJECT}
+import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, ENTITY_REMOVE_EVENT, EVENT_PRIORITY, ITEM_SPAWN_EVENT, JAVA_PLUGIN, OBJECT}
 import jrt.containers.{get_inventory}
 import jrt.entities
 import jrt.entity_parts
@@ -15,18 +16,20 @@ import jrt.game.{elements, set_listed}
 import jrt.happenings.{Happening, Reply}
 import jrt.inventories.{get_item, set_item, set_main_hand}
 import jrt.locations.{WORLD}
+import jrt.natural_breaks.{break_plainly}
 import jrt.object.{text_of}
 import jrt.breaking as deeds
 import jrt.player_blocks
 import jrt.player_items.{get_inventory as hers}
 import jrt.players.{player_ref}
 import jrt.plugins
+import jrt.riding.{remove_ridden}
 import jrt.slots.{new_item}
 import jrt.stack.{Stack}
 import jrt.tile_data.{field, put_field}
 import jrt.vm.{Vm, int}
 import jrt.worlds.{id_of, new_block, position, world_ref}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 const PLUGIN_YML: str = ##"
     name: Events
@@ -41,6 +44,7 @@ fn main() {
     dropped()
     dropped_after()
     uncovered()
+    fallen()
     placed()
     filled()
     println("player blocks: all passed")
@@ -530,6 +534,120 @@ fn dropped() {
     vm.hooks.execute_event = on_drop
     let after = ask(mut vm, [player_blocks.drops], breaking([stack("cobblestone", 1)]))
     assert(after.changes.len() == 1 and after.changes[0].0 == "drop_data", "the break after that: {after.changes}")
+}
+
+/// Says each item that falls, whether it's there and the block as it hears of it.
+fn on_fall(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let item = vm.peek_r(event, 1)
+    let held = try entity_parts.item_of(mut vm, "Item", item)
+    let there = vm.host.block(HERE, 3, 70, -4) ?? "nothing"
+    let line = "falls {try text_of(mut vm, held)} from {there.split("[")[0]}"
+    vm.host.done.push(line)
+}
+
+/// The same, and keeps the chest away, takes the apples out of the world and makes gold of the rest.
+fn on_fall_changed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ENTITY_REMOVE_EVENT) {
+        vm.host.done.push("removed")
+        return
+    }
+    try on_fall(mut vm, executor, listener, event)
+    let item = vm.peek_r(event, 1)
+    let held = try entity_parts.item_of(mut vm, "Item", item)
+    let said = try text_of(mut vm, held)
+    if said.contains("CHEST") {
+        try events.set_cancelled(mut vm, event, true)
+    } else if said.contains("APPLE") {
+        try remove_ridden(mut vm, item)
+        let still = try entity_parts.item_of(mut vm, "Item", item)
+        let line = "still {try text_of(mut vm, still)}"
+        vm.host.done.push(line)
+    } else {
+        let gold = new_item(mut vm, Stack.new("gold_ingot", 2))
+        try entity_parts.set_item_of(mut vm, "Item", item, gold)
+    }
+}
+
+/// The chest has something else in it once the first that it held has been heard of, by nothing the plugin did.
+fn on_fall_filled(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_fall(mut vm, executor, listener, event)
+    if vm.host.done[vm.host.done.len() - 1].contains("APPLE") { vm.host.bags.fill(Bag.Block(String(HERE), 3, 70, -4), [some(Stack.new("minecraft:coal", 1))]) }
+}
+
+/// Plants a sapling where the block was, once it's gone.
+fn on_fall_planted(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_fall(mut vm, executor, listener, event)
+    let sapling = state(mut vm, "minecraft:oak_sapling")
+    if vm.host.block(HERE, 3, 70, -4) == some("minecraft:air") { _ = vm.host.put_state(HERE, 3, 70, -4, sapling, true) }
+}
+
+// What the server's told of the break, and the items under `name` in it, by their IDs, or `-` where there's no such list.
+fn told_of(all: List<String>, name: str) -> String {
+    let line = all.find(|l| l.starts_with("act ") and l.contains("break")) else return "no break"
+    let ok(act) = parse_snbt(line[line.find("\{") ?? 0..]) else return "no act: {line}"
+    let List(items) = act.get(name) ?? Tag.End else return "-"
+    return items.map(|i| if let String(id) = i.get("id") ?? Tag.End { id.trim_prefix("minecraft:").copy() } else { "UUID {i.get("UUID") != none}" }).join(" ")
+}
+
+// A chest with apples and sticks at 3 70 -4 broken with `Block.breakNaturally`, and what was said meanwhile.
+fn broken_by_nobody(vm: mut Vm, block: Ref) -> List<String> {
+    put_there(mut vm, 3, 70, -4, "minecraft:chest")
+    vm.host.worlds[0].tiles.insert((3, 70, -4), tagged([("id", Tag.String("minecraft:chest")), ("Items", Tag.List([slot(0, "minecraft:apple", 3), slot(1, "minecraft:stick", 2)]))]))
+    assert(break_plainly(mut vm, block)!, "it breaks")
+    // One that was removed is only kept to be read.
+    assert(vm.host.unborn.all(|u| u.is_lost) and vm.host.bags.shown.is_empty(), "nothing's left that isn't there")
+    return done(mut vm)
+}
+
+/// A block nobody breaks, `Block.breakNaturally`: where the bundle listens, it hears of each item that falls in the call, and the server's told what
+/// its listeners left (round 191).
+fn fallen() {
+    var vm = server()
+    let world = world_ref(mut vm, HERE)
+    let block = new_block(mut vm, world, 3, 70, -4)
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(1))
+    vm.host.falls = [stack("chest", 1)]
+    vm.host.spills = some([stack("apple", 3), stack("stick", 2)])
+    // Nobody listens, so nothing is asked for before.
+    let plain = broken_by_nobody(mut vm, block)
+    assert(plain.len() == 1 and told_of(plain, "drops") == "-" and told_of(plain, "contents") == "-", "nobody listens: {plain}")
+
+    listen(mut vm, [ITEM_SPAWN_EVENT, ENTITY_REMOVE_EVENT], on_fall)
+    let said = broken_by_nobody(mut vm, block)
+    assert(said[..3] == ["falls ItemStack\{CHEST x 1\} from minecraft:chest", "falls ItemStack\{APPLE x 3\} from minecraft:air", "falls ItemStack\{STICK x 2\} from minecraft:air"], "each as it falls: {said}")
+    assert(told_of(said, "drops") == "chest" and told_of(said, "contents") == "apple stick" and told_of(said, "drop_data") == "UUID true" and told_of(said, "contents_data") == "UUID true UUID true", "left as they were: {said}")
+    assert(vm.host.told.len() == 3, "it isn't told of them again: {vm.host.told.len()}")
+
+    vm.hooks.execute_event = on_fall_changed
+    let other = broken_by_nobody(mut vm, block)
+    assert(other.contains("removed") and other.contains("still ItemStack\{APPLE x 3\}") and told_of(other, "drops") == "" and told_of(other, "contents") == "gold_ingot", "one refused, one gone and one gold: {other}")
+
+    // With the rule off the block drops nothing, and what it held falls.
+    vm.hooks.execute_event = on_fall
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(0))
+    let ruled = broken_by_nobody(mut vm, block)
+    assert(ruled.len() == 3 and ruled[0].contains("APPLE") and told_of(ruled, "drops") == "-" and told_of(ruled, "contents") == "apple stick", "with the rule off: {ruled}")
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(1))
+
+    // What it holds by the time they've heard isn't what they heard of.
+    vm.hooks.execute_event = on_fall_filled
+    let since = broken_by_nobody(mut vm, block)
+    assert(told_of(since, "drops") == "chest" and told_of(since, "contents") == "-", "another in it since: {since}")
+
+    // Loot to come, or a server that can't say what falls.
+    vm.hooks.execute_event = on_fall
+    vm.host.spills = none
+    let loot = broken_by_nobody(mut vm, block)
+    assert(loot.len() == 2 and told_of(loot, "drops") == "chest" and told_of(loot, "contents") == "-", "loot to come: {loot}")
+    vm.host.falls_unsaid = true
+    let unsaid = broken_by_nobody(mut vm, block)
+    assert(unsaid.len() == 1 and told_of(unsaid, "drops") == "-" and told_of(unsaid, "contents") == "-", "nothing said: {unsaid}")
+    vm.host.falls_unsaid = false
+    vm.host.spills = some([stack("apple", 3)])
+
+    vm.hooks.execute_event = on_fall_planted
+    _ = broken_by_nobody(mut vm, block)
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:oak_sapling[stage=0]") or vm.host.block(HERE, 3, 70, -4) == some("minecraft:oak_sapling"), "what they put there stays: {vm.host.block(HERE, 3, 70, -4)}")
 }
 
 fn on_place(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {

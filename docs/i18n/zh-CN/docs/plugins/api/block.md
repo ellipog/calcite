@@ -603,7 +603,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
-| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。`work` 按 `what` 让方块做它本来的事：`ring` 从 `face` 面敲响钟，`play` 和 `stop` 开始和停止唱片机里的唱片，`eject` 把它弹出，`bloom` 让幽匿催发体从位置 `at`（x、y、z 的 int 数组）蔓延 `charge` 份幽匿，最多 32000，`shriek` 让幽匿尖啸体警告玩家 `by`，`wobble` 让饰纹陶罐像放入物品时那样晃动，`face` 为 1 时则像没放入物品时那样。`by` 是实体的句柄，敲钟时可以省略。`lid` 在 `open` 为 1 时使箱子、木桶或潜影盒的盖子保持打开，如同又有一名玩家打开了它，为 0 时则放开。`neighbor` 告知该方块：它旁边原先处于状态 `state` 的方块已改变。`place` 让它执行取代状态 `state` 放置时的行为。`placed` 让它执行用物品 `item`（可省略）放置之后的行为：放上床或门的另一半，或让中继器检查其输入。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`break` 用物品 `tool`（可省略）破坏方块，并留下它所含的流体：`drop` 为 1 时按该工具掉落物品，`effect` 为 1 时有粒子和声音，`experience` 为 1 时掉落经验。`drops` 和 `contents`（可省略）是物品列表，分别代替方块的掉落物和其中所装的物品落下，供已将其告知自身处理程序的插件使用。`drop_data` 和 `contents_data` 是赋予每个物品的数据，与 `block_break` 的 `drop_data` 相同。若破坏时方块已变成别的方块，或所装物品有变，则四者均被忽略。`meal` 对 `face` 面使用骨粉：0 下、1 上、2 北、3 南、4 西、5 东。`tick`、`random_tick` 和 `fluid_tick` 使其进行一次刻。`data` 用 `data` 中的全部数据替换方块实体现有的数据。`event` 在该处显示世界事件 `event`，并以 `data` 或音乐唱片 `record` 的曲目作为其数据。`biome` 把它设为注册表条目为 `biome` 的生物群系。`work` 按 `what` 让方块做它本来的事：`ring` 从 `face` 面敲响钟，`play` 和 `stop` 开始和停止唱片机里的唱片，`eject` 把它弹出，`bloom` 让幽匿催发体从位置 `at`（x、y、z 的 int 数组）蔓延 `charge` 份幽匿，最多 32000，`shriek` 让幽匿尖啸体警告玩家 `by`，`wobble` 让饰纹陶罐像放入物品时那样晃动，`face` 为 1 时则像没放入物品时那样。`by` 是实体的句柄，敲钟时可以省略。`lid` 在 `open` 为 1 时使箱子、木桶或潜影盒的盖子保持打开，如同又有一名玩家打开了它，为 0 时则放开。`neighbor` 告知该方块：它旁边原先处于状态 `state` 的方块已改变。`place` 让它执行取代状态 `state` 放置时的行为。`placed` 让它执行用物品 `item`（可省略）放置之后的行为：放上床或门的另一半，或让中继器检查其输入。 |
 
 成功时返回 0。
 
@@ -624,9 +624,9 @@ int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
 | `state` | `u32` | 方块的状态。 |
-| `how` | `bytes` | 一个 NBT compound：`tool` 是用来破坏的物品，`entity` 是破坏者的句柄，`data` 是方块实体的数据。均可省略；若该方块就在那里，数据即为那里现有的数据。 |
+| `how` | `bytes` | 一个 NBT compound：`tool` 是用来破坏的物品，`entity` 是破坏者的句柄，`data` 是方块实体的数据，`contents` 为 1 时还返回其中所装的物品。均可省略；若该方块就在那里，数据即为那里现有的数据。 |
 
-结果： `bytes`. 一个 NBT compound，其 `items` 为物品。
+结果： `bytes`. 一个 NBT compound，其 `items` 为物品。如有要求，`contents` 为该处容器被破坏时会散落的物品，按落下的顺序和分份排列。其他方块、尚未抽取的战利品以及其中有绑定到玩家的物品时省略。
 
 ## block_outline
 

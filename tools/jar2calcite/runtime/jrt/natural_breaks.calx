@@ -1,0 +1,148 @@
+module jrt.natural_breaks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts, state_material}
+import jrt.block_looks.{tool_on}
+import jrt.block_table.{LIQUID}
+import jrt.blocks.{do_to}
+import jrt.classes.{ITEM_SPAWN_EVENT}
+import jrt.enums_bukkit.{is_air}
+import jrt.events.{is_heard}
+import jrt.locations.{WORLD}
+import jrt.player_blocks.{tell_fallen}
+import jrt.slots.{stack_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, loaded, position, state_there}
+import std.nbt.{Tag}
+
+// `Block.breakNaturally`, which breaks a block as if nobody did: no plugin hears of the break or of its drops together, only of each item as it falls.
+
+/// The items of `stacks` this plugin's listeners let fall at `place`, each as they leave it, and what else each is given.
+fn tell_each(vm: mut Vm, place: (String, (i32, i32, i32)), stacks: List<Tag>, its: Tag) -> (List<Tag>, List<Tag>) {
+    var left: List<Tag> = []
+    var data: List<Tag> = []
+    for stack in stacks {
+        if let (item, given) = tell_fallen(mut vm, place, stack, its) {
+            left.push(item)
+            data.push(given)
+        }
+    }
+    return (left, data)
+}
+
+/// Tells this plugin's listeners of each item that falls from `block`, in `state`, as it breaks: what it drops while it's there yet, then what it holds
+/// with the block gone, as recorded on Paper 26.4.1 (round 191). Gives what the server is to have fall in place of what it would by itself, and the
+/// state a listener put there after that, if one did. Where the server can't say what falls before it does, it's told of as it falls.
+fn tell_falls(vm: mut Vm, block: Ref, state: i32, tool: Tag?, drops: bool) -> (List<(str, Tag)>, i32?) ! Thrown {
+    let (x, y, z) = try position(vm, block)
+    let world = try id_of(vm, vm.peek_r(block, WORLD))
+    try loaded(mut vm, world, x >> 4, z >> 4)
+    let place = (world.copy(), (x, y, z))
+    var how: LinkedMap<String, Tag> = LinkedMap()
+    if let t = tool { how.insert("tool", t.copy()) }
+    var fields: List<(str, Tag)> = []
+    // With the rule off it drops nothing, and spills what it holds all the same. One that was never set is on.
+    let is_off = vm.host.world_says(world, "rules", "block_drops").as_int() == some(0)
+    if drops and not is_off {
+        let (rolled, _) = vm.host.what_falls(world, x, y, z, state, Tag.Compound(how.copy())) else return ([], none)
+        let (left, data) = tell_each(mut vm, place, rolled, Tag.Compound(LinkedMap()))
+        fields.push(("drops", Tag.List(left)))
+        fields.push(("drop_data", Tag.List(data)))
+    }
+    // The listeners may have changed the block or what's in it.
+    let held = vm.host.tile(world, x, y, z)
+    if held == none { return (fields, none) }
+    let now = try state_there(mut vm, block)
+    how.insert("contents", Tag.Byte(1))
+    let (_, contents) = vm.host.what_falls(world, x, y, z, now, Tag.Compound(how)) else return (fields, none)
+    let spilled = contents else return (fields, none)
+    if spilled.is_empty() { return (fields, none) }
+    let is_wet = (vm.host.block(world, x, y, z) ?? "").contains("waterlogged=true")
+    let table = block_table(mut vm)
+    let gone = table.value.parse(if is_wet { "minecraft:water" } else { "minecraft:air" }) else return (fields, none)
+    vm.host.show_block(world, (x, y, z), gone, none)
+    // What spills can be picked up at once.
+    var ready: LinkedMap<String, Tag> = LinkedMap()
+    ready.insert("PickupDelay", Tag.Short(0))
+    let (left, data) = tell_each(mut vm, place, spilled, Tag.Compound(ready))
+    // Only this one: the call may be within an event that shows blocks of its own.
+    let i = vm.host.bags.shown.position(|s| s.at == (x, y, z) and s.world == world) else return (fields, none)
+    let shown = vm.host.bags.shown.remove(i)
+    // What was put in it meanwhile falls with the rest, so then all of it does by itself.
+    if vm.host.tile(world, x, y, z) == held {
+        fields.push(("contents", Tag.List(left)))
+        fields.push(("contents_data", Tag.List(data)))
+    }
+    return (fields, if shown.is_changed { some(shown.state) } else { none })
+}
+
+pub fn break_with(vm: mut Vm, block: Ref, item: Ref, effect: bool, experience: bool, always_effect: bool) -> bool ! Thrown {
+    let state = try state_there(mut vm, block)
+    let facts = state_facts(mut vm)
+    let kind = state_material(mut vm, state)
+    if facts.value.is(state, LIQUID) or (try is_air(vm, kind)) {
+        return false
+    }
+    var is_right = true
+    var act: List<(str, Tag)> = [("act", Tag.String("break"))]
+    var tool: Tag? = none
+    if item != NULL {
+        let stack = try stack_of(vm, item)
+        is_right = tool_on(mut vm, state, stack, false).1
+        tool = stack.to_nbt()
+        if let its = tool {
+            act.push(("tool", its.copy()))
+        }
+    }
+    act.push(("drop", Tag.Byte(if is_right { 1 } else { 0 })))
+    act.push(("effect", Tag.Byte(if effect and (is_right or always_effect) { 1 } else { 0 })))
+    act.push(("experience", Tag.Byte(if is_right and experience { 1 } else { 0 })))
+    var placed: i32? = none
+    if is_heard(mut vm, ITEM_SPAWN_EVENT) {
+        let (falls, other) = try tell_falls(mut vm, block, state, tool, is_right)
+        for (name, value) in falls { act.push((name, value.copy())) }
+        placed = other
+    }
+    try do_to(mut vm, block, act)
+    if let other = placed {
+        let (x, y, z) = try position(vm, block)
+        let world = try id_of(vm, vm.peek_r(block, WORLD))
+        _ = vm.host.put_state(world, x, y, z, other, true)
+    }
+    return is_right
+}
+
+//@ org/bukkit/block/Block.breakNaturally()Z
+pub fn break_plainly(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try break_with(mut vm, this, NULL, false, false, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(Z)Z
+pub fn break_seen(vm: mut Vm, this: Ref, effect: bool) -> bool ! Thrown {
+    return try break_with(mut vm, this, NULL, effect, false, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(ZZ)Z
+pub fn break_with_experience(vm: mut Vm, this: Ref, effect: bool, experience: bool) -> bool ! Thrown {
+    return try break_with(mut vm, this, NULL, effect, experience, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn break_by(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    return try break_with(mut vm, this, item, false, false, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(Lorg/bukkit/inventory/ItemStack;Z)Z
+pub fn break_by_seen(vm: mut Vm, this: Ref, item: Ref, effect: bool) -> bool ! Thrown {
+    return try break_with(mut vm, this, item, effect, false, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(Lorg/bukkit/inventory/ItemStack;ZZ)Z
+pub fn break_by_with_experience(vm: mut Vm, this: Ref, item: Ref, effect: bool, experience: bool) -> bool ! Thrown {
+    return try break_with(mut vm, this, item, effect, experience, false)
+}
+
+//@ org/bukkit/block/Block.breakNaturally(Lorg/bukkit/inventory/ItemStack;ZZZ)Z
+pub fn break_by_always_seen(vm: mut Vm, this: Ref, item: Ref, effect: bool, experience: bool, always: bool) -> bool ! Thrown {
+    return try break_with(mut vm, this, item, effect, experience, always)
+}
