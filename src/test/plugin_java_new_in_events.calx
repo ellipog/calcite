@@ -1,0 +1,324 @@
+/// All that a converted plugin does to what it has just spawned, once by a command and once in an event's handler, where the server only makes it after the
+/// call (CAL-2839). On Paper there's no difference: it's there at once in both. So what the plugin reads in the call has to be the same, and so does what the
+/// server has of it afterwards.
+module test.plugin_java_new_in_events
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Each with its name, what it spawns and what it does with it. `x` is what's spawned, `at` where, `ann` a player, and `name` what it's called after.
+const CASES: [(str, str, str); 33] = [
+    ("names", "Cow", #"
+      x.setCustomNameVisible(true)
+      log x.getCustomName(), x.isCustomNameVisible(), x.getName()
+    "#),
+    ("tags", "Cow", #"
+      x.addScoreboardTag("a")
+      x.addScoreboardTag("b")
+      x.removeScoreboardTag("a")
+      log x.getScoreboardTags().size(), x.getScoreboardTags().contains("b")
+    "#),
+    ("flags", "Cow", #"
+      x.setGlowing(true)
+      x.setInvulnerable(true)
+      x.setSilent(true)
+      x.setGravity(false)
+      x.setPersistent(false)
+      x.setFireTicks(100)
+      x.setPortalCooldown(300)
+      log x.isGlowing(), x.isInvulnerable(), x.isSilent(), x.hasGravity(), x.isPersistent(), x.getFireTicks(), x.getPortalCooldown()
+    "#),
+    ("living", "Cow", #"
+      x.setAI(false)
+      x.setCollidable(false)
+      x.setCanPickupItems(true)
+      x.setRemoveWhenFarAway(false)
+      x.setMaximumAir(200)
+      x.setRemainingAir(100)
+      x.setNoDamageTicks(15)
+      log x.hasAI(), x.isCollidable(), x.getCanPickupItems(), x.getRemoveWhenFarAway(), x.getMaximumAir(), x.getRemainingAir(), x.getNoDamageTicks()
+    "#),
+    ("effects", "Cow", #"
+      x.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 2000, 1))
+      x.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 2000, 0))
+      x.removePotionEffect(PotionEffectType.GLOWING)
+      log x.hasPotionEffect(PotionEffectType.SPEED), x.hasPotionEffect(PotionEffectType.GLOWING), x.getActivePotionEffects().size()
+    "#),
+    ("rides", "Cow", #"
+      Chicken top = at.getWorld().spawn(at, Chicken.class) as Chicken
+      top.setCustomName("Top")
+      log x.addPassenger(top), x.getPassengers().size(), top.isInsideVehicle(), top.getVehicle().getType()
+    "#),
+    ("leash", "Cow", #"
+      log x.setLeashHolder(ann), x.isLeashed(), x.getLeashHolder().getName()
+    "#),
+    ("moves", "Cow", #"
+      x.setAI(false)
+      log x.teleport(at.clone().add(3.0, 0.0, 2.0)), x.getLocation().getX(), x.getLocation().getZ()
+    "#),
+    ("pushed", "Cow", #"
+      x.setVelocity(new Vector(0.0, 0.5, 0.0))
+      log x.getVelocity().getY()
+    "#),
+    ("gone", "Cow", #"
+      x.remove()
+      log x.isDead(), x.isValid()
+    "#),
+    ("hurt", "Cow", #"
+      x.damage(3.0)
+      log x.getHealth(), x.isDead()
+    "#),
+    ("killed", "Cow", #"
+      x.setHealth(0.0)
+      log x.getHealth(), x.isDead()
+    "#),
+    ("strong", "Zombie", #"
+      x.setAdult()
+      x.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(0.5)
+      x.getAttribute(Attribute.MAX_HEALTH).setBaseValue(50.0)
+      log x.getAttribute(Attribute.MOVEMENT_SPEED).getBaseValue(), x.getMaxHealth(), x.getHealth()
+      x.setHealth(50.0)
+      log x.getHealth()
+    "#),
+    ("chances", "Zombie", #"
+      x.setAdult()
+      x.getEquipment().setHelmet(new ItemStack(Material.IRON_HELMET))
+      x.getEquipment().setHelmetDropChance(0.0f)
+      x.getEquipment().setItemInMainHandDropChance(1.0f)
+      log x.getEquipment().getHelmetDropChance(), x.getEquipment().getItemInMainHandDropChance(), x.getEquipment().getHelmet().getType()
+    "#),
+    ("angry", "Zombie", #"
+      x.setTarget(ann)
+      x.setBaby()
+      x.setShouldBurnInDay(false)
+      log x.getTarget().getName(), x.isBaby(), x.shouldBurnInDay()
+    "#),
+    ("horse", "Horse", #"
+      x.setTamed(true)
+      x.setOwner(ann)
+      x.setColor(Color.BLACK)
+      x.setStyle(Style.NONE)
+      x.getInventory().setSaddle(new ItemStack(Material.SADDLE))
+      x.getInventory().setArmor(new ItemStack(Material.IRON_HORSE_ARMOR))
+      log x.isTamed(), x.getOwner().getName(), x.getColor(), x.getStyle(), x.getInventory().getSaddle().getType(), x.getInventory().getArmor().getType()
+    "#),
+    ("donkey", "Donkey", #"
+      x.setCarryingChest(true)
+      x.getInventory().setItem(3, new ItemStack(Material.DIAMOND, 2))
+      log x.isCarryingChest(), x.getInventory().getSize(), x.getInventory().getItem(3)
+    "#),
+    ("villager", "Villager", #"
+      x.setProfession(Profession.FARMER)
+      x.setVillagerType(Type.DESERT)
+      x.setVillagerLevel(3)
+      x.setVillagerExperience(100)
+      x.getInventory().addItem(new ItemStack(Material.BREAD, 3))
+      log x.getProfession(), x.getVillagerType(), x.getVillagerLevel(), x.getVillagerExperience(), x.getInventory().getItem(0)
+    "#),
+    ("trades", "Villager", #"
+      x.setProfession(Profession.LIBRARIAN)
+      MerchantRecipe one = new MerchantRecipe(new ItemStack(Material.DIAMOND, 1), 5)
+      one.addIngredient(new ItemStack(Material.DIRT, 4))
+      ArrayList all = new ArrayList()
+      all.add(one)
+      x.setRecipes(all)
+      log x.getRecipeCount(), x.getRecipe(0).getResult().getType(), x.getRecipe(0).getMaxUses()
+    "#),
+    ("allay", "Allay", #"
+      x.getInventory().addItem(new ItemStack(Material.STICK, 3))
+      x.getEquipment().setItemInMainHand(new ItemStack(Material.STICK, 1))
+      log x.getInventory().getItem(0), x.getEquipment().getItemInMainHand()
+    "#),
+    ("sheep", "Sheep", #"
+      x.setBaby()
+      x.setColor(DyeColor.RED)
+      x.setSheared(true)
+      log x.isAdult(), x.getAge(), x.getColor(), x.isSheared()
+    "#),
+    ("slime", "Slime", #"
+      x.setSize(4)
+      log x.getSize(), x.getMaxHealth(), x.getHealth()
+    "#),
+    ("creeper", "Creeper", #"
+      x.setPowered(true)
+      x.setMaxFuseTicks(200)
+      x.setExplosionRadius(1)
+      log x.isPowered(), x.getMaxFuseTicks(), x.getExplosionRadius()
+    "#),
+    ("wolf", "Wolf", #"
+      x.setTamed(true)
+      x.setOwner(ann)
+      x.setSitting(true)
+      x.setCollarColor(DyeColor.BLUE)
+      log x.isTamed(), x.getOwner().getName(), x.isSitting(), x.getCollarColor()
+    "#),
+    ("stand", "ArmorStand", #"
+      x.setVisible(false)
+      x.setSmall(true)
+      x.setArms(true)
+      x.setBasePlate(false)
+      x.setMarker(true)
+      x.setHeadPose(new EulerAngle(0.5, 0.0, 0.0))
+      log x.isVisible(), x.isSmall(), x.hasArms(), x.hasBasePlate(), x.isMarker(), x.getHeadPose().getX()
+    "#),
+    ("text", "TextDisplay", #"
+      x.setText("hi")
+      x.setBillboard(Billboard.CENTER)
+      x.setSeeThrough(true)
+      x.setLineWidth(50)
+      x.setViewRange(2.0f)
+      log x.getText(), x.getBillboard(), x.isSeeThrough(), x.getLineWidth(), x.getViewRange()
+    "#),
+    ("shown", "ItemDisplay", #"
+      x.setItemStack(new ItemStack(Material.DIAMOND, 1))
+      x.setItemDisplayTransform(ItemDisplayTransform.GROUND)
+      x.setShadowRadius(2.0f)
+      log x.getItemStack().getType(), x.getItemDisplayTransform(), x.getShadowRadius()
+    "#),
+    ("block", "BlockDisplay", #"
+      x.setBlock(Material.STONE.createBlockData())
+      x.setDisplayWidth(2.0f)
+      log x.getBlock().getMaterial(), x.getDisplayWidth()
+    "#),
+    ("touched", "Interaction", #"
+      x.setInteractionWidth(2.0f)
+      x.setInteractionHeight(3.0f)
+      x.setResponsive(true)
+      log x.getInteractionWidth(), x.getInteractionHeight(), x.isResponsive()
+    "#),
+    ("tnt", "TNTPrimed", #"
+      x.setFuseTicks(700)
+      x.setYield(2.0f)
+      x.setIsIncendiary(true)
+      log x.getFuseTicks(), x.getYield(), x.isIncendiary()
+    "#),
+    ("cart", "Minecart", #"
+      x.setDisplayBlockData(Material.STONE.createBlockData())
+      x.setDisplayBlockOffset(4)
+      x.setMaxSpeed(0.2)
+      log x.getDisplayBlockData().getMaterial(), x.getDisplayBlockOffset(), x.getMaxSpeed()
+    "#),
+    ("rocket", "Firework", #"
+      FireworkMeta meta = x.getFireworkMeta()
+      meta.setPower(3)
+      x.setFireworkMeta(meta)
+      log x.getFireworkMeta().getPower()
+    "#),
+    ("notes", "Cow", #"
+      x.getPersistentDataContainer().set(new NamespacedKey(this, "k"), PersistentDataType.INTEGER, Integer.valueOf(5))
+      x.setMetadata("m", new FixedMetadataValue(this, "v"))
+      log x.getPersistentDataContainer().get(new NamespacedKey(this, "k"), PersistentDataType.INTEGER), x.hasMetadata("m"), x.getPersistentDataContainer().getKeys().size()
+    "#),
+]
+
+/// What's another one's each time: who it is, where it stands and moves to by itself, what the game draws for each, and what counts the ticks.
+const ITS_OWN: [str; 15] = ["UUID", "Pos", "Motion", "CustomName", "LeftHanded", "Rotation", "attributes", "sound_variant", "OnGround", "wasOnGround", "NoGravity", "LifeTime", "LastGossipDecay", "EggLayTime", "fall_distance"]
+
+fn does(name: str) -> String {
+    var text = String()
+    for (case, kind, lines) in CASES {
+        text = "{text}  if which.equals(\"{case}\")\n    {kind} x = at.getWorld().spawn(at, {kind}.class) as {kind}\n    x.setCustomName(\"{name}\")\n"
+        for line in lines.lines() { if not line.trim().is_empty() { text = "{text}    {line.trim()}\n" } }
+        text = "{text}  end\n"
+    }
+    return text
+}
+
+fn freshes() -> String {
+    let start = "  Player ann = Bukkit.getPlayerExact(\"Ann\")\n  Location at = new Location(ann.getWorld(), 4.5, -60.0, 4.5)\n"
+    return "import org/bukkit/entity/Horse$Color\nimport org/bukkit/entity/Horse$Style\nimport org/bukkit/entity/Villager$Type\nfield String which\nenable\n  which = \"\"\ncommand pick\n  which = Arrays.asList(args).get(0) as String\ncommand plain\n{start}{does("Plain")}on PlayerGameModeChangeEvent\n{start}{does("Mode")}"
+}
+
+// All the server saves of the one called `name`, without what's its own.
+fn saved(s: mut Server, name: str) -> String {
+    let said = answer(mut s.rig, "data get entity @e[name={name},limit=1]")
+    let at = said.find("\{") else return said
+    let ok(Compound(m)) = parse(said[at..].copy()) else return said
+    let is_horse = said.contains("Tame:")
+    var kept = m.copy()
+    // What's changed of an attribute counts, and what the game drew for this one doesn't.
+    var bases: List<String> = []
+    if let List(all) = m.find("attributes")?.copy() ?? Tag.End {
+        for a in all {
+            let Compound(one) = a else continue
+            let (Str(id), Double(base)) = (one.find("id")?.copy() ?? Tag.End, one.find("base")?.copy() ?? Tag.End) else continue
+            if not is_horse and (id == "minecraft:max_health" or id == "minecraft:movement_speed") { bases.push("{id} {base}") }
+        }
+    }
+    for key in ITS_OWN { _ = kept.remove(key) }
+    bases.sort()
+    var lines: List<String> = []
+    for (key, value) in kept {
+        // The game draws the health of a horse, and who rides has all of this too. An age goes on, and so does air.
+        if key == "Health" and is_horse { continue }
+        if key == "Passengers" {
+            let List(all) = value else continue
+            lines.push("{key}={all.len()}")
+            continue
+        }
+        if key == "Age" {
+            lines.push("{key} is {if (value.number_int() ?? 0) < 0 { "young" } else { "grown" }}")
+            continue
+        }
+        lines.push("{key}={value.to_snbt()}")
+    }
+    lines.sort()
+    return "{lines.join(", ")} | {bases.join(", ")}"
+}
+
+// What the plugin says of a case, called by `line`, and what's there three ticks later.
+fn plays(s: mut Server, line: str, name: str) -> (List<String>, String, String) {
+    s.listen()
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(3)
+    s.listen()
+    let said = s.log.map(|l| l[(l.find("] ") ?? 0) + 2..].replace("Mode", "Plain"))
+    let place = answer(mut s.rig, "data get entity @e[name={name},limit=1] Pos")
+    return (said, saved(mut s, name), place[(place.find("[") ?? 0)..].copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Fresh.jar")
+    write(jar.copy(), plugin_jar("Fresh", freshes()))!
+    let report = convert(calx, [jar], join(folder, "Fresh.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var s = Server.start(dir.copy(), saves: true)
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0", "time set 18000", "difficulty easy", "gamerule minecraft:mob_drops false"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.console("gamemode adventure Ann")
+    s.rig.tick_n(3)
+    // Mobs go for a player in both.
+    var in_survival = false
+    for (case, _, _) in CASES {
+        s.rig.console("pick {case}")
+        let plain = plays(mut s, "plain", "Plain")
+        in_survival = not in_survival
+        let mode = plays(mut s, if in_survival { "gamemode survival Ann" } else { "gamemode adventure Ann" }, "Mode")
+        s.want(not plain.0.is_empty() and not plain.0.any(|l| l.contains("threw")), "{case} by a command: {plain.0}")
+        s.want(mode.0 == plain.0, "{case}, read in the call: {mode.0}, not {plain.0}")
+        s.want(mode.1.replace("Mode", "Plain") == plain.1, "{case}, there afterwards:\n    {mode.1}\n  not\n    {plain.1}")
+        if case == "moves" { s.want(mode.2 == plain.2, "{case}: it stands at {mode.2}, not {plain.2}") }
+        s.rig.console("kill @e[type=!player]")
+        s.rig.tick_n(25)
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -23,6 +23,28 @@ const VALUES: str = "bukkit:values"
 const PLAYER_SLOTS: i32 = 41
 const FIRST_MOUNT_SLOT: i32 = 6
 
+/// What a mob carries that the plugin spawned in this call and the server only makes after it.
+struct Carrier {
+    who: Uuid
+    /// Whether it's a mount: its saddle, what's on its body and then what's in its chest. Any other has a list.
+    is_mount: bool
+    slots: List<Stack?>
+    /// How many more slots a chest gives it. A llama has three for its strength, which the game draws, so here it has the fewest.
+    chest: i32 = 15
+    is_filled: bool = false
+}
+
+// How many slots a mob of that kind has, none where it carries nothing. A mount has two, and more with a chest.
+fn slots_of_kind(kind: String) -> usize? {
+    return match kind.trim_prefix("minecraft:") {
+        "horse" | "skeleton_horse" | "zombie_horse" | "camel" | "camel_husk" | "donkey" | "mule" | "llama" | "trader_llama" | "nautilus" | "zombie_nautilus" => some(2usize),
+        "villager" | "wandering_trader" | "piglin" => some(8usize),
+        "pillager" => some(5usize),
+        "allay" => some(1usize),
+        _ => none,
+    }
+}
+
 pub struct BagHost {
     token: u64 = 0
     /// Which call of the plugin's it is, as in between the game can change what's in a slot.
@@ -42,6 +64,8 @@ pub struct BagHost {
     /// The slots of the minecarts and boats with a chest or a hopper that the plugin spawned in this call and the server only makes after it, as in an
     /// event's handler. Each is kept as that block would be.
     coming: List<(Uuid, Shown)> = []
+    /// The same of the mobs that carry something.
+    carriers: List<Carrier> = []
     /// What the plugin put in a player's slot last in this call, whose it is and which slot. What a call puts
     /// there is what the server gives it from then on, until it puts something else there or a command runs in
     /// between.
@@ -164,6 +188,7 @@ impl BagHost {
         self.worlds = worlds.copy()
         self.found.clear()
         self.coming.clear()
+        self.carriers.clear()
         self.book = none
         self.makers = none
         self.in_blocks.clear()
@@ -313,19 +338,71 @@ impl BagHost {
 
     /// The plugin has spawned one the server only makes after the call. `tag` is what it was given.
     pub fn comes(mut self, who: Uuid, kind: String, tag: Tag) {
+        if let n = slots_of_kind(kind) {
+            var slots: List<Stack?> = []
+            for _ in 0..n { slots.push(none) }
+            self.carriers.push(Carrier { who: who, is_mount: n == 2, slots: slots, chest: if kind.ends_with("llama") { 3 } else { 15 } })
+            if field(tag, "ChestedHorse").as_int() == some(1) { self.chest_put_on(who, true) }
+            return
+        }
         let is_chest = kind == "minecraft:chest_minecart" or kind.ends_with("_chest_boat") or kind.ends_with("_chest_raft")
         if not is_chest and kind != "minecraft:hopper_minecart" { return }
         let block = if is_chest { "minecraft:chest" } else { "minecraft:hopper" }
         self.coming.push((who, Shown { world: "", at: (0, 0, 0), state: 0, text: String(block), data: some(tag.copy()) }))
     }
 
-    /// What was put in those, each as what it saves under `Items`.
+    /// A donkey, a mule or a llama that's still to come gets its chest, or loses it with all that's in it.
+    pub fn chest_put_on(mut self, who: Uuid, on: bool) {
+        let i = self.carriers.position(|c| c.who == who and c.is_mount) else return
+        while self.carriers[i].slots.len() > 2 { _ = self.carriers[i].slots.pop() }
+        if on { for _ in 0..self.carriers[i].chest { self.carriers[i].slots.push(none) } }
+    }
+
+    /// What was put in those, each as what it saves of it.
     pub fn filled(self) -> List<(Uuid, Tag)> {
         var out: List<(Uuid, Tag)> = []
         for (who, held) in self.coming {
-            if held.has_new_data { out.push((who, field(held.data.copy() ?? Tag.End, "Items"))) }
+            if held.has_new_data { out.push((who, compound([("Items", field(held.data.copy() ?? Tag.End, "Items"))]))) }
+        }
+        for c in self.carriers {
+            if not c.is_filled { continue }
+            var items: List<Tag> = []
+            var worn = LinkedMap<String, Tag>()
+            var chances = LinkedMap<String, Tag>()
+            for (at, held) in c.slots.enumerate() {
+                let tag = held?.to_nbt() else continue
+                if c.is_mount and at < 2 {
+                    // What a mount was given to wear always falls when it dies, and it doesn't go by itself any more.
+                    let name = String(if at == 0 { "saddle" } else { "body" })
+                    worn.insert(name.copy(), tag)
+                    chances.insert(name, Tag.Float(2.0f32))
+                    continue
+                }
+                var fields = if let Compound(m) = tag { m } else { continue }
+                if c.is_mount { fields.insert("Slot", Tag.Byte(i8.wrap(at - 2))) }
+                items.push(Tag.Compound(fields))
+            }
+            if not c.is_mount {
+                out.push((c.who, compound([("Inventory", Tag.List(items))])))
+                continue
+            }
+            var fields: List<(str, Tag)> = []
+            if not worn.is_empty() { fields.extend([("equipment", Tag.Compound(worn)), ("drop_chances", Tag.Compound(chances)), ("PersistenceRequired", Tag.Byte(1))]) }
+            if c.slots.len() > 2 { fields.push(("Items", Tag.List(items))) }
+            out.push((c.who, compound(fields)))
         }
         return out
+    }
+
+    fn carry(mut self, i: usize, at: i32, stack: own Stack?) {
+        if at < 0 or usize.wrap(at) >= self.carriers[i].slots.len() { return }
+        self.carriers[i].slots[usize.wrap(at)] = stack
+        self.carriers[i].is_filled = true
+    }
+
+    fn carrier_at(self, bag: Bag) -> usize? {
+        let Entity(who) = bag else return none
+        return self.carriers.position(|c| c.who == who)
     }
 
     fn coming_at(self, bag: Bag) -> usize? {
@@ -336,6 +413,7 @@ impl BagHost {
     pub fn size(mut self, bag: Bag) -> i32? {
         if let i = self.shown_at(bag) { return self.shown[i].size() }
         if let i = self.coming_at(bag) { return self.coming[i].1.size() }
+        if let i = self.carrier_at(bag) { return some(i32.wrap(self.carriers[i].slots.len())) }
         let there = self.find(bag) else return none
         return if let ok(n) = self.ctx().inventory_size(there) { some(n) } else { none }
     }
@@ -343,6 +421,7 @@ impl BagHost {
     pub fn slot(mut self, bag: Bag, at: i32) -> Stack? {
         if let i = self.shown_at(bag) { return self.shown[i].slot(at) }
         if let i = self.coming_at(bag) { return self.coming[i].1.slot(at) }
+        if let i = self.carrier_at(bag) { return if at >= 0 and usize.wrap(at) < self.carriers[i].slots.len() { self.carriers[i].slots[usize.wrap(at)].copy() } else { none } }
         if let Player(who) = bag {
             if at >= PLAYER_SLOTS { return if self.is_saddled(who) { self.slot(Bag.QuietGear(who), at - PLAYER_SLOTS + FIRST_MOUNT_SLOT) } else { none } }
         }
@@ -362,6 +441,7 @@ impl BagHost {
     pub fn slots(mut self, bag: Bag) -> List<Stack?> {
         if let i = self.shown_at(bag) { return self.shown[i].slots() }
         if let i = self.coming_at(bag) { return self.coming[i].1.slots() }
+        if let i = self.carrier_at(bag) { return self.carriers[i].slots.copy() }
         let there = self.find(bag) else return []
         let ok(bytes) = self.ctx().inventory_read(there) else return []
         let ok(List(all)) = from_bytes(bytes) else return []
@@ -418,6 +498,10 @@ impl BagHost {
             self.coming[i].1.put(at, stack)
             return
         }
+        if let i = self.carrier_at(bag) {
+            self.carry(i, at, stack.copy())
+            return
+        }
         _ = self.set(bag, at, stack_bytes(stack))
     }
 
@@ -428,6 +512,10 @@ impl BagHost {
         }
         if let i = self.coming_at(bag) {
             self.coming[i].1.put(at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
+            return
+        }
+        if let i = self.carrier_at(bag) {
+            self.carry(i, at, if stack.value.is_empty() { none } else { some(stack.value.copy()) })
             return
         }
         if let Container(number) = bag {
