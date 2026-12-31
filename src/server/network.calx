@@ -1306,6 +1306,9 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
+    // What its translator was told of it with the last packet, kept while it plays, as nothing in it
+    // that takes making changes then.
+    net_info: ConnSnapshot? = none
     // With `connection_use_once`, the click of theirs that last ended here, while what their client
     // sends may still be its rest.
     use_taken: EndedClick? = none
@@ -3063,7 +3066,7 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: Plugi
         if acting {
             // The mobs its orders name, as they were as the level's entities began their ticks.
             var named = List<Follower>()
-            for order in out.effects.orders {
+            for order in out.effects.value.orders {
                 let id = match order {
                     MobOrder.Target(t) => t,
                     MobOrder.Attack(t) => some(t),
@@ -3073,7 +3076,7 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, here: u64, mob: Mob, goal: Plugi
                     if let p = frame.followers.value.find(n) { named.push(p.copy()) }
                 }
             }
-            answer = some(GoalAnswer { orders: out.effects.orders.copy(), named: named })
+            answer = some(GoalAnswer { orders: out.effects.value.orders.copy(), named: named })
         } else {
             let said = dr.host.output(i)
             answer = some(GoalAnswer { yes: said.len() >= 1 and said[0] == 1 })
@@ -40687,12 +40690,7 @@ impl Network {
         if con.phase != Phase.Handshake and con.hooks.translator != none {
             let state = phase_protocol_state(con.phase)
             let was_own_login = con.hooks.own_login() and con.phase == Phase.Login and con.login != LoginState.ProtocolSwitching
-            var tr = Reader.new(body.copy())
-            let pid_i32 = match tr.varint() {
-                ok(v) => v,
-                err(_) => return self.packet_inner(mut con, body, now),
-            }
-            let payload = tr.rest()
+            let (pid_i32, payload) = split_packet(body) else return self.packet_inner(mut con, body, now)
             // Capture 1.19 credentials before the translator normalizes the hello.
             if con.phase == Phase.Login and has_login_key(con.legacy_protocol) and pid_i32 == 0 {
                 if con.login != LoginState.Hello or con.legacy_hello != none { return false }
@@ -40700,11 +40698,11 @@ impl Network {
                 con.legacy_hello = some(original)
             }
             con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-            let prev_info = self.bind_net_conn(con)
+            let prev_info = self.bind_translated(mut con)
             let prev_client = self.swap_plugins_client(plugin_client(con, state))
             let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_SERVERBOUND, u32.wrap(pid_i32), payload)
             _ = self.swap_plugins_client(prev_client)
-            self.restore_net_conn(prev_info)
+            self.restore_translated(mut con, prev_info)
             if not self.apply_frame_ops(mut con, now) {
                 return false
             }
@@ -41712,7 +41710,7 @@ impl Network {
                         disabled = true
                     }
                 } else if out.status != none and out.code() >= 0 {
-                    if let answer = out.effects.auth {
+                    if let answer = out.effects.value.auth {
                         verdict = if answer.accept { 1 } else { 2 }
                         payload = answer.bytes.copy()
                     } else if out.code() == 1 {
@@ -44474,21 +44472,21 @@ impl Network {
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
-                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
+                result = some(CommandResult { replies: out.effects.value.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
-                if (out.effects.item_drop != none or out.effects.pause_hold != none or not out.effects.ore_settings.is_empty()) and
-                    out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
-                    item_drop = out.effects.item_drop.copy()
-                    if let ticks = out.effects.pause_hold { pause_hold = some((d.host.plugins[owner].reload_epoch, ticks)) }
-                    if not out.effects.ore_settings.is_empty() { ore_settings = out.effects.ore_settings.copy() }
+                if (out.effects.value.item_drop != none or out.effects.value.pause_hold != none or not out.effects.value.ore_settings.is_empty()) and
+                    out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.value.replies.position(|reply| reply.1) == none {
+                    item_drop = out.effects.value.item_drop.copy()
+                    if let ticks = out.effects.value.pause_hold { pause_hold = some((d.host.plugins[owner].reload_epoch, ticks)) }
+                    if not out.effects.value.ore_settings.is_empty() { ore_settings = out.effects.value.ore_settings.copy() }
                 }
-                if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
+                if out.effects.value.grant != none and out.effects.value.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none or
-                        (out.effects.grant!.transaction and (out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) or
+                        (out.effects.value.grant!.transaction and (out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) or
                             d.host.kept_inventory.position(|change| change.player == session) != none or
                             d.host.dosed_inventory.position(|change| change.player == session) != none)) {
                         result = none
-                    } else { grant = out.effects.grant.copy() }
+                    } else { grant = out.effects.value.grant.copy() }
                 }
             }
             d.host.bindings.region = 0
@@ -46595,7 +46593,7 @@ impl Network {
                         }
                         let out = dr.host.call(i, String("mob_ai.act"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_ACT)
                         clock = dr.host.take_clock(i)
-                        if out.fault == none and out.status != none and out.code() >= 0 { orders = out.effects.orders.copy() }
+                        if out.fault == none and out.status != none and out.code() >= 0 { orders = out.effects.value.orders.copy() }
                         unbind_mob_ai(mut dr.host)
                     }
                     self.link.keep_mob_ai_clocks([(clock.ms, clock.fault)])
@@ -53485,6 +53483,38 @@ impl Network {
 
     fn restore_net_conn(mut self, prev: own ConnSnapshot?) {
         if let d = mut self.driver.value {
+            d.host.bindings.net_info = prev
+        }
+    }
+
+    // `bind_net_conn` for each packet to and from a client with a translator. While it plays, the
+    // names and addresses in its snapshot stay as they are, so it keeps the last one, and only what
+    // may have changed is read again. `restore_translated` hands it back.
+    fn bind_translated(mut self, con: mut Connection) -> ConnSnapshot? {
+        if con.phase != Phase.Play {
+            con.net_info = none
+            return self.bind_net_conn(con)
+        }
+        let kept = con.net_info.take() else return self.bind_net_conn(con)
+        var snap = kept
+        snap.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        snap.state = PROTOCOL_STATE_PLAY
+        snap.online_mode = self.settings.online_mode
+        snap.velocity_forwarding = self.settings.velocity_secret != none
+        snap.compression_threshold = self.settings.compression_threshold
+        snap.encrypted = con.codec.is_encrypted()
+        snap.compressed = con.codec.is_compressed()
+        snap.login_ready = false
+        // The rest is what `sync_conn` reads again before each call.
+        let d = mut self.driver.value else return none
+        let prev = d.host.bindings.net_info.take()
+        d.host.bindings.net_info = some(snap)
+        return prev
+    }
+
+    fn restore_translated(mut self, con: mut Connection, prev: own ConnSnapshot?) {
+        if let d = mut self.driver.value {
+            if con.phase == Phase.Play { con.net_info = d.host.bindings.net_info.take() }
             d.host.bindings.net_info = prev
         }
     }
@@ -179839,16 +179869,14 @@ impl Network {
         var translated_drop = false
         var ran_translator = false
         if con.hooks.translator != none and not unreplayed {
-            var tr = Reader.new(wire_out.copy())
-            if let ok(pid_i32) = tr.varint() {
+            if let (pid_i32, body) = split_packet(wire_out) {
                 let state = out_frame_state(con)
-                let body = tr.rest()
                 con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-                let prev_info = self.bind_net_conn(con)
+                let prev_info = self.bind_translated(mut con)
                 let prev_client = self.swap_plugins_client(plugin_client(con, state))
                 let res = self.net_hooks.translate_frame_with(mut self.driver.value, mut con.hooks, state, DIRECTION_CLIENTBOUND, u32.wrap(pid_i32), body)
                 _ = self.swap_plugins_client(prev_client)
-                self.restore_net_conn(prev_info)
+                self.restore_translated(mut con, prev_info)
                 ran_translator = true
                 match res {
                     FrameResult.Disabled => {
@@ -184340,17 +184368,37 @@ pub fn clientbound_name(state: State, id: i32) -> String {
 // The ID a packet's bytes start with, its first VarInt, read in place; -1 where it doesn't end
 // within five bytes (#10).
 fn leading_varint(bytes: List<u8>) -> i32 {
+    return if let (id, _) = varint_at_start(bytes) { id } else { -1 }
+}
+
+// The varint that leads `bytes` and how many of them it takes, or none where there's no whole one.
+fn varint_at_start(bytes: List<u8>) -> (i32, usize)? {
     var value = 0
     var shift = 0
     for i in 0..bytes.len().min(5) {
         let b = i32(bytes[i])
         value = value | ((b & 0x7f) << shift)
         if b & 0x80 == 0 {
-            return value
+            return some((value, i + 1))
         }
         shift += 7
     }
-    return -1
+    return none
+}
+
+// The packet `bytes` as its ID and its body, or none where it doesn't start with an ID.
+fn split_packet(bytes: List<u8>) -> (i32, List<u8>)? {
+    let (id, size) = varint_at_start(bytes) else return none
+    return some((id, bytes[size..].copy()))
+}
+
+@test
+fn a_packet_is_split_behind_its_id() {
+    assert(split_packet([0x05, 1, 2]) == some((5, [1, 2])))
+    assert(split_packet([0x80, 0x01, 0x80]) == some((128, [0x80])))
+    assert(split_packet([0x7F]) == some((127, [])))
+    // An ID that is cut off or longer than five bytes, and nothing at all.
+    assert(split_packet([0x80]) == none and split_packet([0x80, 0x80, 0x80, 0x80, 0x80, 0x01]) == none and split_packet([]) == none)
 }
 
 // The varint after the packet ID that leads `bytes`, as an entity packet's entity ID, 0 where
@@ -200585,7 +200633,7 @@ impl Network {
         if out.fault != none { _ = self.live_on.remove(plugin) }
         self.live_follow()
         // Last, as what followed may be calls of its own.
-        if kind == CALL_KIND_COMMAND { self.live_replies = out.effects.replies.copy() }
+        if kind == CALL_KIND_COMMAND { self.live_replies = out.effects.value.replies.copy() }
         self.live_unanswered = out.fault != none or out.status == none or out.code() < 0
         if self.live_unanswered { return none }
         return some(out.output)
