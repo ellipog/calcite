@@ -147,6 +147,18 @@ Når tusenvis av TNT går av samtidig, regner vanilla ut hver eksplosjon i den t
 
 Den er av som standard, og gjør ingenting mens serveren tar opp det den mottar.
 
+## Laggmaskiner {#lag-machines}
+
+Noen maskiner bygges for å gjøre en server treg, og noen farmer gjør det ved et uhell. To innstillinger i `calcite.properties` begrenser det vanilla ikke har noen grense for. Begge er av som standard.
+
+| Innstilling | Standard | Hva den gjør |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Hvor mange andre gruvevogner og båter hver av dem dytter i løpet av en tick. I vanilla dytter alle i en haug alle de andre, så dobbelt så mange tar fire ganger så lang tid. `24` passer for de fleste servere. `0` betyr ingen grense |
+| `falling-block-limit` | `0` | Hvor mange blokker, som sand, grus og ambolter, som kan falle samtidig i en dimensjon. Flere blir der de er til andre har landet. `5000` passer for de fleste servere. `0` betyr ingen grense |
+
+- Med `vehicle-crowd-limit` går gruvevogner og båter over grensen gjennom hverandre i den ticken. Færre på ett sted oppfører seg som i vanilla.
+- Med `falling-block-limit` faller all sanden fortsatt, bare senere. Fram til grensen faller blokker som i vanilla. En stalaktitt som faller mens grensen er nådd, kan gå i biter, og hver bit slipper en gjenstand.
+
 ## Flere tråder {#multithreading}
 
 Chunker genereres, lyssettes, lastes og lagres på egne tråder, og det samme gjelder koding og komprimering av pakker. Med minst tre prosessorer fordeler serveren også en del av hver tick på flere tråder i dimensjoner der spillerne er langt fra hverandre, omtrent 30 chunker eller mer. Det gjelder naturlig spawning, tilfeldige tick som avlinger som vokser, regn og snø. Entitetene kjører uansett på én tråd, så ingenting endrer seg så lenge alle er på samme sted.

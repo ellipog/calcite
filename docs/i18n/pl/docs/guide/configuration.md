@@ -147,6 +147,18 @@ Gdy jednocześnie wybuchają tysiące bloków TNT, serwer Vanilla oblicza skutki
 
 Domyślnie funkcja jest wyłączona. Nie działa też podczas nagrywania danych wejściowych serwera.
 
+## Maszyny lagujące {#lag-machines}
+
+Niektóre maszyny powstają po to, by spowolnić serwer, a niektóre farmy robią to przypadkiem. Dwa ustawienia w `calcite.properties` ograniczają to, czego Vanilla nie ogranicza. Oba są domyślnie wyłączone.
+
+| Ustawienie | Domyślnie | Działanie |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Ile innych wagoników i łodzi popycha każdy z nich w jednym ticku. W wersji Vanilla w stosie każdy popycha wszystkie pozostałe, więc dwa razy większa liczba zajmuje cztery razy więcej czasu. Na większości serwerów sprawdzi się `24`. `0` znosi limit |
+| `falling-block-limit` | `0` | Ile bloków, takich jak piasek, żwir i kowadła, może jednocześnie spadać w jednym wymiarze. Pozostałe czekają na swoim miejscu, aż inne wylądują. Na większości serwerów sprawdzi się `5000`. `0` znosi limit |
+
+- Przy ustawionym `vehicle-crowd-limit` wagoniki i łodzie ponad limit w danym ticku przenikają przez siebie. Mniejsze skupiska zachowują się jak w wersji Vanilla.
+- Przy ustawionym `falling-block-limit` cały piasek i tak spadnie, tylko później. Do osiągnięcia limitu bloki spadają jak w wersji Vanilla. Stalaktyt spadający po osiągnięciu limitu może rozpaść się na kawałki, a z każdego wypadnie przedmiot.
+
 ## Wielowątkowość {#multithreading}
 
 Osobne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują i kompresują pakiety. Gdy serwer ma co najmniej trzy procesory, rozkłada też część każdego ticka na kilka wątków w wymiarze, w którym gracze są daleko od siebie, czyli o około 30 chunków lub więcej. Dotyczy to naturalnego pojawiania się mobów, losowych ticków, np. wzrostu upraw, oraz deszczu i śniegu. Byty w obu przypadkach obsługuje jeden wątek, więc dopóki wszyscy są w jednym miejscu, nic się nie zmienia.

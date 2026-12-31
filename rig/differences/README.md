@@ -18,6 +18,8 @@ Most of the list is about security, crashes, saves, logs and the system the serv
 | `/locate` finds the nearest [structure](locate-nearest.md), [biome](locate-biome-nearest.md) or [point of interest](locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
 | A chest's lid [isn't left the wrong way round](container-viewers.md) after a player with it open is teleported away | On | No setting |
 | Lots of TNT going off at once [can be spread over several ticks](tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
+| Piles of minecarts and boats [can push fewer of each other](vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
+| Lots of blocks falling at once [can wait for each other](falling-block-limit.md) | Off | `falling-block-limit=0`, the default |
 
 Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
 
@@ -78,6 +80,8 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
+| [`vehicle-crowd-limit.md`](vehicle-crowd-limit.md) | feature | With `vehicle-crowd-limit`, a minecart or boat pushes only so many others. Off by default |
+| [`falling-block-limit.md`](falling-block-limit.md) | feature | With `falling-block-limit`, blocks wait to fall while that many do. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |
 
