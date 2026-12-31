@@ -160,6 +160,9 @@ const SLEEP_LOOK_MS: i64 = 1000
 const SLEEP_STOP_MS: u64 = 600000
 const SLEEP_GONE_MS: u64 = 10000
 
+/// How long before a server says it's going to sleep a SIGUSR2 passed on to it still wakes it, in ms.
+const SLEEP_WAKE_MS: u64 = 10000
+
 /// The most connections a parked supervisor answers at once.
 const MOST_PARKED: usize = 64
 
@@ -384,12 +387,13 @@ pub fn supervisor_locale(config: CalciteConfig) -> (Locale, bool) {
     return (loc, true)
 }
 
-/// How a server goes to sleep under a supervisor: `SLEEP_STOP_MS` and `SLEEP_GONE_MS`, and whether the
-/// supervisor may leave the waiting to `server.doze`. Tests have their own.
+/// How a server goes to sleep under a supervisor: `SLEEP_STOP_MS`, `SLEEP_GONE_MS` and `SLEEP_WAKE_MS`,
+/// and whether the supervisor may leave the waiting to `server.doze`. Tests have their own.
 pub struct SleepLimits {
     pub stop_ms: u64 = SLEEP_STOP_MS
     pub gone_ms: u64 = SLEEP_GONE_MS
     pub dozes: bool = true
+    pub wake_ms: u64 = SLEEP_WAKE_MS
 }
 
 /// Runs the supervisor, which starts `program` with the command line `all` this program was
@@ -497,6 +501,8 @@ struct Supervisor {
     asleep: Slept? = none
     // SIGUSR2 came on the way there, which its server had no more time for.
     wake_asked: bool = false
+    // When SIGUSR2 was last passed on to a server that hadn't said yet that it's going to sleep.
+    user2_at: Instant? = none
     // Only the first child after a login wakes the supervisor gets the earlier deadline.
     wake_for_join: bool = false
     limits: SleepLimits = SleepLimits {}
@@ -743,6 +749,7 @@ impl Supervisor {
         self.dozing = none
         self.asleep = none
         self.wake_asked = false
+        self.user2_at = none
         self.exit_code = none
         self.details.clear()
         self.reported = none
@@ -1036,6 +1043,7 @@ impl Supervisor {
                 // A hot restart's new process: what it writes from here is its own, and the gate
                 // switches to any changed server-ip or server-port (CAL-964).
                 self.pid = pid
+                self.user2_at = none
                 self.mark = self.tail.len()
                 self.gate_relisten()
             }
@@ -1090,6 +1098,10 @@ impl Supervisor {
             self.cold_upgrade = cold_upgrade_program(words[1].copy())
         } else if what == "sleeping" {
             self.dozing = some(unsafe { Instant.now() })
+            // A server on its way to sleep drops a SIGUSR2 it's passed (CAL-4073).
+            if let at = self.user2_at.take() {
+                if ms_since(at) < self.limits.wake_ms { self.wake_asked = true }
+            }
             self.tell_parent(String("sleeping"))
         } else if what == "asleep" and words.len() == 2 and self.dozing != none {
             self.asleep = slept_of(words[1].copy())
@@ -1163,8 +1175,12 @@ impl Supervisor {
         while let s = take() {
             if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
                 self.stop_asked = true
-            } else if s == Signal.User2 and self.dozing != none {
-                self.wake_asked = true
+            } else if s == Signal.User2 {
+                if self.dozing != none {
+                    self.wake_asked = true
+                } else {
+                    self.user2_at = some(unsafe { Instant.now() })
+                }
             }
             if let c = self.control {
                 self.net.write(c, signal_line(s))
