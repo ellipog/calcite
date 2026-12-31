@@ -65418,7 +65418,7 @@ impl Network {
         }
         var batch = List<Tag?>()
         if let name = shearing_table(mob.species) {
-            let params = self.shear_params(d, es.list, mob, name, some(tool.copy()), none)
+            let params = self.shear_params(d, es.list, mob, name, some(tool.copy()), List<(i32, LootEntity)>())
             self.put_entities(d, es)
             let rolled = self.checked_entity_loot(d, name, params, 0, ENTITY_ITEM_DEPTH) else {
                 var back = self.take_entities(d)
@@ -133858,7 +133858,8 @@ impl Network {
             let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
             let last_player: LootEntity? = if killed_by_player { some(me.copy()) } else { none }
             let base_victim = self.raider_looted(d, some(mob.loot_entity()), in_raid, x, y, z) ?? mob.loot_entity()
-            let this_victim = self.mob_table_asked_in(d, es.list, mob, base_victim, table.copy(), some(con.copy()))
+            let extra = self.related_player(con, d, table)
+            let this_victim = self.mob_table_asked_in(d, es.list, mob, base_victim, table.copy(), extra)
             let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(this_victim), damage_source: true, attacker: some(me.copy()), direct_attacker: some(me), killed_by_player: killed_by_player, attacking_player: last_player, damage_tags: some(tags), damage_kind: kind, luck: if killed_by_player { luck } else { 0.0f32 } }
             for s in self.roll_entity_loot_with(con, d, table, params, seed) {
                 if let stack = s {
@@ -134177,10 +134178,11 @@ impl Network {
     // `roll_inline_loot` while `con` is out of `self.connections`, lending `con` back for the roll
     // so `give_context` and `resolve_for_looted` read it (CAL-29).
     fn roll_inline_loot_with(mut self, con: Connection, d: usize, table: Tag, given_params: LootParams) -> List<Tag?>? {
-        let lent = self.lend_player(con)
+        let lent = self.roll_needs_player(d, table) and self.lend_player(con)
         let out = self.roll_inline_loot(d, table, given_params)
-        var back = con.copy()
-        self.take_lent(mut back, lent)
+        if lent {
+            _ = self.take_conn(con.conn.slot())
+        }
         return out
     }
 
@@ -134191,7 +134193,7 @@ impl Network {
     }
 
     fn checked_loot_with(mut self, con: Connection, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
-        let lent = self.lend_player(con)
+        let lent = self.roll_needs_player(d, Tag.Str(table.copy())) and self.lend_player(con)
         let out = self.checked_entity_loot(d, table, given_params, seed, depth)
         if lent {
             _ = self.take_conn(con.conn.slot())
@@ -134199,37 +134201,53 @@ impl Network {
         return out
     }
 
+    // Whether a roll of `table` in the level `d` may look for a player among the connections: to
+    // read what it asks of its entities, to resolve its texts, as an exploration map's search reads
+    // chunks, or for a plugin. Few tables do, and lending a player copies all they have.
+    fn roll_needs_player(mut self, d: usize, table: Tag) -> bool {
+        if self.driver.value != none { return true }
+        let shared = self.levels[d].world_loot() else return false
+        let reads = self.asks_read(shared.value, table)
+        return entities_asked(reads.value.asks) or reads.value.asks.maps or not reads.value.texts.is_empty()
+    }
+
+    // The player of `con`, by their ID, as `table` asks of them where it asks of entities related
+    // to its own, for `mob_table_asked_in`; none where it doesn't.
+    fn related_player(mut self, con: Connection, d: usize, table: String) -> List<(i32, LootEntity)> {
+        var out = List<(i32, LootEntity)>()
+        let shared = self.levels[d].world_loot() else return out
+        let reads = self.asks_read(shared.value, Tag.Str(table.copy()))
+        if reads.value.asks.related {
+            if let e = self.looted(con) {
+                out.push((con.player.entity_id, self.player_asked_of(con, e, reads.value.asks.copy())))
+            }
+        }
+        return out
+    }
+
     // A snow golem's table sees it without its pumpkin, even though a refused
     // roll must leave it on. Both players and dispensers use the same snapshot.
-    fn shear_params(mut self, d: usize, list: Entities, mob: Mob, name: String, tool: Tag?, con: Connection?) -> LootParams {
+    fn shear_params(mut self, d: usize, list: Entities, mob: Mob, name: String, tool: Tag?, extra: List<(i32, LootEntity)>) -> LootParams {
         let entity = if mob.species == SNOW_GOLEM {
             var bare = mob.copy()
             bare.set_pumpkin(false)
-            self.mob_table_asked_in(d, list, bare, bare.loot_entity(), name, con)
+            self.mob_table_asked_in(d, list, bare, bare.loot_entity(), name, extra)
         } else {
-            self.mob_table_asked_in(d, list, mob, mob.loot_entity(), name, con)
+            self.mob_table_asked_in(d, list, mob, mob.loot_entity(), name, extra)
         }
         return LootParams { origin: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), this_entity: true, this: some(entity), has_tool: true, tool: tool.copy() }
     }
 
     // What the table asks of a lent-out mob, including related entities and any
-    // out-of-list player, with the level's entities `list` in hand (CAL-29).
-    fn mob_table_asked_in(mut self, d: usize, list: Entities, mob: Mob, base: own LootEntity, table: String, con: Connection?) -> LootEntity {
+    // out-of-list player, `extra`, with the level's entities `list` in hand (CAL-29).
+    fn mob_table_asked_in(mut self, d: usize, list: Entities, mob: Mob, base: own LootEntity, table: String, extra: List<(i32, LootEntity)>) -> LootEntity {
         let shared = self.levels[d].world_loot() else return base
-        let asks = asks_of(shared.value, Tag.Str(table.copy()))
-        if not entities_asked(asks) {
+        let reads = self.asks_read(shared.value, Tag.Str(table.copy()))
+        if not entities_asked(reads.value.asks) {
             return base
         }
-        let out = mob_asked(mob, base, asks.copy())
-        var extra = List<(i32, LootEntity)>()
-        if asks.related {
-            if let c = con {
-                if let e = self.looted(c) {
-                    extra.push((c.player.entity_id, self.player_asked_of(c, e, asks.copy())))
-                }
-            }
-        }
-        return self.lent_related_in(d, list, out, mob.living.body, mob.target, true, asks, extra)
+        let out = mob_asked(mob, base, reads.value.asks.copy())
+        return self.lent_related_in(d, list, out, mob.living.body, mob.target, true, reads.value.asks, extra)
     }
 
     // `getRandomItems` of the table `table` given in full, as `roll_entity_loot` rolls one of the
@@ -135678,7 +135696,8 @@ impl Network {
             let table = if let laid = done.dropped { some(laid.table.copy()) } else { shearing_table(mob.species) }
             if let name = table {
                 let staged = if done.shorn {
-                    let params = self.shear_params(d, es.list, mob, name, held, some(con.copy()))
+                    let extra = self.related_player(con, d, name)
+                    let params = self.shear_params(d, es.list, mob, name, held, extra)
                     self.checked_loot_with(con, d, name, params, 0, ENTITY_ITEM_DEPTH)
                 } else {
                     // The brushing player's sight ray and relations need the whole list,
