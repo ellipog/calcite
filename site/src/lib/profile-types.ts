@@ -1,6 +1,7 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
 import { profileNoun, profileText, profileNumbers, unitsOf } from './i18n/profile';
+import { samplesText } from './i18n/profile-samples';
 import { stepText } from './i18n/profile-steps';
 import type { Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
@@ -287,6 +288,21 @@ export interface ProfileSpike extends ProfileTickCpu {
 	c?: number[];
 }
 
+const SAMPLE_KEYS = ['at_ms', 'chunks', 'ticking', 'entities', 'block_entities', 'players', 'memory_bytes', 'read_bytes', 'written_bytes', 'syncs', 'sync_ns', 'sync_max_ns', 'page_faults', 'disk_faults', 'waits', 'forced_off'] as const;
+
+/** How things were at one time: the counts then, and what the process had done since the first sample. */
+export type ProfileSample = Partial<Record<(typeof SAMPLE_KEYS)[number], number>> & { held_by: Record<string, number> };
+
+/** A cost, `memory` or a phase, that grew faster than the count `per` from the first third of the samples to the last. */
+export interface ProfileGrowth {
+	cost: string;
+	per: string;
+	cost_before: number;
+	cost_after: number;
+	size_before: number;
+	size_after: number;
+}
+
 /** What was done with chunks has `total` and `ticks`; what was left as a tick ended has `mean`. */
 export interface ProfileChunkWork {
 	id: string;
@@ -374,6 +390,8 @@ export interface CalciteProfile {
 	/** The chunks asked for and not ready at the end of a tick, in all dimensions. */
 	chunks_away?: { mean: number; max: number };
 	chunk_work?: ProfileChunkWork[];
+	samples?: ProfileSample[];
+	growth?: ProfileGrowth[];
 	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
@@ -687,6 +705,19 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			pools: raw.pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), ...optionalNumbers(p, ['threads', 'run_ns', 'wait_ns', 'idle_ns', 'queue_mean', 'queue_max']) })),
 		}),
 		...(isObj(raw.chunks_away) && { chunks_away: { mean: Math.max(0, num(raw.chunks_away.mean)), max: Math.max(0, num(raw.chunks_away.max)) } }),
+		...(Array.isArray(raw.samples) && {
+			samples: raw.samples.slice(0, 1000).filter(isObj).map((s) => ({ ...optionalNumbers(s, SAMPLE_KEYS), held_by: isObj(s.held_by) ? optionalNumbers(s.held_by, ['chunks', 'plugins', 'anti_xray', 'files']) as Record<string, number> : {} })),
+		}),
+		...(Array.isArray(raw.growth) && {
+			growth: raw.growth.slice(0, 32).filter(isObj).map((g) => ({
+				cost: str(g.cost, 'other', 48),
+				per: str(g.per, 'other', 48),
+				cost_before: Math.max(0, num(g.cost_before)),
+				cost_after: Math.max(0, num(g.cost_after)),
+				size_before: Math.max(0, num(g.size_before)),
+				size_after: Math.max(0, num(g.size_after)),
+			})),
+		}),
 		...(Array.isArray(raw.chunk_work) && {
 			chunk_work: raw.chunk_work.slice(0, 32).filter(isObj).map((c) => ({ id: str(c.id, 'other', 48), ...optionalNumbers(c, ['total', 'ticks', 'mean', 'max']) })),
 		}),
@@ -832,6 +863,24 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 				detail: tpl(ui.phaseTime, { avg: fixed(perTickMs, 2), max: fixed(top.max_ns / 1e6, 2) }),
 			});
 		}
+	}
+
+	// What grew faster than the world did
+	const over = samplesText(locale);
+	for (const g of p.growth ?? []) {
+		const memory = g.cost === 'memory';
+		const show = (v: number) => (memory ? fmtRam(v, locale) : `${fixed(v / 1e6, 2)} ${milli}`);
+		findings.push({
+			severity: 'medium',
+			title: tpl(over.grew, { cost: memory ? over.memory : (phases[g.cost as PhaseId]?.label ?? g.cost) }),
+			detail: tpl(over.grewDetail, {
+				before: show(g.cost_before),
+				after: show(g.cost_after),
+				per: Object.hasOwn(over, g.per) ? over[g.per as keyof typeof over] : g.per,
+				from: fixed(g.size_before, 1),
+				to: fixed(g.size_after, 1),
+			}),
+		});
 	}
 
 	// Hottest entity type

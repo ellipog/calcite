@@ -95,7 +95,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.brain.{BrainEdit, BrainTable}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, SPARE_CONNECTION_HEAPS, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, connection_heaps_for, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
 import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
@@ -497,6 +497,9 @@ pub enum Notice {
     /// A plugin has a data folder it hadn't had (CAL-2955): its ID, the folder in `plugins/` and the plugin
     /// that had it before, if one did.
     DataFolder(String, String, String?)
+    /// The tick's deadline stopped calls of a plugin (CAL-3132): its ID, the handler and how many since
+    /// the last such line. At most once a minute per plugin and handler.
+    CutOff(String, String, u64)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
     /// stops it.
     MayStop(String, i32)
@@ -660,6 +663,20 @@ fn whole_kind(kind: u32) -> bool {
 }
 
 impl Plugin {
+    /// The minor version of the API it was built for, as its library says. `api_version` is only the
+    /// lowest one it runs on, which the store goes by, and a loose library has none.
+    pub fn built_minor(self) -> u32 {
+        return match self.backend {
+            Backend.Native(lib) => lib.abi & 0xffff,
+            Backend.Wasm(wasm, _) => wasm.abi_version & 0xffff,
+            _ => self.manifest.api_minor,
+        }
+    }
+
+    pub fn set_built_minor_for_test(mut self, minor: u32) {
+        if let Backend.Native(lib) = mut self.backend { lib.abi = (lib.abi & 0xffff0000) | minor }
+    }
+
     fn reserves_loot(self) -> bool {
         return self.granted & (1u64 << CAP_RESERVED_LOOT) != 0 and not self.manifest.reserved_loot.is_empty()
     }
@@ -4472,6 +4489,8 @@ pub struct Trip {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    /// How many connections may have a heap at once, as `know_max_players` worked it out.
+    pub connection_heaps: usize = SPARE_CONNECTION_HEAPS
     // Load-order slots stay put. A replacement must ask for its own hold.
     // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
     pause_holds: Map<usize, u32> = Map<usize, u32>()
@@ -5466,6 +5485,7 @@ impl PluginHost {
             }
         }
         self.tell_folders()
+        p.guard.connection_heap_limit = self.connection_heaps
         self.plugins.push(p)
         if ok_load and out.effects.value.pause_hold != none {
             let newest = self.plugins.len() - 1
@@ -7576,6 +7596,13 @@ impl PluginHost {
         if let s = mut self.services { s.value.players_folder = some(folder) }
     }
 
+    /// How many players the server is for, which says how many connections a translator's plugin may
+    /// have a heap for (D3048). A version reloaded later is told as well.
+    pub fn know_max_players(mut self, max_players: i32) {
+        self.connection_heaps = connection_heaps_for(max_players)
+        for p in mut self.plugins { p.guard.connection_heap_limit = self.connection_heaps }
+    }
+
     /// What the server says of itself (CAL-2839).
     pub fn know_facts(mut self, facts: own ServerFacts) {
         if let s = mut self.services { s.value.facts = some(Shared(facts)) }
@@ -9190,6 +9217,7 @@ impl PluginHost {
             p.guard.new_tick(cutoff_ns, reserves)
             if waits and p.guard.budgets.holds { p.guard.waits = true }
             if let more = p.guard.due_untold(self.permission_tick, window) { self.notices.push(Notice.MoreFaults(p.manifest.id.copy(), more)) }
+            for (handler, count) in p.guard.due_cut(self.permission_tick) { self.notices.push(Notice.CutOff(p.manifest.id.copy(), handler.copy(), count)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
         if self.late.is_empty() { self.late_full = false }
@@ -9341,6 +9369,19 @@ impl PluginHost {
             if not p.enabled { off += 1 }
         }
         return (self.plugins.len(), off)
+    }
+
+    /// The most each running plugin's heap has held since it loaded, added up, as `rows` has them.
+    pub fn heap_peaks(self) -> u64 {
+        var sum: u64 = 0
+        for p in self.plugins {
+            if not p.enabled { continue }
+            sum += match p.backend {
+                Backend.Wasm(w, _) => w.memory_peak(),
+                _ => u64(p.guard.metrics().heap_peak),
+            }
+        }
+        return sum
     }
 
     /// Each plugin's row, as the screens show it, in load order: a copy of its table, and the
@@ -10887,10 +10928,11 @@ impl PluginHost {
         return out
     }
 
-    // Says how many faults plugin `i` had, and connections it was refused a heap for, that the log
-    // hasn't told of, before its guard goes.
+    // Says how many faults plugin `i` had, calls the tick's deadline stopped, and connections it was
+    // refused a heap for, that the log hasn't told of, before its guard goes.
     fn tell_untold(mut self, i: usize) {
         if let more = self.plugins[i].guard.take_untold() { self.notices.push(Notice.MoreFaults(self.plugins[i].manifest.id.copy(), more)) }
+        for (handler, count) in self.plugins[i].guard.take_cut() { self.notices.push(Notice.CutOff(self.plugins[i].manifest.id.copy(), handler.copy(), count)) }
         if let line = self.plugins[i].guard.take_refusals() { self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), LOG_LEVEL_WARN, line)) }
     }
 
@@ -12127,6 +12169,7 @@ impl PluginHost {
         }
         if self.call_clock.is_set() { guard.keep_call_times(self.plugins[i].guard) }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
+        guard.connection_heap_limit = self.connection_heaps
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.

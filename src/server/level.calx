@@ -103,8 +103,8 @@ import world.be_components.{no_lock}
 import world.portal.{PortalLevel, replaceable_run}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
-import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
-import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
+import world.callbacks.{BLOCK_DATA, BLOCK_FIT, BLOCK_HOLDS, HolderAsk, HolderUse, ITEM_DISPENSED}
+import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
@@ -165,7 +165,7 @@ import world.uuids.{uuid_of}
 import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_table_in, loot_too_deep, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by, wanted as wanted_craft}
-import world.menu.{CHEST_MENU, Menu, count_of, empty_stack, map_post_processed, same_held_components, with_count}
+import world.menu.{CHEST_MENU, Menu, count_of, empty_stack, held_count, map_post_processed, same_held_components, with_count}
 import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
@@ -347,6 +347,8 @@ const TICK_BITS_WAIT: u32 = 20
 // The most chunks given a body or let go a level keeps for `Level.repair_edges` between looks; past
 // it, a side the chunk come would open is left as its packet hid it (D2490).
 const ARRIVED_MOST: usize = 65536
+// The most chunks `Level.chunk_bytes` measures.
+const MEASURED: usize = 256
 
 struct Columns {
     // Valid only until the next block, block entity, ticker or column change.
@@ -6133,6 +6135,10 @@ pub struct Level {
     last_max_stack_id: String = String()
     last_max_stack_limit: i32 = 0
     pub hopper_pull_fast_hits: u64 = 0
+    /// How many pulls `cart_pull_refused` found no room for.
+    pub cart_pulls_refused: u64 = 0
+    /// How many pulls from a container entity found no room for anything, its stacks not copied.
+    pub entity_pulls_refused: u64 = 0
     touched_tick: i64 = -1
     touched_last_k: i64 = 0
     touched_tick_set: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -19233,6 +19239,104 @@ impl Level {
         return true
     }
 
+    /// Whether the hopper minecart `cart` of `list` has no room for anything in the container at x,
+    /// y, z, nothing sees its stacks taken out and put straight back, and so all that leaves, their
+    /// `setChanged`, is done. Where not, nothing is, and `cart_pulls` is still to run.
+    pub fn cart_pull_refused(mut self, x: i32, y: i32, z: i32, cart: i32, list: Entities) -> bool {
+        let shared = self.env.copy() else return false
+        let Env { facts: f, .. } = shared.value
+        let loot = self.loot.copy() else return false
+        if self.peeking or f.any_callbacks(BLOCK_HOLDS) or not self.is_loaded(x, y, z) { return false }
+        let pos = BlockPos { x: x, y: y, z: z }
+        let state = self.own_state(pos.chunk().pack(), x, y, z) else return false
+        if state >= STATE_COUNT { return false }
+        let kind = f.block_entity_kind(f.block(state)) else return false
+        let slots = match kind {
+            "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => 27usize,
+            "minecraft:dispenser" | "minecraft:dropper" => 9usize,
+            "minecraft:hopper" => 5usize,
+            _ => return false,
+        }
+        // Checked before anything is read, as most carts under a container do take something.
+        if not self.cart_leaves(f, pos, slots, cart, list, loot.value) { return false }
+        // The container is looked up, `getContainerAt`, which reads its other half too.
+        var parts = [pos].to_list()
+        match self.state(f, x, y, z) {
+            ok(_) => {},
+            err(_) => return false,
+        }
+        if slots == 27 and kind != "minecraft:barrel" {
+            let ok(found) = chest_parts_where(f, self, state, x, y, z, true, |block, bx, by, bz| self.kept_as(f, block, bx, by, bz)) else return false
+            let halves = found else return false
+            if halves.len() == 2 {
+                parts.clear()
+                for (px, py, pz) in halves {
+                    let p = BlockPos { x: px, y: py, z: pz }
+                    if p != pos and not self.cart_leaves(f, p, slots, cart, list, loot.value) { return false }
+                    parts.push(p)
+                }
+            }
+        }
+        self.cart_pulls_refused += 1
+        if kind == "minecraft:hopper" { return true }
+        let depth = CONTAINER_STACK_DEPTH + list.passenger_depth(list.vehicle_of(cart))
+        for p in parts {
+            var i = 0usize
+            while let times = self.refused_touches(p, i, loot.value, depth) {
+                for _ in 0..times {
+                    match hopper_changed(f, mut self, p.x, p.y, p.z) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
+                }
+                if times > 0 and self.touch_settled(f, p) { break }
+                i += 1
+            }
+        }
+        return true
+    }
+
+    // Whether the minecart `cart` has no room for anything in the container at `pos` and nothing
+    // sees it try.
+    fn cart_leaves(self, f: Facts, pos: BlockPos, slots: usize, cart: i32, list: Entities, loot: Loot) -> bool {
+        if not self.pull_unwatched(f, pos, slots) { return false }
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let Tag.Compound(tags) = chunk.find(pos) else return false
+        let Tag.List(items) = tags.find("Items") else return false
+        for item in items {
+            let Tag.Compound(stack) = item else return false
+            // Taking one out may number its adventure predicates.
+            if has_adventure_components(stack) { return false }
+        }
+        return list.cart_refuses(cart, items, |stack| loot.items.max_stack_size(stack))
+    }
+
+    // Whether the block entity at x, y, z is `block`'s own.
+    fn kept_as(self, f: Facts, block: u32, x: i32, y: i32, z: i32) -> bool {
+        let pos = BlockPos { x: x, y: y, z: z }
+        if let chunk = self.columns.block_entities.find(pos.chunk().pack()) {
+            if let Tag.Compound(tags) = chunk.find(pos) {
+                let Tag.Str(id) = tags.find("id") else return false
+                return f.block_entity_kind_is(block, id)
+            }
+        }
+        let Tag.Compound(tags) = self.block_entity_tag(x, y, z) ?? Tag.End else return false
+        let Tag.Str(id) = tags.find("id") else return false
+        return f.block_entity_kind_is(block, id)
+    }
+
+    // How often a cart having no room for stack `i` of the container at `pos` changes it: once as
+    // the stack is taken out, and once more as the last of one is set back, `setItem`. None past
+    // the last stack.
+    fn refused_touches(self, pos: BlockPos, i: usize, loot: Loot, depth: i32) -> i32? {
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return none
+        let Tag.Compound(tags) = chunk.find(pos) else return none
+        let Tag.List(items) = tags.find("Items") else return none
+        if i >= items.len() { return none }
+        if is_bound(items[i]) or not loot.items.fits_in_save(items[i], depth) { return some(0) }
+        return some(if held_count(items[i]) == 1 { 2 } else { 1 })
+    }
+
     /// `HopperBlockEntity.suckInItems` of the hopper minecart `cart`, its block place x, y, z, from
     /// the container block above that, with `w`, what hoppers reach of the level's entities, the
     /// cart among them (CAL-388): `w` back, as the pull left it, where the cart's among them;
@@ -28819,6 +28923,27 @@ impl Level {
             // A flat or empty world's, which the level makes itself.
             Loaded.Generate => self.tick_waits.count(CHUNKS_MADE, 1),
         }
+    }
+
+    /// About how many bytes the loaded chunks' blocks, biomes and heightmaps take, for a profile
+    /// (CAL-4085): from `MEASURED` of them at most, so a big world takes no longer. A flat chunk nobody
+    /// has changed takes none.
+    pub fn chunk_bytes(self) -> u64 {
+        let every = (self.columns.slots.len() + MEASURED - 1) / MEASURED
+        var i = 0usize
+        var measured = 0u64
+        var bytes = 0u64
+        for (k, held) in self.columns.slots {
+            i += 1
+            if i % every != 0 { continue }
+            measured += 1
+            if let at = self.columns.live_idx.get(k) {
+                bytes += self.columns.live_chunks[at].bytes_held()
+            } else if let Body.Saved(s) = held {
+                bytes += s.chunk.value.bytes_held()
+            }
+        }
+        return if measured == 0 { 0 } else { bytes * u64(i) / measured }
     }
 
     /// Moves what a profile counted of the level's chunks to `to`, as the level goes.
@@ -45690,6 +45815,10 @@ impl BlockLevel for Level {
         }
         self.hopper_pull_fast_hits += 1
         return some((true, to_touch))
+    }
+
+    fn entity_pull_refused(mut self) {
+        self.entity_pulls_refused += 1
     }
 
     fn touch_settled(self, f: Facts, pos: BlockPos) -> bool {
