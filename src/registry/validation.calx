@@ -624,6 +624,16 @@ struct Checker {
     entered: List<String> = List<String>()
     depth: usize = 0
     overflowed: bool = false
+    /// The elements gone through in this context without a problem, by their `entered_key`, and
+    /// the `depth` each was at. Nothing such an element reaches leads back to itself, or that
+    /// would have been a problem, so going through it again finds nothing either, whatever's been
+    /// entered on the way. It's skipped, as elements that each name the next one twice would
+    /// otherwise take twice as long with each more of them.
+    clean: Map<String, usize> = Map<String, usize>()
+    /// What conditions named by their IDs always come to in this context, where finding out met
+    /// none on the way to itself, and how often one was met.
+    constants: Map<String, bool?> = Map<String, bool?>()
+    met: usize = 0
 }
 
 impl Checker {
@@ -632,6 +642,19 @@ impl Checker {
         self.set = set.copy()
         self.allowed_mask = allowed_mask_of(set)
         self.entered.clear()
+        self.clean.clear()
+        self.constants.clear()
+    }
+
+    // Whether the element `key` was gone through without a problem, no nearer to `DEPTH` than now.
+    fn is_clean(self, key: String) -> bool {
+        let depth = self.clean.get(key) else return false
+        return self.depth <= depth
+    }
+
+    // Notes that the element `key` was gone through, if that added nothing to the `before` problems.
+    fn passed(mut self, key: own String, before: usize) {
+        if self.problems.len() == before and not self.overflowed { self.clean.insert(key, self.depth) }
     }
 
     // `reportProblem`.
@@ -704,22 +727,26 @@ impl Checker {
     // `constantValue` of the condition holder `c`: what it always comes to in this context, or
     // none where that's up to the world. `visited` has the IDs on the way to it, as
     // `ConstantConditionEvaluationContext` has the conditions themselves; one met again is none.
-    fn constant(self, c: Tag, visited: mut List<String>) -> bool? {
+    fn constant(mut self, c: Tag, visited: mut List<String>) -> bool? {
         let Tag.Str(id) = c else return self.constant_value(c, mut visited)
         if visited.contains(id) {
+            self.met += 1
             return none
         }
+        if let known = self.constants.get(id) { return known }
         let there = self.held(PREDICATE, id) else return none
+        let met = self.met
         visited.push(id.copy())
         let value = self.constant_value(there.value, mut visited)
         _ = visited.pop()
+        if self.met == met { self.constants.insert(id.copy(), value) }
         return value
     }
 
     // `constant` of a condition given whole. One that uses a parameter this context hasn't never
     // holds, `LootItemCondition.ContextUser`; `inverted`, `all_of` and `any_of` go by their terms,
     // `TriBool`; and nothing survives an explosion but where there may be one.
-    fn constant_value(self, c: Tag, visited: mut List<String>) -> bool? {
+    fn constant_value(mut self, c: Tag, visited: mut List<String>) -> bool? {
         let kind = kind_of(c)
         if kind == "minecraft:survives_explosion" {
             return if (self.allowed_mask & P_EXPLOSION_RADIUS) != 0u32 { none } else { some(true) }
@@ -743,7 +770,7 @@ impl Checker {
 
     // `any_of`'s value of its terms, or `all_of`'s: `decides` as soon as one is, the other where
     // they all are, and none otherwise, as where a term is on the way here itself.
-    fn constant_terms(self, terms: own Tag, decides: bool, visited: mut List<String>) -> bool? {
+    fn constant_terms(mut self, terms: own Tag, decides: bool, visited: mut List<String>) -> bool? {
         var each = List<Tag>()
         match terms {
             Tag.List(items) => {
@@ -768,6 +795,7 @@ impl Checker {
         for t in each {
             if let Tag.Str(id) = t {
                 if visited.contains(id) {
+                    self.met += 1
                     return none
                 }
             }
@@ -904,10 +932,13 @@ impl Checker {
             self.report(path, "{id} of type minecraft:{kind_name(kind)} is recursively called", true)
             return
         }
+        if self.is_clean(key) { return }
         let value = self.held(kind, id) else return
-        self.entered.push(key)
+        let before = self.problems.len()
+        self.entered.push(key.copy())
         self.value(kind, value.value, "{path}->\{{id}@minecraft:{kind_name(kind)}\}")
         _ = self.entered.pop()
+        self.passed(key, before)
     }
 
     // `holder.value().validate(context)`, as a list of holders and a map of them are checked: an
@@ -920,8 +951,15 @@ impl Checker {
         }
         self.depth += 1
         if let Tag.Str(id) = t {
+            let key = entered_key(kind, id.copy())
+            if self.is_clean(key) {
+                self.depth -= 1
+                return
+            }
             if let there = self.held(kind, id) {
+                let before = self.problems.len()
                 self.value(kind, there.value, path)
+                self.passed(key, before)
                 self.depth -= 1
                 return
             }
