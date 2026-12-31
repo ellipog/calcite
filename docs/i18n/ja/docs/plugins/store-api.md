@@ -76,7 +76,7 @@ curl -fsS "https://plugins.calcitemc.com/blobs/$sha.calcite" -o caledit.calcite
 echo "$sha  caledit.calcite" | sha256sum -c
 ```
 
-ファイルが変わることはないため、再びダウンロードせずに保存しておいてください。最後までダウンロードすると `downloads` に数えられます。`HEAD` はサイズを返し、数えられません。サーバーにプラグインをインストールするには、署名も確認する [`/plugin install`](../guide/installing-plugins.md) を使います。
+ファイルが変わることはないため、再びダウンロードせずに保存しておいてください。最後までダウンロードすると `downloads` に数えられますが、同じ IP アドレスからは、同じリリースにつき 30 日に 1 回だけです。`HEAD` はサイズを返し、数えられません。サーバーにプラグインをインストールするには、署名も確認する [`/plugin install`](../guide/installing-plugins.md) を使います。
 
 ### エラー {#errors}
 

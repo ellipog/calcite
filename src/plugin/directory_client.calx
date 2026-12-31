@@ -21,6 +21,8 @@ import std.fs.{File, create_new}
 import std.http
 import std.http.{Header, Version}
 import std.time.{DateTime, Instant, Timestamp}
+import std.zlib
+import std.zlib.{Format, decompress}
 
 // The longest a connection may take to make, the longest wait for anything to come, and the
 // longest a whole document request may take, in milliseconds.
@@ -196,9 +198,9 @@ fn digits(text: String) -> bool {
     return true
 }
 
-fn fetch(source: Source, file: own String, limit: u64, total_ms: u32) -> List<u8> ! FetchProblem {
+fn fetch(source: Source, file: own String, headers: List<Header>, limit: u64, total_ms: u32) -> http.Response ! FetchProblem {
     let cap = usize.wrap(limit)
-    var r = http.get("{source.url}{file}", List<Header>(), total_ms, cap, Version.Http1, REDIRECTS, CONNECT_MS, READ_MS)
+    var r = http.get("{source.url}{file}", headers, total_ms, cap, Version.Http1, REDIRECTS, CONNECT_MS, READ_MS)
     let resp = match r.wait() {
         ok(x) => x,
         err(http.Error.TooLong) => fail FetchProblem.TooLong(file, limit),
@@ -210,7 +212,7 @@ fn fetch(source: Source, file: own String, limit: u64, total_ms: u32) -> List<u8
     if u64(resp.body.len()) > limit {
         fail FetchProblem.TooLong(file, limit)
     }
-    return resp.body
+    return resp
 }
 
 // Why `file` was answered with `status`, not 200, and `retry_after`.
@@ -225,8 +227,19 @@ fn refused(file: String, status: u32, retry_after: String?) -> FetchProblem {
     return FetchProblem.Status(file.copy(), status)
 }
 
+// A document, compressed on its way where the directory does that. `limit` holds for what's sent and
+// for what it unpacks to, as nothing in it is checked yet.
 fn fetch_text(source: Source, file: str, limit: usize) -> String ! FetchProblem {
-    let bytes = try fetch(source, String(file), u64(limit), DOCUMENT_MS)
+    let resp = try fetch(source, String(file), [Header { name: "Accept-Encoding", value: "gzip" }], u64(limit), DOCUMENT_MS)
+    let coding = (resp.header(String("Content-Encoding")) ?? String()).trim().to_lower_root()
+    var bytes = resp.body
+    if coding == "gzip" or coding == "x-gzip" {
+        bytes = match decompress(bytes, Format.Gzip, limit) {
+            ok(b) => b,
+            err(zlib.Error.TooLong) => fail FetchProblem.TooLong(String(file), u64(limit)),
+            err(e) => fail FetchProblem.Unreachable(String(file), "gzip: {e}"),
+        }
+    }
     let text = String.from_utf8(bytes) else fail FetchProblem.NotText(String(file))
     return text
 }
@@ -257,8 +270,8 @@ pub fn fetch_release(source: Source, index: Index, release: own Release) -> Veri
         fail FetchProblem.BadBlob(file, String("it isn't one of the checked index's releases"))
     }
     let limit = download_limit(release.copy()) else fail FetchProblem.NoDownload(file)
-    let bytes = try fetch(source, file.copy(), limit, BLOB_MS)
-    return match index.verified_blob(release, bytes) {
+    let resp = try fetch(source, file.copy(), [], limit, BLOB_MS)
+    return match index.verified_blob(release, resp.body) {
         ok(b) => b,
         err(why) => fail FetchProblem.BadBlob(file, why),
     }

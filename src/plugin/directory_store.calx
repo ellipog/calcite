@@ -35,9 +35,10 @@ import plugin.escape.{clipped, escaped}
 import plugin.manifest.{Version, VersionReq}
 import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
+import std.crypto.{random_bytes}
 import std.fs
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, metadata, read, remove_file, rename_synced, try_lock}
-import std.hash.{sha256}
+import std.hash.{hmac_sha256, sha256}
 import std.image.{Image}
 import std.json.{Json}
 import std.math.{log, log1p}
@@ -65,6 +66,13 @@ pub const DAY_COUNT_MAX: i64 = 100000
 /// The Unix days of page views and saves the catalog keeps, today's among them:
 /// `prune_activity` removes older ones.
 pub const ACTIVITY_DAYS: i64 = 56
+
+/// The Unix days a download from one client keeps its next ones of the same release from counting,
+/// the day it was made among them. `prune_activity` forgets the client after them.
+pub const DOWNLOAD_DAYS: i64 = 30
+
+// How long the key that clients are hashed with is.
+const DOWNLOADS_KEY_BYTES: usize = 32
 
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
@@ -450,6 +458,10 @@ fn open_catalog(root: String) -> LiveDb ! StoreError {
         if let err(_) = db.close() {}
         fail e
     }
+    if let err(e) = add_download_hashes(db) {
+        if let err(_) = db.close() {}
+        fail e
+    }
     if let err(e) = prepare_forum(db) {
         if let err(_) = db.close() {}
         fail StoreError.Catalog(e)
@@ -520,6 +532,42 @@ fn add_credits(db: Database) ! StoreError {
 // start.
 fn add_reviews_by_id(db: Database) ! StoreError {
     try db.execute_script("CREATE INDEX IF NOT EXISTS reviews_by_id ON reviews(id, staged_at DESC, sha256);")
+}
+
+// download_hashes: who has had a download counted in the last `DOWNLOAD_DAYS` days, and the Unix
+// day it was, so the same client's next ones of that release don't count (D3035). `client` is an
+// HMAC-SHA-256 of the release's digest and the client's address under `downloads_key`, never the
+// address itself (D3036). It isn't part of the format, as media_pixels isn't: a store from before it
+// counts apart from it, in download_clients, which `downloads_key` removes.
+fn add_download_hashes(db: Database) ! StoreError {
+    try db.execute_script("CREATE TABLE IF NOT EXISTS download_hashes (client TEXT PRIMARY KEY NOT NULL, day INTEGER NOT NULL);")
+}
+
+/// The file of the key that `count_download` hashes with, in the store at `root`. The operator's
+/// backups leave it out, so that a copy of the catalog isn't enough to try addresses against.
+pub fn downloads_key_path(root: String) -> String {
+    return "{root}/downloads.key"
+}
+
+// The key in that file. Where there's none, or what's there isn't one, as in a store that was
+// restored, a new one is put there, and the hashes made under the one before go: they'd match
+// nothing any more, so those clients' downloads count again.
+// So it is too where download_clients shows that a store from before the key ran: its deploy tool's
+// backups have the key and the hashes in them. That table, whose hashes need no key to try, goes
+// last, so a start that's cut off does all of it again.
+fn downloads_key(root: String, db: LiveDb) -> List<u8> ! StoreError {
+    let path = downloads_key_path(root)
+    let older = try db.query_one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_clients'") != none
+    if not older and try kind(path.copy()) == some(Kind.File) {
+        if let ok(key) = read(path.copy()) {
+            if key.len() == DOWNLOADS_KEY_BYTES { return key }
+        }
+    }
+    _ = try db.execute("DELETE FROM download_hashes")
+    let key = random_bytes(DOWNLOADS_KEY_BYTES)
+    try write_whole("{path}.new", path, key)
+    _ = try db.execute("DROP TABLE IF EXISTS download_clients")
+    return key
 }
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
@@ -716,8 +764,8 @@ fn add_handover_provenance(db: Database) ! StoreError {
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
-// gives it, or null for a review staged before. downloads: how many times each release's blob
-// was served whole on each day, by Unix day, with nothing about who fetched it.
+// gives it, or null for a review staged before. downloads: how many downloads of each release
+// counted on each day, by Unix day, with nothing about who made them.
 fn add_listing_pages(db: Database) ! StoreError {
     try db.execute_script(#"
         BEGIN;
@@ -950,6 +998,8 @@ pub struct DirectoryStore {
     root: String
     lock: FileLock
     db: LiveDb
+    // What `count_download` hashes clients with.
+    downloads_key: List<u8>
     public: PublicBlobs
     /// Hears of each blob that isn't served, staged or published because something else is stored
     /// under its name.
@@ -959,7 +1009,7 @@ pub struct DirectoryStore {
     pub logins: Logins? = none
 }
 
-fn writer(root: String) -> (FileLock, LiveDb) ! StoreError {
+fn writer(root: String) -> (FileLock, LiveDb, List<u8>) ! StoreError {
     try make_dir_all(root.copy())
     for dir in ["{root}/staging", "{root}/staging/media"] {
         try make_dir_all(dir.copy())
@@ -973,7 +1023,15 @@ fn writer(root: String) -> (FileLock, LiveDb) ! StoreError {
             fail e
         },
     }
-    return (lock, db)
+    let key = match downloads_key(root, db) {
+        ok(k) => k,
+        err(e) => {
+            if let err(_) = db.close() {}
+            try lock.release()
+            fail e
+        },
+    }
+    return (lock, db, key)
 }
 
 fn owner_at(row: List<Value>, at: usize) -> Owner? {
@@ -1274,14 +1332,14 @@ impl DirectoryStore {
     /// As `open`, with published blobs in `public`. Uploads stay in `<root>/staging` until
     /// `publish` hands them to it.
     pub fn open_with(root: String, public: own PublicBlobs) -> DirectoryStore ! StoreError {
-        let (lock, db) = match writer(root.copy()) {
+        let (lock, db, key) = match writer(root.copy()) {
             ok(parts) => parts,
             err(e) => {
                 if let err(_) = public.close() {}
                 fail e
             },
         }
-        let store = DirectoryStore { root: root.copy(), lock: lock, db: db, public: public }
+        let store = DirectoryStore { root: root.copy(), lock: lock, db: db, downloads_key: key, public: public }
         if let err(e) = store.sweep_staged() {
             if let err(_) = store.close() {}
             fail e
@@ -2942,10 +3000,18 @@ impl DirectoryStore {
         }
     }
 
-    /// Counts one download of `release`, its blob served whole at `now`, on that Unix day.
-    pub fn count_download(self, release: Review, now: i64) ! StoreError {
+    /// Counts one download of `release`, its blob served whole at `now`, on that Unix day, unless
+    /// one by `client`, as `directory.routes.downloader` names it, counted in the last
+    /// `DOWNLOAD_DAYS` days.
+    pub fn count_download(self, release: Review, client: String, now: i64) ! StoreError {
+        let day = unix_day(now)
+        let added = try self.db.execute("INSERT OR IGNORE INTO download_hashes(client,day) VALUES(?,?)",
+            [Value.Text(hex(hmac_sha256(self.downloads_key, "{release.sha256} {client}".to_bytes()))), Value.Int(day)])
+        if added == 0 {
+            return
+        }
         _ = try self.db.execute("INSERT INTO downloads(id,release,day,count) VALUES(?,?,?,1) ON CONFLICT(id,release,day) DO UPDATE SET count=count+1",
-            [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(unix_day(now))])
+            [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(day)])
     }
 
     /// Counts one view of the plugin ID's page, from `source`, at `now`, on that Unix day, or
@@ -2969,11 +3035,13 @@ impl DirectoryStore {
         return true
     }
 
-    /// Removes the page views and saves from before the last `ACTIVITY_DAYS` Unix days at `now`.
+    /// Removes the page views and saves from before the last `ACTIVITY_DAYS` Unix days at `now`,
+    /// and the clients whose downloads count again.
     pub fn prune_activity(self, now: i64) ! StoreError {
         let first = unix_day(now) - ACTIVITY_DAYS + 1
         _ = try self.db.execute("DELETE FROM visits WHERE day < ?", [Value.Int(first)])
         _ = try self.db.execute("DELETE FROM saves WHERE day < ?", [Value.Int(first)])
+        _ = try self.db.execute("DELETE FROM download_hashes WHERE day <= ?", [Value.Int(unix_day(now) - DOWNLOAD_DAYS)])
     }
 
     // Removes the page views and saves of the release `digest`'s plugin ID once none of its
