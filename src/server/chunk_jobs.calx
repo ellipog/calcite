@@ -2541,6 +2541,17 @@ pub struct ChunkWorkerBarrier {
     generator: GenFenceCancel? = none
     // The server's thread waits for the workers while it has this.
     rush: Rush? = none
+    gone: FenceGone
+}
+
+// Tells the jobs that their fence was let go of, as where a reload was refused (CAL-3825).
+@handle
+struct FenceGone {
+    jobs: Sender<bool>
+}
+
+impl FenceGone {
+    fn drop(mut self) { self.jobs.send(true) }
 }
 
 @handle
@@ -3643,8 +3654,10 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             release_thread_mem()
         },
         Ask.Retire(readers, savers) => {
-            // The jobs have counted these out already, and ask only with no fence open, whose
-            // workers all said they'd fenced before it closed, so none is open here (CAL-1798).
+            // The jobs have counted these out already, and ask only with no fence open (CAL-1798). One
+            // that still waits to be handed out was given up on. It counts those that end here, who'd
+            // end before they got to it, and it would stay open (CAL-3825).
+            s.worker_fence = none
             for _ in 0..readers {
                 s.work.send(Work.Retire)
             }
@@ -5844,7 +5857,9 @@ impl IoState {
                 self.sealed = false
                 self.keeps = self.past
             },
-            Ask.FenceWorkers(_, _, _, _) | Ask.WorkerFenced(_) | Ask.ProbeRegistry(_, _) => {},
+            // A worker's word that it came to a fence from before the seal waits with the rest. Without it
+            // the fence would stay open once the seal's lifted (CAL-4060).
+            Ask.FenceWorkers(_, _, _, _) | Ask.ProbeRegistry(_, _) => {},
             Ask.ReadDone(key) => self.reader_done(key),
             Ask.StartsSoon(_) => {},
             Ask.Seal(to) => {
@@ -13257,8 +13272,8 @@ pub struct ChunkJobs {
     regions_away: usize
     spawn_away: usize
     // Since when the polls have found nothing asked or saving, and whether a registry fence is
-    // open, which the workers aren't retired across: one given up on leaves it set till the next
-    // installs, which only keeps them running (CAL-1798).
+    // open, which the workers aren't retired across (CAL-1798): `fenced`. One given up on says so on
+    // `fence_gone` (CAL-3825).
     quiet_since: Instant? = none
     retire_after: u64 = RETIRE_AFTER_NANOS
     // How many times anything's been asked of the jobs, each ask starting them first, and how
@@ -13266,6 +13281,7 @@ pub struct ChunkJobs {
     asked: usize = 0
     asked_seen: usize = 0
     fence_open: bool = false
+    fence_gone: Receiver<bool>? = none
     // Monotonic sequence stamped onto each `ask_chunk` when a generator is present (CAL-1795),
     // and the other asks the generator takes in turn with them, `set_pregen_order`'s among them.
     next_ask_seq: u64 = 0
@@ -13334,8 +13350,11 @@ impl ChunkJobs {
         let gen = if self.drains() { self.to_gen.copy() } else { none }
         var workers = if io { self.started + self.savers + 1 } else { 0usize }
         var generator: GenFenceCancel? = none
+        let gone = Receiver<bool>()
+        let told = FenceGone { jobs: gone.sender() }
         if io {
             self.fence_open = true
+            self.fence_gone = some(gone)
             self.quiet_since = none
             self.worker_fence_id += 1
             let id = self.worker_fence_id
@@ -13349,7 +13368,7 @@ impl ChunkJobs {
                 self.to_asks.send(Ask.FenceWorkers(id, self.started, self.savers, fence))
             }
         }
-        return ChunkWorkerBarrier { ready: ready, resume: release, workers: workers, remaining: workers, generator: generator, rush: self.rush() }
+        return ChunkWorkerBarrier { ready: ready, resume: release, workers: workers, remaining: workers, generator: generator, rush: self.rush(), gone: told }
     }
 
     /// Installs the context after all participating workers have acknowledged their fence.
@@ -13366,6 +13385,7 @@ impl ChunkJobs {
             if installed.wait() != some(true) { return false }
         }
         self.fence_open = false
+        self.fence_gone = none
         self.context = shared.value.copy()
         self.shared_context = some(shared.copy())
         self.save_tables = none
@@ -13378,6 +13398,15 @@ impl ChunkJobs {
         self.savers_ending = false
         self.full_save_done()
         return true
+    }
+
+    // Whether a registry fence is open, which one that was given up on isn't (CAL-3825).
+    fn fenced(mut self) -> bool {
+        if let gone = mut self.fence_gone {
+            if gone.next() != none { self.fence_open = false }
+        }
+        if not self.fence_open { self.fence_gone = none }
+        return self.fence_open
     }
 
     pub fn close_permanently_on_stop(mut self) {
@@ -14132,7 +14161,7 @@ impl ChunkJobs {
     /// handed before, so play has as many as it had.
     pub fn full_save_done(mut self) {
         // A fence counts the workers there are, and a close ends them all.
-        if self.full_savers == 0 or self.fence_open or self.close_requested { return }
+        if self.full_savers == 0 or self.close_requested or self.fenced() { return }
         // A generator's thread needs one, as in `retire_when_quiet`.
         let keep = if self.gen == none and self.to_gen != none { 1usize } else { 0usize }
         let spare = self.full_savers.min(self.savers.saturating_sub(keep))
@@ -14395,7 +14424,7 @@ impl ChunkJobs {
         let asked = self.asked != self.asked_seen
         self.asked_seen = self.asked
         let busy = asked or self.chunks_away > 0 or self.regions_away > 0 or self.spawn_away > 0 or self.closing_away > 0 or self.wave != none or self.bulk or self.encoding_out > 0 or self.reads_out > 0
-        if self.storage != none or self.close_requested or self.fence_open or busy or readers + savers == 0 {
+        if self.storage != none or self.close_requested or self.fenced() or busy or readers + savers == 0 {
             self.quiet_since = none
             return
         }
@@ -17952,6 +17981,31 @@ pub fn check_waited_chunks_go_first(region_dir: String, context: own ChunkContex
     while ordinary.next() != none {}
     to_io.send(Ask.ReadDone(some(chunk_key(76, 0))))
     while step_io(mut io, mut asks, false) {}
+
+    // Readers told to end while a fence still waits for the one before it: a reload that was refused, so
+    // nobody waits for it, and nobody might be left to take it (CAL-3825).
+    release.send((given.copy(), installed.sender()))
+    for id in 2..4 { to_io.send(Ask.FenceWorkers(u64.wrap(id), 1, 0, WorkerFence { ready: ready.sender(), resume: resume.share() })) }
+    to_io.send(Ask.Retire(1, 0))
+    to_io.send(Ask.WorkerFenced(2))
+    while step_io(mut io, mut asks, false) {}
+    assert(match ordinary.next() { some(Work.Fence(id, _)) => id == 2, _ => false }, "the first fence is missing")
+    assert(match ordinary.next() { some(Work.Retire) => true, _ => false }, "the reader wasn't told to end")
+    assert(ordinary.next() == none and io.workers_fenced == none, "a fence came after the reader's end")
+
+    // A reader that comes to its fence while the files are sealed for a hot restart, which then fails
+    // (CAL-4060).
+    release.send((given.copy(), installed.sender()))
+    let sealed = Receiver<bool>()
+    to_io.send(Ask.FenceWorkers(4, 1, 0, WorkerFence { ready: ready.sender(), resume: resume.share() }))
+    to_io.send(Ask.Seal(sealed.sender()))
+    to_io.send(Ask.WorkerFenced(4))
+    while step_io(mut io, mut asks, false) {}
+    assert(io.sealed and io.workers_fenced != none, "the files weren't sealed with the fence open")
+    to_io.send(Ask.Unseal)
+    while step_io(mut io, mut asks, false) {}
+    assert(not io.sealed and io.workers_fenced == none, "the fence stayed open after the seal")
+    while ordinary.next() != none {}
 
     // Nor before one for a status before `FULL`. However each of them ends, none still counts as out.
     let part = ChunkPos { x: 72, z: 0 }

@@ -682,6 +682,27 @@ Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load
 
 Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 192 byte, og for et navn som er over 256 byte eller ligger i et annet navnerom. Det gir `conflict` for et navn som allerede er i bruk, `budget_exceeded` ved mer enn 256 oppskrifter for pluginen eller 1 024 for alle plugins til sammen, og `wrong_phase` etter innlasting.
 
+## Endre oppskrifter fra vanilla {#changing-vanilla-recipes}
+
+[Datapacken](#in-a-data-pack) til en plugin kan endre eller fjerne oppskrifter fra vanilla helt uten kode. For å endre en legger du ved en fil med samme sti. For eksempel erstatter `data/minecraft/recipe/torch.json` oppskriften på fakkel, og spillerne låser den fortsatt opp som før.
+
+For å fjerne en legger du til et `filter` i `pack.mcmeta` ved siden av `data/`. Skjul også advancementet som låser opp oppskriften. Det viser til oppskriften, og serveren starter ikke hvis et advancement viser til en oppskrift som ikke finnes.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` og `path` er regulære uttrykk som kan treffe hvilken som helst del av teksten, så `^` og `$` hindrer dem i å skjule andre filer. Filteret skjuler filer som passer, i alle datapacks som lastes før pluginens. Med `below_world` lastes verdenens datapacks etterpå, så en servereier kan hente oppskriften tilbake med en datapack. Serveren leser `pack.mcmeta` bare hvis pluginen har en `data/`-mappe.
+
 ## Loot-tabeller {#loot-tables}
 
 `loot_table_add(table, definition, flags)` legger puljer til en loot-tabell mens pluginen lastes inn. Tabellen kan komme fra vanilla, en datapakke eller pluginen selv. Kallet krever `registries` og API 1.157.
