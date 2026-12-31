@@ -1,5 +1,5 @@
 // Writes src/styles/tiles.css, the dither tiles every component draws with, and the icons in
-// src/app: icon.svg, favicon.ico (16 and 32 px) and apple-icon.png (180 px, the master at 2 px a
+// src/app: icon.svg, favicon.ico (32 and 64 px) and apple-icon.png (180 px, the master at 2 px a
 // cell on paper). Run from site/: bun run tiles
 
 import { writeFileSync } from 'node:fs';
@@ -45,9 +45,10 @@ for (const [n] of tiles) {
 }
 lines.push(tint('tile-ring', 'ring', 8), '@utility tint-100 {\n\tbackground-color: var(--color-ink);\n}', '');
 writeFileSync('src/styles/tiles.css', lines.join('\n'));
-writeFileSync('src/app/icon.svg', markSVG(16, { paper: PAPER, size: 32 }) + '\n');
-const m16 = markBits(16);
-writeFileSync('src/app/favicon.ico', ico([16, 32].map((size) => ({ size, png: bitsToPNG(m16, 16, 16, size / 16, INK, PAPER, true) }))));
+writeFileSync('src/app/icon.svg', markSVG(32, { paper: PAPER }) + '\n');
+// the same 32 cells as the header and the footer, so the site has one small mark
+const m32 = markBits(32);
+writeFileSync('src/app/favicon.ico', ico([32, 64].map((size) => ({ size, png: bitsToPNG(m32, 32, 32, size / 32, INK, PAPER, true) }))));
 // the master, 64 cells at 2 px, in the middle of 90 cells of paper
 const apple = new Uint8Array(90 * 90), m64 = markBits(64);
 for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) apple[(y + 13) * 90 + x + 13] = m64[y * 64 + x];

@@ -428,3 +428,141 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
 
 Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit `type` (Zeichenkette mit Namensraum), `max_tickets` (Int, Kapazität des Typs) und `valid_range` (Int, wie nah ein Mob dem Ort in Blöcken kommen muss). Spätere Versionen können Schlüssel hinzufügen und Typen, die du nicht kennst.
+
+## chunk_structure_starts
+
+Kopiert die indizierten Strukturstarts eines vollständigen Chunks in Speicherreihenfolge. Überspringt Starts ohne Teilbegrenzungen, folgt keinen Verweisen und lädt keine Chunks. Liefert `not_found`, wenn der Chunk nicht mehr vollständig ist, und `budget_exceeded` bei mehr als 65536 Bytes, ohne Teilergebnis.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Ein Chunk in dieser Region aus `chunk_at` oder dem aktuellen Ereignis `chunk_load`. |
+
+Ergebnis: `bytes`. Chunk-X und -Z als `i32` in Little Endian, danach Strukturstarts bis zum Ende. Jeder Start und jedes Teil beginnen mit der Länge seiner Nutzdaten als `u32`, ohne das Längenfeld selbst. Ein Start enthält die Länge der UTF-8-ID als `u32`, die Verweiszahl als `i32`, die Anzahl der Teile als `u32`, die ID und die Teile in Speicherreihenfolge. Jedes Teil enthält die Länge der UTF-8-Typkennung als `u32`, eine `BlockBox` einschließlich der Ränder und die Typkennung, die bei unbekanntem Typ leer ist. Überspringe alle verbleibenden Bytes am Ende eines Datensatzes.
+
+## block_conditions
+
+Liest einen vollständig geladenen Chunk, ohne Gelände zu laden oder zu erzeugen. Gibt außerhalb der Bauhöhe `bad_argument` zurück, bei fehlendem Block, Biom oder Klima `not_found`, außerhalb der aufrufenden Region `out_of_region` und bei einer für den Serveraufruf sichtbaren, noch ausstehenden Blockänderung `conflict`. Eine Berechtigungsprüfung oder ein `mob_ai`-Aufruf erhält `wrong_phase`. Ohne Zugriff auf die Welten gilt `unsupported`. Ein ungültiges Welthandle ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die abzufragende Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Blockposition in dieser Welt. |
+
+Ergebnis: [`layout:BlockConditions`](types.md#blockconditions). Die Bedingungen an diesem Block.
+
+## block_traits
+
+Was `block_info` über einen Blockzustand nicht sagt: seine Geräusche, was seine Seiten sonst noch tragen und was der Block von einem Kolben verlangt. Liest keine Welt. Die Geräusche stammen aus den beim Serverstart geladenen Datenpaketen. Gibt `bad_argument` für eine Zahl zurück, die kein Zustand ist, und `wrong_phase` in denselben Fällen wie `block_info` sowie bevor die Datenpakete gelesen sind. Die Tragfähigkeit einer Seite beschreibt nur ihre Form. Platzierungsregeln wie `unstable_bottom_center` gelten weiterhin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. `push` ist das, was der Block von einem Kolben verlangt: `push_pull`, `push`, `popped`, `immoveable` oder `ignore_entity`. `BlockInfo.push` ist das, was ein Kolben dann tut. `occludes` (Byte) ist 1, wenn er die Seiten benachbarter Blöcke verdecken kann. `center` und `rigid` (Int) haben ein Bit für jede Seite, die eine Laterne oder eine Schiene trägt, nummeriert wie in `BlockInfo.sturdy`. `sounds` ist sein Geräuschsatz, geschrieben wie in einem Datenpaket. `sound_set` ist der Schlüssel dieses Satzes und fehlt beim stummen Satz des Spiels. Spätere Versionen können Schlüssel ergänzen und Reaktionen, die du nicht kennst.
+
+## block_shape_at
+
+Die Quader der Form eines Zustands, wie sie an einer Position sind, ohne Bezug auf eine Entität. Blumen und Bambus stehen außerhalb der Mitte, eine Shulkerkiste ist so weit offen wie die dort, und ein bewegter Kolben ist dort, wo ihn seine Blockentität hat. Jeder Zustand lässt sich ausprobieren, egal was dort steht. Lädt nie einen Chunk. Gibt `bad_argument` für einen Zustand, eine Art oder eine Höhe zurück, die es nicht gibt, `not_found`, wenn der Chunk nicht vollständig ist oder gerade entladen wird, `out_of_region` außerhalb der aufrufenden Region und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Welt. |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands, etwa die von `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Die gewünschte Form. |
+
+Ergebnis: `bytes`. Quader wie bei `block_shape`, in Blöcken ab der kleinsten Ecke des Blocks. Nichts bei einer leeren Form.
+
+## block_ray
+
+Was eine Linie vom Block an einer Position trifft, wohin sie sonst auch geht. Blöcke dazwischen halten sie nicht auf. Trifft sie den Block und seine Flüssigkeit, kommen beide zurück, der nähere Treffer zuerst und bei gleichem Abstand der Block. Lädt nie einen Chunk. Gibt `bad_argument` für einen Punkt oder eine Höhe außerhalb der Welt zurück, `conflict`, wenn dort noch eine Blockänderung dieses Serveraufrufs aussteht, und sonst dasselbe wie `block_shape_at`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der eine Block, der geprüft wird. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Wo die Linie beginnt. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Wo sie endet. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form des Blocks zählt. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
+
+Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treffer. Trifft die Linie nichts oder hat sie keine Länge, ist die Liste leer.
+
+## block_signals
+
+Die Redstone-Signale an einer Position. Wohin Staub zeigt, hängt von den Blöcken um ihn ab. Deshalb muss jeder Chunk im Umkreis von 3 Blöcken vollständig sein, darf nicht gerade entladen werden und muss bei einem Regionsaufruf zur Region gehören. Sonst kommt `not_found` oder `out_of_region` zurück, nie eine Vermutung. Ausstehende Änderungen desselben Aufrufs zählen noch nicht. Gibt `conflict` zurück, wenn `block_rules` eines Plugins die Stärke dieses Blocks oder eines bis zu 2 Blöcke entfernten bestimmt, `unsupported` bei einem Block, dessen Signal der Server nicht kennt, `bad_argument` bei einer Höhe außerhalb der Welt und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Welt. |
+
+Ergebnis: [`layout:BlockSignals`](types.md#blocksignals). Die Signale auf seinen sechs Seiten.
+
+## block_check
+
+Ob ein Blockzustand an einer Position bestehen könnte und ob dort jemand in ihm ersticken würde. Setzt nichts. Jeder Chunk im Umkreis von 1 Block muss vollständig sein und bei einem Regionsaufruf zur Region gehören. Ausstehende Änderungen desselben Aufrufs zählen noch nicht. Gibt `unsupported` bei einem Block zurück, dessen Regel der Server nicht kennt, und sonst dasselbe wie `block_shape_at`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Welt. |
+| `state` | `u32` | Die Laufzeit-ID des Blockzustands, der ausprobiert wird. |
+
+Ergebnis: `u32`. Bits von `BlockCheck`.

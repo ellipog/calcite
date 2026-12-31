@@ -1575,3 +1575,120 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | Die ID des Servers in `network.toml`. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_menu_view
+
+Liest das zuletzt übernommene Menü in einem Regions- oder Serveraufruf mit Inventarzugriff. `wrong_phase` gilt während des Zugs einer Kreatur, solange ein Klick oder die Rezeptauswahl das Menü belegt, wenn benötigte Entitäten fehlen oder ein Dienst, ein Anbieter oder `mob_ai` eine verfolgte Ansicht abfragt. Für nicht verfolgte oder fremde Ansichten gilt `denied`, für ungültige Behälter oder solche mit nachträglich gesetzter `LootTable` gilt `conflict`, für Ansichten einer Live-Instanz `unsupported` und bei mehr als 1 MiB `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` enthält eine Menü-ID, bei einem Reittier `mount` und für das eigene Handwerksfeld des Spielers `inventory`. Beim Werker sind die neun Eingabefelder enthalten, das Ergebnis fehlt. Spätere Versionen können weitere Felder hinzufügen.
+
+## player_sound_with
+
+Wie `player_sound` mit optionalen Einstellungen. Das Paket enthält die feste Reichweite. Der Server sendet es unabhängig von der Entfernung an den Zielspieler.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `sound` | `str` | Die Sound-ID, etwa `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Der zugehörige Lautstärkeregler. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position in der Welt des Spielers. |
+| `volume` | `f32` | Lautstärke, 1 für normale Lautstärke. |
+| `pitch` | `f32` | Tonhöhe, 1 für die normale Tonhöhe. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_sky
+
+Liest die für einen Spieler eingestellte Zeit und das Wetter einschließlich der vorgemerkten Änderungen dieses Aufrufs. Die persönliche Zeit gilt nur für die Standarduhr. Ein Spieler einer anderen Region ergibt `out_of_region`. Spätere Versionen können weitere Werte für `mode` und `weather` ergänzen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit `mode` und `ticks` aus `player_set_time`, `weather` aus `player_set_weather` (Ganzzahlen) und `has_weather` (Byte). Gibt es eine Standarduhr, enthält `clock` die Werte `name`, `ticks`, `fraction` und `rate`, die der Server senden würde.
+
+## player_profile_by_name
+
+Merkt eine Profilabfrage nach Kontonamen vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Ein bis sechzehn ASCII-Buchstaben, Ziffern oder Unterstriche. Die Namenssuche kann eine gültige UUID-Zuordnung lesen. Sie erzeugt keine Offline-Identitäten und ändert weder gespeicherte Benutzer noch deren Reihenfolge nach letzter Nutzung. |
+| `cache_only` | `bool` | Nur den Cache prüfen. Keine Netzwerkanfrage senden. |
+
+Ergebnis: `i64`. Die positive Nummer, die die Abfrage zurückgibt.
+
+## player_profile_by_uuid
+
+Merkt eine Profilabfrage nach UUID vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID des Kontos. |
+| `cache_only` | `bool` | Nur den Cache prüfen. Keine Netzwerkanfrage senden. |
+
+Ergebnis: `i64`. Die positive Nummer, die die Abfrage zurückgibt.
+
+## player_advancement
+
+Liest, wie weit der Spieler bei einem Fortschritt gerade ist. In einem Live-Aufruf zählt mit, was derselbe Aufruf eben vergeben oder entzogen hat. Gibt `bad_argument` bei einer ungültig formatierten ID zurück, `not_found` bei einem unbekannten Fortschritt, `budget_exceeded` bei mehr als 1 MiB und `unsupported` in einem Aufruf ohne Zugriff auf die Verbindung des Spielers.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `id` | `str` | Die ID des Fortschritts. Der Standardnamensraum ist `minecraft`. |
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit der Zeichenkette `id`, dem Byte-Flag `done` und der Liste `criteria`. Jedes Kriterium ist ein Verbund mit der Zeichenkette `name` und, falls der Spieler es hat, dem Long `obtained` in Millisekunden seit 1970 UTC. Das Spiel speichert ganze Sekunden, daher gehen die Millisekunden verloren, sobald der Stand neu geladen wird. Spätere Versionen können Felder hinzufügen.

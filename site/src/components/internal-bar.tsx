@@ -9,7 +9,7 @@ import { cn } from '@/lib/cn';
 
 // The sticky bar on the internal pages. Its mark watches the pointer, in twelfths, and the nav
 // follows the section in view.
-export function InternalBar({ title, sections, here }: { title: string; sections?: [id: string, label: string][]; here: '/brand' | '/components' }) {
+export function InternalBar({ title, sections, here }: { title: string; sections?: [id: string, label: string][]; here: '/brand-guide' | '/components' }) {
 	const [pos, setPos] = useState<[number, number]>([MARK.cx, MARK.cy]);
 	const [on, setOn] = useState<string | null>(null);
 	const raf = useRef(0);
@@ -58,8 +58,8 @@ export function InternalBar({ title, sections, here }: { title: string; sections
 							<span className={cn('bg-size-[8px_2px] bg-bottom bg-repeat-x pb-1', on === id ? 'bg-(image:--solid)' : 'group-hover:bg-(image:--solid)')}>{label}</span>
 						</a>
 					))}
-					<Link href={here === '/brand' ? '/components' : '/brand'} className="link mx-2 my-2 font-mono text-[12.5px] leading-none whitespace-nowrap">
-						{here === '/brand' ? 'components →' : 'brand guide →'}
+					<Link href={here === '/brand-guide' ? '/components' : '/brand-guide'} className="link mx-2 my-2 font-mono text-[12.5px] leading-none whitespace-nowrap">
+						{here === '/brand-guide' ? 'components →' : 'brand guide →'}
 					</Link>
 				</nav>
 			</div>

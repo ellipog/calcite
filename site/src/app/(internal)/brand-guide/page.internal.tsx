@@ -12,7 +12,7 @@ export const metadata: Metadata = { title: 'Brand guide' };
 export default function Brand() {
 	return (
 		<>
-			<InternalBar title="brand guide · internal" sections={SECTIONS} here="/brand" />
+			<InternalBar title="brand guide · internal" sections={SECTIONS} here="/brand-guide" />
 			<section className="pt-[72px]" id="top">
 				<div className="wrap grid grid-cols-1 items-end gap-8 md:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
 					<div>

@@ -76,7 +76,7 @@ curl -fsS "https://plugins.calcitemc.com/blobs/$sha.calcite" -o caledit.calcite
 echo "$sha  caledit.calcite" | sha256sum -c
 ```
 
-Plik nigdy się nie zmienia, więc zachowaj go zamiast pobierać ponownie. Każde pełne pobranie jest liczone w `downloads`. `HEAD` podaje rozmiar i nie jest liczone. Aby zainstalować wtyczkę na serwerze, użyj [`/plugin install`](../guide/installing-plugins.md). To polecenie sprawdza też podpisy.
+Plik nigdy się nie zmienia, więc zachowaj go zamiast pobierać ponownie. Każde pełne pobranie jest liczone w `downloads`, ale z tego samego adresu IP tylko raz na 30 dni dla danego wydania. `HEAD` podaje rozmiar i nie jest liczone. Aby zainstalować wtyczkę na serwerze, użyj [`/plugin install`](../guide/installing-plugins.md). To polecenie sprawdza też podpisy.
 
 ### Błędy {#errors}
 

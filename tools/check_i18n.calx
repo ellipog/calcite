@@ -12,8 +12,22 @@ import std.process.{Command, exit}
 import std.regex.{Regex}
 import tools.repo.{die, root, under}
 
-const DOC_LOCALES: [str; 8] = ["zh-CN", "ja", "es", "pt-BR", "nb", "sv", "de", "pl"]
-const SITE_NON_EN: [str; 8] = ["zh", "ja", "es", "pt", "nb", "sv", "de", "pl"]
+// An approved website language needs the README, operator guides, plugin overview and
+// settings. It does not become a server or directory language.
+fn site_only_locales() -> List<String> {
+    return [String("ru")]
+}
+
+// Match DOCS_DIR in site/src/lib/i18n/config.ts.
+fn doc_locales(site: List<String>) -> List<String> {
+    var dirs: List<String> = []
+    for code in site {
+        if code != "en" {
+            dirs.push(if code == "zh" { String("zh-CN") } else if code == "pt" { String("pt-BR") } else { code.copy() })
+        }
+    }
+    return dirs
+}
 
 fn regex(pattern: String) -> Regex {
     return match Regex.new(pattern) {
@@ -65,16 +79,18 @@ fn parse_config_keys(config_src: String) -> List<String> {
 }
 
 // Parses `SETTING_ABOUT` in `site/src/lib/i18n/settings-docs.ts` into locale -> set of non-empty keys.
-fn parse_settings_docs(ts_src: String) -> Map<String, Set<String>> {
+fn parse_settings_docs(ts_src: String, keys: List<String>, errors: mut List<String>) -> Map<String, Set<String>> {
     var by_locale = Map<String, Set<String>>()
     var current: String? = none
-    var loc_re = regex(String(#"^\s*(zh|ja|es|pt|nb|sv|de|pl):\s*\{\s*$"#))
+    var loc_re = regex(String(#"^\s*([a-z]{2}):\s*\{\s*$"#))
     var entry_re = regex(String(#"^\s*(?:'([a-z0-9-]+)'|([a-z0-9-]+)):\s*'([^']*)'"#))
     for raw in ts_src.lines() {
         if let caps = loc_re.captures(raw.copy()) {
             if let loc = caps.get(1) {
                 current = some(loc.copy())
-                if not by_locale.contains(loc.copy()) {
+                if by_locale.contains(loc.copy()) {
+                    errors.push("site/src/lib/i18n/settings-docs.ts has a duplicate locale block '{loc}'.")
+                } else {
                     by_locale.insert(loc, Set<String>())
                 }
                 continue
@@ -88,7 +104,9 @@ fn parse_settings_docs(ts_src: String) -> Map<String, Set<String>> {
             if let caps = entry_re.captures(raw.copy()) {
                 let k = caps.get(1) ?? caps.get(2) ?? String()
                 let v = caps.get(3) ?? String()
-                if not k.is_empty() and not v.trim().is_empty() {
+                if not keys.contains(k.copy()) {
+                    errors.push("site/src/lib/i18n/settings-docs.ts ({loc}) has a stale setting '{k}'.")
+                } else if not v.trim().is_empty() {
                     by_locale[loc].insert(k)
                 }
             }
@@ -97,24 +115,31 @@ fn parse_settings_docs(ts_src: String) -> Map<String, Set<String>> {
     return by_locale
 }
 
-// Checks every calcite.properties setting has a non-empty translation in zh, ja, es, pt, nb, sv, de, pl.
-fn check_settings_docs(config_src: String, ts_src: String) -> List<String> {
+// Each non-English website locale needs a description for every calcite.properties setting.
+fn check_settings_docs(config_src: String, ts_src: String, site: List<String>) -> List<String> {
     var errors: List<String> = []
     let keys = parse_config_keys(config_src)
     if keys.is_empty() {
         errors.push(String("Could not parse any keys from default_text() in src/server/config.calx."))
         return errors
     }
-    let docs = parse_settings_docs(ts_src)
-    for loc in SITE_NON_EN {
-        let loc_str = String(loc)
-        if not docs.contains(loc_str.copy()) {
+    let docs = parse_settings_docs(ts_src, keys.copy(), mut errors)
+    for (loc, _) in docs {
+        if loc == "en" or not site.contains(loc.copy()) {
+            errors.push("site/src/lib/i18n/settings-docs.ts has an unexpected locale block '{loc}'.")
+        }
+    }
+    for loc in site {
+        if loc == "en" {
+            continue
+        }
+        if not docs.contains(loc.copy()) {
             errors.push("site/src/lib/i18n/settings-docs.ts is missing locale block '{loc}'.")
             continue
         }
         var missing: List<String> = []
         for k in keys {
-            if not docs[loc_str].contains(k.copy()) {
+            if not docs[loc].contains(k.copy()) {
                 missing.push(k.copy())
             }
         }
@@ -125,23 +150,29 @@ fn check_settings_docs(config_src: String, ts_src: String) -> List<String> {
     return errors
 }
 
-// Extracts locale codes from `site/src/lib/i18n/config.ts` (`LOCALES = [...]`) and
-// `src/server/i18n.calx` (`Locale.code`).
-fn check_locale_parity(i18n_src: String, site_config_src: String) -> List<String> {
-    var errors: List<String> = []
-    var site_locales: List<String> = []
-    var site_re = regex(String(#"export const LOCALES\s*=\s*\[([^\]]+)\]"#))
-    var q_re = regex(String(#"'([a-z]{2})'"#))
-    if let caps = site_re.captures(site_config_src) {
-        if let inside = caps.get(1) {
-            for m in q_re.find_all(inside) {
-                let code = m.text.replace("'", "")
-                if not site_locales.contains(code.copy()) {
-                    site_locales.push(code)
-                }
-            }
+// Read the whole TypeScript array. Ignoring a malformed or duplicate entry would allow a
+// language on the site which the checks never visit.
+fn locale_array(src: String, name: str) -> List<String> {
+    var array_re = regex("export const {name}\\s*=\\s*\\[([^\\]]+)\\]")
+    var code_re = regex(String(#"^'([a-z]{2})'$"#))
+    let array = array_re.captures(src) else return []
+    let inside = array.get(1) else return []
+    var codes: List<String> = []
+    for piece in inside.split(",") {
+        let quoted = code_re.captures(piece.trim()) else return []
+        let code = quoted.get(1) else return []
+        if codes.contains(code.copy()) {
+            return []
         }
+        codes.push(code)
     }
+    return codes
+}
+
+// Every server locale is published on the site and accepted by the directory. Only the
+// explicitly approved additions may appear on the site alone.
+fn check_locale_parity(i18n_src: String, site_locales: List<String>, directory: List<String>, extras: List<String>) -> List<String> {
+    var errors: List<String> = []
     var server_locales: List<String> = []
     var in_code = false
     var arm_re = regex(String(#"(?:Locale\.)?[A-Z][a-z]+\s*=>\s*"([a-z]{2})""#))
@@ -157,25 +188,45 @@ fn check_locale_parity(i18n_src: String, site_config_src: String) -> List<String
             }
             if let caps = arm_re.captures(t) {
                 if let c = caps.get(1) {
-                    if not server_locales.contains(c.copy()) {
+                    if server_locales.contains(c.copy()) {
+                        errors.push("Duplicate server locale '{c}' in src/server/i18n.calx.")
+                    } else {
                         server_locales.push(c)
                     }
                 }
             }
         }
     }
-    if site_locales.is_empty() or server_locales.is_empty() {
-        errors.push("Could not extract locale lists (site={site_locales.join(",")}, server={server_locales.join(",")}).")
+    if site_locales.is_empty() or server_locales.is_empty() or directory.is_empty() {
+        errors.push("Expected non-empty, distinct codes in LOCALES, Locale.code and DIRECTORY_LOCALES (site={site_locales.join(",")}, server={server_locales.join(",")}, directory={directory.join(",")}).")
         return errors
     }
+    if directory[0] != "en" {
+        errors.push(String("DIRECTORY_LOCALES must start with the English title fallback."))
+    }
+    var seen = Set<String>()
+    for c in extras {
+        if seen.contains(c.copy()) or server_locales.contains(c.copy()) or not site_locales.contains(c.copy()) {
+            errors.push("Expected '{c}' exactly once in site_only_locales and on the website alone.")
+        }
+        seen.insert(c.copy())
+    }
     for c in site_locales {
+        if not server_locales.contains(c.copy()) and not extras.contains(c.copy()) {
+            errors.push("Website locale '{c}' is neither a server locale nor approved in site_only_locales.")
+        }
+    }
+    for c in directory {
         if not server_locales.contains(c.copy()) {
-            errors.push("Website locale '{c}' in site/src/lib/i18n/config.ts is missing from src/server/i18n.calx.")
+            errors.push("DIRECTORY_LOCALES includes '{c}' outside the server locales.")
         }
     }
     for c in server_locales {
         if not site_locales.contains(c.copy()) {
             errors.push("Server locale '{c}' in src/server/i18n.calx is missing from site/src/lib/i18n/config.ts.")
+        }
+        if not directory.contains(c.copy()) {
+            errors.push("Server locale '{c}' is missing from DIRECTORY_LOCALES in site/src/lib/store/listing.ts.")
         }
     }
     return errors
@@ -260,11 +311,18 @@ fn check_no_raw_look_words(repo_root: String) -> List<String> {
     return errors
 }
 
-// Ensures all 8 translated doc trees (`docs/i18n/{zh-CN,ja,es,pt-BR,nb,sv,de,pl}/`) and translated READMEs
-// hold the exact same set of files.
-fn check_doc_trees_symmetric(repo_root: String) -> List<String> {
+// A website-only language can use the site's English fallback for developer pages.
+// Once a page has a translation, changes to the original must keep it current.
+fn needs_translation(file: String, loc: String, site_only: List<String>, exists: bool) -> bool {
+    if exists or not site_only.contains(loc) {
+        return true
+    }
+    return not file.starts_with("docs/plugins/")
+}
+
+fn check_doc_trees(repo_root: String, dirs: List<String>, site_only: List<String>) -> List<String> {
     var errors: List<String> = []
-    for loc in DOC_LOCALES {
+    for loc in dirs {
         let readme = "docs/i18n/README.{loc}.md"
         if not is_file(path.join(repo_root.copy(), readme.copy())) {
             errors.push("Missing translated README: {readme}")
@@ -272,7 +330,7 @@ fn check_doc_trees_symmetric(repo_root: String) -> List<String> {
     }
     var sets = Map<String, Set<String>>()
     var union_list: List<String> = []
-    for loc in DOC_LOCALES {
+    for loc in dirs {
         let dir = path.join(repo_root.copy(), "docs/i18n/{loc}")
         var files: List<String> = []
         walk_files(dir, String(), mut files)
@@ -285,13 +343,12 @@ fn check_doc_trees_symmetric(repo_root: String) -> List<String> {
                 }
             }
         }
-        sets.insert(String(loc), s)
+        sets.insert(loc.copy(), s)
     }
     union_list.sort()
     for f in union_list {
-        for loc in DOC_LOCALES {
-            let k = String(loc)
-            if not sets[k].contains(f.copy()) {
+        for loc in dirs {
+            if not sets[loc].contains(f.copy()) and needs_translation(f, loc, site_only, false) {
                 errors.push("Missing translated doc: docs/i18n/{loc}/{f}")
             }
         }
@@ -308,11 +365,11 @@ fn git_output(repo_root: String, args: List<String>) -> String? {
 
 // Checks PR diff rules against `base`:
 // 1. Editing README.md or any English doc that has translations under docs/i18n/zh-CN/ must update
-//    all 8 translated counterparts (zh-CN, ja, es, pt-BR, nb, sv, de, pl).
+//    every translated counterpart, including website-only languages.
 // 2. Adding a new Calcite command in `full_tree()` of src/server/commands.calx must also update
 //    src/server/i18n.calx.
 // 3. Adding raw English log strings in Calcite-owned operational modules must go through server.i18n.
-fn check_diff_parity(repo_root: String, base: String) -> List<String> {
+fn check_diff_parity(repo_root: String, base: String, dirs: List<String>, site_only: List<String>) -> List<String> {
     var errors: List<String> = []
     let raw_changed = git_output(repo_root.copy(), [String("diff"), String("--name-only"), base.copy(), String("HEAD")]) else return errors
     var changed = Set<String>()
@@ -328,7 +385,7 @@ fn check_diff_parity(repo_root: String, base: String) -> List<String> {
     // 1. README.md and translated docs parity.
     if changed.contains(String("README.md")) {
         var missing_readmes: List<String> = []
-        for loc in DOC_LOCALES {
+        for loc in dirs {
             let target = "docs/i18n/README.{loc}.md"
             if not changed.contains(target.copy()) {
                 missing_readmes.push(target)
@@ -347,9 +404,9 @@ fn check_diff_parity(repo_root: String, base: String) -> List<String> {
             continue
         }
         var missing_docs: List<String> = []
-        for loc in DOC_LOCALES {
+        for loc in dirs {
             let target = "docs/i18n/{loc}/{f}"
-            if not changed.contains(target.copy()) {
+            if not changed.contains(target.copy()) and needs_translation(f, loc, site_only, is_file(path.join(repo_root.copy(), target.copy()))) {
                 missing_docs.push(target)
             }
         }
@@ -369,7 +426,7 @@ fn check_diff_parity(repo_root: String, base: String) -> List<String> {
                     }
                 }
                 if added_cmd {
-                    errors.push("src/server/commands.calx added a new Calcite command node without updating src/server/i18n.calx for all 9 languages.")
+                    errors.push("src/server/commands.calx added a new Calcite command node without updating src/server/i18n.calx for all server languages.")
                 }
             }
         }
@@ -416,25 +473,30 @@ fn check_repo(repo_root: String, base: String?) -> List<String> {
     let i18n_src = read_or_die(path.join(repo_root.copy(), "src/server/i18n.calx"))
     let settings_ts = read_or_die(path.join(repo_root.copy(), "site/src/lib/i18n/settings-docs.ts"))
     let site_cfg_ts = read_or_die(path.join(repo_root.copy(), "site/src/lib/i18n/config.ts"))
+    let listing_ts = read_or_die(path.join(repo_root.copy(), "site/src/lib/store/listing.ts"))
+    let site = locale_array(site_cfg_ts, "LOCALES")
+    let directory = locale_array(listing_ts, "DIRECTORY_LOCALES")
+    let dirs = doc_locales(site.copy())
+    let site_only = doc_locales(site_only_locales())
 
-    for e in check_locale_parity(i18n_src.copy(), site_cfg_ts) {
+    for e in check_locale_parity(i18n_src.copy(), site.copy(), directory, site_only_locales()) {
         errors.push(e.copy())
     }
     for e in check_i18n_exhaustive(i18n_src) {
         errors.push(e.copy())
     }
-    for e in check_settings_docs(config_src, settings_ts) {
+    for e in check_settings_docs(config_src, settings_ts, site) {
         errors.push(e.copy())
     }
     for e in check_no_raw_look_words(repo_root.copy()) {
         errors.push(e.copy())
     }
-    for e in check_doc_trees_symmetric(repo_root.copy()) {
+    for e in check_doc_trees(repo_root.copy(), dirs.copy(), site_only.copy()) {
         errors.push(e.copy())
     }
     if let b = base {
         if not b.is_empty() {
-            for e in check_diff_parity(repo_root, b) {
+            for e in check_diff_parity(repo_root, b, dirs, site_only) {
                 errors.push(e.copy())
             }
         }
@@ -445,7 +507,7 @@ fn check_repo(repo_root: String, base: String?) -> List<String> {
 fn write_summary(summary_path: String, errors: List<String>) {
     var md = String()
     if errors.is_empty() {
-        md = String("### i18n parity check passed\n\nAll 9 locales (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl`) are in sync across `src/server/i18n.calx`, `calcite.properties` docs, console `Look.Words` logs, and translated documentation.\n")
+        md = String("### i18n parity check passed\n\nServer and directory languages agree. The website covers every server language and all approved additions, with matching settings and translated docs.\n")
     } else {
         md.push_str("### i18n parity check failed\n\n")
         for e in errors {
@@ -526,7 +588,7 @@ export const SETTING_ABOUT = {
 	},
 };
 "#)
-    let errs = check_settings_docs(cfg, ts)
+    let errs = check_settings_docs(cfg, ts, String("zh ja es pt nb sv de pl").split(" "))
     assert(errs.len() == 1, "expected 1 missing key error, got {errs.len()}")
     assert(errs[0].contains("(ja)") and errs[0].contains("heartbeat"), "got: {errs[0]}")
 }
@@ -546,7 +608,7 @@ pub fn foo(loc: Locale) -> String {
 }
 
 @test
-fn locale_parity_catches_mismatch() {
+fn site_only_languages_require_approval_and_stay_out_of_the_directory() {
     let i18n = String(#"
 pub fn code(self) -> str {
     return match self {
@@ -555,10 +617,58 @@ pub fn code(self) -> str {
     }
 }
 "#)
-    let site = String("export const LOCALES = ['en', 'zh', 'ja'] as const;\n")
-    let errs = check_locale_parity(i18n, site)
-    assert(errs.len() == 1, "expected 1 locale mismatch, got {errs.len()}")
-    assert(errs[0].contains("ja"), "got: {errs[0]}")
+    let directory = locale_array(String("export const DIRECTORY_LOCALES = ['en', 'zh'] as const;"), "DIRECTORY_LOCALES")
+    let site = locale_array(String("export const LOCALES = ['en', 'zh', 'ru'] as const;"), "LOCALES")
+    let approved: List<String> = [String("ru")]
+    assert(check_locale_parity(i18n.copy(), directory.copy(), directory.copy(), []).is_empty(), "same server and site")
+    assert(check_locale_parity(i18n.copy(), site.copy(), directory.copy(), approved.copy()).is_empty(), "approved website language")
+    let unapproved = check_locale_parity(i18n.copy(), site.copy(), directory.copy(), [])
+    assert(unapproved.len() == 1 and unapproved[0].contains("ru"), "unapproved website language")
+    let missing = check_locale_parity(i18n.copy(), [String("en"), String("ru")], directory.copy(), approved.copy())
+    assert(missing.len() == 1 and missing[0].contains("zh"), "missing server language")
+    let unexpected = check_locale_parity(i18n.copy(), site.copy(), site.copy(), approved.copy())
+    assert(unexpected.len() == 1 and unexpected[0].contains("DIRECTORY_LOCALES"), "website-only language in the directory")
+    let absent = check_locale_parity(i18n.copy(), site.copy(), [String("en")], approved.copy())
+    assert(absent.len() == 1 and absent[0].contains("zh"), "server language missing from the directory")
+    assert(not check_locale_parity(i18n.copy(), directory.copy(), directory.copy(), approved).is_empty(), "stale approval")
+    assert(not check_locale_parity(i18n, site, directory, [String("ru"), String("zh")]).is_empty(), "server language listed as website-only")
+}
+
+@test
+fn locale_arrays_reject_duplicates_and_unparsed_codes() {
+    assert(locale_array(String("export const LOCALES = ['en', 'en']"), "LOCALES").is_empty(), "duplicate locale")
+    assert(locale_array(String("export const LOCALES = ['en', 'pt-BR']"), "LOCALES").is_empty(), "unparsed locale")
+    assert(locale_array(String("export const LOCALES = ['en']"), "DIRECTORY_LOCALES").is_empty(), "wrong declaration")
+}
+
+@test
+fn site_only_languages_can_use_english_developer_pages() {
+    let approved: List<String> = [String("ru")]
+    for f in ["docs/guide/console.md", "docs/pregen.md", "docs/versions/26.4.1.md", "docs/hosting.md", "plugins/api/HOST_API.md", "plugins/samples/README.md", "docs/plugins.md"] {
+        assert(needs_translation(String(f), String("ru"), approved, false), "missing operator page {f}")
+    }
+    for f in ["docs/plugins/api/entities.md", "docs/plugins/events.md"] {
+        assert(not needs_translation(String(f), String("ru"), approved, false), "English fallback for {f}")
+        assert(needs_translation(String(f), String("ru"), approved, true), "stale translation of {f}")
+        assert(needs_translation(String(f), String("zh-CN"), approved, false), "full language missing {f}")
+    }
+}
+
+@test
+fn site_only_languages_need_a_readme_and_all_settings() {
+    let dirs = doc_locales(String("en zh pt ja ru").split(" "))
+    assert(dirs.join(",") == "zh-CN,pt-BR,ja,ru", "every non-English locale needs a docs tree and README")
+    let site: List<String> = [String("en"), String("ru")]
+    let cfg = String("pub fn default_text() -> String \{\n    return String(\"language=auto\\n\")\n\}\n")
+    let ts = String("ru: \{\n    language: 'Text',\n\},\n")
+    assert(check_settings_docs(cfg.copy(), ts.copy(), site.copy()).is_empty(), "complete settings")
+    let missing = check_settings_docs(cfg.copy(), String(), site.copy())
+    assert(missing.len() == 1 and missing[0].contains("ru"), "missing settings block")
+    let blank = check_settings_docs(cfg.copy(), ts.replace("Text", " "), site.copy())
+    assert(blank.len() == 1 and blank[0].contains("language"), "blank description")
+    let stale = check_settings_docs(cfg.copy(), ts.replace("language:", "old:"), site)
+    assert(stale.len() == 2 and stale[0].contains("old"), "stale and missing descriptions")
+    assert(not check_settings_docs(cfg, ts, [String("en")]).is_empty(), "stale locale block")
 }
 
 @test

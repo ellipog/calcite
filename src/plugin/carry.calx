@@ -24,8 +24,8 @@ import std.nbt.{Tag, encode_any}
 /// before it. Version 3 adds the packet-only objects and version 4 the fake entities, with the
 /// pool their network IDs come from. Version 5 adds virtual HUD objects. Version 6 adds cameras
 /// to the entity section and appends the client-only borders. Version 7 adds chunk handles.
-/// Version 8 adds published resource packs.
-pub const VERSION: u8 = 8
+/// Version 8 adds published resource packs. Version 9 adds task departure callbacks.
+pub const VERSION: u8 = 9
 pub const MAX_CHUNK_HANDLES: usize = 1 << 20
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
@@ -76,6 +76,11 @@ impl Carried {
 
     // The version its bytes need: the oldest that holds all of it.
     fn version(self) -> u8 {
+        if let snapshot = self.tasks {
+            for (_, task) in snapshot.tasks {
+                if task.on_leave != none { return 9 }
+            }
+        }
         if not self.packs.is_empty() { return 8 }
         if not self.chunks.is_empty() { return 7 }
         var entities = self.virtual_eids != EidPool()
@@ -261,6 +266,21 @@ impl Carried {
                 w.i64(i64.wrap(pack.size))
                 w.raw_string(pack.file_name)
                 w.raw_string(pack.file)
+            }
+        }
+        // Keep the original task records intact. The extra section indexes
+        // only tasks with a callback, in the same order as the snapshot.
+        if version >= 9 {
+            if let snapshot = self.tasks {
+                var count = 0usize
+                for (_, task) in snapshot.tasks { if task.on_leave != none { count += 1 } }
+                w.count(count)
+                for (i, (_, task)) in snapshot.tasks.enumerate() {
+                    if let callback = task.on_leave {
+                        w.i32(i32.wrap(i))
+                        w.i32(i32.wrap(callback))
+                    }
+                }
             }
         }
         return w.into_bytes()
@@ -522,6 +542,23 @@ impl Carried {
                 let pack = Pack { sha1: hash, size: size, file_name: file_name, file: try r.raw_string(MOST_TEXT) }
                 if let problem = carried_pack_problem(carried.pack_run, name, pack) { fail DecodeError { message: problem } }
                 carried.packs.push((plugin, name, pack))
+            }
+        }
+        if version >= 9 {
+            let snapshot = mut carried.tasks else fail DecodeError { message: "departure callbacks without scheduled tasks" }
+            let count = try r.count(snapshot.tasks.len())
+            if count == 0 { fail DecodeError { message: "empty task departure list" } }
+            var first = 0usize
+            for _ in 0..count {
+                let i = usize.wrap(try r.i32())
+                if i < first or i >= snapshot.tasks.len() {
+                    fail DecodeError { message: "invalid task departure index" }
+                }
+                first = i + 1
+                snapshot.tasks[i].1.on_leave = some(u32.wrap(try r.i32()))
+                if not snapshot.tasks[i].1.valid_departure() {
+                    fail DecodeError { message: "invalid global task departure" }
+                }
             }
         }
         if r.left() != 0 {

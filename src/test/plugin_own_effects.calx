@@ -1,0 +1,330 @@
+/// Checks a plugin's own effects on a player and on mobs: given, read, run out and taken off, with
+/// their attribute change, by the live call and by `/effect`; saved and read again; and kept from
+/// clients that don't know them.
+module test.plugin_own_effects
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_MOB_EFFECT}
+import plugin.net_hooks.{ConnHooks, NetHooks}
+import protocol.common.{ClientboundUpdateTags}
+import protocol.wire.{Reader, Writer}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ClientboundRemoveMobEffect, ClientboundUpdateMobEffect}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import registry.registry.{Tag as RegistryTag}
+import server.client_ids.{client_packet, filters_packet}
+import server.configuration.{update_tags}
+import std.env.{variable}
+import plugin.loader.{PluginHost}
+import storage.level.{Spawn}
+import world.pos.{BlockPos}
+import std.path.{join}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, load_vanilla_data, packet as packed, stopped}
+import test.support.live_probe.{all_loaded, hears, joined, lines, plugin_server, probe, probe_settings, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.attributes.{Attributes, modifier_id}
+import world.effects.{ActiveEffect, effect_count, effect_facts, of_plugin, own_effect}
+import world.player_effects.{PlayerEffects}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_ENTITIES_LIVING, REGISTRY_MOB_EFFECT"
+
+const CODE: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_MOB_EFFECT, "heavy", nbt("\{category:'harmful',color:1193046,modifiers:[\{attribute:'minecraft:movement_speed',amount:-0.25d,operation:'add_multiplied_total'\},\{attribute:'minecraft:max_health',amount:4\}]\}"))
+    _ = try ctx.registry_register(REGISTRY_MOB_EFFECT, "calm", nbt("\{color:255\}"))
+}
+
+// Which of the effects the pigs around `x` have.
+fn pigs(ctx: LiveCtx, world: World, x: f64) -> List<String> ! AbiError {
+    var out = List<String>()
+    for e in try ctx.live_entities(world, Aabb { min_x: x - 1.0, min_y: -61.0, min_z: -1.0, max_x: x + 1.0, max_y: -55.0, max_z: 2.0 }, LIVE_ENTITIES_LIVING) {
+        let all = text(try ctx.live_entity_read(Entity { raw: e.entity }))
+        out.push("heavy {all.contains("\"probe:heavy\"")} calm {all.contains("\"probe:calm\"")}")
+    }
+    return out
+}
+
+impl Probe {
+    fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.calls += 1
+        if n == 0 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            say(ctx, "me {try ctx.live_entity_effect(me, "probe:heavy", 100, 1, 7)} again {try ctx.live_entity_effect(me, "probe:heavy", 10, 0, 7)}")
+        } else if n == 1 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            say(ctx, "off {try ctx.live_entity_effect(me, "probe:heavy", 0, 0, 0)} twice {try ctx.live_entity_effect(me, "probe:heavy", 0, 0, 0)}")
+            if let err(e) = ctx.live_entity_effect(me, "probe:nothing", 10, 0, 0) { say(ctx, "no effect: {e.name()}") }
+        } else if n == 2 {
+            for e in try ctx.live_entities(world, Aabb { min_x: 19.0, min_y: -61.0, min_z: -1.0, max_x: 22.0, max_y: -55.0, max_z: 2.0 }, LIVE_ENTITIES_LIVING) {
+                say(ctx, "pig {try ctx.live_entity_effect(Entity { raw: e.entity }, "probe:heavy", 20, 1, 7)}")
+            }
+        } else if n == 3 {
+            say(ctx, "{try pigs(ctx, world, 20.5)}")
+        } else if n == 4 {
+            say(ctx, "{try pigs(ctx, world, 30.5)}")
+        } else if n == 5 {
+            let all = text(try ctx.live_entity_read(Entity { raw: (try ctx.live_player(player)).entity }))
+            say(ctx, "player heavy {all.contains("\"probe:heavy\"")}")
+        }
+    }
+}
+"#
+
+fn packet(id: i32, fields: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(fields)
+    return w.into_bytes()
+}
+
+// The entity 5's effect `effect`, in a byte, given and taken, as the client of `c` gets it: its ID
+// there, or -1 where it isn't sent.
+fn told(c: ConnHooks, h: NetHooks, effect: u8) -> List<i32> {
+    var out = List<i32>()
+    let cases: List<(i32, List<u8>)> = [(ClientboundUpdateMobEffect.id(State.Play), [0, 20, 7]), (ClientboundRemoveMobEffect.id(State.Play), [])]
+    for (id, rest) in cases {
+        var fields: List<u8> = [5, effect]
+        fields.extend(rest)
+        let got = client_packet(c, h, State.Play, packet(id, fields), none, none)!
+        if got.is_empty() {
+            out.push(-1)
+            continue
+        }
+        let at = got.len() - rest.len() - 1
+        out.push(i32(got[at]))
+        fields[1] = got[at]
+        assert(got == packet(id, fields), "the rest of the packet changed")
+    }
+    return out
+}
+
+fn clients() {
+    let first = effect_count()
+    let ours = u8.wrap(first)
+    let h = NetHooks { own_effects: u32.wrap(first) }
+    assert(told(ConnHooks(), h, ours) == [-1, -1], "a client without the mod was told")
+    assert(told(ConnHooks(), h, ours - 1) == [first - 1, first - 1], "vanilla's last effect wasn't told")
+    var modded = ConnHooks()
+    assert(modded.remap.set(REGISTRY_MOB_EFFECT, [ours, 0, 0, 0, 90, 0, 0, 0]) == 0)
+    assert(told(modded, h, ours) == [90, 90], "a client with the mod wasn't told")
+    // One a plugin built is its own to send: only its ID is the client's.
+    for id in [ClientboundUpdateMobEffect.id(State.Play), ClientboundRemoveMobEffect.id(State.Play)] {
+        let built = packet(id, [5, ours, 0, 20, 7])
+        assert(client_packet(ConnHooks(), h, State.Play, built.copy(), none, none, plugins_own: true)! == built, "a plugin's own packet was left out or changed")
+        assert(client_packet(modded, h, State.Play, built, none, none, plugins_own: true)! == packet(id, [5, 90, 0, 20, 7]), "a plugin's own packet kept the server's ID")
+    }
+    // One that has another mod's effects only.
+    assert(told(modded, h, ours + 1) == [-1, -1], "an effect past the mapping was told")
+    var everyone = NetHooks { own_effects: u32.wrap(first) }
+    assert(everyone.server_remap.set(REGISTRY_MOB_EFFECT, [ours, 0, 0, 0, 91, 0, 0, 0]) == 0)
+    assert(told(ConnHooks(), everyone, ours) == [91, 91], "the server's mapping wasn't used")
+}
+
+// The server on the world in `dir`, a new one where `fresh`, its players saved and read again.
+fn opened(dir: String, fresh: bool) -> Rig {
+    let registries = load_vanilla_data().registries.copy()
+    var host = PluginHost.boot(probe_settings(dir, ID, false, []), [], some(registries))
+    all_loaded(mut host, ID, [])
+    var rig = plugin_server(host, dir.copy(), fresh, saving: true)
+    let files = PlayerFiles { folder: join(dir.copy(), "world/players/data") }
+    rig.server.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    return rig
+}
+
+// How much the heavy effect changes the speed of `who`.
+fn slowed(rig: mut Rig, who: str) -> String {
+    rig.console("attribute {who} movement_speed modifier value get probe:effect.heavy")
+    let said = rig.server.rcon_reply()
+    for by in ["-0.25", "-0.5"] {
+        if said.contains(by) { return String(by) }
+    }
+    return String("none")
+}
+
+// Whether Steve has the health only the effect lets him have.
+fn healthy(rig: mut Rig) -> String {
+    rig.console("data get entity Steve Health")
+    return "healthy {rig.server.rcon_reply().contains(": 28.0f")}"
+}
+
+const PIG: str = "@e[type=pig,x=20,dx=1,limit=1]"
+
+// The server of `main` started again, by another process. The player who has the effect is the first
+// to join.
+fn after(dir: String) {
+    var rig = opened(dir, false)
+    var got = List<String>()
+    let steve = joined(mut rig, "Steve")
+    got.push("joined again {step(mut rig, steve, 5)} {slowed(mut rig, "Steve")} {healthy(mut rig)}, the pig {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+    // Through the End's exit portal, which makes them anew with all they had.
+    for c in ["forceload add 0 0", "fill -1 63 -1 1 63 1 minecraft:end_stone", "fill -1 64 -1 1 66 1 minecraft:air", "tp Steve 0.5 64 0.5", "setblock 0 64 0 minecraft:end_portal"] {
+        rig.console("execute in minecraft:the_end run {c}")
+    }
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    rig.send(steve, packed(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(3)
+    rig.console(String("execute as Steve at @s if dimension minecraft:overworld"))
+    let left = rig.server.rcon_reply().contains("passed")
+    rig.console(String("tp Steve 2 -60 3"))
+    rig.accept_pending(steve)
+    // A respawned player's client gets 60 ticks to load before they can act.
+    rig.tick_n(65)
+    got.push("back from the End {left} {step(mut rig, steve, 5)} {slowed(mut rig, "Steve")} {healthy(mut rig)}")
+    rig.console(String("effect clear Steve probe:heavy"))
+    rig.tick_n(2)
+    got.push("cleared {step(mut rig, steve, 5)} {slowed(mut rig, "Steve")} {healthy(mut rig)}")
+    stopped(mut rig)
+    went(got, [
+        "joined again [player heavy true] -0.5 healthy true, the pig [[heavy true calm false]] -0.25",
+        "back from the End true [player heavy true] -0.5 healthy true",
+        "cleared [player heavy false] none healthy false",
+    ])
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_OWN_EFFECTS_AFTER") {
+        after(dir)
+        return
+    }
+    if variable("CALCITE_OWN_EFFECTS") == none {
+        clients()
+        let built = live_fixture("own_effects", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"") else return
+        run_child("plugin_own_effects", "CALCITE_OWN_EFFECTS", built.copy(), keep: true)
+        run_child("plugin_own_effects", "CALCITE_OWN_EFFECTS_AFTER", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_OWN_EFFECTS")!
+    var rig = opened(dir, true)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    rig.console(String("summon pig 20.5 -60 0.5 \{NoAI:1b\}"))
+    rig.console(String("summon pig 30.5 -60 0.5 \{NoAI:1b,active_effects:[\{id:'probe:calm',duration:80\},\{id:'probe:heavy',duration:80,amplifier:1b\},\{id:'gone:away',duration:80\},\{id:'minecraft:speed',duration:-1\}]\}"))
+    rig.tick_n(2)
+    for n in [0, 1] {
+        rig.clients[steve].listening = true
+        _ = hears(mut rig, steve)
+        got.push("{n}: {step(mut rig, steve, n)}")
+        rig.tick_n(1)
+        let heard = hears(mut rig, steve)
+        got.push("told of the effect {heard.any(|p| p.contains("mob_effect"))}, of the attribute {heard.contains("update_attributes")}")
+    }
+    got.push("2: {step(mut rig, steve, 2)}")
+    got.push("has {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+    rig.tick_n(25)
+    got.push("ran out {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+    got.push("summoned with {step(mut rig, steve, 4)} {slowed(mut rig, "@e[type=pig,x=30,dx=1,limit=1]")}")
+    rig.tick_n(80)
+    got.push("ran out {step(mut rig, steve, 4)}")
+    rig.console(String("effect give @e[type=pig,x=20,dx=1] probe:heavy infinite 1"))
+    got.push("command {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+    rig.console(String("effect clear @e[type=pig,x=20,dx=1] probe:heavy"))
+    got.push("cleared {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+
+    // A short stronger one over a long weaker one, which is there again after it.
+    rig.console(String("effect give @e[type=pig,x=20,dx=1] probe:heavy infinite 0"))
+    rig.console(String("effect give @e[type=pig,x=20,dx=1] probe:heavy 1 1"))
+    got.push("stronger {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+    rig.tick_n(25)
+    got.push("weaker {step(mut rig, steve, 3)} {slowed(mut rig, PIG)}")
+
+    // Saved as the server stops, for `after`, with the health it lets the player have.
+    rig.console(String("effect give Steve probe:heavy infinite 1"))
+    rig.console(String("effect give Steve minecraft:instant_health 1 5"))
+    rig.tick_n(2)
+    got.push("before {step(mut rig, steve, 5)} {slowed(mut rig, "Steve")} {healthy(mut rig)}")
+
+    // A player's, saved and read again, with the plugin and without.
+    let first = effect_count()
+    var kinds = effect_facts()
+    kinds.push(own_effect("probe:heavy", "harmful", 0, false, [(0u32, 2.0, 0)]))
+    var mine = ActiveEffect.new(first, 50, 1)
+    mine.own_name = "probe:heavy"
+    let speed = ActiveEffect.new(0, 60, 0)
+    var row = JavaHashMap<String, Tag>()
+    row.insert(String("id"), Tag.Str(String("minecraft:speed")))
+    row.insert(String("duration"), Tag.Int(60))
+    row.insert(String("show_icon"), Tag.Byte(1i8))
+    let vanilla = Tag.List([Tag.Compound(row)])
+    var saved = JavaHashMap<String, Tag>()
+    PlayerEffects { list: [mine, speed.copy()] }.write(mut saved)
+    let back = PlayerEffects.read(some(saved.copy()), kinds)
+    got.push("saved {back.list.map(|e| "{e.id == first} {e.own_name} {e.now.duration} {e.now.amplifier}").join(", ")}, without the plugin {PlayerEffects.read(some(saved.copy())).list.len()}")
+    for (name, whose) in [("probe:heavy", true), ("minecraft:gone", false), (":gone", false), ("bad name:gone", false), ("speed", false)] {
+        assert(of_plugin(name) == whose, "{name} is a plugin's: {not whose}")
+    }
+    var plain = JavaHashMap<String, Tag>()
+    PlayerEffects { list: [speed] }.write(mut plain)
+    got.push("vanilla's the same {plain["active_effects"] == vanilla}")
+    var changed = Attributes()
+    kinds[usize.wrap(first)].own_on(mut changed, 1)
+    var loaded = Attributes()
+    loaded.apply(changed.pack())
+    let change = modifier_id(String("probe:effect.heavy"))
+    got.push("changes {changed.modifier_amount(0u32, change) ?? 0.0}, saved {loaded.modifier_amount(0u32, change) != none}")
+
+    // A tag that names one is sent without it to a client that doesn't know it.
+    var tagged = load_vanilla_data().registries.value.copy()
+    let at = tagged.find_builtin(String("mob_effect"))!
+    tagged.builtin[at].tags.push(RegistryTag { name: Identifier.parse("test:some")!, values: [0, first] })
+    let sent = update_tags(tagged)
+    let filtered = NetHooks { own_effects: u32.wrap(first) }
+    var modded = ConnHooks()
+    assert(modded.remap.set(REGISTRY_MOB_EFFECT, [u8.wrap(first), 0, 0, 0, 90, 0, 0, 0]) == 0)
+    for state in [State.Configuration, State.Play] {
+        for c in [ConnHooks(), modded.copy()] {
+            var w = Writer.new()
+            w.varint(ClientboundUpdateTags.id(state))
+            sent.write(mut w)
+            assert(filters_packet(filtered, none, state, ClientboundUpdateTags.id(state)), "the tags pass the filter by")
+            var read = Reader.new(client_packet(c, filtered, state, w.into_bytes(), none, none)!)
+            _ = read.varint()!
+            for r in ClientboundUpdateTags.read(mut read)!.registries {
+                if r.registry.path != "mob_effect" { continue }
+                for s in r.tags {
+                    if s.name.path == "some" { got.push("tagged {s.ids}") }
+                }
+            }
+        }
+    }
+    stopped(mut rig)
+    went(got, [
+        "0: [me true again false]",
+        "told of the effect false, of the attribute true",
+        "1: [off true twice false, no effect: not_found]",
+        "told of the effect false, of the attribute true",
+        "2: [pig true]",
+        "has [[heavy true calm false]] -0.5",
+        "ran out [[heavy false calm false]] none",
+        "summoned with [[heavy true calm true]] -0.5",
+        "ran out [[heavy false calm false]]",
+        "command [[heavy true calm false]] -0.5",
+        "cleared [[heavy false calm false]] none",
+        "stronger [[heavy true calm false]] -0.5",
+        "weaker [[heavy true calm false]] -0.25",
+        "before [player heavy true] -0.5 healthy true",
+        "saved true probe:heavy 50 1, false  60 0, without the plugin 1",
+        "vanilla's the same true",
+        "changes 4.0, saved false",
+        "tagged [0]",
+        "tagged [0, 90]",
+        "tagged [0]",
+        "tagged [0, 90]",
+    ])
+}

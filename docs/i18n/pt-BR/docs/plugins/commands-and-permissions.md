@@ -61,6 +61,8 @@ O plugin solicita a capacidade `commands` em `plugin.toml`, que é concedida med
 - Um `src: Source` opcional em seguida diz quem a executou: `Source.Player(p)`, `Source.Console` ou `Source.Rcon`. `src.player()` dá o jogador, se foi um jogador que a executou.
 - Os demais são os argumentos do comando, em ordem. Um argumento de tipo opcional (`Player?`) ou com valor padrão pode ser omitido, e todo argumento depois dele também precisa ser opcional.
 - `requires: "node"` nomeia o nó de permissão de que ela precisa, e `aliases: "a, b"` registra o mesmo comando com outros nomes.
+- O nome e cada alias podem ter até oito palavras. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registra três caminhos com o mesmo tratador, argumentos, sugestões e permissão. `/help trip show` só mostra o texto se o remetente puder executar o comando.
+- `@command` verifica o texto de ajuda durante a compilação. O servidor o verifica ao registrar o comando.
 
 A função não retorna nada ou retorna um `Text`, que quem enviou o comando vê como resposta. Ela falha com um `Text`, que quem enviou vê em vermelho. Uma chamada ao host que falha dentro dela, repassada com `try`, aparece como "the server refused it" com o nome do status.
 
@@ -97,13 +99,50 @@ Um tipo do próprio plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` 
 | `need(value, name)` | O valor, ou a falha "missing argument" para um argumento obrigatório que falta. |
 | `reply(ctx, text, failure)` | Envia `text` a quem enviou o comando, em vermelho quando `failure` é true. |
 | `suggest(ctx, options)` | Responde a um pedido de sugestões. As primeiras 256 opções são enviadas e substituem o argumento inteiro. Para completar uma palavra posterior de um `greedy`, defina a saída como um compound com `options` e `from`, as unidades UTF-16 antes dessa palavra. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Monta a especificação que `command_register` recebe; `replace` é opcional e, quando true, toma `/<name>` da vanilla, como a chave da especificação abaixo. `arg_spec` monta cada argumento. |
 
 As funções `arg_` retornam `none` para um argumento que não foi dado e falham com um `Text` para um que não pode ser lido como o tipo.
 
+### Como escolher um parser {#choosing-a-parser}
+
+Em `@command`, use `parsers` para escolher o parser de cada parâmetro pelo nome. Separe os pares `name=parser` por vírgulas. Indique cada parâmetro no máximo uma vez e use o tipo da tabela. Os aliases usam os mesmos parsers.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+O comando `/measure 1.25s 2..4 1..2 eyes` responde com `25 ticks true true eyes`. O alias `/sample 0 4 ..1.125` usa o valor padrão `feet`.
+
+| Tipo | Parser | Entrada e resultado |
+| --- | --- | --- |
+| `i32` | `time` | Ticks com `t` ou sem sufixo, segundos com `s` (20 ticks) e dias com `d` (24000 ticks). |
+| `IntRange` | `int_range` | Intervalo de inteiros com limites inclusivos do tipo `i32?`. |
+| `DoubleRange` | `float_range` | Intervalo de decimais com limites inclusivos do tipo `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Um critério como `dummy` ou uma estatística válida como `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Nomes das cores em ordem de ID, de 0 a 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` retorna 0, `sidebar` 1 e `below_name` 2. Para `sidebar.team.<color>`, some 3 ao ID da cor. `sidebar.team.gold` retorna 9. |
+
+Em `CommandInput.args`, `i32` e `String` usam `Tag.Int` e `Tag.String`. Cada intervalo é um `Tag.Compound` com `min` e `max` do tipo `Tag.Int` para inteiros ou `Tag.Double` para decimais. Um único valor define os dois limites. `2..` omite o superior e `..4` omite o inferior. O limite omitido é lido como `none`. Intervalos sem limites ou com os limites invertidos causam erro.
+
 ### A especificação {#the-spec}
 
-Uma especificação dá aos comandos mais do que `@command` consegue, como um caminho de várias palavras ou um número com limites. É um composto NBT:
+Use um composto NBT para definir regras mais precisas para os argumentos, como limites numéricos.
 
 | Chave | Contém |
 | --- | --- |
@@ -113,14 +152,16 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
 | `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
 | `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
+| `help` | Texto simples opcional para `/help`, com até oito linhas e 2048 bytes em UTF-8. O único caractere de controle dos grupos C0 e C1 permitido é LF. Não use tabulações, DEL nem o sinal de parágrafo (`U+00A7`) que inicia os códigos de cor. |
 
 Uma chamada de comando que retorna `COMMAND_ANSWER_UNKNOWN` diz que esse comando não existe para quem o enviou, que recebe a resposta do próprio servidor a um comando desconhecido.
 
-Cada argumento tem um `name`, um `parser`, `props` opcional e, com `suggest: "ask_server"`, sugestões do plugin. Os parsers são os do vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` e `word`.
+Cada argumento tem um `name`, um `parser`, `props` opcional e, com `suggest: "ask_server"`, sugestões do plugin. Os parsers são os do vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` e `word`.
 
 `props` depende do parser:
 
 - `integer`, `long`, `float` e `double` recebem `min` e `max`, no tipo do próprio parser. Os dois devem ser finitos, e `min` não pode ser maior que `max`. O cliente recusa um número fora deles antes de enviá-lo.
+- `time` converte a duração em ticks e arredonda para o inteiro mais próximo. Em caso de empate, escolhe o maior. Depois verifica os limites inclusivos `min` e `max` em `props`, ambos do tipo `i32` com sinal. Os dois devem estar em `-2147483648..2147483647`. O intervalo padrão é `0..2147483647`. Para aceitar de −20 a 200 ticks, importe `time_arg` de `calcite.kit` e passe `[time_arg("delay", -20, some(200))]` em `args` ao chamar `command_spec`.
 - `entity` recebe os bytes `single` (só um resultado) e `players` (só jogadores).
 - `resource` recebe `registry`, o registro em que o ID precisa estar.
 - `pattern` valida `props.pattern` no cliente e no servidor. O campo opcional `props.error` aceita texto com marcação de até 256 bytes em UTF-8. A função do SDK `pattern_arg(name, pattern, error, ask_server)` recebe um `Text` ou `none` e por padrão não solicita sugestões. O cliente e o servidor mostram `props.error` quando nada corresponde no início do argumento. Se só a primeira parte corresponder, como em `vault:main!`, eles mostram a mensagem do próprio Minecraft sobre um espaço ausente. Leia a correspondência com `arg_text` ou converta-a com `arg_parsed<T>`. Responda aos pedidos de sugestões antes de analisar uma entrada parcial.

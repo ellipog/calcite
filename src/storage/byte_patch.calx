@@ -1,0 +1,234 @@
+/// What turns one value into another, as pieces of the first and bytes of its own.
+module storage.byte_patch
+
+import std.bytes.{put_u32_le, u32_le, u64_le}
+
+// A patch begins with how long the new value is and the low half of its XXH64.
+const HEAD: usize = 8
+// Each step of a patch: how many bytes of its own come first, then which of the old value's, by where they
+// are and how many. Three words, then the bytes.
+const STEP: usize = 12
+// What's the same and shorter than this isn't worth a step of its own.
+const LEAST: usize = 16
+const SLOTS: usize = 1024
+const NOWHERE: u32 = 4294967295
+
+// The numbers of XXH64. It's here in safe code that also builds for wasm32, as plugins build this file into
+// themselves and `std.zstd` doesn't.
+const PRIME_1: u64 = 0x9e3779b185ebca87
+const PRIME_2: u64 = 0xc2b2ae3d27d4eb4f
+const PRIME_3: u64 = 0x165667b19e3779f9
+const PRIME_4: u64 = 0x85ebca77c2b2ae63
+const PRIME_5: u64 = 0x27d4eb2f165667c5
+
+fn turned(x: u64, by: u64) -> u64 { return (x << by) | (x >> (64 - by)) }
+
+fn mixed(sum: u64, word: u64) -> u64 { return turned(sum.wrapping_add(word.wrapping_mul(PRIME_2)), 31).wrapping_mul(PRIME_1) }
+
+/// The low half of the XXH64 of `bytes`, with seed 0.
+pub fn sum_of(bytes: List<u8>) -> u32 {
+    var at = 0usize
+    var sum = PRIME_5
+    if bytes.len() >= 32 {
+        var a = PRIME_1.wrapping_add(PRIME_2)
+        var b = PRIME_2
+        var c = 0u64
+        var d = 0u64.wrapping_sub(PRIME_1)
+        while at + 32 <= bytes.len() {
+            a = mixed(a, u64_le(bytes, at))
+            b = mixed(b, u64_le(bytes, at + 8))
+            c = mixed(c, u64_le(bytes, at + 16))
+            d = mixed(d, u64_le(bytes, at + 24))
+            at += 32
+        }
+        sum = turned(a, 1).wrapping_add(turned(b, 7)).wrapping_add(turned(c, 12)).wrapping_add(turned(d, 18))
+        for lane in [a, b, c, d] { sum = (sum ^ mixed(0, lane)).wrapping_mul(PRIME_1).wrapping_add(PRIME_4) }
+    }
+    sum = sum.wrapping_add(u64(bytes.len()))
+    while at + 8 <= bytes.len() {
+        sum = turned(sum ^ mixed(0, u64_le(bytes, at)), 27).wrapping_mul(PRIME_1).wrapping_add(PRIME_4)
+        at += 8
+    }
+    if at + 4 <= bytes.len() {
+        sum = turned(sum ^ u64(u32_le(bytes, at)).wrapping_mul(PRIME_1), 23).wrapping_mul(PRIME_2).wrapping_add(PRIME_3)
+        at += 4
+    }
+    while at < bytes.len() {
+        sum = turned(sum ^ u64(bytes[at]).wrapping_mul(PRIME_5), 11).wrapping_mul(PRIME_1)
+        at += 1
+    }
+    sum = (sum ^ (sum >> 33)).wrapping_mul(PRIME_2)
+    sum = (sum ^ (sum >> 29)).wrapping_mul(PRIME_3)
+    return u32.wrap(sum ^ (sum >> 32))
+}
+
+fn slot_of(word: u64) -> usize {
+    return usize.wrap(word.wrapping_mul(0x9e3779b97f4a7c15) >> 54)
+}
+
+/// The patch that makes `new` of `old`, or none where it would save less than half of `new`.
+pub fn make_patch(old: List<u8>, new: List<u8>) -> List<u8>? {
+    let most = new.len() / 2
+    if old.len() < LEAST or new.len() < LEAST { return none }
+    // Where each eight bytes of the old value are, by a hash of them. Made only where the two stop being the
+    // same at the same distance.
+    var table = List<u32>()
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(new.len()))
+    put_u32_le(mut out, sum_of(new))
+    var from = 0usize
+    var at = 0usize
+    // The old value's place for what's at `at` in the new one.
+    var beside = 0usize
+    while at < new.len() {
+        // As it goes on: the same place, or that from the end.
+        var found = NOWHERE
+        if at + 8 <= new.len() {
+            let word = u64_le(new, at)
+            if beside + 8 <= old.len() and u64_le(old, beside) == word {
+                found = u32.wrap(beside)
+            } else if old.len() + at >= new.len() and old.len() + at - new.len() + 8 <= old.len() and u64_le(old, old.len() + at - new.len()) == word {
+                found = u32.wrap(old.len() + at - new.len())
+            } else {
+                if table.is_empty() {
+                    for _ in 0..SLOTS { table.push(NOWHERE) }
+                    var i = 0usize
+                    while i + 8 <= old.len() {
+                        table[slot_of(u64_le(old, i))] = u32.wrap(i)
+                        i += 4
+                    }
+                }
+                let place = table[slot_of(word)]
+                if place != NOWHERE and u64_le(old, usize(place)) == word { found = place }
+            }
+        }
+        if found == NOWHERE {
+            at += 1
+            beside += 1
+            continue
+        }
+        var start = usize(found)
+        var there = at
+        while there > from and start > 0 and new[there - 1] == old[start - 1] {
+            there -= 1
+            start -= 1
+        }
+        var end = usize(found) + 8
+        var till = at + 8
+        while till + 8 <= new.len() and end + 8 <= old.len() and u64_le(new, till) == u64_le(old, end) {
+            till += 8
+            end += 8
+        }
+        while till < new.len() and end < old.len() and new[till] == old[end] {
+            till += 1
+            end += 1
+        }
+        if till - there < LEAST {
+            at += 1
+            beside += 1
+            continue
+        }
+        put_step(mut out, new, from, there, start, till - there)
+        if out.len() > most { return none }
+        at = till
+        from = till
+        beside = end
+    }
+    if from < new.len() { put_step(mut out, new, from, new.len(), 0, 0) }
+    return if out.len() > most { none } else { some(out) }
+}
+
+fn put_step(out: mut List<u8>, new: List<u8>, from: usize, to: usize, start: usize, count: usize) {
+    put_u32_le(mut out, u32.wrap(to - from))
+    put_u32_le(mut out, u32.wrap(start))
+    put_u32_le(mut out, u32.wrap(count))
+    for i in from..to { out.push(new[i]) }
+}
+
+/// How long the value is that `patch` makes, or none where its steps don't add up to that.
+pub fn patched_size(patch: List<u8>) -> usize? {
+    if patch.len() < HEAD { return none }
+    let size = u64(u32_le(patch, 0))
+    var made = 0u64
+    var at = HEAD
+    while at < patch.len() {
+        if patch.len() - at < STEP { return none }
+        let given = usize(u32_le(patch, at))
+        at += STEP
+        if given > patch.len() - at { return none }
+        let count = u64(u32_le(patch, at - 4))
+        made += u64(given) + count
+        if made > size or (count == 0 and u32_le(patch, at - 8) != 0) { return none }
+        at += given
+    }
+    return if made == size { some(usize.wrap(size)) } else { none }
+}
+
+/// Whether `value` is what `patch` makes.
+pub fn makes(patch: List<u8>, value: List<u8>) -> bool {
+    return patch.len() >= HEAD and usize(u32_le(patch, 0)) == value.len() and u32_le(patch, 4) == sum_of(value)
+}
+
+/// What `patch` makes of `old`, or none where it isn't one for it.
+pub fn apply_patch(old: List<u8>, patch: List<u8>) -> List<u8>? {
+    let size = patched_size(patch) else return none
+    var out = List<u8>()
+    out.reserve(size)
+    var at = HEAD
+    while at < patch.len() {
+        let given = usize(u32_le(patch, at))
+        let start = usize(u32_le(patch, at + 4))
+        let count = usize(u32_le(patch, at + 8))
+        at += STEP
+        if start > old.len() or count > old.len() - start { return none }
+        out.extend(patch[at..at + given])
+        out.extend(old[start..start + count])
+        at += given
+    }
+    return if makes(patch, out) { some(out) } else { none }
+}
+
+@test
+fn a_patch_makes_the_new_value() {
+    var old = List<u8>()
+    for i in 0..5000usize { old.push(u8.wrap((i * i / 7) ^ (i >> 3))) }
+    var cases = List<List<u8>>()
+    cases.push(old.copy())
+    var one = old.copy()
+    one[2500] = one[2500] ^ 5
+    cases.push(one)
+    var longer = old[..100].copy()
+    longer.extend([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    longer.extend(old[100..])
+    longer[3000] = longer[3000] ^ 9
+    longer[4900] = longer[4900] ^ 9
+    cases.push(longer)
+    cases.push(old[40..4000].copy())
+    var ends = old.copy()
+    ends[0] = ends[0] ^ 1
+    ends[4999] = ends[4999] ^ 1
+    cases.push(ends)
+    for new in cases {
+        let patch = make_patch(old, new) else panic("no patch")
+        assert(patch.len() < 120)
+        assert(apply_patch(old, patch)! == new and patched_size(patch) == some(new.len()) and makes(patch, new))
+        // Nothing but the whole patch, on the value it's for, makes anything.
+        for cut in 0..patch.len() { assert(apply_patch(old, patch[..cut].copy()) == none) }
+        for i in 0..patch.len() {
+            var other = patch.copy()
+            other[i] = other[i] ^ 4
+            assert(apply_patch(old, other) == none)
+        }
+        if patch.len() > HEAD + STEP { assert(apply_patch(new[1..].copy(), patch) == none) }
+    }
+    assert(make_patch(old, [7u8; 5000].to_list()) == none)
+    assert(make_patch([], old) == none and make_patch(old, []) == none)
+}
+
+@test
+fn the_sum_is_the_low_half_of_xxh64() {
+    // Longer ones are compared with `std.zstd`'s in `section_follow`.
+    assert(sum_of([]) == 0x51d8e999)
+    assert(sum_of("a".to_bytes()) == 0xa98c6e5b)
+    assert(sum_of("abc".to_bytes()) == 0xad770999)
+}

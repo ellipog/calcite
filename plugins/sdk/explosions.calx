@@ -1,0 +1,178 @@
+/// Start an explosion in a live call or spare blocks in an explosion handler.
+module explosions
+
+import calcite.{AbiError, BlockPos, Entity, EVENT_EXPLOSION, HANDLE_WORLD, LIVE_EXPLODE_FLAG_INCLUDE_SOURCE, LIVE_EXPLODE_FLAG_REQUIRE_OWNER, LiveCtx, Location, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED, Uuid, Vec3, World}
+import geometry.{finite, position}
+import kit.{Event, required, str_field}
+import std.nbt.{Tag}
+
+/// Set off a blast at the location, whether or not it has a source.
+/// Choose the block interaction independently of who caused it. With
+/// a source, set `include_source` to let the blast reach that entity too.
+/// Set `require_owner` to credit the loaded owner of primed TNT, an arrow,
+/// a thrown projectile or a fireball. The source stays the same. The owner
+/// must be a living player, mob or armor stand in that world.
+/// Returns false if the blast did not go off, including cancellation.
+pub fn explode(ctx: LiveCtx, at: Location, power: f32, blocks: u32, fire: bool = false, source: Entity? = none, include_source: bool = false, damage: String = "", require_owner: bool = false) -> bool ! AbiError {
+    let world = World { raw: at.world }
+    if let entity = source {
+        var flags = if include_source { LIVE_EXPLODE_FLAG_INCLUDE_SOURCE } else { 0u32 }
+        if require_owner {
+            if (try ctx.abi_version()) < 0x100a8 { fail AbiError { code: STATUS_UNSUPPORTED } }
+            flags |= LIVE_EXPLODE_FLAG_REQUIRE_OWNER
+        }
+        return try ctx.live_explode_with_source(world, position(at), power, fire, blocks, entity, damage, flags)
+    }
+    if include_source or require_owner { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return try ctx.live_explode_at(world, position(at), power, fire, blocks, damage)
+}
+
+fn remaining(blocks: List<BlockPos>, spared: List<BlockPos>) -> List<BlockPos> {
+    var skip = Set<(i32, i32, i32)>()
+    for p in spared { skip.insert((p.x, p.y, p.z)) }
+    return blocks.filter(|p| not skip.contains((p.x, p.y, p.z)))
+}
+
+/// Take positions out of an explosion's current block list. Return the
+/// number taken out. If any plugin changes the power, before or after this,
+/// the server works out the blocks again and drops every edit to the list,
+/// so the count doesn't promise that these blocks survive. Use
+/// `world_guards_set` for a place that must stay whole.
+pub fn spare_blocks(ctx: RegionCtx, event: mut Event, spared: List<BlockPos>) -> usize ! AbiError {
+    if event.id != EVENT_EXPLOSION { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let blocks = event.get<List<BlockPos>>("blocks") else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if blocks.is_empty() or spared.is_empty() { return 0 }
+    let keep = remaining(blocks, spared)
+    let count = blocks.len() - keep.len()
+    if count > 0 { try event.set(ctx, "blocks", keep) }
+    return count
+}
+
+@test
+fn spare_by_position() {
+    let a = BlockPos { x: -12, y: 74, z: 13 }
+    let b = BlockPos { x: -12, y: 75, z: 13 }
+    let c = BlockPos { x: -12, y: 74, z: 14 }
+    let d = BlockPos { x: -11, y: 74, z: 13 }
+    let original: List<BlockPos> = [c, b, a]
+    assert(remaining(original, [a, a, d]) == [c, b])
+    assert(remaining(original, [c, b, a]).is_empty())
+    assert(remaining(original, [d]) == original)
+    assert(remaining(original, []) == original)
+    assert(original == [c, b, a])
+}
+
+/// The small fields of an explosion as earlier handlers left them.
+/// Read the block and entity lists separately with `Event.get`.
+pub struct Blast {
+    pub world: World
+    pub center: Vec3
+    pub power: f32
+    /// The world guard cause, when supplied by the host.
+    pub cause: i32?
+    /// The source entity type. An empty string means there was no source.
+    pub source: String?
+    /// Who set off the blast, when known. This can differ from the source.
+    pub actor: Uuid?
+}
+
+impl Blast {
+    pub fn read(e: Event) -> Blast ! AbiError {
+        if e.id != EVENT_EXPLOSION { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+        let raw = e.get<u64>("world") else fail malformed
+        if u32.wrap(raw >> 56) != HANDLE_WORLD { fail malformed }
+        let Tag.List(coords) = e.fields.find("center") else fail malformed
+        if coords.len() != 3 { fail malformed }
+        let Tag.Double(x) = coords[0] else fail malformed
+        let Tag.Double(y) = coords[1] else fail malformed
+        let Tag.Double(z) = coords[2] else fail malformed
+        let center = Vec3 { x, y, z }
+        let power = e.get<f32>("power") else fail malformed
+        if not finite(center) or not power.is_finite() { fail malformed }
+
+        var cause: i32? = none
+        if let tag = e.fields.find("cause") {
+            let Tag.Int(kind) = tag else fail malformed
+            cause = some(kind)
+        }
+        let ok(source) = str_field(e.fields, ["source"]) else fail malformed
+        var actor: Uuid? = none
+        if let tag = e.fields.find("actor") {
+            let Tag.Compound(who) = tag else fail malformed
+            let ok(uuid) = required<Uuid>(who, ["uuid"]) else fail malformed
+            actor = some(uuid)
+        }
+        return Blast { world: World { raw }, center, power, cause, source, actor }
+    }
+}
+
+fn sample_blast() -> Event {
+    var e = Event { id: EVENT_EXPLOSION, fields: LinkedMap<String, Tag>() }
+    e.fields.insert("world", Tag.Long((i64(HANDLE_WORLD) << 56) | (1i64 << 32) | 7))
+    e.fields.insert("center", Tag.List([Tag.Double(-1.5), Tag.Double(64.0), Tag.Double(0.25)]))
+    e.fields.insert("power", Tag.Float(2.5f32))
+    return e
+}
+
+@test
+fn blast_attribution() {
+    var e = sample_blast()
+    let old = Blast.read(e)!
+    assert(old.world.raw == 0x0300000100000007u64)
+    assert(old.center.x == -1.5 and old.center.y == 64.0 and old.center.z == 0.25)
+    assert(old.power == 2.5f32 and old.cause == none and old.source == none and old.actor == none)
+
+    e.fields.insert("cause", Tag.Int(8))
+    e.fields.insert("source", Tag.String(String()))
+    let placed = Blast.read(e)!
+    assert(placed.cause == some(8) and placed.source!.is_empty() and placed.actor == none)
+
+    var who = LinkedMap<String, Tag>()
+    who.insert("uuid", Tag.IntArray([0, 0, 0, 0]))
+    e.fields.insert("actor", Tag.Compound(who.copy()))
+    let zero = Blast.read(e)!
+    assert(zero.actor!.most == 0 and zero.actor!.least == 0)
+
+    who.insert("uuid", Tag.IntArray([-1, 2, 3, -4]))
+    e.fields.insert("actor", Tag.Compound(who))
+    e.fields.insert("source", Tag.String(String("minecraft:tnt")))
+    e.fields.insert("cause", Tag.Int(4))
+    let tnt = Blast.read(e)!
+    assert(tnt.source! == "minecraft:tnt" and tnt.cause == some(4))
+    assert(tnt.actor!.most == 0xFFFFFFFF00000002u64 and tnt.actor!.least == 0x00000003FFFFFFFCu64)
+}
+
+@test
+fn malformed_blast() {
+    var wrong = sample_blast()
+    wrong.id = 0
+    let err(problem) = Blast.read(wrong) else panic("accepted a different event")
+    assert(problem.code == STATUS_BAD_ARGUMENT)
+
+    var missing = sample_blast()
+    _ = missing.fields.remove("power")
+    let err(absent) = Blast.read(missing) else panic("accepted a missing power")
+    assert(absent.code == STATUS_BAD_LAYOUT)
+
+    var who = LinkedMap<String, Tag>()
+    who.insert("uuid", Tag.IntArray([1, 2, 3]))
+    let invalid: List<(str, Tag)> = [
+        ("world", Tag.Long(0)),
+        ("center", Tag.List([Tag.Double(1.0)])),
+        ("center", Tag.List([Tag.Double(0.0), Tag.Double(f64.INFINITY), Tag.Double(0.0)])),
+        ("power", Tag.Double(2.0)),
+        ("power", Tag.Float(f32.from_bits(0x7fc0_0000))),
+        ("cause", Tag.Byte(4)),
+        ("source", Tag.Int(1)),
+        ("actor", Tag.IntArray([1, 2, 3, 4])),
+        ("actor", Tag.Compound(LinkedMap<String, Tag>())),
+        ("actor", Tag.Compound(who)),
+    ]
+    for (name, value) in invalid {
+        var e = sample_blast()
+        e.fields.insert(String(name), value.copy())
+        let err(failure) = Blast.read(e) else panic("accepted a malformed {name}")
+        assert(failure.code == STATUS_BAD_LAYOUT)
+    }
+}

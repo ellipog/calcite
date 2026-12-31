@@ -49,6 +49,7 @@ import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import server.card.{ChatCard, Tone}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
@@ -86,6 +87,7 @@ import storage.saved.{SavedFiles}
 import storage.world.{read_compressed, write_compressed}
 import test.support.loopback
 import test.support.loopback.{Peer}
+import test.support.server_console.{free_port}
 import world.border.{BorderSettings, saved_id as border_id}
 import world.pos.{BlockPos, ChunkPos}
 
@@ -1162,6 +1164,11 @@ fn system(content: own Component) -> List<u8> {
     return fields(ClientboundSystemChat { content: content, overlay: false })
 }
 
+// `system`, as one of Calcite's own commands says it.
+fn carded(said: own Component) -> List<u8> {
+    return system(ChatCard.saying(Tone.Info, said).shown(Language.empty()))
+}
+
 fn expect_bytes(rig: mut Rig, client: usize, name: String, want: List<u8>) {
     let got = rig.next(client)
     check(got.name, name)
@@ -1408,9 +1415,9 @@ fn game_modes(ctx: PlayCtx) {
     fast.flying = true
     fast.flying_speed = 0.5f32
     expect_bytes(mut rig, steve, "player_abilities", fields(ClientboundPlayerAbilities { abilities: fast }))
-    expect_bytes(mut rig, steve, "system_chat", system(Component.literal("Set own flying speed to 10.0 times vanilla's")))
+    expect_bytes(mut rig, steve, "system_chat", carded(Component.literal("Set own flying speed to 10.0 times vanilla's")))
     rig.send(steve, command("flyspeed"))
-    expect_bytes(mut rig, steve, "system_chat", system(Component.literal("Your flying speed is 10.0 times vanilla's")))
+    expect_bytes(mut rig, steve, "system_chat", carded(Component.literal("Your flying speed is 10.0 times vanilla's")))
     rig.send(steve, command("flyspeed 1001"))
     check(rig.next(steve).name, "system_chat")
     check(rig.next(steve).name, "system_chat")
@@ -2184,7 +2191,7 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     adopt_players(mut rig, handed)
     assert(rig.server.unjoined_for_test() == 0, "a player a restart carried over counts again")
     let adopted = rig.now
-    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
+    check(chat_sent(mut rig, steve), ChatCard.saying(Tone.Warn, Component.literal(warning.copy())).shown(Language.empty()).to_json())
     check(chat_sent(mut rig, alex), "")
     // Their 30 seconds of silence start as they're adopted (CAL-2741), not as they're read again,
     // which is after 100 ticks at most.
@@ -2361,10 +2368,47 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     rig.tick(50)
     for client in [steve, alex] {
         let delivered = chat_sent(mut rig, client)
+        assert(delivered.contains("plugin-broadcast-rewritten") == (client == steve), "wrong audience after rewrite: {delivered}")
+        assert(delivered.contains("plugin-broadcast-quiet") == (client == alex), "wrong exclusions: {delivered}")
+        assert(delivered.contains("plugin-broadcast-after"), "cancellation changed the next message: {delivered}")
+        assert(delivered.contains("plugin-broadcast-restored"), "a later filter could not undo a cancellation")
+        assert(delivered.contains("plugin-broadcast-kept"), "a failed filter lost the earlier rewrite")
+        assert(delivered.contains("plugin-broadcast-large") == (client == steve), "large message missed its permission check or its audience")
+        for word in ["plugin-broadcast-original", "plugin-broadcast-stopped", "plugin-broadcast-both", "plugin-broadcast-failed", "discarded-rewrite", "recursive-announce", "recursive-service"] {
+            assert(not delivered.contains(word), "unexpected broadcast {word}")
+        }
         assert(delivered.contains("plugin-broadcast-all"), "broadcast missing for client {client}: {delivered}")
         assert(delivered.contains("plugin-broadcast-filtered") == (client == steve), "wrong recipients for filtered broadcast: {delivered}")
     }
     let broadcast_log = rig.logs()
+    assert(broadcast_log.contains("System chat: plugin-broadcast-rewritten"), broadcast_log)
+    assert(broadcast_log.contains("System chat: plugin-broadcast-large") and broadcast_log.contains("The announcement from policy does not fit in plugin_broadcast"), broadcast_log)
+    assert(broadcast_log.contains("System chat: plugin-broadcast-kept") and broadcast_log.contains("System chat: plugin-broadcast-restored"), broadcast_log)
+    var observed = List<String>()
+    var changes = List<String>()
+    var failed = 0
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n {
+                if id == "policy" and text.starts_with("observed-") { observed.push(text.copy()) }
+            }
+            if let PluginNotice.BroadcastFiltered(id, keys) = n { changes.push("{id} {keys}") }
+            if let PluginNotice.Faulted(f) = n {
+                assert(f.plugin == "events_only" and f.message == "returned -1 (bad_argument)", "{f.plugin} faulted: {f.message}")
+                failed += 1
+            }
+        }
+    }
+    assert(failed == 1, "the filter must fail after editing the announcement")
+    assert(observed == ["observed-rewrite", "observed-quiet", "observed-both", "observed-kept"], "broadcast observations: {observed}")
+    assert(changes == [
+        "policy message", "policy excluded_recipients, console", "policy cancelled=true",
+        "policy excluded_recipients", "events_only excluded_recipients", "policy cancelled=true",
+        "events_only cancelled=false", "policy message",
+    ], "only committed changes and no message text: {changes}")
+    for word in ["plugin-broadcast-original", "plugin-broadcast-stopped", "plugin-broadcast-quiet", "plugin-broadcast-failed", "discarded-rewrite", "recursive-announce", "recursive-service"] {
+        assert(not broadcast_log.contains(word), broadcast_log)
+    }
     assert(broadcast_log.contains("System chat: plugin-broadcast-all") and broadcast_log.contains("System chat: plugin-broadcast-filtered"), "broadcast missing from console: {broadcast_log}")
     rig.send(steve, command("say hook-player-original"))
     rig.send(steve, command("say hook-player-cancel"))
@@ -3020,12 +3064,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     } else {
         none
     }
-    let probe = Net.new()!
-    let port = match probe.listen("127.0.0.1", 0) {
-        ok(p) => p,
-        err(e) => panic("could not reserve a loopback port for CLI replay: {e}"),
-    }
-    probe.free()
+    let port = free_port()
     let net = Net.new()!
     let wasm_only = if wasm { "wasm-plugins=io_lockstep\n" } else { "" }
     write_text("{dir}/eula.txt", "eula=true\n")!

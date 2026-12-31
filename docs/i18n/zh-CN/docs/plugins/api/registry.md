@@ -122,3 +122,59 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | 文件的字节内容。 |
 
 成功时返回 0。
+
+## loot_table_add
+
+在加载时向战利品表添加随机池。它们在表自身的随机池之后抽取，顺序为插件的加载顺序，并在每次加载数据包时重新添加。抽取时不会运行插件代码。服务器会在日志中记录无法使用的添加项，并在略过它后加载该表。默认情况下，更改需要重启服务器。设置 `plugin-reload-registry-policy=reconfigure` 后，重载会替换此插件的整个列表，战利品表在下一次 `/reload` 时更新。每个插件最多 256 项，总共最多 1024 项。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `table` | `str` | 战利品表的 ID，例如 `minecraft:chests/simple_dungeon` 或 `minecraft:blocks/stone`，最多 256 字节。 |
+| `definition` | `str` | 最多 8192 字节的数据包 JSON：只包含 `pools` 的对象，其值为非空的随机池列表。 |
+| `flags` | `u32` | `LootAdd` 标志。0 表示不改动由世界的数据包提供的表，`data_packs` 表示也向这些表添加。 |
+
+成功时返回 0。
+
+## advancement_list
+
+列出服务器在应用所有数据包后加载的进度。请在一次调用中读完所有页，因为重新加载可能改变列表。`after` 格式无效时返回 `bad_argument`，它已不再加载时返回 `not_found`，在无法访问服务器数据的调用中返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `after` | `str` | 首次传入空字符串。读取下一页时，传入上次返回的最后一个 ID，从该 ID 之后开始读取。 |
+
+结果： `str`. 按服务器顺序排列的完整 ID，每行一个，最多 1,024 个且不超过 1 MiB。到达列表末尾时为空。
+
+## advancement_info
+
+读取应用所有数据包后加载的一项进度。从不读取文件。ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`，超过 1 MiB 时返回 `budget_exceeded`，在无法访问服务器数据的调用中返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个未命名的 NBT 复合标签。`id`、`parent` 和 `root` 是字符串，`children` 和 `criteria` 是字符串列表，`requirements` 是由这类列表组成的列表，每个列表满足一项条件即可。`name` 是聊天栏显示的文本组件。`display` 是一个复合标签，包含 `title`、`description`、`icon`、`frame`（`task`、`goal` 或 `challenge`）、`background`，以及字节标志 `show_toast`、`announce_to_chat` 和 `hidden`。根进度或父进度未加载时没有 `parent`，有祖先未加载时没有 `root`，进度从不显示时没有 `display`，没有背景时没有 `background`。后续版本可能增加字段。

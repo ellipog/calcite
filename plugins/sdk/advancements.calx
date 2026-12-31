@@ -1,0 +1,247 @@
+/// Advancements as the server has them loaded, after every data pack, and a player's progress in
+/// them. Reads work in region, server and live calls. Requires API 1.171.
+module advancements
+
+import calcite.{AbiError, LiveCtx, Player, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import kit.{field, nbt_str, one_tag, required, str_field, str_required}
+import pack_entries.{tag_component}
+import player_history.{HistoryCtx}
+import std.nbt.{Tag, parse_snbt}
+
+/// How the game shows an advancement.
+pub struct AdvancementDisplay {
+    /// Text components with their styling.
+    pub title: Tag
+    pub description: Tag
+    /// An item compound with its `id`. The `count` is 1 and the `components` are none if left out.
+    pub icon: Tag
+    /// `task`, `goal` or `challenge`. A later server can add others.
+    pub frame: String
+    /// The texture behind a root's tab.
+    pub background: String?
+    pub show_toast: bool
+    pub announce_to_chat: bool
+    pub hidden: bool
+}
+
+/// One loaded advancement. This is a copy, so read it again after the data packs reload.
+pub struct Advancement {
+    pub id: String
+    /// Its name as chat shows it, or its ID if it's never shown.
+    pub name: Tag
+    /// None for a root or a parent that isn't loaded.
+    pub parent: String?
+    /// The top of its tree, which for a root is itself. None if an ancestor isn't loaded.
+    pub root: String?
+    /// Its direct children in the server's order.
+    pub children: List<String>
+    pub criteria: List<String>
+    /// Groups of criteria. It's done once the player has one criterion of each.
+    pub requirements: List<List<String>>
+    /// None for an advancement that's never shown, such as a recipe's.
+    pub display: AdvancementDisplay?
+}
+
+pub struct CriterionProgress {
+    pub name: String
+    /// When the player got it, in milliseconds since 1970 UTC. None if they don't have it.
+    pub obtained: i64?
+}
+
+/// A player's progress in one advancement at the time it was read. Later changes don't show here.
+pub struct AdvancementProgress {
+    pub player: Player
+    pub id: String
+    pub done: bool
+    pub criteria: List<CriterionProgress>
+}
+
+fn part(m: LinkedMap<String, Tag>, key: str) -> Tag ! String {
+    let tag = m.find(String(key)) else fail "{key} is missing"
+    return tag.copy()
+}
+
+fn text(m: LinkedMap<String, Tag>, key: str) -> Tag ! String {
+    let ok(component) = tag_component(try part(m, key)) else fail "{key} isn't a text component"
+    return component
+}
+
+fn strings(tag: Tag) -> List<String> ! String {
+    let Tag.List(items) = tag else fail String("expected a list of names")
+    var out = List<String>()
+    for item in items { out.push(try nbt_str(item)) }
+    return out
+}
+
+impl AdvancementDisplay {
+    fn from_nbt(tag: Tag) -> AdvancementDisplay ! String {
+        let Tag.Compound(m) = tag else fail String("expected a display compound")
+        return AdvancementDisplay {
+            title: try text(m, "title"),
+            description: try text(m, "description"),
+            icon: try part(m, "icon"),
+            frame: try str_required(m, ["frame"]),
+            background: try str_field(m, ["background"]),
+            show_toast: try required(m, ["show_toast"]),
+            announce_to_chat: try required(m, ["announce_to_chat"]),
+            hidden: try required(m, ["hidden"]),
+        }
+    }
+}
+
+impl Advancement {
+    /// The ID of every loaded advancement in the server's order.
+    pub fn ids<C: HistoryCtx>(ctx: C) -> List<String> ! AbiError {
+        let here = ctx.history_ctx()
+        var out = List<String>()
+        var after = String()
+        loop {
+            let page = try here.advancement_list(after)
+            if page.is_empty() { return out }
+            for id in page.lines() { out.push(id.copy()) }
+            after = out[out.len() - 1].copy()
+        }
+    }
+
+    /// The namespace defaults to `minecraft`. An unknown advancement gives `not_found`.
+    pub fn read<C: HistoryCtx>(ctx: C, id: String) -> Advancement ! AbiError {
+        let data = try one_tag(try ctx.history_ctx().advancement_info(id))
+        return match Advancement.from_nbt(data) {
+            ok(found) => found,
+            err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+        }
+    }
+
+    /// Reads the reply to `advancement_info`.
+    pub fn from_nbt(tag: Tag) -> Advancement ! String {
+        let Tag.Compound(m) = tag else fail String("expected an advancement compound")
+        let Tag.List(groups) = try part(m, "requirements") else fail String("expected a list of requirements")
+        var requirements = List<List<String>>()
+        for group in groups { requirements.push(try strings(group)) }
+        var display: AdvancementDisplay? = none
+        if let shown = m.find("display") { display = some(try AdvancementDisplay.from_nbt(shown)) }
+        return Advancement {
+            id: try str_required(m, ["id"]),
+            name: try text(m, "name"),
+            parent: try str_field(m, ["parent"]),
+            root: try str_field(m, ["root"]),
+            children: try strings(try part(m, "children")),
+            criteria: try strings(try part(m, "criteria")),
+            requirements: requirements,
+            display: display,
+        }
+    }
+}
+
+impl AdvancementProgress {
+    /// Reads the player's progress as it is now. An unknown advancement gives `not_found`.
+    pub fn read<C: HistoryCtx>(ctx: C, player: Player, id: String) -> AdvancementProgress ! AbiError {
+        let data = try one_tag(try ctx.history_ctx().player_advancement(player, id))
+        return match AdvancementProgress.from_nbt(player, data) {
+            ok(found) => found,
+            err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+        }
+    }
+
+    /// Reads the reply to `player_advancement` about `player`.
+    pub fn from_nbt(player: Player, tag: Tag) -> AdvancementProgress ! String {
+        let Tag.Compound(m) = tag else fail String("expected a progress compound")
+        let Tag.List(rows) = try part(m, "criteria") else fail String("expected a list of criteria")
+        var criteria = List<CriterionProgress>()
+        for row in rows {
+            let Tag.Compound(c) = row else fail String("expected a criterion compound")
+            criteria.push(CriterionProgress { name: try str_required(c, ["name"]), obtained: try field(c, ["obtained"]) })
+        }
+        return AdvancementProgress { player: player, id: try str_required(m, ["id"]), done: try required(m, ["done"]), criteria: criteria }
+    }
+
+    fn having(self, has: bool) -> List<String> {
+        var out = List<String>()
+        for c in self.criteria {
+            if (c.obtained != none) == has { out.push(c.name.copy()) }
+        }
+        return out
+    }
+
+    /// The criteria the player has.
+    pub fn awarded(self) -> List<String> { return self.having(true) }
+
+    /// The criteria the player doesn't have. Some may not be needed, see `Advancement.requirements`.
+    pub fn remaining(self) -> List<String> { return self.having(false) }
+
+    /// When the player got `criterion`, in milliseconds since 1970 UTC. None if they don't have it
+    /// or the advancement has no such criterion.
+    pub fn obtained(self, criterion: String) -> i64? {
+        for c in self.criteria {
+            if c.name == criterion { return c.obtained }
+        }
+        return none
+    }
+
+    /// Gives the player one criterion in a live instance, with any reward. False if they had it.
+    /// An unknown criterion gives `not_found`.
+    pub fn award(self, ctx: LiveCtx, criterion: String) -> bool ! AbiError {
+        return try ctx.live_player_grant(self.player, self.id, try one(criterion))
+    }
+
+    /// Takes one criterion back in a live instance. False if they didn't have it. Rewards stay.
+    /// An unknown criterion gives `not_found`.
+    pub fn revoke(self, ctx: LiveCtx, criterion: String) -> bool ! AbiError {
+        return try ctx.live_player_revoke(self.player, self.id, try one(criterion))
+    }
+}
+
+// The calls take an empty name for every criterion, which one left empty by mistake shouldn't mean.
+fn one(criterion: String) -> String ! AbiError {
+    if criterion.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return criterion.copy()
+}
+
+@test
+fn a_shown_advancement_reads_back() {
+    let shown = #"{title:{text:"Both",bold:1b},description:"Two",icon:{id:"minecraft:stick",count:1},frame:"goal",show_toast:1b,announce_to_chat:0b,hidden:1b}"#
+    let places = #"id:"demo:both",parent:"demo:root",root:"demo:root",children:["demo:leaf"]"#
+    let needs = #"criteria:["left","right","spare"],requirements:[["left"],["right","spare"]]"#
+    let a = Advancement.from_nbt(parse_snbt("\{{places},{needs},name:\"[Both]\",display:{shown}\}")!)!
+    assert(a.id == "demo:both" and a.parent == some(String("demo:root")) and a.root == a.parent and a.children == [String("demo:leaf")])
+    assert(a.criteria == [String("left"), String("right"), String("spare")])
+    assert(a.requirements == [[String("left")], [String("right"), String("spare")]])
+    let d = a.display!
+    assert(d.title == parse_snbt(#"{text:"Both",bold:1b}"#)! and d.description == Tag.String("Two"))
+    assert(d.icon == parse_snbt(#"{id:"minecraft:stick",count:1}"#)! and d.frame == "goal" and d.background == none)
+    assert(d.show_toast and not d.announce_to_chat and d.hidden)
+}
+
+@test
+fn a_missing_parent_root_or_display_is_none() {
+    let a = Advancement.from_nbt(parse_snbt(#"{id:"demo:lost",name:"demo:lost",children:[],criteria:["go"],requirements:[["go"]],later:1}"#)!)!
+    assert(a.parent == none and a.root == none and a.display == none and a.children.is_empty())
+    assert(a.name == Tag.String("demo:lost"))
+}
+
+@test
+fn progress_keeps_each_time_and_the_order() {
+    let player = Player { raw: 7 }
+    let p = AdvancementProgress.from_nbt(player, parse_snbt(#"{id:"demo:both",done:0b,criteria:[{name:"right"},{name:"left",obtained:1700000000123L},{name:"old",obtained:0L}]}"#)!)!
+    assert(p.player.raw == 7 and p.id == "demo:both" and not p.done)
+    assert(p.awarded() == [String("left"), String("old")] and p.remaining() == [String("right")])
+    // The first moment of 1970 is still a time.
+    assert(p.obtained("left") == some(1700000000123) and p.obtained("old") == some(0))
+    assert(p.obtained("right") == none and p.obtained("absent") == none)
+}
+
+@test
+fn replies_with_a_missing_or_wrong_field_are_refused() {
+    for bad in [
+        #"[]"#, #"{}"#, #"{id:1,name:"a",children:[],criteria:[],requirements:[]}"#, #"{id:"a:b",children:[],criteria:[],requirements:[]}"#,
+        #"{id:"a:b",name:{},children:[],criteria:[],requirements:[]}"#, #"{id:"a:b",name:"a",children:[1],criteria:[],requirements:[]}"#,
+        #"{id:"a:b",name:"a",children:[],criteria:[],requirements:["go"]}"#, #"{id:"a:b",name:"a",children:[],criteria:[],requirements:[],display:{}}"#,
+    ] {
+        if let ok(_) = Advancement.from_nbt(parse_snbt(String(bad))!) { panic("accepted {bad}") }
+    }
+    for bad in [#"{id:"a:b",criteria:[]}"#, #"{id:"a:b",done:1b}"#, #"{id:"a:b",done:1b,criteria:["go"]}"#, #"{id:"a:b",done:1b,criteria:[{name:"go",obtained:"now"}]}"#, #"{id:"a:b",done:1b,criteria:[{obtained:1L}]}"#] {
+        if let ok(_) = AdvancementProgress.from_nbt(Player { raw: 1 }, parse_snbt(String(bad))!) { panic("accepted {bad}") }
+    }
+    let err(e) = one("") else panic("accepted an empty criterion")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}

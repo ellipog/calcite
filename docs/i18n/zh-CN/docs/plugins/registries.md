@@ -34,7 +34,7 @@ pub struct LampItem {
 | 属性 | 注册的内容 |
 | --- | --- |
 | `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
-| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（字面量组成的 `List<String>`）、`reloadable` 和 `retired`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
+| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（字面量组成的 `List<String>`）、`storage`、`reloadable` 和 `retired`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
 | `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable` 和 `ignore_rider_moves`（`bool`），`pick_item`（`String`），`held`（含 3 个数字的列表的 SNBT 文本，`String`），`mob`（复合标签的 SNBT 文本，`String`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 | `@fluid(id)` | 流体的定义键取自结构体字段的默认值：`block`、`bucket`（`String`），`tick_rate`、`spread`、`slope_distance`（`i32`），`source_conversion`（`bool`），`turns_lava`（`List<String>`），`physics`（`String`：`none`、`water` 或 `lava`），`fall_distance`（`f32`）以及 `translation_key`（`String`，客户端用来翻译其名称的键，默认为其方块的键）。`REGISTRY_FLUID` 定义也接受这些键。 |
 
@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## 调用 {#calls}
 
-这些调用都只能在插件加载期间、在全局实例中使用。`recipe_register` 有[单独的一节](#recipes)。
+这些调用都只能在插件加载期间、在全局实例中使用。`recipe_register` 和 `loot_table_add` 各有单独的一节：[配方](#recipes)和[战利品表](#loot-tables)。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
@@ -99,6 +99,24 @@ import calcite.registry_sets.{RegistrySet}
 fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
     let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
     return try logs.contains(ctx, block)
+}
+```
+
+在原生插件的 live 实例中，`set.snapshot(ctx)` 按数据包顺序展开标签，或按添加顺序检查显式列表。得到的 `RegistrySnapshot` 只保留每个名称第一次出现的位置。空标签可以正常读取，缺少标签时返回 `not_found`，战利品表和维度则返回 `unsupported`。标签快照会跳过已停用的物品，并保留其余条目的顺序。对于显式列表，`set.explicit_snapshot(ctx)` 可在任何作用域中使用，也支持 WebAssembly。
+
+用 `len()` 获取数量，遍历 `names()`，或用 `contains_name` 检查已保存的名称。用 `contains(ctx, entry)` 检查当前句柄，用 `entries(ctx)` 重新解析所有名称。只要有一个名称解析失败，就不会返回部分列表。执行 `/reload` 后，保存在 live 实例中的快照仍保留原来的名称。要查看变化，请重新对原集合取快照。`/plugin reload` 会替换 live 实例并丢弃其中的快照。
+
+`intersection` 和 `difference` 保留左侧的顺序。`union` 按新名称在右侧出现的顺序追加它们。混用不同注册表会返回 `bad_argument`，即使快照为空也是如此。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
 }
 ```
 
@@ -139,6 +157,10 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 使用旧版 API 或省略 `notification` 的定义只保留名称。读取设置返回 `unsupported`，发送事件返回 `not_found`。
 
+## 效果和药水 {#effects-and-potions}
+
+可在任意作用域使用 `calcite.status_effects`。`EffectType.read(ctx, speed, 1)` (`effect_info`) 返回速度 II 的颜色和类别。`modifiers` 列表给出移动速度的变化量。`potion_effects(ctx, potion, 0.5f32)` 返回持续时间减半的 `List<ItemEffect>`，时长向下取整，最短为 1 刻。用 `effect(ctx, dose)` 可以读取对应强度下的效果定义。这些调用使用注册表句柄，不会施加效果，也不包括瓶中的自定义效果。
+
 ## 标签文件 {#tag-files}
 
 使用 `calcite.tag_files` 在数据包中编写标签。将 `tools_file` 返回的 JSON 保存到它返回的路径 `data/garden/tags/item/tools.json`。填写 `TagEntry.id` 时省略开头的 `#`。要引用同一注册表中的其他标签，请设置 `tag: true`。要在引用的目标不存在时跳过该项，请设置 `required: false`。
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` 和 `TagFile.json` 会保留单个文件中的顺序和重复引用。省略命名空间时使用 `minecraft`。服务器会依次合并数据包，展开嵌套标签，并且只保留每个条目第一次出现的位置。设置 `replace: true` 可丢弃先前数据包提供的条目。使用 `live_tag` 可读取当前成员。
 
+## 对话框列表 {#dialog-lists}
+
+用 `calcite.dialog_lists` 编写数据包菜单。将返回的 JSON 保存在 `data/garden/dialog/guide.json`，并在 `data/garden/tags/dialog/trails.json` 中定义标签。若要让插件接收玩家的回答，请参阅[虚拟对话框](virtual-objects.md#dialogs)。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` 接受整个列表的标签 ID，无需加 `#`。`Dialogs.Entries` 保留具名对话框和内联对话框的顺序及重复项。`DialogList.read` 也接受空列表或单个目标。只有一个目标时，`json` 会直接写出该目标。名称和标签省略命名空间时使用 `minecraft`。
+
+`columns` 默认为 2，必须为正数。`button_width` 默认为 150，取值范围为 1 到 1024。把 `after_action` 设为 `none` 时，必须将 `pause` 设为 false。`DialogList.live` 按 ID 读取选中的数据包文件。服务器加载数据包时会解析 ID 和标签，并检查富文本、操作、正文元素和输入控件。
+
+`/reload` 会重新读取标签，仍沿用服务器启动时加载的对话框定义。修改对话框文件后，`DialogList.live` 可以读取新版本，但玩家在服务器重启之前收到的仍是旧版本。
+
+要用 [`dialog_show`](virtual-objects.md#pause-screen-dialogs) 显示列表，或从 Esc 界面打开它，请用 `to_bytes(parse_snbt("{json}")!)` 把 JSON 转换为 NBT。`to_bytes` 在 `calcite.kit` 中，`parse_snbt` 在 `std.nbt` 中。这两个调用最多接受 64 层嵌套，数据包文件可以更深。
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`，能听到它的固定距离。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |
-| `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
+| `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。`modifiers` 列出效果持续期间的改动，每项的 `attribute` 是原版属性，同一属性只能出现一次，`amount` 是每级的数值，`operation` 为 `add_value`（默认）、`add_multiplied_base` 或 `add_multiplied_total`。其他作用由插件自行实现。玩家和生物保存后仍保留该效果，`/effect` 可按 ID 给予。只有重映射包含它时，客户端才会得知。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
@@ -189,6 +243,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
 定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
+
+物品的定义也可以带有 `storage: 1b`。这样其他插件的实例就能通过 `live_item_storage_read` 和 `live_item_storage_move` 读取并改变它所含的内容。参见 [live 实例](live-instance.md#containers-and-stacks)。
 
 ### 会旋转的方块 {#blocks-that-turn}
 
@@ -251,6 +307,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 手持剑试试 `/enchant @s runes:edge 2`。`level_on` 读取生效的等级，`stored_in` 读取存储的等级，`book` 创建附魔书。`Levels.of` 为 `ItemEdit` 选择对应组件。`Levels.set` 以 0 移除魔咒，以 1 至 255 直接设置等级，忽略通常的上限和冲突。构建物品堆叠前调用 `Levels.put`。
+
+加载完成后，用 `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) 检查物品类型。此函数位于 `calcite.enchantments` 模块中。加上 `primary: true` 可检查物品是否属于首选。按等级选择附魔时，普通书（`minecraft:book`）会跳过这项检查。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) 检查双方的排斥关系，相同的附魔也算冲突。用 `levels.conflicts(ctx, id)` 检查生效或存储的等级。即使已发现冲突，遇到不存在的名称仍会报错。
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) 返回独立的 `List`，其中按选取顺序列出花费 20 级、种子为 42 时选中的每一对（完整附魔 ID、等级）。它使用物品堆叠的 `enchantable` 值和 `minecraft:in_enchanting_table`。传入 `tag: ""` 可从所有附魔中选择。标签不存在时会报错。如果没有符合条件的附魔，列表为空。对于普通书，选中的等级是可供存储的候选等级。合并前请另行检查现有等级。预览不会改变物品、物品栏、经验或玩家的种子。预览显示的是附魔台执行最后几步之前的结果。如果为普通书选中了多个附魔，附魔台会随机移除其中一个。如果还有附魔，就会抽取一条提示。
 
 原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。重启后请沿用原 ID。如果数据包中的 ID 与之重复，加载就会停止。重载时也不能移除魔咒。
 
@@ -504,6 +564,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 在 `ItemEdit` 中，`ArmorTrim.set` 和 `ArmorTrim.read` 支持按名称引用条目，也支持内联定义。`set_banner_layers` 和 `banner_layers` 同样支持这两种方式。内联纹饰描述使用 `Tag`。使用 `TrimMaterialRef.set` 设置锻造材料。`set_painting` 和 `set_pottery_pattern` 接受注册表键。调用 `build` 可检查引用。
 
+### 已放置的旗帜和饰纹陶罐 {#placed-banners-and-decorated-pots}
+
+可以读取所在区域内已加载的方块，也可以在服务器作用域中使用 `whole_world`。请先读取，再将同一方块的更改加入队列。`PlacedBanner.read` 从方块状态获取底色，保留名称的文本样式和图案层的顺序。`DecoratedPot.read` 无需打开陶罐即可获取快照。两者都可以通过 `decode(ctx, state, bytes)` 读取已保存的数据。
+
+`back`、`left`、`right` 和 `front` 以陶罐的朝向为准。每一面都可以有一个 `ItemEdit` 模板。未指定的面与明确指定砖的面有区别。使用 `pot_decorations(ctx, item)` 可以从物品读取相同的四个面。装饰会保留未激活的附魔。各面的模板和陶罐内的物品堆都会保留 1 到 99 之间的已存数量，即使当前堆叠上限更低。写入前，请用 `build(ctx)` 验证每个物品堆。
+
+`PotContents.Empty`、`PotContents.Item` 和 `PotContents.Loot` 分别表示空罐、已存放的物品堆和待生成战利品的战利品表及其种子。读取器会将 `LootTableSeed` 的数值向下取整，缺省时使用 0。没有 `LootTable` 时会忽略种子。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## 配方 {#recipes}
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
@@ -567,11 +647,84 @@ impl Part for Recipes {
 
 使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
 
+`calcite.recipes` 提供四个可选的配方工具。每个工具的 `.json()` 方法都返回 `Json`。在加载时调用 `.register(ctx)`，通过 `recipe_register` 注册配方。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` 使用 `Cooker` 指定设备（`Furnace`、`BlastFurnace`、`Smoker` 或 `Campfire`）。`ticks` 的范围是 1 到 32767，`experience` 的范围是 0 到 32767。营火配方的经验值必须为零。
+
+`CraftingRecipe` 可配合 `CraftingGrid.Shaped(rows, keys)`、`Shapeless(ingredients)` 或 `Transmute(input, material, count)` 使用。在有序和无序配方中，`GridIngredient` 可以匹配物品标签或检查组件。
+
+切石机使用 `StonecuttingRecipe`。`SmithingRecipe` 接受 `SmithingResult.Transform(RecipeResult)` 或 `SmithingResult.Trim(pattern)`。纹饰配方必须提供 `template`、`base` 和 `addition` 三组输入。烹饪、切石、锻造和转化配方的原料都要用非空的 Minecraft 原版物品名称列表，不能用标签。
+
+`RecipeResult` 包含 `item`、`count` 和可选的 `components`。组件用 `IngredientPart` 值指定。服务器仍会检查注册表条目、归属、堆叠上限、图案和配方大小。`Transmute` 的 `count` 是材料格的数量，范围是 1 到 8。它的产物数量必须为 1，且不能带组件；输入、材料和产物不能有相同的物品。`SmithingResult.Transform` 的产物数量也必须为 1。同一个列表中不能重复写同一个物品。
+
 数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
 
 设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
+
+## 战利品表 {#loot-tables}
+
+`loot_table_add(table, definition, flags)` 在插件加载时向战利品表添加随机池。该表可以来自原版、数据包或插件自身。需要 `registries` 和 API 1.157。
+
+`definition` 是只包含 `pools` 的 JSON 文本，写法与数据包的战利品表相同。这些随机池在表自身的随机池之后抽取，顺序为插件的加载顺序。服务器在启动时和每次 `/reload` 加载数据包时添加它们，因此抽取战利品时不会运行插件代码。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+`flags` 为 0 时，由世界的数据包提供的表保持该数据包中的原样。传入 `LOOT_ADD_DATA_PACKS` 则也向这些表添加。
+
+对于无法使用的添加项，服务器会将其略过，并在日志中记录原因和插件名称：表不存在、随机池无法读取，或引用了不存在的内容。如果某个插件的随机池会导致数据包无法加载（例如表包含自身），则略过该插件的所有添加项。
+
+默认情况下，插件重载时必须按相同顺序声明相同的添加项。设置 `plugin-reload-registry-policy=reconfigure` 后，新列表会替换旧列表，战利品表在下一次 `/reload` 时更新。
+
+有添加项的服务器不使用启动缓存，因此启动时间更长。如果一长串表中每个表都多次引用下一个表，加载可能会非常慢。会使表超过 512 层的随机池会被忽略。已停用插件的随机池在下一次 `/reload` 后消失。
+
+如果表不是有效 ID 或超过 256 字节、定义超过 8192 字节或包含非空 `pools` 列表以外的内容，或使用了其他标志，则返回 `bad_argument`。单个插件超过 256 项或所有插件合计超过 1024 项时返回 `budget_exceeded`，加载结束后调用返回 `wrong_phase`。
 
 ## 乐器和唱片机曲目 {#instruments-and-jukebox-songs}
 

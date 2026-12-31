@@ -361,14 +361,14 @@ Para que o servidor chama uma instância live, além das chamadas que todo plugi
 | `player_join` | 21 | Um jogador entrou e está no mundo, ou já estava lá quando a instância começou. Entrada: seu identificador como `u64` little-endian. |
 | `player_leave` | 22 | Um jogador está prestes a sair, antes de ser salvo: ainda pode ser lido e alterado. Entrada: seu identificador como `u64` little-endian. |
 | `payload` | 23 | O cliente de um jogador enviou um payload personalizado em um canal cujo namespace é o ID do plugin, registrado ou não. Entrada: o identificador do jogador como `u64` little-endian, o canal precedido do seu tamanho como `u32` little-endian e os dados do payload. |
-| `block_entity_data` | 24 | O servidor pôs NBT em uma das entidades de bloco do plugin: `/data`, `/setblock`, `/fill` e `/clone`, uma estrutura ou o item com que foi colocada; ou ela chegou ao mundo sem o `place` do seu bloco, que o `strict` de `/setblock`, `/fill`, `/clone` e `/place template` omite, com ou sem NBT. Vem depois do `place` do bloco, se houver, quando termina o passo que o fez. O que uma estrutura pôs ali tem `calcite:placed`, um byte 1, também em um chunk que é gerado, até que `live_block_entity_write` ponha outra coisa. O que `live_block_entity_write` põe não é avisado. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian, seguidos do que ela contém agora, como `live_block_entity_read` o dá. |
+| `block_entity_data` | 24 | O servidor pôs NBT em uma das entidades de bloco do plugin: `/data`, `/setblock`, `/fill` e `/clone`, uma estrutura ou o item com que foi colocada; ou ela chegou ao mundo sem o `place` do seu bloco, que o `strict` de `/setblock`, `/fill`, `/clone` e `/place template` omite, com ou sem NBT. Vem depois do `place` do bloco, se houver, quando termina o passo que o fez. O que uma estrutura pôs ali tem `calcite:placed`, um byte 1, também em um chunk que é gerado, até que `live_block_entity_write` ponha outra coisa. O que o próprio plugin põe com `live_block_entity_write` não é avisado; o que outro plugin põe é, desde a 1.173. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian, seguidos do que ela contém agora, como `live_block_entity_read` o dá. |
 | `container_read` | 25 | Um funil, carrinho com funil, liberador ou fabricador quer colocar uma pilha em um dos blocos do plugin cuja definição tem `container`, ou retirar uma, ou a instância de outro plugin acessa o bloco com `live_container` e semelhantes, o que exige `container_shared`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian e o lado pelo qual é acessado como `u32` little-endian. Não responda nada se agora não há contêiner; do contrário o byte 1 e, para cada slot que esse lado alcança, em ordem, seu número e o tamanho da sua pilha como `u32` little-endian e a pilha. Se ela não indica um lado, o lado é 6, que abrange todos os slots. |
 | `container_may` | 26 | Se uma pilha pode entrar em um slot que `container_read` deu, `canPlaceItem` e `canPlaceItemThroughFace`, ou ser retirada dele, `canTakeItem` e `canTakeItemThroughFace`. Entrada como em `container_read`, seguida do slot e de 1 para retirar ou 0 para colocar, como `u32` little-endian, e da pilha: a que é colocada, ou toda a do slot. Responda o byte 1 se pode, ou 0. A um plugin que responde `container_fits`, isto só é perguntado para uma pilha a retirar. |
 | `container_set` | 27 | Um slot que `container_read` deu tem agora outra pilha. Entrada como em `container_read`, seguida do slot como `u32` little-endian e da pilha. |
 | `chunk_watch` | 28 | O cliente de um jogador está prestes a receber um chunk com entidades de bloco do plugin: grave com `live_block_entity_write` o que mudou nelas desde então, e é isso que o cliente recebe. Entrada: o identificador do jogador como `u64` little-endian, e depois como em `chunk_load`. |
 | `block_fit` | 29 | `/setblock` ou `/fill` está prestes a colocar um bloco do plugin cuja definição tem o callback `shape`, ou uma estrutura acabou de fazê-lo, `updateFromNeighbourShapes`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian e o estado do bloco como `u32` little-endian. Responda com o estado que ele tem entre os blocos ao redor como `u32` little-endian, ou nada para deixá-lo como está. As propriedades que o comando nomeia mantêm seus valores. |
 | `projectile_hit` | 30 | Um projétil atingiu um bloco, qualquer bloco, quando um dos blocos do plugin tem o callback `projectile`. Vem quando termina o passo que o fez: um item arremessado já não existe a essa altura, e o que resultou dele já aconteceu, embora nada resulte se a definição do bloco o absorve com `absorbs`. Entrada: os identificadores do mundo, do projétil e do seu dono como `u64` little-endian, o último 0 se não é um jogador que está aqui, o X, Y e Z do bloco como `i32` little-endian, seu estado e o lado como `u32` little-endian, onde atingiu como três `f64` little-endian, o tipo do projétil precedido do seu tamanho como `u32` little-endian e, por fim, a pilha que é um item arremessado ou uma flecha, se houver. |
-| `block_entity_read` | 31 | O servidor está prestes a ler uma das entidades de bloco do plugin: `/data`, `/clone`, `/loot`, `/execute if`, um jogador que salva um bloco de estrutura, que seleciona o bloco com seus dados ou os copia com F3+I. Grave com `live_block_entity_write` o que mudou nela. Um bloco de estrutura que a redstone faz salvar encontra o que foi gravado por último. Entrada como em `block_fit`. Sem resposta. |
+| `block_entity_read` | 31 | O servidor está prestes a ler uma das entidades de bloco do plugin: `/data`, `/clone`, `/loot`, `/execute if`, um jogador que salva um bloco de estrutura, que seleciona o bloco com seus dados ou os copia com F3+I. Grave com `live_block_entity_write` o que mudou nela. Desde a 1.173, também antes do `live_block_entity_read` de outro plugin, que pode vir no meio de um tick. Um bloco de estrutura que a redstone faz salvar encontra o que foi gravado por último. Entrada como em `block_fit`. Sem resposta. |
 | `block_mined` | 32 | Um jogador quebrou um bloco, logo depois de `mineBlock` desgastar o que ele segura e antes de o bloco soltar algo. Entrada: os identificadores do jogador e do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado que o bloco tinha como `u32` little-endian, 1 como `u32` little-endian se `mineBlock` foi chamado ou 0 no criativo, e depois a pilha que ele tem agora na mão principal. Sem resposta. |
 | `entity_hit` | 33 | O ataque de um jogador, ou a estocada de uma lança, atingiu uma entidade viva, logo antes do `hurtEnemy` da arma: o dano está feito, a arma ainda não se desgastou. A mão é a da arma. Um suporte de armaduras não pode ser lido nem alterado durante a chamada. Entrada `EntityInteractCall`. Sem resposta. |
 | `entity_seen` | 40 | Um jogador começa a ver uma entidade para a qual `live_entity_spawn_data` pediu isto. Entrada `LiveEntityCall`, seguida do identificador do jogador como `u64` little-endian. Responda com o payload que ele recebe com ela, ou nada para quem não recebe mais do que os pacotes de qualquer entidade. |
@@ -381,6 +381,9 @@ Para que o servidor chama uma instância live, além das chamadas que todo plugi
 | `container_fits` | 60 | `container_may` para uma pilha a colocar, perguntado uma só vez para todos os slots: em quais dos que `container_read` dá a pilha pode entrar, segundo `canPlaceItem` e `canPlaceItemThroughFace`. Entrada como em `container_read`, seguida da pilha. Responda o byte 1 e depois os números desses slots como `u32` little-endian em qualquer ordem, nenhum se não entra em nenhum. Deixe de fora um slot sem espaço para ela agora, no qual nada entraria mesmo: um funil pergunta isto primeiro e só lê o contêiner se há um slot. Se o bloco não é um contêiner por esse lado, responda só o byte 1. A um plugin que não responde nada, ou 0, passa-se a perguntar `container_may` para cada slot, até sua instância recomeçar, então responda para todos os contêineres do plugin ou para nenhum. |
 | `storage_read` | 61 | A instância de outro plugin lê com `live_storage_read` o armazenamento de recursos de um bloco do plugin cuja definição tem `storage`. Entrada: o identificador do mundo como `u64` little-endian, X, Y e Z como `i32` little-endian, o estado do bloco como `u32` little-endian, o lado como `u32` little-endian (6 quando nenhum é indicado) e o tipo de recurso como `u32` little-endian (`StorageKind`). Não responda nada se o bloco não tiver armazenamento desse tipo nesse lado; se tiver, responda o byte 1 e depois cada visão precedida do seu tamanho como `u32` little-endian: o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian. Uma variante fica vazia quando não há recurso, e sempre para energia; nos outros casos é o ID em tempo de execução do recurso como `u32` little-endian seguido, se houver componentes, de um composto NBT binário sem nome. |
 | `storage_move` | 62 | A instância de outro plugin coloca ou retira um recurso com `live_storage_move` em um bloco do plugin cuja definição tem `storage`. Entrada como em `storage_read`, depois a quantidade máxima a mover como `i64` little-endian, 1 para retirar ou 0 para colocar como `u32` little-endian, 1 para apenas simular ou 0 para mover como `u32` little-endian, e a variante. Só o mesmo recurso com os mesmos componentes é movido. Responda a quantidade movida, ou que seria movida, como `i64` little-endian. Não altere nada ao simular. Verifique primeiro e escreva por último: quem chama recebe `service_failed` quando esta chamada falha, mesmo que o recurso já tenha sido movido. Compare os componentes como NBT, não byte a byte, porque as chaves podem vir em qualquer ordem. Sem componentes não há composto, e um composto vazio é inválido. Responda 0 quando nada é movido: não responder a um movimento real conta como falha. |
+| `storage_slot_move` | 63 | A instância de outro plugin coloca ou retira um recurso com `live_storage_slot_move` em um único slot ou tanque de um bloco do plugin cuja definição tem `storage`. Entrada como em `storage_move`, com o slot como `u32` little-endian antes da variante. Os slots são contados a partir de 0 na ordem em que o plugin lista suas visualizações em `storage_read` para o mesmo lado, então liste também os vazios: um slot precisa manter seu número. Responda só o byte 0, sem mover nada, quando o armazenamento não pode ser acessado por slot; caso contrário, responda o byte 1 e a quantidade movida, ou que seria movida, como `i64` little-endian: 0 para um slot que ele não tem. O resto é como em `storage_move`. |
+| `item_storage_read` | 64 | A instância de outro plugin lê com `live_item_storage_read` o que contém um item do plugin cuja definição tem `storage`. Entrada: o tipo como `u32` little-endian (`StorageKind`) e depois uma pilha de um, como nas chamadas live. Responda como em `storage_read`: nada quando o item não contém nada desse tipo; caso contrário, o byte 1 e suas visualizações. |
+| `item_storage_move` | 65 | A instância de outro plugin pergunta com `live_item_storage_move` em que se transforma um item do plugin cuja definição tem `storage` quando um recurso é colocado ou retirado. Entrada: o tipo como `u32` little-endian (`StorageKind`), a quantidade máxima como `i64` little-endian, 1 para retirar ou 0 para colocar como `u32` little-endian, a pilha de um precedida do seu tamanho como `u32` little-endian e a variante como em `storage_move`. Não responda nada quando o item não contém nada desse tipo; caso contrário, responda o byte 1, a quantidade movida como `i64` little-endian e a pilha como ela fica, de um ou vazia. Não altere mais nada: quem chama pode descartar a resposta, e então nada aconteceu. |
 
 ### LiveWatch
 
@@ -840,6 +843,7 @@ O que vale para um estado de bloco, como os bits de `BlockInfo.flags`. Teste os 
 | `random_ticks` | 1024 | Recebe ticks aleatórios, como as plantações. |
 | `collides` | 2048 | Algo pode esbarrar nele: a forma de colisão não está vazia. |
 | `falls` | 4096 | Cai quando nada o sustenta, como areia, uma bigorna, andaimes e espeleotemas pontiagudos pendurados. |
+| `held_by_block_entity` | 8192 | Só sua entidade de bloco impede que um pistão o mova, então `BlockInfo.push` é `blocked` embora o bloco em si se movesse, como o de um baú. O que move blocos com seus dados pode levá-lo; obsidiana ou um bloco que se diz `immoveable`, não. |
 
 ### PushReaction
 
@@ -993,7 +997,7 @@ Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias sã
 | `gliding` | 64 | Se uma entidade viva plana, com ou sem élitros. O servidor faz parar no tick seguinte um jogador que não pode planar. |
 | `closed` | 65 | Se nada pode montar nela a não ser por `live_entity_ride` com `force` ou por `/ride`. As entidades do próprio plugin são sempre assim. Não é salvo. |
 | `shaken` | 66 | Um barco ou um carrinho treme como um que foi golpeado, com este dano acumulado, que diminui 1 por tick: ele quebra quando o próximo golpe passa de 40. |
-| `sitting` | 67 | Se um lobo, um gato, um papagaio ou um náutilo está na pose sentada. |
+| `sitting` | 67 | Se um lobo, um gato, um papagaio ou um náutilo está na pose sentada. Desde a 1.175, também se uma raposa ou um panda está sentado. |
 | `float_ticks` | 68 | Por quantos ticks um jogador flutuou no ar, por si mesmo e no que conduz: o servidor expulsa quem flutua por mais de 80. Defina 0 a cada tick para quem é mantido no ar. |
 | `furnace_fuel` | 69 | O combustível de um carrinho com fornalha, em ticks. |
 | `step_height` | 70 | O valor base do atributo de altura do passo de uma entidade viva, em blocos. É salvo. |
@@ -1012,6 +1016,52 @@ Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias sã
 | `air_drag` | 83 | Somente leitura. Fração da velocidade vertical mantida no ar, incluindo o modificador atual da resistência do ar para seres vivos. |
 | `default_gravity` | 84 | Somente leitura. Gravidade em blocos por tick ao quadrado, mesmo quando está desativada. Inclui os modificadores atuais dos atributos e a gravidade menor de um carrinho na água. |
 | `gravity` | 85 | Somente leitura. O mesmo número, ou 0 enquanto a gravidade está desativada. Não inclui efeitos como queda lenta. |
+| `interested` | 86 | Se uma raposa ou um lobo inclina a cabeça. Uma raposa com IA e sem um alvo vivo para no tick seguinte. |
+| `crouching` | 87 | Se uma raposa está agachada. Com IA e sem um alvo vivo, ela para no tick seguinte. |
+| `sleeping` | 88 | Se uma raposa está dormindo. Com IA, ela acorda com água, tempestade ou um alvo. |
+| `pouncing` | 89 | Se uma raposa está dando o bote. Isso só muda a pose e não a faz saltar. |
+| `faceplanted` | 90 | Se uma raposa está com a cabeça presa na neve. Com IA, ela se solta depois de uns 2 segundos. |
+| `defending` | 91 | Se uma raposa defende alguém em quem confia. Isso acaba quando ela perde o alvo. |
+| `rolling` | 92 | Se um panda está rolando. Dura 32 ticks e depois acaba. |
+| `on_back` | 93 | Se um panda está deitado de costas. |
+| `sneezing` | 94 | Se um panda está prestes a espirrar. Escrever 0 interrompe isso e define `sneeze_ticks` como 0. |
+| `sneeze_ticks` | 95 | Há quantos ticks um panda está prestes a espirrar, de 0 a 20. Enquanto `sneezing` estiver ativo, ele espirra no tick depois do 20. |
+| `eating_ticks` | 96 | Há quantos ticks um panda está comendo, de 0 a 32767, ou 0 se não estiver. Se ele não estiver sentado ou não segurar nada, para no tick seguinte. |
+| `unhappy_ticks` | 97 | Por quantos ticks um panda ainda balança a cabeça, de 0 a 32767. |
+| `lying` | 98 | Se um gato está deitado. |
+| `head_up` | 99 | Se um gato está relaxado com a cabeça erguida, como logo antes de se deitar em uma cama. |
+| `rearing` | 100 | Se um cavalo, um burro, uma mula, um cavalo morto-vivo ou um urso-polar está em pé nas patas traseiras. Um cavalo fica assim até você escrever 0, alguém montar nele ou ele empinar sozinho. |
+| `dashing` | 101 | Se um camelo ou um náutilo está se impulsionando. Escrever 1 inicia a recarga do impulso, mas não empurra o animal. |
+| `dancing` | 102 | Se um allay ou um piglin está dançando. Escrever 0 o faz parar. Com 1, um piglin dança até você o parar. `live_mob_spot_set` com uma jukebox faz um allay começar. |
+| `playing_dead` | 103 | Se um axolote está se fingindo de morto. Com IA, escrever 1 dura 200 ticks, como depois de levar um golpe. |
+| `shivering` | 104 | Se um lavagante está tremendo e mais lento. Com IA, ele verifica de novo a cada tick onde está. |
+| `resting` | 105 | Se um morcego está pendurado descansando. Com IA, ele sai voando se não houver um bloco sólido acima dele. |
+| `sniffer_state` | 106 | O que um farejador faz: 0 nada, 1 fica contente, 2 fareja, 3 cheira, 4 procura, 5 escava, 6 se levanta. Dá para ouvir quando passa para 1, 2, 3 ou 6. Ao escavar, ele solta uma semente depois de 120 ticks. |
+| `golem_state` | 107 | O que um golem de cobre faz em um baú: 0 nada, 1 pega um item, 2 não encontra nenhum, 3 guarda um item, 4 não tem espaço para ele. |
+| `wet` | 108 | Somente leitura. Se um lobo está molhado, até terminar de se sacudir. |
+| `max_temper` | 109 | Somente leitura. O maior temperamento que um cavalo, camelo ou lhama do seu tipo pode ter. Quanto mais perto desse valor, mais fácil é domar o animal. |
+| `going_home` | 110 | Somente leitura. Se uma tartaruga está a caminho da praia onde nasceu. |
+| `laying_egg` | 111 | Somente leitura. Se uma tartaruga está cavando para botar seus ovos. |
+| `school_size` | 112 | Somente leitura. Quantos peixes há no cardume que este bacalhau, salmão ou peixe tropical lidera, contando com ele, ou 1. |
+| `max_school_size` | 113 | Somente leitura. Quantos peixes do seu tipo um cardume pode ter. |
+| `shearable` | 114 | Somente leitura. Se uma tesoura faria algo agora em uma ovelha, mooshroom, pantanoso, golem de neve, cubo de enxofre ou golem de cobre. |
+| `can_explode` | 115 | Somente leitura. Se um cubo de enxofre contém um bloco que explode e ainda não foi aceso. |
+| `aggressive` | 116 | Se um mob está agressivo, como enquanto ataca: um zumbi levanta os braços e um esqueleto mira. Com IA, o ataque dele muda isso de novo. |
+| `screaming` | 117 | Se um enderman está de boca aberta e grita em vez de fazer os sons de sempre. Com IA, isso muda quando ele encontra ou perde um alvo. |
+| `stared_at` | 118 | Se um enderman percebeu o olhar de um jogador. Com IA, isso acaba quando ele perde o alvo. |
+| `charging` | 119 | Se um vex está investindo, um ghast está prestes a atirar, ou um piglin ou um saqueador está carregando a besta. Ligar isso muda a aparência do mob e não inicia nenhum ataque. |
+| `spell` | 120 | O feitiço que um invocador ou um ilusionista mostra: 0 nenhum, 1 invocar vexes, 2 presas, 3 deixar uma ovelha vermelha, 4 desaparecer, 5 cegar. Nada é lançado. Com IA, o fim do próximo feitiço define 0. |
+| `celebrating` | 121 | Se uma bruxa, um illager ou um devastador está comemorando, como os invasores fazem quando uma vila cai. |
+| `laser` | 122 | Se o laser de um guardião está ligado. Escrever 1 o aponta para o alvo do guardião, ou resulta em `conflict` enquanto ele não tiver nenhum. |
+| `portals` | 123 | Se um wither pode atravessar portais. Ele só pode se você ligar isso, e não é salvo. |
+| `drinking_ticks` | 124 | Por quantos ticks uma bruxa ainda bebe a poção, de 0 a 32767, ou 0 enquanto não bebe. Escrever resulta em `conflict` enquanto a bruxa não bebe. |
+| `laser_ticks` | 125 | Há quantos ticks um guardião está atacando, a partir de -10, e -10 enquanto não ataca. O laser liga em 0 e acerta em 80, ou em 60 no caso de um guardião-mestre. Escrever resulta em `conflict` enquanto ele não ataca. |
+| `dance_ticks` | 126 | Por quantos ticks um piglin ainda dança. Escrever 0 o faz parar, e 2147483647 dura até você o parar. |
+| `ticks_outside_raid` | 127 | A contagem de um invasor para deixar a invasão, de 0 a 32767. A invasão a aumenta enquanto o invasor fica parado fora de uma vila, e o libera em 30. |
+| `gone_in_peaceful` | 128 | Somente leitura. Se a dificuldade pacífica remove um mob desse tipo. |
+| `moving` | 129 | Somente leitura. Se um guardião está nadando para algum lugar. |
+| `active` | 130 | Somente leitura. Se um rangente está ativo, como fica depois que um jogador próximo olha para ele. |
+| `drinking` | 131 | Somente leitura. Se uma bruxa está bebendo uma poção, inclusive no último tick, quando a contagem já chegou a zero. |
 
 ### LiveSlot
 
@@ -1164,6 +1214,7 @@ Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriore
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+| `require_owner` | 2 | Atribui o dano da TNT ativada ou de um projétil ao dono carregado no mesmo mundo. Se o dono não for encontrado, impede a explosão. |
 
 ### PauseHold
 
@@ -1173,6 +1224,91 @@ Os dois valores especiais de `ticks` em `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Retira o pedido deste plugin. |
 | `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
+
+### NetPayloadKind
+
+Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
+| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
+| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
+| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
+| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
+
+### SoundFlag
+
+Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, inclusive zero. |
+| `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
+| `range` | 4 | Usa `range`. Exige `inline`. |
+
+### StatisticEdit
+
+Alteração direta de uma estatística do jogador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Substitui a contagem por um valor não negativo. |
+| `increase` | 2 | Soma um valor positivo. |
+| `decrease` | 3 | Subtrai um valor positivo. |
+
+### LootAdd
+
+De que se compõe `flags` em `loot_table_add`. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `data_packs` | 1 | Adiciona os grupos também onde a tabela vem de um dos pacotes de dados do mundo. |
+
+### LiveMobLink
+
+Outra entidade à qual um mob está ligado ou que ele persegue, para `live_mob_link`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `tongue_target` | 0 | O alvo da língua de um sapo. |
+| `caravan_head` | 1 | A lhama que esta lhama segue. |
+| `caravan_tail` | 2 | Somente leitura. A lhama que segue esta lhama. |
+| `school_leader` | 3 | Somente leitura. O peixe que este bacalhau, salmão ou peixe tropical segue. |
+| `target` | 4 | Somente leitura. Quem um mob persegue. |
+| `wololo_target` | 5 | A ovelha que um invocador deixa vermelha com seu feitiço. |
+| `head_target` | 6 | Quem a cabeça do meio de um wither persegue. Com IA, o tick seguinte a devolve ao alvo do próprio wither. |
+| `left_head_target` | 7 | Quem a cabeça esquerda de um wither persegue. Com IA, a cabeça atira enquanto o alvo estiver à vista a até 30 blocos e, caso contrário, desiste dele. |
+| `right_head_target` | 8 | O mesmo para a cabeça direita de um wither. |
+
+### LiveMobSpot
+
+Um bloco que um mob tem em mente, para `live_mob_spot`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `jukebox` | 0 | A jukebox ao som da qual um allay dança. |
+| `flight` | 1 | O bloco para o qual um morcego voa. Muitas vezes ele escolhe outro sozinho. |
+| `treasure` | 2 | O tesouro ao qual um golfinho leva. Quando é alimentado e parte, ele procura um novo. |
+
+### LiveRaidCount
+
+O que `live_raid_set` muda em uma invasão.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `omen` | 0 | O nível de presságio, de 0 a 5. Acima de 1, ela tem uma onda bônus e, depois que essa onda vem, o nível continua acima de 1. |
+| `waves` | 1 | Quantas ondas ela tem antes da bônus, de 1 a 32767 e não menos do que as que já vieram. Uma onda depois da sétima tem poucos invasores ou nenhum, assim como a onda bônus depois dela. |
+
+### BlockCheck
+
+Como um estado de bloco ficaria em uma posição, nos bits de `block_check`. Teste só os bits de que precisa, pois versões futuras podem definir outros. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `survives` | 1 | Ele pode ficar ali, como uma tocha em cima de pedra. Haver outra coisa no lugar não conta. |
+| `suffocates` | 2 | Quem estiver com a cabeça dentro sufoca. Uma caixa de shulker precisa estar fechada. |
 
 ## Layouts {#layouts}
 
@@ -1994,3 +2130,197 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### BlockConditions
+
+Estado, bioma e clima de um bloco carregado. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Identificador da entrada no registro do bioma determinado para este bloco exato. |
+| `temperature` | `f32` | 8 | Temperatura após aplicar o modificador do bioma e o ajuste de altura em relação ao nível do mar deste mundo. |
+| `downfall` | `f32` | 12 | Índice de precipitação do mesmo bioma, independentemente do tempo atual. |
+| `state` | `u32` | 16 | ID do estado do bloco em tempo de execução. |
+| `suffocating` | `u32` | 20 | 1 se o bloco causa sufocamento aqui, 0 caso contrário. Uma caixa de shulker precisa estar com a tampa fechada. |
+
+### LiveRayHit
+
+Um contato do segmento com um bloco ou fluido. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X do contato. |
+| `y` | `f64` | 8 | Coordenada Y do contato. |
+| `z` | `f64` | 16 | Coordenada Z do contato. |
+| `block_x` | `i32` | 24 | Coordenada X da célula. |
+| `block_y` | `i32` | 28 | Coordenada Y da célula. |
+| `block_z` | `i32` | 32 | Coordenada Z da célula. |
+| `side` | `u32` | 36 | O lado que encontrou (0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste). |
+| `fluid` | `u32` | 40 | 1 para um fluido, 0 para um bloco. |
+| `inside` | `u32` | 44 | 1 se o ponto a um milésimo do percurso original estiver dentro da forma, ou 0 caso contrário. Com 1, esse ponto é o contato retornado. |
+
+### WorldVoid
+
+Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
+| `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |
+
+### SoundOptions
+
+Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Com o bit 1, use esta semente, inclusive zero, sem consumir a sequência aleatória do mundo. |
+| `range` | `f32` | 8 | Com o bit 4, raio finito e não negativo em blocos. Requer o bit 2. |
+| `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para a semente, 2 para enviar a definição completa mesmo com um ID conhecido e 4 para um alcance fixo. Os demais bits são inválidos. |
+
+### LiveProjectile
+
+Estado atual do projétil. Campos sem uso valem zero. Valores com sinal são retornados como foram armazenados, mesmo em contadores incomuns. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | 64 bits mais significativos do UUID do dono. `flags & 1` indica que há um dono mesmo se o UUID for todo zero. |
+| `owner_least` | `u64` | 8 | 64 bits menos significativos do UUID do dono. |
+| `base_damage` | `f64` | 16 | Dano base de flechas comuns e espectrais. |
+| `grounded_ticks` | `i32` | 24 | Contador de desaparecimento de flechas e tridentes fincados. Pode ser reiniciado e não mede a idade. |
+| `glow_ticks` | `i32` | 28 | Duração do brilho de uma flecha espectral em ticks. |
+| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto arremessado (inclui anzóis e foguetes), 5 bola de fogo (inclui balas). Versões posteriores podem adicionar famílias. |
+| `flags` | `u32` | 36 | 1 tem dono, 2 se afastou do dono, 4 disparado, 8 fincado (flechas e tridentes), 16 crítico (só flechas). |
+| `pickup` | `i32` | 40 | Coleta de flechas e tridentes. 0 nunca, 1 permitida, 2 só no criativo. |
+| `pierce` | `i32` | 44 | Nível de perfuração de flechas comuns e espectrais. |
+
+### LiveArrowEdit
+
+Alterações selecionadas em uma flecha comum ou espectral. Os valores não selecionados são ignorados. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Valor finito de 0 a 2147483647, inclusive. |
+| `fields` | `u32` | 8 | Combine 1 coleta, 2 crítico, 4 perfuração, 8 dano base e 16 duração do brilho. Selecione ao menos um campo e não ative outros bits. |
+| `pickup` | `i32` | 12 | 0 nunca, 1 permitida, 2 só no criativo. |
+| `critical` | `u32` | 16 | 0 desativado, 1 ativado. |
+| `pierce` | `i32` | 20 | Nível de perfuração de 0 a 127. |
+| `glow_ticks` | `i32` | 24 | Duração em ticks maior ou igual a zero, só para flechas espectrais. |
+| `reserved` | `u32` | 28 | Deve ser zero mesmo quando outros campos são ignorados. |
+
+### LiveConversion
+
+Estado de um tipo de conversão de uma criatura viva. Uma contagem regressiva ativa pode ter zero ticks restantes. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Metade mais significativa do UUID do jogador responsável pela cura, ou zero. |
+| `player_least` | `u64` | 8 | Metade menos significativa do UUID do jogador responsável pela cura, ou zero. |
+| `elapsed` | `i32` | 16 | Ticks de exposição à água, à neve fofa ou à zumbificação. Vale zero na cura e pode valer -1 depois de limpar a exposição. |
+| `remaining` | `i32` | 20 | Ticks restantes da contagem regressiva, ou -1 se estiver inativa ou se for zumbificação. |
+| `flags` | `u32` | 24 | Bits 1 em andamento, 2 imune à zumbificação, 4 IA desligada, 8 jogador responsável pela cura registrado, 16 em exposição. Na zumbificação, em andamento indica que a criatura atende às condições no local atual. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Altera os campos selecionados de um tipo de conversão. Os demais devem valer zero. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Metade mais significativa do UUID do jogador responsável pela cura. |
+| `player_least` | `u64` | 8 | Metade menos significativa do UUID do jogador responsável pela cura. |
+| `ticks` | `i32` | 16 | Ticks da contagem regressiva, -1 para parar e limpar a exposição, ou de 0 a 300 ticks decorridos para a zumbificação. |
+| `fields` | `u32` | 20 | Bits 1 definir ticks, 2 atribuir ou remover o jogador responsável pela cura, 4 jogador registrado, 8 definir imunidade, 16 imune, 32 iniciar a cura em silêncio. A cura só mantém o jogador enquanto a contagem está ativa. |
+
+### LiveMobTimer
+
+Um temporizador de uma criatura. O significado dos ticks depende do tipo de temporizador. 8 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticks de vida restantes de um vex, ticks que um endermite já viveu ou tempo de recarga da duplicação de um allay. |
+| `flags` | `u32` | 4 | Bits 1 tem temporizador, 2 exige persistência, 4 allay pronto para se duplicar, 8 IA desativada. Um vex sem limite informa zero ticks e deixa o bit 1 desligado. |
+
+### LiveCreeperFuse
+
+Estado do pavio de um creeper antes do próximo tick. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks que o creeper já passou inflando. Uma queda pode deixar esse valor negativo se o pavio for curto. |
+| `duration` | `i32` | 4 | Número de ticks até o creeper explodir. |
+| `radius` | `i32` | 8 | Raio base da explosão antes de a carga dobrá-lo. |
+| `direction` | `i32` | 12 | Indica se o creeper está inflando ou desinflando. |
+| `flags` | `u32` | 16 | Bits 1 pavio aceso, 2 creeper carregado, 4 IA desativada. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Altera o pavio do creeper na hora. Os campos omitidos devem valer zero. 16 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks decorridos, de zero até a duração resultante, inclusive. |
+| `duration` | `i32` | 4 | Duração do pavio, de 1 a 32767 ticks. |
+| `radius` | `i32` | 8 | Raio base de 0 a 64. |
+| `fields` | `u32` | 12 | Bits 1 definir tempo decorrido, 2 definir duração, 4 definir raio, 8 definir ignição, 16 pavio aceso, 32 definir carga, 64 carregado. Apagar o pavio também faz o creeper começar a desinflar. |
+
+### LiveBeeTimers
+
+Contadores e indicadores de uma abelha antes do próximo tick. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sem néctar desde a polinização. |
+| `hive_delay` | `i32` | 4 | Ticks até a abelha poder entrar em uma colmeia. |
+| `crops` | `i32` | 8 | Quantidade de plantações que a abelha fez crescer desde a polinização. |
+| `since_sting` | `i32` | 12 | Ticks desde que a abelha picou. |
+| `anger_ticks` | `i32` | 16 | Ticks de raiva restantes, no máximo 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 tem néctar, 2 já picou, 4 está girando, 8 está polinizando, 16 IA desativada. |
+
+### LiveBeeEdit
+
+Altera os contadores e indicadores da abelha de uma só vez. Campos não selecionados devem valer zero. 24 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sem néctar, a partir de zero. Use zero se a abelha ficar com néctar. |
+| `hive_delay` | `i32` | 4 | Espera de zero ou mais ticks antes de entrar em uma colmeia. |
+| `crops` | `i32` | 8 | Quantidade de plantações igual ou superior a zero. |
+| `since_sting` | `i32` | 12 | Ticks desde a picada, de 0 a 1200. |
+| `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
+| `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |
+
+### LiveRaid
+
+Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Há quantos ticks ela está acontecendo. |
+| `id` | `i32` | 8 | O ID dela no mundo. Pode ser zero. |
+| `raid_status` | `u32` | 12 | Um `LiveRaidStatus`. |
+| `x` | `i32` | 16 | O x do centro. |
+| `y` | `i32` | 20 | O y do centro. |
+| `z` | `i32` | 24 | O z do centro. |
+| `omen` | `i32` | 28 | O nível de presságio, de 0 a 5. |
+| `waves` | `i32` | 32 | Quantas ondas ela tem antes da bônus. |
+| `spawned` | `i32` | 36 | Quantas ondas já vieram, incluindo a bônus. |
+| `raiders` | `i32` | 40 | Quantos invasores estão nela. |
+| `heroes` | `i32` | 44 | Quantos jogadores `live_raid_heroes` retorna. |
+| `health` | `f32` | 48 | A vida dos invasores carregados, somada. |
+| `started` | `u32` | 52 | 1 depois que ela começou a gerar ondas. |
+| `active` | `u32` | 56 | 1 enquanto o centro está carregado. |
+| `bonus` | `u32` | 60 | 1 se ela tem uma onda bônus. |
+
+### BlockSignals
+
+Os sinais de redstone em um bloco. Cada campo tem 4 bits por lado, de 0 a 15: baixo nos 4 menores, depois cima, norte, sul, oeste e leste. 16 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | O que o bloco de cada lado dá a este. |
+| `direct` | `u32` | 4 | A energia direta que este recebe do bloco de cada lado, como a que um repetidor dá ao bloco à frente dele. |
+| `given` | `u32` | 8 | O que este bloco dá ao bloco de cada lado. |
+| `dust` | `u32` | 12 | A força do pó de redstone de cada lado, 0 para qualquer outro bloco. |

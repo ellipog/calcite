@@ -22,7 +22,7 @@ Poleceniem `/plugin` zainstalujesz wtyczki ze [sklepu z wtyczkami](https://calci
 | `/plugin rollback` | Pokazuje, co się stanie, gdy cofniesz ostatnią zmianę. Aby ją cofnąć, wykonaj `/plugin rollback confirm` |
 | `/plugin reload <id>`, `/plugin reload all` | Ponownie wczytuje plik jednej wtyczki lub pliki wszystkich wtyczek podczas pracy serwera ([Ponowne wczytywanie wtyczek](../plugins/reloading.md)) |
 
-Kliknij na czacie nazwę wtyczki ze sklepu, aby otworzyć jej stronę. Przyciski obok nazwy pozwalają przejść do następnego kroku. Jeśli dana czynność zmieniłaby coś na serwerze, kliknięcie przycisku tylko wstawi polecenie w polu czatu. Serwer wykona je dopiero po wysłaniu.
+Kliknij na czacie nazwę wtyczki, aby dowiedzieć się o niej więcej. Tytuł tej odpowiedzi otwiera jej stronę w sklepie. Przycisk po prawej pozwala przejść do następnego kroku. Jeśli dana czynność zmieniłaby coś na serwerze, kliknięcie przycisku tylko wstawi polecenie w polu czatu. Serwer wykona je dopiero po wysłaniu.
 
 Odpowiedzi na polecenia wydane przez RCON trafiają do dziennika serwera. Aby przez RCON instalować, aktualizować i usuwać wtyczki lub cofać zmiany, ustaw `restart-into-from-rcon=true`.
 

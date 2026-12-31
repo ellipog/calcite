@@ -62,7 +62,7 @@ export const STORE_PT: StoreDict = {
 		browseAll: 'Ver tudo',
 	},
 	card: { downloads: 'Downloads', updated: 'Atualizado {when}', save: 'Salvar', saved: 'Salvo', unsave: 'Remover dos salvos', saveNamed: 'Salvar {name}', more: '+{n} mais', less: 'Menos' },
-	translation: { start: 'Traduzir para o português', rest: 'Traduzir o restante', loading: 'Preparando o idioma: {n}', translating: 'Traduzindo…', done: 'Traduzido pelo navegador', original: 'Ver o original', again: 'Ver a tradução', failed: 'Não foi possível traduzir os textos.' },
+	translation: { start: 'Traduzir para o português', rest: 'Traduzir o restante', notes: 'Traduzir notas de versão', loading: 'Preparando o idioma: {n}', translating: 'Traduzindo…', partial: 'Traduzido em parte pelo navegador', done: 'Traduzido pelo navegador', original: 'Ver o original', again: 'Ver a tradução', failed: 'Não foi possível traduzir os textos.' },
 	clients: { vanilla: 'Cliente vanilla' },
 	port: { tag: 'Port de mod', unofficial: 'Não oficial', confirmed: 'Oficial confirmado' },
 	byline: 'Plugins e ports de mods de {name}.',
@@ -166,6 +166,7 @@ export const STORE_PT: StoreDict = {
 		web: 'Publica no endereço do servidor páginas web de um programa desta máquina',
 		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
 		ore_settings: 'Altera a forma de ocultar minérios no servidor a partir da próxima inicialização',
+		broadcast_filter: 'Lê e filtra os avisos dos plugins e seus destinatários',
 		pause_hold: 'Mantém o servidor processando ticks sem jogadores',
 	},
 	targets: {

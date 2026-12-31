@@ -104,3 +104,5 @@ Run the command from the temporary directory. Look for both lines: the first com
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+To test a plugin on a real server, start from `plugins/samples/template` and follow [Testing a plugin](testing.md).

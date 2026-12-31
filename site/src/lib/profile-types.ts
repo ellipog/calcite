@@ -739,18 +739,20 @@ export function shortId(id: string): string {
 
 export function fmtMs(ns: number, locale: Locale = 'en'): string {
 	const { fixed } = profileNumbers(locale);
+	const { milli, micro } = unitsOf(locale);
 	const ms = ns / 1e6;
-	if (ms >= 100) return `${fixed(ms, 1)} ms`;
-	if (ms >= 1) return `${fixed(ms, 2)} ms`;
-	if (ms >= 0.01) return `${fixed(ms, 3)} ms`;
-	return `${fixed(ns / 1e3, 1)} ${unitsOf(locale).micro}`;
+	if (ms >= 100) return `${fixed(ms, 1)} ${milli}`;
+	if (ms >= 1) return `${fixed(ms, 2)} ${milli}`;
+	if (ms >= 0.01) return `${fixed(ms, 3)} ${milli}`;
+	return `${fixed(ns / 1e3, 1)} ${micro}`;
 }
 
 export function fmtRam(bytes: number, locale: Locale = 'en'): string {
-	if (!bytes) return '0 MB';
+	const { megabyte, gigabyte } = unitsOf(locale);
+	if (!bytes) return `0 ${megabyte}`;
 	const mib = bytes / (1024 * 1024);
-	if (mib < 1024) return `${Math.round(mib)} MB`;
-	return `${profileNumbers(locale).fixed(bytes / (1024 * 1024 * 1024), 2)} GB`;
+	if (mib < 1024) return `${Math.round(mib)} ${megabyte}`;
+	return `${profileNumbers(locale).fixed(bytes / (1024 * 1024 * 1024), 2)} ${gigabyte}`;
 }
 
 export function fmtDuration(ms: number, locale: Locale = 'en'): string {
@@ -790,6 +792,7 @@ export interface DiagnosticFinding {
 export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases: Record<PhaseId, { label: string }> = PHASE_META): DiagnosticFinding[] {
 	const ui = profileText(locale);
 	const { fixed } = profileNumbers(locale);
+	const { milli } = unitsOf(locale);
 	const findings: DiagnosticFinding[] = [];
 	const ticks = Math.max(1, p.kept_ticks || p.tick_count || 1);
 	const budgetMs = 1000 / Math.max(1, p.server.tick_rate || 20);
@@ -874,7 +877,7 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 			const held = overBudget.filter((t) => tickCause(t, p.cpu?.processors) === cause);
 			if (held.length * 2 <= overBudget.length) continue;
 			const quotaOut = cause !== 'waiting' && p.cpu?.throttled_periods ? ` ${tpl(steps.quotaOut, { count: fixed(p.cpu.throttled_periods), total: fixed(p.cpu.periods ?? 0) })}` : '';
-			const time = (key: 'ns' | 'run_ns' | 'wait_ns') => `${fixed(held.reduce((a, t) => a + (t[key] ?? 0), 0) / 1e6)} ms`;
+			const time = (key: 'ns' | 'run_ns' | 'wait_ns') => `${fixed(held.reduce((a, t) => a + (t[key] ?? 0), 0) / 1e6)} ${milli}`;
 			findings.unshift({
 				severity: 'high',
 				title: tpl(steps[`${cause}Ticks`], { count: fixed(held.length), total: fixed(overBudget.length) }),

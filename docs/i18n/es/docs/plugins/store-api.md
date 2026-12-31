@@ -76,7 +76,7 @@ curl -fsS "https://plugins.calcitemc.com/blobs/$sha.calcite" -o caledit.calcite
 echo "$sha  caledit.calcite" | sha256sum -c
 ```
 
-Un archivo nunca cambia, así que guárdalo en lugar de volver a descargarlo. Cada descarga completa cuenta en `downloads`. `HEAD` devuelve el tamaño y no cuenta. Para instalar un plugin en un servidor usa [`/plugin install`](../guide/installing-plugins.md), que también comprueba las firmas.
+Un archivo nunca cambia, así que guárdalo en lugar de volver a descargarlo. Cada descarga completa cuenta en `downloads`, pero solo una vez cada 30 días por versión y dirección IP. `HEAD` devuelve el tamaño y no cuenta. Para instalar un plugin en un servidor usa [`/plugin install`](../guide/installing-plugins.md), que también comprueba las firmas.
 
 ### Errores {#errors}
 

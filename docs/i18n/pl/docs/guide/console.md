@@ -72,6 +72,19 @@ Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do
 | `dimension <dimension> [<player>]` | Przenosi gracza do innego wymiaru na potrzeby testów |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Pokazuje lub zmienia język poleceń Calcite i komunikatów w grze. W konsoli ustawienie obejmuje też interfejs konsoli w stylu Calcite i dzienniki serwera |
 
+## Na czacie {#in-chat}
+
+Gdy gracz użyje jednego z poleceń Calcite, odpowiedź pojawia się obok kolorowej krawędzi, więc widać, gdzie się zaczyna i kończy. Kolor mówi, jak poszło:
+
+| Krawędź | Znaczenie | Przykład |
+| --- | --- | --- |
+| Niebieska | Odpowiedź, zmienione ustawienie albo coś, co się właśnie zaczęło | `tps`, `flyspeed` albo strona sklepu z wtyczkami |
+| Zielona | Gotowe albo nie było już nic do zrobienia | Kopia zapasowa jest zapisana albo masz już najnowszą kompilację |
+| Żółta | Coś czeka na ciebie albo wynik jest inny niż w poleceniu | Nowa kompilacja albo wtyczka, która czeka na restart |
+| Czerwona | Nie udało się, wraz z powodem | Nieudane pobieranie |
+
+Gdy serwer coś sprawdza lub pobiera, informuje o tym nad paskiem szybkiego dostępu. Gdy zaczyna pobierać nową kompilację lub tworzyć kopię zapasową, pisze o tym także na czacie. Wskaż nazwę wtyczki lub skrócony tekst, aby zobaczyć resztę, i kliknij słowa w nawiasach, na przykład `[Zainstaluj]`, aby przejść dalej. Konsola, RCON i bloki poleceń dostają te same odpowiedzi jako zwykły tekst.
+
 ## Dzienniki {#logs}
 
 Każdy wpis trafia do konsoli i do pliku `logs/latest.log` w formacie Mojang, np. `[12:04:31] [Server thread/INFO]: ...`. Calcite archiwizuje dziennik przy uruchomieniu i przy pierwszym wpisie każdego dnia, tak jak serwer Vanilla. Archiwa zapisuje jako `logs/<day>-<N>.log.gz` i przechowuje ich najwyżej siedem na dzień. Zapis, archiwizacja i kompresja odbywają się poza głównym wątkiem serwera, więc wolny dysk nie opóźnia ticków.

@@ -3,10 +3,12 @@
 
 import Link from 'next/link';
 import { Markdown } from '@/components/markdown';
+import { ForumLink } from '@/components/store/forum-visibility';
 import { Accordion, Table } from '@/components/ui/feedback';
 import { docHref, routes } from '@/lib/docs';
 import { getClientDict } from '@/lib/i18n/client';
 import { DEFAULT_LOCALE, HTML_LANG, localePath, type Locale } from '@/lib/i18n/config';
+import { getForumDict } from '@/lib/i18n/forum';
 import { getServerDict } from '@/lib/i18n/server';
 import { SETTING_ABOUT } from '@/lib/i18n/settings-docs';
 import { headings, parse, plain } from '@/lib/markdown';
@@ -85,11 +87,14 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					sectionLinkAria={dp.sectionLinkAria}
 					directives={{ 'calcite.properties': <Settings locale={locale} />, differences: <Differences locale={locale} /> }}
 				/>
-				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-16 grid grid-cols-1 gap-4 rule-t pt-6 sm:grid-cols-2">
+				<div className="peer empty:hidden">
+					<ForumLink locale={locale} area="guide">{getForumDict(locale).guideLink} →</ForumLink>
+				</div>
+				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-6 grid grid-cols-1 gap-4 rule-t pt-6 peer-empty:mt-16 sm:grid-cols-2">
 					{prev ? (
 						<Link href={docHref(prev, locale)} className="group grid gap-1.5 rule p-4">
 							<span className="font-mono text-xs">{dp.prev}</span>
-							<span className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{prev.title}</span>
+							<span lang={prev.sourcePath === prev.path ? 'en' : undefined} className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{prev.title}</span>
 						</Link>
 					) : (
 						<span />
@@ -97,7 +102,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					{next && (
 						<Link href={docHref(next, locale)} className="group grid gap-1.5 rule p-4 text-right">
 							<span className="font-mono text-xs">{dp.next}</span>
-							<span className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{next.title}</span>
+							<span lang={next.sourcePath === next.path ? 'en' : undefined} className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{next.title}</span>
 						</Link>
 					)}
 				</nav>

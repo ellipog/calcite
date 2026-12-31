@@ -1,8 +1,11 @@
-/// What an item's default components don't say, read with `live_item_info`.
+/// What the game knows about an item beyond the components on it: the block it places, how it
+/// composts, what a spawn egg spawns and the color of undyed leather.
 module item_info
 
-import calcite.{AbiError, LiveCtx, RegistryEntry, STATUS_BAD_LAYOUT}
-import kit.{field, one_tag, required}
+import abi
+import calcite.{AbiError, LiveCtx, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND}
+import items.{ItemEdit, new_item}
+import kit.{Ctx, checked, field, one_tag, required}
 import std.nbt.{Tag}
 
 /// An item's block and whether it goes in container items. `ctx.item_crafting_remainder` gives what
@@ -35,4 +38,62 @@ fn from_nbt(tag: Tag) -> ItemInfo ! String {
     let raw: u64? = try field(m.copy(), ["block"])
     let fits: bool = try required(m, ["can_fit_inside_container"])
     return ItemInfo { block: raw.map(|r| RegistryEntry { raw: r }), can_fit_inside_container: fits }
+}
+
+/// How likely one of `item` is to add a layer to a composter that holds `level` layers: from 0 to 1,
+/// or none if composters don't take it. In vanilla an empty composter takes the first layer every
+/// time, so the default is a composter with one. From 7 layers on it takes nothing, which gives 0.
+///
+/// Data packs can change it. Fails with `unsupported` for a rule that needs more than the
+/// composter, does arithmetic or takes more than 256 provider steps. It needs plugin API 1.176.
+pub fn compost_chance<C: Ctx>(ctx: C, item: ItemEdit, level: i32 = 1) -> f64? ! AbiError {
+    if level < 0 or level > 8 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var state = 0u32
+    _ = try checked(abi.block_state_resolve(ctx.token_of(), "minecraft:composter[level={level}]", mut state))
+    var chance = 0.0
+    let status = abi.item_compost_chance(ctx.token_of(), try item.build(ctx), state, mut chance)
+    if status == STATUS_NOT_FOUND { return none }
+    _ = try checked(status)
+    return some(chance)
+}
+
+/// The ID of the egg that spawns `entity_type`, or none if it has none, like a player or an arrow. A
+/// plugin's egg is found by its ID, `brutes:brute_spawn_egg` for `brutes:brute`, and has to spawn that
+/// type by default.
+pub fn spawn_egg<C: Ctx>(ctx: C, entity_type: String) -> String? ! AbiError {
+    let kind = if entity_type.contains(":") { entity_type.copy() } else { "minecraft:{entity_type}" }
+    let egg = "{kind}_spawn_egg"
+    var raw = 0u64
+    let status = abi.id_resolve(ctx.token_of(), REGISTRY_ITEM, egg, mut raw)
+    if status == STATUS_NOT_FOUND { return none }
+    _ = try checked(status)
+    let spawns = try spawned_type(ctx, try new_item(egg.copy()))
+    return if spawns == some(kind) { some(egg) } else { none }
+}
+
+/// The ID of the entity type a spawn egg spawns, as its `entity_data` says. None for any other item,
+/// and for an egg without that component, which spawns nothing.
+pub fn spawned_type<C: Ctx>(ctx: C, item: ItemEdit) -> String? ! AbiError {
+    if not item.item_id().ends_with("_spawn_egg") { return none }
+    let data = try item.component(ctx, "entity_data") else return none
+    let id = data.get("id") else return none
+    return id.as_str()
+}
+
+/// The color clients give leather armor and leather horse armor without a dye, as RGB.
+pub const LEATHER_COLOR: i32 = 0xA06540
+
+/// The color of a stack, as RGB: its dye, or `LEATHER_COLOR` for vanilla's leather armor without one.
+/// None for any other item without a dye, such as wolf armor. Whether there is a dye at all is
+/// `item.component(ctx, "dyed_color") != none`.
+pub fn shown_color<C: Ctx>(ctx: C, item: ItemEdit) -> i32? ! AbiError {
+    if let dye = try item.component(ctx, "dyed_color") {
+        let Tag.Int(rgb) = dye else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return some(rgb & 0xFFFFFF)
+    }
+    let id = item.item_id()
+    for part in ["helmet", "chestplate", "leggings", "boots", "horse_armor"] {
+        if id == "minecraft:leather_{part}" { return some(LEATHER_COLOR) }
+    }
+    return none
 }

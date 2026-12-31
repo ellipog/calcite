@@ -1,0 +1,141 @@
+/// Items as the game's commands write them, such as `iron_sword[damage=5,!tool]`, to keep one in a
+/// config file or show an admin what's on it.
+module item_text
+
+import calcite.{AbiError, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED}
+import item_nbt.{same_item_tag, snbt_commas}
+import items.{ItemEdit, edit_item, new_item}
+import kit.{Ctx, one_tag}
+import pack_entries.{bad_entry, resource_key}
+import std.nbt.{Tag, parse_snbt}
+
+/// Write the finished stack's full ID, then each change to its components as SNBT. This leaves out
+/// the count and anything inherited. It includes private components, so mind who sees it.
+/// Fails with `unsupported` if `parse_item` couldn't read the same stack back: one with inactive
+/// enchantments or a NaN in its data, or one whose changes take over 64 KiB.
+pub fn format_item<C: Ctx>(ctx: C, item: ItemEdit) -> String ! AbiError {
+    let Tag.Compound(stack) = try one_tag(try item.build(ctx)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if stack.contains("calcite:inactive_enchantments") { fail AbiError { code: STATUS_UNSUPPORTED } }
+    let id = item.item_id()
+    let Tag.Compound(patch) = stack.find("components") else return id
+    return try written(id, patch)
+}
+
+/// Read one item as `/give` takes it: an ID, then any changes in brackets, each `component=value`
+/// in SNBT or `!component`. A name without a namespace is Minecraft's. The host checks the
+/// finished stack. Fails with `not_found` for an unknown item, and with `bad_argument` for text or
+/// a component that doesn't read, a component named twice, or changes over 64 KiB.
+pub fn parse_item<C: Ctx>(ctx: C, text: String, count: i32 = 1) -> ItemEdit ! AbiError {
+    let (id, changes) = try split_item(text)
+    var item = try new_item(id, count)
+    for (name, value) in changes {
+        if name.starts_with("!") { try item.unset(name[1..].copy()) } else { try item.set(name, value) }
+    }
+    return try edit_item(ctx, try item.build(ctx))
+}
+
+fn written(id: String, patch: LinkedMap<String, Tag>) -> String ! AbiError {
+    var parts = List<String>()
+    for (name, value) in patch {
+        parts.push(if name.starts_with("!") { name.copy() } else { "{name}={value.to_snbt()}" })
+    }
+    let text = "{id}[{parts.join(",")}]"
+    // SNBT can't say everything a saved stack can hold. Never hand back a different item.
+    let lossy = AbiError { code: STATUS_UNSUPPORTED }
+    let ok((_, back)) = split_item(text) else fail lossy
+    if not same_item_tag(Tag.Compound(back), Tag.Compound(patch.copy())) { fail lossy }
+    return text
+}
+
+// The full ID and the changes as a saved stack has them, where a removal is `!` and the full ID
+// with an empty compound.
+fn split_item(text: String) -> (String, LinkedMap<String, Tag>) ! AbiError {
+    let line = text.trim()
+    var changes = LinkedMap<String, Tag>()
+    let open = line.find("[") else return (try resource_key(line), changes)
+    let id = try resource_key(line[..open])
+    if not line.ends_with("]") { fail bad_entry() }
+    let body = line[open + 1..line.len() - 1]
+    var ends = snbt_commas(body) else fail bad_entry()
+    ends.push(body.len())
+    var start = 0usize
+    for end in ends {
+        let part = body[start..end].trim()
+        start = end + 1
+        if part.is_empty() {
+            // `[]` has no changes, and the last one can have a comma after it.
+            if end == body.len() and (body.is_empty() or not changes.is_empty()) { break }
+            fail bad_entry()
+        }
+        let (removed, name, value) = try read_change(part)
+        if changes.contains(name) or changes.contains("!{name}") { fail bad_entry() }
+        changes.insert(if removed { "!{name}" } else { name.copy() }, value)
+    }
+    return (id, changes)
+}
+
+fn read_change(part: String) -> (bool, String, Tag) ! AbiError {
+    if part.starts_with("!") {
+        return (true, try resource_key(part[1..]), Tag.Compound(LinkedMap<String, Tag>()))
+    }
+    let (name, data) = part.split_once("=") else fail bad_entry()
+    let ok(value) = parse_snbt(data) else fail bad_entry()
+    return (false, try resource_key(name.trim_end()), value)
+}
+
+@test
+fn commas_inside_a_value_never_split_it() {
+    let (id, changes) = split_item(#"  diamond_sword[ damage = 5 , minecraft:custom_name='a, "b]"' ,!tool, lore=["x,y",{text:'}'}], ] "#)!
+    assert(id == "minecraft:diamond_sword" and changes.len() == 4)
+    assert(changes["minecraft:damage"] == Tag.Int(5) and changes["minecraft:custom_name"] == Tag.String("a, \"b]\""))
+    assert(changes["!minecraft:tool"] == Tag.Compound(LinkedMap<String, Tag>()))
+    let Tag.List(lines) = changes["minecraft:lore"] else panic("no lore")
+    assert(lines.len() == 2 and lines[0] == Tag.String("x,y"))
+    // SNBT allows a space between the backslash and the quote it escapes.
+    let (_, spaced) = split_item("stone[custom_name=\"a\\ \",b\",damage=1]")!
+    assert(spaced.len() == 2 and spaced["minecraft:custom_name"] == Tag.String("a\",b"))
+    for (text, want) in [("stone", "minecraft:stone"), (":stone[]", "minecraft:stone"), ("smith:odd/gem[]", "smith:odd/gem")] {
+        let (plain, nothing) = split_item(String(text))!
+        assert(plain == want and nothing.is_empty(), text)
+    }
+}
+
+@test
+fn malformed_item_text_is_refused() {
+    for text in [
+        "", "[]", "stone[", "stone]", "stone[ ]", "stone[,]", "stone[damage=1,,lore=[]]", "stone[damage]", "stone[=1]",
+        "stone[damage=]", "stone[! tool]", "stone[damage=1]x", "stone[damage=1]]", "stone[lore=[]", "stone[custom_name='x]",
+        "Stone", "stone [damage=1]", "a:b:c", "stone[damage=1 lore=[]]", "stone[damage=1,minecraft:damage=2]",
+        "stone[damage=1,!damage]", "stone[!damage,!:damage]",
+    ] {
+        let err(e) = split_item(String(text)) else panic("read {text}")
+        assert(e.code == bad_entry().code, text)
+    }
+    let nested = |n: usize| "stone[lore={"[".repeat(n)}{"]".repeat(n)}]"
+    if let err(_) = split_item(nested(64)) { panic("64 levels") }
+    if let ok(_) = split_item(nested(65)) { panic("65 levels") }
+    let named = |n: usize| "stone[custom_name='{"x".repeat(n)}']"
+    // The limit counts the component's name, the equals sign and both quotes too.
+    if let err(_) = split_item(named(65536 - 14)) { panic("64 KiB") }
+    if let ok(_) = split_item(named(65536 - 13)) { panic("over 64 KiB") }
+}
+
+@test
+fn text_that_would_read_back_differently_is_never_written() {
+    var patch = LinkedMap<String, Tag>()
+    patch.insert("minecraft:damage", Tag.Int(5))
+    patch.insert("!minecraft:tool", Tag.Compound(LinkedMap<String, Tag>()))
+    assert(written("minecraft:stone", patch)! == "minecraft:stone[minecraft:damage=5,!minecraft:tool]")
+    patch.insert("minecraft:custom_data", parse_snbt(#"{list:[1,"a",2.5f,[B;1b]],"odd key":"it's, \"so\""}"#)!)
+    let text = written("minecraft:stone", patch)!
+    let (_, back) = split_item(text)!
+    assert(back == patch, text)
+    var blank = LinkedMap<String, Tag>()
+    blank.insert("", Tag.Int(1))
+    for value in [Tag.Double(f64.NAN), Tag.Float(f32.INFINITY), Tag.Compound(blank)] {
+        var odd = patch.copy()
+        odd.insert("minecraft:custom_data", value.copy())
+        let err(e) = written("minecraft:stone", odd) else panic("wrote {value}")
+        assert(e.code == STATUS_UNSUPPORTED)
+    }
+}

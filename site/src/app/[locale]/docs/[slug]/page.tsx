@@ -34,7 +34,7 @@ export default async function Page({ params }: { params: Promise<{ locale: strin
 			<JsonLd
 				things={[
 					trail([[p.docsLabel, '/docs'], [d.title, path]], locale),
-					article({ title: searchTitle(d, locale), description: d.description, path, locale, modified: changed(d.path) }),
+					article({ title: searchTitle(d, locale), description: d.description, path, locale, language: d.sourcePath === d.path ? 'en' : locale, modified: changed(d.path) }),
 					websiteLd(locale),
 					STUDIO,
 				]}
