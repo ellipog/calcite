@@ -47,10 +47,12 @@ const DEEPEST: i32 = 512
 // How an `NbtAccounter` past its quota fails.
 const TOO_BIG: str = "Tried to read NBT tag that was too big"
 
-/// A stack as it was before it was shortened: its name in `MARK`, and its item and patch as sent.
+/// A stack as it was before it was shortened: its name in `MARK`, its item and patch as sent, and what its NBT
+/// counts for by the client's quota.
 pub struct Whole {
     pub name: String
     pub bytes: List<u8>
+    pub nbt: usize = 0
 }
 
 /// What's sent for a packet: the packets, and the stacks shortened in them.
@@ -71,6 +73,8 @@ struct Walk {
     most: usize
     whole: List<Whole> = List<Whole>()
     cut: bool = false
+    // What the NBT walked so far counts for.
+    nbt: usize = 0
 }
 
 impl Fit {
@@ -302,6 +306,7 @@ impl Fit {
     // `walk.most` bytes. One something's left out of has `MARK`.
     fn patch(self, walk: mut Walk, r: mut Reader, w: mut Writer, item: i32, depth: i32) ! DecodeError {
         let start = r.position()
+        let counted = walk.nbt
         let limit = r.left()
         let added = try r.count(limit)
         let removed = try r.count(limit)
@@ -326,7 +331,7 @@ impl Fit {
             let bytes = before.into_bytes()
             let name = hex(sha256(bytes.copy()))
             try self.mark(mut parts, name)
-            walk.whole.push(Whole { name: name, bytes: bytes })
+            walk.whole.push(Whole { name: name, bytes: bytes, nbt: walk.nbt - counted })
         }
         w.count(parts.len())
         w.count(removed)
@@ -347,6 +352,7 @@ impl Fit {
             let name = self.items.builtin_name("data_component_type", kind) else fail DecodeError { message: "no component type {kind}" }
             let start = r.position()
             let nested = r.nested
+            let counted = walk.nbt
             var one = Writer.new()
             match self.component(mut walk, name, mut r, mut one, depth) {
                 ok => out.push((kind, one.into_bytes())),
@@ -355,6 +361,7 @@ impl Fit {
                     // Read again with no quota, only to find where it ends.
                     r.rewind(start)
                     r.nested = nested
+                    walk.nbt = counted
                     let was = r.unbounded
                     r.unbounded = true
                     var end = Writer.new()
@@ -414,13 +421,13 @@ impl Fit {
             },
             Stream.Exact => try self.exact(mut walk, mut r, mut w, depth + 1),
             // NBT may be most of the packet, so it's copied as it is.
-            Stream.Nbt => try stepped(mut r, mut w, false),
-            Stream.Compound => try stepped(mut r, mut w, false),
-            Stream.Snbt => try stepped(mut r, mut w, false),
-            Stream.Decoded(_, trusted) => try stepped(mut r, mut w, trusted),
+            Stream.Nbt => try stepped(mut walk, mut r, mut w, false),
+            Stream.Compound => try stepped(mut walk, mut r, mut w, false),
+            Stream.Snbt => try stepped(mut walk, mut r, mut w, false),
+            Stream.Decoded(_, trusted) => try stepped(mut walk, mut r, mut w, trusted),
             Stream.Typed(kind) => {
                 try self.value(mut walk, kind, mut r, mut w, depth, nesting + 1)
-                try stepped(mut r, mut w, false)
+                try stepped(mut walk, mut r, mut w, false)
             },
             _ => {
                 let start = r.position()
@@ -469,19 +476,24 @@ pub struct Shortened {
     order: Deque<(String, u64)> = Deque<(String, u64)>()
     uses: u64 = 0
     bytes: usize = 0
-    // How many bytes of whole stacks each connection had read in the tick `tick`.
+    // What the whole stacks each connection had read in the tick `tick` come to, and who had the last ones, with
+    // what it was before those.
     tick: i64 = 0
     spent: Map<usize, usize> = Map<usize, usize>()
+    last: (usize, usize) = (0, 0)
 }
 
 struct Known {
     bytes: List<u8>
     used: u64
+    // Its bytes, or what its NBT counts for where that's more: a list of empty compounds is a byte for each,
+    // which the client counts as 52, and takes as long to read as that.
+    cost: usize
 }
 
 const KEPT_BYTES: usize = 268435456
-/// The most bytes of whole stacks that what a client sends in a tick is made of. One stack by itself may
-/// have more, as one that large was shown to it.
+/// The most that the whole stacks come to that what a client sends in a tick is made of, as the client's quota
+/// counts NBT. One stack by itself may come to more, as one that large was shown to it.
 pub const WHOLE_MOST: usize = 16777216
 
 impl Shortened {
@@ -491,7 +503,8 @@ impl Shortened {
             return
         }
         self.bytes += w.bytes.len()
-        self.by_name.insert(w.name.copy(), Known { bytes: w.bytes, used: 0 })
+        let cost = w.bytes.len().max(w.nbt)
+        self.by_name.insert(w.name.copy(), Known { bytes: w.bytes, used: 0, cost: cost })
         self.touch(w.name)
         while self.bytes > KEPT_BYTES and self.by_name.len() > 1 {
             let (oldest, used) = self.order.pop_first() else break
@@ -530,11 +543,18 @@ impl Shortened {
         }
         let before = self.spent.get(who) ?? 0
         if before + bytes > WHOLE_MOST and (before > 0 or marks > 1) { return false }
+        self.last = (who, before)
         self.spent.insert(who, before + bytes)
         return true
     }
 
-    // Adds how many stacks of `tag` are to be made whole, one that comes twice twice, and their bytes.
+    /// The last stack `allows` let through wasn't made whole after all, so it doesn't count.
+    pub fn take_back(mut self) {
+        let (who, before) = self.last
+        self.spent.insert(who, before)
+    }
+
+    // Adds how many stacks of `tag` are to be made whole, one that comes twice twice, and what they come to.
     fn count(self, tag: Tag, depth: i32, bytes: mut usize, marks: mut usize) {
         if depth >= DEEPEST { return }
         match tag {
@@ -542,7 +562,7 @@ impl Shortened {
             Tag.Compound(m) => {
                 if let name = marked(m) {
                     marks += 1
-                    if let k = self.by_name.find(name) { bytes += k.bytes.len() }
+                    if let k = self.by_name.find(name) { bytes += k.cost }
                     return
                 }
                 for (_, v) in m { self.count(v, depth + 1, mut bytes, mut marks) }
@@ -633,11 +653,11 @@ fn has_stacks(id: i32) -> bool {
         id == ClientboundSetCursorItem.id(play) or id == ClientboundSetEquipment.id(play) or id == ClientboundSetEntityData.id(play) or id == ClientboundMerchantOffers.id(play)
 }
 
-// Copies NBT, read with the client's quota unless it's `trusted` or `r` has none.
-fn stepped(r: mut Reader, w: mut Writer, trusted: bool) ! DecodeError {
+// Copies NBT, read with the client's quota unless it's `trusted` or `r` has none, and counts it.
+fn stepped(walk: mut Walk, r: mut Reader, w: mut Writer, trusted: bool) ! DecodeError {
     let start = r.position()
     let most = if trusted or r.unbounded { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) }
-    _ = try r.nbt(most)
+    walk.nbt += try r.nbt_counted(most)
     try copied(mut r, mut w, start)
 }
 
