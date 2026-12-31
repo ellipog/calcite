@@ -1,0 +1,305 @@
+/// Checks a plugin's mobs made on ones that fly, a blaze, a phantom, a ghast and a vex, and that swim, a
+/// squid, a glow squid, a dolphin and a guardian (CAL-3395), on a live server, natively and on Wasmtime.
+/// Each does what vanilla's does, tick for tick, on a server where some are the plugin's beside one where
+/// none is, with a player each to hunt and swim with. Loaded from a save they are of their own type still.
+module test.plugin_mob_movers
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const ID: str = "reef"
+const KINDS: [str; 8] = ["blaze", "phantom", "ghast", "vex", "squid", "glow_squid", "dolphin", "guardian"]
+
+const REEF: str = ##"
+import calcite.{AbiError, GlobalCtx, REGISTRY_ENTITY_TYPE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "reef", name: "Reef", version: "1.0.0", api: "1.20")
+pub struct Reef {
+    movers: Movers
+}
+
+pub struct Movers {}
+
+impl Part for Movers {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for base in ["blaze", "phantom", "ghast", "vex", "squid", "glow_squid", "dolphin", "guardian"] {
+            let ok(definition) = parse_snbt("\{mob:\{base:'minecraft:{base}'\}\}") else panic("{base} doesn't read")
+            _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, String(base), to_bytes(definition))
+        }
+        for base in ["blaze", "phantom", "ghast", "vex", "squid", "glow_squid", "dolphin", "guardian"] {
+            let ok(definition) = parse_snbt("\{mob:\{base:'minecraft:{base}',goals:'none'\}\}") else panic("{base} doesn't read")
+            _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "still_{base}", to_bytes(definition))
+        }
+        let ok(fierce) = parse_snbt("\{mob:\{base:'minecraft:phantom',attributes:\{'minecraft:attack_damage':9.0d\}\}\}") else panic("fierce doesn't read")
+        _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, String("fierce"), to_bytes(fierce))
+        for base in ["blaze", "dolphin", "guardian"] {
+            let ok(definition) = parse_snbt("\{mob:\{base:'minecraft:{base}',goals:[\{goal:'MeleeAttackGoal',priority:1\},\{goal:'AvoidEntityGoal',priority:0,target:'minecraft:cat'\},\{goal:'LookAtPlayerGoal',priority:3\},\{goal:'RandomLookAroundGoal',priority:4\},\{goal:'HurtByTargetGoal',priority:1\},\{goal:'NearestAttackableTargetGoal',priority:2,target:'player'\}]\}\}") else panic("{base} doesn't read")
+            _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "listed_{base}", to_bytes(definition))
+        }
+    }
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin in the world `world`, new or, `kept`, as it was.
+fn started(dir: String, name: String, wasm: bool, world: String, kept: bool = false) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name, wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-{world}"), not kept)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_griefing false", "time set noon", "weather clear", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+fn mobs(rig: mut Rig) -> List<String> {
+    return rig.server.mob_snapshot_for_test(0)
+}
+
+fn count(rig: mut Rig, s: String) -> i32 {
+    let said = answer(mut rig, "execute if entity {s}")
+    let colon = said.find("Count: ") else return 0
+    return i32.parse(said[colon + 7..].trim().copy()) ?? panic("{s}: {said}")
+}
+
+fn both(a: mut Rig, b: mut Rig, command: str) {
+    a.console(String(command))
+    b.console(String(command))
+}
+
+// The same tick for tick on `a`, where some are the plugin's, as on `b`.
+fn alike(a: mut Rig, b: mut Rig, ticks: i32, scene: str) {
+    for t in 0..ticks {
+        a.tick()
+        b.tick()
+        let (ours, theirs) = (mobs(mut a), mobs(mut b))
+        for k in 0..ours.len().min(theirs.len()) { check(ours[k] == theirs[k], "{scene}, tick {t}: {ours[k]}, beside vanilla's {theirs[k]}") }
+        check(ours.len() == theirs.len(), "{scene}, tick {t}: {ours.len()} mobs, beside vanilla's {theirs.len()}")
+        let (all, others) = (a.server.entity_turns(0).len(), b.server.entity_turns(0).len())
+        check(all == others, "{scene}, tick {t}: {all} entities, beside vanilla's {others}")
+        check(a.server.peek_level_random_for_test(0) == b.server.peek_level_random_for_test(0), "{scene}, tick {t}: the level's random")
+    }
+}
+
+// `kind` at `x`, `y`, `z`, the plugin's on `a` where `ours`.
+fn place(a: mut Rig, b: mut Rig, kind: str, x: i32, y: i32, z: i32, ours: bool = true, more: str = "") {
+    a.console("summon {if ours { "reef:" } else { "" }}{kind} {x}.5 {y} {z}.5 \{PersistenceRequired:1b{more}\}")
+    b.console("summon {kind} {x}.5 {y} {z}.5 \{PersistenceRequired:1b{more}\}")
+}
+
+// They got at Steve since last asked, as much on both.
+fn got_at(a: mut Rig, b: mut Rig, who: str) {
+    let (ours, theirs) = (answer(mut a, "scoreboard players get Steve hurt"), answer(mut b, "scoreboard players get Steve hurt"))
+    check(ours == theirs and ours.contains(" has ") and not ours.contains(" has 0 "), "{who} hurt Steve so: {ours}, vanilla's: {theirs}")
+    both(mut a, mut b, "scoreboard players set Steve hurt 0")
+}
+
+fn cleared(a: mut Rig, b: mut Rig) {
+    for _ in 0..2 {
+        both(mut a, mut b, "kill @e[type=!player]")
+        a.tick_n(25)
+        b.tick_n(25)
+    }
+}
+
+// Steve in the middle of both, whom nothing kills.
+fn joined(rig: mut Rig) {
+    let steve = rig.join(String("Steve"))
+    for c in ["effect give Steve resistance infinite 3 true", "effect give Steve regeneration infinite 4 true", "effect give Steve water_breathing infinite 0 true", "tp Steve 8.5 -60 8.5"] { rig.console(String(c)) }
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.tick_n(40)
+}
+
+fn beside_vanilla(dir: String, wasm: bool) {
+    var a = started(dir.copy(), String("ours"), wasm, String("ours"))
+    var b = started(dir.copy(), String("twin"), wasm, String("twin"))
+    joined(mut a)
+    joined(mut b)
+    both(mut a, mut b, "time set midnight")
+    both(mut a, mut b, "scoreboard objectives add hurt minecraft.custom:minecraft.damage_taken")
+
+    // Blazes shoot, vexes charge, phantoms circle and swoop but for a cat, and a ghast's fireballs come.
+    for k in 0..2 { place(mut a, mut b, "blaze", 2 + k * 11, -60, 3, k == 0) }
+    alike(mut a, mut b, 200, "blazes")
+    got_at(mut a, mut b, "blazes")
+    both(mut a, mut b, "damage @e[type=!player,limit=1,sort=nearest,x=2,y=-60,z=3] 3 minecraft:player_attack by Steve")
+    both(mut a, mut b, "weather rain")
+    alike(mut a, mut b, 60, "blazes in the rain")
+    both(mut a, mut b, "weather clear")
+    cleared(mut a, mut b)
+    for k in 0..3 { place(mut a, mut b, "vex", 2 + k * 5, -57, 3, k != 1) }
+    alike(mut a, mut b, 200, "vexes")
+    got_at(mut a, mut b, "vexes")
+    cleared(mut a, mut b)
+    for k in 0..3 { place(mut a, mut b, "phantom", 2 + k * 5, -40, 3, k != 1) }
+    alike(mut a, mut b, 400, "phantoms")
+    got_at(mut a, mut b, "phantoms")
+    place(mut a, mut b, "cat", 8, -60, 10, false)
+    alike(mut a, mut b, 200, "phantoms by a cat")
+    cleared(mut a, mut b)
+    place(mut a, mut b, "ghast", 8, -59, 30)
+    place(mut a, mut b, "ghast", 30, -59, 8, false)
+    var shots = 0
+    for _ in 0..60 {
+        alike(mut a, mut b, 5, "ghasts")
+        let (ours, theirs) = (count(mut a, "@e[type=fireball]"), count(mut b, "@e[type=fireball]"))
+        check(ours == theirs, "{ours} fireballs, vanilla's {theirs}")
+        shots += ours
+    }
+    check(shots > 0, "no ghast shot")
+    cleared(mut a, mut b)
+
+    // In water: guardians hunt squid and Steve, dolphins play and swim along, and one on land dries out.
+    both(mut a, mut b, "fill -8 -63 -8 24 -61 24 water")
+    both(mut a, mut b, "tp Steve 8.5 -62 8.5")
+    a.tick_n(3)
+    b.tick_n(3)
+    a.accept_pending(0)
+    b.accept_pending(0)
+    for (kind, x) in [("squid", 0), ("glow_squid", 4), ("dolphin", 14), ("guardian", 19)] {
+        place(mut a, mut b, kind, x, -62, 2)
+        place(mut a, mut b, kind, x, -62, 16, false)
+    }
+    alike(mut a, mut b, 500, "the pool")
+    got_at(mut a, mut b, "guardians")
+    both(mut a, mut b, "damage @e[type=!player,limit=1,sort=nearest,x=0,y=-62,z=2] 1 minecraft:player_attack by Steve")
+    alike(mut a, mut b, 60, "a hurt one")
+    cleared(mut a, mut b)
+    for (kind, x) in [("squid", 28), ("dolphin", 32), ("guardian", 36)] { place(mut a, mut b, kind, x, -60, 8) }
+    alike(mut a, mut b, 300, "on land")
+    cleared(mut a, mut b)
+    stopped(mut b)
+
+    // With no goals each stays about, and those that list some swim or walk up to Steve and hit him.
+    for k in 0..KINDS.len() { a.console("summon reef:still_{KINDS[k]} {k * 3}.5 -62 14.5 \{PersistenceRequired:1b\}") }
+    a.console("scoreboard players set Steve hurt 0")
+    a.tick_n(150)
+    let quiet = answer(mut a, "scoreboard players get Steve hurt")
+    check(quiet.contains(" has 0 "), "ones without goals: {quiet}")
+    for kind in KINDS { check(count(mut a, "@e[type=reef:still_{kind}]") == 1, "reef:still_{kind} is gone") }
+    for (kind, x, y) in [("blaze", 40, -60), ("dolphin", 8, -62), ("guardian", 8, -62)] {
+        for _ in 0..2 {
+            a.console("kill @e[type=!player]")
+            a.tick_n(25)
+        }
+        a.console("tp Steve {x}.5 {y} 8.5")
+        a.tick_n(3)
+        a.accept_pending(0)
+        a.console("scoreboard players set Steve hurt 0")
+        a.console("summon reef:listed_{kind} {x}.5 {y} 14.5 \{PersistenceRequired:1b\}")
+        a.tick_n(200)
+        let hits = answer(mut a, "scoreboard players get Steve hurt")
+        check(hits.contains(" has ") and not hits.contains(" has 0 "), "a {kind} that lists its goals: {hits}")
+    }
+    for _ in 0..2 {
+        a.console("kill @e[type=!player]")
+        a.tick_n(25)
+    }
+
+    // A size sets a phantom's attack, but not one its type sets.
+    for (kind, attack) in [("phantom", "11.0"), ("fierce", "9.0")] {
+        a.console("summon reef:{kind} 8.5 -50 8.5 \{NoAI:1b,size:5\}")
+        let said = answer(mut a, "attribute @e[type=reef:{kind},limit=1] minecraft:attack_damage base get")
+        check(said.contains(attack), "a {kind} of size 5: {said}")
+        a.console("kill @e[type=!player]")
+        a.tick_n(25)
+    }
+
+    // From a save each is of its own type.
+    for k in 0..KINDS.len() { a.console("summon reef:{KINDS[k]} {k * 2 + 1}.5 -58 8.5 \{NoAI:1b,PersistenceRequired:1b\}") }
+    a.tick_n(3)
+    let before = mobs(mut a)
+    stopped(mut a)
+    var again = started(dir, String("again"), wasm, String("ours"), true)
+    check(mobs(mut again).len() == before.len(), "saved {before.join("\n")}\nloaded {mobs(mut again).join("\n")}")
+    for kind in KINDS { check(count(mut again, "@e[type=reef:{kind}]") == 1, "reef:{kind} from a save") }
+    stopped(mut again)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    beside_vanilla(dir, wasm)
+    println("{runtime}: a plugin's mobs fly and swim")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_MOVERS_DIR") {
+        exercise(dir, variable("CALCITE_MOB_MOVERS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_MOVERS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_MOVERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(REEF), "\"registries\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_mob_movers").env("CALCITE_MOB_MOVERS_DIR", dir.copy()).env("CALCITE_MOB_MOVERS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

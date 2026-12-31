@@ -1,6 +1,6 @@
 ---
 title: Leverandører
-description: Alle utskiftbare spillsystemer i calcite_v1 og operasjonene deres.
+description: Alle spillsystemer en plugin kan erstatte, som verdensgenerering, kamp og loot, med kallene hvert av dem får.
 ---
 
 # Leverandører
@@ -19,7 +19,7 @@ Genererer chunker for en dimensjon på egne arbeidstråder, enten samlet eller t
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Kjører ett `WorldgenStage` for en chunk. | Operasjons-ID-en. Les chunken med `worldgen_stage` og seksjonene med `worldgen_section_read`. | For `structure_starts` returnerer du en NBT-liste med startcompounder i lagringsformatet via `invocation_output`. Ugyldige startpunkter gjør at hele resultatet avvises. Andre trinn returnerer ingenting. Skriv seksjoner, høydekart, entiteter og blokkentiteter med funksjonene for verdensgenerering. |
+| `stage` | 0 | Kjører ett `WorldgenStage` for en chunk. | Operasjons-ID-en. Les chunken med `worldgen_stage` og seksjonene med `worldgen_section_read`. | For `structure_starts` returnerer du en NBT-liste med startcompounder i lagringsformatet via `invocation_output`. Ugyldige startpunkter gjør at hele resultatet avvises. For `complete` returnerer du 16 biom-ID-er (u32 little-endian, X varierer før Z) for utelatte luftseksjoner. Skrevne seksjoner har 64 egne ID-er (X, deretter Z, så Y), én per kube på 4 × 4 × 4 blokker. Andre trinn returnerer ingenting. Skriv seksjoner, høydekart, entiteter og blokkentiteter med funksjonene for verdensgenerering. |
 | `spawn_position` | 1 | Velger verdenens spawnpunkt. | Operasjons-ID-en, deretter verdenens handle som en `u64` i little-endian-format. | En `BlockPos`. |
 | `locate_structure` | 2 | Finner nærmeste struktur for `/locate`. | Operasjons-ID-en, deretter et NBT-objekt: `structure`, ID-en eller `#`-taggen det ble spurt etter, `structures`, en liste med ID-ene den står for, og `from` som en int-tabell med X, Y og Z. | En `BlockPos`, eller ingenting hvis ingen er innenfor rekkevidde. |
 | `init` | 3 | Velges med `provider_claim_ops`. Kjører første gang en kopi hos en genereringsarbeider bruker registreringen. Inndata for trinnet får bufferdataene etter operasjons-ID-en. | Operasjons-ID-en, rå seed som `i64`, minste Y og høyde som `i32`, alt i little-endian, etterfulgt av verdens-ID-en i UTF-8. | Opptil 64 KiB med uforanderlige bufferdata via `invocation_output`. |
@@ -43,7 +43,7 @@ Det eldre ABI-et for hele chunker. Det kan ikke åpne en verden med fast lagring
 
 ## mob_ai
 
-AI for en mobtype, delt i to faser slik at den første kan kjøre parallelt i regioner med mange mobs (CAL-1561). Når en plugin erstatter typen, kjører `sense` og `act` i stedet for målene eller hjernens tick. Vanilla står fortsatt for bevegelse, styring av kjøretøy og sansing. Med `wrap` legger pluginen et lag rundt typens AI. Hvert lag sender operasjonen videre med `provider_call_next` eller `provider_call_vanilla`, som beskrevet i avsnittet om lag i leverandørguiden. `*`, andre typer enn mobs og typer uten støttet AI-planlegger gir `unsupported`. For hjernestyrte mobs kan du bruke `brain_sensor_edit` og `brain_behavior_edit` til å endre den innebygde planen uten å overta AI-en. `[mob_ai]` i `plugins/overrides.toml` velger blant plugins som reserverer samme type. `goal` kjører mål som plugins legger til med `goal_add` i tillegg til typens egne, uten registrering.
+AI for en mobtype, delt i to faser slik at den første kan kjøre parallelt i regioner med mange mobs (CAL-1561). Når en plugin erstatter typen, kjører `sense` og `act` i stedet for målene eller hjernens tick. Vanilla står fortsatt for bevegelse og kjøretøy. Med `wrap` legger pluginen et lag rundt typens AI. Hvert lag sender operasjonen videre med `provider_call_next` eller `provider_call_vanilla`, som beskrevet i avsnittet om lag i leverandørguiden. `*`, andre typer enn mobs og typer uten støttet AI-planlegger gir `unsupported`. For hjernestyrte mobs kan du bruke `brain_sensor_edit` og `brain_behavior_edit` til å endre den innebygde planen uten å overta AI-en. `[mob_ai]` i `plugins/overrides.toml` velger blant plugins som reserverer samme type. `goal` kjører mål som plugins legger til med `goal_add` i tillegg til typens egne, uten registrering.
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
@@ -78,12 +78,13 @@ Naturlig spawning og spesielle spawnere avgjør hva som spawner hvor og når.
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Velger hva som spawner naturlig i en chunk i én tick. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `chunk` (tabell med X og Z som int), `category` (streng med navnerom) og `caps` (`count` og `limit` som int, `regional` og `local_eligible` som byte). | Byten `0` for vanilla, eller en navnløs binær NBT-liste med opptil 16 compounder med `type` (streng), `pos` (liste med XYZ som double) og `nbt` (compound). En tom liste stopper forsøket. |
+| `natural` | 0 | Velger hva som spawner naturlig i en chunk i én tick. `regional` er 1 når `count` og `limit` gjelder chunkens egen region: Kategorien har en regiongrense fra `caps`, og verdenen har flere regioner. Ellers er den 0, og de gjelder hele verdenen. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `chunk` (tabell med X og Z som int), `category` (streng med navnerom) og `caps` (`count` og `limit` som int, `regional` og `local_eligible` som byte). | Byten `0` for vanilla, eller en navnløs binær NBT-liste med opptil 16 compounder med `type` (streng), `pos` (liste med XYZ som double) og `nbt` (compound). En tom liste stopper forsøket. |
 | `special` | 1 | Kjører en spesiell spawner. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `spawner` (streng med navnerom) og eventuelt `origin` (liste med XYZ som double). | Byten `0` for vanilla, eller en navnløs binær NBT-liste med opptil 16 compounder med `type` (streng), `pos` (liste med XYZ som double) og `nbt` (compound). En tom liste stopper forsøket. |
 | `spawner_block` | 2 | Kjører én gang per planlagt syklus for en `minecraft:spawner`-blokk. Gjelder ikke gruvevogner. En erstatning gjelder bare denne syklusen. Serveren beholder forsinkelser, lokale grenser og effekter. Hopper du over syklusen, regnes forsøkene som mislykkede. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `pos` (tabell med XYZ som int) og `spawn_data` (compound). | Byten `0` for vanilla, byten `1` for å hoppe over eller en navnløs binær NBT-compound av typen SpawnData på opptil 16 384 byte. |
 | `trial_spawner` | 3 | Kjører én gang per planlagt forsøk for en `minecraft:trial_spawner`-blokk. En erstatning gjelder bare dette forsøket. Serveren beholder effekter, forsinkelser og UUID-sporing. Hopper du over forsøket, regnes det som mislykket. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `pos` (tabell med XYZ som int), `spawn_data` (compound) og `ominous` (byte). | Byten `0` for vanilla, byten `1` for å hoppe over eller en navnløs binær NBT-compound av typen SpawnData på opptil 16 384 byte. |
-| `caps` | 4 | Setter grensene for naturlig spawning av mobs i en reservert kategori én gang per tick i verdenen før chunkene filtreres. Regiongrenser gjelder bare i en oppdelt verden. Velg denne operasjonen eksplisitt med `provider_claim_ops`. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `category` (streng med navnerom), `count`, `global`, `region` og `local` (int) og `regional` (byte). | Byten `0` for vanilla, eller en navnløs binær NBT-compound med valgfrie heltallsgrenser for `global`, `region` og `local` fra 0 til 1 024. Utelatte grenser følger vanilla. |
+| `caps` | 4 | Setter grensene for naturlig spawning av mobs i en reservert kategori én gang per tick i verdenen før chunkene filtreres. `regional` er 1 mens verdenen har flere regioner. Bare da gjelder en regiongrense, for mobs av kategorien i hver region for seg. Spillere langt fra hverandre er i hver sin region, og et område som fortsetter å ticke langt fra alle spillere, for eksempel et som `/forceload` holder lastet, er også en egen region. Velg denne operasjonen eksplisitt med `provider_claim_ops`. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `category` (streng med navnerom), `count`, `global`, `region` og `local` (int) og `regional` (byte). | Byten `0` for vanilla, eller en navnløs binær NBT-compound med valgfrie heltallsgrenser for `global`, `region` og `local` fra 0 til 1 024. Utelatte grenser følger vanilla. |
 | `raid_wave` | 5 | Reserver `minecraft:raid`. Kalles én gang etter at en bølge har valgt blokken den skal spawne på, før vanilla trekker sammensetningen. Delegering gir vanilla-markøren. Feil og ugyldige svar faller tilbake til vanilla. Hopper du over, telles én bølge og vanlig nedtelling beholdes. En erstatning kontrolleres i sin helhet mot grensene per type i bølgen, inkludert ryttere som serveren legger til og setter på ridedyr. Serveren håndterer fortsatt tilstanden til raidet, kapteinene og oversikten over bølgene. | Operasjons-ID-en i little-endian-format, deretter en navnløs binær NBT-compound med `world` (long), `raid`, `wave` (fra 1), `difficulty` og `omen` (int), `bonus` (byte), `pos` (tabell med XYZ som int) og `limits` (heltallstabell i rekkefølgen vindicator, evoker, pillager, witch, ravager, inkludert ryttere). | Byten `0` for vanilla, byten `1` for å hoppe over eller byten `2` fulgt av én eller flere poster på ni byte. Hver post har først en indeks for raidertypen i samme rekkefølge som limits, deretter X- og Z-forskyvninger som f32 i little-endian-format i intervallet [0, 1) relativt til spawnblokken. Y beholder vanillas spawnhøyde. |
+| `spawner_minecart` | 6 | Registrer `minecraft:spawner_minecart` separat. Kalles én gang før forsøkene i hver syklus som står for tur. Hopper du over syklusen, er vognen fortsatt klar. En erstatning gjelder bare denne syklusen. | Operasjons-ID-en i little-endian-format etterfulgt av en navnløs binær NBT-compound med `world` og `cart` (handles av typen long), `pos` (blokkens XYZ som int-tabell) og `spawn_data` (compound). | Byten `0` for vanilla, byten `1` for å hoppe over eller en navnløs binær NBT-compound av typen SpawnData på opptil 16 384 byte. |
 
 ## combat
 
@@ -130,7 +131,7 @@ Blokkatferd for vanilla-blokker og egendefinerte blokker. En registrering gjelde
 
 ## loot
 
-Trekning fra loot tables.
+Trekninger fra tabellen en registrering navngir.
 
 | ID | Siden | Kontekst | Funksjon | Eksklusiv |
 | --- | --- | --- | --- | --- |
@@ -138,7 +139,7 @@ Trekning fra loot tables.
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Trekker loot fra en loot table. | Operasjons-ID-en, deretter en NBT-compound med `table`, `seed` og konteksten for loot. | En NBT-liste med itemstabler. |
+| `roll` | 0 | Kalles etter at vanilla har trukket fra tabellen. Ved feil bruker hosten stablene fra vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound: `table` (streng), `seed` og `world` (longs), `luck` (float) og, når trekningen har dem, `origin`, `tool`, `state`, `damage_type` og entitetene i konteksten for loot med navnene fra vanilla. | En navnløs binær NBT-liste med lagrede itemstabler. En tom liste gir ingen ting. |
 
 ## recipes
 
@@ -162,7 +163,7 @@ Tilbud fra landsbyboere og omreisende handelsmenn.
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Lager en gruppe tilbud når handelsmannen trenger nye. Ved feil bruker hosten vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound med strengene `trader` og `profession` og heltallet `level`. | En navnløs binær NBT-liste med lagrede tilbud. En tom liste utelater hele gruppen. |
+| `offers` | 0 | Lager en gruppe tilbud når handelsmannen trenger nye. Ved feil bruker hosten vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound med strengene `trader` og `profession` og heltallet `level`. | En navnløs binær NBT-liste med lagrede tilbud. En tom liste utelater hele gruppen. Valgfri byte `calcite:keep_special_price` med verdien 1 bevarer `specialPrice` når landsbyboeren beregner prisen for en kunde. Etterspørselen teller fortsatt. |
 
 ## auth
 
@@ -213,3 +214,15 @@ Planlagt spredning av vann og lava. Reserver `minecraft:water` eller `minecraft:
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Kjører etter kontroll av gjeldende væske, før endringer eller tilfeldige trekninger. | Operasjons-ID-en som en `u32` i little-endian-format, deretter en `FluidTickCall`. | En `FluidTickAnswer`. Vanilla returnerer handling 0 uten å kjøre ticken i selve kallet. |
 | `spread` | 1 | Kjører før en valgt plassering. Hvis plasseringen hoppes over, gjentas ikke søket etter en skråning. | Operasjons-ID-en som en `u32` i little-endian-format, deretter en `FluidSpreadCall`. | En `u32` i little-endian-format der 0 plasserer som i vanilla og 1 hopper over denne posisjonen. |
+
+## feature
+
+En feature-type fra pluginen. Målet for kravet er typens ID, for eksempel `create:layered_ore`, aldri en av vanillas. Filene i `worldgen/feature` i datapacks kan da ha den som `type`, og `/place feature`, plasserte features og biomer plasserer dem. Kjører på tråden som plasserer featuren, flere samtidig, og aldri i pluginens live-instans.
+
+| ID | Siden | Kontekst | Funksjon | Eksklusiv |
+| --- | --- | --- | --- | --- |
+| 15 | 1.22 | worldgen | `feature_types` | ja |
+
+| Operasjon | ID | Virkning | Inndata | Utdata |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Plasserer én feature, `Feature.place`. Den leser og skriver verdenen med `worldgen_height`, `worldgen_blocks_read` og `worldgen_blocks_write`, og trekker med `worldgen_random_next`. Et kall som mislykkes, plasserer ikke noe mer, og det som allerede er lagt ned, blir stående. | Operasjons-ID-en, deretter origoets X, Y og Z, verdenens laveste Y og høyden, alle som tall på 4 byte i little-endian-format, og så featurens JSON i UTF-8 slik pakken har den. | Én byte, 1 når den plasserte noe. Ingenting eller 0 når den ikke gjorde det. |

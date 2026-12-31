@@ -1,0 +1,283 @@
+/// Checks what `connection_use_once` turns on: once a use is taken, by a block, an entity, what's
+/// used on them or an item by itself, or fails on a block, the later uses of that click do nothing,
+/// and what the client showed of them is put right. A use behind one that passed, the start of
+/// another click, and one behind a move, a look, a tick's end or more than a tick are uses like any
+/// other. A rider's move before a use, which only turns them, doesn't end the click.
+module test.use_once
+
+import protocol.common.{ServerboundPong}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, one_player, packet, stopped}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const POT: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
+const STONE: BlockPos = BlockPos { x: 0, y: -60, z: 2 }
+const COPPER: BlockPos = BlockPos { x: 2, y: -60, z: 2 }
+const TABLE: BlockPos = BlockPos { x: -2, y: -60, z: 0 }
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, c) = one_player(v, rsa, String("use-once"), String("User"), disable_spawns: true)
+    var rig = made
+    rig.console("setblock {STONE.x} {STONE.y} {STONE.z} stone")
+    var s = 0
+
+    // As it is for every other client: one in the pot, and one thrown.
+    assert(left_after(mut rig, c, mut s, POT, "") == 3, "off, a use behind the pot's wasn't one like any other")
+
+    let id = rig.clients[c].id
+    rig.server.set_use_once_for_test(id, true)
+    rig.clients[c].play_bytes = some([])
+    assert(left_after(mut rig, c, mut s, POT, "") == 4, "a snowball was thrown behind the one the pot took")
+    let told = names_kept(mut rig, c)
+    for name in ["block_changed_ack", "block_update", "container_set_content"] {
+        assert(told.contains(String(name)), "a use left out wasn't followed by {name}: {told}")
+    }
+    // A client from 1.17 to 1.20.6 says where it stands before it uses an item by itself, and its
+    // translator ends the tick behind it, as two places in one tick end the connection.
+    for between in ["punch", "pong", "tick", "stands, end"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 4, "a snowball was thrown behind the pot's use and a {between}")
+    }
+    // Any of these ends the click, so what's behind it is another.
+    for between in ["move", "look", "end", "slot", "ticks", "stands, end, stands, end", "stands, end, end", "walks, end"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 3, "after a {between} the next use was still left out")
+    }
+    // One who rides can be somewhere else to their client than to the server, as in a boat up to
+    // 1.20.1, and the server takes only the look of their move.
+    rig.console("summon horse 0.5 -60 0.5 \{NoAI:1b,Tame:1b,Tags:[\"mount\"]\}")
+    rig.tick()
+    let rode = answer(mut rig, "ride User mount @e[tag=mount,limit=1]")
+    assert(rode.contains("started riding"), "the player isn't riding: {rode}")
+    rig.tick()
+    rig.accept_pending(c)
+    for between in ["stands, end", "walks, end"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 4, "a rider threw a snowball behind the pot's use and a {between}")
+    }
+    for between in ["look", "end", "walks, end, end", "ticks"] {
+        assert(left_after(mut rig, c, mut s, POT, between) == 3, "after a rider's {between} the next use was still left out")
+    }
+    rig.console("ride User dismount")
+    rig.console("kill @e[tag=mount]")
+    rig.console("tp User 0.5 -60 0.5 0 0")
+    rig.accept_pending(c)
+    assert(left_after(mut rig, c, mut s, POT, "walks, end") == 3, "off the horse, the use after a walk was left out")
+    // Nothing took the first use, so the snowball's thrown, as vanilla's client goes on.
+    assert(left_after(mut rig, c, mut s, STONE, "") == 4, "a use behind one that stone didn't take was left out")
+
+    // Two clicks in one tick are two: the same use again isn't the rest of the first.
+    ready(mut rig, "snowball", 5)
+    for _ in 0..2 { by_itself(mut rig, c, mut s, 0) }
+    rig.tick()
+    assert(counted(mut rig, "snowball") == 3, "two clicks at the air in one tick didn't throw two")
+
+    // The other hand's use on the block is left out too, and isn't where the first wasn't taken.
+    assert(not torch_placed(mut rig, c, mut s, "snowball", POT, false), "a torch was placed behind the pot's use")
+    assert(torch_placed(mut rig, c, mut s, "snowball", STONE, false), "a torch wasn't placed behind a use that stone didn't take")
+    // What the item did to the block takes the click as well.
+    assert(not torch_placed(mut rig, c, mut s, "honeycomb", COPPER, false), "a torch was placed behind the honeycomb's use")
+    let waxed = answer(mut rig, "execute if block {COPPER.x} {COPPER.y} {COPPER.z} minecraft:waxed_copper_block")
+    assert(waxed.contains("passed"), "the honeycomb didn't wax the copper: {waxed}")
+    // So does an item used by itself: one thrown, one drawn, one eaten at once and one that shot.
+    for item in ["snowball", "shield", "apple[consumable=\{consume_seconds:0\},food=\{nutrition:1,saturation:1,can_always_eat:true\}]", "crossbow[charged_projectiles=[\{id:arrow\}]]"] {
+        assert(not torch_placed(mut rig, c, mut s, item, STONE, true), "a torch was placed behind the use of {item} by itself")
+    }
+    // A stick does nothing by itself, so it's the other hand's turn.
+    assert(torch_placed(mut rig, c, mut s, "stick", STONE, true), "a torch wasn't placed behind the use of a stick")
+
+    // With nothing in the main hand: a beehive without honey passes the click on, a
+    // grindstone doesn't.
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} beehive")
+    assert(torch_placed(mut rig, c, mut s, "air", TABLE, false), "a torch wasn't placed on a beehive, which passed the click on")
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} grindstone[face=floor]")
+    assert(not torch_placed(mut rig, c, mut s, "air", TABLE, false), "a torch was placed behind the use that opened a grindstone")
+    rig.send(c, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.tick()
+
+    // Vanilla's client stops at a use that fails on a block too: a poppy can't stand on stone.
+    assert(not torch_placed(mut rig, c, mut s, "poppy", STONE, false), "a torch was placed behind a poppy that failed on stone")
+    // Nor can a bush of sweet berries, which they're too full to eat then.
+    assert(not torch_placed(mut rig, c, mut s, "sweet_berries", STONE, false), "a torch was placed behind sweet berries that failed on stone")
+    // In adventure mode only what can go on the block fails there, the rest passes the click on.
+    rig.console("gamemode adventure User")
+    let torch = "torch[can_place_on=\{blocks:\"stone\"\}]"
+    assert(torch_placed(mut rig, c, mut s, "poppy", STONE, false, torch), "a torch wasn't placed behind a poppy that can't go on stone in adventure mode")
+    assert(not torch_placed(mut rig, c, mut s, "poppy[can_place_on=\{blocks:\"stone\"\}]", STONE, false, torch), "a torch was placed behind a poppy that failed on stone in adventure mode")
+    rig.console("gamemode survival User")
+
+    // The last pearl goes in the pot, and the client shows the cooldown of one it thought it threw.
+    ready(mut rig, "ender_pearl", 1)
+    rig.clients[c].play_bytes = some([])
+    on_block(mut rig, c, mut s, POT, 0)
+    by_itself(mut rig, c, mut s, 0)
+    rig.tick()
+    let cooled = names_kept(mut rig, c)
+    assert(cooled.contains(String("cooldown")), "the cooldown of the pearl the pot took wasn't taken back: {cooled}")
+
+    // An entity's use of what's held comes where a block's does: a cow gives milk, and the other
+    // hand does nothing; a pig does nothing with a stick, and it throws.
+    let cow = summoned(mut rig, c, "cow")
+    assert(thrown_behind(mut rig, c, mut s, cow, "bucket") == 5, "a snowball was thrown behind the milking of a cow")
+    let milk = answer(mut rig, "clear User minecraft:milk_bucket 0")
+    assert(milk.contains("1 "), "the cow gave no milk: {milk}")
+    let pig = summoned(mut rig, c, "pig")
+    assert(thrown_behind(mut rig, c, mut s, pig, "stick") == 4, "a snowball wasn't thrown behind a stick's use on a pig")
+
+    // Behind a use that opened a menu, which has no slot for the other hand, it's sent by itself.
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} crafting_table")
+    rig.clients[c].play_bytes = some([])
+    assert(not torch_placed(mut rig, c, mut s, "stick", TABLE, false), "a torch was placed behind the use that opened a crafting table")
+    let shown = names_kept(mut rig, c)
+    assert(shown.contains(String("open_screen")) and shown.contains(String("set_player_inventory")), "the other hand's slot wasn't sent with a menu open: {shown}")
+    rig.send(c, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.tick()
+    // A lectern's menu has none of the player's slots, so the main hand's is sent by itself too.
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} air")
+    rig.console("setblock {TABLE.x} {TABLE.y} {TABLE.z} lectern[has_book=true]\{Book:\{id:\"written_book\",count:1,components:\{written_book_content:\{title:\"A\",author:\"B\",pages:[\"C\"]\}\}\}\}")
+    ready(mut rig, "snowball", 5)
+    rig.clients[c].play_bytes = some([])
+    on_block(mut rig, c, mut s, TABLE, 0)
+    by_itself(mut rig, c, mut s, 0)
+    rig.tick()
+    let read = names_kept(mut rig, c)
+    assert(read.contains(String("open_screen")) and read.contains(String("set_player_inventory")), "the main hand's slot wasn't sent with a lectern open: {read}")
+    assert(counted(mut rig, "snowball") == 5, "a snowball was thrown behind the use that opened a lectern")
+    rig.send(c, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+    rig.tick()
+
+    rig.server.set_use_once_for_test(id, false)
+    assert(torch_placed(mut rig, c, mut s, "honeycomb", COPPER, false), "off again, the torch wasn't placed behind the honeycomb's use")
+    assert(left_after(mut rig, c, mut s, POT, "") == 3, "off again, a use behind the pot's was left out")
+    stopped(mut rig)
+    println("ok")
+}
+
+// The ID of a mob of the kind `kind` put in front of the player, those before it gone.
+fn summoned(rig: mut Rig, c: usize, kind: str) -> i32 {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    let before = rig.clients[c].seen.len()
+    rig.console("summon {kind} 0.5 -60 2.5 \{NoAI:1b\}")
+    rig.tick()
+    assert(rig.clients[c].seen.len() > before, "the {kind} wasn't seen")
+    return rig.clients[c].seen[before]
+}
+
+// How many of 5 snowballs in the other hand are left after `item` was used on the entity `id`, and
+// the snowballs by themselves right behind it.
+fn thrown_behind(rig: mut Rig, c: usize, s: mut i32, id: i32, item: str) -> i32 {
+    ready(mut rig, item, 1)
+    rig.console("item replace entity User weapon.offhand with minecraft:snowball 5")
+    rig.tick()
+    rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    by_itself(mut rig, c, mut s, 1)
+    rig.tick()
+    return counted(mut rig, "snowball")
+}
+
+// The names of the packets kept of what the client was sent, which are kept no longer.
+fn names_kept(rig: mut Rig, c: usize) -> List<String> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    if let kept = rig.clients[c].play_bytes { for (p, _) in kept { out.push(names[usize.wrap(p)].copy()) } }
+    rig.clients[c].play_bytes = none
+    return out
+}
+
+// An empty pot, and `count` of `item` in the player's main hand.
+fn ready(rig: mut Rig, item: str, count: i32) {
+    rig.console("clear User")
+    rig.console("setblock {POT.x} {POT.y} {POT.z} air")
+    // What the pot held, which the player could pick up.
+    rig.console("kill @e[type=item]")
+    rig.console("setblock {POT.x} {POT.y} {POT.z} decorated_pot")
+    rig.console("item replace entity User hotbar.0 with minecraft:{item} {count}")
+    rig.tick_n(5)
+}
+
+// A use of the hand `hand` on the top of the block at `pos`.
+fn on_block(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, hand: i32) {
+    s += 1
+    rig.send(c, packet(ServerboundUseItemOn { hand: hand, pos: pos, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: s }, State.Play))
+}
+
+// How many of 5 snowballs the player has left after a use on the block at `pos`, then `between`,
+// then a use of the snowballs by themselves.
+fn left_after(rig: mut Rig, c: usize, s: mut i32, pos: BlockPos, between: str) -> i32 {
+    ready(mut rig, "snowball", 5)
+    on_block(mut rig, c, mut s, pos, 0)
+    for one in between.split(", ") { comes_between(mut rig, c, one) }
+    by_itself(mut rig, c, mut s, 0)
+    rig.tick()
+    return counted(mut rig, "snowball")
+}
+
+fn comes_between(rig: mut Rig, c: usize, between: String) {
+    if between == "punch" {
+        rig.send(c, named(String("punch"), Writer.new()))
+    } else if between == "pong" {
+        rig.send(c, packet(ServerboundPong { token: 7 }, State.Play))
+    } else if between == "tick" {
+        rig.tick()
+    } else if between == "ticks" {
+        rig.tick_n(3)
+    } else if between == "stands" or between == "walks" {
+        rig.send(c, packet(ServerboundMovePlayerPosRot { x: if between == "walks" { 0.6 } else { 0.5 }, y: -60.0, z: 0.5, y_rot: 0.0f32, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+    } else if between == "end" {
+        rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    } else if between == "move" {
+        var w = Writer.new()
+        w.f64(0.5)
+        w.f64(-60.0)
+        w.f64(0.5)
+        w.u8(1u8)
+        rig.send(c, named(String("move_player_pos"), w))
+    } else if between == "look" {
+        var w = Writer.new()
+        w.f32(10.0f32)
+        w.f32(20.0f32)
+        w.u8(1u8)
+        rig.send(c, named(String("move_player_rot"), w))
+    } else if between == "slot" {
+        var w = Writer.new()
+        w.i16(0i16)
+        rig.send(c, named(String("set_carried_item"), w))
+    }
+}
+
+// A use of what the hand `hand` holds by itself.
+fn by_itself(rig: mut Rig, c: usize, s: mut i32, hand: i32) {
+    s += 1
+    rig.send(c, packet(ServerboundUseItem { hand: hand, sequence: s, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+}
+
+// How many of `item` the player has, 1 to 5.
+fn counted(rig: mut Rig, item: str) -> i32 {
+    let said = answer(mut rig, "clear User minecraft:{item} 0")
+    for n in 1..6 {
+        if said.contains("{n} ") { return n }
+    }
+    panic("no count in: {said}")
+}
+
+// Whether the `torch` in the off hand is placed on the block at `pos`, by a use right behind the
+// main hand's of `item` on it, and by itself too where `alone`.
+fn torch_placed(rig: mut Rig, c: usize, s: mut i32, item: str, pos: BlockPos, alone: bool, torch: str = "torch") -> bool {
+    rig.console("setblock {pos.x} {pos.y + 1} {pos.z} air")
+    rig.console("setblock {COPPER.x} {COPPER.y} {COPPER.z} copper_block")
+    // Lets go of what the last one began, a shield held up.
+    rig.send(c, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: pos, direction: 0u8, sequence: 0 }, State.Play))
+    ready(mut rig, item, 1)
+    rig.console("item replace entity User weapon.offhand with minecraft:{torch} 5")
+    rig.tick()
+    on_block(mut rig, c, mut s, pos, 0)
+    if alone { by_itself(mut rig, c, mut s, 0) }
+    on_block(mut rig, c, mut s, pos, 1)
+    rig.tick()
+    return answer(mut rig, "execute if block {pos.x} {pos.y + 1} {pos.z} minecraft:torch").contains("passed")
+}

@@ -1,6 +1,6 @@
 ---
 title: Worlds
-description: The calcite_v1 functions in the world group.
+description: Create, copy, save and restore worlds, set their time, weather, border and difficulty, and play sounds and particles.
 ---
 
 # Worlds
@@ -15,7 +15,7 @@ A loaded world by its dimension's ID.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global | none | `core` | version-resilient |
+| 51 | 1.0 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ A world's dimension ID.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen | none | `core` | version-resilient |
+| 52 | 1.0 | region, global, worldgen, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Creates or loads a world at run time. The returned handle starts pending. Query 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 53 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Queues unload of a world the plugin created at the tick barrier and returns pend
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 54 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ The top of a column by one of vanilla's heightmaps, from the world as it is whil
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region | none | `core` | version-resilient |
+| 55 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Plays a sound in the calling region's world for players in vanilla sound range. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region | none | `core` | version-resilient |
+| 56 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -128,11 +128,11 @@ Returns 0 on success.
 
 ## world_particles
 
-Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types that need options return `unsupported`.
+Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types with options return `unsupported`: show those with `particle_show`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region | none | `core` | version-resilient |
+| 57 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Reports whether the requested world is pending, published or failed. A pending o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 170 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Reads the real border of a loaded world, including accepted changes queued in th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global | none | `core` | version-resilient |
+| 190 | 1.1 | global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Queues a change to the real border diameter, applied at the tick barrier after a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 191 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Queues a change to the real border center, applied at the tick barrier after a s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 192 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Queues the selected world's player-versus-player combat toggle at the tick barri
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 193 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Queues the selected world's spawn_mobs rule override at the tick barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 194 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Sets the selected world's difficulty. Applied at the tick barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 195 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Sets the selected world's default clock. Applied at the tick barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 196 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Sets the selected world's weather. Applied at the tick barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global | `world_write` | `core` | version-resilient |
+| 197 | 1.1 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -323,11 +323,11 @@ Returns 0 on success.
 
 ## world_snapshot
 
-Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 199 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -341,11 +341,11 @@ Returns 0 on success.
 
 ## world_rollback
 
-Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 200 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -359,11 +359,11 @@ Returns 0 on success.
 
 ## world_delete
 
-Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 201 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Reads one live heightmap column in a published world's full chunk, including out
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global | none | `core` | version-resilient |
+| 225 | 1.5 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Queues a temporary loading ticket for one destination chunk after a successful c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global | `world_write` | `core` | version-resilient |
+| 226 | 1.5 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Queues a conditional restore of related blocks, dropped items and player slots. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region | `world_write` | `core` | version-resilient |
+| 230 | 1.5 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Sets what this plugin watches of a world's changes. While any plugin watches, th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global | `action_audit` | `core` | version-resilient |
+| 258 | 1.11 | region, global, server, live | `action_audit` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -450,17 +450,17 @@ int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t ki
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `kinds` | `u32` | 1 for blocks, add 2 for container slots and block entity data, 4 for dropped items and 8 for item frames, paintings, armor stands, boats, minecarts and end crystals, or 0 to stop. |
+| `kinds` | `u32` | 1 for blocks, add 2 for container slots and block entity data, 4 for dropped items and 8 for item frames, paintings, armor stands, boats, minecarts and end crystals, or 0 to stop. From API 1.42 on, add 16 for each slot of what item frames, armor stands, chest boats, chest and hopper minecarts and ender chests hold, which has 8 with it. An older server refuses 16 with `bad_argument`. |
 
 Returns 0 on success.
 
 ## world_changes_read
 
-Reads a page of the changes kept for a watched world, oldest first, without using them up for another plugin. Asking for changes from a number on says this plugin is done with those before it, which the server forgets once every plugin watching the world is. It keeps at most 262,144 changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that can't read the world.
+Reads a page of the changes kept for a watched world, oldest first, without using them up for another plugin. Asking for changes from a number on says this plugin is done with those before it, which the server forgets once every plugin watching the world is. It keeps at most 262,144 changes or 32 MiB of data and drops the oldest past that, which the page counts as missed. A new log begins when the server starts, when the world is loaded again and when a plugin starts watching a world none was watching. A number from an earlier log gives a page from the oldest change kept and 9,223,372,036,854,775,807 missed, as nobody counted what changed in between. Returns `not_found` for a world this plugin doesn't watch yet and `wrong_phase` in a call that can't read the world. A page also has the kinds of change only another plugin asked for, and later servers may add kinds, so skip those you don't know.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global | `action_audit` | `core` | version-resilient |
+| 259 | 1.11 | region, global, server, live | `action_audit` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -469,18 +469,18 @@ int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `from` | `i64` | The number of the first change to read, from the last page, or 0 for the oldest kept. |
+| `from` | `i64` | The number of the first change to read, from the last page, or 0 for the oldest kept, with nothing missed. |
 | `most` | `i32` | The most changes to read, from 1 to 16,384. A page is at most 1 MiB, or one larger change alone. |
 
-Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost, 7 an item frame, painting, armor stand, boat, minecart or end crystal put up, 8 one gone), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's before is instead its UUID and that of the one it joined, or zeros, each as two `i64`s, and its after the stack. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, with the player who ran it as its actor, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long. Kinds 7 and 8 give the entity's UUID as an item's, and its data as after.
+Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` number of the first change here, the `i64` count missed, the `i64` count still waiting, and the `i32` counts of changes and causes. Each change is 56 bytes: `i64` game time, `i32` x, y and z, `u32` old and new block states, `i32` slot or -1, `i32` kind (0 a block, 1 block entity data, 2 a slot, 3 an item dropped into the world, 4 taken by a player, mob or hopper, 5 joined to another, 6 lost, 7 an item frame, painting, armor stand, boat, minecart or end crystal put up, 8 one gone, 9 a slot of what an entity or an ender chest holds), `i32` index of its cause, `i32` lengths of its data before and after, and 8 zero bytes. Each cause is the `i32` cause, `i32` flags (1 has an actor, 2 has a place), the actor's UUID as two `i64`s, `i32` x, y and z it came from, then the entity type and the plugin ID, each an `i32` length and UTF-8. Every change's data before and after follows, in order, as NBT. An item's after is the stack, and its before two UUIDs, each as two `i64`s: its own, then that of the player or mob who threw it for kind 3 and of the one it joined for kind 5, or zeros. Causes are those of `world_guards_set`, and 0 something else, 1 a player, 2 a plugin, 3 a command, with the player who ran it as its actor, 19 a hopper, 28 redstone, 29 a portal and 30 an item that lay too long. Kinds 7 and 8 give the entity's UUID as an item's, and its data as after. Kind 9 has as its before the holder's UUID as two `i64`s, its entity type as an `i32` length and UTF-8, and then the stack as NBT, empty for none, and as its after the stack. An ender chest's holder is its player, where they are, as `minecraft:player`. A frame has slot 0, and its block states are how far its item was and is turned, from 0 to 7. An armor stand's slots are 0 main hand, 1 off hand, 2 feet, 3 legs, 4 chest and 5 head. With 16 asked for, what an entity held when it broke is in the data of its kind 8 and has no changes of its own.
 
 ## world_guards_set
 
-Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates and tripwires, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. Returns `bad_argument` for a malformed box or any other cause.
+Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all it says about those only, or about all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity put up or changed, or the item used where it has a part in it, which it hasn't in setting a repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the entity opened; and 49, about the item. A name counts in every registry that has it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the same number are one place for what comes from outside. Returns `bad_argument` for a malformed box, a message too long to show or lists longer than they may be, and for any other cause, or one that is about no type in a box with a list of types. A message that is a text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT, `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global | `world_write` | `core` | version-resilient |
+| 260 | 1.11 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -489,17 +489,17 @@ int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t*
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and the `u32` count of mob lists. Then 80 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, the `u32` tag `player_boxes_changed` tells of or 0, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 2, 3, or 36 or more, then the `u32` list of the mobs its 33 and 52 are about, or 0 for all, and 4 zero bytes. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, each message, a `u32` length and UTF-8, and each mob list, a `u32` count and entity type IDs written as messages are. Groups, messages and lists count from 1, and 0 is none. |
+| `boxes` | `bytes` | Little-endian, at most 65,536 boxes and 8 MiB, or none to guard nothing. First the `u32` counts of boxes, groups, corners and messages, the `u32` group no box refuses, and the `u32` count of lists. Then 80 bytes for each box: the `i32` lowest x, y and z, the `i32` highest x, y and z, both inside the box, the `i32` priority, the `u32` group of its members, the `u32` index of the first corner of a polygon it's cut down to and the `u32` count of those, 3 to 1,024, or 0 for the whole box, the `u32` message a refused player is shown, the `u32` tag `player_boxes_changed` tells of or 0, then three `u64` masks with one bit for each cause, `1 << cause`: those denied, those allowed, and those denied only where they come from outside the box, which can't be 2, 3, or 36 or more, then the `u32` list of the mobs its 33 and 52 are about, or 0 for all, the `u16` list of the types all it says is about, one of the first 4,096, plus 32,768 for all but those, or 0 for everything, and the `u16` number of the boxes it's one place with, or 0. Those two were 4 zero bytes before 1.40. Then each group, a `u32` count, 4 zero bytes and its players' UUIDs as two `i64`s, each corner, `i32` x and z, each message, a `u32` length and UTF-8, at most 65,535 bytes in Modified UTF-8, or since 1.40, with the length's highest bit set, at most 64 KiB of a text component's NBT as `player_send` takes it, and each list, a `u32` count and IDs written as messages are, of entity types for mobs, and of blocks, entity types and items, or their tags after a `#`, for types. Use `types` to protect a plugin's own mobs from player attacks. As in 1.0, boxes without `types` still protect `pickable` objects against direct hits and projectiles through `ACT_BREAK` and `ACT_PLACED_HURT`. Tags and names like `:bat` match only in `types`. The old `mobs` list still takes entity type IDs for spawning alone. Only lists used by `types` count toward the limit of 65,536 names per call, and each shared list counts once. Groups, messages and lists count from 1, and 0 is none. |
 
 Returns 0 on success.
 
 ## world_edit
 
-Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
+Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with the next tick, changes the blocks in the order given, at most `rate` in a tick, loads the chunks it needs as it reaches them, and goes on if the plugin unloads. Blocks it replaces drop nothing, whatever they hold. A block that isn't the expected one, or that another plugin's box refuses, is left as it is and counted as a conflict. Follow it, and get the rows that undo it, with `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit still running when the server stops isn't finished later, and one whose undo rows find no more room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global | `world_write` | `core` | version-resilient |
+| 261 | 1.11 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -508,21 +508,21 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. |
+| `flags` | `u32` | `BLOCK_UPDATE_*` flags for each block, as for `block_set`. Bit 31 keeps no undo rows. Bit 30, from API 1.31 on, lets `world_edit_read` give them while the edit runs, and can't go with bit 31. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to change in a tick, from 1 to 65,536. A world's edits share 65,536. |
 | `actor_most` | `i64` | The most significant half of the UUID of the player it's for, or 0. |
 | `actor_least` | `i64` | The least significant half, or 0. |
-| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. |
+| `rows` | `bytes` | The blocks, little-endian: `i32` x, y and z, the `u32` state expected there now or 0xFFFFFFFF for any, the `u32` state to set, then the `i32` length of its block entity's data and that data as an NBT compound. A negative length is another kind of row: -1 sets a line of blocks, whose `i32` count going east follows; -2 sets a biome, the state being its registry ID, in as many 4 by 4 by 4 cells going up as the `i32` that follows; -3 adds an entity, the `i32` length of its NBT and the NBT following; and -4 removes one and all that rides it but players, its UUID following as two `i64`s. -6 sets a box: 12, then three `i32` sizes, east, up and south, of at most 268,435,456 blocks in all. It goes chunk by chunk, and in each of them east, south and then up. -7 names a set of states and -8 a mix of them, for the rows after it in this call: a number from 0 to 63 as x, 0 as y and z, the `i32` length of the rest, then 1 to 4,096 pairs of `u32`s. A set's are the first and the last state of each range, and its expected state is 0 for those or 1 for all but those, its state 0. A mix's are a state and how much it weighs, at least 1 and 2,147,483,647 in all, and its expected state and state are the low and the high half of a seed. A block, line or box then has 0xC0000000 plus the number of a set as the state expected, or plus that of a mix as the one to set, but not with a block entity's data. A block that a set leaves out is gone through and isn't a conflict. A mix picks by the block's place and the seed alone, the same in every version. Naming one counts towards `rate` as many blocks as it has pairs. From API 1.33 on, -9 sets slots of the container there and leaves the others and the block, though a chiseled bookshelf, a jukebox and a lectern then show in their state what they hold: 0 for the state to set, the `i32` length of the rest, then for each of 1 to 256 slots, none of them twice, its `i32` number, the `i32` length of the stack expected in it or -1 for any, the `i32` length of the stack to put there, and both as NBT compounds without a slot, as `world_changes_read` gives them, or empty for none. Slot -1 is what the block entity keeps besides items, such as a sign's text or a jukebox's record. Each slot counts as a block does. A loot table in slot -1 fails, as the loot would take the place of all the container holds. One that doesn't hold what's expected is a conflict, as are all of them with no block entity there or loot not rolled yet, and one that wouldn't keep the stack fails. A stack isn't an item made or lost, so no event asks about it. -5 places the rows after it, up to the next -5: 0 as the length, and as its expected state a `BlockMirror` and as its state a `BlockRotation`. They are mirrored, then turned about the block at 0, 0, 0, then moved by its x, y and z. That goes for blocks' states and entities too, and an entity upside down stays upright, but for item frames and paintings. Biomes go to the cell the corner of theirs lands in. A state that's expected is compared as given, and -4 isn't changed. One such row may come on top of 1 MiB. An older server refuses an edit with any of these with `bad_argument`. |
 
 Result: `i64`. The edit's number.
 
 ## world_edit_read
 
-How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
+How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the last block changed first, or for a `world_copy` what it copied. Give those rows to `world_edit` to undo it; each expects the block the edit left, so what changed since stays. An edit queued with bit 30 of its `flags`, or a copy with 4 in its `kinds`, gives its rows while it runs too, in the order it made them, so what undoes it is those rows from the last to the first. A row never changes once it can be read, and a tick's rows can be read from the packet phase of that tick on. Reading such an edit from a number above 0 says this plugin has the rows before it, which the server forgets if the call succeeds, and they no longer count towards the 64 MiB. A read from before the first row still held gives no rows, only the number to go on from. While the server is paused with no players on it, such an edit waits, as no plugin is called. An ended edit is kept for 12,000 ticks. Returns `not_found` for any other edit, and in the tick it's queued.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global | `world_write` | `core` | version-resilient |
+| 262 | 1.11 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -532,10 +532,10 @@ int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, i
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `edit` | `i64` | The edit's number. |
-| `from` | `i64` | How many undo rows to skip, from the last page, or 0. |
-| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB, or one larger row alone. |
+| `from` | `i64` | How many rows to skip, from the last page, or 0. |
+| `most` | `i32` | The most undo rows to read, from 0 to 65,536. A page is at most 1 MiB. Only edits and copies without streaming can return a larger row alone. |
 
-Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), 4 zero bytes, then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all. Undo rows as `world_edit` takes them follow.
+Result: `bytes`. Little-endian: the `i32` state (0 waiting, 1 running, 2 done, 3 stopped), the `u32` count of conflicts that another plugin's box refused, which stops at its maximum (bytes 4 to 7 are zero unless the edit uses bit 30 on API 1.31 or later), then as `i64`s the blocks gone through, all its blocks, those changed, conflicts, those that failed, how many undo rows to skip next time, and how many there are in all, those forgotten too. Undo rows as `world_edit` takes them follow.
 
 ## world_edit_end
 
@@ -543,7 +543,7 @@ Stops one of this plugin's edits where it is as the next tick starts, keeping th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global | `world_write` | `core` | version-resilient |
+| 263 | 1.11 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -558,11 +558,11 @@ Returns 0 on success.
 
 ## world_copy
 
-Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. Add the same offset to every row's place to paste them elsewhere. A copy that would hold more than 64 MiB with this plugin's edits stops there. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
+Queues a copy of a box anywhere in a world into rows `world_edit` takes. It starts with the next tick, reads at most `rate` blocks in a tick and loads the chunks it needs as it reaches them, one after another. Follow it with `world_edit_read`, which gives the rows once it's done, the first copied first, and forget it with `world_edit_end`. What changes behind it while it runs isn't in it. To paste them elsewhere, add the same offset to every row's place or, from API 1.34 on, put a row -5 before them, which can mirror and turn them too. A copy that would hold more than 64 MiB with this plugin's edits stops there, so read a larger one while it runs, with 4 in `kinds`. With 4 in `kinds`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Returns `budget_exceeded` for more than 268,435,456 blocks or with no room left, and `bad_argument` for a box the wrong way round or outside the world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global | `world_write` | `core` | version-resilient |
+| 264 | 1.11 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
@@ -572,7 +572,389 @@ int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `box` | [`layout:BlockBox`](types.md#blockbox) | The box, both corners in it. |
-| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. |
+| `kinds` | `u32` | What to copy besides blocks and block entity data: 1 for biomes, 2 for entities but players. Add 4, from API 1.31 on, to read the rows while it runs, as `world_edit_read` says. An older server refuses it with `bad_argument`. |
 | `rate` | `i32` | The most blocks to read in a tick, from 1 to 65,536. A world's edits and copies share 65,536. |
 
 Result: `i64`. The copy's number, as an edit's.
+
+## particle_show
+
+Shows particles of any vanilla type, with the options `/particle` takes, such as the color of `minecraft:dust` or the block of `minecraft:block`. The position must be in the calling region unless `player` is given. Returns `bad_argument` for a type or options that vanilla doesn't read or an item that can't be sent, and `unsupported` for a particle type that a plugin registered.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 276 | 1.18 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `particle` | `bytes` | A nameless binary NBT compound: `type`, and the type's options, as in `/particle`. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
+| `count` | `i32` | How many. With 0, one particle that moves along `spread` at `speed`. |
+| `speed` | `f32` | Their speed. |
+| `flags` | [`enum:ParticleFlag`](types.md#particleflag) | `ParticleFlag` bits, or 0. Other bits return `bad_argument`. |
+| `player` | [`handle:player`](README.md#handles) | The only player to send them to, who must be in this region and in `world`. Null for every player within 32 blocks, or 512 with `force`. May be the null handle. |
+
+Returns 0 on success.
+
+## chunk_loaded
+
+Whether a chunk of any loaded world is loaded, so its blocks can be read. It loads nothing: ask for a chunk with `terrain_request`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 279 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Returns 1 for yes and 0 for no.
+
+## chunk_load
+
+Loads a chunk before it returns, making it if nothing has, so its blocks can be read. The server waits for it, as Paper does, and that time doesn't count toward the plugin's budgets. Returns 0 where the server can't wait, as for an event in the middle of an entity's tick or while a chunk loads or unloads, or once a tick has waited 15 seconds for plugins' files and chunks, less where `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds: the chunk may be there in a later tick. The chunk isn't kept: it can unload again a few ticks later. Only WebAssembly plugins can wait for one: a native plugin gets `unsupported` for a chunk that isn't loaded, and asks with `terrain_request`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 291 | 1.20 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_load(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Returns 1 for yes and 0 for no.
+
+## world_uuid
+
+A world's own UUID, the same after a restart: the one Bukkit left in `uid.dat` in the world's folder, or one made from the world's seed and dimension.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 295 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layout:Uuid`](types.md#uuid). The UUID.
+
+## world_sound
+
+Plays a sound to every player near enough to hear it, named as `player_sound` names it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 298 | 1.20 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+
+Returns 0 on success.
+
+## world_state
+
+Reads a loaded world's time, weather, difficulty and settings, with what this call set through `world_set_*` counted in. The moon follows a time set in this call once it's applied. `server_tick` gives the game time, which every world shares. Returns `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldState`](types.md#worldstate). The world's state.
+
+## world_game_rule
+
+Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `rule` | `str` | The rule's ID, such as `minecraft:keep_inventory`. `minecraft:` can be left out. |
+
+Result: `str`. `true`, `false` or a whole number, as `/gamerule` shows it.
+
+## world_guards_read
+
+The boxes this plugin guards in a world, such as those it finds there after a restart. It gives what holds now, so not what the same call has set, and never another plugin's. Put the pages together and `world_guards_set` takes them as they are. The boxes come highest priority first and otherwise as they were given, the members of each group by their UUIDs, and names with their namespace. A plugin with none there reads a set of no boxes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 437 | 1.40 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | `i64` | How many bytes to skip: 0, then as many as were read. Read all the pages in one call, as each is of the boxes that hold then. |
+
+Result: `bytes`. Little-endian: the `i64` number of bytes there are in all, then up to 1 MiB of them from `from`, as `world_guards_set` takes them, and none past the end.
+
+## chunk_entities_loaded
+
+Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again while it stays loaded, so check and search in the same call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Returns 1 for yes and 0 for no.
+
+## world_game_features
+
+Lists the game features enabled in a loaded world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
+## world_void_damage
+
+Reads the rule with any changes queued by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldVoid`](types.md#worldvoid). Void damage for living entities in one loaded world.
+
+## world_set_void_damage
+
+Queues the rule at the tick barrier until this world unloads. Rejects negative damage and nonfinite values with `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether to apply void damage. |
+| `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+
+Returns 0 on success.
+
+## world_sound_with
+
+Like `world_sound` with optional playback settings. A fixed range, or the one a plugin registered the sound with, replaces the volume-based radius. Only players strictly inside it are sent the sound, and the client still fades it out by its volume.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.
+
+## world_clock
+
+Read a running or paused clock in this world. Includes time changes queued by this call. An invalid key gives `bad_argument` and an unknown key gives `not_found`. `paused` is the clock's own pause and stays false while `/tick freeze` holds the clocks. A world that's gone gives `stale_handle` and one still opening gives `pending`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `name` | `str` | A `world_clock` key or the empty string for the default. |
+
+Result: `bytes`. An NBT compound with `name` (string), `ticks` (long), `fraction` and configured `rate` (floats), and the byte flags `paused`, `advance_time`, `is_default` and `own_clocks`. Empty when the world has no default and none was named.
+
+## terrain_request_batch
+
+Requests temporary loading tickets for all the chunks or none. Loading can generate terrain. Subscribe to `terrain_result` first. Shares the ticket limit of the whole server with `terrain_request`. A ready chunk stays loaded until the result is delivered. A reload of the plugin drops the result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
+| `flags` | `u32` | 0. Other bits return `bad_argument`. |
+
+Result: `i64`. A positive number for this request, which its `terrain_result` repeats.
+
+## region_owns_chunks
+
+Check the current call’s ownership of a rectangle of chunks, including both corners. The bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks. This neither loads chunks nor reserves them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `min_x` | `i32` | Lowest chunk X. |
+| `min_z` | `i32` | Lowest chunk Z. |
+| `max_x` | `i32` | Highest chunk X. |
+| `max_z` | `i32` | Highest chunk Z. |
+
+Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.
+
+## world_drop_item
+
+Queues a supplied stack as an item entity without touching an inventory. Checks bindings inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn` scope, protection and cancellation. No player drop events.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The position in the calling region. |
+| `stack` | `bytes` | A nonempty stack as NBT, at most 262144 bytes. |
+| `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
+
+Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.
+
+## world_set_biome_remap
+
+Shows players other biomes in the selected world by replacing biome IDs in packets only. The table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more than once, the last one counts. A world has one table: a new one replaces the old one, even another plugin's, which isn't told and doesn't get its table back. Saved chunks never change, and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes nothing, clears this plugin's table. Each change sends every player there the biomes of all the chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can keep the biomes they were sent with until they are sent again. Returns `bad_argument` when `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` pairs of runtime biome IDs, at most 8,192. An ID is the low 32 bits of the handle from `id_resolve`. |
+
+Returns 0 on success.
+
+## world_clear_biome_remap
+
+Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table stays.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Returns 0 on success.

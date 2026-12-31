@@ -1,0 +1,174 @@
+/// What rides an entity is read with a list of what's left to read, not with a call for each one on top of the
+/// other, which ran out of stack in a tall stack and stopped the server each time its chunk was read (CAL-3012).
+/// A group that branches is read in vanilla's order, `loadPassengersRecursive`, as its IDs, who rides whom, what's
+/// logged and what's saved again show. A stack as tall as saved data can hold is summoned, stands for a while, is
+/// unloaded and saved, and is read again, also after a restart.
+module test.cal_3012
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import storage.entities.{write_entities}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, stopped}
+import world.pos.{ChunkPos}
+
+// An entity with two or three riders at each height, one of them of no type there is, one that nothing can ride,
+// and one with a field that can't be read.
+const BRANCHES: str = #"Tags:["a"],Passengers:[{id:"cow",NoAI:1b,Tags:["b"],Passengers:[{id:"sheep",NoAI:1b,Tags:["c"]},{id:"test:unknown",Passengers:[{id:"pig",Tags:["lost"]}]},{id:"chicken",NoAI:1b,Tags:["d"],Passengers:[{id:"armor_stand",Tags:["e"],Health:"bad"},{id:"pig",NoAI:1b,Tags:["f"]}]}]},{id:"marker",Tags:["g"],Passengers:[{id:"pig",NoAI:1b,Tags:["left"]}]},{id:"pig",NoAI:1b,Tags:["h"],Passengers:[{id:"cow",NoAI:1b,Tags:["i"]},{id:"pig",NoAI:1b,Tags:["j"]},{id:"chicken",NoAI:1b,Tags:["k"]}]}]"#
+// Each of them, in the order they were read: its tag, its ID counted from the lowest's, and what it rides. The
+// marker's rider took the 7th and isn't added.
+const READ: str = "a0- b1a c2b d3b e4d f5d g6a h8a i9h j10h k11h"
+const SAVED: str = "a[b[c d[e f]] g h[i j k]]"
+const LOGGED: str = "  .Passengers[1]: [Warning] Failed to decode value '\"test:unknown\"' from field 'id': Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: test:unknown\n  .Passengers[2].Passengers[0]: [Warning] Expected field 'Health' to contain number, but got STRING"
+// Saved data is at most 512 lists and compounds deep: the chunk's own two, two for each entity, and some for
+// what the highest one has. The tallest vanilla can read again is 254 too.
+const TALL: i32 = 254
+
+fn opened(v: Vanilla, rsa: RsaKey, folder: String) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder, false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add 0 0"))
+    rig.tick_n(6)
+    return rig
+}
+
+// The first tag of each entity in the level `d` that has one, its ID and its vehicle's, as they tick.
+fn tagged(rig: Rig, d: usize) -> List<(String, i32, i32?)> {
+    var out = List<(String, i32, i32?)>()
+    for (p, _, _, mount, _) in rig.server.entity_turns(d) {
+        if not p.tags.is_empty() { out.push((p.tags[0].copy(), p.id, mount)) }
+    }
+    return out
+}
+
+// The tags of what's saved in `tag`, each with those of what rides it.
+fn shape(tag: Tag) -> String {
+    let Tag.Compound(m) = tag else return String("?")
+    var out = String()
+    if let Tag.List(tags) = m.find("Tags") {
+        for t in tags { if let Tag.Str(s) = t { out.push_str(s) } }
+    }
+    if let Tag.List(riders) = m.find("Passengers") {
+        var each = List<String>()
+        for r in riders { each.push(shape(r)) }
+        out.push_str("[{each.join(" ")}]")
+    }
+    return out
+}
+
+// What's saved of the entities of chunk 0, 0 of the level in `folder`.
+fn saved(folder: String) -> String {
+    var storage = RegionStorage.new("{folder}/dim0/entities", false)
+    var lines = List<Entry>()
+    let chunk = storage.read(ChunkPos { x: 0, z: 0 }, mut lines)! else panic("chunk 0, 0 isn't saved")
+    storage.close()!
+    let Tag.Compound(m) = chunk else panic("the chunk isn't a compound")
+    let Tag.List(all) = m["Entities"] else panic("the chunk's entities aren't a list")
+    var out = List<String>()
+    for e in all { out.push(shape(e)) }
+    out.sort()
+    return out.join(" ")
+}
+
+// `BRANCHES` read from its chunk, or summoned: the same either way, but for where what's logged says it was.
+fn branches(v: Vanilla, rsa: RsaKey, summon: bool) {
+    let folder = temp_dir()!
+    if not summon {
+        let root = parse("\{id:\"pig\",NoAI:1b,Pos:[4.5d,-60.0d,4.5d],{BRANCHES}\}")!
+        make_dir_all("{folder}/dim0/entities")!
+        var storage = RegionStorage.new("{folder}/dim0/entities", false)
+        var lines = List<Entry>()
+        let pos = ChunkPos { x: 0, z: 0 }
+        storage.write([(pos, some(encode_tag(write_entities(pos, some([root]))!, Compression.Deflate)))], 0, mut lines)!
+        storage.close()!
+    }
+    var rig = opened(v, rsa, folder.copy())
+    if summon {
+        rig.console("summon pig 4.5 -60 4.5 \{NoAI:1b,{BRANCHES}\}")
+        rig.tick_n(2)
+    }
+    let all = tagged(rig, 0)
+    var names = Map<i32, String>()
+    for (tag, id, _) in all { names.insert(id, tag.copy()) }
+    var read = List<String>()
+    for (tag, id, mount) in all {
+        var on = String("-")
+        if let m = mount { on = if names.contains(m) { names[m].copy() } else { String("?") } }
+        read.push("{tag}{id - all[0].1}{on}")
+    }
+    var logged = List<String>()
+    for line in rig.server.take_logs() {
+        if line.message.contains("test:") or line.message.contains("Health") { logged.push(line.message.copy()) }
+    }
+    stopped(mut rig)
+    let kept = saved(folder.copy())
+    remove_dir_all(folder)!
+    let how = if summon { "summoned" } else { "read" }
+    let under = if summon { "[net.minecraft.world.entity.EntityType] Serialization errors:\n" } else { "[net.minecraft.world.level.chunk.storage.EntityStorage] Serialization errors:\nchunk@[0, 0].Entities[0]" }
+    let told = logged.join("\n")
+    assert(read.join(" ") == READ, "{how}: {read.join(" ")}")
+    assert(kept == SAVED, "{how}, and saved: {kept}")
+    assert(told == "Skipping Entity with id test:unknown\n{under}.Passengers[0]:\n{LOGGED}", "{how}: {told}")
+}
+
+// Whether the stack is whole, each pig on the one below it.
+fn whole(rig: Rig, when: str) {
+    let all = tagged(rig, 0)
+    var ids = Map<String, i32>()
+    for (tag, id, _) in all { ids.insert(tag.copy(), id) }
+    assert(all.len() == usize.wrap(TALL), "{when}: {all.len()} of {TALL} pigs are in the level")
+    for (tag, _, mount) in all {
+        let n = i32.parse(tag.trim_prefix("p"))!
+        let below: i32? = if n == 0 { none } else { ids.get("p{n - 1}") }
+        assert(mount == below, "{when}: pig {n} rides {mount}, not {below}")
+    }
+}
+
+fn tower(v: Vanilla, rsa: RsaKey) {
+    let folder = temp_dir()!
+    var rig = opened(v, rsa, folder.copy())
+    var top = "\{id:\"pig\",PersistenceRequired:1b,Tags:[\"p{TALL - 1}\"]\}"
+    for i in 2..TALL {
+        top = "\{id:\"pig\",PersistenceRequired:1b,Tags:[\"p{TALL - i}\"],Passengers:[{top}]\}"
+    }
+    rig.console("summon pig 4.5 -60 4.5 \{PersistenceRequired:1b,Tags:[\"p0\"],Passengers:[{top}]\}")
+    whole(rig, "summoned")
+    rig.tick_n(30)
+    whole(rig, "after 30 ticks")
+    rig.console(String("forceload remove 0 0"))
+    for _ in 0..200 {
+        if tagged(rig, 0).is_empty() { break }
+        rig.tick()
+    }
+    assert(tagged(rig, 0).is_empty(), "the chunk didn't unload")
+    rig.console(String("forceload add 0 0"))
+    for _ in 0..200 {
+        if not tagged(rig, 0).is_empty() { break }
+        rig.tick()
+    }
+    whole(rig, "loaded again")
+    rig.console(String("save-all flush"))
+    stopped(mut rig)
+
+    rig = opened(v, rsa, folder.copy())
+    whole(rig, "after a restart")
+    stopped(mut rig)
+    remove_dir_all(folder)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    branches(v, rsa, false)
+    branches(v, rsa, true)
+    tower(v, rsa)
+    println("ok")
+}

@@ -1,0 +1,493 @@
+/// Checks a player places the blocks a plugin's items say they place, where its live instance leaves
+/// that to the server, as the items of the blocks they take after are placed, that a plugin is told
+/// of a block that goes without dropping what it holds, and that a player who comes back isn't put
+/// in the boxes a plugin gave a block (CAL-2676).
+module test.plugin_live_places
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_nether, named, packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, BlockPlaceCall, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM"
+
+const CODE: str = #"
+import std.bytes.{put_f32_le}
+
+struct Probe {
+    uses: i32 = 0
+}
+
+const SIDES: str = "north:['none','low','tall'],south:['none','low','tall'],west:['none','low','tall'],east:['none','low','tall']"
+const OPEN: str = "north:['false','true'],south:['false','true'],west:['false','true'],east:['false','true']"
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['probe:crate']\}"))
+    let blocks: List<(str, String)> = [
+        ("full", String("template:'minecraft:stone'")),
+        ("crate", String("template:'minecraft:stone',block_entity:'probe:crate',callbacks:['remove']")),
+        ("plain", String("template:'minecraft:stone'")),
+        ("bare", String("template:'minecraft:furnace'")),
+        ("rug", String("template:'minecraft:white_carpet'")),
+        ("pillar", String("template:'minecraft:oak_log',properties:\{axis:['x','y','z']\},default:\{axis:'y'\}")),
+        ("slab", String("template:'minecraft:oak_slab',properties:\{type:['top','bottom','double'],waterlogged:['false','true']\},default:\{type:'bottom',waterlogged:'false'\}")),
+        ("stairs", String("template:'minecraft:oak_stairs',properties:\{facing:['north','south','west','east'],half:['top','bottom'],shape:['straight','inner_left','inner_right','outer_left','outer_right'],waterlogged:['false','true']\},default:\{facing:'north',half:'bottom',shape:'straight',waterlogged:'false'\}")),
+        ("wall", "template:'minecraft:cobblestone_wall',properties:\{up:['false','true'],{SIDES},waterlogged:['false','true']\},default:\{up:'true',north:'none',south:'none',west:'none',east:'none',waterlogged:'false'\}"),
+        ("pane", "template:'minecraft:glass_pane',properties:\{{OPEN},waterlogged:['false','true']\},default:\{north:'false',south:'false',west:'false',east:'false',waterlogged:'false'\}"),
+        ("stand", String("template:'minecraft:stone',own_shape:1b,properties:\{boxes:['its','low','none','wide','long','step','tall','hung']\},default:\{boxes:'its'\},callbacks:['place']")),
+        ("door", String("template:'minecraft:oak_door',properties:\{facing:['north','south','west','east'],half:['upper','lower'],hinge:['left','right'],open:['false','true'],powered:['false','true']\},default:\{facing:'north',half:'lower',hinge:'left',open:'false',powered:'false'\}")),
+    ]
+    // One with a shape of its own that no call gives it.
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "post", nbt("\{template:'minecraft:stone',own_shape:1b\}"))
+    for (name, more) in blocks {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, name, nbt("\{{more}\}"))
+        // The last is a block without an item.
+        if name != "plain" { _ = try ctx.registry_register(REGISTRY_ITEM, name, nbt("\{base:'minecraft:stone',block:'probe:{name}'\}")) }
+    }
+    _ = try ctx.registry_register(REGISTRY_ITEM, "dirt", nbt("\{base:'minecraft:dirt',block:'minecraft:dirt'\}"))
+}
+
+// Gives a stand the boxes its state names, in sixteenths, or its state's own.
+fn boxed(ctx: LiveCtx, c: BlockPlaceCall) ! AbiError {
+    let state = try ctx.block_state_name(c.state)
+    let world = World { raw: c.world }
+    let all: List<(str, List<i32>)> = [
+        ("low", [0, 0, 0, 16, 4, 16]),
+        ("none", []),
+        // Over the block to the east too, and the one to the south.
+        ("wide", [0, 0, 0, 32, 32, 16]),
+        ("long", [0, 0, 0, 16, 32, 32]),
+        ("step", [0, 0, 0, 16, 24, 16]),
+        ("tall", [0, 0, 0, 16, 32, 16]),
+        ("hung", [0, -8, 0, 16, 16, 16]),
+    ]
+    for (name, sides) in all {
+        if not state.contains("boxes={name}") { continue }
+        var out = List<u8>()
+        for side in sides { put_f32_le(mut out, f32.nearest(side)) }
+        try ctx.live_block_boxes(world, c.x, c.y, c.z, out, true)
+        return
+    }
+    try ctx.live_block_boxes(world, c.x, c.y, c.z, [], false)
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, target: u32, input: List<u8>) -> bool ! AbiError {
+        self.uses += 1
+        if target == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_PLACE { try boxed(ctx, BlockPlaceCall.read(input, 4)) }
+        if target == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_REMOVE {
+            let c = BlockPlaceCall.read(input, 4)
+            // Beside it, so that a function can put something there after.
+            let beside = try ctx.block_state_name(try ctx.live_block_get(World { raw: c.world }, c.x + 1, c.y, c.z))
+            say(ctx, "gone {c.moved}{if beside == "minecraft:air" { String() } else { " by {beside}" }}")
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        self.uses += 1
+        let flags = BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS | (if n == 1 { BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS } else { 0 })
+        _ = try ctx.live_block_set(world, 10, -59, 12, 0, flags)
+        loop {
+            let e = try ctx.live_event()
+            if e.is_empty() { return }
+            _ = try self.other(ctx, 1000, e[8..].copy())
+        }
+    }
+}
+"#
+
+// The player's hands and what came of what they did, as it's not what it should be.
+struct Hands {
+    who: usize
+    alex: usize
+    sequence: i32 = 100
+    wrong: List<String> = List<String>()
+}
+
+impl Hands {
+    fn holds(rig: mut Rig, what: str, count: i32) {
+        rig.console("item replace entity Steve weapon.mainhand with probe:{what} {count}")
+        rig.tick_n(1)
+    }
+
+    // A click on the face `face` of the block at `at`, `up` of the way up it.
+    fn clicks(mut self, rig: mut Rig, at: (i32, i32, i32), face: i32, up: f32) {
+        let (x, y, z) = at
+        self.sequence += 1
+        rig.send(self.who, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: face, cursor_x: 0.5f32, cursor_y: up, cursor_z: 0.5f32, inside: false, border: false, sequence: self.sequence }, State.Play))
+        rig.tick_n(1)
+    }
+
+    fn is(mut self, rig: mut Rig, at: str, block: str) {
+        let got = answer(mut rig, "execute if block {at} {block}")
+        if not got.contains("passed") { self.wrong.push("no {block} at {at}") }
+    }
+
+    fn left(mut self, rig: mut Rig, what: str, count: i32) {
+        let got = answer(mut rig, "execute if items entity Steve weapon.mainhand {what}")
+        let want = if count == 0 { String("Test failed") } else { "Test passed. Count: {count}" }
+        if got != want { self.wrong.push("{what} left: {got}, not {count}") }
+    }
+
+    // Where Steve is once he's died and come back.
+    fn respawned(self, rig: mut Rig) -> String {
+        rig.console(String("kill Steve"))
+        rig.tick_n(1)
+        rig.send(self.who, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        rig.tick_n(3)
+        rig.accept_pending(self.who)
+        rig.send(self.who, named(String("player_loaded"), Writer.new()))
+        rig.tick_n(1)
+        let health = answer(mut rig, "data get entity Steve Health")
+        if not health.ends_with(": 20.0f") { return "dead: {health}" }
+        return answer(mut rig, "data get entity Steve Pos").split(": [")[1].replace("]", "")
+    }
+
+    fn cleared(rig: mut Rig) {
+        rig.console(String("fill 7 -59 7 15 -56 15 air"))
+        rig.tick_n(1)
+    }
+}
+
+fn all_kinds(rig: mut Rig, hands: mut Hands) {
+    // A full block, which the players around hear placed.
+    Hands.holds(mut rig, "full", 3)
+    _ = hears(mut rig, hands.alex)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:full")
+    hands.left(mut rig, "probe:full", 2)
+    let heard = hears(mut rig, hands.alex)
+    if not heard.contains("sound") { hands.wrong.push("placed without a sound: {heard}") }
+    // Not where a player stands.
+    hands.clicks(mut rig, (10, -60, 10), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 10", "air")
+    hands.left(mut rig, "probe:full", 2)
+    Hands.cleared(mut rig)
+
+    // Two slabs in one place, then one from the side in the upper half, and one with a state of its own.
+    Hands.holds(mut rig, "slab", 4)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:slab[type=bottom,waterlogged=false]")
+    hands.clicks(mut rig, (10, -59, 12), 1, 0.5f32)
+    hands.is(mut rig, "10 -59 12", "probe:slab[type=double]")
+    hands.is(mut rig, "10 -58 12", "air")
+    hands.clicks(mut rig, (10, -59, 12), 5, 0.75f32)
+    hands.is(mut rig, "11 -59 12", "probe:slab[type=top]")
+    hands.left(mut rig, "probe:slab", 1)
+    Hands.cleared(mut rig)
+    rig.console(String("item replace entity Steve weapon.mainhand with probe:slab[block_state=\{type:\"top\"\}]"))
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:slab[type=top]")
+    hands.left(mut rig, "*", 0)
+    // Its template's own item isn't it, so it goes on top.
+    rig.console(String("setblock 10 -59 12 probe:slab"))
+    rig.console(String("item replace entity Steve weapon.mainhand with oak_slab"))
+    hands.clicks(mut rig, (10, -59, 12), 1, 0.5f32)
+    hands.is(mut rig, "10 -59 12", "probe:slab[type=bottom]")
+    hands.is(mut rig, "10 -58 12", "oak_slab")
+    Hands.cleared(mut rig)
+
+    // Stairs toward where the player looks, south, the second turned about by the first's corner.
+    Hands.holds(mut rig, "stairs", 4)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:stairs[facing=south,half=bottom,shape=straight]")
+    hands.clicks(mut rig, (10, -59, 12), 5, 0.75f32)
+    hands.is(mut rig, "11 -59 12", "probe:stairs[facing=south,half=top]")
+    rig.console(String("setblock 9 -59 13 probe:stairs[facing=east]"))
+    hands.clicks(mut rig, (9, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "9 -59 12", "probe:stairs[facing=south,shape=outer_left]")
+    rig.console(String("setblock 8 -59 12 water"))
+    hands.clicks(mut rig, (8, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "8 -59 12", "probe:stairs[waterlogged=true]")
+    hands.left(mut rig, "*", 0)
+    Hands.cleared(mut rig)
+
+    // A pillar along each axis.
+    Hands.holds(mut rig, "pillar", 3)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.clicks(mut rig, (10, -59, 12), 5, 0.5f32)
+    hands.clicks(mut rig, (10, -59, 12), 2, 0.5f32)
+    hands.is(mut rig, "10 -59 12", "probe:pillar[axis=y]")
+    hands.is(mut rig, "11 -59 12", "probe:pillar[axis=x]")
+    hands.is(mut rig, "10 -59 11", "probe:pillar[axis=z]")
+    hands.left(mut rig, "*", 0)
+    Hands.cleared(mut rig)
+
+    // Walls beside each other, and panes, and a pane beside a wall, which its plugin's data pack has
+    // in the tag of walls.
+    Hands.holds(mut rig, "wall", 2)
+    hands.clicks(mut rig, (9, -60, 12), 1, 1.0f32)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "9 -59 12", "probe:wall[east=low,west=none,up=true]")
+    hands.is(mut rig, "10 -59 12", "probe:wall[west=low,east=none,up=true]")
+    Hands.holds(mut rig, "pane", 2)
+    hands.clicks(mut rig, (11, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:wall[west=low,east=low]")
+    hands.clicks(mut rig, (12, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "11 -59 12", "probe:pane[west=true,east=true,north=false]")
+    hands.is(mut rig, "12 -59 12", "probe:pane[west=true,east=false]")
+    hands.left(mut rig, "*", 0)
+    Hands.cleared(mut rig)
+
+    // A door with its upper half, and a rug only where something's under it.
+    Hands.holds(mut rig, "door", 2)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:door[half=lower,facing=south]")
+    hands.is(mut rig, "10 -58 12", "probe:door[half=upper,facing=south]")
+    hands.left(mut rig, "probe:door", 1)
+    Hands.cleared(mut rig)
+    rig.console(String("setblock 10 -58 12 stone"))
+    Hands.holds(mut rig, "rug", 2)
+    hands.clicks(mut rig, (10, -58, 12), 5, 0.5f32)
+    hands.is(mut rig, "11 -58 12", "air")
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:rug")
+    hands.left(mut rig, "probe:rug", 1)
+    Hands.cleared(mut rig)
+
+    // A block without the properties its template is placed by.
+    Hands.holds(mut rig, "bare", 2)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:bare")
+    hands.left(mut rig, "probe:bare", 1)
+    Hands.cleared(mut rig)
+
+    // What the stack says of its block entity.
+    rig.console(String("item replace entity Steve weapon.mainhand with probe:crate[block_entity_data=\{id:\"probe:crate\",turns:3\}]"))
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    let data = answer(mut rig, "data get block 10 -59 12 turns")
+    if not data.ends_with(": 3") { hands.wrong.push("the crate's data: {data}") }
+    Hands.cleared(mut rig)
+
+    // A plugin's item that places one of the game's blocks.
+    Hands.holds(mut rig, "dirt", 2)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "dirt")
+    hands.left(mut rig, "probe:dirt", 1)
+    Hands.cleared(mut rig)
+}
+
+// How each way a crate goes is told: with bit 2 where what it holds isn't to drop.
+fn ways_gone(rig: mut Rig, hands: mut Hands) {
+    rig.console(String("gamemode creative Steve"))
+    rig.tick_n(1)
+    for (way, want) in [
+        ("setblock 10 -59 12 air", 2),
+        ("setblock 10 -59 12 stone strict", 2),
+        ("fill 10 -59 12 10 -59 12 air", 2),
+        ("fill 10 -59 12 10 -59 12 stone strict", 2),
+        ("clone 10 -59 12 10 -59 12 13 -59 14 replace move", 2),
+        ("setblock 10 -59 12 air destroy", 0),
+        ("fill 10 -59 12 10 -59 12 air destroy", 0),
+        ("a player", 0),
+        ("the plugin", 0),
+        ("the plugin, quietly", 2),
+    ] {
+        rig.console(String("setblock 10 -59 12 probe:crate"))
+        rig.tick_n(1)
+        _ = lines(mut rig)
+        var got = List<String>()
+        if way == "a player" {
+            hands.sequence += 1
+            rig.send(hands.who, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 10, y: -59, z: 12 }, direction: 1u8, sequence: hands.sequence }, State.Play))
+            rig.tick_n(1)
+            got = lines(mut rig)
+        } else if String(way).starts_with("the plugin") {
+            got = step(mut rig, hands.alex, if want == 2 { 1 } else { 2 })
+        } else {
+            rig.console(String(way))
+            rig.tick_n(1)
+            got = lines(mut rig)
+        }
+        if got.join("; ") != "gone {want}" { hands.wrong.push("{way}: said [{got.join("; ")}], not gone {want}") }
+        Hands.cleared(mut rig)
+    }
+    _ = lines(mut rig)
+}
+
+// A function's commands are told one by one: as a crate goes, what a later command puts beside it isn't
+// there yet, and what an earlier one did is.
+fn in_functions(rig: mut Rig, hands: mut Hands) {
+    for (name, want) in [
+        ("after", "gone 2"),
+        ("before", "gone 2 by minecraft:stone"),
+        ("again", "gone 2; gone 2 by minecraft:stone; gone 2 by minecraft:dirt"),
+        ("each", "gone 2; gone 2"),
+        ("last", "gone 2 by minecraft:stone"),
+    ] {
+        rig.console(String("setblock 10 -59 12 probe:crate"))
+        rig.tick_n(1)
+        _ = lines(mut rig)
+        rig.console("function probe:{name}")
+        rig.tick_n(1)
+        let got = lines(mut rig).join("; ")
+        if got != want { hands.wrong.push("function {name}: said [{got}], not {want}") }
+        rig.console(String("setblock 11 -59 12 air"))
+        Hands.cleared(mut rig)
+        _ = lines(mut rig)
+    }
+}
+
+// Where Steve comes back to by `spawn` in `dim`, with a stand of each kind beside it in turn: its
+// place, its boxes, and where he's put.
+fn comes_back(rig: mut Rig, hands: mut Hands, spawn: str, dim: str, ways: List<(str, str, str)>) {
+    let there = "execute in minecraft:{dim} run setblock"
+    for (place, boxes, want) in ways {
+        rig.console("{there} {place} probe:stand[boxes={boxes}]")
+        rig.tick_n(1)
+        let got = hands.respawned(mut rig)
+        if got != want { hands.wrong.push("back by {spawn} with {boxes} boxes at {place}: at {got}, not {want}") }
+        rig.console("{there} {place} {if place.contains("-61") { "grass_block" } else { "air" }}")
+    }
+}
+
+// Where a player who died comes back, which is never in the boxes a plugin gave a block, whether
+// they reach into the place or its own block has them.
+fn places_back(rig: mut Rig, hands: mut Hands) {
+    // About the world's spawn, moved up to where they fit.
+    rig.console(String("gamerule respawn_radius 0"))
+    rig.console(String("setworldspawn 28 -60 8"))
+    comes_back(mut rig, mut hands, "the world's spawn", "overworld", [
+        ("25 -60 8", "wide", "28.5d, -60.0d, 8.5d"),
+        ("27 -60 8", "wide", "28.5d, -58.0d, 8.5d"),
+        ("28 -60 8", "none", "28.5d, -60.0d, 8.5d"),
+    ])
+    // The boxes go with their block, though it has no block entity, so another in its place is whole.
+    for between in ["air", "probe:post"] {
+        rig.console(String("setblock 28 -60 8 probe:stand[boxes=none]"))
+        rig.console("setblock 28 -60 8 {between}")
+        rig.console(String("setblock 28 -60 8 probe:post"))
+        rig.tick_n(1)
+        let got = hands.respawned(mut rig)
+        if got != "28.5d, -59.0d, 8.5d" { hands.wrong.push("back at a post after a stand and {between}: at {got}") }
+        rig.console(String("setblock 28 -60 8 air"))
+    }
+    // Nor on a block whose own boxes don't make a whole floor, so in the one free place of nine,
+    // wherever the search starts.
+    rig.console(String("gamerule respawn_radius 1"))
+    rig.console(String("fill 27 -60 7 29 -60 9 probe:stand[boxes=low]"))
+    rig.console(String("setblock 29 -60 9 air"))
+    rig.tick_n(1)
+    for _ in 0..3 {
+        let got = hands.respawned(mut rig)
+        if got != "29.5d, -60.0d, 9.5d" { hands.wrong.push("back among low stands: at {got}") }
+    }
+    rig.console(String("fill 27 -60 7 29 -60 9 air"))
+
+    // By a bed, to its west first, then north along it.
+    rig.console(String("setblock 24 -60 23 red_bed[facing=south,part=foot] strict"))
+    rig.console(String("setblock 24 -60 24 red_bed[facing=south,part=head] strict"))
+    rig.console(String("spawnpoint Steve 24 -60 24"))
+    comes_back(mut rig, mut hands, "a bed", "overworld", [
+        ("23 -60 24", "none", "23.5d, -60.0d, 24.5d"),
+        ("23 -60 24", "its", "23.5d, -60.0d, 23.5d"),
+        ("23 -60 24", "low", "23.5d, -59.75d, 24.5d"),
+        ("22 -60 24", "wide", "23.5d, -60.0d, 23.5d"),
+        ("23 -61 24", "step", "23.5d, -59.5d, 24.5d"),
+        ("23 -61 24", "tall", "23.5d, -60.0d, 23.5d"),
+        ("23 -58 24", "hung", "23.5d, -60.0d, 23.5d"),
+    ])
+
+    // By a respawn anchor, to its north first, then west.
+    load_nether(mut rig)
+    for what in ["fill 4 99 4 12 99 12 stone", "fill 4 100 4 12 104 12 air", "setblock 8 100 8 respawn_anchor[charges=4]", "spawnpoint Steve 8 100 8"] {
+        rig.console("execute in minecraft:the_nether run {what}")
+    }
+    comes_back(mut rig, mut hands, "an anchor", "the_nether", [
+        ("8 100 7", "none", "8.5d, 100.0d, 7.5d"),
+        ("8 100 7", "low", "8.5d, 100.25d, 7.5d"),
+        ("8 100 6", "long", "7.5d, 100.0d, 8.5d"),
+        ("8 99 7", "tall", "7.5d, 100.0d, 8.5d"),
+    ])
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_PLACES") == none {
+        let built = live_fixture("places", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_places", "CALCITE_LIVE_PLACES", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_PLACES")!
+    let tags = join(dir.copy(), "plugins/{ID}/data/minecraft/tags/block")
+    make_dir_all(tags.copy())!
+    write_text(join(tags, "walls.json"), String("\{\"values\":[\"probe:wall\"]\}"))!
+    let functions = join(dir.copy(), "plugins/{ID}/data/probe/function")
+    make_dir_all(functions.copy())!
+    let (gone, crate, stone) = ("setblock 10 -59 12 air", "setblock 10 -59 12 probe:crate", "setblock 11 -59 12 stone")
+    let all: List<(str, List<str>)> = [
+        ("after", [gone, stone]),
+        ("before", [stone, gone, "setblock 11 -59 12 air"]),
+        ("again", [gone, stone, crate, gone, crate, "setblock 11 -59 12 dirt", gone, "setblock 11 -59 12 air"]),
+        ("each", ["execute positioned 10 -59 12 run function probe:after", "setblock 11 -59 12 air", crate, "execute as @a at @s if entity @s[name=Steve] run setblock 10 -59 12 air", stone]),
+        ("last", [stone, gone]),
+    ]
+    for (name, commands) in all { write_text(join(functions.copy(), "{name}.mcfunction"), commands.join("\n"))! }
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    var hands = Hands { who: steve, alex: joined(mut rig, "Alex") }
+    rig.clients[hands.alex].listening = true
+    // The probe takes uses of the ground's own blocks, so there's a floor on it.
+    rig.console(String("fill 7 -60 7 15 -60 15 stone"))
+    rig.console(String("tp Steve 10.5 -59 10.5 0 0"))
+    rig.accept_pending(steve)
+    rig.console(String("gamemode survival Steve"))
+    rig.tick_n(3)
+    all_kinds(mut rig, mut hands)
+
+    // The same after a reload.
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    all_kinds(mut rig, mut hands)
+
+    // Picked, one is its item, and one without an item nothing.
+    rig.console(String("clear Steve"))
+    rig.console(String("item replace entity Steve hotbar.4 with probe:slab"))
+    rig.console(String("item replace entity Steve hotbar.5 with stone"))
+    rig.console(String("setblock 10 -59 12 probe:slab"))
+    rig.console(String("setblock 11 -59 12 probe:plain"))
+    rig.tick_n(1)
+    for x in [10, 11] {
+        rig.send(steve, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: x, y: -59, z: 12 }, include_data: false }, State.Play))
+        rig.tick_n(1)
+        hands.left(mut rig, "probe:slab", 1)
+    }
+    Hands.cleared(mut rig)
+
+    ways_gone(mut rig, mut hands)
+    in_functions(mut rig, mut hands)
+
+    // In creative the stack stays as it is.
+    rig.console(String("gamemode creative Steve"))
+    Hands.holds(mut rig, "full", 1)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:full")
+    hands.left(mut rig, "probe:full", 1)
+    Hands.cleared(mut rig)
+
+    // In adventure mode only on what the stack can be placed on.
+    rig.console(String("gamemode adventure Steve"))
+    rig.tick_n(1)
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "air")
+    rig.console(String("item replace entity Steve weapon.mainhand with probe:full[can_place_on=[\{blocks:\"stone\"\}]]"))
+    hands.clicks(mut rig, (10, -60, 12), 1, 1.0f32)
+    hands.is(mut rig, "10 -59 12", "probe:full")
+    hands.left(mut rig, "*", 0)
+
+    places_back(mut rig, mut hands)
+
+    let said = lines(mut rig)
+    for line in said { if line.contains("fault") { hands.wrong.push(line.copy()) } }
+    stopped(mut rig)
+    assert(hands.wrong.is_empty(), "placed wrongly:\n{hands.wrong.join("\n")}")
+}

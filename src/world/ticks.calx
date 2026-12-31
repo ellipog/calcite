@@ -18,7 +18,7 @@
 module world.ticks
 
 import storage.chunk.{SavedTick}
-import world.pos.{ChunkPos}
+import world.pos.{ChunkPos, pack_chunk}
 import std.random.{Random}
 
 /// A tick scheduled for a block or a fluid, vanilla's `ScheduledTick`: the block's or the
@@ -58,12 +58,13 @@ impl ScheduledTick {
 }
 
 // A chunk in the queue of those with ticks due, by its first tick, as `CONTAINER_DRAIN_ORDER`
-// compares them with `INTRA_TICK_DRAIN_ORDER`: its priority, then its order. The chunk comes
-// along, uncompared, so two chunks whose first ticks tie are where Java's queue puts them.
+// compares them with `INTRA_TICK_DRAIN_ORDER`: its priority, then its order. No containers
+// move during a drain. Carry the slot we found when sorting, uncompared so ties
+// stay where Java's queue puts them.
 struct Due {
     priority: i32
     sub: i64
-    chunk: i64
+    slot: usize
 }
 
 impl Order for Due {
@@ -72,6 +73,237 @@ impl Order for Due {
             return self.priority.cmp(other.priority)
         }
         return self.sub.cmp(other.sub)
+    }
+}
+
+// `DRAIN_ORDER` strict less-than, matching `ScheduledTick.cmp` without `Ordering` overhead.
+fn tick_lt(a: ScheduledTick, b: ScheduledTick) -> bool {
+    if a.trigger != b.trigger {
+        return a.trigger < b.trigger
+    }
+    if a.priority != b.priority {
+        return a.priority < b.priority
+    }
+    return a.sub < b.sub
+}
+
+// `CONTAINER_DRAIN_ORDER` strict less-than, matching `Due.cmp`.
+fn due_lt(a: Due, b: Due) -> bool {
+    if a.priority != b.priority {
+        return a.priority < b.priority
+    }
+    return a.sub < b.sub
+}
+
+fn due_chunk_lt(a: DueChunk, b: DueChunk) -> bool {
+    if a.trigger != b.trigger {
+        return a.trigger < b.trigger
+    }
+    return a.chunk < b.chunk
+}
+
+const COMPACT_TRIG_BIAS: i64 = 1i64 << 58
+
+// 24-byte compact representation of a chunk-local tick with `y in [-2048, 2047]`,
+// `priority in [-3, 3]`, and `trigger in [-2^58, 2^58)`.
+// `tp = ((trigger + COMPACT_TRIG_BIAS) << 3) | (priority + 3)` compares `(trigger, priority)`
+// in a single unsigned comparison.
+// `place = (1 << 52) | (kind << 20) | ((y + 2048) << 8) | ((z & 15) << 4) | (x & 15)`:
+// its low 12 bits are directly the 4096-bit section index, and `place >> 12` is the `(kind, sy)` key.
+struct CompactTick {
+    tp: u64
+    sub: i64
+    place: u64
+}
+
+fn compact_lt(a: CompactTick, b: CompactTick) -> bool {
+    if a.tp != b.tp {
+        return a.tp < b.tp
+    }
+    return a.sub < b.sub
+}
+
+fn encode_tp(trigger: i64, priority: i32) -> u64 {
+    return (u64.wrap(trigger + COMPACT_TRIG_BIAS) << 3) | u64.wrap(priority + 3)
+}
+
+fn fits_compact_tp(trigger: i64, priority: i32) -> bool {
+    return trigger >= -COMPACT_TRIG_BIAS and trigger < COMPACT_TRIG_BIAS and priority >= -3 and priority <= 3
+}
+
+fn unpack_compact(c: CompactTick, cx: i32, cz: i32) -> ScheduledTick {
+    let kind = u32.wrap((c.place >> 20) & 0xFFFFFFFFu64)
+    let lx = i32.wrap(c.place & 15u64)
+    let lz = i32.wrap((c.place >> 4) & 15u64)
+    let y = i32.wrap((c.place >> 8) & 4095u64) - 2048
+    let trigger = i64.wrap(c.tp >> 3) - COMPACT_TRIG_BIAS
+    let priority = i32.wrap(c.tp & 7u64) - 3
+    return ScheduledTick {
+        kind: kind,
+        x: (cx << 4) | lx,
+        y: y,
+        z: (cz << 4) | lz,
+        trigger: trigger,
+        priority: priority,
+        sub: c.sub,
+    }
+}
+
+// Lossless packed key for chunk-local places with `y in [-2048, 2047]`.
+// Bit 52 is always set so 0 is reserved for empty slots.
+fn pack_local_place(kind: u32, x: i32, y: i32, z: i32) -> u64 {
+    let coords = u64.wrap(((y + 2048) << 8) | ((z & 15) << 4) | (x & 15))
+    return (1u64 << 52) | (u64(kind) << 20) | coords
+}
+
+fn local_home(k: u64, mask: usize) -> usize {
+    var h = k.wrapping_mul(0x9E3779B97F4A7C15u64)
+    h = h ^ (h >> 32)
+    return usize.wrap(h ^ (h >> 16)) & mask
+}
+
+const BITSET_CAP: usize = 32
+
+const SEC_KEY_MASK: u64 = (1u64 << 44) - 1u64
+
+// Per-(kind, section_y) 4096-bit bitset pool for a chunk, stored as a single flat contiguous
+// `List<u64>` (64 words per slot) to eliminate per-section Box pointer chasing.
+// Each table entry packs `(base << 44) | sk` in a single `u64` (single cache line + bounds check).
+// Handles up to 32 distinct `(kind, sy)` pairs in O(1) without hashing block coordinates.
+struct ChunkBitsets {
+    last_key: u64 = 0u64
+    last_base: usize = 0
+    count: usize = 0
+    entries: [u64; 64] = [0u64; 64]
+    sec_keys: [u64; 32] = [0u64; 32]
+    bits: List<u64> = List<u64>()
+}
+
+impl ChunkBitsets {
+    fn clone_all(self) -> ChunkBitsets {
+        return ChunkBitsets {
+            last_key: self.last_key,
+            last_base: self.last_base,
+            count: self.count,
+            entries: self.entries,
+            sec_keys: self.sec_keys,
+            bits: self.bits.copy(),
+        }
+    }
+
+    fn find_base(self, sk: u64) -> usize? {
+        if sk == self.last_key {
+            return some(self.last_base)
+        }
+        var p = usize.wrap(sk.wrapping_mul(0x9E3779B97F4A7C15u64) >> 58)
+        loop {
+            let cur = self.entries[p]
+            if (cur & SEC_KEY_MASK) == sk {
+                return some(usize.wrap(cur >> 44))
+            }
+            if cur == 0u64 {
+                return none
+            }
+            p = (p + 1) & 63
+        }
+    }
+
+    fn has_place(self, place: u64) -> bool {
+        let sk = place >> 12
+        let base = self.find_base(sk) else return false
+        let bidx = usize.wrap(place & 4095u64)
+        return (self.bits[base | (bidx >> 6)] & (1u64 << u64(bidx & 63))) != 0u64
+    }
+
+    // Whether any tracked kind in this chunk has a tick at `(lx, lz, y)` (single-block fast check).
+    fn has_any_at_block(self, y_off: i32, lx: i32, lz: i32) -> bool {
+        let sy_off = u64.wrap(y_off >> 4)
+        let bidx = usize.wrap(((y_off & 15) << 8) | (lz << 4) | lx)
+        let w = bidx >> 6
+        let bit = 1u64 << u64(bidx & 63)
+        for i in 0..self.count {
+            if (self.sec_keys[i] & 255u64) == sy_off {
+                if (self.bits[(i << 6) | w] & bit) != 0u64 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Returns 1 if inserted, 0 if already present, -1 if pool is full and `sk` is absent.
+    fn insert_place(mut self, place: u64) -> i32 {
+        let sk = place >> 12
+        var base: usize = 0
+        if sk == self.last_key {
+            base = self.last_base
+        } else {
+            var p = usize.wrap(sk.wrapping_mul(0x9E3779B97F4A7C15u64) >> 58)
+            loop {
+                let cur = self.entries[p]
+                if (cur & SEC_KEY_MASK) == sk {
+                    base = usize.wrap(cur >> 44)
+                    self.last_key = sk
+                    self.last_base = base
+                    break
+                }
+                if cur == 0u64 {
+                    let ns = self.count
+                    if ns >= BITSET_CAP {
+                        return -1
+                    }
+                    base = ns << 6
+                    self.count = ns + 1
+                    self.sec_keys[ns] = sk
+                    self.bits.reserve(base + 64usize)
+                    for _ in 0..64 {
+                        self.bits.push(0u64)
+                    }
+                    self.entries[p] = (u64(base) << 44) | sk
+                    self.last_key = sk
+                    self.last_base = base
+                    break
+                }
+                p = (p + 1) & 63
+            }
+        }
+        let bidx = usize.wrap(place & 4095u64)
+        let w = base | (bidx >> 6)
+        let bit = 1u64 << u64(bidx & 63)
+        let cur = self.bits[w]
+        if (cur & bit) != 0u64 {
+            return 0
+        }
+        self.bits[w] = cur | bit
+        return 1
+    }
+
+    // Returns true if `sk` belonged to this pool (and its bit was cleared).
+    fn remove_place(mut self, place: u64) -> bool {
+        let sk = place >> 12
+        var base: usize = 0
+        if sk == self.last_key {
+            base = self.last_base
+        } else {
+            var p = usize.wrap(sk.wrapping_mul(0x9E3779B97F4A7C15u64) >> 58)
+            loop {
+                let cur = self.entries[p]
+                if (cur & SEC_KEY_MASK) == sk {
+                    base = usize.wrap(cur >> 44)
+                    self.last_key = sk
+                    self.last_base = base
+                    break
+                }
+                if cur == 0u64 {
+                    return false
+                }
+                p = (p + 1) & 63
+            }
+        }
+        let bidx = usize.wrap(place & 4095u64)
+        let w = base | (bidx >> 6)
+        self.bits[w] = self.bits[w] & ~(1u64 << u64(bidx & 63))
+        return true
     }
 }
 
@@ -96,24 +328,28 @@ fn place_of(kind: u32, x: i32, y: i32, z: i32) -> Place {
 
 /// A chunk's ticks of one kind, block or fluid, vanilla's `LevelChunkTicks`.
 pub struct ChunkTicks {
-    // Those scheduled, least first in `DRAIN_ORDER`.
-    queue: PriorityQueue<ScheduledTick> = PriorityQueue<ScheduledTick>()
+    // Compact 24-byte heap used when all scheduled ticks are chunk-local with standard ranges.
+    compact: bool = true
+    cq: List<CompactTick> = List<CompactTick>()
+    // Full-width fallback heap (exact Java `PriorityQueue` array layout).
+    queue: List<ScheduledTick> = List<ScheduledTick>()
     // Those it was saved with, until it ticks, `pendingTicks`.
     pending: List<SavedTick>? = none
-    // The place and kind of each, those saved too, `ticksPerPosition`.
+    // Chunk coordinates owning `cq`, `bitsets`, and `local_slots`.
+    local_cx: i32 = i32.MIN
+    local_cz: i32 = i32.MIN
+    // 0-or-1 multi-(kind, sy) bitset pool (inline inside its single-element List buffer).
+    bitsets: List<ChunkBitsets> = List<ChunkBitsets>()
+    // Overflow flat packed-u64 set when a chunk exceeds 32 `(kind, sy)` pairs.
+    local_slots: List<u64> = List<u64>()
+    local_len: usize = 0
+    // Fallback set for out-of-chunk or extreme-Y ticks (`ticksPerPosition`).
     places: OpenHashSet<Place> = OpenHashSet<Place>()
-    // Whether `pending` entries have been inserted into `places`. Deferred until
+    // Whether `pending` entries have been inserted into membership structures. Deferred until
     // first mutation or `unpack()` so non-ticking chunks don't allocate a hash set.
     places_indexed: bool = true
-    // Per-section 4096-bit bitset for the dominant block kind in this chunk, avoiding
-    // millions of `OpenHashSet<Place>` hashes during mass sand/gravel cascades.
-    dom_kind: u32 = u32.MAX
-    dom_cx: i32 = i32.MIN
-    dom_cz: i32 = i32.MIN
-    dom_sec_y: List<i32> = List<i32>()
-    dom_sec_bits: List<Box<[u64; 64]>> = List<Box<[u64; 64]>>()
-    dom_last_sec_y: i32 = i32.MIN
-    dom_last_slot: usize = 0
+    // A large batch read with the chunk may leave a much larger heap than it uses in play.
+    trim_saved: bool = false
 }
 
 impl ChunkTicks {
@@ -131,6 +367,335 @@ impl ChunkTicks {
         return ChunkTicks { pending: some(saved), places_indexed: false }
     }
 
+    fn demote_compact(mut self) {
+        if not self.compact {
+            return
+        }
+        self.compact = false
+        let n = self.cq.len()
+        if n > 0 {
+            self.queue.reserve(n)
+            for i in 0..n {
+                self.queue.push(unpack_compact(self.cq[i], self.local_cx, self.local_cz))
+            }
+            self.cq = List<CompactTick>()
+        }
+    }
+
+    fn q_len(self) -> usize {
+        return if self.compact { self.cq.len() } else { self.queue.len() }
+    }
+
+    fn q_is_empty(self) -> bool {
+        return if self.compact { self.cq.is_empty() } else { self.queue.is_empty() }
+    }
+
+    // Java `PriorityQueue.siftUpComparable` on compact 24-byte entries.
+    fn cq_push(mut self, tick: CompactTick) -> bool {
+        let n = self.cq.len()
+        self.cq.push(tick)
+        if n == 0 {
+            return true
+        }
+        var k = n
+        var parent = (k - 1) >> 1
+        var p = self.cq[parent]
+        if not compact_lt(tick, p) {
+            return false
+        }
+        loop {
+            self.cq[k] = p
+            k = parent
+            if k == 0 {
+                break
+            }
+            parent = (k - 1) >> 1
+            p = self.cq[parent]
+            if not compact_lt(tick, p) {
+                break
+            }
+        }
+        self.cq[k] = tick
+        return k == 0
+    }
+
+    // Floyd bottom-up sift-down: produces the exact same array layout as Java's
+    // `PriorityQueue.siftDownComparable` (including equal elements) while halving comparisons.
+    fn cq_sift_down(mut self, start: usize, x: CompactTick) {
+        let n = self.cq.len()
+        let half = n >> 1
+        var k = start
+        while k < half {
+            var child = (k << 1) + 1
+            var c = self.cq[child]
+            let right = child + 1
+            if right < n {
+                let r = self.cq[right]
+                if compact_lt(r, c) {
+                    child = right
+                    c = r
+                }
+            }
+            self.cq[k] = c
+            k = child
+        }
+        while k > start {
+            let parent = (k - 1) >> 1
+            let p = self.cq[parent]
+            if compact_lt(p, x) {
+                break
+            }
+            self.cq[k] = p
+            k = parent
+        }
+        self.cq[k] = x
+    }
+
+    fn cq_pop(mut self) -> CompactTick? {
+        let n = self.cq.len()
+        if n == 0 {
+            return none
+        }
+        let result = self.cq[0]
+        let last = self.cq.pop()!
+        if n > 1 {
+            self.cq_sift_down(0, last)
+        }
+        return some(result)
+    }
+
+    fn cq_pop_discard(mut self) {
+        let n = self.cq.len()
+        let last = self.cq.pop()!
+        if n > 1 {
+            self.cq_sift_down(0, last)
+        }
+    }
+
+    // Java `PriorityQueue.siftUpComparable`: returns true iff `tick` landed at index 0.
+    fn heap_push_full(mut self, tick: ScheduledTick) -> bool {
+        var k = self.queue.len()
+        self.queue.push(tick)
+        while k > 0 {
+            let parent = (k - 1) >> 1
+            let p = self.queue[parent]
+            if not tick_lt(tick, p) {
+                break
+            }
+            self.queue[k] = p
+            k = parent
+        }
+        self.queue[k] = tick
+        return k == 0
+    }
+
+    fn heap_push(mut self, tick: ScheduledTick) -> bool {
+        if self.compact {
+            let cx = tick.x >> 4
+            let cz = tick.z >> 4
+            if self.local_cx == i32.MIN and self.places.is_empty() and tick.y >= -2048 and tick.y <= 2047 {
+                self.local_cx = cx
+                self.local_cz = cz
+            }
+            if cx == self.local_cx and cz == self.local_cz and tick.y >= -2048 and tick.y <= 2047 and fits_compact_tp(tick.trigger, tick.priority) {
+                let c = CompactTick {
+                    tp: encode_tp(tick.trigger, tick.priority),
+                    sub: tick.sub,
+                    place: pack_local_place(tick.kind, tick.x, tick.y, tick.z),
+                }
+                return self.cq_push(c)
+            }
+            self.demote_compact()
+        }
+        return self.heap_push_full(tick)
+    }
+
+    // Java `PriorityQueue.siftDownComparable`.
+    fn heap_sift_down(mut self, start: usize, x: ScheduledTick) {
+        let n = self.queue.len()
+        let half = n >> 1
+        var k = start
+        while k < half {
+            var child = (k << 1) + 1
+            var c = self.queue[child]
+            let right = child + 1
+            if right < n {
+                let r = self.queue[right]
+                if tick_lt(r, c) {
+                    child = right
+                    c = r
+                }
+            }
+            if not tick_lt(c, x) {
+                break
+            }
+            self.queue[k] = c
+            k = child
+        }
+        self.queue[k] = x
+    }
+
+    fn heap_pop_full(mut self) -> ScheduledTick? {
+        let n = self.queue.len()
+        if n == 0 {
+            return none
+        }
+        let result = self.queue[0]
+        let last = self.queue.pop()!
+        if n > 1 {
+            self.heap_sift_down(0, last)
+        }
+        return some(result)
+    }
+
+    fn local_rehash(mut self, new_cap: usize) {
+        var fresh: List<u64> = [0u64; new_cap]
+        let mask = new_cap - 1
+        for i in 0..self.local_slots.len() {
+            let k = self.local_slots[i]
+            if k == 0u64 {
+                continue
+            }
+            var p = local_home(k, mask)
+            while fresh[p] != 0u64 {
+                p = (p + 1) & mask
+            }
+            fresh[p] = k
+        }
+        self.local_slots = fresh
+    }
+
+    fn local_insert(mut self, k: u64) -> bool {
+        if self.local_slots.is_empty() {
+            self.local_slots = [0u64; 16usize]
+        } else if (self.local_len + 1) * 8 > self.local_slots.len() * 5 {
+            let next_cap = self.local_slots.len() * 2
+            self.local_rehash(next_cap)
+        }
+        let mask = self.local_slots.len() - 1
+        var p = local_home(k, mask)
+        loop {
+            let cur = self.local_slots[p]
+            if cur == 0u64 {
+                self.local_slots[p] = k
+                self.local_len += 1
+                return true
+            }
+            if cur == k {
+                return false
+            }
+            p = (p + 1) & mask
+        }
+    }
+
+    fn local_has(self, k: u64) -> bool {
+        if self.local_len == 0 {
+            return false
+        }
+        let mask = self.local_slots.len() - 1
+        var p = local_home(k, mask)
+        loop {
+            let cur = self.local_slots[p]
+            if cur == 0u64 {
+                return false
+            }
+            if cur == k {
+                return true
+            }
+            p = (p + 1) & mask
+        }
+    }
+
+    fn local_remove(mut self, k: u64) {
+        if self.local_len == 0 {
+            return
+        }
+        let mask = self.local_slots.len() - 1
+        var p = local_home(k, mask)
+        loop {
+            let cur = self.local_slots[p]
+            if cur == 0u64 {
+                return
+            }
+            if cur == k {
+                break
+            }
+            p = (p + 1) & mask
+        }
+        // Backward-shift deletion keeps the table tombstone-free.
+        var last = p
+        loop {
+            var q = (last + 1) & mask
+            var cur = self.local_slots[q]
+            loop {
+                if cur == 0u64 {
+                    self.local_slots[last] = 0u64
+                    self.local_len -= 1
+                    return
+                }
+                let h = local_home(cur, mask)
+                if (last <= q and (last >= h or h > q)) or (last > q and last >= h and h > q) {
+                    break
+                }
+                q = (q + 1) & mask
+                cur = self.local_slots[q]
+            }
+            self.local_slots[last] = cur
+            last = q
+        }
+    }
+
+    fn place_insert_local_key(mut self, place: u64) -> bool {
+        if self.bitsets.is_empty() {
+            self.bitsets.push(ChunkBitsets {})
+        }
+        let res = self.bitsets[0].insert_place(place)
+        if res == 1 {
+            return true
+        }
+        if res == 0 {
+            return false
+        }
+        return self.local_insert(place)
+    }
+
+    fn place_remove_local_key(mut self, place: u64) {
+        if not self.bitsets.is_empty() and self.bitsets[0].remove_place(place) {
+            return
+        }
+        if self.local_len > 0 {
+            self.local_remove(place)
+        }
+    }
+
+    fn place_insert(mut self, kind: u32, x: i32, y: i32, z: i32) -> bool {
+        let cx = x >> 4
+        let cz = z >> 4
+        if self.local_cx == i32.MIN and self.places.is_empty() and y >= -2048 and y <= 2047 {
+            self.local_cx = cx
+            self.local_cz = cz
+        }
+        if cx == self.local_cx and cz == self.local_cz and y >= -2048 and y <= 2047 {
+            return self.place_insert_local_key(pack_local_place(kind, x, y, z))
+        }
+        let place = place_of(kind, x, y, z)
+        if self.places.contains(place) {
+            return false
+        }
+        self.places.insert(place)
+        return true
+    }
+
+    fn place_remove(mut self, kind: u32, x: i32, y: i32, z: i32) {
+        let cx = x >> 4
+        let cz = z >> 4
+        if cx == self.local_cx and cz == self.local_cz and y >= -2048 and y <= 2047 {
+            self.place_remove_local_key(pack_local_place(kind, x, y, z))
+            return
+        }
+        self.places.remove(place_of(kind, x, y, z))
+    }
+
     fn ensure_places(mut self) {
         if self.places_indexed {
             return
@@ -138,7 +703,7 @@ impl ChunkTicks {
         self.places_indexed = true
         if let p = self.pending.take() {
             for t in p {
-                self.places.insert(place_of(t.kind, t.x, t.y, t.z))
+                _ = self.place_insert(t.kind, t.x, t.y, t.z)
             }
             self.pending = some(p)
         }
@@ -146,114 +711,160 @@ impl ChunkTicks {
 
     /// Its first tick, `peek`.
     pub fn peek(self) -> ScheduledTick? {
-        return self.queue.peek()
+        if self.compact {
+            if self.cq.is_empty() {
+                return none
+            }
+            return some(unpack_compact(self.cq[0], self.local_cx, self.local_cz))
+        }
+        if self.queue.is_empty() {
+            return none
+        }
+        return some(self.queue[0])
+    }
+
+    fn peek_trigger(self) -> i64? {
+        if self.compact {
+            if self.cq.is_empty() {
+                return none
+            }
+            return some(i64.wrap(self.cq[0].tp >> 3) - COMPACT_TRIG_BIAS)
+        }
+        if self.queue.is_empty() {
+            return none
+        }
+        return some(self.queue[0].trigger)
+    }
+
+    fn peek_order(self) -> (i64, i32, i64)? {
+        if self.compact {
+            if self.cq.is_empty() {
+                return none
+            }
+            let c = self.cq[0]
+            return some((i64.wrap(c.tp >> 3) - COMPACT_TRIG_BIAS, i32.wrap(c.tp & 7u64) - 3, c.sub))
+        }
+        if self.queue.is_empty() {
+            return none
+        }
+        let t = self.queue[0]
+        return some((t.trigger, t.priority, t.sub))
+    }
+
+    fn cleanup_if_empty(mut self) {
+        if self.q_is_empty() and self.pending == none {
+            self.places = OpenHashSet<Place>()
+            self.local_cx = i32.MIN
+            self.local_cz = i32.MIN
+            if self.local_slots.len() > 256usize {
+                self.local_slots = List<u64>()
+                self.local_len = 0
+            }
+            if not self.bitsets.is_empty() and self.bitsets[0].count > 24usize {
+                self.bitsets.clear()
+            }
+            if self.cq.capacity() > 256usize {
+                self.cq = List<CompactTick>()
+            }
+            if not self.compact {
+                self.compact = true
+                self.queue = List<ScheduledTick>()
+            }
+        }
+    }
+
+    fn drain_compact_into<T>(mut self, max_tp: u64, max: usize, has_other: bool, o_prio: i32, o_sub: i64, k: i64, run: mut List<T>, emit: Fn(i64, ScheduledTick) -> T) {
+        var check_other = has_other
+        var o_p = 0u64
+        if check_other {
+            if o_prio < -3 {
+                return
+            }
+            if o_prio > 3 {
+                check_other = false
+            } else {
+                o_p = u64.wrap(o_prio + 3)
+            }
+        }
+        let cx = self.local_cx
+        let cz = self.local_cz
+        while run.len() < max and not self.cq.is_empty() {
+            let next = self.cq[0]
+            if next.tp > max_tp {
+                break
+            }
+            if check_other {
+                let np = next.tp & 7u64
+                if np > o_p or (np == o_p and next.sub > o_sub) {
+                    break
+                }
+            }
+            self.cq_pop_discard()
+            self.place_remove_local_key(next.place)
+            run.push(emit(k, unpack_compact(next, cx, cz)))
+        }
+    }
+
+    // Pops the root tick and removes its place without running empty-container cleanup.
+    fn poll_fast(mut self) -> ScheduledTick? {
+        if self.compact {
+            let c = self.cq_pop() else return none
+            self.place_remove_local_key(c.place)
+            return some(unpack_compact(c, self.local_cx, self.local_cz))
+        }
+        let t = self.heap_pop_full() else return none
+        self.place_remove(t.kind, t.x, t.y, t.z)
+        return some(t)
     }
 
     /// Takes its first tick out, `poll`, and frees its place.
     pub fn poll(mut self) -> ScheduledTick? {
-        let t = self.queue.pop() else return none
-        if t.kind == self.dom_kind and (t.x >> 4) == self.dom_cx and (t.z >> 4) == self.dom_cz {
-            self.dom_remove(t.x, t.y, t.z)
-        } else {
-            self.places.remove(place_of(t.kind, t.x, t.y, t.z))
-        }
-        if self.queue.is_empty() and self.pending == none {
-            if not self.places.is_empty() {
-                self.places = OpenHashSet<Place>()
-            }
-            if self.dom_sec_y.len() > 16usize {
-                self.dom_kind = u32.MAX
-                self.dom_cx = i32.MIN
-                self.dom_cz = i32.MIN
-                self.dom_sec_y.clear()
-                self.dom_sec_bits.clear()
-                self.dom_last_sec_y = i32.MIN
-                self.dom_last_slot = 0
-            }
-        }
+        let t = self.poll_fast() else return none
+        self.cleanup_if_empty()
         return some(t)
     }
 
-    fn dom_has(self, x: i32, y: i32, z: i32) -> bool {
-        let sy = y >> 4
-        var slot: usize? = none
-        if sy == self.dom_last_sec_y and self.dom_last_slot < self.dom_sec_y.len() {
-            slot = some(self.dom_last_slot)
+    // When eight or fewer ticks remain, release the spare capacity once. Copying the elements
+    // keeps the exact heap order, including ties. Later bursts in a busy chunk
+    // can reuse the capacity they grow.
+    fn trim_saved_queue(mut self) {
+        if not self.trim_saved or self.q_len() > 8usize {
+            return
+        }
+        self.trim_saved = false
+        if self.compact {
+            var fresh = List<CompactTick>()
+            for i in 0..self.cq.len() {
+                fresh.push(self.cq[i])
+            }
+            self.cq = fresh
         } else {
-            for i in 0..self.dom_sec_y.len() {
-                if self.dom_sec_y[i] == sy {
-                    slot = some(i)
-                    break
-                }
+            var fresh = List<ScheduledTick>()
+            for i in 0..self.queue.len() {
+                fresh.push(self.queue[i])
             }
+            self.queue = fresh
         }
-        let s = slot else return false
-        let idx = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
-        return (self.dom_sec_bits[s].value[idx >> 6] & (1u64 << u64(idx & 63))) != 0u64
-    }
-
-    fn dom_insert(mut self, x: i32, y: i32, z: i32) -> bool {
-        let sy = y >> 4
-        var slot: usize? = none
-        if sy == self.dom_last_sec_y and self.dom_last_slot < self.dom_sec_y.len() {
-            slot = some(self.dom_last_slot)
-        } else {
-            for i in 0..self.dom_sec_y.len() {
-                if self.dom_sec_y[i] == sy {
-                    slot = some(i)
-                    break
-                }
-            }
-            if slot == none {
-                let ns = self.dom_sec_y.len()
-                self.dom_sec_y.push(sy)
-                self.dom_sec_bits.push(Box([0u64; 64]))
-                slot = some(ns)
-            }
-            self.dom_last_sec_y = sy
-            self.dom_last_slot = slot!
+        if self.q_is_empty() and self.local_len == 0 and self.places.is_empty() {
+            self.local_slots = List<u64>()
+            self.places = OpenHashSet<Place>()
         }
-        let s = slot!
-        let idx = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
-        let w = idx >> 6
-        let bit = 1u64 << u64(idx & 63)
-        let cur = self.dom_sec_bits[s].value[w]
-        if (cur & bit) != 0u64 {
-            return false
-        }
-        self.dom_sec_bits[s].value[w] = cur | bit
-        return true
-    }
-
-    fn dom_remove(mut self, x: i32, y: i32, z: i32) {
-        let sy = y >> 4
-        var slot: usize? = none
-        if sy == self.dom_last_sec_y and self.dom_last_slot < self.dom_sec_y.len() {
-            slot = some(self.dom_last_slot)
-        } else {
-            for i in 0..self.dom_sec_y.len() {
-                if self.dom_sec_y[i] == sy {
-                    slot = some(i)
-                    self.dom_last_sec_y = sy
-                    self.dom_last_slot = i
-                    break
-                }
-            }
-        }
-        let s = slot else return
-        let idx = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
-        let w = idx >> 6
-        self.dom_sec_bits[s].value[w] = self.dom_sec_bits[s].value[w] & ~(1u64 << u64(idx & 63))
     }
 
     /// Whether it has a tick of `kind` at `x`, `y`, `z`, scheduled or saved,
     /// `hasScheduledTick`.
     pub fn has(self, kind: u32, x: i32, y: i32, z: i32) -> bool {
-        if kind == self.dom_kind and (x >> 4) == self.dom_cx and (z >> 4) == self.dom_cz {
-            if self.dom_has(x, y, z) {
+        let cx = x >> 4
+        let cz = z >> 4
+        if cx == self.local_cx and cz == self.local_cz and y >= -2048 and y <= 2047 {
+            let place = pack_local_place(kind, x, y, z)
+            if not self.bitsets.is_empty() and self.bitsets[0].has_place(place) {
                 return true
             }
-        } else if self.places.contains(place_of(kind, x, y, z)) {
+            if self.local_len > 0 and self.local_has(place) {
+                return true
+            }
+        } else if not self.places.is_empty() and self.places.contains(place_of(kind, x, y, z)) {
             return true
         }
         if not self.places_indexed {
@@ -270,7 +881,7 @@ impl ChunkTicks {
 
     /// How many ticks it has, scheduled and saved, `count`.
     pub fn count(self) -> usize {
-        var n = self.queue.len()
+        var n = self.q_len()
         if let p = self.pending {
             n += p.len()
         }
@@ -282,20 +893,61 @@ impl ChunkTicks {
     /// same order in the queue's.
     pub fn pack(self, game_time: i64) -> List<SavedTick> {
         var out = List<SavedTick>()
+        out.reserve(self.count())
         if let p = self.pending {
             for t in p {
                 out.push(t)
             }
         }
-        var ticks = List<ScheduledTick>()
+        // A run due at the same time and priority is often already in save order. The
+        // queue is a heap, so check every pair before relying on that order.
+        let first = out.len()
+        let qn = self.q_len()
+        var last = i64.MIN
+        if self.compact {
+            for i in 0..qn {
+                let c = self.cq[i]
+                if c.sub < last {
+                    out.truncate(first)
+                    break
+                }
+                out.push(unpack_compact(c, self.local_cx, self.local_cz).saved(game_time))
+                last = c.sub
+            }
+            if out.len() == first + qn {
+                return out
+            }
+            var order = List<(i64, usize)>()
+            order.reserve(qn)
+            for i in 0..qn {
+                order.push((self.cq[i].sub, i))
+            }
+            order.sort()
+            for (_, i) in order {
+                out.push(unpack_compact(self.cq[i], self.local_cx, self.local_cz).saved(game_time))
+            }
+            return out
+        }
+        for i in 0..qn {
+            let t = self.queue[i]
+            if t.sub < last {
+                out.truncate(first)
+                break
+            }
+            out.push(t.saved(game_time))
+            last = t.sub
+        }
+        if out.len() == first + qn {
+            return out
+        }
         var order = List<(i64, usize)>()
-        for t in self.queue {
-            order.push((t.sub, ticks.len()))
-            ticks.push(t)
+        order.reserve(qn)
+        for i in 0..qn {
+            order.push((self.queue[i].sub, i))
         }
         order.sort()
         for (_, i) in order {
-            out.push(ticks[i].saved(game_time))
+            out.push(self.queue[i].saved(game_time))
         }
         return out
     }
@@ -303,27 +955,83 @@ impl ChunkTicks {
     // Schedules `tick` if its place doesn't have one of its kind, `schedule`, and whether it's
     // the first now, as the level's told then.
     fn schedule(mut self, tick: ScheduledTick) -> bool {
-        self.ensure_places()
+        if not self.places_indexed {
+            self.ensure_places()
+        }
         let cx = tick.x >> 4
         let cz = tick.z >> 4
-        if self.dom_kind == u32.MAX and self.places.is_empty() and self.pending == none {
-            self.dom_kind = tick.kind
-            self.dom_cx = cx
-            self.dom_cz = cz
-        }
-        if tick.kind == self.dom_kind and cx == self.dom_cx and cz == self.dom_cz {
-            if not self.dom_insert(tick.x, tick.y, tick.z) {
+        if cx == self.local_cx and cz == self.local_cz and tick.y >= -2048 and tick.y <= 2047 {
+            let place = pack_local_place(tick.kind, tick.x, tick.y, tick.z)
+            if not self.place_insert_local_key(place) {
                 return false
             }
-        } else {
-            let place = place_of(tick.kind, tick.x, tick.y, tick.z)
-            if self.places.contains(place) {
+            if self.compact and fits_compact_tp(tick.trigger, tick.priority) {
+                return self.cq_push(CompactTick {
+                    tp: encode_tp(tick.trigger, tick.priority),
+                    sub: tick.sub,
+                    place: place,
+                })
+            }
+            if self.compact {
+                self.demote_compact()
+            }
+            return self.heap_push_full(tick)
+        }
+        if self.local_cx == i32.MIN and self.places.is_empty() and tick.y >= -2048 and tick.y <= 2047 {
+            self.local_cx = cx
+            self.local_cz = cz
+            let place = pack_local_place(tick.kind, tick.x, tick.y, tick.z)
+            if not self.place_insert_local_key(place) {
                 return false
             }
-            self.places.insert(place)
+            if self.compact and fits_compact_tp(tick.trigger, tick.priority) {
+                return self.cq_push(CompactTick {
+                    tp: encode_tp(tick.trigger, tick.priority),
+                    sub: tick.sub,
+                    place: place,
+                })
+            }
+            if self.compact {
+                self.demote_compact()
+            }
+            return self.heap_push_full(tick)
         }
-        self.queue.push(tick)
-        return self.queue.peek() == some(tick)
+        let place = place_of(tick.kind, tick.x, tick.y, tick.z)
+        if self.places.contains(place) {
+            return false
+        }
+        self.places.insert(place)
+        if self.compact {
+            self.demote_compact()
+        }
+        return self.heap_push_full(tick)
+    }
+
+    // Has each tick scheduled come `by` later. All move alike, so the queue holds them as it did. Those
+    // it was saved with are kept as delays, which stay what they are.
+    fn postpone(mut self, by: i64) {
+        if self.compact {
+            var fits = true
+            for i in 0..self.cq.len() {
+                let t = i64.wrap(self.cq[i].tp >> 3) - COMPACT_TRIG_BIAS
+                let nt = t.wrapping_add(by)
+                if nt < -COMPACT_TRIG_BIAS or nt >= COMPACT_TRIG_BIAS {
+                    fits = false
+                    break
+                }
+            }
+            if fits {
+                let delta = u64.wrap(by) << 3
+                for i in 0..self.cq.len() {
+                    self.cq[i].tp = self.cq[i].tp.wrapping_add(delta)
+                }
+                return
+            }
+            self.demote_compact()
+        }
+        for i in 0..self.queue.len() {
+            self.queue[i].trigger += by
+        }
     }
 }
 
@@ -574,7 +1282,24 @@ impl NextTicks {
         self.taken.clear()
         self.past.clear()
         let zero_place = self.slots.len()
-        places.sort()
+        let n_places = places.len()
+        if n_places > 1 {
+            if n_places <= 16 {
+                var idx: usize = 1
+                while idx < n_places {
+                    let cur = places[idx]
+                    var j = idx
+                    while j > 0 and places[j - 1].0 > cur.0 {
+                        places[j] = places[j - 1]
+                        j -= 1
+                    }
+                    places[j] = cur
+                    idx += 1
+                }
+            } else {
+                places.sort()
+            }
+        }
         while let (p, i) = places.pop() {
             self.taken.push(i)
             self.size -= 1
@@ -582,8 +1307,9 @@ impl NextTicks {
                 self.zero = false
                 continue
             }
-            self.shift(p, true)
-            if not self.moved.is_empty() {
+            let track = not places.is_empty()
+            self.shift(p, track)
+            if track and not self.moved.is_empty() {
                 follow(self.moved, keys, mut places, mut self.past)
                 self.moved.clear()
             }
@@ -671,7 +1397,8 @@ pub struct LevelTicks {
     ct_grid: List<u32> = List<u32>()
     // `nextTickForContainer`: the time each chunk's first tick is due at, as last told.
     next_tick: NextTicks = NextTicks()
-    due_heap: PriorityQueue<DueChunk> = PriorityQueue<DueChunk>()
+    due_heap: List<DueChunk> = List<DueChunk>()
+    track_heap: bool = true
     stalled_set: OpenHashSet<i64> = OpenHashSet<i64>()
     // The earliest time a key can be due before any first tick under it: one told for a tick that
     // another chunk's container holds, as a relocated save's are (D1930), the key of a container
@@ -683,6 +1410,9 @@ pub struct LevelTicks {
     // after it, does to the table what `sortContainersToTick` did then, drained or not.
     sweep_at: i64? = none
     min_next: i64 = i64.MAX
+    // Reusable scratch for `due_fast` and `collect_with`.
+    due_seen: OpenHashSet<i64> = OpenHashSet<i64>()
+    drain_queue: List<Due> = List<Due>()
     // The keys a drain takes out of the table, where each is in it, and what each one's container
     // puts in the queue, if it goes.
     sort_keys: List<i64> = List<i64>()
@@ -697,14 +1427,49 @@ impl LevelTicks {
         return LevelTicks {}
     }
 
+    /// Release only the empty container index. A relocated tick can leave a key in
+    /// next_tick after the last container goes, and the table's order breaks ties.
+    pub fn shrink_idle(mut self) {
+        if not self.ct_list.is_empty() or not self.ct_keys.is_empty() or not self.ct_map.is_empty() {
+            return
+        }
+        self.ct_list = List<ChunkTicks>()
+        self.ct_keys = List<i64>()
+        self.ct_map = OpenHashMap<i64, usize>()
+        // take_raw cleared the last slot. The next nearby chunk builds a fresh grid.
+        self.ct_grid = List<u32>()
+        self.due_seen = OpenHashSet<i64>()
+        self.drain_queue = List<Due>()
+        self.sort_keys = List<i64>()
+        self.sort_places = List<(usize, usize)>()
+        self.sort_queued = List<Due?>()
+        self.sort_later = List<(i64, i64)>()
+        if self.next_tick.is_empty() {
+            self.due_heap = List<DueChunk>()
+        }
+    }
+
     fn ct_slot(self, chunk: i64) -> usize? {
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(chunk) {
-                let v = self.ct_grid[gi]
-                return if v == u32.MAX { none } else { some(usize(v)) }
+        if let gi = ct_grid_index(chunk) {
+            if self.ct_grid.is_empty() {
+                return none
             }
+            let v = self.ct_grid[gi]
+            return if v == u32.MAX { none } else { some(usize(v)) }
         }
         return self.ct_map.get(chunk)
+    }
+
+    fn ct_slot_xy(self, cx: i32, cz: i32) -> usize? {
+        if cx >= -CT_GRID_HALF and cx < CT_GRID_HALF and cz >= -CT_GRID_HALF and cz < CT_GRID_HALF {
+            if self.ct_grid.is_empty() {
+                return none
+            }
+            let gi = usize.wrap(cz + CT_GRID_HALF) * CT_GRID_SIDE + usize.wrap(cx + CT_GRID_HALF)
+            let v = self.ct_grid[gi]
+            return if v == u32.MAX { none } else { some(usize(v)) }
+        }
+        return self.ct_map.get(ChunkPos { x: cx, z: cz }.pack())
     }
 
     fn ensure_ct_grid(mut self) {
@@ -717,25 +1482,123 @@ impl LevelTicks {
         }
     }
 
+    fn due_heap_push(mut self, e: DueChunk) {
+        var k = self.due_heap.len()
+        self.due_heap.push(e)
+        while k > 0 {
+            let parent = (k - 1) >> 1
+            let p = self.due_heap[parent]
+            if not due_chunk_lt(e, p) {
+                break
+            }
+            self.due_heap[k] = p
+            k = parent
+        }
+        self.due_heap[k] = e
+    }
+
+    fn due_heap_pop(mut self) -> DueChunk? {
+        let n = self.due_heap.len()
+        if n == 0 {
+            return none
+        }
+        let result = self.due_heap[0]
+        let last = self.due_heap.pop()!
+        let rem = n - 1
+        if rem > 0 {
+            let half = rem >> 1
+            var k: usize = 0
+            while k < half {
+                var child = (k << 1) + 1
+                var c = self.due_heap[child]
+                let right = child + 1
+                if right < rem {
+                    let r = self.due_heap[right]
+                    if due_chunk_lt(r, c) {
+                        child = right
+                        c = r
+                    }
+                }
+                if not due_chunk_lt(c, last) {
+                    break
+                }
+                self.due_heap[k] = c
+                k = child
+            }
+            self.due_heap[k] = last
+        }
+        return some(result)
+    }
+
+    fn drain_queue_push(mut self, e: Due) {
+        var k = self.drain_queue.len()
+        self.drain_queue.push(e)
+        while k > 0 {
+            let parent = (k - 1) >> 1
+            let p = self.drain_queue[parent]
+            if not due_lt(e, p) {
+                break
+            }
+            self.drain_queue[k] = p
+            k = parent
+        }
+        self.drain_queue[k] = e
+    }
+
+    fn drain_queue_pop(mut self) -> Due? {
+        let n = self.drain_queue.len()
+        if n == 0 {
+            return none
+        }
+        let result = self.drain_queue[0]
+        let last = self.drain_queue.pop()!
+        let rem = n - 1
+        if rem > 0 {
+            let half = rem >> 1
+            var k: usize = 0
+            while k < half {
+                var child = (k << 1) + 1
+                var c = self.drain_queue[child]
+                let right = child + 1
+                if right < rem {
+                    let r = self.drain_queue[right]
+                    if due_lt(r, c) {
+                        child = right
+                        c = r
+                    }
+                }
+                if not due_lt(c, last) {
+                    break
+                }
+                self.drain_queue[k] = c
+                k = child
+            }
+            self.drain_queue[k] = last
+        }
+        return some(result)
+    }
+
     fn unstall(mut self, chunk: i64) {
-        if self.stalled_set.contains(chunk) {
+        if not self.stalled_set.is_empty() and self.stalled_set.contains(chunk) {
             self.stalled_set.remove(chunk)
         }
     }
 
     /// Wakes a single stalled chunk so its earliest tick is re-checked on the next `due_fast`.
     pub fn wake_stalled(mut self, chunk: i64) {
-        if not self.stalled_set.contains(chunk) {
+        if self.stalled_set.is_empty() or not self.stalled_set.contains(chunk) {
             return
         }
         self.stalled_set.remove(chunk)
         if let at = self.next_tick.get(chunk) {
-            self.due_heap.push(DueChunk { trigger: at, chunk: chunk })
+            if self.track_heap {
+                self.due_heap_push(DueChunk { trigger: at, chunk: chunk })
+                if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
+                    self.compact_heap()
+                }
+            }
             if at < self.min_next {
                 self.min_next = at
-            }
-            if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
-                self.compact_heap()
             }
         }
     }
@@ -743,12 +1606,14 @@ impl LevelTicks {
     fn note_next(mut self, chunk: i64, trigger: i64) {
         self.next_tick.insert(chunk, trigger)
         self.unstall(chunk)
-        self.due_heap.push(DueChunk { trigger: trigger, chunk: chunk })
+        if self.track_heap {
+            self.due_heap_push(DueChunk { trigger: trigger, chunk: chunk })
+            if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
+                self.compact_heap()
+            }
+        }
         if trigger < self.min_next {
             self.min_next = trigger
-        }
-        if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
-            self.compact_heap()
         }
     }
 
@@ -786,52 +1651,72 @@ impl LevelTicks {
             return
         }
         self.sweep_at = none
-        var queue = PriorityQueue<Due>()
-        self.sort_due(at, OpenHashSet<i64>(), mut queue, false, held)
+        self.drain_queue.clear()
+        self.sort_due(at, OpenHashSet<i64>(), false, held)
+        self.drain_queue.clear()
     }
 
     fn compact_heap(mut self) {
-        var rebuilt = PriorityQueue<DueChunk>()
+        self.due_heap.clear()
+        let has_stalled = not self.stalled_set.is_empty()
         var at: usize = 0
         while let (next, chunk, trigger) = self.next_tick.entry(at) {
             at = next
-            if not self.stalled_set.contains(chunk) {
-                rebuilt.push(DueChunk { trigger: trigger, chunk: chunk })
+            if not has_stalled or not self.stalled_set.contains(chunk) {
+                self.due_heap_push(DueChunk { trigger: trigger, chunk: chunk })
             }
         }
-        self.due_heap = rebuilt
     }
 
     // The time the chunk at `chunk`'s first tick is due, if it has a container here with one, as
     // `peek` sees it: its saved ticks count only once they're unpacked.
     fn first_due(self, chunk: i64) -> i64? {
         let slot = self.ct_slot(chunk) else return none
-        let first = self.ct_list[slot].peek() else return none
-        return some(first.trigger)
+        return self.ct_list[slot].peek_trigger()
     }
 
     fn put_raw(mut self, chunk: i64, ticks: own ChunkTicks) {
-        if let existing = self.ct_slot(chunk) {
+        if let gi = ct_grid_index(chunk) {
+            if not self.ct_grid.is_empty() {
+                let existing = self.ct_grid[gi]
+                if existing != u32.MAX {
+                    self.ct_list[usize(existing)] = ticks
+                    return
+                }
+            } else {
+                self.ensure_ct_grid()
+            }
+            let slot = self.ct_list.len()
+            self.ct_list.push(ticks)
+            self.ct_keys.push(chunk)
+            self.ct_grid[gi] = u32.wrap(slot)
+            return
+        }
+        if let existing = self.ct_map.get(chunk) {
             self.ct_list[existing] = ticks
         } else {
             let slot = self.ct_list.len()
             self.ct_list.push(ticks)
             self.ct_keys.push(chunk)
             self.ct_map.insert(chunk, slot)
-            if let gi = ct_grid_index(chunk) {
-                self.ensure_ct_grid()
-                self.ct_grid[gi] = u32.wrap(slot)
-            }
         }
     }
 
     fn take_raw(mut self, chunk: i64) -> ChunkTicks? {
-        let slot = self.ct_slot(chunk) else return none
-        _ = self.ct_map.remove(chunk)
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(chunk) {
-                self.ct_grid[gi] = u32.MAX
+        var slot: usize = 0
+        if let gi = ct_grid_index(chunk) {
+            if self.ct_grid.is_empty() {
+                return none
             }
+            let v = self.ct_grid[gi]
+            if v == u32.MAX {
+                return none
+            }
+            slot = usize(v)
+            self.ct_grid[gi] = u32.MAX
+        } else {
+            let existing = self.ct_map.remove(chunk) else return none
+            slot = existing
         }
         let last = self.ct_list.len() - 1usize
         if slot == last {
@@ -841,11 +1726,10 @@ impl LevelTicks {
         let old_ct = self.ct_list.swap_remove(slot)
         let tail_k = self.ct_keys.pop()!
         self.ct_keys[slot] = tail_k
-        self.ct_map.insert(tail_k, slot)
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(tail_k) {
-                self.ct_grid[gi] = u32.wrap(slot)
-            }
+        if let gi = ct_grid_index(tail_k) {
+            self.ct_grid[gi] = u32.wrap(slot)
+        } else {
+            self.ct_map.insert(tail_k, slot)
         }
         return some(old_ct)
     }
@@ -853,11 +1737,13 @@ impl LevelTicks {
     /// Takes in the ticks of the chunk at `chunk`, packed, as it comes to be full,
     /// `addContainer`.
     pub fn add_container(mut self, chunk: i64, ticks: own ChunkTicks) {
-        self.settle()
-        let first = ticks.peek()
+        if self.sweep_at != none {
+            self.settle()
+        }
+        let first = ticks.peek_trigger()
         self.put_raw(chunk, ticks)
-        if let t = first {
-            self.note_next(chunk, t.trigger)
+        if let trig = first {
+            self.note_next(chunk, trig)
         } else if let at = self.next_tick.get(chunk) {
             self.loosen(at)
         }
@@ -865,7 +1751,9 @@ impl LevelTicks {
 
     /// Takes out the ticks of the chunk at `chunk`, packed, as it unloads, `removeContainer`.
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
-        self.settle()
+        if self.sweep_at != none {
+            self.settle()
+        }
         let gone = self.take_raw(chunk)
         _ = self.next_tick.remove(chunk)
         self.unstall(chunk)
@@ -881,28 +1769,26 @@ impl LevelTicks {
     /// more, but never runs the queue. Copy only this chunk's membership.
     pub fn membership(self, chunk: i64) -> ChunkTicks? {
         let slot = self.ct_slot(chunk) else return none
-        var places = self.ct_list[slot].places.copy()
+        var bs_copy = List<ChunkBitsets>()
+        if not self.ct_list[slot].bitsets.is_empty() {
+            bs_copy.push(self.ct_list[slot].bitsets[0].clone_all())
+        }
+        var out = ChunkTicks {
+            local_cx: self.ct_list[slot].local_cx,
+            local_cz: self.ct_list[slot].local_cz,
+            bitsets: bs_copy,
+            local_slots: self.ct_list[slot].local_slots.copy(),
+            local_len: self.ct_list[slot].local_len,
+            places: self.ct_list[slot].places.copy(),
+        }
         if not self.ct_list[slot].places_indexed {
             if let p = self.ct_list[slot].pending {
                 for t in p {
-                    places.insert(place_of(t.kind, t.x, t.y, t.z))
+                    _ = out.place_insert(t.kind, t.x, t.y, t.z)
                 }
             }
         }
-        var dom_bits_copy = List<Box<[u64; 64]>>()
-        for b in self.ct_list[slot].dom_sec_bits {
-            dom_bits_copy.push(Box(b.value))
-        }
-        return some(ChunkTicks {
-            places: places,
-            dom_kind: self.ct_list[slot].dom_kind,
-            dom_cx: self.ct_list[slot].dom_cx,
-            dom_cz: self.ct_list[slot].dom_cz,
-            dom_sec_y: self.ct_list[slot].dom_sec_y.copy(),
-            dom_sec_bits: dom_bits_copy,
-            dom_last_sec_y: self.ct_list[slot].dom_last_sec_y,
-            dom_last_slot: self.ct_list[slot].dom_last_slot,
-        })
+        return some(out)
     }
 
     /// Schedules `tick` in its chunk, `schedule`, unless its place has one of its kind; `false`
@@ -920,7 +1806,9 @@ impl LevelTicks {
     /// Like `schedule_in_chunk`, and whether `tick` is its chunk's first tick now, as the level's
     /// table is told; `none` if its chunk isn't full.
     pub fn schedule_first(mut self, chunk: i64, tick: ScheduledTick) -> bool? {
-        self.settle()
+        if self.sweep_at != none {
+            self.settle()
+        }
         let slot = self.ct_slot(chunk) else return none
         let became_first = self.ct_list[slot].schedule(tick)
         if became_first {
@@ -931,7 +1819,9 @@ impl LevelTicks {
 
     /// Schedules up to `count` ticks belonging to the same chunk `chunk` with a single container lookup.
     pub fn schedule_same_chunk(mut self, chunk: i64, ticks: [ScheduledTick; 7], count: usize) -> bool {
-        self.settle()
+        if self.sweep_at != none {
+            self.settle()
+        }
         let slot = self.ct_slot(chunk) else return false
         var first_trigger: i64? = none
         for i in 0..count {
@@ -974,17 +1864,21 @@ impl LevelTicks {
     fn unpack_firsts(mut self, chunk: i64, game_time: i64, owned: bool, firsts: mut List<ScheduledTick>) {
         let slot = self.ct_slot(chunk) else return
         let saved = self.ct_list[slot].pending.take() else return
+        self.ct_list[slot].trim_saved = saved.len() >= 64usize
         let need_index = not self.ct_list[slot].places_indexed
         self.ct_list[slot].places_indexed = true
+        if need_index and self.ct_list[slot].local_cx == i32.MIN and self.ct_list[slot].places.is_empty() {
+            self.ct_list[slot].local_cx = i32.wrap(chunk)
+            self.ct_list[slot].local_cz = i32.wrap(chunk >> 32)
+        }
         var sub = -i64.wrap(saved.len())
         for s in saved {
             if need_index {
-                self.ct_list[slot].places.insert(place_of(s.kind, s.x, s.y, s.z))
+                _ = self.ct_list[slot].place_insert(s.kind, s.x, s.y, s.z)
             }
             let tick = ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: game_time + i64(s.delay), priority: s.priority, sub: sub }
             sub += 1
-            self.ct_list[slot].queue.push(tick)
-            if self.ct_list[slot].peek() != some(tick) {
+            if not self.ct_list[slot].heap_push(tick) {
                 continue
             }
             if owned {
@@ -1014,6 +1908,20 @@ impl LevelTicks {
 
     pub fn ticks_in_chunk(self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32), out: mut List<ScheduledTick>) {
         let slot = self.ct_slot(k) else return
+        if self.ct_list[slot].compact {
+            let cx = self.ct_list[slot].local_cx
+            let cz = self.ct_list[slot].local_cz
+            for i in 0..self.ct_list[slot].cq.len() {
+                let c = self.ct_list[slot].cq[i]
+                let x = (cx << 4) | i32.wrap(c.place & 15u64)
+                let z = (cz << 4) | i32.wrap((c.place >> 4) & 15u64)
+                let y = i32.wrap((c.place >> 8) & 4095u64) - 2048
+                if x >= min.0 and x <= max.0 and y >= min.1 and y <= max.1 and z >= min.2 and z <= max.2 {
+                    out.push(unpack_compact(c, cx, cz))
+                }
+            }
+            return
+        }
         for t in self.ct_list[slot].queue {
             if t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2 {
                 out.push(t)
@@ -1037,7 +1945,9 @@ impl LevelTicks {
     }
 
     pub fn clear_area_in_chunk(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) {
-        self.settle()
+        if self.sweep_at != none {
+            self.settle()
+        }
         let (changed, top) = self.clear_in(k, min, max)
         if not changed {
             return
@@ -1072,29 +1982,167 @@ impl LevelTicks {
     // changed and its first then.
     fn clear_in(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) -> (bool, ScheduledTick?) {
         let slot = self.ct_slot(k) else return (false, none)
-        let before = self.ct_list[slot].queue.peek()
-        var marks = List<bool>()
-        var gone = List<ScheduledTick>()
-        for t in self.ct_list[slot].queue {
-            let inside = t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2
-            marks.push(inside)
-            if inside {
-                gone.push(t)
+        if self.ct_list[slot].compact {
+            let n = self.ct_list[slot].cq.len()
+            if n == 0 {
+                return (false, none)
+            }
+            let cx = self.ct_list[slot].local_cx
+            let cz = self.ct_list[slot].local_cz
+            let bx = cx << 4
+            let bz = cz << 4
+            // Quick bounds check: if the chunk or compact Y range doesn't intersect the box, nothing matches.
+            if max.0 < bx or min.0 > bx + 15 or max.2 < bz or min.2 > bz + 15 or max.1 < -2048 or min.1 > 2047 {
+                return (false, none)
+            }
+            let lx0 = if min.0 <= bx { 0 } else { min.0 - bx }
+            let lx1 = if max.0 >= bx + 15 { 15 } else { max.0 - bx }
+            let lz0 = if min.2 <= bz { 0 } else { min.2 - bz }
+            let lz1 = if max.2 >= bz + 15 { 15 } else { max.2 - bz }
+            let y0 = if min.1 <= -2048 { 0 } else { min.1 + 2048 }
+            let y1 = if max.1 >= 2047 { 4095 } else { max.1 + 2048 }
+            let single = lx0 == lx1 and lz0 == lz1 and y0 == y1
+            // O(1) single-block miss check (hot path for `clear_fluid_ticks`).
+            if single and self.ct_list[slot].local_len == 0 and not self.ct_list[slot].bitsets.is_empty() {
+                if not self.ct_list[slot].bitsets[0].has_any_at_block(y0, lx0, lz0) {
+                    return (false, none)
+                }
+            }
+            let before_c = self.ct_list[slot].cq[0]
+            var first_hit = n
+            if single {
+                let target_coords = u64.wrap((y0 << 8) | (lz0 << 4) | lx0)
+                for i in 0..n {
+                    if (self.ct_list[slot].cq[i].place & 0xFFFFFu64) == target_coords {
+                        first_hit = i
+                        break
+                    }
+                }
+                if first_hit == n {
+                    return (false, none)
+                }
+                var write = first_hit
+                for i in first_hit..n {
+                    let c = self.ct_list[slot].cq[i]
+                    if (c.place & 0xFFFFFu64) == target_coords {
+                        self.ct_list[slot].place_remove_local_key(c.place)
+                    } else {
+                        self.ct_list[slot].cq[write] = c
+                        write += 1
+                    }
+                }
+                self.ct_list[slot].cq.truncate(write)
+            } else {
+                for i in 0..n {
+                    let pl = self.ct_list[slot].cq[i].place
+                    let lx = i32.wrap(pl & 15u64)
+                    let lz = i32.wrap((pl >> 4) & 15u64)
+                    let yo = i32.wrap((pl >> 8) & 4095u64)
+                    if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
+                        first_hit = i
+                        break
+                    }
+                }
+                if first_hit == n {
+                    return (false, none)
+                }
+                var write = first_hit
+                for i in first_hit..n {
+                    let c = self.ct_list[slot].cq[i]
+                    let pl = c.place
+                    let lx = i32.wrap(pl & 15u64)
+                    let lz = i32.wrap((pl >> 4) & 15u64)
+                    let yo = i32.wrap((pl >> 8) & 4095u64)
+                    if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
+                        self.ct_list[slot].place_remove_local_key(pl)
+                    } else {
+                        self.ct_list[slot].cq[write] = c
+                        write += 1
+                    }
+                }
+                self.ct_list[slot].cq.truncate(write)
+            }
+            let write = self.ct_list[slot].cq.len()
+            var hi = write >> 1
+            while hi > 0 {
+                hi -= 1
+                let x = self.ct_list[slot].cq[hi]
+                self.ct_list[slot].cq_sift_down(hi, x)
+            }
+            self.ct_list[slot].cleanup_if_empty()
+            self.ct_list[slot].trim_saved_queue()
+            if self.ct_list[slot].cq.is_empty() {
+                return (true, none)
+            }
+            let after_c = self.ct_list[slot].cq[0]
+            if after_c.tp == before_c.tp and after_c.sub == before_c.sub and after_c.place == before_c.place {
+                return (false, none)
+            }
+            return (true, some(unpack_compact(after_c, cx, cz)))
+        }
+        let n = self.ct_list[slot].queue.len()
+        if n == 0 {
+            return (false, none)
+        }
+        let before = some(self.ct_list[slot].queue[0])
+        var first_hit = n
+        for i in 0..n {
+            let t = self.ct_list[slot].queue[i]
+            if t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2 {
+                first_hit = i
+                break
             }
         }
-        if gone.is_empty() {
+        if first_hit == n {
             return (false, before)
         }
-        self.ct_list[slot].queue.remove_marked(marks)
-        for t in gone {
-            if t.kind == self.ct_list[slot].dom_kind and (t.x >> 4) == self.ct_list[slot].dom_cx and (t.z >> 4) == self.ct_list[slot].dom_cz {
-                self.ct_list[slot].dom_remove(t.x, t.y, t.z)
+        var write = first_hit
+        for i in first_hit..n {
+            let t = self.ct_list[slot].queue[i]
+            if t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2 {
+                self.ct_list[slot].place_remove(t.kind, t.x, t.y, t.z)
             } else {
-                self.ct_list[slot].places.remove(place_of(t.kind, t.x, t.y, t.z))
+                self.ct_list[slot].queue[write] = t
+                write += 1
             }
         }
-        let after = self.ct_list[slot].queue.peek()
+        self.ct_list[slot].queue.truncate(write)
+        var hi = write >> 1
+        while hi > 0 {
+            hi -= 1
+            let x = self.ct_list[slot].queue[hi]
+            self.ct_list[slot].heap_sift_down(hi, x)
+        }
+        self.ct_list[slot].cleanup_if_empty()
+        self.ct_list[slot].trim_saved_queue()
+        let after = self.ct_list[slot].peek()
         return (after != before, after)
+    }
+
+    /// Has each tick scheduled in the chunk at `chunk` come `by` later, as the chunk stood still that
+    /// long, so each has as long left as it had. Vanilla has nothing like it.
+    pub fn postpone(mut self, chunk: i64, by: i64) {
+        let first = self.postpone_in(chunk, by) else return
+        if let at = later_key(chunk, first, self.next_tick.get(chunk), by) {
+            self.note_next(chunk, at)
+            if at != first.trigger { self.loosen(at) }
+        }
+    }
+
+    /// `postpone` for a region's own queues, which tell the first under the container. Gives it, to
+    /// tell the level's table.
+    pub fn postpone_owned(mut self, chunk: i64, by: i64) -> ScheduledTick? {
+        let first = self.postpone_in(chunk, by) else return none
+        self.note_next(chunk, first.trigger)
+        return some(first)
+    }
+
+    // Moves the ticks scheduled in the chunk at `chunk`, giving the first of them then.
+    fn postpone_in(mut self, chunk: i64, by: i64) -> ScheduledTick? {
+        self.settle()
+        let slot = self.ct_slot(chunk) else return none
+        self.ct_list[slot].postpone(by)
+        return self.ct_list[slot].peek()
     }
 
     /// `ticks`, as `ticks_in` gathered them, scheduled here moved by `dx`, `dy`, `dz`, each due
@@ -1109,8 +2157,7 @@ impl LevelTicks {
     /// Whether there's a tick of `kind` at `x`, `y`, `z`, scheduled or saved,
     /// `hasScheduledTick`.
     pub fn has(self, kind: u32, x: i32, y: i32, z: i32) -> bool {
-        let chunk = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        if let slot = self.ct_slot(chunk) {
+        if let slot = self.ct_slot_xy(x >> 4, z >> 4) {
             return self.ct_list[slot].has(kind, x, y, z)
         }
         return false
@@ -1148,8 +2195,17 @@ impl LevelTicks {
     pub fn scheduled(self, chunk: i64) -> List<ScheduledTick> {
         var out = List<ScheduledTick>()
         if let slot = self.ct_slot(chunk) {
-            for t in self.ct_list[slot].queue {
-                out.push(t)
+            if self.ct_list[slot].compact {
+                let cx = self.ct_list[slot].local_cx
+                let cz = self.ct_list[slot].local_cz
+                out.reserve(self.ct_list[slot].cq.len())
+                for i in 0..self.ct_list[slot].cq.len() {
+                    out.push(unpack_compact(self.ct_list[slot].cq[i], cx, cz))
+                }
+            } else {
+                for t in self.ct_list[slot].queue {
+                    out.push(t)
+                }
             }
         }
         return out
@@ -1180,8 +2236,8 @@ impl LevelTicks {
                 continue
             }
             let slot = self.ct_slot(k) else continue
-            if let first = self.ct_list[slot].peek() {
-                if first.trigger <= time {
+            if let trig = self.ct_list[slot].peek_trigger() {
+                if trig <= time {
                     out.push(k)
                 }
             }
@@ -1204,26 +2260,47 @@ impl LevelTicks {
         if time >= self.loose_at {
             self.sweep_at = some(time)
         }
-        var seen = OpenHashSet<i64>()
-        while let top = self.due_heap.peek() {
-            if top.trigger > time {
+        let has_stalled = not self.stalled_set.is_empty()
+        var using_set = false
+        while not self.due_heap.is_empty() {
+            if self.due_heap[0].trigger > time {
                 break
             }
-            let e = self.due_heap.pop() else break
+            let e = self.due_heap_pop() else break
             let at = self.next_tick.get(e.chunk) else continue
             // A stalled chunk can return to a former owner with an old heap entry.
-            if at != e.trigger or at > time or self.stalled_set.contains(e.chunk) {
+            if at != e.trigger or at > time or (has_stalled and self.stalled_set.contains(e.chunk)) {
                 continue
             }
             let slot = self.ct_slot(e.chunk) else continue
-            if let first = self.ct_list[slot].peek() {
-                if first.trigger <= time {
-                    if not seen.contains(e.chunk) {
-                        seen.insert(e.chunk)
-                        out.push(e.chunk)
+            if let trig = self.ct_list[slot].peek_trigger() {
+                if trig <= time {
+                    if using_set {
+                        if not self.due_seen.contains(e.chunk) {
+                            self.due_seen.insert(e.chunk)
+                            out.push(e.chunk)
+                        }
+                    } else {
+                        var dup = false
+                        for j in 0..out.len() {
+                            if out[j] == e.chunk {
+                                dup = true
+                                break
+                            }
+                        }
+                        if not dup {
+                            out.push(e.chunk)
+                            if out.len() > 8usize {
+                                self.due_seen.clear()
+                                for j in 0..out.len() {
+                                    self.due_seen.insert(out[j])
+                                }
+                                using_set = true
+                            }
+                        }
                     }
                 } else {
-                    self.note_next(e.chunk, first.trigger)
+                    self.note_next(e.chunk, trig)
                 }
             }
         }
@@ -1237,23 +2314,28 @@ impl LevelTicks {
                 let at = self.next_tick.get(k) else continue
                 let slot = self.ct_slot(k) else continue
                 if at > time {
-                    self.due_heap.push(DueChunk { trigger: at, chunk: k })
+                    if self.track_heap {
+                        self.due_heap_push(DueChunk { trigger: at, chunk: k })
+                        if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
+                            self.compact_heap()
+                        }
+                    }
                     if at < self.min_next {
                         self.min_next = at
                     }
                     continue
                 }
-                if let first = self.ct_list[slot].peek() {
-                    if first.trigger <= time {
-                        if not seen.contains(k) {
-                            seen.insert(k)
-                            out.push(k)
-                        }
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    if trig <= time {
+                        out.push(k)
                     } else {
-                        self.note_next(k, first.trigger)
+                        self.note_next(k, trig)
                     }
                 }
             }
+        }
+        if using_set {
+            self.due_seen.clear()
         }
         return out
     }
@@ -1287,61 +2369,136 @@ impl LevelTicks {
     fn collect_with<T>(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool, held: Fn(i64) -> i64?, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
         self.settle_before(some(time), held)
         self.sweep_at = none
-        var queue = PriorityQueue<Due>()
-        self.sort_due(time, ticking, mut queue, fast, held)
+        self.drain_queue.clear()
+        self.sort_due(time, ticking, fast, held)
         var run = List<T>()
-        if queue.is_empty() {
+        let qlen = self.drain_queue.len()
+        if qlen == 0 {
             return run
         }
+        // Single-chunk fast path: no inter-chunk heap comparisons needed.
+        if qlen == 1 {
+            let slot = self.drain_queue[0].slot
+            self.drain_queue.clear()
+            let k = self.ct_keys[slot]
+            if self.ct_list[slot].compact and time >= -COMPACT_TRIG_BIAS and time < COMPACT_TRIG_BIAS {
+                let max_tp = encode_tp(time, 3)
+                let qn = self.ct_list[slot].cq.len()
+                run.reserve(qn.min(max).min(4096usize))
+                self.ct_list[slot].drain_compact_into(max_tp, max, false, 0, 0, k, mut run, emit)
+            } else {
+                while run.len() < max and not self.ct_list[slot].q_is_empty() {
+                    let head = self.ct_list[slot].peek()!
+                    if head.trigger > time {
+                        break
+                    }
+                    _ = self.ct_list[slot].poll_fast()
+                    run.push(emit(k, head))
+                }
+            }
+            self.ct_list[slot].cleanup_if_empty()
+            if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    self.note_next(k, trig)
+                    if trig > time {
+                        self.ct_list[slot].trim_saved_queue()
+                    }
+                } else {
+                    self.ct_list[slot].trim_saved_queue()
+                }
+            } else if let next = self.ct_list[slot].peek() {
+                self.note_tick_next(k, next)
+                if next.trigger > time {
+                    self.ct_list[slot].trim_saved_queue()
+                }
+            } else {
+                self.ct_list[slot].trim_saved_queue()
+            }
+            return run
+        }
+        let cap = max.min(4096usize)
+        var est: usize = 0
+        for i in 0..qlen {
+            est += self.ct_list[self.drain_queue[i].slot].q_len()
+            if est >= cap {
+                est = cap
+                break
+            }
+        }
+        run.reserve(est)
+        let time_fits = time >= -COMPACT_TRIG_BIAS and time < COMPACT_TRIG_BIAS
+        let max_tp = if time_fits { encode_tp(time, 3) } else { u64.MAX }
         // `drainContainers`.
         while run.len() < max {
-            let due = queue.pop() else break
-            let k = due.chunk
-            let slot = self.ct_slot(k) else continue
-            let first = self.ct_list[slot].poll() else continue
+            let due = self.drain_queue_pop() else break
+            let slot = due.slot
+            let k = self.ct_keys[slot]
+            let first = self.ct_list[slot].poll_fast() else continue
             run.push(emit(k, first))
             // `drainFromCurrentContainer`: its ticks due, until one comes after the next
             // chunk's first.
-            let other = queue.peek()
-            while run.len() < max {
-                let next = self.ct_list[slot].peek() else break
-                if next.trigger > time {
-                    break
-                }
-                if let o = other {
-                    if next.priority > o.priority or (next.priority == o.priority and next.sub > o.sub) {
+            let has_other = not self.drain_queue.is_empty()
+            let o_prio = if has_other { self.drain_queue[0].priority } else { 0 }
+            let o_sub = if has_other { self.drain_queue[0].sub } else { 0 }
+            if self.ct_list[slot].compact and time_fits {
+                self.ct_list[slot].drain_compact_into(max_tp, max, has_other, o_prio, o_sub, k, mut run, emit)
+            } else {
+                while run.len() < max and not self.ct_list[slot].q_is_empty() {
+                    let next = self.ct_list[slot].peek()!
+                    if next.trigger > time {
                         break
                     }
+                    if has_other {
+                        if next.priority > o_prio or (next.priority == o_prio and next.sub > o_sub) {
+                            break
+                        }
+                    }
+                    _ = self.ct_list[slot].poll_fast()
+                    run.push(emit(k, next))
                 }
-                _ = self.ct_list[slot].poll()
-                run.push(emit(k, next))
             }
-            if let next = self.ct_list[slot].peek() {
-                if next.trigger <= time and run.len() < max {
-                    queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
+            self.ct_list[slot].cleanup_if_empty()
+            if let (ntrig, nprio, nsub) = self.ct_list[slot].peek_order() {
+                if ntrig <= time and run.len() < max {
+                    self.drain_queue_push(Due { priority: nprio, sub: nsub, slot: slot })
                 } else {
-                    self.note_tick_next(k, next)
+                    if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                        self.note_next(k, ntrig)
+                    } else if let next = self.ct_list[slot].peek() {
+                        self.note_tick_next(k, next)
+                    }
+                    if ntrig > time {
+                        self.ct_list[slot].trim_saved_queue()
+                    }
                 }
+            } else {
+                self.ct_list[slot].trim_saved_queue()
             }
         }
         // `rescheduleLeftoverContainers`, in the queue's order.
-        for due in queue {
-            if let slot = self.ct_slot(due.chunk) {
-                if let first = self.ct_list[slot].peek() {
-                    self.note_tick_next(due.chunk, first)
+        for i in 0..self.drain_queue.len() {
+            let due = self.drain_queue[i]
+            let slot = due.slot
+            let k = self.ct_keys[slot]
+            if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    self.note_next(k, trig)
                 }
+            } else if let first = self.ct_list[slot].peek() {
+                self.note_tick_next(k, first)
             }
         }
+        self.drain_queue.clear()
         return run
     }
 
     // `sortContainersToTick`: each chunk whose first tick was due by `time` as last told is
     // taken out of the table if it has none, or if it's due and its chunk ticks, which puts it
-    // in `queue`, in the order fastutil's iterator meets them as it takes them out; one whose
+    // in `drain_queue`, in the order fastutil's iterator meets them as it takes them out; one whose
     // first tick is later now is told so, one `held` elsewhere too. One held whose first is due
     // doesn't tick now, so it stays. Before `loose_at`, every key due has its chunk's first tick
     // due too, so only those that tick change.
-    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool, held: Fn(i64) -> i64?) {
+    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, fast: bool, held: Fn(i64) -> i64?) {
         if self.next_tick.is_empty() {
             return
         }
@@ -1363,12 +2520,12 @@ impl LevelTicks {
                 }
                 var goes: Due? = none
                 if let slot = self.ct_slot(k) {
-                    if let first = self.ct_list[slot].peek() {
-                        if first.trigger > time {
-                            self.note_next(k, first.trigger)
+                    if let (trig, prio, sub) = self.ct_list[slot].peek_order() {
+                        if trig > time {
+                            self.note_next(k, trig)
                             continue
                         }
-                        goes = some(Due { priority: first.priority, sub: first.sub, chunk: k })
+                        goes = some(Due { priority: prio, sub: sub, slot: slot })
                     }
                 }
                 let i = self.sort_keys.len()
@@ -1385,13 +2542,14 @@ impl LevelTicks {
                 let k = self.sort_keys[i]
                 self.unstall(k)
                 if let due = self.sort_queued[i] {
-                    queue.push(due)
+                    self.drain_queue_push(due)
                 }
             }
             return
         }
         self.sort_later.clear()
         var loose = i64.MAX
+        let n_slots = self.next_tick.slots.len()
         var i: usize = 0
         while let (next, k, at) = self.next_tick.entry(i) {
             i = next
@@ -1399,14 +2557,20 @@ impl LevelTicks {
                 if not sweeping and not ticking.contains(k) {
                     // Live non-ticking entries stay untouched in `next_tick`.
                 } else if let slot = self.ct_slot(k) {
-                    if let first = self.ct_list[slot].peek() {
-                        if first.trigger > time {
-                            self.sort_later.push((k, first.trigger))
+                    if let (trig, prio, sub) = self.ct_list[slot].peek_order() {
+                        if trig > time {
+                            self.sort_later.push((k, trig))
                         } else if ticking.contains(k) {
+                            let place = if k == 0 { n_slots } else { n_slots - (next - 1) }
+                            let idx = self.sort_keys.len()
+                            self.sort_places.push((place, idx))
                             self.sort_keys.push(k)
-                            self.sort_queued.push(some(Due { priority: first.priority, sub: first.sub, chunk: k }))
+                            self.sort_queued.push(some(Due { priority: prio, sub: sub, slot: slot }))
                         }
                     } else {
+                        let place = if k == 0 { n_slots } else { n_slots - (next - 1) }
+                        let idx = self.sort_keys.len()
+                        self.sort_places.push((place, idx))
                         self.sort_keys.push(k)
                         self.sort_queued.push(none)
                     }
@@ -1415,6 +2579,9 @@ impl LevelTicks {
                         self.sort_later.push((k, first))
                     }
                 } else {
+                    let place = if k == 0 { n_slots } else { n_slots - (next - 1) }
+                    let idx = self.sort_keys.len()
+                    self.sort_places.push((place, idx))
                     self.sort_keys.push(k)
                     self.sort_queued.push(none)
                 }
@@ -1435,14 +2602,13 @@ impl LevelTicks {
         if self.sort_keys.is_empty() {
             return
         }
-        for j in 0..self.sort_keys.len() {
-            let (place, _at) = self.next_tick.place_of(self.sort_keys[j])!
-            self.sort_places.push((place, j))
-        }
         self.next_tick.take_places(self.sort_keys, mut self.sort_places)
         for j in 0..self.next_tick.taken.len() {
-            if let due = self.sort_queued[self.next_tick.taken[j]] {
-                queue.push(due)
+            let idx = self.next_tick.taken[j]
+            let k = self.sort_keys[idx]
+            self.unstall(k)
+            if let due = self.sort_queued[idx] {
+                self.drain_queue_push(due)
             }
         }
     }
@@ -1453,15 +2619,25 @@ impl LevelTicks {
     fn loose_key(self, chunk: i64, at: i64, held: Fn(i64) -> i64?) -> bool {
         var first: i64? = none
         if let slot = self.ct_slot(chunk) {
-            if let t = self.ct_list[slot].peek() {
-                first = some(t.trigger)
-            }
+            first = self.ct_list[slot].peek_trigger()
         } else {
             first = held(chunk)
         }
         let due = first else return true
         return due > at
     }
+}
+
+// The time to tell for the container at `chunk` once its ticks come `by` later, `first` its first of
+// them and `told` the time told before: its first's, or where that's for a block in another chunk
+// (D1930), which has no part in the container's own key, what was told and as much later, if anything
+// was.
+fn later_key(chunk: i64, first: ScheduledTick, told: i64?, by: i64) -> i64? {
+    if pack_chunk(first.x >> 4, first.z >> 4) == chunk {
+        return some(first.trigger)
+    }
+    let at = told else return none
+    return some(at + by)
 }
 
 pub fn moved_ticks(ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) -> List<ScheduledTick> {
@@ -1499,7 +2675,7 @@ impl LevelTicks {
         self.ct_map.clear()
         self.ct_grid.clear()
         self.stalled_set.clear()
-        self.due_heap = PriorityQueue<DueChunk>()
+        self.due_heap.clear()
         return transfers
     }
 }
@@ -1545,8 +2721,10 @@ impl TickShard {
         if recheck and not self.ticks.stalled_set.is_empty() {
             return true
         }
-        let head = self.ticks.due_heap.peek() else return false
-        return head.trigger <= time
+        if self.ticks.due_heap.is_empty() {
+            return false
+        }
+        return self.ticks.due_heap[0].trigger <= time
     }
 
     pub fn candidates(self) -> List<i64> {
@@ -1564,11 +2742,18 @@ impl TickShard {
 /// key here is due, as vanilla does, and gives it back otherwise.
 pub struct TickOrder {
     drain: LevelTicks
+    active: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
 impl TickOrder {
     pub fn new() -> TickOrder {
-        return TickOrder { drain: LevelTicks.new() }
+        var d = LevelTicks.new()
+        d.track_heap = false
+        return TickOrder { drain: d }
+    }
+
+    pub fn shrink_idle(mut self) {
+        self.drain.shrink_idle()
     }
 
     /// The container of `chunk` comes in with `first` its first tick, `addContainer`: the key of
@@ -1595,13 +2780,25 @@ impl TickOrder {
         }
     }
 
+    /// The ticks of the container of `chunk` come `by` later, `first` its first of them now,
+    /// `LevelTicks.postpone`.
+    pub fn postponed(mut self, chunk: i64, first: ScheduledTick, by: i64) {
+        if let at = later_key(chunk, first, self.drain.next_tick.get(chunk), by) {
+            self.drain.next_tick.insert(chunk, at)
+            if at != first.trigger { self.drain.loosen(at) }
+        }
+    }
+
     /// The key of `chunk` comes out, as `removeContainer` and `clearArea` take one out.
     pub fn forget(mut self, chunk: i64) {
         _ = self.drain.next_tick.remove(chunk)
     }
 
     pub fn from_level(ticks: own LevelTicks) -> TickOrder {
-        return TickOrder { drain: ticks }
+        var d = ticks
+        d.track_heap = false
+        d.due_heap.clear()
+        return TickOrder { drain: d }
     }
 
     /// The owners were asked which chunks are due at `time`: from `loose_at` on, the drain then,
@@ -1619,8 +2816,6 @@ impl TickOrder {
             return
         }
         self.drain.settle_before(time, |k| held_first(shards, chunks, slots, k))
-        // Only the owners use due_fast.
-        self.drain.due_heap = PriorityQueue<DueChunk>()
     }
 
     /// The level's table, in its order: each chunk and the time last told for it.
@@ -1640,7 +2835,7 @@ impl TickOrder {
     }
 
     fn collect_into<T>(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, time: i64, max: usize, ticking: OpenHashSet<i64>, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
-        var active = OpenHashSet<i64>()
+        self.active.clear()
         for i in 0..shards.len() {
             for j in 0..shards[i].due.len() {
                 let k = shards[i].due[j]
@@ -1650,28 +2845,27 @@ impl TickOrder {
                 }
                 let ticks = shards[i].ticks.remove_container(k) else panic("missing due chunk")
                 self.drain.put_raw(k, ticks)
-                active.insert(k)
+                self.active.insert(k)
             }
         }
         // With none lent, what `sortContainersToTick` does to the table now is done at the next
         // change or ask, `settle`.
-        if active.is_empty() {
+        if self.active.is_empty() {
             return List<T>()
         }
         // A relocated save's tick position need not be in its container (D1930). A chunk not lent
         // keeps its place in the table, due or not, while its owner holds a tick in its queue.
-        let run = self.drain.collect_with(time, max, active, true, |k| held_first(shards, chunks, slots, k), emit)
-        // Only the owners use due_fast. Their heaps get the new heads on return.
-        self.drain.due_heap = PriorityQueue<DueChunk>()
+        let run = self.drain.collect_with(time, max, self.active, true, |k| held_first(shards, chunks, slots, k), emit)
         for i in 0..shards.len() {
             while let k = shards[i].due.pop() {
-                if not active.contains(k) {
+                if not self.active.contains(k) {
                     continue
                 }
                 let ticks = self.drain.take_raw(k) else panic("missing lent chunk")
                 shards[i].ticks.add_container(k, ticks)
             }
         }
+        self.active.clear()
         return run
     }
 }
@@ -1680,6 +2874,31 @@ impl TickOrder {
 fn held_first(shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, chunk: i64) -> i64? {
     let id = chunks.get(chunk) else return none
     return shards[slots[id]].ticks.first_due(chunk)
+}
+
+@test
+fn idle_ticks_release_only_the_container_index() {
+    var ticks = LevelTicks.new()
+    let home = ChunkPos { x: 0, z: 0 }.pack()
+    let far = ChunkPos { x: 64, z: 0 }.pack()
+    let moved = ChunkPos { x: 2, z: 0 }.pack()
+    ticks.add_container(home, ChunkTicks.saved([SavedTick { kind: 1, x: 32, y: 64, z: 0, delay: 5, priority: 0 }]))
+    ticks.add_container(far, ChunkTicks.new())
+    ticks.unpack(home, 0)
+    _ = ticks.remove_container(home)!
+    ticks.shrink_idle()
+    assert(ticks.has_container(far), "an empty container still belongs to its chunk")
+    _ = ticks.remove_container(far)!
+    assert(ticks.ct_list.capacity() > 0 and not ticks.ct_grid.is_empty())
+    _ = ticks.due_fast(5, false)
+    ticks.shrink_idle()
+    ticks.shrink_idle()
+    assert(ticks.ct_list.capacity() == 0 and ticks.ct_keys.capacity() == 0 and ticks.ct_grid.capacity() == 0)
+    assert(ticks.next_ticks() == [(moved, 5i64)] and ticks.loose_at == 5 and ticks.sweep_at == some(5i64))
+    ticks.add_container(far, ChunkTicks.new())
+    assert(ticks.next_ticks().is_empty() and ticks.ct_grid.is_empty())
+    ticks.add_container(home, ChunkTicks.new())
+    assert(ticks.has_container(home) and ticks.has_container(far) and not ticks.has_container(moved))
 }
 
 // A chunk due while it doesn't tick keeps its key in the drain's table through slow drains of

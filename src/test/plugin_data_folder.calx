@@ -1,0 +1,1681 @@
+/// Checks plugins' data folders (CAL-2839), `plugin.data_folder`: the one folder in `plugins/` a
+/// plugin names, read and written by calls that answer at once. The names a manifest may give and
+/// the paths a call may, against a plugin that tries to get out; what each call does and how it
+/// fails; the limits; changes held while a version hasn't taken over; and the loader's refusal of a
+/// folder that's another plugin's. Then a plugin built as WebAssembly and as a native library picks
+/// up a folder from Paper, writes and reads back in one call and in `on_load`, finds it all after a
+/// restart, isn't faulted by a slow disk, and is replayed from a recording with the disk untouched.
+module test.plugin_data_folder
+
+import plugin.abi_v1.{AbiHandle, CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, HANDLE_WORLD, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import plugin.bundle.{native_ext, target}
+import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
+import plugin.datapacks.{find_packs}
+import plugin.isolation.{Budget, tick_cutoff_ns}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
+import plugin.manifest.{Manifest, data_folder_problem}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate, pin_for, this_target}
+import server.i18n.{Locale}
+import server.link.{Link, PlayerFileTape}
+import std.env.{os, variable}
+import std.fs.{Kind, copy_dir_all, exists, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.zip.{Writer}
+import test.support.crash_child.{with_crash_dir}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn text(s: str) -> List<u8> { return s.to_bytes() }
+
+fn filled(n: usize, byte: u8) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(n)
+    for _ in 0..n { out.push(byte) }
+    return out
+}
+
+// `ask`'s answer is `status`, and where it fails, its words have `words` in them.
+fn gives(folders: mut DataFolders, ask: Ask, status: i32, words: str = "") -> Answer {
+    let got = folders.run("sethome", ask)
+    check(got.status == status and got.why.contains(words), "{ask}: got {got.status} `{got.why}`, not {status} `{words}`")
+    if status < 0 { check(got.why.starts_with("plugins/SetHome") and got.data.is_empty(), "{ask}'s words: `{got.why}`") }
+    return got
+}
+
+// Each thing a plugin can ask of `path`, moving something onto it too.
+fn every(path: String) -> List<Ask> {
+    return [
+        Ask.Read(path.copy()), Ask.Write(path.copy(), text("x")), Ask.Append(path.copy(), text("x")), Ask.Stat(path.copy()), Ask.List(path.copy()), Ask.Make(path.copy()),
+        Ask.Remove(path.copy()), Ask.Rename(path.copy(), "new"), Ask.Rename("mine", path.copy()),
+    ]
+}
+
+fn names(folders: mut DataFolders, path: own String) -> String {
+    return String.from_utf8(gives(mut folders, Ask.List(path), STATUS_OK).data)!.replace("\u{0}", ",")
+}
+
+fn holds(folders: mut DataFolders, path: String, what: str) {
+    let got = gives(mut folders, Ask.Read(path.copy()), STATUS_OK)
+    check(got.data == what.to_bytes(), "{path} holds `{String.from_utf8(got.data) ?? "?"}`, not `{what}`")
+}
+
+fn folders_in(plugins: String) -> DataFolders {
+    var f = DataFolders.new(plugins, false)
+    f.open("sethome", "SetHome")
+    return f
+}
+
+// --- names ------------------------------------------------------------------------------------------
+
+fn manifest_names() {
+    for good in ["SetHome", "Essentials_X", "World-Guard", "My.Plugin", "a", "9Lives"] {
+        check(data_folder_problem(good) == none, "`{good}` is a folder's name")
+    }
+    let bad: List<String> = [
+        "", ".", "..", "../x", "a/b", "a\\b", "/etc", "C:", "C:x", "a\u{0}b", "a b", " a", "a ", ".hidden", ".paper-remapped", "a.", "é", "Ａ", "SetHome\u{200c}",
+        "sdk", "SDK", "con", "NUL", "nul.txt", "COM1", "lpt9.x", "capabilities.toml", "OVERRIDES.TOML", "x.calcite", "x.wasm", "x.so", "x.DLL", "x.dylib",
+        "a".repeat(65),
+    ]
+    for name in bad { check(data_folder_problem(name) != none, "`{name}` can't be a folder's name") }
+
+    let head = "id = \"sethome\"\nversion = \"1.0.0\"\napi_version = \"1.20\"\n"
+    let ok(m) = Manifest.parse("{head}capabilities = [\"data_folder\"]\ndata_folder = \"SetHome\"\n") else panic("the manifest a converted plugin has")
+    check(m.data_folder == some(String("SetHome")) and m.writes_own_folder(), "the folder it names")
+    for (rest, words) in [
+        ("capabilities = [\"data_folder\"]\n", "go together"),
+        ("data_folder = \"SetHome\"\n", "go together"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = \"../world\"\n", "can't be a data folder"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = 3\n", "is text"),
+        ("capabilities = [\"data_folder\"]\ndata_folder = [\"a\", \"b\"]\n", "is text"),
+    ] {
+        match Manifest.parse("{head}{rest}") {
+            ok(_) => panic("the manifest took {rest}"),
+            err(e) => check(e.contains(words), "{rest}: {e}"),
+        }
+    }
+}
+
+// --- the calls --------------------------------------------------------------------------------------
+
+fn calls(dir: String) {
+    let plugins = join(dir, "calls")
+    make_dir_all(plugins)!
+    var f = folders_in(plugins)
+    let root = join(plugins, "SetHome")
+
+    // Nothing's there yet, as before a plugin's `getDataFolder().mkdirs()`.
+    _ = gives(mut f, Ask.Stat(""), STATUS_NOT_FOUND, "not found")
+    _ = gives(mut f, Ask.List(""), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Read("homes.yml"), STATUS_NOT_FOUND, "plugins/SetHome/homes.yml: not found")
+    _ = gives(mut f, Ask.Write("homes.yml", text("x")), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Append("homes.yml", text("x")), STATUS_NOT_FOUND)
+    check(not exists(root), "a failed write made the folder")
+    _ = gives(mut f, Ask.Make(""), 1)
+    _ = gives(mut f, Ask.Make(""), 0)
+
+    _ = gives(mut f, Ask.Write("homes.yml", text("a: 1\n")), STATUS_OK)
+    holds(mut f, "homes.yml", "a: 1\n")
+    _ = gives(mut f, Ask.Append("homes.yml", text("b: 2\n")), STATUS_OK)
+    holds(mut f, "homes.yml", "a: 1\nb: 2\n")
+    _ = gives(mut f, Ask.Append("log.txt", text("one")), STATUS_OK)
+    let stat = gives(mut f, Ask.Stat("homes.yml"), STATUS_OK).stat!
+    let real = metadata(join(root, "homes.yml"))!
+    check(stat.kind == DATA_FOLDER_KIND_FILE and stat.size == 10 and stat.modified == real.modified.unix_ms, "homes.yml's stat: {stat}")
+    check(gives(mut f, Ask.Stat(""), STATUS_OK).stat!.kind == DATA_FOLDER_KIND_FOLDER, "the folder's own kind")
+
+    _ = gives(mut f, Ask.Make("data/players"), 1)
+    _ = gives(mut f, Ask.Write("data/players/a.yml", text("home")), STATUS_OK)
+    _ = gives(mut f, Ask.Write("data/none/a.yml", text("home")), STATUS_NOT_FOUND)
+    check(names(mut f, "") == "data,homes.yml,log.txt" and names(mut f, "data/players") == "a.yml", "the names in the folder")
+    _ = gives(mut f, Ask.Read("data"), STATUS_IO_ERROR, "is a directory")
+    _ = gives(mut f, Ask.Write("data", text("x")), STATUS_IO_ERROR, "is a directory")
+    _ = gives(mut f, Ask.List("homes.yml"), STATUS_IO_ERROR, "not a directory")
+    _ = gives(mut f, Ask.Make("homes.yml/x"), STATUS_IO_ERROR, "a file is in the way")
+    _ = gives(mut f, Ask.Write("homes.yml/x", text("x")), STATUS_IO_ERROR, "a file is in the way")
+    _ = gives(mut f, Ask.Stat("homes.yml/x"), STATUS_NOT_FOUND)
+
+    _ = gives(mut f, Ask.Rename("homes.yml", "homes.yml.old"), STATUS_OK)
+    _ = gives(mut f, Ask.Read("homes.yml"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("log.txt", "homes.yml.old"), STATUS_OK)
+    holds(mut f, "homes.yml.old", "one")
+    _ = gives(mut f, Ask.Rename("gone", "x"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "nowhere/x"), STATUS_NOT_FOUND)
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "data"), STATUS_IO_ERROR, "already exists")
+    _ = gives(mut f, Ask.Rename("data", "data/players/data"), STATUS_IO_ERROR, "inside itself")
+    _ = gives(mut f, Ask.Rename("data", "saved"), STATUS_OK)
+    holds(mut f, "saved/players/a.yml", "home")
+
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_IO_ERROR, "directory not empty")
+    _ = gives(mut f, Ask.Remove("saved/players/a.yml"), STATUS_OK)
+    // What a stop left in the middle of a write is no plugin's, and stops nothing.
+    write_text(join(root, "saved/players/.calcite-tmp"), "half")!
+    check(names(mut f, "saved/players") == "", "a leftover is shown")
+    _ = gives(mut f, Ask.Read("saved/players/.calcite-tmp"), STATUS_DENIED)
+    _ = gives(mut f, Ask.Remove("saved/players"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("saved"), STATUS_NOT_FOUND)
+    write_text(join(root, ".calcite-tmp"), "half")!
+    _ = gives(mut f, Ask.Write("homes.yml", text("whole")), STATUS_OK)
+    check(list(root)! == [String("homes.yml"), String("homes.yml.old")], "the folder after a write over a leftover: {list(root)!}")
+
+    // A file keeps its mode, and one the operator made read-only stays as it is.
+    if os() != "windows" {
+        set_mode(join(root, "homes.yml"), 0o640)!
+        _ = gives(mut f, Ask.Write("homes.yml", text("again")), STATUS_OK)
+        check(metadata(join(root, "homes.yml"))!.mode & 0o777 == 0o640, "a write changed the file's mode")
+        check(metadata(join(root, "homes.yml.old"))!.mode & 0o600 == 0o600, "a new file's mode")
+    }
+    set_mode(join(root, "homes.yml"), 0o444)!
+    _ = gives(mut f, Ask.Write("homes.yml", text("no")), STATUS_DENIED, "read-only")
+    _ = gives(mut f, Ask.Append("homes.yml", text("no")), STATUS_DENIED, "read-only")
+    _ = gives(mut f, Ask.Rename("homes.yml.old", "homes.yml"), STATUS_DENIED, "read-only")
+    set_mode(join(root, "homes.yml"), 0o644)!
+
+    // A plugin with no folder has none, and names in any script are fine.
+    check(f.run("other", Ask.Read("homes.yml")).status == STATUS_UNSUPPORTED, "a plugin with no data folder read one")
+    _ = gives(mut f, Ask.Write("héjem 家.yml", text("ok")), STATUS_OK)
+    holds(mut f, "héjem 家.yml", "ok")
+}
+
+// --- getting out ------------------------------------------------------------------------------------
+
+fn escapes(dir: String) {
+    let plugins = join(dir, "escapes")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "in"))!
+    make_dir_all(join(plugins, "other/files"))!
+    write_text(join(plugins, "other/files/secret"), "theirs")!
+    write_text(join(plugins, "capabilities.toml"), "")!
+    write_text(join(dir, "server.properties"), "rcon.password=x")!
+    write_text(join(root, "mine"), "mine")!
+    var f = folders_in(plugins)
+    let outside: List<String> = [
+        "../other/files/secret", "..", "../SetHome/mine", "in/../../other/files/secret", "./mine", "in/./x", "in/..", "/etc/passwd", "//etc/passwd",
+        join(plugins, "other/files/secret"), "C:\\Windows\\win.ini", "C:mine", "c:/x", "\\\\server\\share", "..\\other", "in\\x", "mine\u{0}.txt", "\u{0}",
+        "mine:stream", "mine\n[Server thread/INFO]: fake", "in/\u{1b}[2J", "a\u{7f}", "in//x", "in/", "/", ".", "mine.", "mine ", "in/... ", "nul", "in/CON.yml", "com1", "x".repeat(513),
+        // Each would make this folder a plugin the next start builds and runs, or on some disk is that name.
+        "plugin.toml", "PLUGIN.toml", "Plugin.Toml", "plugin\u{200c}.toml", "\u{feff}plugin.toml", ".calcite-tmp", "in/.CALCITE-tmp",
+    ]
+    for path in outside {
+        for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED) }
+    }
+    // The data folder itself can be looked at, and neither moved, removed nor written.
+    for ask in [Ask.Read(""), Ask.Write("", text("x")), Ask.Append("", text("x")), Ask.Remove(""), Ask.Rename("", "x"), Ask.Rename("mine", "")] { _ = gives(mut f, ask, STATUS_DENIED) }
+    // Further down, it's a file like any other.
+    _ = gives(mut f, Ask.Write("in/plugin.toml", text("x")), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("in/plugin.toml"), STATUS_OK)
+    check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and list(root)! == [String("in"), String("mine")], "an escape changed something: {list(root)!}")
+    check(list(plugins)! == [String("SetHome"), String("capabilities.toml"), String("other")], "an escape left something in plugins: {list(plugins)!}")
+
+    // Links, to a folder, to a file, to nothing and to the folder itself, wherever they are.
+    if let err(e) = make_link(join(plugins, "other"), join(root, "out")) {
+        println("no links here ({e}), skipping them")
+        return
+    }
+    make_link(join(plugins, "other/files/secret"), join(root, "in/file"))!
+    make_link(join(plugins, "made"), join(root, "nothing"))!
+    let linked: List<String> = ["out", "out/files", "out/files/secret", "out/new", "in/file", "nothing", "nothing/x"]
+    for path in linked {
+        for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED, "a link") }
+    }
+    // One where a write goes first is replaced, never written through.
+    make_link(join(plugins, "other/files/secret"), join(root, ".calcite-tmp"))!
+    _ = gives(mut f, Ask.Write("mine", text("still mine")), STATUS_OK)
+    check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and not exists(join(plugins, "made")), "a link was followed")
+    // And the folder itself being one.
+    make_link(join(plugins, "other"), join(plugins, "Linked"))!
+    f.open("sethome", "Linked")
+    for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x"))] {
+        let got = f.run("sethome", ask)
+        check(got.status == STATUS_DENIED and got.why.contains("a link"), "a linked data folder: {got.status} {got.why}")
+    }
+}
+
+// --- limits -----------------------------------------------------------------------------------------
+
+fn limits(dir: String) {
+    let plugins = join(dir, "limits")
+    make_dir_all(join(plugins, "SetHome"))!
+    var f = folders_in(plugins)
+    let most = filled(MAX_FILE, 7)
+    let over = filled(MAX_FILE + 1, 7)
+    _ = gives(mut f, Ask.Write("big", over.copy()), STATUS_IO_ERROR, "16 MiB")
+    _ = gives(mut f, Ask.Append("big", over.copy()), STATUS_IO_ERROR, "16 MiB")
+    write(join(plugins, "SetHome/over"), over)!
+    f.begin_tick()
+    _ = gives(mut f, Ask.Read("over"), STATUS_IO_ERROR, "16 MiB")
+    // A tick's bytes, read and written alike, to the last one.
+    for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) - 1 { _ = gives(mut f, Ask.Write("big", most.copy()), STATUS_OK) }
+    check(gives(mut f, Ask.Read("big"), STATUS_OK).data == most, "16 MiB read back")
+    _ = gives(mut f, Ask.Write("small", text("x")), STATUS_BUDGET_EXCEEDED, "used up")
+    _ = gives(mut f, Ask.Read("big"), STATUS_BUDGET_EXCEEDED, "used up")
+    // One plugin's use isn't another's, and the next tick starts again.
+    f.open("other", "Other")
+    check(f.run("other", Ask.Make("")).status == 1, "another plugin's calls")
+    f.begin_tick()
+    _ = gives(mut f, Ask.Write("small", text("x")), STATUS_OK)
+    f.begin_tick()
+    for _ in 0..TICK_CALLS { check(f.run("sethome", Ask.Stat("small")).status == STATUS_OK, "a tick's calls") }
+    _ = gives(mut f, Ask.Stat("small"), STATUS_BUDGET_EXCEEDED, "used up")
+    // A load has room for more.
+    f.begin_load("sethome")
+    check(LOAD_CALLS > TICK_CALLS, "a load's calls")
+    for _ in 0..TICK_CALLS + 1 { check(f.run("sethome", Ask.Stat("small")).status == STATUS_OK, "a load's calls") }
+    for _ in 0..usize.wrap(TICK_BYTES / u64(MAX_FILE)) + 1 { _ = gives(mut f, Ask.Read("big"), STATUS_OK) }
+}
+
+// How many of `n` calls of `plugin` were answered before one was refused.
+fn answered(folders: mut DataFolders, plugin: String, n: i32) -> i32 {
+    for i in 0..n {
+        let got = folders.run(plugin, Ask.Stat(""))
+        if got.status == STATUS_BUDGET_EXCEEDED {
+            check(got.why.contains("the tick its time to wait"), got.why)
+            return i
+        }
+        check(got.status == STATUS_OK, got.why)
+    }
+    return n
+}
+
+// A tick waits so long for a slow disk and no longer, whichever plugins ask.
+fn waiting(dir: String) {
+    let plugins = join(dir, "waiting")
+    for name in ["SetHome", "Other"] { make_dir_all(join(plugins, String(name)))! }
+    var f = folders_in(plugins)
+    f.open("other", "Other")
+    // Counted and not timed, as a busy machine's sleeps can be many times too long.
+    f.counted_ns = 20000000
+    f.wait_limit_ns = 90000000
+    // Nobody waits for a tick before the first, or once the server stops.
+    f.begin_load("sethome")
+    check(answered(mut f, "sethome", 8) == 8, "a start's load")
+    f.begin_tick()
+    // Two share it: neither has all of it to itself.
+    let first = answered(mut f, "sethome", 2)
+    let second = answered(mut f, "other", 8)
+    check(first == 2 and second == 3, "two plugins on a slow disk: {first} and {second} calls")
+    check(answered(mut f, "sethome", 1) == 0 and f.wait_left_ns() == 0, "it's used up for both")
+    // A load or an unload in a live reload is in a tick, and has what's left of it.
+    f.begin_load("sethome")
+    check(answered(mut f, "sethome", 1) == 0, "a live reload's load")
+    f.begin_tick()
+    f.begin_load("sethome")
+    let load = answered(mut f, "sethome", 8)
+    check(load == 5, "a live reload's load in a tick of its own: {load} calls")
+    f.begin_load("sethome", true)
+    check(answered(mut f, "sethome", 8) == 8, "the last unload")
+    // What's waited since the hang guard last heard from the server counts in the next tick.
+    f.begin_tick()
+    check(answered(mut f, "other", 1) == 1, "a new tick")
+    f.heard()
+    check(answered(mut f, "other", 2) == 2, "between two ticks")
+    f.begin_tick()
+    let rest = answered(mut f, "other", 8)
+    check(rest == 3, "the tick after: {rest} calls")
+}
+
+// --- holding ----------------------------------------------------------------------------------------
+
+// What's on the disk under `root`, each file with what it holds.
+fn tree(root: String, at: String = "") -> String {
+    var out = List<String>()
+    for name in list(join(root, at))! {
+        let path = if at.is_empty() { name.copy() } else { "{at}/{name}" }
+        if metadata(join(root, path))!.kind == Kind.Dir { out.push("{path}/ {tree(root, path)}".trim()) } else { out.push("{path}={read_text(join(root, path))! ?? "?"}") }
+    }
+    return out.join(" ")
+}
+
+fn holding(dir: String) {
+    let plugins = join(dir, "holding")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "old/deep"))!
+    write_text(join(root, "config.yml"), "v1")!
+    write_text(join(root, "gone.yml"), "x")!
+    write_text(join(root, "old/a"), "A")!
+    write_text(join(root, "old/deep/b"), "B")!
+    write_text(join(root, "swap"), "file")!
+    let before = tree(root)
+    for keeps in [false, true] {
+        var f = folders_in(plugins)
+        f.hold()
+        holds(mut f, "config.yml", "v1")
+        _ = gives(mut f, Ask.Write("config.yml", text("v2")), STATUS_OK)
+        _ = gives(mut f, Ask.Append("config.yml", text("+")), STATUS_OK)
+        holds(mut f, "config.yml", "v2+")
+        check(gives(mut f, Ask.Stat("config.yml"), STATUS_OK).stat!.size == 3, "a held file's size")
+        _ = gives(mut f, Ask.Append("new.log", text("n")), STATUS_OK)
+        _ = gives(mut f, Ask.Remove("gone.yml"), STATUS_OK)
+        _ = gives(mut f, Ask.Read("gone.yml"), STATUS_NOT_FOUND)
+        _ = gives(mut f, Ask.Make("made/in"), 1)
+        _ = gives(mut f, Ask.Write("made/in/c", text("C")), STATUS_OK)
+        _ = gives(mut f, Ask.Write("none/c", text("C")), STATUS_NOT_FOUND)
+        _ = gives(mut f, Ask.Remove("old"), STATUS_IO_ERROR, "not empty")
+        _ = gives(mut f, Ask.Rename("old", "moved"), STATUS_OK)
+        _ = gives(mut f, Ask.Read("old/deep/b"), STATUS_NOT_FOUND)
+        holds(mut f, "moved/deep/b", "B")
+        // A file where a folder was, and a folder where a file was.
+        _ = gives(mut f, Ask.Write("old", text("now a file")), STATUS_OK)
+        _ = gives(mut f, Ask.Remove("swap"), STATUS_OK)
+        _ = gives(mut f, Ask.Make("swap"), 1)
+        check(names(mut f, "swap") == "", "a folder held where a file is")
+        _ = gives(mut f, Ask.Write("swap/in", text("I")), STATUS_OK)
+        check(names(mut f, "") == "config.yml,made,moved,new.log,old,swap" and names(mut f, "moved") == "a,deep", "the names held: {names(mut f, "")}")
+        _ = gives(mut f, Ask.Read("../x"), STATUS_DENIED)
+        check(tree(root) == before, "a held change reached the disk: {tree(root)}")
+        if keeps {
+            let lost = f.release()
+            check(lost.is_empty(), "changes were lost: {lost}")
+        } else {
+            f.forget()
+            check(tree(root) == before, "a dropped change reached the disk: {tree(root)}")
+            holds(mut f, "config.yml", "v1")
+        }
+    }
+    let want = "config.yml=v2+ made/ made/in/ made/in/c=C moved/ moved/a=A moved/deep/ moved/deep/b=B new.log=n old=now a file swap/ swap/in=I"
+    check(tree(root) == want, "what was held, written: {tree(root)}")
+
+    // What can't be written once it's let go is said, and what may wait has a limit.
+    var f = folders_in(plugins)
+    f.begin_load("sethome")
+    f.hold()
+    let big = filled(MAX_FILE, 1)
+    for i in 0..MAX_HELD / MAX_FILE { _ = gives(mut f, Ask.Write("big{i}", big.copy()), STATUS_OK) }
+    _ = gives(mut f, Ask.Write("one", text("x")), STATUS_IO_ERROR, "waiting")
+    f.forget()
+    // A folder too big to move in memory stays where it was, all of it.
+    make_dir_all(join(root, "many"))!
+    for name in ["a", "b"] { write(join(root, "many/{name}"), filled(MAX_FILE - 1, 2))! }
+    f.hold()
+    for i in 0..MAX_HELD / MAX_FILE - 1 { _ = gives(mut f, Ask.Write("big{i}", big.copy()), STATUS_OK) }
+    _ = gives(mut f, Ask.Rename("many", "few"), STATUS_IO_ERROR, "waiting")
+    _ = gives(mut f, Ask.Stat("few"), STATUS_NOT_FOUND)
+    check(names(mut f, "many") == "a,b", "a folder half moved: {names(mut f, "many")}")
+    f.forget()
+    remove_dir_all(join(root, "many"))!
+    f.hold()
+    _ = gives(mut f, Ask.Write("made/in/c", text("late")), STATUS_OK)
+    remove_dir_all(join(root, "made"))!
+    let lost = f.release()
+    check(lost.len() == 1 and lost[0].0 == "sethome" and lost[0].1.contains("plugins/SetHome/made/in/c"), "a change that couldn't be written: {lost}")
+}
+
+// Moves whose writes fail once they're let go lose nothing: a file is there till it's somewhere else.
+// The folder a write goes in has a folder by the name the write takes first, so it can't be made.
+fn unwritable(dir: String) {
+    let plugins = join(dir, "unwritable")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "stuck/.calcite-tmp"))!
+    make_dir_all(join(root, "old"))!
+    write_text(join(root, "homes.yml"), "home")!
+    write_text(join(root, "old/a"), "A")!
+    write_text(join(root, "gone"), "x")!
+    var f = folders_in(plugins)
+    f.hold()
+    _ = gives(mut f, Ask.Rename("homes.yml", "stuck/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("gone"), STATUS_OK)
+    // A file in a folder's place, which can't be there before the folder has gone.
+    _ = gives(mut f, Ask.Rename("old", "new"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("old", text("a file")), STATUS_OK)
+    _ = gives(mut f, Ask.Write("fine", text("F")), STATUS_OK)
+    let lost = f.release()
+    check(exists(join(root, "homes.yml")), "the moved file is nowhere: {tree(root)}")
+    check(tree(root) == "fine=F gone=x homes.yml=home new/ new/a=A old/ old/a=A stuck/ stuck/.calcite-tmp/", "what a failed write left: {tree(root)}")
+    var said = String()
+    for (_, line) in lost { said.push_str("{line}\n") }
+    for path in ["stuck/homes.yml", "homes.yml: still there", "gone: still there", "old: not written", "old/a: still there"] { check(said.contains("SetHome/{path}"), "nothing said of {path}: {said}") }
+    // The next time nothing's in the way.
+    remove_dir_all(join(root, "stuck/.calcite-tmp"))!
+    f.hold()
+    _ = gives(mut f, Ask.Rename("homes.yml", "stuck/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("old/a"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("old"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("old", text("a file")), STATUS_OK)
+    check(f.release().is_empty() and tree(root) == "fine=F gone=x new/ new/a=A old=a file stuck/ stuck/homes.yml=home", "moved after all: {tree(root)}")
+}
+
+// A disk that takes two spellings for one name, as macOS's and Windows' do, keeps what was held under
+// the new one. Elsewhere they're two files, and the old one goes.
+fn spellings(dir: String) {
+    let plugins = join(dir, "spellings")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "Data"))!
+    write_text(join(root, "Config.yml"), "settings")!
+    write_text(join(root, "Homes.yml"), "old homes")!
+    write_text(join(root, "Data/A.yml"), "a")!
+    var f = folders_in(plugins)
+    f.hold()
+    _ = gives(mut f, Ask.Rename("Config.yml", "config.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Remove("Homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("homes.yml", text("new homes")), STATUS_OK)
+    _ = gives(mut f, Ask.Rename("Data", "data"), STATUS_OK)
+    let lost = f.release()
+    check(lost.is_empty() and tree(root) == "config.yml=settings data/ data/A.yml=a homes.yml=new homes", "new spellings: {lost}, {tree(root)}")
+    // At once, with nothing held, they're only renamed.
+    _ = gives(mut f, Ask.Rename("config.yml", "CONFIG.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Rename("data", "DATA"), STATUS_OK)
+    check(tree(root) == "CONFIG.yml=settings DATA/ DATA/A.yml=a homes.yml=new homes", "renamed at once: {tree(root)}")
+    make_dir_all(join(root, "other"))!
+    _ = gives(mut f, Ask.Rename("DATA", "other"), STATUS_IO_ERROR, "exists")
+}
+
+// What a file had is never written over while the file it was moved to isn't on the disk.
+fn moved_then_new(dir: String) {
+    let plugins = join(dir, "moved")
+    let root = join(plugins, "SetHome")
+    make_dir_all(join(root, "bak/.calcite-tmp"))!
+    write_text(join(root, "homes.yml"), "home")!
+    write_text(join(root, "a"), "A")!
+    write_text(join(root, "b"), "B")!
+    write_text(join(root, "last"), "L")!
+    write_text(join(root, "log"), "1")!
+    var f = folders_in(plugins)
+    f.hold()
+    // The folder can't have a file beside its places, so the old homes can't be written there.
+    _ = gives(mut f, Ask.Rename("homes.yml", "bak/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("homes.yml", text("new")), STATUS_OK)
+    // Nor what waits for the new ones' place: one that goes where another can't leave.
+    _ = gives(mut f, Ask.Rename("last", "kept"), STATUS_OK)
+    _ = gives(mut f, Ask.Write("last", text("newer")), STATUS_OK)
+    let lost = f.release()
+    check(tree(root) == "a=A b=B bak/ bak/.calcite-tmp/ homes.yml=home kept=L last=newer log=1", "with one that couldn't be written: {tree(root)}")
+    var said = String()
+    for (_, line) in lost { said.push_str("{line}\n") }
+    check(lost.len() == 2 and said.contains("SetHome/bak/homes.yml") and said.contains("SetHome/homes.yml: not written"), "what's said of it: {said}")
+
+    // With nothing in the way all of it is there, two files that took each other's places too.
+    remove_dir_all(join(root, "bak/.calcite-tmp"))!
+    f.hold()
+    _ = gives(mut f, Ask.Rename("homes.yml", "bak/homes.yml"), STATUS_OK)
+    _ = gives(mut f, Ask.Append("bak/homes.yml", text("+")), STATUS_OK)
+    _ = gives(mut f, Ask.Write("homes.yml", text("new")), STATUS_OK)
+    _ = gives(mut f, Ask.Rename("a", "c"), STATUS_OK)
+    _ = gives(mut f, Ask.Rename("b", "a"), STATUS_OK)
+    _ = gives(mut f, Ask.Rename("c", "b"), STATUS_OK)
+    _ = gives(mut f, Ask.Append("log", text("2")), STATUS_OK)
+    let none_lost = f.release()
+    check(none_lost.is_empty() and tree(root) == "a=B b=A bak/ bak/homes.yml=home+ homes.yml=new kept=L last=newer log=12", "all of it written: {none_lost}, {tree(root)}")
+    // A plugin can't see or take the names its files wait under.
+    for name in [".calcite-tmp", ".calcite-tmp-1", "bak/.Calcite-TMP-12"] { _ = gives(mut f, Ask.Write(String(name), text("x")), STATUS_DENIED) }
+    _ = gives(mut f, Ask.Write(".calcite-tmp-x", text("x")), STATUS_OK)
+}
+
+// --- recording --------------------------------------------------------------------------------------
+
+fn taped(dir: String) {
+    let plugins = join(dir, "taped")
+    make_dir_all(plugins)!
+    var f = folders_in(plugins)
+    f.tape = PlayerFileTape { recording: true }
+    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.Stat("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
+    var came = List<String>()
+    for ask in script { came.push("{f.run("sethome", ask)}") }
+    check(f.tape.kept.len() == script.len() - 1, "a path no disk decides is kept: {f.tape.kept.len()}")
+    let kept = f.tape.kept.copy()
+
+    var again = DataFolders.new(join(dir, "nowhere"), true)
+    again.open("sethome", "SetHome")
+    again.tape = PlayerFileTape { replay: some(kept.copy()) }
+    for (i, ask) in script.enumerate() { check("{again.run("sethome", ask)}" == came[i], "replayed {ask}") }
+    check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
+
+    // Another call, other bytes, and one call fewer are each a difference.
+    var other = DataFolders.new(plugins, true)
+    other.open("sethome", "SetHome")
+    other.tape = PlayerFileTape { replay: some(kept.copy()) }
+    check(other.run("sethome", Ask.Stat("")).status == STATUS_IO_ERROR and (other.problem() ?? "").contains("out of order"), "a call the recording didn't make")
+    other.tape = PlayerFileTape { replay: some(kept[2..3].copy()) }
+    check((other.problem() ?? "").contains("did not make"), "a call the replay didn't make")
+    check(other.run("sethome", Ask.Write("a", text("9"))).status == STATUS_OK and (other.problem() ?? "").contains("other bytes"), "a write of other bytes")
+    other.tape = PlayerFileTape {}
+    check(other.run("sethome", Ask.Make("")).status == STATUS_IO_ERROR and list(plugins)! == [String("SetHome")], "a replay with nothing recorded used the disk")
+}
+
+// --- the plugin -------------------------------------------------------------------------------------
+
+// Runs the lines of a call's input, each `op|path|more`, one after another in the one call, and
+// answers with a line for each: its status, then what it read or why it failed. `on_load` counts
+// its loads in `loads`, and fails where the folder holds `refuse`.
+const GUEST: str = #"
+import calcite.{AbiError, BlockPos, DataFolderStat, GlobalCtx, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Vec3}
+import calcite.abi
+import calcite.{Location}
+import calcite.configuration.{Color, Direction, NamedLocation, SavedLocation, Section, SectionPath, SectionSnapshot, Setting, quote}
+import calcite.kit.{Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+import std.toml.{Moment, Toml, toml}
+
+fn last(ctx: u64) -> String {
+    var why = List<u8>()
+    _ = abi.last_error(ctx, mut why)
+    return String.from_utf8(why) ?? String("not text")
+}
+
+// The example in docs/plugins/data-and-config.md.
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+
+// As in the guide.
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+
+// A dimension ID is safe to keep in the file. Resolve it at the point of use.
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+
+// As in the guide.
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+
+// As in the guide.
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+
+fn check_game_settings(ctx: GlobalCtx) {
+    let defaults = Section.parse("tint = 0x34abde\n[gates.'north.east']\nworld = 'minecraft:overworld'\nx = -2\ny = 80\nz = 0.5\nyaw = 90\n")!
+    var cfg = Section.parse("[gates.'north.east']\ny = 64.25\n")!
+    cfg.set_defaults(defaults)
+    assert(cfg.get_rgb("tint")! == some(0x34abdeu32))
+    assert(cfg.get_vector("missing")! == none and cfg.get_block_pos("missing")! == none)
+    assert(cfg.get_rgb("missing")! == none and destination(cfg, "absent")! == none)
+    let gate = destination(cfg, "north.east")!!
+    assert(gate.position == Vec3 { x: -2.0, y: 64.25, z: 0.5 })
+    assert(gate.yaw == 90.0f32 and gate.pitch == 0.0f32)
+    assert(not cfg.is_set("gates.'north.east'.world")!)
+    let at = gate.resolve(ctx)!
+    assert(at.world == ctx.world_by_name("minecraft:overworld")!.raw)
+    assert(NamedLocation.capture(ctx, at)! == gate)
+    var other = gate.copy()
+    other.world = "example:offline"
+    other.pitch = -30.5f32
+    cfg.set_location("return_to", other)!
+    let err(offline) = cfg.get_location("return_to")!!.resolve(ctx) else panic("loaded a world")
+    assert(offline.code == STATUS_NOT_FOUND)
+    let offset = Vec3 { x: -0.0, y: 0.125, z: -4.5 }
+    let block = BlockPos { x: i32.MIN, y: -8, z: i32.MAX }
+    cfg.set_vector("offset", offset)!
+    cfg.set_block_pos("origin", block)!
+    cfg.set_rgb("tint", 0xffffff)!
+    let saved = cfg.encode()!
+    let round = Section.parse(saved)!
+    assert(round.get_rgb("tint")! == some(0xffffffu32))
+    assert(round.get_location("return_to")!! == other)
+    assert(round.get_block_pos("origin")!! == block)
+    assert(round.get_vector("offset")!! == offset)
+    assert(round.get_vector("offset")!!.x.to_bits() == (-0.0).to_bits())
+    assert(not round.has("gates.'north.east'.world")!)
+    if let ok = cfg.set_rgb("tint", 0x1000000) { panic("wrote a fourth channel") }
+    if let ok = cfg.set_vector("offset", Vec3 { y: f64.NAN }) { panic("wrote a NaN") }
+    other.pitch = f32.INFINITY
+    if let ok = cfg.set_location("return_to", other) { panic("wrote infinite pitch") }
+    if let ok = cfg.set_block_pos("tint.child", block) { panic("changed a scalar into a table") }
+    assert(cfg.encode()! == saved)
+    assert(cfg.remove("tint")! and cfg.get_rgb("tint")! == some(0x34abdeu32))
+    let bad = Section.parse("low = -1\nhigh = 16777216\nwide = \{ x = 2147483648, y = 0, z = 0 \}\npart = \{ x = 1, y = 2 \}\n")!
+    if let ok(_) = bad.get_rgb("low") { panic("negative RGB") }
+    if let ok(_) = bad.get_rgb("high") { panic("oversized RGB") }
+    if let ok(_) = bad.get_block_pos("wide") { panic("wrapped an integer") }
+    if let ok(_) = bad.get_vector("part") { panic("ignored a missing coordinate") }
+    if let ok(_) = round.get_block_pos("offset") { panic("rounded a block coordinate") }
+    if let ok(_) = round.get_location("offset") { panic("ignored a missing world") }
+    if let ok(_) = round.get_vector("tint") { panic("read a color as a vector") }
+    for field in ["world = '  '", "world = 1", "pitch = 1e100", "yaw = nan", "x = inf", "z = '4'"] {
+        var invalid = Section.parse("[gates.'north.east']\n{field}\n")!
+        invalid.set_defaults(defaults)
+        if let ok(_) = destination(invalid, "north.east") { panic("accepted {field}") }
+    }
+}
+
+// What a component holds beyond its words is still there after the file.
+fn check_texts(ctx: GlobalCtx) {
+    let rich = "\{text:'Welcome ',color:gold,extra:['back',\{translate:'greeting.end',fallback:'!',with:[3,\{keybind:'key.jump'\}]\}],hover_event:\{action:show_entity,id:'minecraft:pig',uuid:[I;1,-2,3,4],name:Truffle\},click_event:\{action:custom,id:'example:open',payload:\{page:5b,far:9L,near:0.5f,list:[1,a]\}\}\}"
+    var cfg = Section.parse("[messages]\njoin = '''{rich}'''\n")!
+    cfg.set_defaults(Section.parse("messages.leave = '\"See you\"'\n")!)
+    let text = cfg.get_text(ctx, "messages.join")!!
+    assert(ctx.text_plain(text)! == "Welcome back!" and from_bytes(text)! == parse_snbt(rich)!)
+    assert(ctx.text_plain(cfg.get_text(ctx, "messages.leave")!!)! == "See you" and cfg.get_text(ctx, "messages.none")! == none)
+    let markup = Text.parse("<gold>Hi <bold>there").component(ctx)!
+    let literal = Text.plain("a <b> 'c' \"d\" \\ é🎯\nnext").component(ctx)!
+    cfg.set_text(ctx, "messages.copy", text)!
+    cfg.set_text(ctx, "messages.leave", markup)!
+    cfg.set_text(ctx, "messages.'x.y'", literal)!
+    let round = Section.parse(cfg.encode()!)!
+    for (path, want) in [("messages.copy", text.copy()), ("messages.leave", markup), ("messages.'x.y'", literal)] {
+        assert(from_bytes(round.get_text(ctx, String(path))!!)! == from_bytes(want)!, String(path))
+    }
+    assert(ctx.text_plain(round.get_text(ctx, "messages.leave")!!)! == "Hi there")
+
+    let before = cfg.encode()!
+    for (value, reason) in [
+        ("5", "an SNBT string"), ("'\{'", "invalid SNBT"), ("'See you'", "invalid SNBT"), ("'5'", "a text component"), ("'[]'", "a text component"),
+        ("'\{color:gold\}'", "a text component"), ("'\{text:a,color:nope\}'", "a text component"), ("'\{text:a,click_event:\{action:open_file,path:b\}\}'", "a text component"),
+    ] {
+        var bad = Section.parse("messages.join = {value}\n")!
+        bad.set_defaults(cfg)
+        let err(e) = bad.get_text(ctx, "messages.join") else panic("read {value} as text")
+        assert(e.contains("messages.join") and e.contains(String(reason)), e)
+    }
+    var event = LinkedMap<String, Tag>()
+    event.insert("action", Tag.String("custom"))
+    event.insert("id", Tag.String("example:open"))
+    event.insert("payload", Tag.Double(f64.NAN))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("text", Tag.String("a"))
+    fields.insert("click_event", Tag.Compound(event))
+    var trailing = text.copy()
+    trailing.push(0)
+    for (bytes, reason) in [(to_bytes(Tag.Compound(fields)), "round-trip"), (trailing, "a text component"), (to_bytes(Tag.Int(5)), "a text component"), (List<u8>(), "a text component")] {
+        let err(e) = cfg.set_text(ctx, "messages.join", bytes) else panic("stored text that can't come back")
+        assert(e.contains("messages.join") and e.contains(String(reason)), e)
+    }
+    for path in ["messages.join.child", "messages..join"] {
+        let err(no_read) = cfg.get_text(ctx, String(path)) else panic("read {path}")
+        let err(no_write) = cfg.set_text(ctx, String(path), text) else panic("wrote {path}")
+        assert(no_read.contains(String(path)) and no_write.contains(String(path)), "{no_read}, {no_write}")
+    }
+    assert(cfg.encode()! == before)
+
+    // A compound and the list in it are two containers, so 32 pairs are the most.
+    for pairs in [32usize, 33] {
+        let nested = "{"\{text:a,extra:[".repeat(pairs)}b{"]\}".repeat(pairs)}"
+        var edge = Section.new()
+        edge.set("text", Toml.Str(nested.copy()))!
+        if pairs == 32 {
+            let whole = edge.get_text(ctx, "text")!!
+            edge.set_text(ctx, "copy", whole)!
+            assert(from_bytes(edge.get_text(ctx, "copy")!!)! == parse_snbt(nested)!)
+        } else {
+            let err(no_read) = edge.get_text(ctx, "text") else panic("read text too deep")
+            let err(no_write) = edge.set_text(ctx, "copy", to_bytes(parse_snbt(nested)!)) else panic("stored text too deep")
+            assert(no_read.contains("depth limit") and no_write.contains("depth limit") and not edge.has("copy")!)
+        }
+    }
+
+    var tips = Section.parse("tips = ['One', '''\{text:'Two',bold:true\}''']\nempty = []\nword = 'One'\n")!
+    let each = tips.get_texts(ctx, "tips")!!
+    assert(each.len() == 2 and ctx.text_plain(each[0])! == "One" and ctx.text_plain(each[1])! == "Two")
+    assert(tips.get_texts(ctx, "empty")!!.is_empty() and tips.get_texts(ctx, "none")! == none)
+    if let ok(_) = tips.get_texts(ctx, "word") { panic("read one string as a list") }
+    tips.set_texts(ctx, "copy", each)!
+    let copies = Section.parse(tips.encode()!)!.get_texts(ctx, "copy")!!
+    assert(copies.len() == 2 and from_bytes(copies[1])! == from_bytes(each[1])!)
+    let kept = tips.encode()!
+    let err(half) = tips.set_texts(ctx, "copy", [each[0].copy(), List<u8>()]) else panic("stored half a list")
+    assert(half.contains("copy[1]") and tips.encode()! == kept, half)
+    tips.set("tips", Toml.Array([Toml.Str(String("One")), Toml.Int(2)]))!
+    let err(skipped) = tips.get_texts(ctx, "tips") else panic("skipped an entry")
+    assert(skipped.contains("tips[1]"), skipped)
+}
+
+fn check_exact_settings() {
+    var cfg = Section.parse("owner = '069A79F444E94726A5BEFCA90E38AAF5'\nveil = 0x80ff0000\nends = 2027-01-05T19:00:00.25+01:00\n[[stops]]\nid = 'a'\n")!
+    let owner = cfg.get_uuid("owner")!!
+    let ends = cfg.get_timestamp("ends")!!
+    var stops = cfg.sections("stops")!!
+    stops.push(Section.parse("id = 'b'\n")!)
+    cfg.set_uuid("owner", owner)!
+    cfg.set_timestamp("ends", ends)!
+    cfg.set_sections("stops", stops)!
+    cfg.add_default("spare", Toml.Int(1))!
+    let round = SectionSnapshot.from_nbt(from_bytes(to_bytes(cfg.snapshot()!.to_nbt()))!)!.section()
+    assert(round.encode()! == cfg.encode()! and not round.has("spare")!)
+    assert(round.get_string("owner")! == some(String("069a79f4-44e9-4726-a5be-fca90e38aaf5")) and round.get_uuid("owner")!! == owner)
+    assert(round.get_argb("veil")! == some(0x80ff0000u32) and round.get_timestamp("ends")! == some(1799172000250i64))
+    let rows = round.sections("stops")!!
+    assert(rows.len() == 2 and rows[1].get_string("id")! == some(String("b")))
+}
+
+// As in the guide.
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
+}
+
+// Three mistakes a plugin's own type can make: it loses a fraction, it isn't a table, or it has a
+// `type` already.
+struct Careless {
+    amount: f64
+    way: i32 = 0
+}
+
+impl Setting for Careless {
+    const TYPE = "guest:careless"
+
+    fn to_setting(self) -> Toml ! String {
+        if self.way == 1 { return Toml.Float(self.amount) }
+        var fields = LinkedMap<String, Toml>()
+        fields.insert(String(if self.way == 2 { "type" } else { "amount" }), Toml.Float(self.amount))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> Careless ! String {
+        let Toml.Float(amount) = value.get("amount") else fail "`{path}.amount` should be a float"
+        return Careless { amount: amount.floor() }
+    }
+}
+
+fn check_own_types() {
+    let kit = Kit { cooldown: 60, items: [String("bread"), String("torch")] }
+    var cfg = Section.new()
+    cfg.set_typed("kits.starter", kit)!
+    let round = Section.parse(cfg.encode()!)!
+    let back = round.typed<Kit>("kits.starter")!!
+    assert(back.cooldown == 60 and back.items == kit.items and round.get_string("kits.starter.type")! == some(String("kits:kit")))
+    let file = Section.parse("[kits.a]\ntype = 'kits:kit'\nitems = ['bread']\n[kits.b]\ntype = 'kits:kit'\ncooldown = 'long'\n[kits.c]\ncooldown = 5\n")!
+    assert(file.typed<Kit>("kits.a")!!.cooldown == 300 and file.typed<Kit>("kits.c")! == none)
+    let err(wrong) = file.typed<Kit>("kits.b") else panic("read a kit with a wrong field")
+    assert(wrong.contains("kits.b.cooldown"), wrong)
+
+    let before = cfg.encode()!
+    cfg.set_typed("score", Careless { amount: 2.0 })!
+    assert(cfg.typed<Careless>("score")!!.amount == 2.0 and cfg.remove("score")!)
+    for (value, reason) in [(Careless { amount: 2.5 }, "read back"), (Careless { amount: 2.0, way: 1 }, "a table"), (Careless { amount: 2.0, way: 2 }, "of its own")] {
+        let err(why) = cfg.set_typed("score", value) else panic("stored {value}")
+        assert(why.contains("guest:careless") and why.contains(String(reason)), why)
+    }
+    assert(cfg.encode()! == before)
+}
+
+// Taken from a running server, kept in the file and found again.
+fn check_typed_settings(ctx: GlobalCtx) {
+    let at = Location { world: ctx.world_by_name("minecraft:overworld")!.raw, x: -2.0, y: 64.25, z: 0.5, yaw: 90.0f32, pitch: -5.5f32 }
+    let relative = Location { y: 3.0, yaw: 45.0f32 }
+    var cfg = Section.new()
+    cfg.set_typed("spawn", SavedLocation.capture(ctx, at)!)!
+    cfg.set_typed("arena", SavedLocation.capture(ctx, relative)!)!
+    cfg.set_typed("push", Vec3 { x: -1.5, y: 0.25 })!
+    let round = Section.parse(cfg.encode()!)!
+    let spawn = round.typed<SavedLocation>("spawn")!!
+    let arena = round.typed<SavedLocation>("arena")!!
+    assert(spawn.world == some(String("minecraft:overworld")) and spawn.resolve(ctx)! == at)
+    assert(arena.world == none and arena.resolve(ctx)! == relative)
+    let look = Direction.toward(round.typed<Vec3>("push")!!)!
+    assert(look.yaw == 90.0f32 and look.pitch < 0.0f32 and round.typed<Color>("spawn")! == none)
+
+    // The plain getter reads a typed location too, and it still wants a world.
+    assert(round.get_location("spawn")!!.resolve(ctx)! == at)
+    if let ok(_) = round.get_location("arena") { panic("read a plain location without a world") }
+    let err(offline) = SavedLocation { world: some(String("example:offline")) }.resolve(ctx) else panic("loaded a world")
+    let err(nowhere) = SavedLocation.capture(ctx, Location { x: f64.NAN }) else panic("captured a NaN")
+    assert(offline.code == STATUS_NOT_FOUND and nowhere.code == STATUS_BAD_ARGUMENT)
+}
+
+fn check_live_sections() {
+    var cfg = Section.parse("arenas.north.players = 4\n")!
+    let east = add_arena(mut cfg, "north.east", SavedLocation { yaw: 90.0f32 })!
+    let arenas = east.parent()!
+    let round = Section.parse(cfg.encode()!)!
+    assert(arenas.read(round)!!.keys() == [String("north"), String("north.east")])
+    assert(round.get_int(east.at(round, "players")!)! == some(8i64) and round.get_bool(east.at(round, "open")!)! == some(true))
+    assert(round.typed<SavedLocation>(east.at(round, "exit")!)!!.yaw == 90.0f32)
+    assert(SectionPath.split("arenas/north.east", '/')! == east and east.join('/')! == "arenas/north.east")
+    assert(arenas.remove(mut cfg, "'north.east'")!)
+    let err(gone) = east.set(mut cfg, "open", Toml.Bool(false)) else panic("wrote to an arena that's gone")
+    assert(gone.contains("no section at") and arenas.read(cfg)!!.keys() == [String("north")], gone)
+}
+
+// A path kept in the data folder leads into the config of whichever version reads it.
+fn kept_arena(token: u64) -> String ! String {
+    var kept = List<u8>()
+    if abi.data_folder_read(token, "arena", mut kept) < 0 { fail "no arena is kept" }
+    let arena = try SectionPath.parse(String.from_utf8(kept) ?? String())
+    let ok(config) = Section.read(GlobalCtx { token: token }) else fail "no config"
+    var settings = config
+    let players = (try settings.get_int(try arena.at(settings, "players"))) ?? 0
+    try arena.set(mut settings, "players", Toml.Int(players + 1))
+    let arenas = try arena.parent()!.read(settings) else fail "no arenas"
+    let after = (try arenas.get_int("{quote(arena.name()!)}.players")) ?? 0
+    let exit = try settings.typed<SavedLocation>("exit") else fail "no exit"
+    return "{players} {after} {exit.world ?? String("anywhere")}"
+}
+
+fn check_section_paths(names: List<String>) {
+    let root = SectionPath.root()
+    let group = SectionPath.parse("groups.'a.b'")!
+    let groups = group.parent()!
+    assert(root.path().is_empty() and root.name() == none and root.parent() == none)
+    assert(group.name() == some(String("a.b")) and groups.path() == "groups" and groups.parent()!.path().is_empty())
+    assert(group.path() == "groups.\"a.b\"" and SectionPath.parse("groups . \"a\\u002eb\"")!.path() == group.path())
+    assert(group.relative_to(groups)!.path() == "\"a.b\"" and group.relative_to(group)!.path().is_empty())
+    assert(group.relative_to(groups.child("other")!) == none and group.relative_to(root.child("group")!) == none)
+    for name in names {
+        let child = groups.child(name)!
+        let again = SectionPath.parse(child.path())!
+        assert(again.name() == some(name.copy()) and again.relative_to(groups)!.path() == quote(name))
+    }
+
+    var cfg = Section.parse("mask = 1\nlist = []\n[groups.first]\n[groups.'a.b']\nold = 2\n[groups.last]\n")!
+    assert(root.defaults(cfg)!!.keys().is_empty())
+    cfg.set_defaults(Section.parse("number = 3\narray = [1]\n[mask.inner]\nx = 4\n[groups.'a.b']\nx = 5\n[groups.guest]\nx = 6\n")!)
+    let before = cfg.encode()!
+    let guest = groups.child("guest")!.read(cfg)!!
+    assert(not guest.is_set("x")! and guest.get_int("x")! == some(6i64) and not cfg.is_set("groups.guest")!)
+    assert(groups.child("absent")!.read(cfg)! == none)
+    var hidden = SectionPath.parse("mask.inner")!.defaults(cfg)!!
+    assert(hidden.remove("x")! and root.defaults(cfg)!!.get_int("mask.inner.x")! == some(4i64))
+    var saved = root.read(cfg)!!
+    assert(saved.get_int("groups.guest.x")! == some(6i64))
+    assert(saved.remove(group.path())! and group.read(cfg)!!.get_int("old")! == some(2i64))
+    let order = groups.read(cfg)!!.keys()
+    assert(order == [String("first"), String("a.b"), String("last")] and cfg.encode()! == before)
+
+    for name in ["mask", "list", "number", "array"] {
+        let blocked = root.child(String(name))!
+        if let ok(_) = blocked.read(cfg) { panic("read {name} as a table") }
+        let child = blocked.child("inner")!
+        if let ok(_) = child.read(cfg) { panic("read through {name}") }
+        if let ok = child.install(mut cfg, Section.new()) { panic("wrote through {name}") }
+        assert(cfg.encode()! == before)
+    }
+    if let ok = root.install(mut cfg, Section.new()) { panic("installed over the root") }
+    assert(cfg.encode()! == before)
+    if let ok(_) = cfg.remove("") { panic("removed the root") }
+    assert(cfg.encode()! == before)
+
+    var initial = Section.parse("keep = true\n['one.two']\nn = 7\n")!
+    initial.add_default("extra", Toml.Int(8))!
+    group.install(mut cfg, initial)!
+    initial.set("'one.two'.n", Toml.Int(9))!
+    var copy = group.read(cfg)!!
+    assert(not copy.has("old")! and not copy.has("extra")! and copy.get_int("x")! == some(5i64))
+    assert(copy.get_int("'one.two'.n")! == some(7i64) and groups.read(cfg)!!.keys() == order)
+    let leaf = group.child("one.two")!.child("n")!
+    assert(copy.remove("'one.two'.n")! and cfg.get_int(leaf.path())! == some(7i64))
+    cfg.set(leaf.path(), Toml.Int(10))!
+    let empty = root.child("")!
+    empty.install(mut cfg, Section.new())!
+    let round = Section.parse(cfg.encode()!)!
+    assert(empty.read(round)!!.keys().is_empty() and round.get_int(leaf.path())! == some(10i64))
+    assert(group.read(round)!!.get_bool("keep")! == some(true))
+    assert(not group.read(round)!!.has("x")! and group.read(cfg)!!.get_int("x")! == some(5i64))
+    var other = Section.parse("[groups.'a.b']\nold = 11\n")!
+    assert(group.read(other)!!.get_int("old")! == some(11i64))
+    assert(other.remove(group.path())! and group.read(other)! == none)
+    other.set(group.path(), Toml.Int(12))!
+    if let ok(_) = group.read(other) { panic("kept a stale table") }
+}
+
+fn check_arrays() {
+    var cfg = Section.parse("[kits]\n'a.b' = [2, '2', 2.0, false, 'true', 'TRUE', 'false', [99], 2026-01-02, \{ name = 'a', steps = [1, 2] \}, \{ name = 'b' \}]\nempty = []\ninvalid = ['no']\nmask = 7\n")!
+    cfg.set_defaults(Section.parse("[kits]\n'a.b' = [9]\nempty = [4]\ninvalid = [5]\nmask = [8]\nbonus = [3]\n")!)
+    let before = cfg.encode()!
+    let path = String("kits.'a.b'")
+    var values = cfg.array(path)!!
+    assert(values.items.len() == 11 and values.items[8].as_moment()!.year == 2026)
+    let words: List<String> = ["2", "2", "2.0", "false", "true", "TRUE", "false"]
+    assert(values.strings() == words)
+    assert(values.bools() == [false, true, false] and values.i32s() == [2, 2, 2])
+    if let ok(_) = cfg.get_strings(path) { panic("skipped a non-string") }
+    if let ok(_) = cfg.sections(path) { panic("skipped a non-table") }
+
+    // Editing a projected table or the raw list leaves the settings alone.
+    var rows = values.sections()
+    assert(rows.len() == 2 and rows[0].get_string("name")!! == "a" and rows[1].get_string("name")!! == "b")
+    rows[0].set("steps", Toml.Array([]))!
+    assert(values.sections()[0].get_ints("steps")!! == [1i64, 2])
+    values.items[0] = Toml.Int(6)
+    assert(cfg.array(path)!!.i32s() == [2, 2, 2])
+
+    // Pick one array before filtering. An explicit fallback ignores the defaults.
+    assert(cfg.array("kits.missing")! == none and not cfg.is_array("kits.missing")!)
+    let fallback: List<Toml> = [Toml.Int(10)]
+    var chosen = cfg.array_or("kits.missing", fallback)!
+    assert(chosen.i32s() == [10] and cfg.array_or(path, fallback)!.i32s() == [2, 2, 2])
+    chosen.items[0] = Toml.Int(13)
+    assert(chosen.i32s() == [13] and fallback[0].as_i64()! == 10)
+    assert(cfg.is_array("kits.bonus")! and not cfg.is_set("kits.bonus")!)
+    var bonus = cfg.array("kits.bonus")!!
+    bonus.items[0] = Toml.Int(12)
+    assert(bonus.i64s() == [12i64] and cfg.array("kits.bonus")!!.i64s() == [3i64])
+    assert(cfg.get_defaults().get_ints("kits.bonus")!! == [3i64])
+    assert(not cfg.is_array("kits.mask")! and cfg.array("kits.mask")!!.i32s() == [8])
+    assert(cfg.array_or("kits.bonus")!.items.is_empty())
+    assert(cfg.array_or("kits.mask", fallback)!.i32s() == [10])
+    assert(cfg.array("kits.empty")!!.items.is_empty() and cfg.array_or("kits.empty", fallback)!.items.is_empty())
+    assert(cfg.array("kits.invalid")!!.i32s().is_empty() and cfg.array_or("kits.invalid", fallback)!.i32s().is_empty())
+    for bad in ["kits..key", "kits.mask.child"] {
+        if let ok(_) = cfg.array(String(bad)) { panic("accepted {bad}") }
+        if let ok(_) = cfg.array_or(String(bad), [Toml.Int(1)]) { panic("hid {bad} behind a fallback") }
+        if let ok(_) = cfg.is_array(String(bad)) { panic("tested {bad}") }
+    }
+    assert(cfg.encode()! == before)
+    cfg.set(path, Toml.Array(values.items))!
+    let saved = Section.parse(cfg.encode()!)!
+    let edited = saved.array(path)!!
+    assert(edited.i32s() == [6, 2, 2] and edited.items[8].as_moment()!.day == 2)
+    assert(edited.sections()[0].get_ints("steps")!! == [1i64, 2] and not saved.has("kits.bonus")!)
+
+    let numbers = Section.parse("counts = [128, '128', -3.5, '+１２']\nweights = [1, '1.25', -0.5, 'skip']\nkeys = ['7', 7, 'é', '🎯', -1]\n")!
+    let counts = numbers.array("counts")!!
+    assert(counts.i8s() == [-128i8, -3i8, 12i8] and counts.i16s() == [128i16, 128i16, -3i16, 12i16])
+    let weights = numbers.array("weights")!!
+    assert(weights.f32s() == [1.0f32, 1.25f32, -0.5f32] and weights.f64s() == [1.0, 1.25, -0.5])
+    assert(numbers.array("keys")!!.utf16_units() == [55u16, 7u16, 233u16, 65535u16])
+}
+
+fn check_layers() {
+    var cfg = Section.parse("[zone]\nweights = [5, -0.25, 5]\nflags = []\n")!
+    assert(cfg.get_bools("missing")! == none and cfg.get_numbers("missing")! == none)
+    var first = Section.parse("limit = 1\n[zone]\nweights = [2]\nflags = [true, false]\n")!
+    first.add_default("zone.freeze", Toml.Bool(false))!
+    cfg.set_defaults(first)
+    var more = Section.parse("limit = 2\n[zone]\nflags = [false]\nfreeze = true\nnight = [false, true]\n")!
+    more.add_default("zone.'a.b'", Toml.Array([Toml.Float(0.75)]))!
+    cfg.fill_defaults(more)
+    assert(more.remove("zone.night")!)
+    let zone = cfg.section("zone")!!
+    assert(zone.get_numbers("weights")!! == [5.0, -0.25, 5.0])
+    assert(zone.get_bools("flags")!!.is_empty())
+    assert(zone.get_bools("night")!! == [false, true])
+    assert(zone.get_numbers("'a.b'")!! == [0.75])
+    assert(zone.get_bool("freeze")! == some(false) and cfg.get_int("limit")! == some(1i64))
+    assert(not cfg.is_set("zone.night")! and not Section.parse(cfg.encode()!)!.has("limit")!)
+    var hidden = zone.get_defaults()
+    assert(hidden.get_bools("flags")!! == [true, false])
+    assert(hidden.get_numbers("weights")!! == [2.0])
+    assert(hidden.remove("weights")! and cfg.remove("zone.weights")!)
+    assert(cfg.get_numbers("zone.weights")!! == [2.0])
+    assert(Section.parse(cfg.encode(true)!)!.get_bools("zone.night")!! == [false, true])
+    cfg.set("wrong", Toml.Array([Toml.Bool(true), Toml.Int(0)]))!
+    if let ok(_) = cfg.get_bools("wrong") { panic("skipped a non-boolean") }
+    cfg.set("wrong", Toml.Array([Toml.Int(1), Toml.Str(String("2"))]))!
+    if let ok(_) = cfg.get_numbers("wrong") { panic("converted a string") }
+    if let ok(_) = cfg.get_numbers("limit") { panic("accepted a scalar") }
+    if let ok(_) = cfg.get_bools("zone") { panic("accepted a table") }
+}
+
+fn check_sections(token: u64) -> String {
+    check_layers()
+    check_arrays()
+    check_exact_settings()
+    check_own_types()
+    check_live_sections()
+    let ctx = GlobalCtx { token: token }
+    check_game_settings(ctx)
+    check_typed_settings(ctx)
+    check_texts(ctx)
+    var cfg = Section.read(ctx)!
+    assert(cfg.get_int("limits.homes", 1, 10)! == some(7i64))
+    assert(cfg.get_bool("limits.enabled")! == some(true))
+    assert(cfg.get_strings("worlds")!! == [String("main"), String("end")])
+    assert(cfg.array("worlds")!!.strings() == [String("main"), String("end")])
+    let err(e) = cfg.write_defaults(ctx) else panic("wrote defaults after load")
+    assert(e.code == STATUS_WRONG_PHASE)
+
+    let defaults = Section.parse("extra = 1\n[limits]\nhomes = 2\nwarmup = 0.5\n")!
+    cfg.set_defaults(defaults)
+    cfg.add_default("limits.distance", Toml.Int(12))!
+    assert(cfg.is_set("limits.homes")! and not cfg.is_set("limits.distance")!)
+    assert(cfg.has("limits.distance")! and cfg.get_number("limits.distance")! == some(12.0))
+    assert(cfg.get_int("limits.homes")! == some(7i64) and cfg.get_number("limits.warmup")! == some(0.5))
+    assert(cfg.get("limits.missing")! == none)
+    if let ok(_) = cfg.get("extra.child") { panic("looked through a scalar default") }
+    if let ok = cfg.set("extra.child", Toml.Bool(true)) { panic("replaced a scalar default") }
+    if let ok(_) = cfg.get_bool("limits.homes") { panic("accepted an integer as a boolean") }
+    if let ok(_) = cfg.get_int("limits.homes", 1, 5) { panic("ignored an integer limit") }
+    if let ok(_) = cfg.get_ints("worlds") { panic("accepted strings as integers") }
+    var local = cfg.section("limits")!!
+    local.set("homes", Toml.Int(5))!
+    assert(local.get_int("homes")! == some(5i64) and cfg.get_int("limits.homes")! == some(7i64))
+    assert(local.get_number("warmup")! == some(0.5))
+    assert(cfg.remove("limits.homes")! and not cfg.remove("limits.homes")!)
+    assert(cfg.get_int("limits.homes")! == some(2i64))
+    let saved = Section.parse(cfg.encode()!)!
+    assert(not saved.has("extra")! and not saved.has("limits.homes")!)
+    let effective = Section.parse(cfg.encode(true)!)!
+    assert(effective.get_int("limits.homes")! == some(2i64))
+
+    var tree = Section.new()
+    tree.set("groups.'a.b'.name", Toml.Str(String("one")))!
+    tree.set("groups.\"a.b\".scores", Toml.Array([Toml.Int(-1), Toml.Int(i64.MAX)]))!
+    tree.set("\"\"", Toml.Bool(false))!
+    tree.add_default("groups.'a.b'.rank", Toml.Int(3))!
+    assert(tree.keys() == [String("groups"), String()])
+    tree.add_default("later", Toml.Int(1))!
+    assert(tree.keys(true) == [String("groups"), String(), String("later")] and tree.keys().len() == 2)
+    let all: List<String> = ["groups", "groups.\"a.b\"", "groups.\"a.b\".name", "groups.\"a.b\".scores", "groups.\"a.b\".rank", "\"\"", "later"]
+    assert(tree.paths(true) == all and tree.paths().len() == all.len() - 2)
+    for key in all { assert(tree.has(key)!, key.copy()) }
+    assert(tree.get_string("groups . \"a\\u002eb\" . name")! == some(String("one")))
+    assert(tree.get_ints("groups.'a.b'.scores")!! == [-1i64, i64.MAX])
+    let before = tree.encode()!
+    for key in ["", ".start", "end.", "a..b", "bad = true #", "x\ny", "a.'open", "groups.'a.b'.scores.child"] {
+        if let ok = tree.set(String(key), Toml.Int(0)) { panic("accepted {key}") }
+        if key == "groups.'a.b'.scores.child" { continue } // A valid path through an array.
+        if let ok(_) = SectionPath.parse(String(key)) { panic("parsed {key}") }
+    }
+    if let ok = tree.set("bad_offset", Toml.OffsetDateTime(Moment { offset: i32.MIN })) { panic("invalid time offset") }
+    assert(tree.encode()! == before)
+    tree.set("bad_date", Toml.LocalDate(Moment { year: 2026, month: 2, day: 30 }))!
+    if let ok(_) = tree.encode() { panic("encoded an invalid calendar date") }
+    let doc = Section.parse("clock = 12:34:56.123456789\nnum = -0.0\n[[rule]]\nid = 'a'\nsteps = [1, 2]\n[[rule]]\nid = 'b'\n")!
+    let round = Section.parse(doc.encode()!)!
+    let rows = round.sections("rule")!!
+    assert(rows.len() == 2 and rows[0].get_string("id")! == some(String("a")) and rows[1].get_string("id")! == some(String("b")))
+    assert(rows[0].get_ints("steps")!! == [1i64, 2] and round.get_number("num")!!.to_bits() == (-0.0).to_bits())
+    assert(round.get("clock")!!.as_moment()!.nano == 123456789)
+    if let ok(_) = round.section("rule") { panic("read an array as a table") }
+
+    // Names from outside stay one part of a path, whatever is in them.
+    var names = Section.new()
+    let odd: List<String> = ["plain", "it's", "none'.'x", "a.b", "say \"hi\"", "back\\slash", "two\nlines", "", " ", "x = 1 #", "æ雪"]
+    check_section_paths(odd)
+    for (i, name) in odd.enumerate() { names.set("worlds.{quote(name)}.homes", Toml.Int(i64.wrap(i)))! }
+    assert(names.section("worlds")!!.keys() == odd and quote("plain") == "plain")
+    for (i, name) in odd.enumerate() { assert(names.get_int("worlds.{quote(name)}.homes")! == some(i64.wrap(i)), name.copy()) }
+    let reread = Section.parse(names.encode()!)!
+    for (i, name) in odd.enumerate() { assert(reread.get_int("worlds.{quote(name)}.homes")! == some(i64.wrap(i)), name.copy()) }
+
+    // Far too deep, as a path and as a file: an error, and never the end of the stack.
+    let dots = "''.".repeat(1364)
+    for path in ["{dots}''", "{"''.".repeat(100_000)}''", "{"a.".repeat(2000)}a"] {
+        if let ok(_) = names.has(path) { panic("looked up a path of {path.len()} bytes") }
+        if let ok(_) = SectionPath.parse(path) { panic("parsed a path of {path.len()} bytes") }
+    }
+    let root = SectionPath.root()
+    let edge = SectionPath.parse("{"a.".repeat(511)}a")!
+    if let ok(_) = edge.child("b") { panic("appended a 513th name") }
+    if let ok(_) = SectionPath.parse("{"a.".repeat(512)}a") { panic("parsed 513 names") }
+    let before_deep = names.encode()!
+    if let ok = edge.install(mut names, Section.parse("x = 1\n")!) { panic("installed a value too deep") }
+    assert(names.encode()! == before_deep)
+    let exact = "a".repeat(4096)
+    assert(root.child(exact)!.path() == exact and SectionPath.parse(exact)!.name() == some(exact.copy()))
+    if let ok(_) = SectionPath.parse("{exact}a") { panic("parsed 4097 bytes") }
+    if let ok(_) = root.child("{exact}a") { panic("appended 4097 bytes") }
+    let slashes = "\\".repeat(2048)
+    if let ok(_) = root.child(slashes) { panic("appended an oversized quoted name") }
+    if let ok(_) = SectionPath.parse("'{slashes}'") { panic("rendered an oversized path") }
+    let header = "''.".repeat(3000)
+    if let ok(_) = Section.parse("[{header}'']\n") { panic("read a table 3,001 deep") }
+    return String("sections checked")}
+
+fn act(ctx: u64, line: String) -> String {
+    if line == "config" { return check_sections(ctx) }
+    if line == "region config" {
+        let region = RegionCtx { token: ctx }
+        let cfg = Section.read(region)!
+        // `worlds` is a list in this config, so the example logs that and fails.
+        let err(e) = home_limit(region, "eu.west") else panic("looked through a list")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+        let settings = checked_settings(region, Section.parse("worlds = 1\n[limits]\nhomes = 2.5\nenabled = 'yes'\nradius = 4\n")!)!
+        assert(settings.get_int("worlds")! == some(1i64) and settings.get_number("limits.homes")! == some(7.0))
+        assert(settings.get_string("limits.enabled")! == some(String("yes")) and settings.get_int("limits.radius")! == some(9i64))
+
+        // An exit without a world is in the arena's, and one that can't be read isn't skipped.
+        let arena = Location { world: 5, x: 100.0, y: 70.0 }
+        let exits = Section.parse("[arena.exit]\ntype = 'location'\nx = 0.5\ny = 64\nz = -8.5\nyaw = 90\n")!
+        assert(arena_exit(region, exits, arena)! == Location { world: 5, x: 0.5, y: 64.0, z: -8.5, yaw: 90.0f32 })
+        assert(arena_exit(region, cfg, arena)! == arena)
+        let err(broken) = arena_exit(region, Section.parse("arena.exit.type = 'location'\n")!, arena) else panic("found an exit without coordinates")
+        assert(broken.code == STATUS_BAD_ARGUMENT)
+        return "{cfg.get_int("limits.homes")!!} {cfg.get_bool("limits.enabled")!!}"
+    }
+    if line == "kept arena" { return match kept_arena(ctx) { ok(said) => said, err(e) => e } }
+    let parts = line.split("|")
+    // A reload's own call, which gives the version before.
+    if parts.len() < 3 { return line.copy() }
+    let path = parts[1].copy()
+    let more = parts[2].copy()
+    var out = List<u8>()
+    let op = parts[0].copy()
+    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else { abi.log(ctx, 2, more) }
+    if status < 0 { return "{status} {last(ctx)}" }
+    if op == "stat" {
+        let s = DataFolderStat.read(out, 0)
+        return "{s.kind} {s.size}"
+    }
+    if op == "read" and out.len() > 1000 { return "{out.len()} bytes" }
+    if op == "read" or op == "list" { return (String.from_utf8(out) ?? String("not text")).replace("\u{0}", ",") }
+    return "{status}"
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    let global = GlobalCtx { token: ctx }
+    if let ok(text) = global.config_read() {
+        if text.contains("section check") {
+            var defaults = Section.parse("worlds = ['main', 'end']\n[limits]\nhomes = 2\nenabled = true\n")!
+            defaults.add_default("limits.radius", Toml.Int(9))!
+            defaults.set_typed("exit", SavedLocation { world: some(String("minecraft:overworld")) })!
+            defaults.write_defaults(global)!
+        }
+    }
+    _ = abi.data_folder_make(ctx, "")
+    var out = List<u8>()
+    let got = abi.data_folder_read(ctx, "loads", mut out)
+    let before = if got < 0 { 0 } else { i32.parse(String.from_utf8(out) ?? String()) ?? 0 }
+    let wrote = abi.data_folder_write(ctx, "loads", "{before + 1}".to_bytes())
+    let seen = act(ctx, "read|loads|")
+    _ = abi.log(ctx, 2, "loaded {seen} {wrote}")
+    return if act(ctx, "stat|refuse|").starts_with("0 ") { -1 } else { 0 }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    var lines = List<String>()
+    for line in (String.from_utf8(input) ?? String()).split("\n") { lines.push(act(ctx, line)) }
+    return abi.invocation_output(ctx, lines.join("\n").to_bytes())
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(ctx: u64) -> i32 {
+    _ = abi.data_folder_append(ctx, "stops", "stopped;".to_bytes())
+    return 0
+}
+"#
+
+struct Builds {
+    wasm: List<u8>
+    native: List<u8>
+}
+
+// Builds the plugin once, for each of the test's processes to read.
+fn build(dir: String, calx: String) {
+    copy_dir_all("plugins/sdk", join(dir, "sdk"))!
+    let src = join(dir, "guest")
+    make_dir_all(src)!
+    write_text(join(src, "calx.toml"), "[package]\nname = \"guest\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src, "guest.calx"), GUEST)!
+    let lib = "guest.{native_ext()}"
+    let wasm_args: List<String> = ["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]
+    let native_args: List<String> = ["build", "--plugin", "guest.calx", "-o", lib.copy()]
+    for args in [wasm_args, native_args] {
+        let result = Command.new(calx).args(args).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").timeout(600000).output()!
+        if not result.status.success() { panic("{result.text()}{result.error_text()}") }
+    }
+}
+
+fn built(dir: String) -> Builds {
+    let src = join(dir, "guest")
+    return Builds { wasm: read(join(src, "plugin.wasm"))!, native: read(join(src, "guest.{native_ext()}"))! }
+}
+
+// A bundle of plugin `id` in `dir`, whose data folder is `folder` where it asks for one.
+fn package(dir: String, id: str, folder: str, builds: Builds, wasm: bool) {
+    let wants = if folder.is_empty() { String() } else { "capabilities = [\"data_folder\"]\ndata_folder = \"{folder}\"\n" }
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.20\"\n{wants}".to_bytes())
+    if wasm { zip.add("plugin.wasm", builds.wasm) } else { zip.add("native/{target()}.{native_ext()}", builds.native) }
+    write(join(dir, "{id}.calcite"), zip.finish())!
+}
+
+fn settings_at(dir: String, name: String, library: String) -> Settings {
+    let home = join(dir, name)
+    var s = Settings { dir: join(home, "plugins"), cache: join(home, "cache"), reports: join(home, "reports"), universe: join(home, "world") }
+    make_dir_all(s.dir)!
+    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    // Only `slow_disk` is about how long a call takes, and sets its own.
+    s.budgets.tick_ms = 5000
+    return s
+}
+
+fn asks(host: mut PluginHost, id: str, script: String, scope: u32 = SCOPE_GLOBAL, budget: Budget = Budget.Tick) -> String {
+    let i = host.find(id) else panic("{id} isn't loaded: {host.take_notices()}")
+    let out = host.call(i, "script", scope, budget, 2, 40, script.to_bytes())
+    check(out.fault == none and out.status == some(0), "{id} ran `{script}`: {out.status} {out.fault}")
+    return String.from_utf8(host.output(i))!
+}
+
+fn answers(host: mut PluginHost, id: str, script: String, want: String, scope: u32 = SCOPE_GLOBAL) {
+    let got = asks(mut host, id, script, scope)
+    check(got == want, "{id}, `{script}`:\n{got}\nnot\n{want}")
+}
+
+fn refusal(notices: List<Notice>, id: str) -> Problem? {
+    for n in notices {
+        if let Notice.Refused(who, p) = n {
+            if who == id { return some(p.copy()) }
+        }
+    }
+    return none
+}
+
+// A folder from Paper, and a write read back in one call from each scope.
+fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
+    let settings = settings_at(dir, if wasm { "wasm" } else { "native" }, library)
+    let root = join(settings.dir, "SetHome")
+    make_dir_all(join(root, "players"))!
+    write_text(join(root, "homes.yml"), "steve: 1,2,3")!
+    make_dir_all(join(settings.dir, "converted"))!
+    let config = join(settings.dir, "converted/config.toml")
+    write_text(config, "# section check\n[limits]\nhomes = 7\n")!
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    var host = PluginHost.start(settings, [])
+    let started = host.take_notices()
+    check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load wrote and read back: {started}")
+    host.new_tick()
+    host.bindings.worlds = some(Shared([(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, String("minecraft:overworld"))]))
+    answers(mut host, "converted", "config", "sections checked")
+    host.bindings.worlds = none
+    answers(mut host, "converted", "region config", "7 true", SCOPE_REGION)
+    let said = host.take_notices()
+    check(said.contains(Notice.Log("converted", LOG_LEVEL_WARN, "config.toml: `worlds` should be a table")), "the example logs what is wrong: {said}")
+    for problem in ["`worlds` has an array where an integer should be", "`limits.enabled` has a bool where a string should be"] {
+        check(said.contains(Notice.Log("converted", LOG_LEVEL_WARN, "config.toml: {problem}")), "the example logs that {problem}: {said}")
+    }
+    let saved_config = read_text(config)!!
+    check(saved_config.contains("# section check") and saved_config.contains("homes = 7") and saved_config.contains("enabled = true") and saved_config.contains("radius = 9"), "the operator's config plus missing defaults")
+    answers(mut host, "converted", "read|homes.yml|\nstat|homes.yml|\nlist||\nstat|players|", "steve: 1,2,3\n0 12\nhomes.yml,loads,players\n1 0")
+    for (scope, name) in [(SCOPE_GLOBAL, "g"), (SCOPE_REGION, "r"), (SCOPE_NET, "n")] {
+        answers(mut host, "converted", "write|players/{name}.yml|home of {name}\nappend|players/{name}.yml|!\nread|players/{name}.yml|", "0\n0\nhome of {name}!", scope)
+    }
+    // Each kind of failure, with words for Java's `getMessage`.
+    answers(mut host, "converted", "read|none.yml|\nread|../converted.calcite|\nread|players|\nmake|a/b|\nmake|a/b|", "-9 plugins/SetHome/none.yml: not found\n-10 plugins/SetHome/../converted.calcite: not a path in the data folder\n-17 plugins/SetHome/players: is a directory\n1\n0")
+    // More than an SDK's first buffer holds.
+    write(join(root, "long"), filled(300000, 65))!
+    answers(mut host, "converted", "read|long|\nremove|long|\nrename|homes.yml|homes.old|\nread|homes.old|", "300000 bytes\n0\n0\nsteve: 1,2,3")
+    host.shutdown()
+    check(read_text(join(root, "stops"))! == some(String("stopped;")), "on_unload's write")
+    println("ok a folder from Paper on {runs_on(wasm)}")
+}
+
+fn runs_on(wasm: bool) -> str { return if wasm { "WebAssembly" } else { "a native library" } }
+
+// The next start, after `moves_in`'s, finds what it wrote.
+fn restarted(dir: String, library: String, wasm: bool) {
+    let settings = settings_at(dir, if wasm { "wasm" } else { "native" }, library)
+    var host = PluginHost.start(settings, [])
+    let started = host.take_notices()
+    check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 2 0")), "the restart read what was written: {started}")
+    host.new_tick()
+    answers(mut host, "converted", "read|players/r.yml|\nread|homes.old|\nread|stops|", "home of r!\nsteve: 1,2,3\nstopped;")
+    host.shutdown()
+    println("ok what survives a restart on {runs_on(wasm)}")
+}
+
+// A disk slower than every budget faults nothing and stops nothing in the tick: four calls to it take
+// 600 ms or more, where the plugin has 100 ms, 400 on the wall clock, and what's left of the tick is
+// 400, which the plugin's own work never nears.
+fn slow_disk(dir: String, builds: Builds, library: String, wasm: bool) {
+    var settings = settings_at(dir, if wasm { "slow-wasm" } else { "slow-native" }, library)
+    settings.fault_limit = 1
+    settings.budgets.tick_ms = 100
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    package(settings.dir, "peer", "Peer", builds, wasm)
+    var host = PluginHost.start(settings, [])
+    _ = host.take_notices()
+    // In the last two the plugin may hold the tick up, so its calls also end 450 ms on by the real clock,
+    // less than the disk takes, and the disk's time is taken for a wait for a processor, as Linux does with
+    // some sleeps (CAL-4046).
+    for (budget, held) in [(Budget.Tick, false), (Budget.Client, false), (Budget.Tick, true), (Budget.Client, true)] {
+        host.slow_data_folders_for_test(150000000, held)
+        if held {
+            let i = host.find("converted")!
+            host.plugins[i].guard.budgets.holds = true
+            host.plugins[i].guard.budgets.hold_ms = 300
+        }
+        host.new_tick(tick_cutoff_ns(50000000, 425000000))
+        let began = unsafe { Instant.now() }
+        let got = asks(mut host, "converted", "write|a|1\nread|a|\nappend|a|2\nread|a|\nlog||still running", SCOPE_GLOBAL, budget)
+        check(got == "0\n1\n0\n12\n0", "a slow disk's answers: {got}")
+        check(unsafe { Instant.now() }.secs_since(began) > 0.6, "the disk wasn't slow")
+        // The tick's other calls still run, another plugin's too, but where the machine made the tick late.
+        answers(mut host, "converted", "log||later", "0")
+        if not held { answers(mut host, "peer", "log||later", "0") }
+        let rest = host.take_notices()
+        for n in rest {
+            if let Notice.Faulted(f) = n { panic("a slow disk faulted {f.plugin}: {f.message}") }
+        }
+        check(host.plugins[host.find("converted")!].enabled, "a slow disk disabled the plugin")
+    }
+    host.slow_data_folders_for_test(150000000)
+    let usual = host.find("converted")!
+    host.plugins[usual].guard.budgets.holds = false
+    host.plugins[usual].guard.budgets.hold_ms = 0
+    // A tick waits no longer than it may, for all of them, and none is stopped for asking. The third
+    // read uses that up at the latest, and a busy machine's sleeps can be so long that an earlier one
+    // does: `waiting` has the numbers without a clock.
+    host.limit_waits(350000000)
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let some_of = asks(mut host, "converted", "read|a|\nread|a|\nread|a|\nread|a|")
+    let each = some_of.split("\n")
+    var came = 0usize
+    while came < each.len() and each[came] == "12" { came += 1 }
+    check(each.len() == 4 and came >= 1 and came <= 3 and host.wait_left_ns() == 0, "the calls of a tick, with {host.wait_left_ns()} ns left to wait: {some_of}")
+    for late in each[came..] { check(late.starts_with("-15 ") and late.contains("the tick its time to wait"), "a call past the tick's time: {some_of}") }
+    check(asks(mut host, "peer", "list||").contains("the tick its time to wait"), "another plugin's call past it")
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("a tick with no time left faulted {f.plugin}: {f.message}") }
+    }
+    host.shutdown()
+    println("ok a slow disk on {runs_on(wasm)}")
+}
+
+const RECORDED: str = "read|homes.yml|\nwrite|homes.yml|alex\nread|homes.yml|\nstat|homes.yml|\nlist||\nread|none|\nremove|homes.yml|"
+
+fn recorded(dir: String, builds: Builds, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    let settings = settings_at(dir, name, library)
+    let root = join(settings.dir, "SetHome")
+    make_dir_all(root)!
+    write_text(join(root, "homes.yml"), "steve")!
+    package(settings.dir, "converted", "SetHome", builds, wasm)
+    var link = Link.record(Net.new()!)
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    check(host.take_notices().contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load, recorded")
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let got = asks(mut host, "converted", RECORDED)
+    check(got == "steve\n0\nalex\n0 4\nhomes.yml,loads\n-9 plugins/SetHome/none: not found\n0", "the recording's answers: {got}")
+    host.keep_player_files(mut link)
+    write(join(dir, "{name}.inputs"), link.take_log())!
+    write_text(join(dir, "{name}.answers"), got)!
+    host.shutdown()
+    println("ok recorded on {runs_on(wasm)}")
+}
+
+// The same calls on a replay: the same answers, from the log alone.
+fn replayed(dir: String, library: String, wasm: bool) {
+    let name = if wasm { "log-wasm" } else { "log-native" }
+    let settings = settings_at(dir, name, library)
+    let root = join(settings.dir, "SetHome")
+    // Nothing here is what the recording found, and none of it may be read or changed.
+    remove_dir_all(root)!
+    make_dir_all(root)!
+    write_text(join(root, "homes.yml"), "someone else")!
+    var link = Link.replay(read(join(dir, "{name}.inputs"))!)!
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    check(host.take_notices().contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load, replayed")
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    let got = asks(mut host, "converted", RECORDED)
+    check(some(got.copy()) == read_text(join(dir, "{name}.answers"))!, "the replay's answers: {got}")
+    link.compare_player_files(host.player_file_problem())
+    check(link.report().differences == 0, "the replay differs: {link.report()}")
+    check(tree(root) == "homes.yml=someone else", "the replay used the disk: {tree(root)}")
+    // One call more than the recording has is a difference.
+    _ = asks(mut host, "converted", "stat||")
+    link.compare_player_files(host.player_file_problem())
+    let report = link.report()
+    check(report.differences == 1 and (report.first.copy() ?? "").contains("data folder call converted stat"), "a call the recording didn't make: {report}")
+    println("ok replayed on {runs_on(wasm)}")
+}
+
+fn reload(host: mut PluginHost) -> List<Notice> {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("converted")]), false) else panic("the reload wasn't made ready")
+    let asked = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    return host.take_notices()
+}
+
+// A live reload's new version writes nothing unless it takes over, and neither does a new process
+// that's still on probation.
+fn takes_over(dir: String, builds: Builds, library: String) {
+    let settings = settings_at(dir, "reload", library)
+    let root = join(settings.dir, "SetHome")
+    package(settings.dir, "converted", "SetHome", builds, true)
+    var host = PluginHost.start(settings.copy(), [])
+    check(read_text(join(root, "loads"))! == some(String("1")), "the first load")
+    write_text(join(root, "refuse"), "")!
+    let refused = reload(mut host)
+    check(refused.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 2 0")), "the new version saw its own write: {refused}")
+    check(refused.any(|n| if let Notice.NotReloaded(_, _, Problem.OnLoad(-1)) = n { true } else { false }), "the new version was refused: {refused}")
+    check(read_text(join(root, "loads"))! == some(String("1")) and read_text(join(root, "stops"))! == some(String("stopped;")), "a refused version's write stayed: {tree(root)}")
+    host.new_tick()
+    answers(mut host, "converted", "read|loads|\nwrite|after|old one\nread|after|", "1\n0\nold one")
+    remove_file(join(root, "refuse"))!
+    let taken = reload(mut host)
+    check(taken.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }) and not taken.any(|n| if let Notice.Faulted(_) = n { true } else { false }), "the new version took over: {taken}")
+    check(read_text(join(root, "loads"))! == some(String("2")), "the write of a version that took over: {tree(root)}")
+    // Players wait while it loads, so it has what's left of the tick's time and no more.
+    host.new_tick()
+    host.start_service_tick(1, 1, 1)
+    host.limit_waits(0)
+    let hurried = reload(mut host)
+    check(hurried.any(|n| if let Notice.Log(_, _, line) = n { line.starts_with("loaded -15 plugins/SetHome: ") and line.ends_with(" -15") } else { false }), "a load with no time left: {hurried}")
+    check(read_text(join(root, "loads"))! == some(String("2")), "a load with no time left wrote: {tree(root)}")
+    host.limit_waits(15000000000)
+    // Another folder needs a restart, as only a start checks it against every plugin's.
+    package(settings.dir, "converted", "Elsewhere", builds, true)
+    check(reload(mut host).any(|n| if let Notice.NotReloaded(_, _, Problem.ReloadRestart) = n { true } else { false }), "a reload to another folder")
+    package(settings.dir, "converted", "SetHome", builds, true)
+    host.shutdown()
+
+    let was = tree(root)
+    var trying = settings.copy()
+    trying.probation = true
+    var link = Link.live(Net.new()!)
+    var next = PluginHost.before_packs_with_inputs(trying, mut link)
+    next.new_tick()
+    answers(mut next, "converted", "read|loads|\nwrite|trial|x\nread|trial|", "3\n0\nx")
+    _ = next.cut_io(mut link)
+    check(tree(root) == was, "a process on probation wrote: {tree(root)}")
+    next.release_services()
+    _ = next.cut_io(mut link)
+    check(read_text(join(root, "loads"))! == some(String("3")) and read_text(join(root, "trial"))! == some(String("x")), "a process that took over didn't write: {tree(root)}")
+    next.shutdown()
+    println("ok changes held until a version takes over")
+}
+
+// A section's path outlives a live reload. It leads into the new config, or nowhere if the section
+// is gone. An exit's empty world stays through each load, and a missing one gets the default's.
+fn keeps_paths(dir: String, builds: Builds, library: String) {
+    let settings = settings_at(dir, "paths", library)
+    make_dir_all(join(settings.dir, "converted"))!
+    let config = join(settings.dir, "converted/config.toml")
+    write_text(config, "# section check\n[arenas.'north.east']\nplayers = 4\n[exit]\ntype = \"location\"\nworld = \"\"\nx = 1\ny = 2\nz = 3\n")!
+    package(settings.dir, "converted", "SetHome", builds, true)
+    var host = PluginHost.start(settings, [])
+    host.new_tick()
+    answers(mut host, "converted", "write|arena|arenas.'north.east'\nkept arena", "0\n4 5 anywhere")
+    for (contents, want) in [
+        ("[arenas.'north.east']\nplayers = 6\n[exit]\ntype = \"location\"\nworld = \"\"\nx = 1\ny = 2\nz = 3\n", "6 7 anywhere"),
+        ("[arenas.'north.east']\nplayers = 6\n[exit]\ntype = \"location\"\nx = 1\ny = 2\nz = 3\n", "6 7 minecraft:overworld"),
+        ("[arenas.north]\nplayers = 1\n", "there is no section at `arenas.\"north.east\"`"),
+    ] {
+        write_text(config, "# section check\n{contents}")!
+        let taken = reload(mut host)
+        check(taken.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }), "the new version took over: {taken}")
+        host.new_tick()
+        answers(mut host, "converted", "kept arena", String(want))
+    }
+    host.shutdown()
+    println("ok a section's path over a reload")
+}
+
+// Which plugins may have which folders.
+fn claims(dir: String, builds: Builds, library: String) {
+    var settings = settings_at(dir, "claims", library)
+    let at = settings.dir.copy()
+    // Two that name one folder, in other letters: neither gets the other's data.
+    package(at, "first", "Shared", builds, true)
+    package(at, "second", "SHARED", builds, true)
+    // The folder of another plugin that's here, and of one built from source.
+    package(at, "thief", "Victim", builds, true)
+    package(at, "victim", "", builds, true)
+    make_dir_all(join(at, "Source"))!
+    write_text(join(at, "Source/plugin.toml"), "id = \"built\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"built.calx\"\n")!
+    package(at, "reader", "source", builds, true)
+    // Its own, by its ID, whose `data/` is then no data pack: the plugin could write one.
+    package(at, "own", "Own", builds, true)
+    make_dir_all(join(at, "own/data/own/function"))!
+    make_dir_all(join(at, "victim/data/victim/function"))!
+    var host = PluginHost.start(settings.copy(), [])
+    let first = host.take_notices()
+    check(refusal(first, "first") == some(Problem.FolderTaken("Shared", "second")) and refusal(first, "second") == some(Problem.FolderTaken("SHARED", "first")), "two plugins and one folder: {first}")
+    check(refusal(first, "thief") == some(Problem.FolderTaken("Victim", "victim")), "another plugin's folder: {first}")
+    check(refusal(first, "reader") == some(Problem.FolderBuilt("source")), "a source plugin's folder: {first}")
+    check(host.find("victim") != none and host.find("own") != none, "the plugins that did nothing wrong: {first}")
+    check(first.contains(Notice.AutoCapabilities("own", ["data_folder"])), "the capability is said to be an elevated one: {first}")
+    var packs = List<String>()
+    for p in find_packs(host).packs { packs.push(p.plugin.copy()) }
+    check(packs == [String("victim")], "data packs from plugins' folders: {packs}")
+    host.new_tick()
+    // One that didn't ask for it has none.
+    answers(mut host, "victim", "read|x|", "-7 data_folder_read: missing_capability")
+    host.shutdown()
+
+    // The operator settles it by denying one.
+    write_text(join(at, "capabilities.toml"), "[plugins.second]\ndeny = [\"data_folder\"]\n")!
+    host = PluginHost.start(settings.copy(), [])
+    let settled = host.take_notices()
+    check(refusal(settled, "first") == none and refusal(settled, "second") == none, "with one denied: {settled}")
+    host.new_tick()
+    answers(mut host, "first", "write|mine|1\nread|mine|", "0\n1")
+    answers(mut host, "second", "read|mine|", "-7 data_folder_read: missing_capability")
+    host.shutdown()
+
+    // Under require-trusted-plugins it takes the operator.
+    settings.require_trusted = true
+    write_text(join(at, "capabilities.toml"), "[plugins.first]\ngrant = [\"data_folder\"]\n")!
+    host = PluginHost.start(settings, [])
+    let strict = host.take_notices()
+    check(strict.contains(Notice.Denied("own", ["data_folder"], [])) and refusal(strict, "first") == none, "in strict mode: {strict}")
+    let i = host.find("first")!
+    check(host.plugins[i].granted == 1u64 << u64(CAP_DATA_FOLDER), "the operator's grant")
+    host.shutdown()
+    for loc in Locale.all() {
+        let words = why(Problem.FolderTaken("Shared", "second"), loc)
+        check(words.contains("plugins/Shared") and words.contains("second") and words.contains("data_folder") and why(Problem.FolderBuilt("Src"), loc).contains("plugins/Src"), "the refusal's words: {words}")
+    }
+    println("ok which plugins may have which folders")
+}
+
+fn test_library() -> String? {
+    let ci = variable("CI") != none
+    var notes = List<String>()
+    match locate(none, ci, "cache", mut notes) {
+        ok(path) => return some(path),
+        err(e) => {
+            if ci { panic("Wasmtime sidecar: {e}") }
+            if let pin = pin_for(this_target()) {
+                if let kept = pin.cached("cache") { return some(kept) }
+            }
+            println("no Wasmtime sidecar ({e}), skipping the plugin")
+            return none
+        },
+    }
+}
+
+// One line of checks, each step in a process of its own, as a native library starts once in each.
+struct Steps {
+    dir: String
+    steps: List<str>
+    said: String = String()
+    failed: bool = false
+}
+
+impl Steps {
+    fn run(mut self) {
+        for step in self.steps {
+            if self.failed { return }
+            let out = Command.new(current_exe()).arg("plugin_data_folder").env("CALCITE_DATA_FOLDER_DIR", self.dir).env("CALCITE_DATA_FOLDER_STEP", step).timeout(300000).output()!
+            self.said.push_str("{out.text()}{out.error_text()}")
+            self.failed = not out.status.success()
+        }
+    }
+}
+
+fn take_step(name: String, dir: String) {
+    let library = test_library() else panic("the Wasmtime sidecar went")
+    let builds = built(dir)
+    let wasm = name.ends_with("wasm")
+    if name == "keeps_paths" { keeps_paths(dir, builds, library) }
+    if name.starts_with("moves_in") { moves_in(dir, builds, library, wasm) }
+    if name.starts_with("restarted") { restarted(dir, library, wasm) }
+    if name.starts_with("slow") { slow_disk(dir, builds, library, wasm) }
+    if name.starts_with("recorded") { recorded(dir, builds, library, wasm) }
+    if name.starts_with("replayed") { replayed(dir, library, wasm) }
+    if name == "takes_over" { takes_over(dir, builds, library) }
+    if name == "claims" { claims(dir, builds, library) }
+}
+
+pub fn main() {
+    if let name = variable("CALCITE_DATA_FOLDER_STEP") {
+        take_step(name, variable("CALCITE_DATA_FOLDER_DIR")!)
+        return
+    }
+    let dir = temp_dir()!
+    manifest_names()
+    calls(dir)
+    escapes(dir)
+    limits(dir)
+    waiting(dir)
+    holding(dir)
+    unwritable(dir)
+    spellings(dir)
+    moved_then_new(dir)
+    taped(dir)
+    remove_dir_all(dir)!
+    println("ok names, calls, escapes, limits, waiting, holding and recording")
+
+    let given = variable("CALX") ?? String()
+    let compiler = if given.is_empty() { which("calx") } else { some(given) }
+    if compiler == none or which("wasm-ld") == none {
+        println("no calx or wasm-ld, skipping the plugin")
+    } else if test_library() != none {
+        with_crash_dir(|home| {
+            build(home, compiler!)
+            let lines: List<List<str>> = [
+                ["keeps_paths"],
+                ["moves_in wasm", "restarted wasm"], ["moves_in native", "restarted native"], ["recorded wasm", "replayed wasm"], ["recorded native", "replayed native"],
+                ["slow wasm", "slow native"], ["takes_over", "claims"],
+            ]
+            var all = List<Steps>()
+            for steps in lines { all.push(Steps { dir: home.copy(), steps: steps.copy() }) }
+            parallel for s in mut all { s.run() }
+            for s in all {
+                check(not s.failed, "the plugin's checks failed: {s.said}")
+                print(s.said)
+            }
+        })
+    }
+    println("ok")
+}

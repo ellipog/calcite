@@ -1,0 +1,384 @@
+/// The graphics card's OpenCL driver, loaded while running so a machine without one only finds
+/// none. Only the GPU helper process (`gpu.helper`) uses this: a driver that crashes takes the
+/// process it's in with it, and that's never the server (D2619).
+module gpu.opencl
+
+import gpu.system.{system_library}
+import std.c.{CLibrary}
+import std.env.{os}
+
+const DEVICE_TYPE_GPU: u64 = 4
+const DEVICE_SINGLE_FP: u32 = 0x101B
+const DEVICE_DOUBLE_FP: u32 = 0x1032
+const DEVICE_AVAILABLE: u32 = 0x1027
+const DEVICE_COMPILER: u32 = 0x1028
+const DEVICE_PROFILE: u32 = 0x102E
+const DEVICE_MEMORY: u32 = 0x101F
+const DEVICE_UNIFIED: u32 = 0x1035
+const DEVICE_NAME: u32 = 0x102B
+const DEVICE_VENDOR: u32 = 0x102C
+const DRIVER_VERSION: u32 = 0x102D
+const DEVICE_EXTENSIONS: u32 = 0x1030
+const DEVICE_LITTLE: u32 = 0x1026
+const BUILD_LOG: u32 = 0x1183
+const MEM_READ_WRITE: u64 = 1
+const MEM_READ_ONLY: u64 = 4
+const MEM_COPY: u64 = 32
+const QUEUE_PROFILING: u64 = 2
+const EVENT_STATUS: u32 = 0x11D3
+const PROFILE_START: u32 = 0x1282
+const PROFILE_END: u32 = 0x1283
+/// What a device's single precision must do for its results to be the CPU's: denormals, rounding
+/// to nearest, infinities and NaNs, and division rounded as IEEE 754 says.
+const FP_NEEDED: u64 = 1 | 2 | 4 | 128
+/// And its double precision, which divides as IEEE 754 says wherever there is one.
+const DOUBLE_NEEDED: u64 = 1 | 2 | 4
+
+/// A graphics card, as its driver describes it.
+pub struct Device {
+    platform: usize
+    id: usize
+    pub name: String
+    pub vendor: String
+    pub driver: String
+    pub memory: u64
+    /// Whether it shares the processor's memory, as one built into the processor does.
+    pub unified: bool
+    pub doubles: bool
+    pub exact: bool
+}
+
+struct Calls {
+    platforms: extern "C" fn(u32, *u8, *u8) -> i32
+    devices: extern "C" fn(usize, u64, u32, *u8, *u8) -> i32
+    device_info: extern "C" fn(usize, u32, usize, *u8, *u8) -> i32
+    context: extern "C" fn(*const u8, u32, *const u8, *const u8, *const u8, *u8) -> usize
+    queue: extern "C" fn(usize, usize, u64, *u8) -> usize
+    program: extern "C" fn(usize, u32, *const u8, *const u8, *u8) -> usize
+    build: extern "C" fn(usize, u32, *const u8, *const u8, *const u8, *const u8) -> i32
+    build_info: extern "C" fn(usize, usize, u32, usize, *u8, *u8) -> i32
+    kernel: extern "C" fn(usize, *const u8, *u8) -> usize
+    buffer: extern "C" fn(usize, u64, usize, *const u8, *u8) -> usize
+    arg: extern "C" fn(usize, u32, usize, *const u8) -> i32
+    enqueue: extern "C" fn(usize, usize, u32, *const u8, *const u8, *const u8, u32, *const u8, *u8) -> i32
+    read: extern "C" fn(usize, usize, u32, usize, usize, *u8, u32, *const u8, *u8) -> i32
+    write: extern "C" fn(usize, usize, u32, usize, usize, *const u8, u32, *const u8, *u8) -> i32
+    flush: extern "C" fn(usize) -> i32
+    wait: extern "C" fn(u32, *const u8) -> i32
+    event_info: extern "C" fn(usize, u32, usize, *u8, *u8) -> i32
+    profile: extern "C" fn(usize, u32, usize, *u8, *u8) -> i32
+    release_event: extern "C" fn(usize) -> i32
+}
+
+/// The driver, open.
+pub struct OpenCl {
+    calls: Calls
+}
+
+/// A device with its context and queue, ready to build and run.
+pub struct Card {
+    calls: Calls
+    device: usize
+    context: usize
+    queue: usize
+}
+
+// The system's OpenCL. On Windows it's the one in the system's folder and no other: a file of that
+// name beside the server, or in the folder it's started from, is anyone's.
+fn system_opencl() -> CLibrary? {
+    if os() == "windows" {
+        return system_library("OpenCL.dll")
+    }
+    if os() == "macos" {
+        return none
+    }
+    for name in ["libOpenCL.so.1", "libOpenCL.so"] {
+        if let ok(lib) = unsafe { CLibrary.open(String(name)) } {
+            return some(lib)
+        }
+    }
+    return none
+}
+
+/// Opens the system's OpenCL, or gives none where it has none that will do.
+pub fn open_driver() -> OpenCl? {
+    let lib = system_opencl() else return none
+    for needed in ["clGetPlatformIDs", "clGetDeviceIDs", "clGetDeviceInfo", "clCreateContext", "clCreateCommandQueue", "clCreateProgramWithSource", "clBuildProgram", "clGetProgramBuildInfo", "clCreateKernel", "clCreateBuffer", "clSetKernelArg", "clEnqueueNDRangeKernel", "clEnqueueReadBuffer", "clEnqueueWriteBuffer", "clFlush", "clWaitForEvents", "clGetEventInfo", "clGetEventProfilingInfo", "clReleaseEvent"] {
+        if not lib.has(String(needed)) {
+            return none
+        }
+    }
+    return some(OpenCl { calls: unsafe { bind(lib) } })
+}
+
+unsafe fn bind(lib: CLibrary) -> Calls {
+    unsafe {
+        return Calls {
+            platforms: lib.symbol("clGetPlatformIDs").to_fn<extern "C" fn(u32, *u8, *u8) -> i32>(),
+            devices: lib.symbol("clGetDeviceIDs").to_fn<extern "C" fn(usize, u64, u32, *u8, *u8) -> i32>(),
+            device_info: lib.symbol("clGetDeviceInfo").to_fn<extern "C" fn(usize, u32, usize, *u8, *u8) -> i32>(),
+            context: lib.symbol("clCreateContext").to_fn<extern "C" fn(*const u8, u32, *const u8, *const u8, *const u8, *u8) -> usize>(),
+            queue: lib.symbol("clCreateCommandQueue").to_fn<extern "C" fn(usize, usize, u64, *u8) -> usize>(),
+            program: lib.symbol("clCreateProgramWithSource").to_fn<extern "C" fn(usize, u32, *const u8, *const u8, *u8) -> usize>(),
+            build: lib.symbol("clBuildProgram").to_fn<extern "C" fn(usize, u32, *const u8, *const u8, *const u8, *const u8) -> i32>(),
+            build_info: lib.symbol("clGetProgramBuildInfo").to_fn<extern "C" fn(usize, usize, u32, usize, *u8, *u8) -> i32>(),
+            kernel: lib.symbol("clCreateKernel").to_fn<extern "C" fn(usize, *const u8, *u8) -> usize>(),
+            buffer: lib.symbol("clCreateBuffer").to_fn<extern "C" fn(usize, u64, usize, *const u8, *u8) -> usize>(),
+            arg: lib.symbol("clSetKernelArg").to_fn<extern "C" fn(usize, u32, usize, *const u8) -> i32>(),
+            enqueue: lib.symbol("clEnqueueNDRangeKernel").to_fn<extern "C" fn(usize, usize, u32, *const u8, *const u8, *const u8, u32, *const u8, *u8) -> i32>(),
+            read: lib.symbol("clEnqueueReadBuffer").to_fn<extern "C" fn(usize, usize, u32, usize, usize, *u8, u32, *const u8, *u8) -> i32>(),
+            write: lib.symbol("clEnqueueWriteBuffer").to_fn<extern "C" fn(usize, usize, u32, usize, usize, *const u8, u32, *const u8, *u8) -> i32>(),
+            flush: lib.symbol("clFlush").to_fn<extern "C" fn(usize) -> i32>(),
+            wait: lib.symbol("clWaitForEvents").to_fn<extern "C" fn(u32, *const u8) -> i32>(),
+            event_info: lib.symbol("clGetEventInfo").to_fn<extern "C" fn(usize, u32, usize, *u8, *u8) -> i32>(),
+            profile: lib.symbol("clGetEventProfilingInfo").to_fn<extern "C" fn(usize, u32, usize, *u8, *u8) -> i32>(),
+            release_event: lib.symbol("clReleaseEvent").to_fn<extern "C" fn(usize) -> i32>(),
+        }
+    }
+}
+
+unsafe fn none_ptr() -> *u8 {
+    unsafe { return 0usize.to_ptr<u8>() }
+}
+
+fn u32_at(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+fn u64_at(b: List<u8>, at: usize) -> u64 {
+    return u64(u32_at(b, at)) | (u64(u32_at(b, at + 4)) << 32)
+}
+
+fn put_u64(out: mut List<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(u8.wrap(v >> (i * 8)))
+    }
+}
+
+fn check(code: i32, what: str) ! String {
+    if code != 0 {
+        fail "{what} failed with OpenCL error {code}"
+    }
+}
+
+impl OpenCl {
+    fn info(self, device: usize, key: u32) -> List<u8> {
+        var size: List<u8> = [0u8; 8]
+        unsafe {
+            if (self.calls.device_info)(device, key, 0, none_ptr(), size.as_mut_ptr()) != 0 {
+                return []
+            }
+            let n = usize.wrap(u64_at(size, 0))
+            var out: List<u8> = [0u8; n]
+            if n == 0 or (self.calls.device_info)(device, key, n, out.as_mut_ptr(), none_ptr()) != 0 {
+                return []
+            }
+            return out
+        }
+    }
+
+    fn text(self, device: usize, key: u32) -> String {
+        var b = self.info(device, key)
+        while not b.is_empty() and (b[b.len() - 1] == 0u8 or b[b.len() - 1] == 32u8) {
+            _ = b.pop()
+        }
+        return String.from_utf8(b) ?? String()
+    }
+
+    fn number(self, device: usize, key: u32) -> u64 {
+        let b = self.info(device, key)
+        return if b.len() >= 8 { u64_at(b, 0) } else if b.len() >= 4 { u64(u32_at(b, 0)) } else { 0u64 }
+    }
+
+    // Whether the driver says the device calculates as a processor does, and can be used at all:
+    // the embedded profile rounds otherwise.
+    fn says_exact(self, device: usize) -> bool {
+        return (self.number(device, DEVICE_SINGLE_FP) & FP_NEEDED) == FP_NEEDED and self.number(device, DEVICE_LITTLE) != 0 and self.number(device, DEVICE_AVAILABLE) != 0 and self.number(device, DEVICE_COMPILER) != 0 and self.text(device, DEVICE_PROFILE) == "FULL_PROFILE"
+    }
+
+    /// The graphics cards there are, those of their own memory first and then those with the most.
+    pub fn devices(self) -> List<Device> {
+        var out = List<Device>()
+        var ids: List<u8> = [0u8; 128]
+        var count: List<u8> = [0u8; 4]
+        if unsafe { (self.calls.platforms)(16u32, ids.as_mut_ptr(), count.as_mut_ptr()) } != 0 {
+            return out
+        }
+        for i in 0..usize(u32_at(count, 0)).min(16) {
+            let platform = usize.wrap(u64_at(ids, i * 8))
+            var found: List<u8> = [0u8; 128]
+            var n: List<u8> = [0u8; 4]
+            if unsafe { (self.calls.devices)(platform, DEVICE_TYPE_GPU, 16u32, found.as_mut_ptr(), n.as_mut_ptr()) } != 0 {
+                continue
+            }
+            for j in 0..usize(u32_at(n, 0)).min(16) {
+                let id = usize.wrap(u64_at(found, j * 8))
+                out.push(Device {
+                    platform: platform,
+                    id: id,
+                    name: self.text(id, DEVICE_NAME),
+                    vendor: self.text(id, DEVICE_VENDOR),
+                    driver: self.text(id, DRIVER_VERSION),
+                    memory: self.number(id, DEVICE_MEMORY),
+                    unified: self.number(id, DEVICE_UNIFIED) != 0,
+                    doubles: self.text(id, DEVICE_EXTENSIONS).contains("cl_khr_fp64") and (self.number(id, DEVICE_DOUBLE_FP) & DOUBLE_NEEDED) == DOUBLE_NEEDED,
+                    exact: self.says_exact(id),
+                })
+            }
+        }
+        // Insertion, so equals stay in the driver's order.
+        for i in 1..out.len().max(1) {
+            var k = i
+            while k > 0 and before(out[k], out[k - 1]) {
+                out.swap(k, k - 1)
+                k -= 1
+            }
+        }
+        return out
+    }
+
+    /// `device`, ready to use.
+    pub fn start(self, device: Device) -> Card ! String {
+        var code: List<u8> = [0u8; 4]
+        var id = List<u8>()
+        put_u64(mut id, u64(device.id))
+        let context = unsafe { (self.calls.context)(none_ptr(), 1u32, id.as_ptr(), none_ptr(), none_ptr(), code.as_mut_ptr()) }
+        try check(i32.wrap(u32_at(code, 0)), "clCreateContext")
+        let queue = unsafe { (self.calls.queue)(context, device.id, QUEUE_PROFILING, code.as_mut_ptr()) }
+        try check(i32.wrap(u32_at(code, 0)), "clCreateCommandQueue")
+        return Card { calls: self.calls, device: device.id, context: context, queue: queue }
+    }
+}
+
+fn before(a: Device, b: Device) -> bool {
+    if a.unified != b.unified {
+        return b.unified
+    }
+    return a.memory > b.memory
+}
+
+impl Card {
+    /// Builds `source`, or says what the driver's compiler made of it.
+    pub fn build(self, source: String, options: String) -> usize ! String {
+        var code: List<u8> = [0u8; 4]
+        var text = source.to_bytes()
+        text.push(0u8)
+        var at = List<u8>()
+        put_u64(mut at, u64(unsafe { text.as_ptr().addr() }))
+        let program = unsafe { (self.calls.program)(self.context, 1u32, at.as_ptr(), none_ptr(), code.as_mut_ptr()) }
+        try check(i32.wrap(u32_at(code, 0)), "clCreateProgramWithSource")
+        var opts = options.to_bytes()
+        opts.push(0u8)
+        var id = List<u8>()
+        put_u64(mut id, u64(self.device))
+        let built = unsafe { (self.calls.build)(program, 1u32, id.as_ptr(), opts.as_ptr(), none_ptr(), none_ptr()) }
+        if built != 0 {
+            var log: List<u8> = [0u8; 65536]
+            var size: List<u8> = [0u8; 8]
+            _ = unsafe { (self.calls.build_info)(program, self.device, BUILD_LOG, log.len(), log.as_mut_ptr(), size.as_mut_ptr()) }
+            log.truncate(usize.wrap(u64_at(size, 0)).min(600))
+            while not log.is_empty() and log[log.len() - 1] == 0u8 {
+                _ = log.pop()
+            }
+            fail "the driver couldn't build the terrain program (OpenCL error {built}): {String.from_utf8(log) ?? String()}"
+        }
+        return program
+    }
+
+    pub fn kernel(self, program: usize, name: String) -> usize ! String {
+        var code: List<u8> = [0u8; 4]
+        var text = name.to_bytes()
+        text.push(0u8)
+        let k = unsafe { (self.calls.kernel)(program, text.as_ptr(), code.as_mut_ptr()) }
+        try check(i32.wrap(u32_at(code, 0)), "clCreateKernel")
+        return k
+    }
+
+    /// A buffer of `size` bytes, or of `data`'s where it isn't empty, which is only read.
+    pub fn buffer(self, size: usize, data: List<u8>) -> usize ! String {
+        var code: List<u8> = [0u8; 4]
+        let b = unsafe {
+            if data.is_empty() {
+                (self.calls.buffer)(self.context, MEM_READ_WRITE, size.max(4), none_ptr(), code.as_mut_ptr())
+            } else {
+                (self.calls.buffer)(self.context, MEM_READ_ONLY | MEM_COPY, data.len(), data.as_ptr(), code.as_mut_ptr())
+            }
+        }
+        try check(i32.wrap(u32_at(code, 0)), "clCreateBuffer")
+        return b
+    }
+
+    pub fn set_arg(self, kernel: usize, at: usize, buffer: usize) ! String {
+        var v = List<u8>()
+        put_u64(mut v, u64(buffer))
+        try check(unsafe { (self.calls.arg)(kernel, u32.wrap(at), 8, v.as_ptr()) }, "clSetKernelArg")
+    }
+
+    /// Queues `kernel` over `items` by `chunks`. The event is the caller's to release.
+    pub fn run(self, kernel: usize, items: usize, first: usize, chunks: usize) -> usize ! String {
+        var global = List<u8>()
+        put_u64(mut global, u64(items))
+        put_u64(mut global, u64(chunks))
+        var offset = List<u8>()
+        put_u64(mut offset, 0u64)
+        put_u64(mut offset, u64(first))
+        var event: List<u8> = [0u8; 8]
+        try check(unsafe { (self.calls.enqueue)(self.queue, kernel, 2u32, offset.as_ptr(), global.as_ptr(), none_ptr(), 0u32, none_ptr(), event.as_mut_ptr()) }, "clEnqueueNDRangeKernel")
+        return usize.wrap(u64_at(event, 0))
+    }
+
+    /// Writes `data` to `buffer`, done with `data` as it returns.
+    pub fn write(self, buffer: usize, data: List<u8>, len: usize) ! String {
+        try check(unsafe { (self.calls.write)(self.queue, buffer, 1u32, 0, len, data.as_ptr(), 0u32, none_ptr(), none_ptr()) }, "clEnqueueWriteBuffer")
+    }
+
+    /// Queues reading `len` bytes of `buffer` to `out`, which has to stay where it is until the
+    /// event it gives is done.
+    pub unsafe fn read(self, buffer: usize, out: *u8, len: usize) -> usize ! String {
+        var event: List<u8> = [0u8; 8]
+        try check(unsafe { (self.calls.read)(self.queue, buffer, 0u32, 0, len, out, 0u32, none_ptr(), event.as_mut_ptr()) }, "clEnqueueReadBuffer")
+        return usize.wrap(u64_at(event, 0))
+    }
+
+    /// Sends what's queued to the card, without waiting for it.
+    pub fn flush(self) ! String {
+        try check(unsafe { (self.calls.flush)(self.queue) }, "clFlush")
+    }
+
+    /// Whether `event` is done. Fails where the card gave up on it, as after a driver reset.
+    pub fn done(self, event: usize) -> bool ! String {
+        var status: List<u8> = [0u8; 4]
+        try check(unsafe { (self.calls.event_info)(event, EVENT_STATUS, 4, status.as_mut_ptr(), none_ptr()) }, "clGetEventInfo")
+        let s = i32.wrap(u32_at(status, 0))
+        if s < 0 {
+            fail "the graphics card gave up on its work with OpenCL error {s}"
+        }
+        return s == 0
+    }
+
+    /// Waits for `event`, which `done` said is: what it wrote is only sure to be there for whoever
+    /// has waited for it.
+    pub fn settle(self, event: usize) ! String {
+        var of = List<u8>()
+        put_u64(mut of, u64(event))
+        try check(unsafe { (self.calls.wait)(1u32, of.as_ptr()) }, "clWaitForEvents")
+    }
+
+    /// How long the card spent from the first of `events` starting to the last ending, in nanoseconds.
+    pub fn took(self, first: usize, last: usize) -> u64 {
+        var a: List<u8> = [0u8; 8]
+        var b: List<u8> = [0u8; 8]
+        unsafe {
+            if (self.calls.profile)(first, PROFILE_START, 8, a.as_mut_ptr(), none_ptr()) != 0 or (self.calls.profile)(last, PROFILE_END, 8, b.as_mut_ptr(), none_ptr()) != 0 {
+                return 0u64
+            }
+        }
+        let from = u64_at(a, 0)
+        let to = u64_at(b, 0)
+        return if to > from { to - from } else { 0u64 }
+    }
+
+    pub fn release(self, event: usize) {
+        _ = unsafe { (self.calls.release_event)(event) }
+    }
+}

@@ -3,7 +3,7 @@
 /// 1..4-bit linear, 5..8-bit hashmap, >8-bit global), and 1 × 1 × 1 per-block `Chunk.fill_biomes`.
 module test.biome_palette
 
-import std.palette.{Error, Packed, PalettedContainer, Strategy}
+import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer, biome_index}
 import world.chunk.{BlockStates, Chunk, Section}
 
@@ -199,6 +199,200 @@ fn test_from_values_and_helpers() {
     }
 }
 
+fn test_unpack_entries() {
+    // A single biome ignores extra data and stays inline until the first edit.
+    var single = BiomeContainer.unpack(67, Packed { palette: [66], data: some([-1i64]) })!
+    check_eq_i32(single.bits(), 0, "unpack a single biome")
+    check(single.pack_preserving().data == none, "omit unused data on save")
+    check_eq_u32(single.get_and_set_at(BIOME_ENTRIES - 1, 11), 66, "edit a single biome")
+    check(single.pack_preserving().palette == [66u32, 11u32], "grow a single biome palette")
+
+    // Keep the second copy of 7 at index 2, but use its first index for new writes.
+    var data = BitStorage.new(2, BIOME_ENTRIES)
+    data.set(0, 2)
+    data.set(1, 1)
+    var repeated = BiomeContainer.unpack(67, Packed { palette: [7, 10, 7], data: some(data.longs()) })!
+    check_eq_u32(repeated.get_and_set_at(1, 7), 10, "read the original index")
+    repeated.set_at(2, 22)
+    data.set(1, 0)
+    data.set(2, 3)
+    let expected = Packed { palette: [7, 10, 7, 22], data: some(data.longs()) }
+    check(repeated.pack_preserving() == expected, "preserve repeated entries and their indices")
+
+    // An edit can grow the last linear palette into a hashed one.
+    var entries = List<u32>()
+    var indices = BitStorage.new(4, BIOME_ENTRIES)
+    for i in 0u32..16 {
+        entries.push(31 - i)
+        indices.set(usize(i), i)
+    }
+    var full = BiomeContainer.unpack(67, Packed { palette: entries.copy(), data: some(indices.longs()) })!
+    full.set_at(16, 4)
+    entries.push(4)
+    check_eq_i32(full.bits(), 5, "add the seventeenth biome")
+    var loaded = BiomeContainer.unpack(67, full.pack_preserving())!
+    loaded.set_at(17, 4)
+    check(loaded.pack_preserving().palette == entries, "find an existing entry after a hashed palette loads")
+    check_eq_u32(loaded.get_at(17), 4, "reuse the seventeenth biome")
+}
+
+fn test_packed_limits() {
+    // Just over half full, so the first invalid index differs from the last
+    // valid one in the low bit. Nine bits switches disk reads to global IDs.
+    for bits in 2..10 {
+        let count = (1u32 << (bits - 1)) + 1
+        var palette = List<u32>()
+        for n in 0u32..count {
+            palette.push(count - 1 - n)
+        }
+        let per = usize.wrap(64 / bits)
+        var data = BitStorage.new(bits, BIOME_ENTRIES)
+        data.fill(count - 1)
+        var longs = data.longs()
+        let used = BIOME_ENTRIES % per
+        if used != 0 {
+            let last = longs.len() - 1
+            longs[last] |= -1i64 << (i32.wrap(used) * bits)
+        }
+        let valid = BiomeContainer.unpack(513, Packed { palette: palette.copy(), data: some(longs) })!
+        check_eq_u32(valid.get_at(BIOME_ENTRIES - 1), 0, "ignore unused slots in the last word")
+        data.set(BIOME_ENTRIES - 1, count)
+        for bad in [0usize, per - 1, per, BIOME_ENTRIES - 1] {
+            data.set(bad, count)
+            match BiomeContainer.unpack(513, Packed { palette: palette.copy(), data: some(data.longs()) }) {
+                err(Error.Index { at, index }) => check(at == bad and index == count, "report first bad index"),
+                _ => panic("accepted an out-of-range index at {bad} in a {bits}-bit palette"),
+            }
+            data.set(bad, count - 1)
+        }
+    }
+
+    // A wire palette can use more bits than it needs. Its limit can lie in
+    // the lower half of a slot, even though disk palettes always fit tightly.
+    var wire: List<u8> = [4, 3, 1, 2, 3]
+    for _ in 0..2048 { wire.push(0x22u8) }
+    for v in [3u8, 8u8, 15u8] {
+        wire[12] = u8.wrap(u32(v) << 4) | 2u8
+        var pos = 0usize
+        match BiomeContainer.read(67, wire, mut pos) {
+            err(e) => check(e == "biome palette index {v} out of range at 1", "wire index and position"),
+            _ => panic("accepted an out-of-range wire index"),
+        }
+        check_eq_usize(pos, wire.len(), "invalid wire consumes the container")
+    }
+    // A one-bit palette with one entry has its limit exactly at the high bit.
+    var narrow: List<u8> = [1, 1, 3]
+    for _ in 0..512 { narrow.push(0u8) }
+    narrow[narrow.len() - 8] = 0x80u8
+    var at = 0usize
+    match BiomeContainer.read(67, narrow, mut at) {
+        err(e) => check(e == "biome palette index 1 out of range at 4095", "last bit in a one-entry palette"),
+        _ => panic("accepted a missing palette entry"),
+    }
+    // In global mode the registry size bounds the ID, even for 32-bit slots.
+    var global_wire: List<u8> = [32]
+    for _ in 0..2048 {
+        for b in [255u8, 255u8, 255u8, 254u8, 0u8, 0u8, 0u8, 0u8] {
+            global_wire.push(b)
+        }
+    }
+    var pos = 0usize
+    let wide = BiomeContainer.read(u32.MAX, global_wire, mut pos)!
+    check_eq_u32(wide.get_at(1), u32.MAX - 1, "largest valid global ID")
+    global_wire[4] = 255u8
+    pos = 0
+    match BiomeContainer.read(u32.MAX, global_wire, mut pos) {
+        err(e) => check(e == "global biome id 4294967295 out of range at 1", "global wire index and position"),
+        _ => panic("accepted an out-of-range global ID"),
+    }
+}
+
+fn check_biome_reads(c: BiomeContainer) {
+    // Both readers use the same XYZ order.
+    for i in 0usize..BIOME_ENTRIES {
+        let x = i32.wrap(i & 15usize)
+        let y = i32.wrap(i >> 8)
+        let z = i32.wrap((i >> 4) & 15usize)
+        assert(c.get_at(i) == c.get(x, y, z))
+    }
+}
+
+fn test_mixed_biome_edits() {
+    var c = BiomeContainer.new(255, 256)
+    c.set_at(63, 201)
+    c.set_at(4095, 201)
+    check_biome_reads(c)
+    let pair = c.copy()
+    c.set_at(63, 255)
+    c.set_at(4095, 255)
+    // The second entry is unused. Resizing can change the order without
+    // changing the number of entries.
+    assert(c.get_and_set_at(64, 0) == 255)
+    assert(c.get_at(64) == 0 and pair.get_at(64) == 255 and pair.get_at(4095) == 201)
+    check_biome_reads(c)
+    check_biome_reads(pair)
+    c.fill_region(0, 1, 2, 2, 3, 4, 128)
+    c.set_at(31, 254)
+    assert(c.get_at(31) == 254 and c.get_at(biome_index(0, 1, 2)) == 128)
+    check_biome_reads(c)
+    verify_roundtrips(c, 256, 2, 2, 4, "mixed high IDs")
+    assert(c.get_and_set_at(31, 13) == 254)
+    assert(c.get_at(31) == 13)
+    check_biome_reads(c)
+    c.fill(201)
+    assert(c.get_at(31) == 201)
+    check_biome_reads(c)
+    var high = BiomeContainer.new(256, 257)
+    high.set_at(32, 0)
+    high.set_at(4095, 255)
+    assert(high.get_at(0) == 256 and high.get_at(32) == 0)
+    check_biome_reads(high)
+
+    // An over-wide wire palette can have fewer entries than its width allows.
+    var bytes: List<u8> = [2, 2, 240, 1, 181, 1]
+    for _ in 0usize..128 {
+        for _ in 0usize..8 { bytes.push(85) }
+    }
+    var pos = 0usize
+    let ok(wire) = BiomeContainer.read(256, bytes, mut pos) else panic("two-bit biome palette rejected")
+    assert(wire.get_at(0) == 181 and wire.get_at(4095) == 181)
+    check_biome_reads(wire)
+
+    // Compare all four byte lanes with the original values. Edits can
+    // replace the palette in place or promote to a wider one.
+    for top in [255u32, 256u32] {
+        let distinct = [top, 0u32, 202u32, 73u32]
+        for count in 2usize..=4usize {
+            var values = List<u32>()
+            for i in 0usize..BIOME_ENTRIES { values.push(distinct[i % count]) }
+            var sample = BiomeContainer.from_values(top, 257, values)
+            let kept = sample.copy()
+            if count == 3usize {
+                // Insert a fourth value through each writer without growing
+                // the width or clearing the cache through some other edit.
+                var one = sample.copy()
+                var area = sample.copy()
+                one.set_at(64, 13)
+                area.fill_region(1, 2, 3, 2, 3, 4, 14)
+                assert(one.get_at(64) == 13 and area.get_at(64) == values[64])
+                assert(area.get_at(biome_index(1, 2, 3)) == 14 and area.get(2, 3, 4) == 14)
+                var encoded = List<u8>()
+                area.write_exact(mut encoded)
+                var at = 0usize
+                let ok(decoded) = BiomeContainer.read_exact(257, encoded, mut at) else panic("edited biomes")
+                assert(at == encoded.len())
+                for j in 0usize..BIOME_ENTRIES { assert(decoded.get_at(j) == area.get_at(j)) }
+            }
+            for j in 0usize..BIOME_ENTRIES { assert(sample.get_at(j) == values[j]) }
+            assert(sample.get_and_set_at(4095, 200) == values[4095])
+            sample.set_at(0, 13)
+            sample.fill_region(2, 2, 2, 3, 3, 3, 5)
+            assert(sample.get_at(0) == 13 and sample.get_at(4095) == 200 and sample.get(2, 2, 2) == 5)
+            assert(kept.get_at(0) == top and kept.get_at(4095) == values[4095])
+        }
+    }
+}
+
 fn test_chunk_per_block_fillbiome_and_noise_biomes() {
     let table = BlockStates.new([1], [1], 67)
     var chunk = Chunk.new(table, -64, 4, 0)
@@ -240,6 +434,189 @@ fn test_append_biome_to_loaded_chunk() {
     check_eq_u32(chunk.section_biomes(1).registry_size(), 256, "untouched section stays at the old size")
 }
 
+// What packing has to give for `values`, worked out one by one: each biome's place is when it first comes up.
+fn packed_by_hand(values: List<u32>) -> Packed {
+    var palette = List<u32>()
+    var ids = List<u32>()
+    for v in values {
+        let at = palette.position(|p| p == v) ?? palette.len()
+        if at == palette.len() { palette.push(v) }
+        ids.push(u32.wrap(at))
+    }
+    if palette.len() == 1 { return Packed { palette: palette, data: none } }
+    var bits = 1
+    while (1usize << bits) < palette.len() { bits += 1 }
+    return Packed { palette: palette, data: some(longs_of(bits, ids)) }
+}
+
+fn longs_of(bits: i32, ids: List<u32>) -> List<i64> {
+    let per = usize.wrap(64 / bits)
+    var out: List<i64> = [0i64; expected_longs(bits)]
+    for i in 0usize..ids.len() { out[i / per] |= i64(ids[i]) << (i32.wrap(i % per) * bits) }
+    return out
+}
+
+fn values_of(c: BiomeContainer) -> List<u32> {
+    var out = List<u32>()
+    for i in 0usize..BIOME_ENTRIES { out.push(c.get_at(i)) }
+    return out
+}
+
+// A section read from the disk packs to what its biomes come to, however its palette was written: as this
+// server packs one, or in another order, with entries twice, with some that no block has, or with bits set
+// that no index uses.
+fn test_read_sections_pack_the_same() {
+    var seed: u32 = 77
+    for round in 0u32..240 {
+        let kinds = 1u32 + round % 20
+        let stretch = [1usize, 7, 16, 64, 700, 4096][usize(round / 20) % 6]
+        var ids = List<u32>()
+        var v: u32 = 0
+        for i in 0usize..BIOME_ENTRIES {
+            if i % stretch == 0 {
+                seed = seed * 1664525 + 1013904223
+                v = (seed >> 16) % kinds
+            }
+            ids.push(v)
+        }
+        // As written elsewhere: `v * 3 % 67` in no order of use, and with `round` even two entries alike.
+        var palette = List<u32>()
+        for k in 0u32..kinds { palette.push(if round % 2 == 0 and k == kinds - 1 { 0u32 } else { k * 3 % 67 }) }
+        var bits = 1
+        while (1usize << bits) < palette.len() { bits += 1 }
+        var longs = longs_of(bits, ids)
+        if round % 3 == 0 and 64 % bits != 0 { longs[0] |= i64.MIN }
+        let read = match BiomeContainer.unpack(67, Packed { palette: palette, data: if kinds == 1 { none } else { some(longs) } }) {
+            ok(c) => c,
+            err(e) => panic("round {round} didn't unpack: {e}"),
+        }
+        let once = read.pack()
+        check(once == packed_by_hand(values_of(read)), "round {round}: read from elsewhere, packs to something else")
+        var again = match BiomeContainer.unpack(67, once.copy()) {
+            ok(c) => c,
+            err(e) => panic("round {round} didn't unpack again: {e}"),
+        }
+        check(again.pack() == once, "round {round}: read as packed, packs to something else")
+        // And once a biome of it changed.
+        again.set(3, i32.wrap(round % 16), 5, 61)
+        check(again.pack() == packed_by_hand(values_of(again)), "round {round}: changed, packs to something else")
+        again.set(0, 0, 0, 62)
+        check(again.pack() == packed_by_hand(values_of(again)), "round {round}: its first biome changed, packs to something else")
+    }
+}
+
+fn test_write_remapped() {
+    var identity: List<u32> = []
+    for i in 0u32..300u32 { identity.push(i) }
+    var remap = identity.copy()
+    remap[0] = 5
+    remap[1] = 5
+    remap[2] = 17
+    remap[7] = 200
+    remap[259] = 12
+
+    // 0-bit single-value: empty, identity, remapped (multi-byte VarInt), and out-of-bounds fallback.
+    let c0 = BiomeContainer.new(7, 67)
+    var w0_plain = List<u8>()
+    var w0_empty = List<u8>()
+    var w0_ident = List<u8>()
+    var w0_map = List<u8>()
+    var w0_oob = List<u8>()
+    c0.write(mut w0_plain)
+    c0.write_remapped(mut w0_empty, [])
+    c0.write_remapped(mut w0_ident, identity)
+    c0.write_remapped(mut w0_map, remap)
+    c0.write_remapped(mut w0_oob, [42u32])
+    check(w0_empty == w0_plain, "0-bit empty remap matches write")
+    check(w0_ident == w0_plain, "0-bit identity remap matches write")
+    check(w0_oob == w0_plain, "0-bit out-of-bounds id falls back to original")
+    var pos = 0usize
+    let d0 = BiomeContainer.read(300, w0_map, mut pos)!
+    check_eq_usize(pos, w0_map.len(), "0-bit remapped consumed all bytes")
+    check_eq_u32(d0.get_at(0), 200, "0-bit single value remapped to 200")
+    check_eq_u32(c0.get_at(0), 7, "0-bit source container untouched")
+
+    // 2-bit linear indirect palette: collapsing 0 and 1 onto 5 preserves packed longs verbatim.
+    var c2 = BiomeContainer.new(0, 67)
+    for k in 1u32..4 { c2.set_at(usize(k), k) }
+    var w2_plain = List<u8>()
+    var w2_empty = List<u8>()
+    var w2_ident = List<u8>()
+    var w2_map = List<u8>()
+    c2.write(mut w2_plain)
+    c2.write_remapped(mut w2_empty, [])
+    c2.write_remapped(mut w2_ident, identity)
+    c2.write_remapped(mut w2_map, remap)
+    check(w2_empty == w2_plain, "2-bit empty remap matches write")
+    check(w2_ident == w2_plain, "2-bit identity remap matches write")
+    pos = 0
+    let d2 = BiomeContainer.read(300, w2_map, mut pos)!
+    check_eq_usize(pos, w2_map.len(), "2-bit remapped consumed all bytes")
+    check_eq_i32(d2.bits(), 2, "2-bit indirect keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d2.get_at(i), remap[usize(c2.get_at(i))], "2-bit remapped entry")
+    }
+    // Tail longs start right after [bits, pal_len, pal_entries...]; packed longs are copied verbatim.
+    check(w2_plain[6..] == w2_map[6..], "2-bit indirect packed longs copied verbatim")
+
+    // 5-bit hashmap indirect palette.
+    var c5 = BiomeContainer.new(0, 67)
+    for k in 1u32..17 { c5.set_at(usize(k), k) }
+    var w5_map = List<u8>()
+    c5.write_remapped(mut w5_map, remap)
+    pos = 0
+    let d5 = BiomeContainer.read(300, w5_map, mut pos)!
+    check_eq_usize(pos, w5_map.len(), "5-bit remapped consumed all bytes")
+    check_eq_i32(d5.bits(), 5, "5-bit indirect keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d5.get_at(i), remap[usize(c5.get_at(i))], "5-bit remapped entry")
+    }
+
+    // 9-bit global/direct palette: every one of 4,096 entries is remapped.
+    var c9 = BiomeContainer.new(0, 300)
+    for k in 1u32..260 { c9.set_at(usize(k), k) }
+    var w9_plain = List<u8>()
+    var w9_ident = List<u8>()
+    var w9_map = List<u8>()
+    c9.write(mut w9_plain)
+    c9.write_remapped(mut w9_ident, identity)
+    c9.write_remapped(mut w9_map, remap)
+    check(w9_ident == w9_plain, "9-bit global identity matches write")
+    pos = 0
+    let d9 = BiomeContainer.read(300, w9_map, mut pos)!
+    check_eq_usize(pos, w9_map.len(), "9-bit remapped consumed all bytes")
+    check_eq_i32(d9.bits(), 9, "9-bit global keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d9.get_at(i), remap[usize(c9.get_at(i))], "9-bit global remapped entry")
+    }
+
+    // Section.send and Chunk.biome_bytes remap on wire without mutating Section.write or chunk data.
+    let table = BlockStates.new([1], [1], 300)
+    let chunk = Chunk.new(table, 0, 2, 7)
+    let orig_biomes = chunk.biome_bytes()
+    let mapped_biomes = chunk.biome_bytes(remap)
+    check(mapped_biomes != orig_biomes, "Chunk.biome_bytes remaps")
+    var bp = 0usize
+    let sb0 = BiomeContainer.read(300, mapped_biomes, mut bp)!
+    let sb1 = BiomeContainer.read(300, mapped_biomes, mut bp)!
+    check_eq_usize(bp, mapped_biomes.len(), "Chunk.biome_bytes consumed")
+    check(sb0.get_at(0) == 200 and sb1.get_at(0) == 200, "both sections remapped")
+    check_eq_u32(chunk.biome_at(0, 0, 0), 7, "chunk biome_at untouched")
+    check(chunk.biome_bytes() == orig_biomes, "unremapped Chunk.biome_bytes untouched")
+    var sec_plain = List<u8>()
+    var sec_wire_plain = List<u8>()
+    var sec_wire_mapped = List<u8>()
+    let sec = Section.new(table, 7)
+    sec.write(mut sec_plain)
+    sec.send(mut sec_wire_plain)
+    sec.send(mut sec_wire_mapped, remap)
+    check(sec_wire_plain == sec_plain, "Section.send without remap matches Section.write")
+    check(sec_wire_mapped != sec_wire_plain, "Section.send with remap changes wire biome")
+    var sec_after = List<u8>()
+    sec.write(mut sec_after)
+    check(sec_after == sec_plain, "Section.write untouched after remapped send")
+}
+
 pub fn main() {
     // A 5-bit palette has 32 entries at most. The 65th used to probe a full hash table forever.
     var malformed: List<u8> = [5, 65]
@@ -250,8 +627,13 @@ pub fn main() {
     }
     check(pos == 2, "oversized biome palette read past its count")
     test_all_tiers()
+    test_mixed_biome_edits()
     test_from_values_and_helpers()
+    test_unpack_entries()
+    test_packed_limits()
     test_chunk_per_block_fillbiome_and_noise_biomes()
     test_append_biome_to_loaded_chunk()
+    test_read_sections_pack_the_same()
+    test_write_remapped()
     println("ok")
 }

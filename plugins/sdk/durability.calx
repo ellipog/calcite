@@ -1,0 +1,217 @@
+/// Durability changes before the server applies them. Use ItemWear for a player
+/// or a mob and Mend for repairs paid for with experience.
+module durability
+
+import calcite.{AbiError, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE, EVENT_PLAYER_ACTION, Entity, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, World}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item}
+import kit.{Event, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+fn number(e: Event, name: str) -> i32 ! AbiError {
+    let value = e.get<i32>(name) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return value
+}
+
+fn word(e: Event, name: str) -> String ! AbiError {
+    let Tag.String(value) = e.fields.find(name) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return value.copy()
+}
+
+fn who(e: Event) -> Entity ! AbiError {
+    let entity = e.get<u64>("entity") else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return Entity { raw: entity }
+}
+
+fn player_of(e: Event) -> Player ! AbiError {
+    let player = e.player("player") else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return player
+}
+
+fn world_of(e: Event) -> World ! AbiError {
+    let raw = e.get<u64>("world") else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return World { raw: raw }
+}
+
+fn item_in(e: Event, name: str) -> List<u8> ! AbiError {
+    let tag = e.fields.find(name) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return try item_bytes(tag)
+}
+
+/// The durability an item is about to lose.
+pub struct ItemWear {
+    /// Whose item it is.
+    pub entity: Entity
+    /// The player, if it's a player's.
+    pub player: Player? = none
+    pub world: World
+    /// Where it's held or worn, such as `mainhand` or `chest`.
+    pub slot: String
+    /// Where in the player's inventory it is, as `inventory_get` counts. None for
+    /// the cursor, a mob's gear or anything else outside the player's inventory.
+    pub inventory_slot: i32? = none
+    /// The item before it, in the event.
+    pub stack: List<u8>
+    /// What it would lose without its enchantments.
+    pub base: i32
+    /// The durability it has left, of `max`.
+    pub left: i32
+    pub max: i32
+    /// Some actions, such as throwing a trident, always leave one point.
+    pub can_break: bool
+    loses: i32
+}
+
+impl ItemWear {
+    /// The change in `item_damage` or `mob_item_damage`.
+    pub fn read(e: Event) -> ItemWear ! AbiError {
+        if e.id != EVENT_ITEM_DAMAGE and e.id != EVENT_MOB_ITEM_DAMAGE { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let index = e.get<i32>("slot") ?? -1
+        return ItemWear {
+            entity: try who(e), player: e.player("player"), world: try world_of(e), slot: try word(e, "equipment"), inventory_slot: if index < 0 { none } else { some(index) },
+            can_break: e.get<bool>("can_break") ?? true, stack: try item_in(e, "item"), base: try number(e, "asked"), left: try number(e, "left"), max: try number(e, "max"), loses: try number(e, "amount"),
+        }
+    }
+
+    /// The item before it.
+    pub fn item(self, ctx: RegionCtx) -> ItemEdit ! AbiError { return try edit_item(ctx, self.stack) }
+
+    /// What it's about to lose.
+    pub fn amount(self) -> i32 { return self.loses }
+
+    /// Whether that's all it has left.
+    pub fn breaks(self) -> bool { return self.can_break and self.loses >= self.left }
+
+    /// Has it lose `amount`, 0 for nothing.
+    pub fn set_amount(mut self, ctx: RegionCtx, amount: i32) ! AbiError {
+        try ctx.event_set_field("amount", to_bytes(Tag.Int(amount)))
+        self.loses = amount
+    }
+
+    /// Leaves the item as it is.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}
+
+/// The current proposal for one step of Mending. Another handler may still
+/// change it. A cancelled repair or an unusable target spends nothing.
+pub struct MendPlan {
+    /// Inventory index, or -1 for a body or saddle slot.
+    pub target: i32
+    /// Durability after applying the damage cap.
+    pub amount: i32
+    pub spent: i32
+    /// Available to another repair or the experience gain event.
+    pub left: i32
+    pub cancelled: bool
+}
+
+/// The result of one committed repair, observed later in `player_action`.
+pub struct MendSettlement {
+    /// The inventory index at the repair, or -1 outside the inventory.
+    pub target: i32
+    pub amount: i32
+    pub spent: i32
+    /// Before any subsequent repair or adjustment to experience gain.
+    pub left: i32
+    /// `orb` or `mining`. The orb itself may already be gone.
+    pub source: String
+}
+
+impl MendSettlement {
+    /// None for other actions and for older hosts without repair accounting.
+    pub fn read(e: Event) -> MendSettlement? ! AbiError {
+        if e.id != EVENT_PLAYER_ACTION { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        if (try word(e, "action")) != "mending" { return none }
+        if not e.fields.contains("xp_spent") and not e.fields.contains("xp_left") and not e.fields.contains("mend_slot") and not e.fields.contains("xp_source") { return none }
+        return some(MendSettlement {
+            target: try number(e, "mend_slot"), amount: try number(e, "amount"),
+            spent: try number(e, "xp_spent"), left: try number(e, "xp_left"), source: try word(e, "xp_source"),
+        })
+    }
+}
+
+/// Experience about to repair an item, for `item_mend`.
+pub struct Mend {
+    pub player: Player
+    /// Absent for mining experience.
+    pub orb: Entity? = none
+    /// The inventory slot before any redirection.
+    pub original_slot: i32
+    pub world: World
+    /// Where the item the game picked is held or worn, such as `mainhand` or `chest`.
+    pub slot: String
+    /// The item the game picked, in the event.
+    pub stack: List<u8>
+    /// The experience there is for it, and the durability all of that would repair.
+    pub experience: i32
+    pub worth: i32
+    place: i32
+    repairs: i32
+    kept: i32?
+}
+
+impl Mend {
+    /// The repair `item_mend` tells of.
+    pub fn read(e: Event) -> Mend ! AbiError {
+        if e.id != EVENT_ITEM_MEND { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return Mend {
+            orb: e.get<u64>("orb").map(|raw| Entity { raw: raw }), original_slot: try number(e, "slot"),
+            player: try player_of(e), world: try world_of(e), slot: try word(e, "equipment"), stack: try item_in(e, "item"), experience: try number(e, "points"), worth: try number(e, "worth"),
+            place: try number(e, "target"), repairs: try number(e, "amount"), kept: e.get<i32>("left"),
+        }
+    }
+
+    /// Ask the current `item_mend` handler's host for its proposal after all
+    /// edits so far. Reads the actual target, even after `send_to` or a raw
+    /// `event_set_field` call. Outside this event the call returns wrong_phase.
+    pub fn proposal(ctx: RegionCtx) -> MendPlan ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(fields) = try one_tag(try ctx.event_mend_plan()) else fail bad
+        let Tag.Int(target) = fields.find("target") else fail bad
+        let Tag.Int(amount) = fields.find("amount") else fail bad
+        let Tag.Int(spent) = fields.find("spent") else fail bad
+        let Tag.Int(left) = fields.find("left") else fail bad
+        let Tag.Byte(cancelled) = fields.find("cancelled") else fail bad
+        return MendPlan { target: target, amount: amount, spent: spent, left: left, cancelled: cancelled != 0 }
+    }
+
+    /// The item the game picked, before it.
+    pub fn item(self, ctx: RegionCtx) -> ItemEdit ! AbiError { return try edit_item(ctx, self.stack) }
+
+    /// Where in the player's inventory the item to be repaired is, as `inventory_get` counts. -1 for
+    /// what's on their body or in their saddle slot, which it doesn't count.
+    pub fn inventory_slot(self) -> i32 { return self.place }
+
+    /// Repairs what's in `inventory_slot` instead, from 0 to 40, by what the experience is worth there.
+    /// This leaves `amount()` as it was. Set the amount for a different repair.
+    pub fn send_to(mut self, ctx: RegionCtx, inventory_slot: i32) ! AbiError {
+        try ctx.event_set_field("target", to_bytes(Tag.Int(inventory_slot)))
+        self.place = inventory_slot
+    }
+
+    /// The proposed repair on the original item, or the amount set by a handler.
+    pub fn amount(self) -> i32 { return self.repairs }
+
+    /// May exceed `worth`. The server caps the repair at the damage on the target.
+    pub fn set_amount(mut self, ctx: RegionCtx, amount: i32) ! AbiError {
+        try ctx.event_set_field("amount", to_bytes(Tag.Int(amount)))
+        self.repairs = amount
+    }
+
+    /// Estimate from this copy's amount or explicit remainder. For a live
+    /// target, its damage cap and cancellation, use `Mend.proposal(ctx)`.
+    pub fn left(self) -> i32 {
+        if let kept = self.kept { return kept }
+        if self.repairs <= 0 or self.worth <= 0 { return self.experience }
+        return i32.wrap((i64(self.experience) - i64(self.repairs) * i64(self.experience) / i64(self.worth)).max(0))
+    }
+
+    /// Leaves `left` of the experience, from 0 to all of it, however much is repaired.
+    pub fn set_left(mut self, ctx: RegionCtx, left: i32) ! AbiError {
+        try ctx.event_set_field("left", to_bytes(Tag.Int(left)))
+        self.kept = some(left)
+    }
+
+    /// Repairs nothing. The experience is the player's.
+    pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
+}

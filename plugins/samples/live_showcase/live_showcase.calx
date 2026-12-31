@@ -1,0 +1,206 @@
+/// A gauge that shows 0 to 15. Using one turns it and every gauge joined to it, all in the same call.
+/// They count down by one each second, a comparator reads them, and one that isn't at 0 is lit.
+import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BLOCK_CALLBACK_USE, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPlaceCall, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_UPDATE_COMPARATORS, LOG_LEVEL_ERROR, LiveCtx, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, World}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, from_bytes, to_bytes}
+import std.bytes.{u32_le, u64_le}
+import std.nbt.{Tag, parse_snbt}
+
+const ID: str = "live_showcase:gauge"
+const MOST: i32 = 15
+const BESIDE: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+@plugin(id: "live_showcase", name: "Live showcase", version: "0.1.0", api: "1.22")
+pub struct LiveShowcase {
+    gauges: GaugePart
+}
+
+pub struct GaugePart {}
+
+impl Part for GaugePart {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, String("gauge"), try nbt(#"{blocks: ["live_showcase:gauge"]}"#))
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("gauge"), try nbt(#"
+            {
+                shown: "minecraft:redstone_lamp", hardness: 0.3f, sound: "minecraft:glass", analog: 1b,
+                item: "live_showcase:gauge", block_entity: "live_showcase:gauge", callbacks: ["use", "place", "remove"],
+                properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 15}]
+            }
+        "#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("gauge"), try nbt(#"{block: "live_showcase:gauge", base: "minecraft:redstone_lamp"}"#))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_CALLBACK { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Gauges {} }
+
+struct Place {
+    world: u64
+    x: i32
+    y: i32
+    z: i32
+}
+
+struct Gauge {
+    value: i32
+    /// Whether its block entity holds another number.
+    changed: bool
+}
+
+/// What stays in memory between calls.
+struct Gauges {
+    /// The states of the block, off and lit.
+    off: u32 = 0
+    lit: u32 = 0
+    at: LinkedMap<Place, Gauge> = LinkedMap<Place, Gauge>()
+}
+
+impl abi.LiveInstance for Gauges {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        // A status below 0 counts as a fault, so what went wrong is logged instead.
+        match self.run(c, kind, target, input) {
+            ok(handled) => if handled { return abi.invocation_output(ctx, [1]) },
+            err(e) => if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {},
+        }
+        return 0
+    }
+}
+
+impl Gauges {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        return if kind == CALL_KIND_CALLBACK { try self.block(c, input) } else { try self.live(c, u32.wrap(target), input) }
+    }
+
+    fn live(mut self, c: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_START {
+            self.off = try c.block_state_resolve("{ID}[lit=false]")
+            self.lit = try c.block_state_resolve("{ID}[lit=true]")
+            // After a call that returned a status below 0 the memory is still there.
+            self.at.clear()
+        } else if what == LIVE_CALL_CHUNK_LOAD or what == LIVE_CALL_CHUNK_UNLOAD {
+            var i = 16usize
+            while i + 16 <= input.len() {
+                let p = place_at(u64_le(input, 0), input, i)
+                if what == LIVE_CALL_CHUNK_LOAD {
+                    try self.read(c, p)
+                } else {
+                    try self.write(c, p)
+                    _ = self.at.remove(p)
+                }
+                i += 16
+            }
+        } else if what == LIVE_CALL_SAVE or what == LIVE_CALL_STOP {
+            for p in self.places() { try self.write(c, p) }
+        } else if what == LIVE_CALL_BLOCK_ENTITY_READ {
+            try self.write(c, place_at(u64_le(input, 0), input, 8))
+        } else if what == LIVE_CALL_BLOCK_ENTITY_DATA {
+            try self.read(c, place_at(u64_le(input, 0), input, 8))
+        } else if what == LIVE_CALL_LEVEL_TICK {
+            let world = u64_le(input, 0)
+            if (try c.live_world(World { raw: world })).game_time % 20 != 0 { return false }
+            for p in self.places() {
+                let value = self.at[p].value
+                if p.world == world and value > 0 { try self.set(c, p, value - 1) }
+            }
+        }
+        return false
+    }
+
+    fn block(mut self, c: LiveCtx, input: List<u8>) -> bool ! AbiError {
+        let bit = u32_le(input, 0)
+        if bit == BLOCK_CALLBACK_USE {
+            let u = BlockUseCall.read(input, 4)
+            let p = Place { world: u.world, x: u.x, y: u.y, z: u.z }
+            let g = self.at.get(p) else return false
+            let value = if g.value == MOST { 0 } else { g.value + 1 }
+            for one in self.joined(p) { try self.set(c, one, value) }
+            try c.player_send(Player { raw: u.player }, to_bytes(Tag.String("{value}")), true)
+            return true
+        }
+        let b = BlockPlaceCall.read(input, 4)
+        let p = Place { world: b.world, x: b.x, y: b.y, z: b.z }
+        if bit == BLOCK_CALLBACK_REMOVE { _ = self.at.remove(p) }
+        // `place` also comes as one lights up or goes out, for a gauge that's there already.
+        if bit == BLOCK_CALLBACK_PLACE and not self.at.contains(p) {
+            self.at.insert(p, Gauge { value: 0, changed: true })
+            var most = 0
+            for one in self.joined(p) { most = most.max(self.at[one].value) }
+            for one in self.joined(p) { try self.set(c, one, most) }
+        }
+        return false
+    }
+
+    /// Every gauge, in a list of its own, so the loop over it can change `at`.
+    fn places(self) -> List<Place> {
+        var all = List<Place>()
+        for (p, _) in self.at { all.push(p) }
+        return all
+    }
+
+    /// The gauge at `p` and all that are joined to it, side by side.
+    fn joined(self, p: Place) -> List<Place> {
+        var all: List<Place> = [p]
+        var i = 0usize
+        while i < all.len() {
+            let from = all[i]
+            for (x, y, z) in BESIDE {
+                let next = Place { world: from.world, x: from.x + x, y: from.y + y, z: from.z + z }
+                if self.at.contains(next) and not all.contains(next) { all.push(next) }
+            }
+            i += 1
+        }
+        return all
+    }
+
+    /// Turns one gauge to `value`: in memory, its block and what comparators read.
+    fn set(mut self, c: LiveCtx, p: Place, value: i32) ! AbiError {
+        self.at.insert(p, Gauge { value: value, changed: true })
+        try self.show(c, p, value)
+    }
+
+    fn show(self, c: LiveCtx, p: Place, value: i32) ! AbiError {
+        let world = World { raw: p.world }
+        let state = if value > 0 { self.lit } else { self.off }
+        if (try c.live_block_get(world, p.x, p.y, p.z)) != state {
+            _ = try c.live_block_set(world, p.x, p.y, p.z, state, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+        }
+        try c.live_signal_set(world, p.x, p.y, p.z, 0, 0, value)
+        try c.live_block_update(world, p.x, p.y, p.z, LIVE_UPDATE_COMPARATORS, 0, state)
+    }
+
+    /// Takes in what the block entity at `p` holds.
+    fn read(mut self, c: LiveCtx, p: Place) ! AbiError {
+        let saved = try from_bytes(try c.live_block_entity_read(World { raw: p.world }, p.x, p.y, p.z))
+        let value = if let Tag.Compound(m) = saved { if let Tag.Int(n) = m.find("value") { n.max(0).min(MOST) } else { 0 } } else { 0 }
+        self.at.insert(p, Gauge { value: value, changed: false })
+        try self.show(c, p, value)
+    }
+
+    /// Puts its number into the block entity at `p`, if that holds another.
+    fn write(mut self, c: LiveCtx, p: Place) ! AbiError {
+        let g = self.at.get(p) else return
+        if not g.changed { return }
+        try c.live_block_entity_write(World { raw: p.world }, p.x, p.y, p.z, try nbt("\{value: {g.value}\}"), [], false)
+        self.at.insert(p, Gauge { value: g.value, changed: false })
+    }
+}
+
+fn place_at(world: u64, input: List<u8>, i: usize) -> Place {
+    return Place { world: world, x: i32.wrap(u32_le(input, i)), y: i32.wrap(u32_le(input, i + 4)), z: i32.wrap(u32_le(input, i + 8)) }
+}
+
+fn nbt(snbt: String) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(snbt) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}

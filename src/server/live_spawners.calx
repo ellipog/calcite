@@ -1,0 +1,150 @@
+/// The small subset of a spawner's data that a live plugin can change.
+module server.live_spawners
+
+import nbt.tag.{Accounter, CompoundScan, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK}
+import worldgen.block_entities.{spawner_counts}
+
+const MAX_EDIT: usize = 512
+const MAX_REPLY: usize = 1048576
+
+fn number(data: JavaHashMap<String, Tag>, key: str, fallback: i32) -> i32 {
+    let v = data.find(key) else return fallback
+    return v.number_int() ?? fallback
+}
+
+pub fn spawner_reply(fields: own JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+    var bytes = List<u8>()
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_REPLY { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+pub fn running_spawner(data: JavaHashMap<String, Tag>, nearby: bool, enabled: bool, out: mut List<u8>) -> i32 {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str("minecraft:mob_spawner"))
+    fields.insert("Delay", Tag.Int(number(data, "Delay", 20)))
+    for (key, fallback) in spawner_counts() {
+        fields.insert(String(key), Tag.Int(number(data, key, fallback)))
+    }
+    for key in ["SpawnData", "SpawnPotentials"] {
+        if let v = data.find(key) { fields.insert(String(key), v.copy()) }
+    }
+    fields.insert("player_in_range", Tag.Byte(if nearby { 1i8 } else { 0i8 }))
+    fields.insert("spawner_blocks_work", Tag.Byte(if enabled { 1i8 } else { 0i8 }))
+    return spawner_reply(fields, mut out)
+}
+
+// Check the raw count as well as the map so a repeated field can't
+// silently replace a different value. Keep wide counters out of the edit.
+pub fn spawner_changes(data: JavaHashMap<String, Tag>, bytes: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
+    if bytes.len() > MAX_EDIT { fail STATUS_BUDGET_EXCEEDED }
+    let ok(opened) = CompoundScan.open(bytes, 4096) else fail STATUS_BAD_ARGUMENT
+    var scan = opened
+    var count = 0usize
+    loop {
+        let ok(key) = scan.next(bytes) else fail STATUS_BAD_ARGUMENT
+        if key == none { break }
+        count += 1
+        if count > 7 { fail STATUS_BAD_ARGUMENT }
+    }
+    var at = 0usize
+    var quota = Accounter.new(4096, 1)
+    let ok(Tag.Compound(fields)) = read_any(bytes, mut at, mut quota) else fail STATUS_BAD_ARGUMENT
+    if count == 0 or count != fields.len() or at != bytes.len() { fail STATUS_BAD_ARGUMENT }
+    let counters = spawner_counts()
+    var changes = JavaHashMap<String, Tag>()
+    for (key, tag) in fields {
+        let Tag.Short(value) = tag else fail STATUS_BAD_ARGUMENT
+        let n = i32(value)
+        var old = 0
+        if key == "Delay" {
+            if n < -1 { fail STATUS_BAD_ARGUMENT }
+            old = number(data, "Delay", 20)
+        } else {
+            let index = counters.position(|row| row.0 == key) else fail STATUS_BAD_ARGUMENT
+            old = number(data, counters[index].0, counters[index].1)
+            if key != "RequiredPlayerRange" and n < 0 { fail STATUS_BAD_ARGUMENT }
+        }
+        if n != old { changes.insert(key.copy(), tag.copy()) }
+    }
+    if fields.contains("MinSpawnDelay") or fields.contains("MaxSpawnDelay") {
+        let least = number(fields, "MinSpawnDelay", number(data, "MinSpawnDelay", 200))
+        let most = number(fields, "MaxSpawnDelay", number(data, "MaxSpawnDelay", 800))
+        if least > most { fail STATUS_BAD_ARGUMENT }
+    }
+    return changes
+}
+
+// Validate both draws before doing either. The game's delay and total
+// weight are signed ints, even for counters loaded at full width.
+pub fn can_reset_spawner(data: JavaHashMap<String, Tag>) -> bool {
+    let least = number(data, "MinSpawnDelay", 200)
+    let most = number(data, "MaxSpawnDelay", 800)
+    if i64(most) - i64(least) > i64(i32.MAX) { return false }
+    let entries = data.find("SpawnPotentials") else return true
+    let Tag.List(potentials) = entries else return false
+    var total = 0i64
+    for entry in potentials {
+        let Tag.Compound(row) = entry else return false
+        let weight = number(row, "weight", -1)
+        if weight < 0 { return false }
+        total += i64(weight)
+        if total > i64(i32.MAX) { return false }
+        if weight > 0 {
+            let Tag.Compound(_) = row.find("data") else return false
+        }
+    }
+    return true
+}
+
+@test
+fn live_spawner_edits_validate_both_bounds_against_the_running_numbers() {
+    var data = JavaHashMap<String, Tag>()
+    data.insert("MaxSpawnDelay", Tag.Int(66000))
+    data.insert("RequiredPlayerRange", Tag.Int(65552))
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("MinSpawnDelay", Tag.Short(1000))
+    fields.insert("RequiredPlayerRange", Tag.Short(16))
+    fields.insert("SpawnRange", Tag.Short(4))
+    var bytes = List<u8>()
+    Tag.Compound(fields.copy()).write_any(mut bytes)!
+    let changed = spawner_changes(data, bytes)!
+    assert(changed.len() == 2 and changed["RequiredPlayerRange"] == Tag.Short(16))
+    assert(changed["MinSpawnDelay"] == Tag.Short(1000) and data["MaxSpawnDelay"] == Tag.Int(66000))
+    bytes.push(0)
+    let err(trailing) = spawner_changes(data, bytes) else panic("trailing byte")
+    assert(trailing == STATUS_BAD_ARGUMENT)
+    for (key, bad) in [("MaxSpawnDelay", Tag.Short(999)), ("SpawnRange", Tag.Short(-1)), ("Delay", Tag.Short(-2)), ("Delay", Tag.Int(20)), ("Unknown", Tag.Short(0))] {
+        var invalid = fields.copy()
+        invalid.insert(String(key), bad.copy())
+        var request = List<u8>()
+        Tag.Compound(invalid).write_any(mut request)!
+        let err(e) = spawner_changes(data, request) else panic("accepted {key}")
+        assert(e == STATUS_BAD_ARGUMENT)
+    }
+    let duplicate: List<u8> = [10, 2, 0, 5, 68, 101, 108, 97, 121, 0, 1, 2, 0, 5, 68, 101, 108, 97, 121, 0, 2, 0]
+    let err(twice) = spawner_changes(data, duplicate) else panic("duplicate Delay")
+    assert(twice == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn live_spawner_reset_checks_both_draws() {
+    var data = JavaHashMap<String, Tag>()
+    assert(can_reset_spawner(data))
+    data.insert("MinSpawnDelay", Tag.Int(i32.MIN))
+    data.insert("MaxSpawnDelay", Tag.Int(i32.MAX))
+    assert(not can_reset_spawner(data))
+    data.insert("MinSpawnDelay", Tag.Int(i32.MAX))
+    var row = JavaHashMap<String, Tag>()
+    row.insert("weight", Tag.Int(i32.MAX))
+    row.insert("data", Tag.Compound(JavaHashMap<String, Tag>()))
+    data.insert("SpawnPotentials", Tag.List([Tag.Compound(row.copy())]))
+    assert(can_reset_spawner(data))
+    data.insert("SpawnPotentials", Tag.List([Tag.Compound(row.copy()), Tag.Compound(row.copy())]))
+    assert(not can_reset_spawner(data))
+    row.insert("weight", Tag.Int(-1))
+    data.insert("SpawnPotentials", Tag.List([Tag.Compound(row)]))
+    assert(not can_reset_spawner(data))
+}

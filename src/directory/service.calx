@@ -6,13 +6,16 @@
 /// waits for comes back: the provider's answers to a sign-in, the CI key set, the store, or an
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
 /// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
-/// own, as many at once as the limits allow. Nothing waits in a queue: what's over a limit is
-/// refused, with when to try again.
+/// own, as many at once as the limits allow. An image's thread starts a process of its own to
+/// decode it (`directory.media_process`). When the forum is enabled, its pages have a separate
+/// thread, read-only catalog connection and 32 waiting slots. Forum writes go through the store
+/// with publication and ownership changes. A request over a limit is refused with when to retry.
 ///
 /// With a `[media]` table, listing images are served by a second listener on a thread of its own
 /// (`directory.media_host`), at an origin apart from the directory's, so an image can never run
 /// as the directory's page. It asks the store's thread for each image and streams the file, and
-/// answers 503 once 32 requests wait.
+/// answers 503 once 32 requests wait. An image the cache has no copy of is read from the remote
+/// store on one more thread, so the store's thread never waits for one (CAL-2114).
 ///
 /// The store's thread holds the online key, loaded at start against the key list the service
 /// serves. It signs every published entry with it again, then the first index, and a new index
@@ -21,19 +24,40 @@
 /// the log and asks again a minute later, or ten seconds later while a publish or revoke waits
 /// for it, and clients go on with the last index until it expires.
 ///
-/// It runs behind a reverse proxy, which ends TLS and must bound what reaches the service: the
-/// HTTP server reads each request's body whole, up to the upload limit, before the service sees
-/// who sent it, and has no cap on connections. The proxy should:
+/// A request's headers come first (CAL-2028). Whoever has no key, session or token for the route
+/// is refused before their body is read, and so is a body longer than the route takes. The long
+/// bodies one account has here are at most `ACCOUNT_BODIES_MAX`, together at most as long as the
+/// longest body there is, and everyone's together at most `BODIES_ROOM` times that. An upload or
+/// an image counts from its headers until it's answered, so while it waits for the store too.
+/// Past either limit another is answered 503. Each body has a time limit to come in. Past
+/// `CONNECTIONS_MAX` connections, one that waits for its next request makes way.
+///
+/// So at the default 128 MiB the long bodies take at most 512 MiB. A CI upload that waits for the
+/// key set isn't in that count, as its account isn't known yet, and with those it's at most
+/// 768 MiB. Give the service 1.5 GiB in all, for what reading and inspecting them takes beside
+/// that.
+///
+/// A blob is sent from its file, so it isn't held while its client reads it. Only one the cache
+/// couldn't keep is. A client that takes nothing for five minutes is let go.
+///
+/// It runs behind a reverse proxy, which ends TLS. The proxy should:
 ///
 /// - refuse a body over `upload_bytes` on `POST /api/v1/uploads` and `POST /api/v1/ci/uploads`,
-///   over `4 * ceil(min(upload_bytes, 16 MiB) / 3) + 16 KiB` on `POST /mcp`,
-///   over 8 MiB on `POST /api/v1/ids/<id>/media`, and over 16 KiB on every other route;
-/// - cap the connections it keeps open to the service so that one upload limit for each fits in
-///   the service's memory: 16 at the default 128 MiB need 2 GiB;
-/// - time out clients that send slowly, and limit the connections and requests from one
-///   address, to `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account;
-/// - not cache `/blobs/` in a shared cache: each blob served whole counts as a download, and a
+///   over `4 * ceil(50 MiB / 3) + 16 KiB` on `POST /mcp`, which takes trailers too,
+///   over 8 MiB on `POST /api/v1/ids/<id>/media`, over 64 KiB on `POST /api/v1/forum`
+///   and `POST /api/v1/forum/<thread>`, and over 16 KiB on every other route;
+/// - buffer forum writes up to 64 KiB and other short requests up to 16 KiB in full so a slow
+///   client uses no service connection. Keep both in the same pool. Across all pools, keep
+///   fewer than `CONNECTIONS_MAX` connections to the service, with more
+///   for the long bodies than the service takes, so what's over gets the service's answer;
+/// - end an answer its client doesn't read, since the service no longer knows of it once the
+///   proxy has it all;
+/// - limit the connections and requests from one address, to `GET /api/v1/sign-in` and `/blobs/`
+///   above all, since those need no account;
+/// - not cache `/blobs/` in a shared cache: a blob served whole counts as a download, and a
 ///   cache would hide them. Its answers say `private`, so a cache that follows them doesn't;
+/// - end `X-Forwarded-For` with the address its client connected from, as Caddy does, since a
+///   release's downloads count once per client (`directory.routes.downloader`);
 /// - serve the media host at its own host name, take no body there, and cache `/media/` as its
 ///   answers say: a year for an image, a minute for a 404, and never a `/preview/` address. A
 ///   takedown or revoke doesn't reach an image a cache keeps: purge its `/media/` address.
@@ -41,32 +65,39 @@
 /// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
 module directory.service
 
-import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{DiskBlobs, MediaCopy}
-import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
-import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
-import directory.limits.{Inspections, Over}
-import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_media}
+import directory.blob_cache.{CachedBlobs, FetchedMedia, MediaFetcher}
+import directory.blob_log.{BlobLog}
+import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
+import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
+import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, ci_token_problem, official, verify_ci_token}
+import directory.forum.{ForumRequest, ForumResult, read_forum as read_forum_page}
+import directory.live_db.{LiveDb}
+import directory.limits.{Inspections, Over, Usage}
+import directory.logins.{Logins}
+import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
+import directory.media_process.{Jail, TakeProblem, take_if_asked, take_upload}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{Document, FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, downloader, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, forum_answer, forum_query, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
-import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
+import directory.settings.{Account, Backend, CiSettings, ForumMode, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
-import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
-import plugin.directory_featured.{Event, Shelf, ShelfProblem, event_of, shelves_of}
+import directory.webhooks.{EventKind, LIST_MAX, Saved, WebhookDb, answer_status, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
+import plugin.directory_featured.{Featured, event_json as featured_event_json, featured_of, set_at_in, shelves_json, stored_featured}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
-import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, valid_said}
+import plugin.directory_listing.{field_problem}
+import plugin.directory_members.{Creator}
+import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
+import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, catalog_path, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_forum_read_only, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -102,12 +133,38 @@ const SIGN_INS_MAX: i64 = 10000
 const SIGN_IN_CALLS_MAX: usize = 32
 // Requests that need no account waiting for the store, past which another is answered busy.
 const PUBLIC_WAITING_MAX: usize = 32
+// Forum pages have their own reader and waiting slots. They cannot fill the catalog writer's queue.
+const FORUM_WAITING_MAX: usize = 32
 // CI uploads waiting for the key set, past which another is answered busy.
 const CI_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
 const PAGE_SIZE: usize = 100
+// How many of a plugin's uploads, and of a creator's plugins, an admin reads at once.
+const ADMIN_LIST_MAX: usize = 100
 // The most webhook attempts on their way at once.
 const SENDS_MAX: usize = 8
+// Connections open at once, to the service and to the media host.
+const CONNECTIONS_MAX: usize = 512
+
+// How many bodies over `LONG_BODY_MAX` bytes one account may have here at once, coming in or
+// not answered yet. Together they may be as long as the longest one.
+const ACCOUNT_BODIES_MAX: usize = 8
+// And how many shorter ones coming in, on the routes that take long ones too.
+const ACCOUNT_SHORT_MAX: usize = 16
+// How many times that all accounts together may have here.
+const BODIES_ROOM: usize = 4
+// What the server may hold beside those, of the short bodies and the headers coming in.
+const SHORT_ROOM: usize = 16777216
+// How long a body may take to come after its headers, in milliseconds: one of up to
+// `LONG_BODY_MAX` bytes, and a longer one.
+const SHORT_BODY_MS: u64 = 15000
+const LONG_BODY_MS: u64 = 600000
+// How long a client may take nothing of its answer, in milliseconds. That client is the proxy,
+// which reads as slowly as its own client does, and whose system says only in large steps what it
+// has read. The proxy closes one that has stopped sooner than this.
+const SEND_MS: u64 = 300000
+// What the media host, which takes no bodies, holds of the requests coming in.
+const IMAGE_BUFFERED_MAX: usize = 1048576
 
 fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
@@ -125,53 +182,149 @@ fn mcp_store(store: DirectoryStore, owner: Owner, tool: Tool) -> McpResult ! Sto
     match tool {
         Tool.Releases(project) => {
             var out: List<Json> = []
-            for (review, submission) in try store.creator_releases(owner, project, String()) {
-                out.push(mcp.release_json(review, submission))
+            for release in try store.creator_releases(owner, project) {
+                out.push(mcp.release_json(release))
             }
             return McpResult.Data(Json.Array(out))
         },
         Tool.Release(digest) => {
-            let rows = try store.creator_releases(owner, String(), digest)
-            if not rows.is_empty() {
-                let (review, submission) = rows[0]
-                return McpResult.Data(mcp.release_json(review.copy(), submission.copy()))
-            }
-            return McpResult.Error("release_not_found")
+            let release = try store.creator_release(owner, digest) else return McpResult.Error("release_not_found")
+            return McpResult.Data(mcp.release_json(release))
         },
         _ => return try projects(store, owner, tool),
     }
 }
 
-// What the creator pages ask of the store (CAL-2248): the publisher's draft listings, one saved,
-// a new one at revision 0, or removed, and their profile, or a new one at a time.
-enum StudioAsk {
-    Projects(Owner)
-    Save(Owner, String, i64, Json)
-    Remove(Owner, String)
-    Profile(Owner)
-    SetProfile(Owner, Json, i64)
+// What came of removing the publisher's entry `id` (CAL-3352), after the uploads that went with
+// it: true, or "draft" when only the draft went, since a release is approved.
+fn removed_answers(store: DirectoryStore, t: u64, owner: Owner, id: String) -> List<StoreAnswer> {
+    let r = match store.remove_entry(owner, id) {
+        ok(r) => r,
+        err(e) => return [failed(t, e)],
+    }
+    let value = if r.found {
+        McpResult.Data(if r.settled { Json.Str(String("draft")) } else { Json.Bool(true) })
+    } else {
+        McpResult.Error(if r.settled { "release_approved" } else { "project_not_found" })
+    }
+    return [StoreAnswer.Freed(r.withdrawn.copy()), StoreAnswer.Mcp(t, value)]
 }
 
-// A draft listing saved as the MCP tools save it, answered as `GET /api/v1/projects` lists it.
+// What came of the publisher taking the upload `digest` back from review (CAL-3352).
+fn withdrawn_answers(store: DirectoryStore, t: u64, owner: Owner, digest: String) -> List<StoreAnswer> {
+    return match store.withdraw(digest.copy(), owner) {
+        ok(Withdrawn.Done) => [StoreAnswer.Freed([digest.copy()]), StoreAnswer.Mcp(t, McpResult.Data(Json.Bool(true)))],
+        ok(Withdrawn.Decided) => [StoreAnswer.Mcp(t, McpResult.Error("release_decided"))],
+        ok(Withdrawn.Unknown) => [StoreAnswer.Mcp(t, McpResult.Error("release_not_found"))],
+        err(e) => [failed(t, e)],
+    }
+}
+
+// What came of the plugin's owner taking its release `digest` out of the store, or all of the plugin
+// without one (CAL-3353), after a new index, an event for each release and the uploads that went
+// with it. Without `now`, only what it would do.
+fn taken_out_answers(store: DirectoryStore, signer: OnlineKey, lifetime: i64, t: u64, owner: Owner, id: String, digest: String?, now: i64?, resigned: mut bool) -> List<StoreAnswer> {
+    let missing = if digest == none { "project_not_found" } else { "release_not_found" }
+    let at = now else return match store.taking_out(owner, id, digest) {
+        ok(some(plan)) => [StoreAnswer.Mcp(t, McpResult.Data(taken_out_json(plan, true)))],
+        ok(none) => [StoreAnswer.Mcp(t, McpResult.Error(missing))],
+        err(e) => [failed(t, e)],
+    }
+    let out = match store.take_out(owner.copy(), id.copy(), digest, at) {
+        ok(some(done)) => done,
+        ok(none) => return [StoreAnswer.Mcp(t, McpResult.Error(missing))],
+        // It may have changed the store first.
+        err(e) => return [next_index(store, signer, at, lifetime, mut resigned), failed(t, e)],
+    }
+    let index = next_index(store, signer, at, lifetime, mut resigned)
+    let late = index.unsigned()
+    var said: List<StoreAnswer> = [index]
+    // It's done all the same, so its creator hears both, and the loop asks for the index again.
+    if late { said.push(StoreAnswer.Unserved(0, out.releases[0].sha256.copy())) }
+    for r in out.releases {
+        said.push(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(id.copy(), owner.copy(), r.version.copy(), "taken_out")))
+    }
+    said.push(StoreAnswer.Freed(out.uploads.map(|u| u.sha256.copy())))
+    said.push(StoreAnswer.Mcp(t, McpResult.Data(taken_out_json(out, not late))))
+    return said
+}
+
+// What the creator pages ask of the store (CAL-2248): the publisher's draft listings without
+// their long texts, one whole, one saved, a new one at revision 0, or removed with its uploads in
+// review, an upload withdrawn, their profile, or a co-creator invitation.
+enum StudioAsk {
+    Projects(Owner)
+    Project(Owner, String)
+    Save(Owner, String, i64, Json)
+    Remove(Owner, String)
+    Withdraw(Owner, String)
+    // A release of the plugin taken out of the store, or all of them, at a time, or without one what
+    // that would do.
+    TakeOut(Owner, String, String?, i64?)
+    Profile(Owner)
+    SetProfile(Owner, Json, i64)
+    Credits(Owner, String)
+    InviteCredit(Owner, String, Owner?)
+    AcceptCredit(Owner, i64)
+    RemoveCredit(Owner, i64)
+}
+
+// The draft listing `id`, whole.
+fn whole_project(store: DirectoryStore, owner: Owner, id: String) -> McpResult ! StoreError {
+    let rows = try store.creator_projects(owner, id)
+    return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
+}
+
+// A draft listing saved as the MCP tools save it, answered as `whole_project` gives it.
 fn save_project(store: DirectoryStore, owner: Owner, id: String, revision: i64, fields: Json) -> McpResult ! StoreError {
     let call = if revision == 0 { Tool.Create(id.copy(), fields.copy()) } else { Tool.Update(id.copy(), revision, fields.copy()) }
-    if let McpResult.Error(code) = try projects(store, owner.copy(), call) {
-        return McpResult.Error(code)
+    match try projects(store, owner.copy(), call) {
+        McpResult.Data(_) => {},
+        McpResult.Error(code) => return McpResult.Error(code),
+        // The ID is the address's here, and the MCP tools' `project`.
+        McpResult.Invalid(problem) => return McpResult.Invalid(if problem.at == "project" { field_problem(String("id"), problem.why) } else { problem.copy() }),
     }
-    let rows = try store.studio_projects(owner, id)
-    return if rows.is_empty() { McpResult.Error("project_not_found") } else { McpResult.Data(rows[0].copy()) }
+    return try whole_project(store, owner, id)
+}
+
+fn studio_answers(store: DirectoryStore, t: u64, ask: own StudioAsk) -> List<StoreAnswer> {
+    match ask {
+        StudioAsk.Remove(owner, id) => return removed_answers(store, t, owner, id),
+        StudioAsk.Withdraw(owner, digest) => return withdrawn_answers(store, t, owner, digest),
+        StudioAsk.Credits(asker, id) => return match store.credits(asker, id) {
+            ok(some(rows)) => [StoreAnswer.Credits(t, rows)],
+            ok(none) => [StoreAnswer.Mcp(t, McpResult.Error("not_owner"))],
+            err(e) => [failed(t, e)],
+        },
+        _ => {},
+    }
+    return match studio_store(store, ask) {
+        ok(value) => [StoreAnswer.Mcp(t, value)],
+        err(e) => [failed(t, e)],
+    }
+}
+
+fn credit_change(result: CreditResult) -> McpResult {
+    return match result {
+        CreditResult.Changed => McpResult.Data(Json.Bool(true)),
+        CreditResult.NotOwner => McpResult.Error("not_owner"),
+        CreditResult.Missing => McpResult.Error("not_found"),
+        CreditResult.UnknownLogin => McpResult.Error("unknown_login"),
+        CreditResult.Conflict => McpResult.Error("credit_conflict"),
+        CreditResult.Limit => McpResult.Error("credit_limit"),
+        CreditResult.SelfInvite => McpResult.Error("self_invite"),
+    }
 }
 
 fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreError {
     match ask {
-        StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.studio_projects(owner, String()))),
+        StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.creator_project_list(owner))),
+        StudioAsk.Project(owner, id) => return try whole_project(store, owner, id),
         StudioAsk.Save(owner, id, revision, fields) => return try save_project(store, owner, id, revision, fields),
-        StudioAsk.Remove(owner, id) => {
-            if not (try store.remove_creator_project(owner, id)) {
-                return McpResult.Error("project_not_found")
-            }
-            return McpResult.Data(Json.Bool(true))
-        },
+        StudioAsk.Remove(_, _) | StudioAsk.Withdraw(_, _) | StudioAsk.TakeOut(_, _, _, _) | StudioAsk.Credits(_, _) => return McpResult.Error("unknown_ask"),
+        StudioAsk.InviteCredit(asker, id, creator) => return credit_change(try store.invite_credit(asker, id, creator)),
+        StudioAsk.AcceptCredit(asker, credit) => return credit_change(try store.accept_credit(asker, credit)),
+        StudioAsk.RemoveCredit(asker, credit) => return credit_change(try store.remove_credit(asker, credit)),
         StudioAsk.Profile(owner) => return McpResult.Data(try store.creator_profile(owner) ?? empty_profile()),
         StudioAsk.SetProfile(owner, profile, now) => {
             try store.set_creator_profile(owner, profile.copy(), now)
@@ -184,9 +337,16 @@ fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreE
 fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
     return match value {
         McpResult.Data(v) => answer(200, wrapped(key, v)),
-        McpResult.Error("invalid_listing") => refusal(400, "bad_request", directory_bad_request(loc)),
+        McpResult.Invalid(problem) => field_refusal(problem, loc),
         McpResult.Error("project_exists_or_limit") => refusal(409, "project_exists", directory_project_exists(loc)),
         McpResult.Error("revision_conflict") => refusal(409, "revision_conflict", directory_revision_conflict(loc)),
+        McpResult.Error("release_decided") => refusal(409, "decided", directory_release_decided(loc)),
+        McpResult.Error("release_approved") => refusal(409, "approved", directory_release_approved(loc)),
+        McpResult.Error("not_owner") => refusal(403, "not_owner", directory_unchanged(loc)),
+        McpResult.Error("unknown_login") => refusal(404, "unknown_login", directory_not_found(loc)),
+        McpResult.Error("credit_conflict") => refusal(409, "credit_conflict", directory_unchanged(loc)),
+        McpResult.Error("credit_limit") => refusal(409, "credit_limit", directory_unchanged(loc)),
+        McpResult.Error("self_invite") => refusal(409, "self_invite", directory_unchanged(loc)),
         McpResult.Error(_) => refusal(404, "not_found", directory_not_found(loc)),
     }
 }
@@ -194,8 +354,9 @@ fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
-    // The published blob under this digest, or only its metadata, for `HEAD`.
-    Download(u64, String, i64)
+    // The published blob under this digest, for this client, as `downloader` names it, or only its
+    // metadata, for `HEAD`.
+    Download(u64, String, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
     // did, and the uploader's language, and whether an admin verified the uploader, whose
@@ -207,22 +368,29 @@ enum StoreAsk {
     // A page of the reviews staged for this publisher.
     Uploads(u64, Owner, String?, usize)
     Studio(u64, StudioAsk)
+    ForumWrite(u64, ForumRequest)
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
+    // For an admin: the upload of this digest, a plugin ID's owner and uploads, and what this
+    // account has.
+    DetailsOf(u64, String)
+    PluginOf(u64, String)
+    PluginsOf(u64, Owner)
     // An admin's decision on the review of this digest, whether it confirms a port official, and
-    // its feedback.
-    Decide(u64, String, Decision, bool, String, Owner, i64)
+    // its feedback, and the upload's publisher and when it was staged as the admin saw them, when
+    // they said (CAL-3356).
+    Decide(u64, String, Decision, bool, String, (Owner, i64)?, Owner, i64)
     Publish(u64, String, i64)
     // A revoke of the release of this digest, with the admin's reason if they gave one, and a
     // takedown of it, with their reason (CAL-2284).
     Revoke(u64, String, String?, Owner, i64)
     TakeDown(u64, String, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
-    // it was offered to, or forced by an admin.
+    // it was offered to, or forced by an admin, from the owner they saw to another account.
     Offer(u64, String, Owner, Owner, i64)
     Accept(u64, String, Owner, i64)
-    Force(u64, String, Owner, ForcedReason, Owner, i64)
+    Force(u64, String, Owner, Owner, ForcedReason, Owner, i64)
     // The repositories the plugin ID's owner takes CI uploads from.
     CiRepositories(u64, String, Owner, List<i64>)
     Listings(u64, String?, usize, i64)
@@ -234,11 +402,16 @@ enum StoreAsk {
     Activity(u64, Owner, i64, i64)
     // A removal of the page views and saves older than the catalog keeps, at this time.
     Prune(i64)
+    // The public files of images no listing shows any more and of releases taken down, removed
+    // again where that failed.
+    RemoveOwed(i64)
     // Whether the publisher has a public page, and their profile.
     Publisher(u64, Owner)
-    // The featured shelves, and new ones on an admin's say.
+    // What's featured, and a change of it on an admin's say, in place of what was set at this time.
     Featured(u64)
-    SetFeatured(u64, List<Shelf>, Event?, Owner, i64)
+    SetFeatured(u64, Featured, i64?, Owner, i64)
+    // The listed plugins a search finds, at most this many.
+    FindListed(u64, String, usize, i64)
     // The plugin ID's hand-over records.
     Handovers(u64, String, i64, usize)
     // An image taken in for the plugin ID as its icon or for its gallery, with its alt text,
@@ -258,29 +431,45 @@ enum StoreAsk {
     DecideMedia(u64, String, String, bool, String?, Owner, i64)
     // An admin's takedown of the image of this digest, for this reason.
     Takedown(u64, String, String, Owner, i64)
-    // An image the media host was asked for.
+    // An image the media host was asked for, and what came of the fetch of one that was away.
     Image(u64, ImageRequest)
+    Fetched(ImageFetch)
     // The plugin ID's pending trailer of this digest, for this account, an admin's or not.
     PendingTrailer(u64, String, String, Owner, bool)
+    // Which of these uploads, by SHA-256, nothing is kept of any more (CAL-3355).
+    Unkept(List<String>)
     // A new index, the one served being halfway to its end.
     Sign(i64)
+    // Tests only: leaves the catalog as a rollback that failed does.
+    Jam
     Stop
 }
 
-// What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`
-// and `Event`.
+// What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`,
+// `Event` and `Freed`.
 enum StoreAnswer {
-    // The published blob or its metadata, or none when nothing is published under its digest.
-    Blob(u64, Download?)
+    // The published blob's release and where to serve it from, or its metadata, or none when
+    // nothing is published under its digest.
+    Blob(u64, (Review, MediaCopy)?)
     BlobHead(u64, (i64, String, String)?)
     Staged(u64, Staged)
     Mcp(u64, McpResult)
+    Forum(u64, ForumResult)
+    // Only the service thread knows the logins for these accounts.
+    Credits(u64, List<Credit>)
     // The review asked for, or none when there's none the asker may see, with the feedback its
     // decision came with.
     Review(u64, Review?, String?)
     Details(u64, List<ReviewDetails>)
     // Whether the call changed anything, or none when nothing has the digest it named.
     Changed(u64, bool?)
+    // The upload an admin decided on isn't as they saw it, so nothing was decided.
+    Restaged(u64)
+    // This plugin ID has another owner than the one an admin saw, so it wasn't handed over.
+    OwnerChanged(u64, String)
+    // A plugin ID's owner and uploads, and this account's plugins, each with whether there are more.
+    Plugin(u64, String, Owner?, List<ReviewDetails>, bool)
+    Plugins(u64, Owner, List<HeldPlugin>, bool)
     // A publish or revoke of this digest changed the store, and the index that lists it couldn't
     // be signed.
     Unserved(u64, String)
@@ -290,18 +479,23 @@ enum StoreAnswer {
     Activity(u64, List<DayCounts>)
     // Whether the publisher has a listing, and their profile, or none before they set one.
     Publisher(u64, bool, Json?)
-    // The featured shelves' text, or none before an admin sets any; and whether new ones were
-    // set, or why not.
-    Featured(u64, String?)
-    Shelved(u64, ShelfProblem?)
+    // What's featured as text and when it was set, or none before an admin sets any; and what
+    // came of setting it.
+    Featured(u64, (String, i64)?)
+    Shelved(u64, FeaturedSet)
+    // What a search found, with each one's creator, and whether there's more.
+    Found(u64, List<(Listed, Creator?)>, bool)
     // The plugin ID's hand-over records, or none when no one owns it.
     Handovers(u64, HandoverPage?)
-    // A new index: its text, and when it was issued and expires.
-    Index(String, i64, i64, i64?)
+    // A new index, which the store's thread has compressed, and when it was issued and expires.
+    Index(Document, i64, i64, i64?)
     // Signing an index failed: why, in English, for the operator's log.
     Unsigned(String)
     // Something the webhooks are sent happened: sent before the answer to the ask that did it.
     Event(EventKind, Json)
+    // These uploads were withdrawn, by SHA-256, and stop counting against their uploaders' storage:
+    // sent before the answer to the ask that did it. Also what `Unkept` finds.
+    Freed(List<String>)
     // The store failed: why, in English, for the operator's log.
     Failed(u64, String)
     MediaStaged(u64, MediaStaged)
@@ -323,9 +517,15 @@ impl StoreAnswer {
             StoreAnswer.BlobHead(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
             StoreAnswer.Mcp(t, _) => t,
+            StoreAnswer.Forum(t, _) => t,
+            StoreAnswer.Credits(t, _) => t,
             StoreAnswer.Review(t, _, _) => t,
             StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
+            StoreAnswer.Restaged(t) => t,
+            StoreAnswer.OwnerChanged(t, _) => t,
+            StoreAnswer.Plugin(t, _, _, _, _) => t,
+            StoreAnswer.Plugins(t, _, _, _) => t,
             StoreAnswer.Unserved(t, _) => t,
             StoreAnswer.Listed(t, _) => t,
             StoreAnswer.Counted(t, _) => t,
@@ -333,6 +533,7 @@ impl StoreAnswer {
             StoreAnswer.Publisher(t, _, _) => t,
             StoreAnswer.Featured(t, _) => t,
             StoreAnswer.Shelved(t, _) => t,
+            StoreAnswer.Found(t, _, _) => t,
             StoreAnswer.Handovers(t, _) => t,
             StoreAnswer.Failed(t, _) => t,
             StoreAnswer.MediaStaged(t, _) => t,
@@ -362,9 +563,199 @@ impl StoreAnswer {
     }
 }
 
+// What came of fetching an image from the remote store: none when it has none, or why it failed,
+// in English.
+enum ImageFetch {
+    Done(FetchedMedia?)
+    Failed(String)
+}
+
+// Fetches one image after another from the remote store, for the store's thread, until its queue
+// closes.
+struct FetchTask {
+    fetcher: MediaFetcher<RemoteBlobs>
+    // The most bytes an image has.
+    limit: u64
+    asks: Receiver<(String, MediaType)>
+    out: Sender<StoreAsk>
+}
+
+impl Task for FetchTask {
+    fn run(own self) {
+        thread_name("Dir images")
+        var asks = self.asks
+        var out = self.out
+        while let (digest, ty) = asks.wait() {
+            out.send(StoreAsk.Fetched(match self.fetcher.fetch(digest, ty, self.limit) {
+                ok(image) => ImageFetch.Done(image),
+                err(e) => ImageFetch.Failed("media/{digest}.{ty.ext()}: {e.describe()}"),
+            }))
+        }
+    }
+}
+
+// An image that's away, and the tickets of the requests waiting for it.
+struct AwayImage {
+    digest: String
+    ty: MediaType
+    tickets: List<u64>
+}
+
+// The images on their way from the remote store. Requests for the same one share a fetch.
+struct ImageFetches {
+    to: Sender<(String, MediaType)>
+    thread: Thread
+    // Each is fetched in turn, and the first is on its way now.
+    away: List<AwayImage> = List<AwayImage>()
+}
+
+impl ImageFetches {
+    fn start(fetcher: own MediaFetcher<RemoteBlobs>, limit: u64, out: own Sender<StoreAsk>) -> ImageFetches {
+        let asks = Receiver<(String, MediaType)>()
+        let to = asks.sender()
+        let thread = unsafe { Thread.spawn(FetchTask { fetcher: fetcher, limit: limit, asks: asks, out: out }) }
+        return ImageFetches { to: to, thread: thread }
+    }
+
+    // Has the request with ticket `t` wait for the image.
+    fn want(mut self, t: u64, digest: String, ty: MediaType) {
+        for i in 0..self.away.len() {
+            if self.away[i].digest == digest and self.away[i].ty == ty {
+                self.away[i].tickets.push(t)
+                return
+            }
+        }
+        self.away.push(AwayImage { digest: digest.copy(), ty: ty, tickets: [t] })
+        if self.away.len() == 1 {
+            self.send_first()
+        }
+    }
+
+    fn send_first(mut self) {
+        if not self.away.is_empty() {
+            self.to.send((self.away[0].digest.copy(), self.away[0].ty))
+        }
+    }
+
+    // The image whose fetch just ended. The next one is sent for.
+    fn ended(mut self) -> AwayImage {
+        let first = self.away.remove(0)
+        self.send_first()
+        return first
+    }
+
+    // Waits for the fetch on its way, and drops the rest.
+    fn stop(own self) {
+        self.to.close()
+        self.thread.join()
+    }
+}
+
+// Only the reader touches these read-only connections. It serializes the response here too,
+// so a large results page cannot hold up the service loop or the writer.
+struct ForumTask {
+    root: String
+    asks: Receiver<(ForumRequest, Locale)>
+    answers: Sender<ForumPage>
+    opened: Sender<String?>
+    waker: Waker
+    log: Locale
+}
+
+enum ForumPage {
+    Ready(Response)
+    Failed(String)
+}
+
+impl Task for ForumTask {
+    fn run(own self) {
+        thread_name("Dir forum")
+        var opened = self.opened
+        let path = catalog_path(self.root)
+        var reader = match LiveDb.open_read(path) {
+            ok(db) => db,
+            err(e) => {
+                opened.send(some("{path}: {e}"))
+                return
+            },
+        }
+        let logins = match Logins.open("{self.root}/service.sqlite") {
+            ok(names) => some(names),
+            err(e) => {
+                if let err(_) = reader.close() {}
+                opened.send(some("{self.root}/service.sqlite: {e}"))
+                return
+            },
+        }
+        opened.send(none)
+        var asks = self.asks
+        var answers = self.answers
+        while let (request, loc) = asks.wait() {
+            reader.mend()
+            answers.send(match read_forum_page(reader, logins, request) {
+                ok(result) => ForumPage.Ready(forum_answer(result, loc)),
+                err(e) => ForumPage.Failed("{e}"),
+            })
+            self.waker.wake()
+        }
+        if let names = logins {
+            if let err(e) = names.close() { eprintln(directory_log_error(self.log, "{e}")) }
+        }
+        if let err(e) = reader.close() { eprintln(directory_log_error(self.log, "{e}")) }
+    }
+}
+
+struct ForumWait {
+    at: Parked
+    request: ForumRequest
+}
+
+// Keep the bounded FIFO on the service loop. Only its head is handed to the reader, so
+// shutting down need not wait for a backlog of searches and no ticket lookup is needed.
+struct ForumReader {
+    asks: Sender<(ForumRequest, Locale)>
+    answers: Receiver<ForumPage>
+    thread: Thread
+    waiting: List<ForumWait> = List<ForumWait>()
+}
+
+impl ForumReader {
+    fn start(root: own String, waker: Waker, log: Locale) -> ForumReader ! String {
+        let asks = Receiver<(ForumRequest, Locale)>()
+        let to = asks.sender()
+        let answers = Receiver<ForumPage>()
+        var opened = Receiver<String?>()
+        let thread = unsafe { Thread.spawn(ForumTask { root: root, asks: asks, answers: answers.sender(), opened: opened.sender(), waker: waker, log: log }) }
+        if let why = opened.wait() ?? some(String("the forum reader stopped")) {
+            thread.join()
+            fail why
+        }
+        return ForumReader { asks: to, answers: answers, thread: thread }
+    }
+
+    fn send_first(mut self) {
+        self.asks.send((self.waiting[0].request.copy(), self.waiting[0].at.loc))
+    }
+
+    fn next(mut self) -> (Parked, ForumPage)? {
+        let reply = self.answers.next() else return none
+        let done = self.waiting.remove(0)
+        if not self.waiting.is_empty() { self.send_first() }
+        return some((done.at, reply))
+    }
+
+    fn stop(own self) -> List<ForumWait> {
+        self.asks.close()
+        self.thread.join()
+        return self.waiting
+    }
+}
+
 struct StoreTask {
     root: String
     blobs: Backend
+    // Where the store's notes about its blobs go.
+    notes: Sender<BlobNote>
     signer: OnlineKey
     // How long each index stays good, in seconds.
     lifetime: i64
@@ -387,12 +778,19 @@ impl Task for StoreTask {
         var answers = self.answers
         var asks = self.asks
         var images = self.images
-        let store = match open_store(self.root.copy(), self.blobs.copy()) {
+        let (catalog, fetcher) = match open_store(self.root.copy(), self.blobs.copy(), self.notes) {
             ok(s) => s,
             err(why) => {
                 opened.send(some(why))
                 return
             },
+        }
+        var store = catalog
+        var fetches: ImageFetches? = none
+        if self.image_waker != none {
+            if let f = fetcher {
+                fetches = some(ImageFetches.start(f, self.image_max, asks.sender()))
+            }
         }
         opened.send(none)
         // The loop waits for this answer before it serves.
@@ -402,7 +800,8 @@ impl Task for StoreTask {
             if let StoreAsk.Stop = ask {
                 break
             }
-            var out = answered(store, self.signer, self.lifetime, self.image_max, ask, mut resigned)
+            store.mend()
+            var out = answered(store, self.signer, self.lifetime, ask, mut resigned, mut fetches)
             while not out.is_empty() {
                 let a = out.remove(0)
                 if a.for_images() {
@@ -415,6 +814,9 @@ impl Task for StoreTask {
                     self.waker.wake()
                 }
             }
+        }
+        if let f = fetches {
+            f.stop()
         }
         if let err(e) = store.close() {
             answers.send(StoreAnswer.Failed(0, store_problem(e)))
@@ -447,23 +849,29 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
     }
     let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no issue time"))
     let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no expiry"))
-    return StoreAnswer.Index(text, issued, expires, reset)
+    return StoreAnswer.Index(Document.new(text.to_bytes()), issued, expires, reset)
 }
 
 // What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed what
 // the index lists, a new index first, so the loop serves it before it answers.
-fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: u64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
+fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match ask {
-        StoreAsk.Download(t, digest, now) => match store.download(digest) {
+        StoreAsk.Download(t, digest, client, now) => match store.download(digest) {
             ok(some(d)) => {
                 // A count that fails doesn't keep the bytes from the client.
-                if let err(_) = store.count_download(d.release.copy(), now) {}
-                [StoreAnswer.Blob(t, some(d))]
+                if let err(_) = store.count_download(d.release.copy(), client, now) {}
+                // Its bytes were checked just now, so they're served from their file, and aren't
+                // held for as long as a client takes to read them.
+                let from = match store.blob_file(digest) {
+                    ok(some(path)) => MediaCopy.File(path),
+                    _ => MediaCopy.Bytes(d.bytes),
+                }
+                [StoreAnswer.Blob(t, some((d.release, from)))]
             },
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Head(t, digest) => match store.published_blob(digest) {
+        StoreAsk.Head(t, digest) => match store.blob_head(digest) {
             ok(info) => [StoreAnswer.BlobHead(t, info)],
             err(e) => [failed(t, e)],
         },
@@ -517,19 +925,16 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             }
         },
+        StoreAsk.Mcp(t, Tool.Delete(id), owner) => removed_answers(store, t, owner, id),
+        StoreAsk.Mcp(t, Tool.Withdraw(digest), owner) => withdrawn_answers(store, t, owner, digest),
         StoreAsk.Mcp(t, tool, owner) => match mcp_store(store, owner, tool) {
             ok(value) => [StoreAnswer.Mcp(t, value)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Studio(t, studio) => match studio_store(store, studio) {
-            ok(value) => [StoreAnswer.Mcp(t, value)],
-            err(e) => [failed(t, e)],
-        },
-        StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest.copy(), asker) {
-            ok(some(r)) => match store.details(digest) {
-                ok(d) => [StoreAnswer.Review(t, some(r), if let x = d { x.feedback.copy() } else { none })],
-                err(e) => [failed(t, e)],
-            },
+        StoreAsk.Studio(t, StudioAsk.TakeOut(owner, id, digest, now)) => taken_out_answers(store, signer, lifetime, t, owner, id, digest, now, mut resigned),
+        StoreAsk.Studio(t, studio) => studio_answers(store, t, studio),
+        StoreAsk.UploadState(t, digest, asker) => match store.creator_release(asker, digest) {
+            ok(some(d)) => [StoreAnswer.Review(t, some(d.review.copy()), d.feedback.copy())],
             ok(none) => [StoreAnswer.Review(t, none, none)],
             err(e) => [failed(t, e)],
         },
@@ -545,11 +950,41 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(list) => [StoreAnswer.Details(t, list)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Decide(t, digest, decision, confirms, feedback, admin, now) => {
+        StoreAsk.DetailsOf(t, digest) => match store.details(digest) {
+            ok(some(d)) => [StoreAnswer.Details(t, [d].to_list())],
+            ok(none) => [StoreAnswer.Changed(t, none)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.PluginOf(t, id) => {
+            let owner = match store.owner(id.copy()) {
+                ok(o) => o,
+                err(e) => return [failed(t, e)],
+            }
+            match store.uploads_for(id.copy(), ADMIN_LIST_MAX) {
+                ok((list, more)) => {
+                    if owner == none and list.is_empty() {
+                        return [StoreAnswer.Changed(t, none)]
+                    }
+                    [StoreAnswer.Plugin(t, id, owner, list, more)]
+                },
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.PluginsOf(t, who) => match store.plugins_of(who.copy(), ADMIN_LIST_MAX) {
+            ok((list, more)) => [StoreAnswer.Plugins(t, who, list, more)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Decide(t, digest, decision, confirms, feedback, seen, admin, now) => {
             let d = match store.details(digest) {
                 ok(some(d)) => d,
                 ok(none) => return [StoreAnswer.Changed(t, none)],
                 err(e) => return [failed(t, e)],
+            }
+            // The admin decides on what they saw, and an approval can make its publisher the ID's owner.
+            if let (publisher, at) = seen {
+                if d.review.decision == Decision.Pending and (d.publisher != publisher or d.staged_at != at) {
+                    return [StoreAnswer.Restaged(t)]
+                }
             }
             // An ID's first approval makes its owner.
             let owned = match store.owner(d.review.id.copy()) {
@@ -571,7 +1006,8 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             }
         },
         // A publish changes what the index lists unless the release is listed already, as when
-        // the publish is a retry; a revoke only when it was listed. One that failed may have
+        // the publish is a retry; a revoke only when it was listed, or when the index says that its creator took it
+        // out. One that failed may have
         // changed the store first, so a new index follows it too.
         StoreAsk.Publish(t, digest, now) => {
             let event = match release_event(store, digest.copy()) {
@@ -592,24 +1028,25 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_blob(digest.copy()) {
+            match store.index_follows(digest.copy()) {
                 ok(was) => match store.revoke(digest.copy(), admin, reason, now) {
-                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
                 },
                 err(e) => [failed(t, e)],
             }
         },
-        // A takedown changes what the index lists as a revoke does: only when it was listed.
+        // A takedown changes the index as a revoke does: only when it was listed, or said to be its
+        // creator's withdrawal.
         StoreAsk.TakeDown(t, digest, reason, admin, now) => {
             let event = match revoke_event(store, digest.copy(), "taken_down") {
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
-            match store.published_blob(digest.copy()) {
+            match store.index_follows(digest.copy()) {
                 ok(was) => match store.take_down(digest.copy(), admin, reason, now) {
-                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
                 },
@@ -628,7 +1065,16 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Force(t, id, to, reason, admin, now) => {
+        StoreAsk.Force(t, id, from, to, reason, admin, now) => {
+            match store.owner(id.copy()) {
+                ok(some(owner)) => {
+                    if owner != from {
+                        return [StoreAnswer.OwnerChanged(t, id)]
+                    }
+                },
+                ok(none) => {},
+                err(e) => return [failed(t, e)],
+            }
             let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
             match store.force_handover(id, to, reason, admin, signer, now) {
                 ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
@@ -636,12 +1082,21 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Featured(t) => match store.featured() {
-            ok(text) => [StoreAnswer.Featured(t, text)],
+        StoreAsk.ForumWrite(t, request) => match store.forum(request) {
+            ok(ForumResult.Reported(data)) => [StoreAnswer.Event(EventKind.ForumReported, data), StoreAnswer.Changed(t, some(true))],
+            ok(result) => [StoreAnswer.Forum(t, result)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.SetFeatured(t, shelves, event, admin, now) => match store.set_featured(shelves, event, admin, now) {
-            ok(problem) => [StoreAnswer.Shelved(t, problem)],
+        StoreAsk.Featured(t) => match store.featured() {
+            ok(set) => [StoreAnswer.Featured(t, set)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.SetFeatured(t, f, seen, admin, now) => match store.set_featured(f, seen, admin, now) {
+            ok(set) => [StoreAnswer.Shelved(t, set)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.FindListed(t, query, limit, now) => match store.find_listed(query, limit, now) {
+            ok((found, more)) => [StoreAnswer.Found(t, found, more)],
             err(e) => [failed(t, e)],
         },
         StoreAsk.CiRepositories(t, id, owner, repositories) => match store.set_ci_repositories(id, owner, repositories) {
@@ -736,13 +1191,29 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(b) => [StoreAnswer.Changed(t, some(b))],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Image(t, asked) => [image_found(store, t, asked, image_max)],
+        StoreAsk.Image(t, asked) => image_found(store, t, asked, mut fetches),
+        StoreAsk.Fetched(got) => {
+            let f = mut fetches else return List<StoreAnswer>()
+            image_fetched(store, f.ended(), got)
+        },
         StoreAsk.PendingTrailer(t, id, digest, asker, admin) => match store.pending_trailer(id, digest, asker, admin) {
             ok(path) => [StoreAnswer.Trailer(t, path)],
             err(e) => [failed(t, e)],
         },
+        StoreAsk.Unkept(digests) => match store.unkept(digests) {
+            ok(gone) => [StoreAnswer.Freed(gone)],
+            err(e) => [failed(0, e)],
+        },
         StoreAsk.Sign(now) => [next_index(store, signer, now, lifetime, mut resigned)],
         StoreAsk.Prune(now) => match store.prune_activity(now) {
+            ok => List<StoreAnswer>(),
+            err(e) => [failed(0, e)],
+        },
+        StoreAsk.RemoveOwed(now) => match store.remove_owed(now) {
+            ok => List<StoreAnswer>(),
+            err(e) => [StoreAnswer.Failed(0, "removing a public file, to be tried again: {store_problem(e)}")],
+        },
+        StoreAsk.Jam => match store.jam() {
             ok => List<StoreAnswer>(),
             err(e) => [failed(0, e)],
         },
@@ -912,23 +1383,48 @@ fn revoke_event(store: DirectoryStore, digest: String, change: str) -> StoreAnsw
 }
 
 // Where the image the media host was asked for with ticket `t` is: an approved one shown on a
-// published listing, or a pending one by its preview token.
-fn image_found(store: DirectoryStore, t: u64, asked: own ImageRequest, image_max: u64) -> StoreAnswer {
+// published listing, or a pending one by its preview token. No answer yet for one that's away: the
+// ticket waits in `fetches`.
+fn image_found(store: DirectoryStore, t: u64, asked: own ImageRequest, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match asked {
-        ImageRequest.Public(digest, ty) => match store.public_media(digest, ty, image_max) {
-            ok(copy) => StoreAnswer.Image(t, copy),
-            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+        ImageRequest.Public(digest, ty) => match store.public_media(digest, ty) {
+            ok(some(MediaPlace.File(path))) => [StoreAnswer.Image(t, some(MediaCopy.File(path)))],
+            ok(some(MediaPlace.Away)) => {
+                let f = mut fetches else return [StoreAnswer.Image(t, none)]
+                f.want(t, digest, ty)
+                List<StoreAnswer>()
+            },
+            ok(none) => [StoreAnswer.Image(t, none)],
+            err(e) => [StoreAnswer.ImageFailed(t, store_problem(e))],
         },
         ImageRequest.Preview(token, digest, ty) => match store.preview_media(token, digest, ty) {
-            ok(some(path)) => StoreAnswer.Image(t, some(MediaCopy.File(path))),
-            ok(none) => StoreAnswer.Image(t, none),
-            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+            ok(some(path)) => [StoreAnswer.Image(t, some(MediaCopy.File(path)))],
+            ok(none) => [StoreAnswer.Image(t, none)],
+            err(e) => [StoreAnswer.ImageFailed(t, store_problem(e))],
         },
     }
 }
 
-// The store under `root`, with its public blobs where the settings put them.
-fn open_store(root: String, blobs: Backend) -> DirectoryStore ! String {
+// The answers to everyone waiting for `image`, now that its fetch gave `got`.
+fn image_fetched(store: DirectoryStore, image: AwayImage, got: own ImageFetch) -> List<StoreAnswer> {
+    let found = match got {
+        ImageFetch.Done(f) => f,
+        ImageFetch.Failed(why) => return image.tickets.map(|t| StoreAnswer.ImageFailed(t, why.copy())),
+    }
+    return match store.keep_media(image.digest, image.ty, found) {
+        ok(copy) => image.tickets.map(|t| StoreAnswer.Image(t, copy.copy())),
+        err(e) => {
+            let why = store_problem(e)
+            image.tickets.map(|t| StoreAnswer.ImageFailed(t, why.copy()))
+        },
+    }
+}
+
+// The store under `root`, with its public blobs where the settings put them, telling `notes` of
+// what the operator should know, and what fetches its images when they're on a remote store. The
+// service has opened its own database there, which has the logins.
+fn open_store(root: String, blobs: Backend, notes: Sender<BlobNote>) -> (DirectoryStore, MediaFetcher<RemoteBlobs>?) ! String {
+    var fetcher: MediaFetcher<RemoteBlobs>? = none
     let public = match blobs {
         Backend.Disk(dir) => match DiskBlobs.open(dir.copy()) {
             ok(d) => PublicBlobs.Disk(d),
@@ -943,18 +1439,27 @@ fn open_store(root: String, blobs: Backend) -> DirectoryStore ! String {
                 ok(o) => o,
                 err(e) => fail e.describe(),
             }
-            match CachedBlobs.open(r.cache.copy(), r.cache_bytes, origin) {
-                ok(c) => PublicBlobs.Remote(c),
+            fetcher = some(MediaFetcher.new(r.cache, r.cache_bytes, origin.copy()))
+            var cache = match CachedBlobs.open(r.cache.copy(), r.cache_bytes, origin) {
+                ok(c) => c,
                 err(e) => fail "{r.cache}: {e.describe()}",
             }
+            cache.notes = some(notes.copy())
+            PublicBlobs.Remote(cache)
         },
     }
-    return match DirectoryStore.open_with(root.copy(), public) {
+    var store = match DirectoryStore.open_with(root.copy(), public) {
         ok(s) => s,
         // A catalog the store won't open names itself and says what to do.
         err(StoreError.Refused(r)) => fail r.describe(Locale.En, root.copy()),
         err(e) => fail "{root}: {store_problem(e)}",
     }
+    store.notes = some(notes.copy())
+    store.logins = match Logins.open("{root}/service.sqlite") {
+        ok(l) => some(l),
+        err(e) => fail "{root}/service.sqlite: {e}",
+    }
+    return (store, fetcher)
 }
 
 // A store error in English for the operator's log. Every one is the service's own failure, never
@@ -1000,7 +1505,7 @@ impl Task for InspectTask {
 // An image upload's intake, from its thread.
 enum Taken {
     Good(u64, Intake)
-    Bad(u64, MediaRefusal)
+    Bad(u64, TakeProblem)
     Fetched(u64, List<u8>?)
 }
 
@@ -1031,6 +1536,9 @@ struct MediaTask {
     what: MediaKind
     bytes: List<u8>
     limits: MediaLimits
+    jail: Jail
+    // What a test starts this program with to take an image in (`take_upload`).
+    start: List<String>
     out: Sender<Taken>
     waker: Waker
 }
@@ -1039,7 +1547,7 @@ impl Task for MediaTask {
     fn run(own self) {
         thread_name("Dir media in")
         var out = self.out
-        let result = match take_media(self.what, self.bytes, self.limits) {
+        let result = match take_upload(self.what, self.bytes, self.limits, self.jail, self.start) {
             ok(intake) => Taken.Good(self.ticket, intake),
             err(why) => Taken.Bad(self.ticket, why),
         }
@@ -1079,6 +1587,9 @@ impl Task for ImageHostTask {
         server.log = false
         // It takes no bodies.
         server.max_body = 0
+        server.max_buffered = IMAGE_BUFFERED_MAX
+        server.max_connections = CONNECTIONS_MAX
+        server.send_timeout_ms = SEND_MS
         match server.waker() {
             ok(w) => ready.send(Ready.Up(server.port, 0, w)),
             err(e) => {
@@ -1201,6 +1712,16 @@ struct Parked {
     req: Request
     loc: Locale
     rpc: Json? = none
+    // Whether a tool's refusal says what's wrong after its code.
+    says_why: bool = false
+    held: Held? = none
+}
+
+// What's held for a request whose body is in until it's answered: how many bytes, and whose they
+// are, or none for a CI upload whose token waits for the key set.
+struct Held {
+    account: Account?
+    bytes: u64
 }
 
 // A sign-in callback, waiting for the provider: for the token while `user` is false, then for
@@ -1212,11 +1733,19 @@ struct Call {
     return_to: String
 }
 
-// A CI upload waiting for the key set, and whether its token has been retried after a fetch.
+// A CI upload waiting for the key set, whether its body has been read, and whether its token has
+// been retried after a fetch.
 struct CiWait {
     at: Parked
     token: String
+    whole: bool
     retried: bool
+}
+
+// Whose key a request to `POST /mcp` has: a creator's, or an admin's, with the key's ID.
+enum KeyHolder {
+    Creator(Account)
+    Admin(Account, String)
 }
 
 // An upload being inspected.
@@ -1272,16 +1801,22 @@ enum Then {
     Studio(str)
     // The reviews decided last.
     Decisions
+    // One upload, for an admin.
+    Upload
+    // A forced hand-over from one account to another.
+    Handed(Owner, Owner)
     // The releases of this plugin ID.
     Listing(String)
+    // The listings a public search finds.
+    Search
     // This publisher's page.
     Publisher(Owner)
     // A blob or its size.
     Blob
     // The hand-over records of this plugin ID.
     Handovers(String)
-    // The featured shelves.
-    Featured
+    // What's featured, for an admin with when it was set.
+    Featured(bool)
     // An image for this plugin ID being staged.
     MediaStaged(String)
     // This plugin ID's images, for its owner, or a page of images pending review, of at most
@@ -1307,6 +1842,14 @@ struct Outgoing {
     call: http.Request
 }
 
+// A body coming in on a route that takes ones over `LONG_BODY_MAX`, who sends it, and how many
+// bytes it may take.
+struct Coming {
+    account: Account
+    req: Request
+    bytes: u64
+}
+
 // A request waiting for the store's answer to the ask with its ticket.
 struct Waiting {
     ticket: u64
@@ -1320,7 +1863,7 @@ struct Loop {
     waker: Waker
     db: ServiceDb
     sign_in: SignIn
-    keys_json: List<u8>
+    keys_json: Document
     // The sign-in redirect's path, and whether cookies need HTTPS.
     callback: String
     secure: bool
@@ -1334,6 +1877,10 @@ struct Loop {
     store_asks: Sender<StoreAsk>
     store_answers: Receiver<StoreAnswer>
     store_thread: Thread
+    forum_reader: ForumReader? = none
+    // What the store notes about its blobs, and the log's lines about them.
+    blob_notes: Receiver<BlobNote>
+    blob_log: BlobLog
     calls: List<Call> = List<Call>()
     ci_waits: List<CiWait> = List<CiWait>()
     uploads: List<Upload> = List<Upload>()
@@ -1341,7 +1888,7 @@ struct Loop {
     tickets: u64 = 0
     // The index served, or none before one is signed, when it was issued, and when the loop asks
     // for the next one.
-    index: List<u8>? = none
+    index: Document? = none
     index_issued: i64 = 0
     timer: SignTimer
     // The latest time the database was swept at. A CI token is checked at no earlier time, so a
@@ -1352,8 +1899,13 @@ struct Loop {
     // The webhooks, and the attempts on their way.
     hooks: WebhookDb
     sends: List<Outgoing> = List<Outgoing>()
+    // The long bodies coming in, and those that ended since `forget_ended` looked last.
+    coming: List<Coming> = List<Coming>()
     // Image uploads being taken in, and the media host, when the settings have one.
     media_limits: MediaLimits
+    // What a test starts this program with to take an image in (`take_upload`).
+    image_start: List<String> = []
+    image_jail: Jail
     taken: Receiver<Taken>
     taken_to: Sender<Taken>
     media_uploads: List<MediaUpload> = List<MediaUpload>()
@@ -1385,6 +1937,9 @@ impl Loop {
         // The limits keep an upload under 4 GiB, so this loses nothing. An admin's longest write
         // fits too, however low the limit is set: the upload route checks its own.
         server.max_body = usize.wrap(settings.limits.upload_bytes).max(mcp.BODY_MAX).max(PROJECT_BODY_MAX)
+        server.max_connections = CONNECTIONS_MAX
+        server.send_timeout_ms = SEND_MS
+        server.headers_first = true
         let waker = match server.waker() {
             ok(w) => w,
             err(e) => fail "{e}",
@@ -1415,6 +1970,8 @@ impl Loop {
         let store_asks = asks.sender()
         var store_answers = Receiver<StoreAnswer>()
         var opened = Receiver<String?>()
+        let blob_notes = Receiver<BlobNote>()
+        let blob_log = BlobLog.new(if let m = settings.media { some(m.public_url.copy()) } else { none })
         let media_limits = MediaLimits {}
         // The media host starts first, so the store's thread can wake it.
         let image_answers = Receiver<StoreAnswer>()
@@ -1436,7 +1993,7 @@ impl Loop {
             })
         }
         let image_waker = if let h = image_host { some(h.waker) } else { none }
-        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker, images: images, image_waker: image_waker, image_max: media_limits.output_bytes.max(media_limits.trailer_bytes) }) }
+        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), notes: blob_notes.sender(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker, images: images, image_waker: image_waker, image_max: media_limits.output_bytes.max(media_limits.trailer_bytes) }) }
         if let why = opened.wait() ?? some(String("the store's thread ended")) {
             store_thread.join()
             if let h = image_host.take() {
@@ -1458,8 +2015,10 @@ impl Loop {
         let inspected_to = inspected.sender()
         let taken = Receiver<Taken>()
         let taken_to = taken.sender()
+        let jail = if let _ = settings.media { Jail.find() } else { Jail {} }
         var l = Loop {
             media_limits: media_limits,
+            image_jail: jail,
             taken: taken,
             taken_to: taken_to,
             image_host: image_host,
@@ -1472,7 +2031,7 @@ impl Loop {
             db: db,
             sweep_clock: SweepClock.new(swept_max),
             sign_in: sign_in,
-            keys_json: keys_json,
+            keys_json: Document.new(keys_json),
             ring: KeyRing.new(),
             key_fetch: none,
             inspected: inspected,
@@ -1480,11 +2039,32 @@ impl Loop {
             store_asks: store_asks,
             store_answers: store_answers,
             store_thread: store_thread,
+            blob_notes: blob_notes,
+            blob_log: blob_log,
             timer: SignTimer.new(),
             log: Locale.detect_system(),
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        if l.settings.forum_mode != ForumMode.Off {
+            match ForumReader.start(l.settings.store.copy(), waker, l.log) {
+                ok(reader) => l.forum_reader = some(reader),
+                err(e) => {
+                    l.close()
+                    fail e
+                },
+            }
+        }
+        // A stop between the catalog's change and the upload log's leaves an upload counted that was
+        // rejected, withdrawn or removed. Asked before any request is taken, so an upload of the same
+        // bytes is logged after the answer.
+        match l.db.kept_uploads() {
+            ok(kept) => l.store_asks.send(StoreAsk.Unkept(kept)),
+            err(e) => l.note("{e}"),
+        }
+        if not l.image_jail.trouble.is_empty() {
+            l.note(l.image_jail.trouble)
+        }
         return l
     }
 
@@ -1492,14 +2072,35 @@ impl Loop {
     fn run(mut self, stop: own Receiver<bool>) {
         var told = stop
         loop {
-            if let ServerEvent.Request(req) = self.server.next_event(TICK_MS) {
-                self.take(req, unix_now())
+            self.db.mend()
+            self.hooks.mend()
+            self.server.max_buffered = self.room_to_come()
+            match self.server.next_event(TICK_MS) {
+                some(ServerEvent.Headers(req)) => self.weigh(req, unix_now()),
+                some(ServerEvent.Request(req)) => {
+                    self.forget_ended()
+                    self.take(req, unix_now())
+                },
+                _ => {},
             }
             if pending() or told.next() != none {
                 break
             }
             let now = unix_now()
             self.store_done(now)
+            let completed = if let reader = mut self.forum_reader { reader.next() } else { none }
+            if let (at, page) = completed {
+                match page {
+                    ForumPage.Ready(reply) => self.send(at, reply),
+                    ForumPage.Failed(why) => {
+                        self.note(why)
+                        self.unavailable(at)
+                    },
+                }
+            }
+            while let note = self.blob_notes.next() {
+                if let line = self.blob_log.line(self.log, note, now) { eprintln(line) }
+            }
             self.inspections_done(now)
             self.media_done(now)
             self.calls_done(now)
@@ -1518,6 +2119,7 @@ impl Loop {
                     self.note("{e}")
                 }
                 self.store_asks.send(StoreAsk.Prune(now))
+                self.store_asks.send(StoreAsk.RemoveOwed(now))
                 if let err(e) = self.hooks.prune(now) {
                     self.note("{e}")
                 }
@@ -1533,6 +2135,13 @@ impl Loop {
             h.stop()
         }
         l.store_asks.send(StoreAsk.Stop)
+        if let reader = l.forum_reader.take() {
+            var waiting = reader.stop()
+            while not waiting.is_empty() {
+                let w = waiting.remove(0)
+                l.unavailable(w.at)
+            }
+        }
         while not l.uploads.is_empty() {
             let u = l.uploads.remove(0)
             u.thread.join()
@@ -1543,6 +2152,7 @@ impl Loop {
             u.thread.join()
             l.unavailable(u.at)
         }
+        l.image_jail.close()
         while not l.calls.is_empty() {
             let c = l.calls.remove(0)
             l.unavailable(c.at)
@@ -1557,7 +2167,11 @@ impl Loop {
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
+        l.hooks.mend()
         let now = unix_now()
+        while let note = l.blob_notes.next() {
+            if let line = l.blob_log.line(l.log, note, now) { eprintln(line) }
+        }
         while let a = l.store_answers.next() {
             match a {
                 StoreAnswer.Failed(_, why) => eprintln(directory_log_error(l.log, why)),
@@ -1598,6 +2212,25 @@ impl Loop {
         return named(details, String(key), self.login_of(owner), self.verified(who))
     }
 
+    // `owner` as shown to admins and the parties to a credit: `ACCOUNT` with `login`, null when the
+    // directory has none, and `verified`.
+    fn account_shown(self, owner: Owner) -> Json {
+        let Json.Object(m) = account_json(owner) else return Json.Null
+        var out = m.copy()
+        out.insert(String("login"), if let l = self.login_of(owner) { Json.Str(l) } else { Json.Null })
+        out.insert(String("verified"), Json.Bool(self.verified(Account { provider: owner.provider.copy(), account: owner.account.copy() })))
+        return Json.Object(out)
+    }
+
+    // The same account appears on every invitation in a list. Look up each login and
+    // verification just once per response.
+    fn credit_account(self, owner: Owner, shown: mut Map<Owner, Json>) -> Json {
+        if let account = shown.find(owner) { return account.copy() }
+        let account = self.account_shown(owner)
+        shown.insert(owner.copy(), account.copy())
+        return account
+    }
+
     fn login_of(self, owner: Owner) -> String? {
         return match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
             ok(l) => l,
@@ -1619,15 +2252,19 @@ impl Loop {
 
     fn send(mut self, at: own Parked, res: own Response) {
         if let id = at.rpc {
-            let doc = body_json(res.body) ?? Json.Null
+            // An answer may be longer than any request.
+            let doc = long_body_json(res.body, res.body.len()) ?? Json.Null
             let reply = if res.status < 300 { mcp.result(id, McpResult.Data(doc)) } else {
                 let code = field(doc, "error")
-                mcp.tool_error_text(id, if code.is_empty() { String("unavailable") } else { code })
+                let why = if at.says_why { field(doc, "message") } else { String() }
+                mcp.tool_error_text(id, if code.is_empty() { String("unavailable") } else if why.is_empty() { code } else { "{code}: {why}" })
             }
             self.server.respond(at.req, reply)
             return
         }
-        self.server.respond(at.req, res)
+        let r = route(at.req.method.copy(), at.req.path.copy(), self.callback.copy())
+        let shown = if r.any_site() { res.with_header(String("Access-Control-Allow-Origin"), String("*")) } else { res }
+        self.server.respond(at.req, shown)
     }
 
     fn unavailable(mut self, at: own Parked) {
@@ -1640,10 +2277,283 @@ impl Loop {
         self.send(at, too_busy(loc))
     }
 
+    // Enforce the operator's switch before accepting a body or asking for a session.
+    fn forum_denied(self, r: Route, loc: Locale) -> Response? {
+        match r {
+            Route.Forum(_) | Route.PostForum(_) => {
+                if self.settings.forum_mode == ForumMode.Off {
+                    return some(refusal(404, "not_found", directory_not_found(loc)))
+                }
+                if r.writes() and self.settings.forum_mode == ForumMode.ReadOnly {
+                    return some(refusal(403, "forum_read_only", directory_forum_read_only(loc)))
+                }
+            },
+            _ => {},
+        }
+        return none
+    }
+
+    // A request whose body hasn't been read: refused if it would be whatever the body says, else
+    // its body read, up to what its route takes. `take` has it next, and checks it again, as a key
+    // may have been revoked while the body came.
+    fn weigh(mut self, req: own Request, now: i64) {
+        let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
+        let loc = locale_of(req.header(String("Accept-Language")))
+        let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
+        match r {
+            Route.Unknown | Route.WrongMethod(_) => self.take(at.req, now),
+            // Routes for everyone, whose bodies are short.
+            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.ForumStatus | Route.Forum(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
+            Route.CiUpload => self.ci_upload(at, false, now),
+            Route.Mcp => {
+                match self.key_holder(at.req, loc, now) {
+                    ok(KeyHolder.Creator(account)) => self.read_long(at, account, mcp.BODY_MAX),
+                    ok(KeyHolder.Admin(_, _)) => self.read_body(at, LONG_BODY_MAX),
+                    err(res) => self.send(at, res),
+                }
+            },
+            _ => {
+                match self.session_for(at.req, r, loc, now) {
+                    ok((session, _)) => self.weigh_signed_in(at, r, session.account, now),
+                    err(res) => self.send(at, res),
+                }
+            },
+        }
+    }
+
+    // As `weigh`, for a route `account` is signed in to.
+    fn weigh_signed_in(mut self, at: own Parked, r: Route, account: Account, now: i64) {
+        if let res = self.barred(r, self.settings.is_admin(account.copy()), at.loc) {
+            self.send(at, res)
+            return
+        }
+        match r {
+            Route.Upload => self.weigh_upload(at, account, now),
+            Route.MediaUpload(_) => {
+                let what = MediaKind.of_name(param(form_decode(at.req.query.copy()), "kind")) else {
+                    self.bad_request(at)
+                    return
+                }
+                let max = self.media_limits.bytes_for(what)
+                match self.db.media_usage(account, now) {
+                    ok(usage) => {
+                        if let over = self.settings.limits.media_over(at.req.content_length() ?? 0, max, usage) {
+                            let res = over_limit(over, at.loc)
+                            self.send(at, res)
+                        } else {
+                            let least = self.encoded_max(what)
+                            self.read_long(at, account, usize.wrap(max), least)
+                        }
+                    },
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                    },
+                }
+            },
+            Route.SaveProject(_) => {
+                if (at.req.content_length() ?? 0) > u64(PROJECT_BODY_MAX) {
+                    let res = field_refusal(body_problem(PROJECT_BODY_MAX), at.loc)
+                    self.send(at, res)
+                } else {
+                    self.read_long(at, account, PROJECT_BODY_MAX)
+                }
+            },
+            _ => self.read_body(at, LONG_BODY_MAX),
+        }
+    }
+
+    // The most bytes an image of this kind may have once it's encoded again, or 0 for a trailer,
+    // which stays as long as it came.
+    fn encoded_max(self, what: MediaKind) -> u64 {
+        return match what {
+            MediaKind.Trailer => 0,
+            _ => self.media_limits.output_bytes,
+        }
+    }
+
+    // What `account` has uploaded, with the uploads that aren't answered yet: one is logged when
+    // it is.
+    fn usage(self, account: Account, now: i64) -> Usage ! SqliteError {
+        var u = try self.db.usage(account, now)
+        var sizes: List<u64> = []
+        for up in self.uploads {
+            if up.account == account {
+                sizes.push(up.size)
+            }
+        }
+        for w in self.waiting {
+            match w.then {
+                Then.Staged(who, size) => {
+                    if who == account {
+                        sizes.push(size)
+                    }
+                },
+                Then.McpStaged(_, who, size) => {
+                    if who == account {
+                        sizes.push(size)
+                    }
+                },
+                _ => {},
+            }
+        }
+        for size in sizes {
+            u.last_hour += 1
+            u.last_day += 1
+            u.bytes += size
+        }
+        return u
+    }
+
+    // An upload's body read, unless `account` is over a limit already or the body is too long.
+    fn weigh_upload(mut self, at: own Parked, account: Account, now: i64) {
+        let max = usize.wrap(self.settings.limits.upload_bytes)
+        match self.usage(account, now) {
+            ok(usage) => {
+                if let over = self.settings.limits.upload_over(at.req.content_length() ?? 0, usage) {
+                    let res = over_limit(over, at.loc)
+                    self.send(at, res)
+                } else {
+                    self.read_long(at, account, max)
+                }
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // As `read_body`, for a route `account` may send a body over `LONG_BODY_MAX` to, unless it
+    // has as much here as one account may already. One that may take more than it's long, as it's
+    // encoded again, counts as `least` bytes.
+    fn read_long(mut self, at: own Parked, account: Account, max: usize, least: u64 = 0) {
+        let bytes = at.req.content_length() ?? u64(max)
+        if bytes > u64(max) {
+            self.read_body(at, max)
+            return
+        }
+        let takes = bytes.max(least)
+        if not self.room_for(account, takes) {
+            self.busy(at)
+            return
+        }
+        self.coming.push(Coming { account: account.copy(), req: at.req.copy(), bytes: takes })
+        self.read_body(at, max)
+    }
+
+    // Whether there's room for a body of `account` that takes `bytes` bytes, beside those coming
+    // in and those held until they're answered. `BODIES_ROOM` accounts have to have as much here
+    // as they may before there's no room for another long one.
+    fn room_for(mut self, account: Account, bytes: u64) -> bool {
+        self.forget_ended()
+        let long = u64(LONG_BODY_MAX)
+        if bytes <= long {
+            var short: usize = 0
+            for c in self.coming {
+                if c.bytes <= long and c.account == account {
+                    short += 1
+                }
+            }
+            return short < ACCOUNT_SHORT_MAX
+        }
+        var here = self.held()
+        for c in self.coming {
+            here.push(Held { account: some(c.account.copy()), bytes: c.bytes })
+        }
+        var (count, longs) = (0usize, 0usize)
+        var (sum, all) = (bytes, bytes)
+        for b in here {
+            if b.bytes <= long {
+                continue
+            }
+            longs += 1
+            all += b.bytes
+            if b.account == some(account.copy()) {
+                count += 1
+                sum += b.bytes
+            }
+        }
+        let most = u64(self.server.max_body)
+        return count < ACCOUNT_BODIES_MAX and sum <= most and longs < BODIES_ROOM * ACCOUNT_BODIES_MAX and all <= u64(BODIES_ROOM) * most
+    }
+
+    // The most the server may hold of what's coming in: the room of the short bodies, and what
+    // those held until they're answered leave of the long ones'.
+    fn room_to_come(self) -> usize {
+        var held: u64 = 0
+        for b in self.held() {
+            held += b.bytes
+        }
+        let room = u64(BODIES_ROOM * self.server.max_body + SHORT_ROOM)
+        return usize.wrap(room - held.min(room))
+    }
+
+    // What's held for the requests that aren't answered yet.
+    fn held(self) -> List<Held> {
+        var out: List<Held> = []
+        for w in self.ci_waits {
+            if let b = w.at.held { out.push(b.copy()) }
+        }
+        for u in self.uploads {
+            if let b = u.at.held { out.push(b.copy()) }
+        }
+        for u in self.media_uploads {
+            if let b = u.at.held { out.push(b.copy()) }
+        }
+        for w in self.waiting {
+            if let b = w.at.held { out.push(b.copy()) }
+        }
+        return out
+    }
+
+    // Whether an upload of `account` whose body is in may be held until it's answered. A long one
+    // takes the room it had while it came. A short one waits for the store like other requests.
+    fn may_keep(mut self, account: Account, bytes: u64) -> bool {
+        if bytes <= u64(LONG_BODY_MAX) {
+            return self.waiting.len() < PUBLIC_WAITING_MAX
+        }
+        return self.room_for(account, bytes)
+    }
+
+    // Lets go of the bodies that have come, or won't any more. A body that has come is
+    // forgotten before its request is answered, since the next one on its connection can be
+    // anyone's: the proxy keeps its connections. If it's held on, its `Parked` says so.
+    fn forget_ended(mut self) {
+        var i: usize = 0
+        while i < self.coming.len() {
+            if self.server.reading(self.coming[i].req) {
+                i += 1
+            } else {
+                _ = self.coming.remove(i)
+            }
+        }
+    }
+
+    // The body of a request read, unless it says it's over `max` bytes.
+    fn read_body(mut self, at: own Parked, max: usize) {
+        let bytes = at.req.content_length() ?? u64(max)
+        if bytes > u64(max) {
+            let res = refusal(413, "body_too_large", directory_bad_request(at.loc))
+            self.send(at, res)
+            return
+        }
+        self.server.body_timeout_ms = if bytes > u64(LONG_BODY_MAX) { LONG_BODY_MS } else { SHORT_BODY_MS }
+        self.server.read_body(at.req, max)
+    }
+
     fn take(mut self, req: own Request, now: i64) {
         let loc = locale_of(req.header(String("Accept-Language")))
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
         let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
         if public_wait(r) and self.waiting.len() >= PUBLIC_WAITING_MAX {
             self.busy(at)
             return
@@ -1652,22 +2562,22 @@ impl Loop {
             Route.Unknown => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             Route.WrongMethod(allowed) => self.send(at, refusal(405, "wrong_method", directory_wrong_method(loc, String(allowed))).with_header(String("Allow"), String(allowed))),
             Route.Keys => {
-                let keys = document(self.keys_json.copy())
+                let keys = self.keys_json.answer(at.req.header(String("Accept-Encoding")))
                 self.send(at, keys)
             },
             Route.IndexDoc => {
-                if let text = self.index.copy() {
-                    self.send(at, document(text))
-                } else {
+                let index = self.index?.answer(at.req.header(String("Accept-Encoding"))) else {
                     self.unavailable(at)
+                    return
                 }
+                self.send(at, index)
             },
             Route.Blob(digest) => {
                 let t = self.ticket()
                 if at.req.method == "HEAD" {
                     self.store_asks.send(StoreAsk.Head(t, digest))
                 } else {
-                    self.store_asks.send(StoreAsk.Download(t, digest, now))
+                    self.store_asks.send(StoreAsk.Download(t, digest, downloader(at.req.headers, at.req.client), now))
                 }
                 self.park(t, at, Then.Blob)
             },
@@ -1684,6 +2594,24 @@ impl Loop {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Listing(t, id.copy(), now))
                 self.park(t, at, Then.Listing(id))
+            },
+            Route.ForumStatus => {
+                let mode = match self.settings.forum_mode {
+                    ForumMode.Off => "off",
+                    ForumMode.ReadOnly => "read_only",
+                    ForumMode.On => "on",
+                }
+                self.send(at, answer(200, wrapped("mode", Json.Str(String(mode)))))
+            },
+            Route.Forum(thread) => self.read_forum(at, thread, now),
+            Route.Search => {
+                let (text, limit) = search_of(at.req.query.copy()) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.FindListed(t, text, limit, now))
+                self.park(t, at, Then.Search)
             },
             Route.CountView(id) => {
                 if not same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
@@ -1724,15 +2652,64 @@ impl Loop {
             },
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
-            Route.CiUpload => self.ci_upload(at, now),
+            Route.CiUpload => self.ci_upload(at, true, now),
             Route.Mcp => self.mcp(at, now),
             Route.Featured => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Featured(t))
-                self.park(t, at, Then.Featured)
+                self.park(t, at, Then.Featured(false))
             },
             _ => self.signed_in_route(at, r, now),
         }
+    }
+
+    // The moderator view and the write checks must agree on accounts protected from blocks.
+    fn forum_admins(self) -> List<Owner> {
+        var admins: List<Owner> = []
+        for account in self.settings.admins { admins.push(owner_of(account)) }
+        return admins
+    }
+
+    // A missing or expired session may still read public posts. The caller cannot
+    // put an identity or an admin flag into either the URL or the request body.
+    fn read_forum(mut self, at: own Parked, thread: i64, now: i64) {
+        let query = forum_query(at.req.query.copy(), thread) else {
+            self.bad_request(at)
+            return
+        }
+        let token = cookie(at.req.header(String("Cookie")), SESSION_COOKIE) ?? String()
+        let session = match self.db.session(token, now) {
+            ok(found) => found,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let loc = at.loc
+        let admin = if let s = session { self.settings.is_admin(s.account.copy()) } else { false }
+        if (query.filter == "reported" or query.filter == "hidden" or query.filter == "blocked") and not admin {
+            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+            return
+        }
+        if (query.filter == "mine" or query.filter == "following") and session == none {
+            self.send(at, refusal(401, "signed_out", directory_signed_out(loc)))
+            return
+        }
+        let actor = if let s = session { some(owner_of(s.account)) } else { none }
+        let full = if let r = self.forum_reader { r.waiting.len() >= FORUM_WAITING_MAX } else { false }
+        if full {
+            self.busy(at)
+            return
+        }
+        let admins = if admin { self.forum_admins() } else { List<Owner>() }
+        let reader = mut self.forum_reader else {
+            self.unavailable(at)
+            return
+        }
+        let request = ForumRequest { actor: actor, admin: admin, admins: admins, thread: thread, query: query, now: now }
+        reader.waiting.push(ForumWait { at: at, request: request })
+        if reader.waiting.len() == 1 { reader.send_first() }
     }
 
     // Waits for the store's answer to the ask with ticket `t`, then does `then` with it.
@@ -1743,9 +2720,13 @@ impl Loop {
     // Asks the store what a creator page asked for, and answers with it.
     fn studio(mut self, at: own Parked, ask: own StudioAsk) {
         let key = match ask {
-            StudioAsk.Projects(_) => "projects",
-            StudioAsk.Save(_, _, _, _) => "project",
+            StudioAsk.Projects(_) => "drafts",
+            StudioAsk.Project(_, _) | StudioAsk.Save(_, _, _, _) => "project",
             StudioAsk.Remove(_, _) => "removed",
+            StudioAsk.Withdraw(_, _) => "withdrawn",
+            StudioAsk.TakeOut(_, _, _, _) => "removal",
+            StudioAsk.Credits(_, _) => "credits",
+            StudioAsk.InviteCredit(_, _, _) | StudioAsk.AcceptCredit(_, _) | StudioAsk.RemoveCredit(_, _) => "changed",
             _ => "profile",
         }
         let t = self.ticket()
@@ -1777,6 +2758,8 @@ impl Loop {
             },
             Route.Verify(provider, who) => return try self.verified_reply(Account { provider: provider.copy(), account: who.copy() }, true, account, now),
             Route.Unverify(provider, who) => return try self.verified_reply(Account { provider: provider.copy(), account: who.copy() }, false, account, now),
+            Route.VerifyLogin(login) => return try self.verified_login_reply(login, true, account, loc, now),
+            Route.UnverifyLogin(login) => return try self.verified_login_reply(login, false, account, loc, now),
             Route.AdminKeys => {
                 var items: List<Json> = []
                 for key in try self.db.admin_keys(account, now) { items.push(admin_key_json(key)) }
@@ -1798,14 +2781,26 @@ impl Loop {
         }
     }
 
-    // `target` verified, or no longer, on the admin `by`'s say: whether it is now, and whether
-    // that changed anything.
+    // `target` verified, or no longer, on the admin `by`'s say: whether it is now, whether that
+    // changed anything, and whose account it was.
     fn verified_reply(self, target: Account, verify: bool, by: Account, now: i64) -> Response ! SqliteError {
         let did = try self.db.set_verified(target, verify, by, now)
+        let login = try self.db.login(target)
         var body = LinkedMap<String, Json>()
         body.insert(String("verified"), Json.Bool(verify))
         body.insert(String("changed"), Json.Bool(did))
+        body.insert(String("account"), account_json(owner_of(target.copy())))
+        body.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
         return answer(200, Json.Object(body))
+    }
+
+    // As `verified_reply`, for the one account that last signed in as `login`. When several did,
+    // the login doesn't say which is meant.
+    fn verified_login_reply(self, login: String, verify: bool, by: Account, loc: Locale, now: i64) -> Response ! SqliteError {
+        return match login_owner(try self.db.accounts_of(login), login, loc) {
+            ok(account) => try self.verified_reply(account, verify, by, now),
+            err(res) => res,
+        }
     }
 
     fn creator_key_reply(self, request: Route, account: Account, loc: Locale, now: i64) -> Response ! SqliteError {
@@ -1831,33 +2826,57 @@ impl Loop {
         }
     }
 
+    // Whose key a request to `POST /mcp` has, or its answer: it must have come from the
+    // directory's own origin or none, as JSON, with a creator's key, or an unexpired one of an
+    // account that's still an admin.
+    fn key_holder(self, req: Request, loc: Locale, now: i64) -> KeyHolder ! Response {
+        if not same_site(req.header(String("Origin")), req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
+            fail refusal(403, "cross_site", directory_cross_site(loc))
+        }
+        let token = bearer(req.header(String("Authorization"))) ?? String()
+        let holder = if token.starts_with("admin_") {
+            match self.db.admin_account(token, now) {
+                ok(some((account, key))) => KeyHolder.Admin(account, key),
+                ok(none) => fail refusal(401, "admin_key", directory_signed_out(loc)),
+                err(e) => {
+                    self.note("{e}")
+                    fail refusal(503, "unavailable", directory_unavailable(loc))
+                },
+            }
+        } else {
+            match self.db.creator_account(token) {
+                ok(some(account)) => KeyHolder.Creator(account),
+                ok(none) => fail refusal(401, "creator_key", directory_signed_out(loc)),
+                err(e) => {
+                    self.note("{e}")
+                    fail refusal(503, "unavailable", directory_unavailable(loc))
+                },
+            }
+        }
+        if let KeyHolder.Admin(account, _) = holder {
+            if not self.settings.is_admin(account.copy()) {
+                fail refusal(403, "admins_only", directory_admins_only(loc))
+            }
+        }
+        let media = (req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
+        if media != "application/json" {
+            fail refusal(415, "content_type", directory_bad_request(loc))
+        }
+        return holder
+    }
+
     fn mcp(mut self, at: own Parked, now: i64) {
         let loc = at.loc
-        if not same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
-            self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
-            return
-        }
-        let token = bearer(at.req.header(String("Authorization"))) ?? String()
-        if token.starts_with("admin_") {
-            self.admin_mcp(at, token, now)
-            return
-        }
-        let account = match self.db.creator_account(token) {
-            ok(some(a)) => a,
-            ok(none) => {
-                self.send(at, refusal(401, "creator_key", directory_signed_out(loc)))
+        let account = match self.key_holder(at.req, loc, now) {
+            ok(KeyHolder.Creator(a)) => a,
+            ok(KeyHolder.Admin(a, key)) => {
+                self.admin_mcp(at, a, key, now)
                 return
             },
-            err(e) => {
-                self.note("{e}")
-                self.unavailable(at)
+            err(res) => {
+                self.send(at, res)
                 return
             },
-        }
-        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
-        if media != "application/json" {
-            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
-            return
         }
         if at.req.body.len() > mcp.BODY_MAX {
             self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
@@ -1869,20 +2888,13 @@ impl Loop {
         match mcp.read(body) {
             mcp.Request.Reply(reply) => self.send(parked, reply),
             mcp.Request.Work(id, Tool.Upload(draft, encoded), _) => {
-                let cap = usize.wrap(self.settings.limits.upload_bytes).min(mcp.BUNDLE_MAX)
-                if encoded.len() > 4 * ((cap + 2) / 3) {
-                    self.send(parked, mcp.tool_error(id, "bundle_too_large"))
-                    return
+                match mcp.bundle_of(encoded, mcp.bundle_max(self.settings.limits.upload_bytes)) {
+                    ok(bytes) => parked.req.body = bytes,
+                    err(why) => {
+                        self.send(parked, mcp.tool_error_text(id, why))
+                        return
+                    },
                 }
-                let bytes = from_base64(encoded) else {
-                    self.send(parked, mcp.tool_error(id, "invalid_bundle_encoding"))
-                    return
-                }
-                if bytes.is_empty() or bytes.len() > cap {
-                    self.send(parked, mcp.tool_error(id, "invalid_bundle_size"))
-                    return
-                }
-                parked.req.body = bytes
                 self.upload(parked, account, none, now, some(McpUpload { id: id, draft: draft }), none)
             },
             mcp.Request.Work(id, Tool.Events(project, after), _) => {
@@ -1904,38 +2916,20 @@ impl Loop {
                     return
                 }
                 let ticket = self.ticket()
-                self.store_asks.send(StoreAsk.Mcp(ticket, tool, owner_of(account)))
+                let ask = match tool {
+                    Tool.TakeOut(project, digest, confirm) => StoreAsk.Studio(ticket, StudioAsk.TakeOut(owner_of(account), project, digest, if confirm { some(now) } else { none })),
+                    _ => StoreAsk.Mcp(ticket, tool, owner_of(account)),
+                }
+                self.store_asks.send(ask)
                 self.park(ticket, parked, Then.Mcp(id, resource))
             },
         }
     }
 
-    // `POST /mcp` with an admin MCP key, which came from the directory's own origin or none: the
-    // key must be unexpired and its account still an admin. Each tool runs one admin route as
-    // that account, answered as the tool's result, and goes in the operator's log.
-    fn admin_mcp(mut self, at: own Parked, token: String, now: i64) {
+    // `POST /mcp` with the MCP key of this ID of `account`, an admin: each tool runs one admin
+    // route as that account, answered as the tool's result, and goes in the operator's log.
+    fn admin_mcp(mut self, at: own Parked, account: Account, key: String, now: i64) {
         let loc = at.loc
-        let (account, key) = match self.db.admin_account(token, now) {
-            ok(some(found)) => found,
-            ok(none) => {
-                self.send(at, refusal(401, "admin_key", directory_signed_out(loc)))
-                return
-            },
-            err(e) => {
-                self.note("{e}")
-                self.unavailable(at)
-                return
-            },
-        }
-        if not self.settings.is_admin(account.copy()) {
-            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
-            return
-        }
-        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
-        if media != "application/json" {
-            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
-            return
-        }
         if at.req.body.len() > LONG_BODY_MAX {
             self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
             return
@@ -1962,51 +2956,64 @@ impl Loop {
                 parked.req.query = made.query
                 parked.req.body = made.body
                 parked.rpc = some(id)
+                parked.says_why = true
                 let session = Session { account: account.copy(), form_token: String(), expires: 0 }
                 self.account_route(parked, r, session, String(), true, now)
             },
         }
     }
 
-    // A route for a signed-in account: checks the session, and for a write that it came from the
-    // directory's own pages with the session's form token, and for an admin route the account.
-    fn signed_in_route(mut self, at: own Parked, r: Route, now: i64) {
-        let loc = at.loc
-        let token = cookie(at.req.header(String("Cookie")), SESSION_COOKIE) ?? String()
+    // The session a request to a route for a signed-in account has, and its cookie's token, or
+    // its answer: a write must have come from the directory's own pages with the session's form
+    // token.
+    fn session_for(self, req: Request, r: Route, loc: Locale, now: i64) -> (Session, String) ! Response {
+        let token = cookie(req.header(String("Cookie")), SESSION_COOKIE) ?? String()
         let session = match self.db.session(token.copy(), now) {
             ok(some(s)) => s,
-            ok(none) => {
-                self.send(at, refusal(401, "signed_out", directory_signed_out(loc)))
-                return
-            },
+            ok(none) => fail refusal(401, "signed_out", directory_signed_out(loc)),
             err(e) => {
                 self.note("{e}")
-                self.unavailable(at)
-                return
+                fail refusal(503, "unavailable", directory_unavailable(loc))
             },
         }
         if r.writes() {
-            let from_here = same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy())
-            let form = at.req.header(String(FORM_TOKEN_HEADER)) ?? String()
+            let from_here = same_site(req.header(String("Origin")), req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy())
+            let form = req.header(String(FORM_TOKEN_HEADER)) ?? String()
             if not from_here or not session.form_ok(form) {
-                self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
-                return
+                fail refusal(403, "cross_site", directory_cross_site(loc))
             }
         }
-        let admin = self.settings.is_admin(session.account.copy())
-        self.account_route(at, r, session, token, admin, now)
+        return (session, token)
+    }
+
+    // A route for a signed-in account: checks the session, and for an admin route the account.
+    fn signed_in_route(mut self, at: own Parked, r: Route, now: i64) {
+        match self.session_for(at.req, r, at.loc, now) {
+            ok((session, token)) => {
+                let admin = self.settings.is_admin(session.account.copy())
+                self.account_route(at, r, session, token, admin, now)
+            },
+            err(res) => self.send(at, res),
+        }
+    }
+
+    // The answer to a route whose account, an admin or not, can't use it, or none.
+    fn barred(self, r: Route, admin: bool, loc: Locale) -> Response? {
+        if r.admins_only() and not admin {
+            return some(refusal(403, "admins_only", directory_admins_only(loc)))
+        }
+        if r.media() and self.settings.media == none {
+            return some(refusal(404, "media_off", directory_media_off(loc)))
+        }
+        return none
     }
 
     // A route for `session`'s account, whose session cookie held `token`, checked as
     // `signed_in_route` checks it but for the admin role, checked here, and the waiting bound.
     fn account_route(mut self, at: own Parked, r: Route, session: Session, token: String, admin: bool, now: i64) {
         let loc = at.loc
-        if r.admins_only() and not admin {
-            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
-            return
-        }
-        if r.media() and self.settings.media == none {
-            self.send(at, refusal(404, "media_off", directory_media_off(loc)))
+        if let res = self.barred(r, admin, loc) {
+            self.send(at, res)
             return
         }
         if signed_in_wait(r) and self.waiting.len() >= PUBLIC_WAITING_MAX {
@@ -2014,7 +3021,7 @@ impl Loop {
             return
         }
         match r {
-            Route.Verified | Route.Verify(_, _) | Route.Unverify(_, _) | Route.AdminKeys | Route.IssueAdminKey | Route.RevokeAdminKey(_) => {
+            Route.Verified | Route.Verify(_, _) | Route.Unverify(_, _) | Route.VerifyLogin(_) | Route.UnverifyLogin(_) | Route.AdminKeys | Route.IssueAdminKey | Route.RevokeAdminKey(_) => {
                 match self.admin_reply(r, session.account.copy(), loc, now) {
                     ok(reply) => self.send(at, reply),
                     err(e) => {
@@ -2025,7 +3032,8 @@ impl Loop {
             },
             Route.Session => {
                 let verified = self.verified(session.account)
-                self.send(at, answer(200, session_json(session, admin, verified)))
+                let login = self.login_of(Owner { provider: session.account.provider.copy(), account: session.account.account.copy() })
+                self.send(at, answer(200, session_json(session, admin, verified, login)))
             },
             Route.CreatorKeys | Route.IssueCreatorKey | Route.RevokeCreatorKey(_) => {
                 match self.creator_key_reply(r, session.account.copy(), loc, now) {
@@ -2035,6 +3043,29 @@ impl Loop {
                         self.unavailable(at)
                     },
                 }
+            },
+            Route.PostForum(thread) => {
+                let body = long_body_json(at.req.body, LONG_BODY_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                if not at.req.query.is_empty() {
+                    self.bad_request(at)
+                    return
+                }
+                let action = field(body, "action")
+                let restricted = match action {
+                    "moderate" | "dismiss" | "block" | "unblock" | "hide_all" | "lock" | "erase_account" => true,
+                    _ => false,
+                }
+                if restricted and not admin {
+                    self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+                    return
+                }
+                let request = ForumRequest { actor: some(owner_of(session.account)), admin: admin, admins: self.forum_admins(), thread: thread, body: some(body), now: now }
+                let ticket = self.ticket()
+                self.store_asks.send(StoreAsk.ForumWrite(ticket, request))
+                self.park(ticket, at, Then.Plain)
             },
             Route.SignOut => {
                 if let err(e) = self.db.end_session(token) {
@@ -2063,6 +3094,9 @@ impl Loop {
                 self.store_asks.send(StoreAsk.UploadState(t, digest.copy(), owner_of(session.account)))
                 self.park(t, at, Then.Plain)
             },
+            Route.WithdrawUpload(digest) => self.studio(at, StudioAsk.Withdraw(owner_of(session.account), digest.copy())),
+            Route.Removal(id, digest) => self.studio(at, StudioAsk.TakeOut(owner_of(session.account), id.copy(), digest.copy(), none)),
+            Route.TakeOut(id, digest) => self.studio(at, StudioAsk.TakeOut(owner_of(session.account), id.copy(), digest.copy(), some(now))),
             Route.Uploads => {
                 let page = page_of(at.req.query.copy(), true, PAGE_SIZE, PAGE_MAX) else {
                     self.bad_request(at)
@@ -2083,9 +3117,10 @@ impl Loop {
                 self.park(t, at, Then.Plain)
             },
             Route.Projects => self.studio(at, StudioAsk.Projects(owner_of(session.account))),
+            Route.Project(id) => self.studio(at, StudioAsk.Project(owner_of(session.account), id.copy())),
             Route.SaveProject(id) => {
                 let fields = long_body_json(at.req.body, PROJECT_BODY_MAX) else {
-                    self.bad_request(at)
+                    self.send(at, field_refusal(body_problem(PROJECT_BODY_MAX), loc))
                     return
                 }
                 let revision: i64 = match fields.get(String("revision")) ?? Json.Null {
@@ -2094,17 +3129,42 @@ impl Loop {
                     _ => -1,
                 }
                 if revision < 0 {
-                    self.bad_request(at)
+                    let problem = field_problem(String("revision"), String("it isn't a whole number from 1 to 2147483647"))
+                    self.send(at, field_refusal(problem, loc))
                     return
                 }
                 self.studio(at, StudioAsk.Save(owner_of(session.account), id.copy(), revision, fields))
             },
             Route.RemoveProject(id) => self.studio(at, StudioAsk.Remove(owner_of(session.account), id.copy())),
-            Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
-            Route.SetProfile => {
-                let profile = profile_in(body_json(at.req.body) ?? Json.Null) else {
+            Route.Credits(id) => self.studio(at, StudioAsk.Credits(owner_of(session.account), id.copy())),
+            Route.InviteCredit(id) => {
+                let login = credit_login(body_json(at.req.body) ?? Json.Null) else {
                     self.bad_request(at)
                     return
+                }
+                let accounts = match self.db.accounts_of(login) {
+                    ok(found) => found,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                // A login can change hands. Never disclose the possible matches, or even
+                // whether there was one, until the store has checked who owns the plugin.
+                let creator: Owner? = if accounts.len() == 1 { some(owner_of(accounts[0])) } else { none }
+                self.studio(at, StudioAsk.InviteCredit(owner_of(session.account), id.copy(), creator))
+            },
+            Route.AcceptCredit(credit) => self.studio(at, StudioAsk.AcceptCredit(owner_of(session.account), credit)),
+            Route.RemoveCredit(credit) => self.studio(at, StudioAsk.RemoveCredit(owner_of(session.account), credit)),
+            Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
+            Route.SetProfile => {
+                let profile = match profile_in(body_json(at.req.body) ?? Json.Null) {
+                    ok(p) => p,
+                    err(problem) => {
+                        self.send(at, field_refusal(problem, loc))
+                        return
+                    },
                 }
                 self.studio(at, StudioAsk.SetProfile(owner_of(session.account), profile, now))
             },
@@ -2141,11 +3201,19 @@ impl Loop {
                 self.park(t, at, Then.Pending(page.limit))
             },
             Route.Decide(digest) => {
-                let given = decision_in(long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null) else {
+                let doc = long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null
+                let given = decision_in(doc) else {
                     self.bad_request(at)
                     return
                 }
                 let (decision, confirms, feedback) = given
+                let seen = match seen_in(doc) {
+                    ok(s) => s,
+                    err(_) => {
+                        self.bad_request(at)
+                        return
+                    },
+                }
                 if feedback_problem(feedback.copy()) != none {
                     self.send(at, refusal(400, "bad_feedback", directory_feedback(loc, FEEDBACK_MAX)))
                     return
@@ -2155,7 +3223,7 @@ impl Loop {
                     _ => false,
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, seen, owner_of(session.account), now))
                 self.park(t, at, Then.Decided(digest.copy(), rejects))
             },
             Route.Publish(digest) => {
@@ -2201,10 +3269,35 @@ impl Loop {
                     self.bad_request(at)
                     return
                 }
-                let (to, reason) = given
+                let (from, to, reason) = given
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Force(t, id.copy(), to, reason, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Force(t, id.copy(), from.copy(), to.copy(), reason, owner_of(session.account), now))
+                self.park(t, at, Then.Handed(from, to))
+            },
+            Route.AdminUpload(digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.DetailsOf(t, digest.copy()))
+                self.park(t, at, Then.Upload)
+            },
+            Route.AdminPlugin(id) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.PluginOf(t, id.copy()))
                 self.park(t, at, Then.Plain)
+            },
+            Route.AdminCreator(provider, account) => self.creator_for_admin(at, Owner { provider: provider.copy(), account: account.copy() }),
+            Route.AdminCreatorLogin(login) => {
+                let accounts = match self.db.accounts_of(login) {
+                    ok(a) => a,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                match login_owner(accounts, login, loc) {
+                    ok(account) => self.creator_for_admin(at, owner_of(account)),
+                    err(res) => self.send(at, res),
+                }
             },
             Route.Decisions => {
                 let t = self.ticket()
@@ -2216,22 +3309,30 @@ impl Loop {
                     self.bad_request(at)
                     return
                 }
-                let shelves = match shelves_of(doc.copy()) {
-                    ok(s) => s,
+                let f = match featured_of(doc) {
+                    ok(given) => given,
                     err(p) => {
-                        self.send(at, refusal(400, "bad_shelves", p.describe(loc)))
-                        return
-                    },
-                }
-                let event = match event_of(doc) {
-                    ok(e) => e,
-                    err(p) => {
-                        self.send(at, refusal(400, "bad_shelves", p.describe(loc)))
+                        self.send(at, featured_refusal(p, loc))
                         return
                     },
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.SetFeatured(t, shelves, event, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.SetFeatured(t, f, set_at_in(doc), owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.AdminFeatured => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Featured(t))
+                self.park(t, at, Then.Featured(true))
+            },
+            Route.FindPlugins => {
+                let query = param(form_decode(at.req.query.copy()), "q")
+                if query.len() > FIND_BYTES_MAX {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.FindListed(t, query, FOUND_MAX, now))
                 self.park(t, at, Then.Plain)
             },
             Route.Webhooks => self.webhooks(at),
@@ -2322,9 +3423,19 @@ impl Loop {
         }
     }
 
+    fn creator_for_admin(mut self, at: own Parked, who: own Owner) {
+        let t = self.ticket()
+        self.store_asks.send(StoreAsk.PluginsOf(t, who))
+        self.park(t, at, Then.Plain)
+    }
+
     // `GET /api/v1/admin/webhooks`: every webhook, and the last deliveries and events.
     fn webhooks(mut self, at: own Parked) {
-        match self.webhooks_json() {
+        let page = page_of(at.req.query.copy(), true, LIST_MAX, LIST_MAX) else {
+            self.bad_request(at)
+            return
+        }
+        match self.webhooks_json(page.limit) {
             ok(body) => self.send(at, answer(200, body)),
             err(e) => {
                 self.note("{e}")
@@ -2333,17 +3444,17 @@ impl Loop {
         }
     }
 
-    fn webhooks_json(self) -> Json ! SqliteError {
+    fn webhooks_json(self, limit: usize) -> Json ! SqliteError {
         var hooks: List<Json> = []
         for h in try self.hooks.hooks() {
             hooks.push(hook_json(h))
         }
         var deliveries: List<Json> = []
-        for d in try self.hooks.deliveries(LIST_MAX) {
+        for d in try self.hooks.deliveries(limit) {
             deliveries.push(delivery_json(d))
         }
         var events: List<Json> = []
-        for e in try self.hooks.events(LIST_MAX) {
+        for e in try self.hooks.events(limit) {
             events.push(event_json(e))
         }
         var body = LinkedMap<String, Json>()
@@ -2434,16 +3545,13 @@ impl Loop {
     }
 
     // Keeps an event the store reported, for the webhooks sent its kind.
-    fn emit(self, kind: EventKind, data: own Json, now: i64) {
+    fn emit(mut self, kind: EventKind, data: own Json, now: i64) {
         if let err(e) = self.hooks.emit(kind, data, now) {
             self.note("{e}")
         }
     }
 
-    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once. Each
-    // goes to its destination with no redirect, and the HTTP client connects only to a public
-    // address, checked on the address it connects to, whatever the name resolved to. Where it
-    // can't check (Windows, CLX-695) the attempt fails without connecting.
+    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once.
     fn send_due(mut self, now: i64) {
         if self.sends.len() >= SENDS_MAX {
             return
@@ -2456,7 +3564,7 @@ impl Loop {
             },
         }
         for a in due {
-            let call = http.post(a.url.copy(), a.headers(), a.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX, http.Version.Http1, 0, CONNECT_TIMEOUT_MS, 0, true)
+            let call = a.send()
             call.wake_on(self.waker)
             self.sends.push(Outgoing { hook: a.hook, event: a.event.copy(), call: call })
         }
@@ -2470,12 +3578,8 @@ impl Loop {
                 i += 1
                 continue
             }
-            var s = self.sends.remove(i)
-            let status: u32? = match s.call.wait() {
-                ok(r) => some(r.status),
-                err(_) => none,
-            }
-            if let err(e) = self.hooks.finish(s.hook, s.event, status, now) {
+            let s = self.sends.remove(i)
+            if let err(e) = self.hooks.finish(s.hook, s.event, answer_status(s.call), now) {
                 self.note("{e}")
             }
         }
@@ -2596,8 +3700,9 @@ impl Loop {
     }
 
     // A CI upload: its bearer token is checked against GitHub Actions' key set, which is fetched
-    // when the service has none it trusts, and only a tag push or a release is taken.
-    fn ci_upload(mut self, at: own Parked, now: i64) {
+    // when the service has none it trusts, and only a tag push or a release is taken. One that
+    // isn't `whole` has its body read once its token is checked.
+    fn ci_upload(mut self, at: own Parked, whole: bool, now: i64) {
         let loc = at.loc
         let ci = self.settings.ci.copy() else {
             self.send(at, refusal(403, "ci_off", directory_ci_off(loc)))
@@ -2607,7 +3712,12 @@ impl Loop {
             self.send(at, refusal(401, "ci_token", directory_ci_token(loc, String("no bearer token"))))
             return
         }
-        self.ci_check(CiWait { at: at, token: token, retried: false }, ci, now)
+        // Only a token that could be good waits for the key set.
+        if let p = ci_token_problem(token, ci.audience.copy(), now.max(self.sweep_clock.latest)) {
+            self.send(at, refusal(401, "ci_token", directory_ci_token(loc, escaped(p.describe()))))
+            return
+        }
+        self.ci_check(CiWait { at: at, token: token, whole: whole, retried: false }, ci, now)
     }
 
     // Queues a CI upload whose token waits for the key set, or answers it busy when the queue
@@ -2617,7 +3727,11 @@ impl Loop {
             self.busy(w.at)
             return false
         }
-        self.ci_waits.push(w)
+        var waits = w
+        if waits.whole {
+            waits.at.held = some(Held { account: none, bytes: u64(waits.at.req.body.len()) })
+        }
+        self.ci_waits.push(waits)
         return true
     }
 
@@ -2653,7 +3767,7 @@ impl Loop {
                     self.send(w.at, refusal(401, "ci_token", why))
                     return
                 }
-                let again = CiWait { at: w.at, token: w.token, retried: true }
+                let again = CiWait { at: w.at, token: w.token, whole: w.whole, retried: true }
                 match self.ring.unknown_key(now) {
                     KeyStep.Fetch => {
                         if self.ci_push(again) {
@@ -2679,6 +3793,10 @@ impl Loop {
         let badge = official(t.copy(), ci.workflow)
         // Uploads from CI count against the repository owner's account, as the owner's own do.
         let account = Account { provider: String("github"), account: "{t.repository_owner_id}" }
+        if not w.whole {
+            self.weigh_upload(w.at, account, now)
+            return
+        }
         self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now, none, none)
     }
 
@@ -2701,7 +3819,12 @@ impl Loop {
         }
         let call = self.key_fetch.take() else return
         match fetched_keys(call) {
-            ok(keys) => self.ring.fetched(keys, self.key_fetch_at),
+            ok(got) => {
+                for why in got.skipped {
+                    eprintln(directory_log_ci_key_skipped(self.log, why))
+                }
+                self.ring.fetched(got.keys, self.key_fetch_at)
+            },
             err(why) => {
                 eprintln(directory_log_ci_keys(self.log, why))
                 self.ring.fetch_failed()
@@ -2724,7 +3847,8 @@ impl Loop {
     // on a thread of its own.
     fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64, rpc: own McpUpload?, said: own UploadDraft?) {
         let loc = at.loc
-        let usage = match self.db.usage(account.copy(), now) {
+        let size = u64(at.req.body.len())
+        let usage = match self.usage(account, now) {
             ok(u) => u,
             err(e) => {
                 self.note("{e}")
@@ -2732,12 +3856,16 @@ impl Loop {
                 return
             },
         }
-        if let over = self.settings.limits.upload_over(u64(at.req.body.len()), usage) {
+        if let over = self.settings.limits.upload_over(size, usage) {
             if let m = rpc.copy() {
                 self.send(at, mcp.tool_error(m.id.copy(), over_code(over)))
             } else {
                 self.send(at, over_limit(over, loc))
             }
+            return
+        }
+        if not self.may_keep(account, size) {
+            self.busy(at)
             return
         }
         if let over = self.inspections.take(account.label()) {
@@ -2767,9 +3895,9 @@ impl Loop {
             }
         }
         var parked = at
-        let size = u64(parked.req.body.len())
         let bytes = parked.req.body
         parked.req.body = List<u8>()
+        parked.held = some(Held { account: some(account.copy()), bytes: size })
         let ticket = self.ticket()
         let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
         self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, mcp: rpc, said: said, size: size, thread: thread })
@@ -2824,13 +3952,14 @@ impl Loop {
     // An image for the plugin ID `id` from `account`, its kind and alt text in the query:
     // refused over a limit, else read and encoded again on a thread of its own. It counts
     // against the account's image limits once it's taken in, whatever comes of it.
-    fn mcp_media(mut self, at: own Parked, name: String, project: own String, fields: Json, account: Account, now: i64) {
+    fn mcp_media(mut self, at: own Parked, name: String, project: own String, fields: own Json, account: Account, now: i64) {
         let loc = at.loc
         if self.settings.media == none {
             self.send(at, refusal(404, "media_off", directory_media_off(loc)))
             return
         }
-        if self.waiting.len() >= PUBLIC_WAITING_MAX {
+        // An image looks for room of its own.
+        if name != "upload_media" and self.waiting.len() >= PUBLIC_WAITING_MAX {
             self.busy(at)
             return
         }
@@ -2867,6 +3996,7 @@ impl Loop {
                     return
                 }
                 let url = field(fields, "url")
+                let alt = field(fields, "alt")
                 var given = at
                 if not url.is_empty() {
                     if not url_ok(url.copy()) {
@@ -2874,7 +4004,10 @@ impl Loop {
                         return
                     }
                 } else {
-                    let raw = field(fields, "base64")
+                    let Json.Str(raw) = take_member(fields, "base64") ?? Json.Null else {
+                        self.bad_request(given)
+                        return
+                    }
                     let cap = usize.wrap(self.media_limits.bytes_for(what))
                     if raw.len() > 4 * ((cap + 2) / 3) {
                         self.send(given, over_limit(Over.TooLarge(u64(cap)), loc))
@@ -2886,7 +4019,7 @@ impl Loop {
                     }
                     given.req.body = bytes
                 }
-                self.media_intake(given, project, account, now, what, field(fields, "alt"), url)
+                self.media_intake(given, project, account, now, what, alt, url)
             },
             _ => self.bad_request(at),
         }
@@ -2923,6 +4056,12 @@ impl Loop {
             self.send(at, over_limit(over, loc))
             return
         }
+        // One to fetch may be as long as its kind may.
+        let takes = (if url.is_empty() { size } else { self.media_limits.bytes_for(what) }).max(self.encoded_max(what))
+        if not self.may_keep(account, takes) {
+            self.busy(at)
+            return
+        }
         if let over = self.inspections.take(account.label()) {
             self.send(at, over_limit(over, loc))
             return
@@ -2936,9 +4075,10 @@ impl Loop {
         var parked = at
         let bytes = parked.req.body
         parked.req.body = List<u8>()
+        parked.held = some(Held { account: some(account.copy()), bytes: takes })
         let ticket = self.ticket()
         let thread = if url.is_empty() {
-            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+            unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
         } else {
             unsafe { Thread.spawn(MediaFetch { ticket: ticket, url: url, limit: usize.wrap(self.media_limits.bytes_for(what)), out: self.taken_to.copy(), waker: self.waker }) }
         }
@@ -2970,14 +4110,24 @@ impl Loop {
                             self.send(u.at, over_limit(over, loc))
                         } else {
                             let next = self.ticket()
-                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+                            let thread = unsafe { Thread.spawn(MediaTask { ticket: next, what: u.what, bytes: data, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
                             self.media_uploads.push(MediaUpload { ticket: next, at: u.at, account: u.account, id: u.id, what: u.what, alt: u.alt, thread: thread })
                         }
                     } else {
                         self.send(u.at, refusal(400, "media_fetch_failed", directory_bad_request(loc)))
                     }
                 },
-                Taken.Bad(_, why) => {
+                // The log says how its process ended, and the uploader that it can't be read.
+                Taken.Bad(_, TakeProblem.Ended(how)) => {
+                    self.note(how)
+                    let why = MediaRefusal.Unreadable(String("decoding it failed"))
+                    self.send(u.at, refusal(400, why.code(), why.describe(loc)))
+                },
+                Taken.Bad(_, TakeProblem.NotStarted(why)) => {
+                    self.note(why)
+                    self.unavailable(u.at)
+                },
+                Taken.Bad(_, TakeProblem.Refused(why)) => {
                     let status: u16 = match why {
                         MediaRefusal.TooLarge(_) => 413,
                         _ => 400,
@@ -3050,9 +4200,9 @@ impl Loop {
     // the timer says when to ask for the next.
     fn signed(mut self, a: own StoreAnswer, now: i64) {
         match a {
-            StoreAnswer.Index(text, issued, expires, reset) => {
+            StoreAnswer.Index(index, issued, expires, reset) => {
                 if let was = reset { eprintln(directory_log_index_reset(self.log, was, issued)) }
-                self.index = some(text.to_bytes())
+                self.index = some(index)
                 self.index_issued = issued
                 self.timer.signed(now, issued, expires)
             },
@@ -3063,9 +4213,15 @@ impl Loop {
             },
             StoreAnswer.Failed(_, why) => self.note(why),
             StoreAnswer.Event(kind, data) => self.emit(kind, data, now),
-            // A publish that came with an approval isn't in the served index yet.
+            StoreAnswer.Freed(digests) => {
+                for digest in digests {
+                    if let err(e) = self.db.drop_upload(digest.copy()) { self.note("{e}") }
+                }
+            },
+            // A publish that came with an approval, or a release its owner took out, isn't in the
+            // served index yet.
             StoreAnswer.Unserved(_, digest) => {
-                self.note("the publish of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
+                self.note("the publish or removal of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
                 self.timer.unserved(now)
             },
             _ => {},
@@ -3106,6 +4262,7 @@ impl Loop {
                     _ => self.unavailable(at),
                 }
             },
+            StoreAnswer.Forum(_, result) => self.send(at, forum_answer(result, loc)),
             StoreAnswer.Mcp(_, value) => {
                 match then {
                     Then.Mcp(id, resource) => self.send(at, mcp.result(id, value, resource)),
@@ -3117,7 +4274,32 @@ impl Loop {
                     _ => self.unavailable(at),
                 }
             },
-            StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b.bytes, b.release.id, b.release.version)),
+            StoreAnswer.Credits(_, rows) => {
+                var credits: List<Json> = []
+                var shown = Map<Owner, Json>()
+                for row in rows {
+                    var item = LinkedMap<String, Json>()
+                    item.insert(String("credit"), Json.Int(row.credit))
+                    item.insert(String("id"), Json.Str(row.id.copy()))
+                    item.insert(String("publisher"), self.credit_account(row.publisher, mut shown))
+                    item.insert(String("creator"), self.credit_account(row.creator, mut shown))
+                    item.insert(String("accepted"), Json.Bool(row.accepted))
+                    credits.push(Json.Object(item))
+                }
+                self.send(at, answer(200, wrapped("credits", Json.Array(credits))))
+            },
+            StoreAnswer.Blob(_, some((release, from))) => {
+                match from {
+                    MediaCopy.Bytes(bytes) => self.send(at, blob(bytes, release.id, release.version)),
+                    MediaCopy.File(path) => {
+                        let whole = Parked { req: asking_for_all(at.req), loc: loc }
+                        if let err(e) = self.server.respond_file(whole.req, path.copy(), blob_headers(release.id, release.version)) {
+                            self.note("{path}: {e}")
+                            self.unavailable(whole)
+                        }
+                    },
+                }
+            },
             StoreAnswer.BlobHead(_, some(info)) => self.send(at, blob_head(info.0, info.1, info.2)),
             StoreAnswer.Staged(_, s) => {
                 match then {
@@ -3159,38 +4341,104 @@ impl Loop {
                         body.insert(String("pending"), Json.Array(items))
                         body.insert(String("next"), next)
                     },
+                    Then.Upload => {
+                        body.insert(String("upload"), items[0].copy())
+                    },
                     _ => {
                         body.insert(String("decided"), Json.Array(items))
                     },
                 }
                 self.send(at, answer(200, Json.Object(body)))
             },
-            StoreAnswer.Featured(_, text) => {
-                // The store keeps them as `{"shelves": [...], "event": EVENT}`, in canonical form,
-                // with no `event` without one.
-                var shelves = Json.Array(List<Json>())
-                var event = Json.Null
-                if let t = text {
-                    match json.parse(t.copy()) {
-                        ok(doc) => {
-                            if let s = doc.get(String("shelves")) {
-                                shelves = s
-                            }
-                            if let e = doc.get(String("event")) {
-                                event = e
-                            }
+            StoreAnswer.Featured(_, set) => {
+                var f = Featured {}
+                var set_at = Json.Null
+                if let (text, when) = set {
+                    set_at = Json.Int(when)
+                    match stored_featured(text) {
+                        ok(kept) => {
+                            f = kept
                         },
                         err(e) => self.note("the featured shelves: {e}"),
                     }
                 }
                 var body = LinkedMap<String, Json>()
-                body.insert(String("shelves"), shelves)
-                body.insert(String("event"), event)
+                body.insert(String("shelves"), shelves_json(f))
+                body.insert(String("event"), featured_event_json(f))
+                if let Then.Featured(true) = then {
+                    body.insert(String("set_at"), set_at)
+                }
                 self.send(at, answer(200, Json.Object(body)))
             },
-            StoreAnswer.Shelved(_, none) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
-            StoreAnswer.Shelved(_, some(p)) => self.send(at, refusal(400, "bad_shelves", p.describe(loc))),
+            StoreAnswer.Shelved(_, FeaturedSet.Set(when)) => {
+                var body = LinkedMap<String, Json>()
+                body.insert(String("changed"), Json.Bool(true))
+                body.insert(String("set_at"), Json.Int(when))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.Shelved(_, FeaturedSet.Refused(p)) => self.send(at, featured_refusal(p, loc)),
+            StoreAnswer.Found(_, found, more) => {
+                var list: List<Json> = []
+                if let Then.Search = then {
+                    let media_url = self.media_url()
+                    for (l, _) in found {
+                        list.push(listed_json(l, media_url.copy(), false))
+                    }
+                    var body = LinkedMap<String, Json>()
+                    body.insert(String("as_of"), if self.index_issued > 0 { Json.Int(self.index_issued) } else { Json.Null })
+                    body.insert(String("listings"), Json.Array(list))
+                    body.insert(String("more"), Json.Bool(more))
+                    self.send(at, answer(200, Json.Object(body)))
+                    return
+                }
+                for (l, creator) in found {
+                    let verified = self.verified(Account { provider: l.owner.provider.copy(), account: l.owner.account.copy() })
+                    list.push(found_json(l, creator, verified))
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("plugins"), Json.Array(list))
+                body.insert(String("more"), Json.Bool(more))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.Plugin(_, id, owner, list, more) => {
+                var releases: List<Json> = []
+                for d in list {
+                    releases.push(self.with_name(release_json(d), "publisher", d.publisher.copy()))
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("id"), Json.Str(id))
+                body.insert(String("owner"), if let o = owner { self.account_shown(o) } else { Json.Null })
+                body.insert(String("releases"), Json.Array(releases))
+                body.insert(String("more"), Json.Bool(more))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.Plugins(_, who, list, more) => {
+                let login = self.login_of(who)
+                let verified = self.verified(Account { provider: who.provider.copy(), account: who.account.copy() })
+                if login == none and not verified and list.is_empty() {
+                    self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                    return
+                }
+                var plugins: List<Json> = []
+                for p in list { plugins.push(held_json(p)) }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("account"), account_json(who))
+                body.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
+                body.insert(String("verified"), Json.Bool(verified))
+                body.insert(String("plugins"), Json.Array(plugins))
+                body.insert(String("more"), Json.Bool(more))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            StoreAnswer.OwnerChanged(_, id) => self.send(at, refusal(409, "changed", directory_owner_changed(loc, id))),
             StoreAnswer.Changed(_, some(true)) => {
+                if let Then.Handed(from, to) = then {
+                    var body = LinkedMap<String, Json>()
+                    body.insert(String("changed"), Json.Bool(true))
+                    body.insert(String("from"), self.account_shown(from))
+                    body.insert(String("to"), self.account_shown(to))
+                    self.send(at, answer(200, Json.Object(body)))
+                    return
+                }
                 if let Then.Decided(digest, true) = then {
                     // A rejected upload stops counting against its uploader's storage.
                     if let err(e) = self.db.drop_upload(digest) {
@@ -3203,7 +4451,16 @@ impl Loop {
                 }
                 self.send(at, answer(200, wrapped("changed", Json.Bool(true))))
             },
+            StoreAnswer.Changed(_, none) => {
+                // Its publisher may have withdrawn an upload an admin still has on screen.
+                let gone = match then {
+                    Then.Decided(_, _) => directory_release_withdrawn(loc),
+                    _ => directory_not_found(loc),
+                }
+                self.send(at, refusal(404, "not_found", gone))
+            },
             StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
+            StoreAnswer.Restaged(_) => self.send(at, refusal(409, "changed", directory_release_restaged(loc))),
             StoreAnswer.Counted(_, true) => self.send(at, answer(200, wrapped("counted", Json.Bool(true)))),
             StoreAnswer.Counted(_, false) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             StoreAnswer.Activity(_, days) => self.send(at, answer(200, wrapped("activity", activity_json(days)))),
@@ -3364,6 +4621,20 @@ fn over_code(over: Over) -> str {
     }
 }
 
+// The one account of `accounts`, those that last signed in as `login`, or why the login doesn't
+// say whose it is.
+fn login_owner(accounts: List<Account>, login: String, loc: Locale) -> Account ! Response {
+    if accounts.is_empty() {
+        fail refusal(404, "unknown_login", directory_login_unknown(loc, login.copy()))
+    }
+    if accounts.len() > 1 {
+        var numbers: List<String> = []
+        for a in accounts { numbers.push(a.account.copy()) }
+        fail refusal(409, "shared_login", directory_login_shared(loc, login.copy(), numbers.join(", ")))
+    }
+    return accounts[0].copy()
+}
+
 // The publisher a signed-in account is to the store.
 fn owner_of(a: Account) -> Owner {
     return Owner { provider: a.provider.copy(), account: a.account.copy() }
@@ -3388,6 +4659,8 @@ fn signed_in_wait(r: Route) -> bool {
         Route.Verified => false,
         Route.Verify(_, _) => false,
         Route.Unverify(_, _) => false,
+        Route.VerifyLogin(_) => false,
+        Route.UnverifyLogin(_) => false,
         Route.AdminKeys => false,
         Route.IssueAdminKey => false,
         Route.RevokeAdminKey(_) => false,
@@ -3399,6 +4672,9 @@ fn signed_in_wait(r: Route) -> bool {
         Route.ResumeWebhook(_) => false,
         Route.RotateWebhook(_) => false,
         Route.RetryWebhook(_) => false,
+        // These look for room of their own.
+        Route.Upload => false,
+        Route.MediaUpload(_) => false,
         _ => true,
     }
 }
@@ -3409,6 +4685,7 @@ fn public_wait(r: Route) -> bool {
         Route.Blob(_) => true,
         Route.Listings => true,
         Route.Listing(_) => true,
+        Route.Search => true,
         Route.CountView(_) => true,
         Route.CountSave(_) => true,
         Route.Publisher(_, _) => true,
@@ -3438,7 +4715,7 @@ fn ci_source(f: CiFacts) -> CiSource {
 }
 
 // The key set a fetch gave.
-fn fetched_keys(call: own http.Request) -> CiKeys ! String {
+fn fetched_keys(call: own http.Request) -> FetchedKeys ! String {
     var c = call
     let resp = match c.wait() {
         ok(r) => r,
@@ -3460,14 +4737,16 @@ fn param(pairs: List<(String, String)>, name: str) -> String {
     return String()
 }
 
-// `GET /api/v1/session`: who is signed in, the form token their writes send, whether they're an
-// admin and whether one verified them, and when the session ends.
-fn session_json(s: Session, admin: bool, verified: bool) -> Json {
+// `GET /api/v1/session`: who is signed in, by account and the login it last signed in with, the
+// form token their writes send, whether they're an admin and whether one verified them, and when
+// the session ends.
+fn session_json(s: Session, admin: bool, verified: bool, login: String?) -> Json {
     var account = LinkedMap<String, Json>()
     account.insert(String("provider"), Json.Str(s.account.provider.copy()))
     account.insert(String("account_id"), Json.Str(s.account.account.copy()))
     var body = LinkedMap<String, Json>()
     body.insert(String("account"), Json.Object(account))
+    body.insert(String("login"), if let l = login { Json.Str(l.copy()) } else { Json.Null })
     body.insert(String("form_token"), Json.Str(s.form_token.copy()))
     body.insert(String("admin"), Json.Bool(admin))
     body.insert(String("verified"), Json.Bool(verified))
@@ -3478,6 +4757,8 @@ fn session_json(s: Session, admin: bool, verified: bool) -> Json {
 // The loop on a thread of its own, for tests.
 struct LoopTask {
     settings: Settings
+    jammed: bool
+    image_start: List<String>
     ready: Sender<Ready>
     stop: Receiver<bool>
 }
@@ -3500,6 +4781,12 @@ impl Task for LoopTask {
                 return
             },
         }
+        if self.jammed {
+            l.db.jam()!
+            l.hooks.jam()!
+            l.store_asks.send(StoreAsk.Jam)
+        }
+        l.image_start = self.image_start
         let media_port = if let h = l.image_host { h.port } else { 0 }
         ready.send(Ready.Up(l.server.port, media_port, l.waker))
         l.run(self.stop)
@@ -3519,12 +4806,14 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service the settings describe, listening, or why it can't start.
-    pub fn start(settings: own Settings) -> Service ! String {
+    /// The service the settings describe, listening, or why it can't start. `jammed` leaves each of
+    /// its databases as a rollback that failed does. `image_start` is what it starts this program
+    /// with to take each image in, instead of `TAKE_ARG`.
+    pub fn start(settings: own Settings, jammed: bool = false, image_start: List<String> = []) -> Service ! String {
         var ready = Receiver<Ready>()
         let stop = Receiver<bool>()
         let stop_to = stop.sender()
-        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, ready: ready.sender(), stop: stop }) }
+        let thread = unsafe { Thread.spawn(LoopTask { settings: settings, jammed: jammed, image_start: image_start.copy(), ready: ready.sender(), stop: stop }) }
         return match ready.wait() {
             some(Ready.Up(port, media_port, waker)) => Service { port: port, media_port: media_port, stopping: stop_to, waker: waker, thread: thread },
             some(Ready.Failed(why)) => {
@@ -3548,6 +4837,7 @@ impl Service {
 }
 
 pub fn main() {
+    take_if_asked()
     let loc = Locale.detect_system()
     let given = args()
     if given.len() != 1 {

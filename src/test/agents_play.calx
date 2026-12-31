@@ -1,0 +1,679 @@
+/// AI agents' players (CAL-3710, D2800): how one joins, chats and leaves, whom the server counts, what
+/// it isn't let do, and that a recording of it replays the same.
+module test.agents_play
+
+import java.uuid.{Uuid}
+import server.agent_mcp.{AgentAnswer, AgentCall}
+
+import server.agents.{Agent, AgentLevel, Agents}
+import server.card.{ChatCard, Tone}
+import server.link.{Link}
+import server.management.{Job, ToManagement}
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.json.{Json, parse}
+import std.net.{Net}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_secure_server, open_server_on, stopped}
+
+struct Hand {
+    told: Receiver<ToManagement>
+    jobs: Receiver<Job>
+    calls: u64 = 0
+}
+
+fn agent(name: str, level: AgentLevel) -> Agent { return Agent { name: String(name), digest: "key of {name}", level: level, made: 0 } }
+
+fn hand(rig: mut Rig, dir: String) -> Hand {
+    let made = Hand { told: Receiver<ToManagement>(), jobs: Receiver<Job>() }
+    var list: List<Agent> = [agent("bob", AgentLevel.Play), agent("eve", AgentLevel.Full)]
+    list.push(agent("a-very-long-name-1", AgentLevel.Play))
+    list.push(agent("a-very-long-name-2", AgentLevel.Play))
+    for i in 0..9 { list.push(Agent { name: "crowd{i}", digest: "key of crowd{i}", level: AgentLevel.Play, made: 0 }) }
+    rig.server.set_agents(some(Agents { dir: dir.copy(), list: list }), none)
+    rig.server.reach_agents(made.told.sender(), rig.net.waker()!)
+    return made
+}
+
+// At most some 10 of the server's ticks to one of the client's, or it would seem to fly each time it's
+// off the ground.
+fn paced() { unsafe { sleep(5000000) } }
+
+// Makes a call, and its number.
+fn begins(h: mut Hand, who: String, tool: str, arguments: String) -> u64 {
+    h.calls += 1
+    let number = h.calls
+    var to = h.jobs.sender()
+    let level = if who == "eve" { AgentLevel.Full } else { AgentLevel.Play }
+    to.send(Job { conn: 1, client: 1, runs: [], agent: some(AgentCall { agent: who.copy(), digest: "key of {who}", level: level, tool: String(tool), arguments: parse(arguments)!, number: number }) })
+    return number
+}
+
+fn ask(rig: mut Rig, h: mut Hand, who: String, tool: str, arguments: String) -> AgentAnswer {
+    let number = begins(mut h, who.copy(), tool, arguments)
+    return answered(mut rig, mut h, number, "{who}'s {tool}")
+}
+
+fn answered(rig: mut Rig, h: mut Hand, number: u64, what: String, slow: bool = false) -> AgentAnswer {
+    let since = unsafe { Instant.now() }
+    loop {
+        rig.server.run_rpc_jobs(mut h.jobs)
+        while let m = h.told.next() {
+            if let ToManagement.Answered(n, a) = m {
+                assert(n == number, "call {n} was answered, not {number}")
+                return a.copy()
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(since) < 60.0, "{what} was never answered")
+        rig.tick()
+        rig.wait_step()
+        // A server that's behind: some 12 ticks a second.
+        if slow { unsafe { sleep(75000000) } }
+        paced()
+    }
+}
+
+fn data(rig: mut Rig, h: mut Hand, who: str, tool: str, arguments: String = "\{\}") -> Json {
+    return match ask(mut rig, mut h, String(who), tool, arguments.copy()) {
+        AgentAnswer.Data(d) => d,
+        AgentAnswer.Failed(why) => panic("{who}'s {tool} {arguments}: {why}"),
+        AgentAnswer.Picture(_, _) => panic("{tool} gave a picture"),
+    }
+}
+
+fn refused(rig: mut Rig, h: mut Hand, who: str, tool: str, arguments: String, want: str) {
+    let AgentAnswer.Failed(why) = ask(mut rig, mut h, String(who), tool, arguments.copy()) else panic("{who}'s {tool} {arguments} went well")
+    assert(why.contains(want), "{who}'s {tool} {arguments}: {why}")
+}
+
+// What the player heard, once `want` is in it.
+fn hears(rig: mut Rig, h: mut Hand, who: str, want: str) -> String {
+    var all = String()
+    for _ in 0..200 {
+        all.push_str("{data(mut rig, mut h, who, "listen")}")
+        if all.contains(want) { return all }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{who} never heard {want}: {all}")
+}
+
+fn plays(rig: mut Rig, h: mut Hand, person: usize) {
+    refused(mut rig, mut h, "bob", "say", #"{"text":"hi"}"#, "Join it with join_game")
+    let at = data(mut rig, mut h, "bob", "join_game")
+    assert(at.get("player") == some(Json.Str(String("AI-bob"))) and at.get("health") != none, "{at}")
+    refused(mut rig, mut h, "bob", "join_game", "\{\}", "in the game already")
+    rig.server.set_restarting(true)
+    refused(mut rig, mut h, "bob", "join_game", "\{\}", "Join again once it has")
+    rig.server.set_restarting(false)
+    let listed = answer(mut rig, String("list"))
+    assert(listed.contains("AI-bob"), "{listed}")
+    assert("{answer(mut rig, String("data get entity AI-bob UUID"))}".contains("following entity data"))
+
+    // Chat goes both ways, as from players, and what's typed after a slash runs as the player.
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"hello all"}"#)
+    let echoed = hears(mut rig, mut h, "bob", "hello all")
+    assert(echoed.contains(#""by":{"from_player":"AI-bob"}"#), "{echoed}")
+    _ = answer(mut rig, String("tellraw AI-bob \"psst\""))
+    _ = hears(mut rig, mut h, "bob", #""text":{"from_player":"psst"}"#)
+    // help tells the commands its player may use, and only those.
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/help"}"#)
+    let helped = hears(mut rig, mut h, "bob", "/tell")
+    assert(helped.contains("/list") and helped.contains("/me <action>") and not helped.contains("/gamemode") and not helped.contains("/agents"), "{helped}")
+    refused(mut rig, mut h, "bob", "say", #"{"text":"a\nb"}"#, "no line breaks")
+    refused(mut rig, mut h, "bob", "say", #"{"text":"§kred"}"#, "or §")
+    refused(mut rig, mut h, "bob", "say", #"{"text":"  "}"#, "nothing to say")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/gamemode creative"}"#)
+    _ = hears(mut rig, mut h, "bob", "Unknown or incomplete command")
+
+    assert(not rig.clients[person].closed, "the person was sent away")
+}
+
+fn steps(rig: mut Rig, n: i32) { for _ in 0..n { rig.tick(); rig.wait_step() } }
+
+// Ticks for as long as it takes the client, whose clock is the real one.
+fn waits(rig: mut Rig, secs: f64) {
+    let since = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(since) < secs {
+        steps(mut rig, 1)
+        paced()
+    }
+}
+
+fn numbers(j: Json) -> List<f64> {
+    var out: List<f64> = []
+    if let Json.Array(all) = j { for v in all { out.push(v.as_f64() ?? panic("{j}")) } }
+    return out
+}
+
+fn at_of(j: Json) -> List<f64> { return numbers(j.get("position") ?? panic("no position: {j}")) }
+
+// Whether `kind` is among the blocks in sight.
+fn has_block(seen: Json, kind: str) -> bool { return "{seen}".contains(#""block":"minecraft:#{kind}""#) }
+
+// A name that's 16 times as long with each of `n` steps.
+fn grown(n: i32) -> String {
+    var name = String("'long'")
+    for _ in 0..n { name = "\{translate:'%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s',with:[{name}]\}" }
+    return name
+}
+
+// It sees what's in sight, not what's behind a wall, and walks to where it's told.
+fn sees_and_walks(rig: mut Rig, h: mut Hand) {
+    // Nothing may come and hit it on the way, in the Nether least of all (CAL-3994).
+    _ = answer(mut rig, String("gamerule spawn_mobs false"))
+    _ = data(mut rig, mut h, "eve", "join_game")
+    // A room of its own, high up: a floor, and a wall with gold behind it.
+    for line in [
+        "fill 0 150 0 24 150 12 minecraft:stone",
+        "fill 0 151 0 24 156 12 minecraft:air",
+        "fill 6 151 0 6 154 12 minecraft:bricks",
+        "setblock 8 151 6 minecraft:gold_block",
+        "setblock 3 151 3 minecraft:diamond_block",
+        "setblock 2 151 8 minecraft:torch",
+        "tp AI-eve 2.5 151 6.5 0 0",
+        #"summon minecraft:pig 4 151 9 {NoAI:1b,CustomName:'Hammy'}"#,
+        #"summon minecraft:cow 9 151 9 {NoAI:1b}"#,
+
+        #"summon minecraft:armor_stand 4 151 4 {Invisible:1b}"#,
+        #"summon minecraft:item 1.5 151 10.5 {Item:{id:'minecraft:emerald',count:3},PickupDelay:32767}"#,
+    ] { _ = answer(mut rig, String(line)) }
+    // A name that grows to a million characters where nothing limits it.
+    _ = answer(mut rig, #"summon minecraft:sheep 4 151 11 {NoAI:1b,CustomName:#{grown(5)}}"#)
+    steps(mut rig, 40)
+    let seen = data(mut rig, mut h, "eve", "look_around")
+    let text = "{seen}"
+    assert(text.contains("minecraft:sheep") and text.len() < 20000, "{text.len()} bytes")
+    assert(has_block(seen, "diamond_block") and has_block(seen, "bricks") and has_block(seen, "torch") and has_block(seen, "stone"), "{text}")
+    assert(not has_block(seen, "gold_block"), "it saw through a wall: {text}")
+    assert(text.contains(#""nearest":[[3,151,3]]"#), "{text}")
+    assert(text.contains(#""type":"minecraft:pig","name":{"from_player":"Hammy"}"#), "{text}")
+    assert(text.contains(#""item":"minecraft:emerald","count":3"#), "{text}")
+    assert(not text.contains("minecraft:cow") and not text.contains("armor_stand"), "it saw what it can't: {text}")
+    assert(text.contains(#""dimension":"minecraft:overworld","game_mode":"survival""#), "{text}")
+    let only = "{data(mut rig, mut h, "eve", "look_around", #"{"only":"torch","radius":16}"#)}"
+    assert(only.contains(#""blocks":[{"block":"minecraft:torch","count":1,"nearest":[[2,151,8]]}]"#), "{only}")
+    refused(mut rig, mut h, "eve", "look_around", #"{"radius":40}"#, "radius has to be from 1 to 16")
+
+    // A change to a block and the wall's end are seen at once.
+    let gold = "{data(mut rig, mut h, "eve", "look_at", #"{"x":8,"y":151,"z":6}"#)}"
+    assert(gold.contains(#""block":"minecraft:bricks""#), "{gold}")
+    _ = answer(mut rig, String("fill 6 151 6 6 152 6 minecraft:air"))
+    steps(mut rig, 5)
+    let open = "{data(mut rig, mut h, "eve", "look_at", #"{"x":8,"y":151,"z":6}"#)}"
+    assert(open.contains(#""block":"minecraft:gold_block""#), "{open}")
+    refused(mut rig, mut h, "eve", "look_at", #"{"entity":99999}"#, "no such entity in sight")
+
+    // Through the gap, and up a step on the other side.
+    _ = answer(mut rig, String("fill 14 151 0 24 151 12 minecraft:stone"))
+    steps(mut rig, 5)
+    let there = data(mut rig, mut h, "eve", "go_to", #"{"x":18,"y":152,"z":2,"within":0}"#)
+    let at = at_of(there)
+    assert(there.get("arrived") == some(Json.Bool(true)) and (at[0] - 18.5).abs() < 1.0 and at[1] == 152.0 and (at[2] - 2.5).abs() < 1.0, "{there}")
+    // The server has it there too, once it has its last steps, and never put it back.
+    waits(mut rig, 0.5)
+    let real = answer(mut rig, String("data get entity AI-eve Pos"))
+    assert(real.contains("[18.") and real.contains("152.0d"), "{real}")
+    // Closed in, there's no way, and it says so.
+    _ = answer(mut rig, String("fill 6 151 6 6 152 6 minecraft:bricks"))
+    steps(mut rig, 5)
+    let shut = data(mut rig, mut h, "eve", "go_to", #"{"x":2,"y":151,"z":6}"#)
+    assert(shut.get("arrived") == some(Json.Bool(false)) and "{shut}".contains("no way on"), "{shut}")
+
+    // What pushes and drops a player does so to it, and it comes back once it's died.
+    _ = answer(mut rig, String("gamerule natural_health_regeneration false"))
+    _ = answer(mut rig, String("tp AI-eve 18.5 158 6.5"))
+    waits(mut rig, 2.5)
+    let fallen = data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#)
+    assert(at_of(fallen)[1] == 152.0 and ((fallen.get("health") ?? Json.Null).as_f64() ?? 20.0) < 20.0, "{fallen}")
+    _ = answer(mut rig, String("kill AI-eve"))
+    waits(mut rig, 2.5)
+    let back = data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#)
+    assert((back.get("health") ?? Json.Null).as_f64() == some(20.0), "{back}")
+    assert("{back.get("died")}".contains("AI-eve was killed"), "nothing says it died: {back}")
+    _ = hears(mut rig, mut h, "eve", "AI-eve was killed")
+
+    // It rides what it's put on, and gets off to walk.
+    for line in ["fill 14 152 0 24 156 12 minecraft:air", "tp AI-eve 16.5 152 3.5", #"summon minecraft:pig 20.5 152 8.5 {NoAI:1b,Tags:["mount"]}"#] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 0.5)
+    _ = answer(mut rig, String("ride AI-eve mount @e[tag=mount,limit=1]"))
+    waits(mut rig, 0.5)
+    let riding = at_of(data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#))
+    assert((riding[0] - 20.5).abs() < 0.3 and (riding[2] - 8.5).abs() < 0.3 and riding[1] > 152.2, "{riding}")
+    let off = data(mut rig, mut h, "eve", "go_to", #"{"x":16,"y":152,"z":3,"within":0}"#)
+    assert(off.get("arrived") == some(Json.Bool(true)), "{off}")
+
+    // A blow throws it back.
+    let from = at_of(data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#))
+    _ = answer(mut rig, String("damage AI-eve 1 minecraft:mob_attack by @e[tag=mount,limit=1]"))
+    waits(mut rig, 1.0)
+    let hit = at_of(data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#))
+    assert((hit[0] - from[0]).abs() + (hit[2] - from[2]).abs() > 0.3, "it stood where it was: {from} {hit}")
+
+    // Another go_to ends the one before, and both are answered. So is one whose player goes to
+    // another world on the way.
+    _ = answer(mut rig, String("tp AI-eve 15.5 152 1.5"))
+    waits(mut rig, 0.5)
+    let one = begins(mut h, String("eve"), "go_to", String(#"{"x":23,"y":152,"z":11}"#))
+    let two = begins(mut h, String("eve"), "go_to", String(#"{"x":22,"y":152,"z":1}"#))
+    let AgentAnswer.Data(ended) = answered(mut rig, mut h, one, String("the first go_to")) else panic("the first go_to failed")
+    assert("{ended}".contains("Another go_to came"), "{ended}")
+    let AgentAnswer.Data(reached) = answered(mut rig, mut h, two, String("the second go_to")) else panic("the second go_to failed")
+    assert(reached.get("arrived") == some(Json.Bool(true)), "{reached}")
+    let away = begins(mut h, String("eve"), "go_to", String(#"{"x":15,"y":152,"z":11}"#))
+    rig.server.run_rpc_jobs(mut h.jobs)
+    waits(mut rig, 0.2)
+    _ = answer(mut rig, String("execute in minecraft:the_end run tp AI-eve 100.5 60 0.5"))
+    let gone = match answered(mut rig, mut h, away, String("the go_to on the way")) {
+        AgentAnswer.Data(d) => "{d}",
+        AgentAnswer.Failed(why) => why,
+        AgentAnswer.Picture(_, _) => String("a picture"),
+    }
+    assert(gone.contains("went to another world"), "{gone}")
+
+    // In another dimension, whose heights are others.
+    _ = answer(mut rig, String("execute in minecraft:the_nether run forceload add 0 0"))
+    waits(mut rig, 2.5)
+    for line in ["execute in minecraft:the_nether run fill 0 99 0 8 105 8 minecraft:air", "execute in minecraft:the_nether run fill 0 99 0 8 99 8 minecraft:glowstone", "execute in minecraft:the_nether run tp AI-eve 2.5 100 2.5"] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 2.5)
+    let below = data(mut rig, mut h, "eve", "look_around")
+    assert("{below}".contains(#""dimension":"minecraft:the_nether""#) and has_block(below, "glowstone"), "{below}")
+    let across = data(mut rig, mut h, "eve", "go_to", #"{"x":6,"y":100,"z":6}"#)
+    if across.get("arrived") != some(Json.Bool(true)) { panic("{across}, and it heard {data(mut rig, mut h, "eve", "listen")}") }
+    _ = data(mut rig, mut h, "eve", "leave_game")
+}
+
+fn says(rig: mut Rig, h: mut Hand, tool: str, arguments: String, wants: List<str>) -> Json {
+    let came = data(mut rig, mut h, "eve", tool, arguments)
+    let text = "{came}"
+    for want in wants { assert(text.contains(want), "{tool} {arguments} didn't say {want}: {text}") }
+    return came
+}
+
+fn server_says(rig: mut Rig, command: str, want: str) {
+    let said = answer(mut rig, String(command))
+    assert(said.contains(want), "{command}: {said}")
+}
+
+fn entity(rig: mut Rig, h: mut Hand, kind: str) -> i64 {
+    let seen = data(mut rig, mut h, "eve", "look_around", #"{"radius":1}"#)
+    let Json.Array(all) = seen.get("entities") ?? Json.Null else panic("{seen}")
+    for e in all {
+        if e.get("type") == some(Json.Str("minecraft:{kind}")) { return i64.saturate((e.get("id") ?? Json.Null).as_f64()!) }
+    }
+    panic("there's no {kind}: {seen}")
+}
+
+// What it does with its hands is what a player's would come to, by the server's own account.
+fn handles(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "eve", "join_game")
+    for line in [
+        "fill 40 150 0 56 150 12 minecraft:stone", "fill 40 151 0 56 156 12 minecraft:air",
+        "execute in minecraft:overworld run tp AI-eve 42.5 151 6.5 0 0", "gamerule spawn_mobs false", "difficulty normal", "clear AI-eve",
+        "setblock 42 151 8 minecraft:dirt", "setblock 42 151 11 minecraft:bedrock", "setblock 44 151 6 minecraft:bedrock", "setblock 40 151 6 minecraft:torch",
+        "setblock 41 151 8 minecraft:stone", "setblock 42 149 7 minecraft:gold_block",
+        "item replace entity AI-eve hotbar.0 with minecraft:cobblestone 5",
+        "item replace entity AI-eve hotbar.1 with minecraft:golden_apple[custom_name='Lunch'] 3",
+        "item replace entity AI-eve hotbar.2 with minecraft:water_bucket",
+        "item replace entity AI-eve hotbar.3 with minecraft:iron_sword",
+        "item replace entity AI-eve hotbar.4 with minecraft:shears",
+        "item replace entity AI-eve hotbar.5 with minecraft:oak_log 3",
+        "item replace entity AI-eve hotbar.6 with minecraft:bow",
+        "item replace entity AI-eve inventory.0 with minecraft:arrow 4",
+    ] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 2.5)
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""slot":36,"item":"minecraft:cobblestone","count":5,"hotbar":0"#, #""slot":37,"item":"minecraft:golden_apple","count":3,"name":{"from_player":"Lunch"}"#, #""slot":9,"item":"minecraft:arrow","count":4"#, #""chosen_slot":0"#, #""menu":null"#])
+
+    // Digging takes as long as it takes a player: dirt by hand 0.75 seconds, and a torch no time.
+    let began = unsafe { Instant.now() }
+    _ = says(mut rig, mut h, "break_block", #"{"x":42,"y":151,"z":8}"#, [#""broken":true"#])
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(took > 0.7, "dirt was dug in {took} seconds")
+    server_says(mut rig, "execute if block 42 151 8 minecraft:air", "Test passed")
+    _ = says(mut rig, mut h, "break_block", #"{"x":40,"y":151,"z":6}"#, [#""broken":true"#])
+    refused(mut rig, mut h, "eve", "break_block", #"{"x":40,"y":151,"z":6}"#, "no block there")
+    refused(mut rig, mut h, "eve", "break_block", #"{"x":44,"y":151,"z":6}"#, "can't be broken")
+    refused(mut rig, mut h, "eve", "break_block", #"{"x":42,"y":151,"z":11}"#, "can't reach that block")
+    refused(mut rig, mut h, "eve", "break_block", #"{"x":42,"y":149,"z":7}"#, "can't reach that block")
+    // Ore that lights up as it's touched isn't broken by that.
+    _ = answer(mut rig, String("item replace entity AI-eve hotbar.8 with minecraft:iron_pickaxe"))
+    _ = answer(mut rig, String("setblock 43 151 8 minecraft:redstone_ore"))
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":8}"#, ["iron_pickaxe"])
+    _ = says(mut rig, mut h, "break_block", #"{"x":43,"y":151,"z":8}"#, [#""broken":true"#])
+    server_says(mut rig, "execute if block 43 151 8 minecraft:air", "Test passed")
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":0}"#, ["cobblestone"])
+    // Something else ends it, and leaves the block.
+    let slow = begins(mut h, String("eve"), "break_block", String(#"{"x":41,"y":151,"z":8}"#))
+    rig.server.run_rpc_jobs(mut h.jobs)
+    waits(mut rig, 0.3)
+    let away = begins(mut h, String("eve"), "go_to", String(#"{"x":43,"y":151,"z":5,"within":0}"#))
+    let AgentAnswer.Data(left) = answered(mut rig, mut h, slow, String("the digging")) else panic("the digging failed")
+    assert("{left}".contains(#""broken":false,"why":"Another go_to came""#), "{left}")
+    let AgentAnswer.Data(_) = answered(mut rig, mut h, away, String("the go_to")) else panic("the go_to failed")
+    server_says(mut rig, "execute if block 41 151 8 minecraft:stone", "Test passed")
+
+    // It places a block against a side, and can't inside itself.
+    _ = says(mut rig, mut h, "use_block", #"{"x":43,"y":150,"z":7,"side":"up"}"#, [#""changed":true"#, #""block_on_that_side":"minecraft:cobblestone""#, #""count":4"#])
+    server_says(mut rig, "execute if block 43 151 7 minecraft:cobblestone", "Test passed")
+    _ = says(mut rig, mut h, "use_block", #"{"x":43,"y":150,"z":5,"side":"up"}"#, [#""changed":false"#])
+    refused(mut rig, mut h, "eve", "use_block", #"{"x":43,"y":150,"z":7,"side":"down"}"#, "can't reach that side")
+
+    // It eats, and empties a bucket where it looks.
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":1}"#, ["golden_apple"])
+    _ = says(mut rig, mut h, "use_item", "\{\}", [#""done":true"#, #""item":"minecraft:golden_apple","count":2"#])
+    _ = says(mut rig, mut h, "look_around", "\{\}", ["minecraft:absorption"])
+    // Also where the server takes longer over it than its own second and a half.
+    let meal = begins(mut h, String("eve"), "use_item", String("\{\}"))
+    let AgentAnswer.Data(ate) = answered(mut rig, mut h, meal, String("the slow meal"), slow: true) else panic("the slow meal failed")
+    assert("{ate}".contains(#""done":true,"holding":{"item":"minecraft:golden_apple","count":1"#), "{ate}")
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":2}"#, ["water_bucket"])
+    _ = data(mut rig, mut h, "eve", "look_at", #"{"x":46.5,"y":151,"z":5.5}"#)
+    _ = says(mut rig, mut h, "use_item", "\{\}", [#""item":"minecraft:bucket""#])
+    server_says(mut rig, "execute if block 46 151 5 minecraft:water", "Test passed")
+    _ = answer(mut rig, String("fill 40 151 0 56 152 12 minecraft:air replace minecraft:water"))
+    // It draws a bow and lets go.
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":6}"#, ["bow"])
+    _ = says(mut rig, mut h, "use_item", #"{"seconds":1.2}"#, [#""done":true"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""item":"minecraft:arrow","count":3"#])
+
+    // It's on the list of players, with its UUID as people write them.
+    let on = data(mut rig, mut h, "eve", "list_players")
+    let uuid = on.pointer("/players/0/uuid")!.as_str()!
+    assert(Uuid.parse(uuid.copy())!.to_string() == uuid, "{on}")
+
+    // It opens a chest and takes what's in it. What's in a menu can be a player's words.
+    for line in [#"setblock 45 151 7 minecraft:chest[facing=west]{CustomName:'Mine!',Items:[{Slot:4b,id:"minecraft:diamond",count:7}]}"#] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "use_block", #"{"x":45,"y":151,"z":7}"#, [#""menu_open":true"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""menu":{"type":"minecraft:generic_9x3","title":{"from_player":"Mine!"},"own_slots":27"#, #""slot":4,"item":"minecraft:diamond","count":7"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":4,"how":"right"}"#, [#""cursor":{"item":"minecraft:diamond","count":4}"#, #""slot":4,"now":{"item":"minecraft:diamond","count":3}"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":5}"#, [#""cursor":null"#, #""slot":5,"now":{"item":"minecraft:diamond","count":4}"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":4,"how":"shift"}"#, [#""slot":4,"now":null"#])
+    refused(mut rig, mut h, "eve", "click_slot", #"{"slot":63}"#, "slot has to be from 0 to 62")
+    refused(mut rig, mut h, "eve", "click_slot", #"{"slot":1,"how":"swap"}"#, "hotbar is missing")
+    _ = says(mut rig, mut h, "close_menu", "\{\}", [#""closed":true"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""item":"minecraft:diamond","count":3"#, #""menu":null"#])
+    server_says(mut rig, "data get block 45 151 7 Items", "count: 4")
+
+    // Sneaking it places a block against the chest, and its off hand can place one too.
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":0}"#, ["cobblestone"])
+    _ = says(mut rig, mut h, "use_block", #"{"x":45,"y":151,"z":7,"side":"west","sneak":true}"#, [#""changed":true"#, #""block_on_that_side":"minecraft:cobblestone""#, #""menu_open":false"#])
+    _ = answer(mut rig, String("setblock 44 151 7 minecraft:air"))
+    _ = answer(mut rig, String("give AI-eve minecraft:cobblestone"))
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":36,"how":"swap_off_hand"}"#, [#""slot":36,"now":null"#, #""slot":45,"now":{"item":"minecraft:cobblestone","count":4}"#])
+    _ = says(mut rig, mut h, "use_block", #"{"x":45,"y":151,"z":7,"side":"up","off_hand":true}"#, [#""changed":true"#, #""block_on_that_side":"minecraft:cobblestone""#, #""menu_open":false"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":45,"how":"swap","hotbar":0}"#, [#""slot":36,"now":{"item":"minecraft:cobblestone","count":3}"#, #""slot":45,"now":null"#])
+
+    // A crafter has its result after the player's slots, and dropping something changes both.
+    _ = answer(mut rig, String("setblock 45 151 5 minecraft:crafter"))
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "use_block", #"{"x":45,"y":151,"z":5}"#, [#""menu_open":true"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""type":"minecraft:crafter_3x3""#, #""own_slots":9"#, #""slot":36,"item":"minecraft:cobblestone","count":3,"hotbar":0"#])
+    _ = says(mut rig, mut h, "drop_item", "\{\}", [#""holding":{"item":"minecraft:cobblestone","count":2}"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""slot":36,"item":"minecraft:cobblestone","count":2"#])
+    _ = data(mut rig, mut h, "eve", "close_menu")
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""menu":null"#, #""slot":36,"item":"minecraft:cobblestone","count":2"#, #""slot":38,"item":"minecraft:bucket""#])
+
+    // What's on the cursor and in the grid goes back as it closes its inventory.
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":41}"#, [#""cursor":{"item":"minecraft:oak_log","count":3}"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":2,"how":"right"}"#, [#""cursor":{"item":"minecraft:oak_log","count":2}"#])
+    _ = says(mut rig, mut h, "close_menu", "\{\}", [#""closed":true"#])
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""cursor":null"#, #""slot":41,"item":"minecraft:oak_log","count":3"#])
+    _ = says(mut rig, mut h, "close_menu", "\{\}", [#""closed":false"#])
+
+    // It crafts in its own grid.
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":41}"#, [#""cursor":{"item":"minecraft:oak_log","count":3}"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":1}"#, [#""slot":0,"now":{"item":"minecraft:oak_planks","count":4}"#])
+    _ = says(mut rig, mut h, "click_slot", #"{"slot":0,"how":"shift"}"#, [#""slot":1,"now":null"#])
+    _ = says(mut rig, mut h, "inventory", "\{\}", [#""item":"minecraft:oak_planks","count":12"#])
+
+    // It shears a sheep and fights a pig, at a player's pace.
+    for line in [#"summon minecraft:sheep 44.5 151 4.5 {NoAI:1b}"#, #"summon minecraft:pig 42.5 151 3.5 {NoAI:1b,attributes:[{id:"minecraft:max_health",base:14}],Health:14f}"#] { _ = answer(mut rig, String(line)) }
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":4}"#, ["shears"])
+    let sheep = entity(mut rig, mut h, "sheep")
+    _ = says(mut rig, mut h, "use_item", #"{"entity":#{sheep}}"#, [#""done":true"#])
+    server_says(mut rig, "data get entity @e[type=sheep,x=44.5,y=151,z=4.5,distance=..1,limit=1] Sheared", "1b")
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":3}"#, ["iron_sword"])
+    let pig = entity(mut rig, mut h, "pig")
+    // An iron sword takes 6, so it's gone at the third blow, each of which waits for its full strength. Where
+    // the server is behind, a blow or two more come before it says so (CAL-3994).
+    let fought = unsafe { Instant.now() }
+    let fight = says(mut rig, mut h, "attack", #"{"entity":#{pig},"times":20}"#, [#""gone":true"#])
+    let hits = (fight.get("hits") ?? Json.Null).as_f64() ?? 0.0
+    assert(hits >= 3.0 and hits <= 5.0, "{fight}")
+    assert(unsafe { Instant.now() }.secs_since(fought) > 1.2, "it struck too fast")
+    waits(mut rig, 1.2)
+    refused(mut rig, mut h, "eve", "attack", #"{"entity":#{pig}}"#, "no such entity")
+    _ = says(mut rig, mut h, "choose_slot", #"{"slot":0}"#, ["cobblestone"])
+    _ = says(mut rig, mut h, "drop_item", "\{\}", [#""holding":{"item":"minecraft:cobblestone","count":1}"#])
+    server_says(mut rig, "data get entity AI-eve SelectedItem", "count: 1")
+    _ = says(mut rig, mut h, "drop_item", #"{"all":true}"#, [#""holding":null"#])
+    refused(mut rig, mut h, "eve", "drop_item", "\{\}", "holds nothing")
+    let dropped = entity(mut rig, mut h, "item")
+    refused(mut rig, mut h, "eve", "attack", #"{"entity":#{dropped}}"#, "can't be attacked")
+
+    // A spectator only looks, and in creative mode a touch breaks a block.
+    _ = answer(mut rig, String("gamemode spectator AI-eve"))
+    waits(mut rig, 0.3)
+    refused(mut rig, mut h, "eve", "break_block", #"{"x":43,"y":150,"z":6}"#, "spectator")
+    _ = answer(mut rig, String("gamemode creative AI-eve"))
+    waits(mut rig, 0.3)
+    _ = says(mut rig, mut h, "break_block", #"{"x":43,"y":150,"z":6}"#, [#""broken":true"#])
+    // Leaving with a call on its way answers it.
+    _ = answer(mut rig, String("gamemode survival AI-eve"))
+    waits(mut rig, 0.3)
+    let last = begins(mut h, String("eve"), "break_block", String(#"{"x":43,"y":150,"z":7}"#))
+    rig.server.run_rpc_jobs(mut h.jobs)
+    waits(mut rig, 0.2)
+    let goes = begins(mut h, String("eve"), "leave_game", String("\{\}"))
+    let AgentAnswer.Data(cut) = answered(mut rig, mut h, last, String("the last digging")) else panic("the last digging failed")
+    assert("{cut}".contains("Your player left the game"), "{cut}")
+    _ = answered(mut rig, mut h, goes, String("the leaving"))
+    steps(mut rig, 10)
+}
+
+// `/agents` is for people, whatever an agent's player may otherwise do, and a removed agent's player goes.
+fn guarded(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = answer(mut rig, String("op AI-bob"))
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/agents list"}"#)
+    let told = hears(mut rig, mut h, "bob", "Only a person can use")
+    assert(not told.contains("eve"), "an agent's player listed the agents: {told}")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/execute as @a run agents add mallory full"}"#)
+    for _ in 0..20 { rig.tick(); rig.wait_step() }
+    let agents = answer(mut rig, String("agents list"))
+    assert(agents.contains("eve") and not agents.contains("mallory"), "{agents}")
+    // Nor does it put new code on the server, as an agent can make its own player an operator.
+    for command in ["update", "execute in minecraft:overworld run update", "plugin install calcite:maps", "upgrade 27.1"] {
+        _ = data(mut rig, mut h, "bob", "listen")
+        let AgentAnswer.Data(_) = ask(mut rig, mut h, String("bob"), "say", #"{"text":"/#{command}"}"#) else panic("{command} wasn't sent")
+        _ = hears(mut rig, mut h, "bob", "restart-into-from-rcon")
+    }
+    // Where it may, what comes of it is told in the console's words, as it can't point at a card for the
+    // rest of them.
+    rig.server.set_restart_into_from_rcon(true)
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/update check"}"#)
+    _ = hears(mut rig, mut h, "bob", "Checking for Calcite updates")
+    assert(rig.server.take_update() != none, "its update wasn't asked for")
+    let by = rig.server.update_asker()
+    let why = "SHA-256 mismatch: expected {"a".repeat(64)}, got {"b".repeat(64)}"
+    let card = ChatCard { title: "Update failed", tone: Tone.Failed }
+    rig.server.tell_asker_card(by, some(card), "Update failed: {why}")
+    let failed = hears(mut rig, mut h, "bob", "Update failed: SHA-256")
+    assert(failed.contains(why) and not failed.contains("▌"), "it was told in a card, or a part of it: {failed}")
+    // A line a player needn't read is the console's too, and what's above a hotbar isn't told again.
+    rig.server.tell_asker_bar(by, String("half of it"))
+    rig.server.tell_asker_card(by, none, String("Kept the library\nand its backup"))
+    let kept = hears(mut rig, mut h, "bob", "and its backup")
+    assert(kept.contains("Kept the library") and not kept.contains("half of it"), "what it was told: {kept}")
+    rig.server.set_restart_into_from_rcon(false)
+    // Its key's removal ends it, and what it was allowed.
+    _ = answer(mut rig, String("agents remove bob"))
+    for _ in 0..5 { rig.tick(); rig.wait_step() }
+    assert(not answer(mut rig, String("list")).contains("AI-bob"))
+    let left = answer(mut rig, String("deop AI-bob"))
+    assert(left.contains("Nothing changed"), "a removed agent's player was still an operator: {left}")
+}
+
+// In online mode with secure chat it needs no account and no key, and it isn't sent away for standing
+// still.
+fn strict(rig: mut Rig, h: mut Hand) {
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"no key, no matter"}"#)
+    _ = hears(mut rig, mut h, "bob", "no key, no matter")
+    _ = data(mut rig, mut h, "bob", "say", #"{"text":"/me waves"}"#)
+    _ = hears(mut rig, mut h, "bob", "waves")
+    assert(rig.server.player_names().contains("AI-bob") and rig.server.people_names().is_empty(), "a query would list it")
+    // With no slime to push it about.
+    _ = answer(mut rig, String("difficulty peaceful"))
+    rig.server.set_idle_timeout(1, none)
+    steps(mut rig, 1500)
+    assert(rig.server.player_names().contains("AI-bob"), "it was sent away for doing nothing")
+    _ = data(mut rig, mut h, "bob", "leave_game")
+}
+
+fn leaves(rig: mut Rig, h: mut Hand) {
+    // It has left once it's told so, however late the server sees the connection's end, so it can join
+    // again at once (CAL-3881).
+    for _ in 0..3 {
+        let goes = begins(mut h, String("bob"), "leave_game", String("\{\}"))
+        for _ in 0..40 {
+            rig.server.run_rpc_jobs(mut h.jobs)
+            while let m = h.told.next() {
+                if let ToManagement.Answered(n, _) = m { panic("call {n} was answered with the player still in the game") }
+            }
+            paced()
+        }
+        let AgentAnswer.Data(left) = answered(mut rig, mut h, goes, String("the leaving")) else panic("bob couldn't leave")
+        assert(left.get("left") == some(Json.Bool(true)) and not rig.server.player_names().contains("AI-bob"), "{left}")
+        _ = data(mut rig, mut h, "bob", "join_game")
+    }
+    // One that joins before it has heard that it left is answered twice: its new player isn't waited for.
+    let going = begins(mut h, String("bob"), "leave_game", String("\{\}"))
+    for _ in 0..40 {
+        rig.server.run_rpc_jobs(mut h.jobs)
+        rig.wait_step()
+        paced()
+    }
+    let comes = begins(mut h, String("bob"), "join_game", String("\{\}"))
+    var heard = 0
+    let since = unsafe { Instant.now() }
+    while heard < 2 {
+        rig.server.run_rpc_jobs(mut h.jobs)
+        while let m = h.told.next() {
+            if let ToManagement.Answered(n, a) = m {
+                let AgentAnswer.Data(_) = a else panic("call {n} failed")
+                assert(n == going or n == comes, "call {n} was answered")
+                heard += 1
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(since) < 60.0, "only {heard} of the two calls were answered")
+        rig.tick()
+        rig.wait_step()
+        paced()
+    }
+    _ = data(mut rig, mut h, "bob", "leave_game")
+    refused(mut rig, mut h, "bob", "listen", "\{\}", "Join it with join_game")
+    for _ in 0..5 { rig.tick(); rig.wait_step() }
+    assert(not answer(mut rig, String("list")).contains("AI-bob"))
+    // It comes back, a kick is told as its reason, and a ban holds.
+    // The reason and the connection's end can reach the client at once.
+    for _ in 0..10 {
+        _ = data(mut rig, mut h, "bob", "join_game")
+        _ = answer(mut rig, String("kick AI-bob enough now"))
+        for _ in 0..5 { rig.tick(); rig.wait_step() }
+        let gone = "{data(mut rig, mut h, "bob", "listen")}"
+        assert(gone.contains(#""why":{"from_player":"enough now"}"#), "{gone}")
+    }
+    _ = answer(mut rig, String("ban AI-bob"))
+    let banned = "{data(mut rig, mut h, "bob", "join_game")}"
+    assert(banned.contains(#""joined":false,"why":{"from_player":"You are banned"#), "{banned}")
+    _ = answer(mut rig, String("pardon AI-bob"))
+    // The whitelist isn't asked.
+    _ = answer(mut rig, String("whitelist on"))
+    _ = data(mut rig, mut h, "bob", "join_game")
+    _ = answer(mut rig, String("whitelist off"))
+    _ = data(mut rig, mut h, "bob", "leave_game")
+}
+
+fn crowd(rig: mut Rig, h: mut Hand) {
+    // Leaving while it still joins answers both.
+    let joins = begins(mut h, String("bob"), "join_game", String("\{\}"))
+    let goes = begins(mut h, String("bob"), "leave_game", String("\{\}"))
+    _ = answered(mut rig, mut h, joins, String("the join"))
+    _ = answered(mut rig, mut h, goes, String("the leaving"))
+    steps(mut rig, 10)
+    if let AgentAnswer.Data(_) = ask(mut rig, mut h, String("bob"), "leave_game", String("\{\}")) {}
+    steps(mut rig, 10)
+    // Two whose names are the same once they're cut.
+    _ = data(mut rig, mut h, "a-very-long-name-1", "join_game")
+    refused(mut rig, mut h, "a-very-long-name-2", "join_game", "\{\}", "with your player's name is in the game")
+    _ = data(mut rig, mut h, "a-very-long-name-1", "leave_game")
+    steps(mut rig, 5)
+    // More than the server has places for, none of which they take.
+    for i in 0..8 {
+        let AgentAnswer.Data(_) = ask(mut rig, mut h, "crowd{i}", "join_game", String("\{\}")) else panic("agent {i} wasn't let in")
+    }
+    refused(mut rig, mut h, "crowd8", "join_game", "\{\}", "agents play already")
+    // One that isn't the first of them goes, and the rest play on.
+    _ = answer(mut rig, String("kick AI-crowd5"))
+    steps(mut rig, 10)
+    let kicked = "{data(mut rig, mut h, "crowd5", "listen")}"
+    assert(kicked.contains(#""left":true"#), "{kicked}")
+    _ = data(mut rig, mut h, "crowd7", "listen")
+    for i in 0..8 { _ = ask(mut rig, mut h, "crowd{i}", "leave_game", String("\{\}")) }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+
+    let folder = join(temp_dir()!, "calcite-agents-play")
+    if let err(_) = remove_dir_all(folder.copy()) {}
+    make_dir_all(folder.copy())!
+    let keys = join(folder.copy(), "agents")
+    make_dir_all(keys.copy())!
+
+    let plain = Net.new()!
+    let first = open_server_on(v, Link.live(plain), join(folder.copy(), "plain"), true)
+    var open_rig = Rig { net: plain, server: first, port: 0, clients: [], now: 0, loud: false }
+    var open_hand = hand(mut open_rig, keys.copy())
+    guarded(mut open_rig, mut open_hand)
+    open_rig.server.close_management()
+    stopped(mut open_rig)
+    println("ok guarded")
+
+    let online = Net.new()!
+    let secure = open_secure_server(v, online, join(folder.copy(), "secure"))
+    var secure_rig = Rig { net: online, server: secure, port: 0, clients: [], now: 0, loud: false }
+    var secure_hand = hand(mut secure_rig, keys.copy())
+    strict(mut secure_rig, mut secure_hand)
+    secure_rig.server.close_management()
+    stopped(mut secure_rig)
+    println("ok strict")
+
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), join(folder.copy(), "world"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let person = rig.join(String("person"))
+    var h = hand(mut rig, keys.copy())
+    plays(mut rig, mut h, person)
+    leaves(mut rig, mut h)
+    sees_and_walks(mut rig, mut h)
+    handles(mut rig, mut h)
+    crowd(mut rig, mut h)
+    rig.server.close_management()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    var replay = open_server_on(v, Link.replay(rig.server.take_log())!, String(), false, false)
+    let report = replay.replay_all()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    remove_dir_all(folder)!
+    println("ok")
+}

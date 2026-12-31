@@ -1,0 +1,123 @@
+/// A column can reuse a winning depth only while no earlier leaf can catch it.
+module test.biome_depth
+
+import json.tree.{parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import worldgen.biome_source.{BiomeSource, ClimateSampler, read_source}
+import worldgen.density.{Functions}
+import worldgen.sampler.{Context, Program}
+
+fn check(s: BiomeSource, p: Program, c: ClimateSampler, start: i32) {
+    var single = Context.new(true)
+    var bulk = Context.new(true)
+    var last = start
+    var previous = start
+    var by_chunk = start
+    var rows = List<List<i32>>()
+    assert(s.block_4x4_in(p, c, mut bulk, 0, 0, 0, 32, mut last, mut rows)!, "expected multi-noise grid")
+    assert(rows.len() == 16usize)
+    for chunk in 0..16 {
+        let (cx, cz) = (chunk % 4, chunk / 4)
+        var one = List<i32>()
+        s.chunk(p, c, cx, cz, 0, 32, mut by_chunk, mut one)!
+        let row = rows[usize.wrap(chunk)].copy()
+        assert(row.len() == 128usize and one.len() == row.len())
+        for i in 0..128 {
+            let x = cx * 4 + i / 16 % 4
+            let y = i / 64 * 4 + i / 4 % 4
+            let z = cz * 4 + i % 4
+            let want = s.biome_at(p, mut single, c, x, y, z, mut previous)!
+            assert(row[usize.wrap(i)] == want, "grid biome at {x}, {y}, {z} should be {want}")
+            assert(one[usize.wrap(i)] == want, "chunk biome at {x}, {y}, {z} should be {want}")
+        }
+        assert(by_chunk == previous, "a chunk left a different leaf")
+    }
+    assert(last == previous, "a grid left a different leaf")
+}
+
+// A search can stop before the end of a column. The leaf it leaves is the
+// starting point of the next search, even when two biomes fit equally well.
+fn columns(s: BiomeSource, p: Program, c: ClimateSampler) {
+    var single = Context.new(true)
+    var ctx = Context.new(true)
+    var column = Context.new(true)
+    var keys = List<i64>()
+    var values = List<i32>()
+    var cache = 0u8
+    var reference = -1
+    var last = -1
+    for all in [true, false] {
+        for z in [0, 1, 0, 3, 0] {
+            for mask in 0..8 {
+                var allowed = List<i32>()
+                for i in 0..3 {
+                    if mask & (1 << u32.wrap(i)) != 0 { allowed.push(i) }
+                }
+                var want = all
+                for y in 0..8 {
+                    let b = s.biome_at(p, mut single, c, 0, y, z, mut reference)!
+                    if allowed.contains(b) != all {
+                        want = not all
+                        break
+                    }
+                }
+                let got = if all {
+                    s.all_in_column_cached(p, mut ctx, mut column, c, 0, 0, 7, z, u64.wrap(mask), 0, true, [], mut last, mut keys, mut values, mut cache)!
+                } else {
+                    s.valid_in_column_cached(p, mut ctx, mut column, c, 0, 0, 7, z, allowed, mut last, mut keys, mut values, mut cache)!
+                }
+                assert(want == got and last == reference, "wrong answer or leaf after a column search")
+            }
+        }
+    }
+}
+
+pub fn main() {
+    let data = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
+    var r = Registry.new(Identifier { namespace: "minecraft", path: "biome" }, false)
+    for name in ["plains", "beach", "desert"] {
+        r.add(Identifier { namespace: "minecraft", path: String(name) }, none)
+    }
+    // At depth 0 the range beats the point. One step below they tie. Another
+    // column has just picked desert, so the first of the tied leaves wins.
+    let s = read_source(data, r, parse(String(#"
+    {"type":"minecraft:multi_noise","biomes":[
+      {"biome":"minecraft:plains","parameters":{"temperature":0,"humidity":0,"continentalness":0,"erosion":0,"depth":0,"weirdness":0,"offset":0}},
+      {"biome":"minecraft:beach","parameters":{"temperature":0,"humidity":0,"continentalness":0,"erosion":0,"depth":[0,0.1],"weirdness":0,"offset":0}},
+      {"biome":"minecraft:desert","parameters":{"temperature":0.75,"humidity":0,"continentalness":0,"erosion":0,"depth":0,"weirdness":0,"offset":0}}
+    ]}
+    "#))!)!
+    var f = Functions.new(false, 1)
+    let zero = f.read(data, parse(String("0.0"))!)!
+    let flat = f.sampler(zero)!
+    let across = f.read(data, parse(String(#"{"type":"minecraft:gradient","axis":"z","from_coordinate":0,"to_coordinate":4,"from_value":0.0,"to_value":0.75}"#))!)!
+    let z = f.sampler(across)!
+    for gradient in [
+        #"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":4,"from_value":0.0,"to_value":-0.00015}"#,
+        #"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":28,"from_value":0.5,"to_value":-0.2}"#,
+        #"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":28,"from_value":-0.1,"to_value":0.1}"#,
+        #"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":28,"from_value":0.05,"to_value":-60000.0}"#,
+    ] {
+        let y = f.read(data, parse(String(gradient))!)!
+        let c = ClimateSampler { temperature: z, humidity: flat, continentalness: flat, erosion: flat, depth: f.sampler(y)!, weirdness: flat }
+        for start in [-1, 0, 1, 2] { check(s, f.program, c, start) }
+        columns(s, f.program, c)
+    }
+    // At a depth too far below, even a squared distance can wrap. As at a
+    // point, do the full search there rather than keeping the previous leaf.
+    let far = read_source(data, r, parse(String(#"
+    {"type":"minecraft:multi_noise","biomes":[
+      {"biome":"minecraft:plains","parameters":{"temperature":0,"humidity":0,"continentalness":0,"erosion":0,"depth":0,"weirdness":0,"offset":0}},
+      {"biome":"minecraft:beach","parameters":{"temperature":0,"humidity":0,"continentalness":0,"erosion":0,"depth":0.1,"weirdness":0,"offset":0}}
+    ]}
+    "#))!)!
+    let deep = f.read(data, parse(String(#"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":4,"from_value":0.0,"to_value":-303700.0}"#))!)!
+    let depth = f.sampler(deep)!
+    let c = ClimateSampler { temperature: flat, humidity: flat, continentalness: flat, erosion: flat, depth: depth, weirdness: flat }
+    check(far, f.program, c, -1)
+    columns(far, f.program, c)
+    println("ok")
+}

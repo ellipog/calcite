@@ -1,0 +1,117 @@
+/// Checks a start after a crash that finds the world's folder empty, as where the disk it's on isn't mounted yet, or
+/// where its owner removed the world to begin anew (CAL-3151). The two look the same.
+///
+/// - With the folder gone, empty, or with only the lock in it that a server puts there, the start goes on, the journal
+///   is moved aside, and the line names the folder, where the journal is and where it's to go back to.
+/// - Once the old world is there again, the new world's journal is out of the way and the old one is moved back, as the
+///   line says, the next start applies it, and nothing of the new world.
+/// - A folder with anything else in it but no `level.dat` isn't said to be empty.
+module test.cal_3151
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_no_world, rescue_why_no_world}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, rename, temp_dir, write}
+import storage.rescue.{Journal, JournalSetup, Recovery, recover}
+import storage.world.{gzipped}
+
+const SAVED: str = "data/minecraft/scoreboard.dat"
+// What only the new world saved.
+const NEW: str = "data/minecraft/raids.dat"
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn saved(score: i32) -> List<u8> {
+    return gzipped(compound([("data", compound([("score", Tag.Int(score))])), ("DataVersion", Tag.Int(DATA_VERSION))]))
+}
+
+fn level(name: str) -> List<u8> {
+    return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String(name))), ("DataVersion", Tag.Int(DATA_VERSION))]))]))
+}
+
+fn world(dir: String, name: str) {
+    make_dir_all("{dir}/data/minecraft")!
+    write("{dir}/level.dat", level(name))!
+    write("{dir}/{SAVED}", saved(1))!
+}
+
+// A world in `case` that a crash left, on a disk of its own, `disk`, and the journal that has a later save of it.
+fn crashed(case: String) {
+    world("{case}/disk", "old")
+    copy_dir_all("{case}/disk", "{case}/world")!
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String("3151"), started_ms: 5, prefix: String("journal") }
+    var j = Journal.open(setup, "{case}/world", mut lines)
+    j.add(20, [(String(SAVED), 20, saved(2))], mut lines)
+    j.close()
+    assert(lines.is_empty(), "cal_3151: {case}: the journal logged {lines}")
+    remove_dir_all("{case}/world")!
+}
+
+fn start(case: String, at: str) -> (Recovery, List<Entry>) {
+    var lines = List<Entry>()
+    let came = recover("{case}/rescue", "{case}/world", String("world"), String(at), some(String("crash.txt")), mut lines)
+    return (came, lines)
+}
+
+fn empty(case: String, how: str) {
+    crashed(case.copy())
+    if how != "gone" { make_dir_all("{case}/world")! }
+    if how == "locked" { write("{case}/world/session.lock", "☃".to_bytes())! }
+    let (came, lines) = start(case.copy(), "2026-12-27_08-00-00")
+    let aside = "{case}/rescue/refused-2026-12-27_08-00-00"
+    assert(came == Recovery.Refused(rescue_why_no_world(Locale.En, "{case}/world")), "cal_3151: {how}: it came to {came}")
+    let line = log_rescue_no_world(Locale.En, "{case}/world", aside.copy(), "{case}/rescue")
+    // The recovery writes `\` on Windows where this test has `/`.
+    assert(lines[lines.len() - 1].message.replace("\\", "/") == line.replace("\\", "/"), "cal_3151: {how}: the lines are {lines}")
+    assert(exists("{aside}/journal-1.bin"), "cal_3151: {how}: the journal isn't in {aside}")
+    // The server makes a new world there, and it crashes too. Then the disk is mounted over it, and the journal goes back.
+    if how == "gone" { make_dir_all("{case}/world")! }
+    world("{case}/world", "new")
+    var logged = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String("new"), started_ms: 9, prefix: String("journal") }
+    var j = Journal.open(setup, "{case}/world", mut logged)
+    j.add(20, [(String(SAVED), 20, saved(3)), (String(NEW), 20, saved(3))], mut logged)
+    j.close()
+    rename("{case}/world", "{case}/under")!
+    rename("{case}/disk", "{case}/world")!
+    make_dir_all("{case}/elsewhere")!
+    var moved = 0
+    for name in list("{case}/rescue")! {
+        if not name.ends_with(".bin") { continue }
+        rename("{case}/rescue/{name}", "{case}/elsewhere/{name}")!
+        moved += 1
+    }
+    assert(moved > 0, "cal_3151: {how}: the new world has no journal")
+    for name in list(aside.copy())! { rename("{aside}/{name}", "{case}/rescue/{name}")! }
+    let (again, told) = start(case.copy(), "2026-12-27_09-00-00")
+    assert(read("{case}/world/{SAVED}")! == saved(2), "cal_3151: {how}: the journal wasn't put back: {again}, {told}")
+    assert(not exists("{case}/world/{NEW}"), "cal_3151: {how}: the new world's journal was put into the old world")
+}
+
+fn something_there(case: String) {
+    crashed(case.copy())
+    make_dir_all("{case}/world/data/minecraft")!
+    write("{case}/world/{SAVED}", saved(1))!
+    let (came, lines) = start(case.copy(), "2026-12-27_08-00-00")
+    assert(came == Recovery.Refused(String("the world has no level.dat")), "cal_3151: with something there, it came to {came}")
+    assert(lines[lines.len() - 1].message.contains("the world has no level.dat. The server starts"), "cal_3151: with something there, the lines are {lines}")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    for how in ["gone", "empty", "locked"] { empty("{dir}/{how}", how) }
+    something_there("{dir}/something")
+    for loc in Locale.all() {
+        let line = log_rescue_no_world(loc, String("<world>"), String("<aside>"), String("<rescue>"))
+        assert(line.split("<aside>").len() == 3 and line.contains("<world>") and line.contains("<rescue>"), "cal_3151: {line}")
+        assert(rescue_why_no_world(loc, String("<world>")).contains("<world>"), "cal_3151: a reason doesn't name the folder")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

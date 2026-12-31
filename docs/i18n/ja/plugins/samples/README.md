@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資はプラグイン SDK でビルドできます。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資、Keeper はプラグイン SDK でビルドできます。
 ---
 
 # サンプルアドオン
 
-これらの 5 つのプラグインは、プラグイン SDK を使ってネイティブライブラリまたは WebAssembly としてビルドできます。Calcite は両方のビルドをテストサーバーでテストします。使われている属性と呼び出しは、[プラグインのホスト API](../api/HOST_API.md) とそのガイドで説明しています。
+これらの 6 つのプラグインは、プラグイン SDK を使ってネイティブライブラリまたは WebAssembly としてビルドできます。Calcite は両方のビルドをテストサーバーでテストします。使われている属性と呼び出しは、[プラグインのホスト API](../api/HOST_API.md) とそのガイドで説明しています。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 | ゾンビの心臓 (カスタムモブドロップ) | エンティティとドロップのイベント、カスタムアイテムの作成 | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | テレポートリクエスト (リージョン間テレポート) | リージョンインスタンス間のメッセージ送信、プレイヤーの別リージョンへの引き渡し | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | 救援物資 (時間経過のワールドイベント) | スケジューラ、グローバルインスタンス、全リージョンへのブロードキャスト | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper（保護、記録、編集） | 保護範囲、変更履歴、ワールド編集のキューと取り消し | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 デフォルトでは、プラグインはマニフェストで要求した権限を得ます。以下のサンプルで権限の付与が必要と書かれているのは、`require-trusted-plugins=true` の場合だけです。[権限と予算](../../docs/plugins/capabilities-and-budgets.md)を参照してください。
 
@@ -31,17 +32,39 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。[`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) を `plugin.toml` として[ビルドをパッケージ化](../../docs/plugins/packaging.md)します。付属の `data/` ディレクトリはネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`require-trusted-plugins=true` では、バンドル自身の `data/` は、プラグインが `trusted-plugins` にある場合にだけ読み込まれます。`plugins/supplydrop/config.toml` で、`every` と `lifetime`（ティック単位）、`min_players`、`radius`（ブロック単位）、`loot` を設定します。選ばれた列が使えない場合は、プレイヤーのいる列を試します。期限切れのチェストは、それを編集できるリージョンにプレイヤーが入るまで待ってから撤去されます。
 
+## Keeper {#keeper}
+
+Keeper は `world_guards_set` で設定した直方体の範囲を 1 つ保護します。`world_changes_watch` と `world_changes_read` を使い、そのワールドのブロックの変更をすべて、コンテナやブロックエンティティの内容も含めてサーバーログに記録します。`world_edit` で 1 ブロックの編集をキューに入れ、`/keeper undo` で取り消し用の記録を使って元に戻します。`keeper/` で `calx build --plugin keeper.calx` または `calx build --target wasm32 keeper.calx` を実行し、バイナリを [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) と同じ場所にインストールして、`plugins/keeper/config.toml` で範囲を指定します。`require-trusted-plugins=true` の場合は、`plugins/capabilities.toml` の `[plugins.keeper]` で `action_audit` と `world_write` を許可します。コマンドは `keeper.admin` を使用します。保護範囲、ログの書式、保護によって拒否される操作と許可される操作については [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) を参照してください。
+
 ## Pack links {#pack-links}
 
 Pack links はリソースパックを公開し、プレイヤーにリンクを渡します。`/pack` でパックが一覧表示され、クリックするとブラウザーでダウンロードできます。コマンドには `packlink.use` を使います。
 
 `packlink/` で [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) を `calx build --plugin packlink.calx` または `calx build --target wasm32 packlink.calx` でビルドし、バイナリを [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml) と同じ場所に置きます。完成済みの zip、または `pack.mcmeta` を含むフォルダーを `plugins/packlink/files/` に入れ、その名前を `plugins/packlink/config.toml` に書きます（例: `packs = ["blocks.zip", "sounds"]`）。プレイヤーはゲームのポートからダウンロードします。[リソースパック](../../docs/plugins/resource-packs.md)を参照してください。
 
+## Web link {#web-link}
+
+Web link は、このマシンのプログラムのページをプレイヤーが参加に使うアドレスで公開し、プレイヤーにリンクを渡します。`/web` でリンクが表示され、クリックするとブラウザーで開きます。コマンドには `weblink.use` を使います。
+
+`weblink/` で [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) を `calx build --plugin weblink.calx` または `calx build --target wasm32 weblink.calx` でビルドし、バイナリを [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml) と同じ場所に置きます。`plugins/weblink/config.toml` で `path`（例: `"/"`）とプログラムの `address`（例: `"127.0.0.1:8000"`）を設定します。`require-trusted-plugins=true` の場合は `web` の許可が必要です。[ウェブページ](../../docs/plugins/web-pages.md)を参照してください。
+
+## Servers {#servers}
+
+Servers は、[ネットワーク](../../docs/guide/network.md)内のサーバーの間でプレイヤーを移動させます。Esc の画面に、ほかのサーバーの一覧を開くボタンが付きます。`/server` でも同じ一覧が表示され、`/server <id>` で直接移動できます。コマンドには `servers.use` を使います。
+
+`servers/` で [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) を `calx build --plugin servers.calx` または `calx build --target wasm32 servers.calx` でビルドします。バイナリと [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) を、`network.toml` と同じ場所にあるネットワークの `plugins/` に置くと、すべてのサーバーに行き渡ります。`plugins/servers/config.toml` では、`button`、`title`、`icon` で文字とその横のアイコンを、`icons` で各サーバーのアイコン（例: `["survival=iron_sword"]`）を、`hidden` で一覧に出さないサーバーを指定します。`require-trusted-plugins=true` の場合は `player_admin` と `virtual` の許可が必要です。
+
 ## MOD クライアントの実例 {#modded-client-showcase}
 
 `modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml) と同じ場所に置きます。`plugins/capabilities.toml` の `[plugins.modded_showcase]` で、`registries` と `modded_clients` を付与する必要があります。
 
 テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
+
+## live インスタンスの実例 {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) は、[live インスタンス](../../docs/plugins/live-instance.md)で動く計器を追加します。1 つを使うと、それとつながっているすべての計器が 1 増え、15 まで進むと 0 に戻ります。計器は光り、毎秒 1 ずつ減り、比較器で読み取れます。表示している値はブロックエンティティに保存されます。`/give @s live_showcase:gauge` で入手できます。
+
+`live_showcase/` で `calx build --plugin --release live_showcase.calx` を実行してビルドします。ネイティブ専用です。ライブラリを [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml) と同じ場所に置き、戦利品テーブルのために `data/` を `plugins/live_showcase/data/` にコピーします。`require-trusted-plugins=true` では、`live` と `registries` を付与する必要があります。
 
 ## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
 

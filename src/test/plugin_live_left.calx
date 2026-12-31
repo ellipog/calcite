@@ -1,0 +1,180 @@
+/// Checks what's left of a live instance's calls once something cuts across them (CAL-3167). A
+/// player a reload has load the world again, as the plugin's registries changed, is told to the new
+/// instance as it starts, and once. A plugin disabled as its menu is open has it closed. And a live call the
+/// clock stopped is stopped in the same place in a replay.
+module test.plugin_live_left
+
+import plugin.loader.{Notice, PluginHost}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import std.env.{variable}
+import std.fs.{read, read_text, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, stopped}
+import test.support.live_probe.{all_loaded, joined, lines, plugin_server, probe, probe_settings, recorded_server, replaying_server, sets_off, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const SEED: i64 = 3167
+
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_START, LIVE_ENTITIES_LIVING, LIVE_PLACE_SET, Location, REGISTRY_BLOCK, REGISTRY_MENU"
+
+const CODE: str = #"
+import std.env.{variable}
+import std.fs.{exists}
+
+struct Probe {
+    calls: i32 = 0
+}
+
+// One more block once the test asks for it, so its registries change with a reload.
+fn register(ctx: GlobalCtx) ! AbiError {
+    if exists("{variable("CALCITE_LIVE_LEFT") ?? String()}/grows") { _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone'\}")) }
+}
+
+fn cow(ctx: LiveCtx, world: World) -> Entity ! AbiError {
+    let near = try ctx.live_entities(world, Aabb { min_x: 8.0, min_y: -61.0, min_z: 5.0, max_x: 12.0, max_y: 300.0, max_z: 8.0 }, LIVE_ENTITIES_LIVING)
+    return Entity { raw: near[0].entity }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        if what == LIVE_CALL_START { say(ctx, "start") }
+        if what == LIVE_CALL_PLAYER_JOIN { say(ctx, "player") }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.calls += 1
+        if n == 0 {
+            _ = try ctx.live_menu_open(player, try ctx.id_resolve(REGISTRY_MENU, "generic_9x1"), [])
+            panic("broken")
+        } else if n == 1 {
+            let e = try cow(ctx, world)
+            var up = 0.0
+            while up < 1000000.0 {
+                up += 0.0001
+                try ctx.live_entity_place(e, Location { x: 10.5, y: -60.0 + up, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_SET)
+            }
+        } else if n == 2 {
+            say(ctx, "up to {(try ctx.live_entity(try cow(ctx, world))).y}")
+        }
+    }
+}
+"#
+
+// How many of its menus the player `client` was told to close.
+fn menus(rig: Rig, client: usize) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var closed = 0
+    for (id, _) in rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(id)] == "container_close" { closed += 1 }
+    }
+    return closed
+}
+
+fn told(rig: mut Rig) -> List<String> {
+    return lines(mut rig).filter(|l| l == "start" or l == "player")
+}
+
+fn reloaded_and_disabled(dir: String) {
+    var host = PluginHost.boot(probe_settings(dir.copy(), ID, false, []), [], some(load_vanilla_data().registries.copy()))
+    all_loaded(mut host, ID, [])
+    var rig = plugin_server(host, dir.copy(), true)
+    rig.console("gamerule spawn_mobs false")
+    rig.server.server_started()
+    rig.server.allow_registry_reload(true)
+    var got = List<String>()
+    let steve = rig.join(String("Steve"))
+    rig.tick_n(3)
+    got.push("joined {told(mut rig)}")
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 2 -60 3")
+    rig.accept_pending(steve)
+
+    write_text(join(dir, "grows"), "")!
+    rig.clients[steve].listening = true
+    rig.clients[steve].heard.clear()
+    let reply = answer(mut rig, "plugin reload {ID}")
+    assert(reply.contains("ready to reload"), reply)
+    let start = unsafe { Instant.now() }
+    while not rig.clients[steve].heard.contains(String("start_configuration")) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "the reload took too long: {lines(mut rig)} {rig.clients[steve].heard}")
+        rig.tick_n(1)
+    }
+    rig.tick_n(2)
+    got.push("reloaded {told(mut rig)}")
+    rig.begin_reconfigure(steve)
+    rig.until_finished(steve)
+    rig.finish_join(steve)
+    rig.tick_n(3)
+    got.push("back {told(mut rig)}")
+
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    for _ in 0..5 {
+        sets_off(mut rig, steve, 0)
+        rig.tick_n(2)
+    }
+    got.push("disabled {rig.server.driver.value!.host.plugins[0].guard.disabled} {menus(rig, steve)} closed")
+    stopped(mut rig)
+    went(got, [
+        "joined [start, player]",
+        "reloaded [start, player]",
+        "back []",
+        "disabled true 5 closed",
+    ])
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir, ID, [], SEED, hold_ms: some(300))
+    let steve = joined(mut rig, "Steve")
+    rig.console("summon cow 10.5 -60 6.5 \{NoAI:1b,Silent:1b,NoGravity:1b\}")
+    rig.tick_n(2)
+    var heard = lines(mut rig)
+    heard.extend(step(mut rig, steve, 1))
+    heard.extend(step(mut rig, steve, 2))
+    assert(heard.any(|l| l.contains("budget")) and heard.any(|l| l.starts_with("up to")), "{heard}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write_text(join(dir.copy(), "said.txt"), heard.filter(|l| l.starts_with("up to")).join("\n"))!
+    write(join(dir.copy(), "session.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String) {
+    var replay = replaying_server(dir, ID, [], SEED, read(join(dir.copy(), "session.log"))!, hold_ms: some(300))
+    let report = replay.replay_all()
+    let d = mut replay.driver.value else panic("no plugins")
+    var said = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, line) = n {
+            if line.starts_with("up to") { said.push(line.copy()) }
+        }
+    }
+    let want = read_text(join(dir, "said.txt"))!!
+    assert(said.join("\n") == want, "replayed {said.join(", ")}, recorded {want}")
+    assert(report.same(), "replayed: {report.to_string()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_LEFT") {
+        reloaded_and_disabled(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_LEFT_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_LEFT_REPLAY") {
+        replayed(dir)
+        return
+    }
+    let built = live_fixture("left", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"") else return
+    run_child("plugin_live_left", "CALCITE_LIVE_LEFT", built, keep: true)
+    run_child("plugin_live_left", "CALCITE_LIVE_LEFT_RECORD", built, keep: true)
+    run_child("plugin_live_left", "CALCITE_LIVE_LEFT_REPLAY", built)
+    println("ok")
+}

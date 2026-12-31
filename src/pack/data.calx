@@ -7,7 +7,10 @@
 module pack.data
 
 import pack.meta.{Block, blocks_namespace, blocks_path}
+import pack.stretch.{StretchFile}
+import protocol.wire.{DecodeError, Reader, Writer}
 import server.log.{Entry}
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
 import std.fs.{FsError, is_dir, is_file, read as read_path, read_part}
 import std.zip.{Zip}
 import std.zlib.{Format, decompress}
@@ -23,6 +26,11 @@ pub enum Place {
     SharedBytes(Shared<List<u8>>)
     File(String)
 }
+
+// What the boot cache holds of one: its fields but the first, which the lengths before it come to.
+const PLACE_BYTES: usize = 12
+// More than all of vanilla's take.
+const MOST_PLACE_BYTES: usize = 16777216
 
 struct DiskEntry {
     name_off: u32
@@ -61,8 +69,10 @@ pub struct Data {
     packs: List<DataPack> = List<DataPack>()
     live: bool = false
     archived: Map<String, List<(usize, Place)>> = Map<String, List<(usize, Place)>>()
+    archived_by_pack: Map<String, List<String>> = Map<String, List<String>>()
     zip_only: bool = false
     zip_order: List<usize> = List<usize>()
+    zip_pos: List<u32> = List<u32>()
     disk_only: bool = false
     disk_path: String = String()
     disk_names: List<u8> = List<u8>()
@@ -73,9 +83,10 @@ impl Data {
     /// Every file of `zip`, as vanilla's own data is one archive, its one pack vanilla's,
     /// `minecraft`'s.
     pub fn of_zip(zip: own Zip) -> Data {
+        let n = zip.len()
         var pairs = List<(String, usize)>()
-        pairs.reserve(zip.len())
-        for i in 0..zip.len() {
+        pairs.reserve(n)
+        for i in 0..n {
             let name = zip.name(i)
             if not name.ends_with("/") {
                 pairs.push((name, i))
@@ -84,7 +95,13 @@ impl Data {
         pairs.sort()
         var order = List<usize>()
         order.reserve(pairs.len())
+        var pos = List<u32>()
+        pos.reserve(n)
+        for _ in 0..n {
+            pos.push(u32.MAX)
+        }
         for (_, idx) in pairs {
+            pos[idx] = u32.wrap(order.len())
             order.push(idx)
         }
         return Data {
@@ -95,85 +112,85 @@ impl Data {
             packs: [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }],
             zip_only: true,
             zip_order: order,
+            zip_pos: pos,
         }
     }
 
-    /// Disk-backed view of a local-header zip stretch at `path` (already verified on disk):
-    /// keeps only a compact sorted index in RAM and reads entry bytes on demand with `read_part`.
-    pub fn of_disk_zip(path: String, bytes: own List<u8>) -> Data ! String {
-        var pairs = List<(String, u16, u32, u32)>()
-        var pos: usize = 0
-        let n = bytes.len()
-        while pos + 30 <= n {
-            let sig = u32(bytes[pos]) | (u32(bytes[pos + 1]) << 8) | (u32(bytes[pos + 2]) << 16) | (u32(bytes[pos + 3]) << 24)
-            if sig != 0x04034b50u32 {
-                break
-            }
-            let flags = u32(bytes[pos + 6]) | (u32(bytes[pos + 7]) << 8)
-            let method = u16.wrap(u32(bytes[pos + 8]) | (u32(bytes[pos + 9]) << 8))
-            if method != 0u16 and method != 8u16 {
-                return Data.of_zip(try Zip.walk(bytes))
-            }
-            let name_len = usize(u32(bytes[pos + 26]) | (u32(bytes[pos + 27]) << 8))
-            let extra_len = usize(u32(bytes[pos + 28]) | (u32(bytes[pos + 29]) << 8))
-            let data_off = pos + 30 + name_len + extra_len
-            var comp: u32 = u32(bytes[pos + 18]) | (u32(bytes[pos + 19]) << 8) | (u32(bytes[pos + 20]) << 16) | (u32(bytes[pos + 21]) << 24)
-            var next_pos: usize = data_off + usize(comp)
-            if (flags & 8u32) != 0u32 {
-                // Streaming data descriptor: scan for PK\x07\x08 where descriptor's comp_size matches distance from data_off
-                // and the byte after the 16-byte descriptor is EOF or the next PK\x03\x04 local header.
-                var scan = data_off
-                var found_dd = false
-                while scan + 16 <= n {
-                    if bytes[scan] == 0x50u8 and bytes[scan + 1] == 0x4bu8 and bytes[scan + 2] == 0x07u8 and bytes[scan + 3] == 0x08u8 {
-                        let dd_comp = u32(bytes[scan + 8]) | (u32(bytes[scan + 9]) << 8) | (u32(bytes[scan + 10]) << 16) | (u32(bytes[scan + 11]) << 24)
-                        if usize(dd_comp) == scan - data_off {
-                            let after = scan + 16
-                            let at_next = after == n or (after + 4 <= n and bytes[after] == 0x50u8 and bytes[after + 1] == 0x4bu8 and bytes[after + 2] == 0x03u8 and bytes[after + 3] == 0x04u8)
-                            if at_next {
-                                comp = dd_comp
-                                next_pos = after
-                                found_dd = true
-                                break
-                            }
-                        }
-                    }
-                    scan += 1
-                }
-                if not found_dd {
-                    return Data.of_zip(try Zip.walk(bytes))
-                }
-            }
-            if next_pos > n {
-                return Data.of_zip(try Zip.walk(bytes))
-            }
-            let name_bytes = bytes[pos + 30..pos + 30 + name_len].copy()
-            let name = String.from_utf8(name_bytes) else return Data.of_zip(try Zip.walk(bytes))
-            if not name.ends_with("/") {
-                pairs.push((name, method, u32.wrap(data_off), comp))
-            }
-            pos = next_pos
+    /// The files of the stretch at `path`, read from the disk as they're asked for. In memory it keeps
+    /// where each is and its name, sorted.
+    pub fn of_stretch(path: String, files: List<StretchFile>) -> Data {
+        var indices = List<usize>()
+        indices.reserve(files.len())
+        var name_bytes: usize = 0
+        for i in 0..files.len() {
+            if files[i].name.ends_with("/") { continue }
+            name_bytes += files[i].name.len()
+            indices.push(i)
         }
-        if pairs.is_empty() {
-            return Data.of_zip(try Zip.walk(bytes))
-        }
-        pairs.sort()
-        var total_name_bytes: usize = 0
-        for (nm, _, _, _) in pairs {
-            total_name_bytes += nm.len()
-        }
-        var arena = List<u8>()
-        arena.reserve(total_name_bytes)
+        indices.sort_by(|a, b| {
+            let c = files[a].name.cmp(files[b].name)
+            if c == Ordering.Equal { a.cmp(b) } else { c }
+        })
+        var names = List<u8>()
+        names.reserve(name_bytes)
         var entries = List<DiskEntry>()
-        entries.reserve(pairs.len())
-        for (nm, method, data_off, comp) in pairs {
-            let off = u32.wrap(arena.len())
-            let raw = nm.to_bytes()
-            for b in raw {
-                arena.push(b)
+        entries.reserve(indices.len())
+        for i in indices {
+            let name_len = files[i].name.len()
+            entries.push(DiskEntry { name_off: u32.wrap(names.len()), name_len: u16.wrap(name_len), method: files[i].method, data_off: u32.wrap(files[i].start), comp_size: files[i].compressed })
+            for k in 0usize..name_len {
+                names.push(files[i].name.byte_at(k))
             }
-            entries.push(DiskEntry { name_off: off, name_len: u16.wrap(raw.len()), method: method, data_off: data_off, comp_size: comp })
         }
+        return Data.on_disk(path, names, entries)
+    }
+
+    /// Whether it's `of_stretch`'s, whose files are read from the disk.
+    pub fn is_on_disk(self) -> bool { return self.disk_only }
+
+    /// The file read as entries are requested. An archive held in memory has no path.
+    pub fn archive_path(self) -> String? {
+        if self.disk_only { return some(self.disk_path.copy()) }
+        return none
+    }
+
+    /// Whether it's the files of one archive, vanilla's, with no other pack over them.
+    pub fn is_one_archive(self) -> bool { return not self.live and (self.disk_only or self.zip_only) }
+
+    /// Writes where each file of `of_stretch`'s is, for the boot cache.
+    pub fn write_places(self, w: mut Writer) {
+        var table = List<u8>()
+        table.reserve(self.disk_entries.len() * PLACE_BYTES)
+        for e in self.disk_entries {
+            put_u16_le(mut table, e.name_len)
+            put_u16_le(mut table, e.method)
+            put_u32_le(mut table, e.data_off)
+            put_u32_le(mut table, e.comp_size)
+        }
+        w.byte_array(table)
+        w.byte_array(self.disk_names)
+    }
+
+    /// The files of the stretch at `path`, from where `write_places` wrote they are.
+    pub fn read_places(path: String, r: mut Reader) -> Data ! DecodeError {
+        let table = try r.byte_array(MOST_PLACE_BYTES)
+        let names = try r.byte_array(MOST_PLACE_BYTES)
+        if table.len() % PLACE_BYTES != 0 { fail DecodeError { message: "{table.len()} bytes of files' places" } }
+        var entries = List<DiskEntry>()
+        entries.reserve(table.len() / PLACE_BYTES)
+        var name_off: usize = 0
+        var at: usize = 0
+        while at < table.len() {
+            let name_len = u16_le(table, at)
+            entries.push(DiskEntry { name_off: u32.wrap(name_off), name_len: name_len, method: u16_le(table, at + 2), data_off: u32_le(table, at + 4), comp_size: u32_le(table, at + 8) })
+            name_off += usize(name_len)
+            at += PLACE_BYTES
+        }
+        if name_off != names.len() { fail DecodeError { message: "{names.len()} bytes of files' names, not {name_off}" } }
+        return Data.on_disk(path, names, entries)
+    }
+
+    fn on_disk(path: String, names: own List<u8>, entries: own List<DiskEntry>) -> Data {
         return Data {
             zips: List<Zip>(),
             paths: List<String>(),
@@ -182,9 +199,25 @@ impl Data {
             packs: [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }],
             disk_only: true,
             disk_path: path.copy(),
-            disk_names: arena,
+            disk_names: names,
             disk_entries: entries,
         }
+    }
+
+    fn cmp_disk_name(self, i: usize, path: String) -> Ordering {
+        let e = self.disk_entries[i]
+        let off = usize(e.name_off)
+        let len = usize(e.name_len)
+        let plen = path.len()
+        let common = if len < plen { len } else { plen }
+        for k in 0usize..common {
+            let a = self.disk_names[off + k]
+            let b = path.byte_at(k)
+            if a != b {
+                return if a < b { Ordering.Less } else { Ordering.Greater }
+            }
+        }
+        return len.cmp(plen)
     }
 
     fn disk_name(self, i: usize) -> String {
@@ -222,9 +255,30 @@ impl Data {
     /// Its templates looked for as they're asked for, `find_template` (CAL-966): `archived` each
     /// archive's by its path, with the pack it's in.
     pub fn with_live_templates(own self, archived: own Map<String, List<(usize, Place)>>) -> Data {
+        var by_pack = Map<String, List<String>>()
+        for (path, stack) in archived {
+            if not path.starts_with("data/") {
+                continue
+            }
+            let rest = path[5..]
+            let (ns, inside) = rest.split_once("/") else continue
+            for (p, _) in stack {
+                let key = "{p}/{ns}"
+                var list = by_pack.remove(key) ?? List<String>()
+                list.push(inside.copy())
+                by_pack.insert(key, list)
+            }
+        }
+        var sorted_by_pack = Map<String, List<String>>()
+        for (k, v) in by_pack {
+            var list = v.copy()
+            list.sort()
+            sorted_by_pack.insert(k.copy(), list)
+        }
         var data = self
         data.live = true
         data.archived = archived
+        data.archived_by_pack = sorted_by_pack
         return data
     }
 
@@ -241,6 +295,12 @@ impl Data {
     /// The archive pack `pack`'s template files of the namespace `namespace`, each by its path
     /// under it, `structure/<path>.nbt`, in path order (CAL-1001).
     pub fn archived_templates(self, pack: usize, namespace: String) -> List<String> {
+        if namespace.find("/") == none {
+            if let list = self.archived_by_pack.find("{pack}/{namespace}") {
+                return list.copy()
+            }
+            return List<String>()
+        }
         let prefix = "data/{namespace}/"
         var out = List<String>()
         for (path, stack) in self.archived {
@@ -301,31 +361,28 @@ impl Data {
     fn walk_packs(self, path: String) -> (Place?, String?) {
         let rest = if path.starts_with("data/") { path[5..] } else { return (none, none) }
         let (namespace, inside) = rest.split_once("/") else return (none, none)
-        var listed = List<(usize, Place)>()
-        if let l = self.archived.find(path) {
-            listed = l.copy()
-        }
         var i = self.packs.len()
         while i > 0 {
             i -= 1
-            let p = self.packs[i].copy()
-            let has = p.namespaces.contains(namespace)
+            let has = self.packs[i].namespaces.contains(namespace)
             var filters = false
-            if let f = p.filter {
-                filters = blocks_namespace(f, namespace.copy())
+            if let f = self.packs[i].filter {
+                filters = blocks_namespace(f, namespace)
             }
             if not has and not filters {
                 continue
             }
             if has {
-                if p.roots.is_empty() {
-                    for (pack, place) in listed {
-                        if pack == i {
-                            return (some(place.copy()), none)
+                if self.packs[i].roots.is_empty() {
+                    if let listed = self.archived.find(path) {
+                        for (pack, place) in listed {
+                            if pack == i {
+                                return (some(place.copy()), none)
+                            }
                         }
                     }
                 } else if portable(inside) {
-                    for root in p.roots {
+                    for root in self.packs[i].roots {
                         let file = "{root}/{namespace}/{inside}"
                         // Anything there, a folder too, as `returnFileIfExists` asks `Files.exists`, which
                         // ends the walk, so a folder there is read and fails (CAL-1178).
@@ -335,9 +392,9 @@ impl Data {
                     }
                 }
             }
-            if let f = p.filter {
-                if filters and blocks_path(f, inside.copy()) {
-                    return (none, some(p.id.copy()))
+            if let f = self.packs[i].filter {
+                if filters and blocks_path(f, inside) {
+                    return (none, some(self.packs[i].id.copy()))
                 }
             }
         }
@@ -373,21 +430,20 @@ impl Data {
         var i = self.packs.len()
         while i > 0 {
             i -= 1
-            let p = self.packs[i].copy()
-            let has = p.namespaces.contains(namespace)
+            let has = self.packs[i].namespaces.contains(namespace)
             var filters = false
-            if let f = p.filter {
-                filters = blocks_namespace(f, namespace.copy())
+            if let f = self.packs[i].filter {
+                filters = blocks_namespace(f, namespace)
             }
             if not has and not filters {
                 continue
             }
-            if has and p.decomposes {
+            if has and self.packs[i].decomposes {
                 out.push(Entry.error("Invalid path {namespace}:{path}: {message}"))
             }
-            if let f = p.filter {
-                if filters and blocks_path(f, path.copy()) {
-                    out.push(Entry.warn("Resource {namespace}:{path} not found, but was filtered by pack {p.id}"))
+            if let f = self.packs[i].filter {
+                if filters and blocks_path(f, path) {
+                    out.push(Entry.warn("Resource {namespace}:{path} not found, but was filtered by pack {self.packs[i].id}"))
                     return out
                 }
             }
@@ -400,32 +456,35 @@ impl Data {
     /// kept for layered lookups such as tag merging (`find_layers`, CAL-1441).
     pub fn new(zips: own List<Zip>, files: own List<(String, Place)>) -> Data {
         var found = Map<String, usize>()
-        var order = List<(String, usize)>()
+        var order = List<usize>()
+        order.reserve(files.len())
         var layers = Map<String, List<Place>>()
         for i in 0..files.len() {
-            let p = files[i].0.copy()
-            if not found.contains(p) {
-                order.push((p.copy(), i))
-            } else {
-                if not layers.contains(p) {
-                    let prev = found[p]
-                    layers.insert(p.copy(), [files[prev].1.copy()])
+            if let prev = found.get(files[i].0) {
+                var list = match layers.remove(files[i].0) {
+                    some(l) => l,
+                    none => [files[prev].1.copy()],
                 }
-                var list = layers[p].copy()
                 list.push(files[i].1.copy())
-                layers.insert(p.copy(), list)
+                layers.insert(files[i].0.copy(), list)
+                found.insert(files[i].0.copy(), i)
+            } else {
+                order.push(i)
+                found.insert(files[i].0.copy(), i)
             }
-            found.insert(p, i)
         }
-        order.sort()
+        order.sort_by(|a, b| files[a].0.cmp(files[b].0))
         var paths = List<String>()
+        paths.reserve(order.len())
         var places = List<Place>()
+        places.reserve(order.len())
         var at = Map<String, usize>()
-        for (path, _) in order {
-            let i = found[path]
-            at.insert(path.copy(), paths.len())
-            paths.push(path.copy())
-            places.push(files[i].1.copy())
+        for idx in order {
+            let last = found[files[idx].0]
+            let pos = paths.len()
+            at.insert(files[idx].0.copy(), pos)
+            paths.push(files[idx].0.copy())
+            places.push(files[last].1.copy())
         }
         return Data { zips: zips, paths: paths, places: places, found: at, layers: layers }
     }
@@ -444,9 +503,10 @@ impl Data {
             }
             return [Place.Archive(0, zi)]
         }
-        if self.layers.contains(path) {
+        if let list = self.layers.find(path) {
             var out = List<Place>()
-            for pl in self.layers[path] {
+            out.reserve(list.len())
+            for pl in list {
                 if let Place.File(on_disk) = pl {
                     if not is_file(on_disk) {
                         continue
@@ -491,37 +551,21 @@ impl Data {
             var hi: usize = self.disk_entries.len()
             while lo < hi {
                 let mid = lo + (hi - lo) / 2
-                let nm = self.disk_name(mid)
-                if nm == path {
-                    return some(mid)
-                }
-                if nm < path {
-                    lo = mid + 1
-                } else {
-                    hi = mid
+                match self.cmp_disk_name(mid, path) {
+                    Ordering.Equal => return some(mid),
+                    Ordering.Less => lo = mid + 1,
+                    Ordering.Greater => hi = mid,
                 }
             }
             return none
         }
         if self.zip_only {
-            if self.zips[0].find(path) == none {
+            let zi = self.zips[0].find(path) else return none
+            if zi >= self.zip_pos.len() {
                 return none
             }
-            var lo: usize = 0
-            var hi: usize = self.zip_order.len()
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                let nm = self.zips[0].name(self.zip_order[mid])
-                if nm == path {
-                    return some(mid)
-                }
-                if nm < path {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            return none
+            let pos = self.zip_pos[zi]
+            return if pos == u32.MAX { none } else { some(usize(pos)) }
         }
         let i = self.found.get(path) else return none
         if let Place.File(on_disk) = self.places[i] {

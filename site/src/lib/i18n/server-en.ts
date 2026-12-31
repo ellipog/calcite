@@ -9,6 +9,14 @@ export interface ServerDict {
 		softwareSubCategory: string;
 		softwareRequirements: string;
 	};
+	search: {
+		/** The download page, for a Minecraft `{version}`. */
+		download: { title: string; description: string };
+		/** A page of the plugin API reference, by its `{title}`. */
+		reference: string;
+		/** A page of the plugin guide that shares its `{title}` with one of the reference. */
+		guide: string;
+	};
 	pages: {
 		benchmarks: { title: string; description: string };
 		plugins: { title: string; description: string };
@@ -66,6 +74,7 @@ export interface ServerDict {
 		setup: string;
 		start: string;
 		warning: string;
+		activeServers: { words: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }; caption: string };
 		worlds: { title: string; text: string };
 		cores: { title: string; text: string };
 		plugins: { title: string; text: string };
@@ -126,6 +135,7 @@ export interface ServerDict {
 		onThisPage: string;
 		recordedIn: string;
 		atCommit: string;
+		steel: { port: string; title: string; lead: string; server: string; workers: string; task: string; total: string; note: string; method: string };
 		contents: { client: string; worldgen: string; light: string; run: string };
 		client: {
 			title: string;
@@ -227,8 +237,8 @@ export interface ServerDict {
 
 export const SERVER_EN: ServerDict = {
 	site: {
-		title: 'calcite · a Minecraft server written in Calx',
-		description: 'Run a Minecraft: Java Edition server on Linux, macOS or Windows. Configure a nightly build and compare world generation with Pumpkin, vanilla, Paper and C2ME.',
+		title: 'Calcite: Minecraft Java server with fast world generation',
+		description: 'A Minecraft: Java Edition server for Windows, Linux and macOS. Set it up and compare its world generation with Pumpkin, vanilla, Paper and C2ME.',
 		lead: 'A Minecraft: Java Edition server written from scratch in Calx.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
@@ -236,10 +246,18 @@ export const SERVER_EN: ServerDict = {
 		softwareSubCategory: 'Minecraft server',
 		softwareRequirements: 'Minecraft to join',
 	},
+	search: {
+		download: {
+			title: 'Download Calcite for Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite is a server for Minecraft: Java Edition {version}. Download it for Windows, Linux or macOS, and see how to set it up and what it needs.',
+		},
+		reference: '{title} (API reference)',
+		guide: '{title} (plugin guide)',
+	},
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'World generation beside Pumpkin, vanilla, Paper and C2ME, light beside vanilla, and a real client joining and flying.',
+			description: 'Compare world generation in Calcite, SteelMC, Pumpkin, vanilla, Paper and C2ME. See lighting, join times and flight tests.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -247,7 +265,7 @@ export const SERVER_EN: ServerDict = {
 		},
 		download: {
 			title: 'Download',
-			description: 'Nightly builds for Windows, Linux, and macOS.',
+			description: 'Calcite for Windows, Linux and macOS.',
 		},
 		profile: {
 			title: 'Profiler',
@@ -315,9 +333,10 @@ export const SERVER_EN: ServerDict = {
 		whatWorksToday: 'What works today',
 		setup: 'Configure a server',
 		start: 'Installation guide',
-		warning: 'Nightly builds only. Back up your world before opening it.',
+		warning: 'Back up your world before opening it.',
+		activeServers: { words: { one: 'active server', other: 'active servers' }, caption: 'Most at once, each day' },
 		worlds: { title: 'Moving a vanilla world', text: 'Use a copy of your world folder. Your data packs, whitelist and server.properties work without conversion.' },
-		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. The game simulation still ticks on one thread.' },
+		cores: { title: 'Multithreading', text: 'World generation, lighting and saves run on worker threads. So do spawning, growth and weather where players are far apart. Entities tick on one thread.' },
 		plugins: { title: 'Plugin support', text: 'Calcite loads native Calx and WebAssembly plugins, not Bukkit plugins. Try a player command with a permission check.' },
 		uptime: {
 			lead: 'On Linux and macOS, players stay connected through restarts and crashes. Windows reconnects players after a restart, but a crash stops the server.',
@@ -347,7 +366,7 @@ export const SERVER_EN: ServerDict = {
 			statLostLabel: 'Most play lost',
 			statLostNote: 'compared with {offRolled} using vanilla’s save schedule',
 			statDupLabel: 'Items lost or duplicated',
-			statDupNote: 'with vanilla’s save schedule, {offDuplicated} items were duplicated',
+			statDupNote: 'with vanilla’s save schedule, {low} to {high} of {total} items were duplicated',
 		},
 		performance: {
 			title: 'World generation',
@@ -358,7 +377,7 @@ export const SERVER_EN: ServerDict = {
 				done: 'all {total} in {s} s',
 				again: 'Generate again',
 				clock: '{s} s',
-				caption: 'Each dot is one of {total} chunks. The maps replay measured speeds on an {cpu} (median of {passes} runs): Calcite and Pumpkin on Minecraft 26.4.1, Java servers on 26.3.',
+				caption: 'Each dot is one of {total} chunks. The maps replay measured speeds on an {cpu} (median of {passes} runs): Calcite on Minecraft 26.4.1, Pumpkin on 26.4, Java servers on 26.3.',
 				captionPacks: 'Each dot is one of {total} chunks. The maps replay measured speeds with Terralith and Terratonic on an {cpu} running Minecraft 26.3 (median of {passes} runs).',
 				aria: '{name}: {v} chunks a second on {threads}',
 			},
@@ -372,10 +391,21 @@ export const SERVER_EN: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'All runs used release builds on the same {os} machine: {cpu}, {cores} cores, {threads} threads and {memory} GiB of RAM.',
+		lead: 'Except for the separate SteelMC test, all runs used release builds on one {os} machine with a {cpu}, {cores} cores, {threads} threads and {memory} GiB of RAM.',
 		onThisPage: 'On this page',
 		recordedIn: 'Recorded in ',
 		atCommit: ' at commit {commit}.',
+		steel: {
+			title: 'Calcite and SteelMC',
+			lead: 'Rique ran these tests on his own PC ({os}, {cpu}). Both servers requested the same {chunks} chunks around the origin in fresh worlds with the same seed. The servers took turns going first. Times are medians of {passes} runs per setting, using the CPU only.',
+			server: 'Server',
+			workers: 'Workers',
+			task: 'Generation',
+			total: 'Start to exit',
+			note: 'The bars show chunks per second during the task. The last column includes startup, saving and shutdown. The first test uses SteelMC 0.17.4 for Minecraft 26.3. No players were connected. SteelMC skipped some structure entities.',
+			method: 'How to repeat this test',
+			port: 'Same Minecraft version · SteelMC development build',
+		},
 		contents: {
 			client: 'Joining and flying',
 			worldgen: 'Worldgen',
@@ -432,7 +462,7 @@ export const SERVER_EN: ServerDict = {
 			cols: ['threads', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'Calcite CPU, s'],
 			memCol: "Calcite's memory, MiB",
 			pointsLeftVanilla: [
-				"Vanilla terrain with no data packs, on C2ME's seed, {seed} (Linux, median of {passes} rotating passes, one server at a time). Calcite and Pumpkin ran on Minecraft 26.4.1; Java baselines are from 26.3 on the same machine.",
+				"Vanilla terrain with no data packs, on C2ME's seed, {seed} (Linux, median of {passes} rotating passes, one server at a time). Calcite ran on Minecraft 26.4.1 and Pumpkin on 26.4; Java baselines are from 26.3 on the same machine.",
 				'Each launch starts on a new world with a {warmup}-block warm-up around the origin, then measures a {radius}-block radius around 1,000,000, 1,000,000: {chunks} chunks.',
 				'The Java servers run on JDK 25 with C2ME’s flags and a 16 GiB heap touched up front, so their peak memory is that heap and isn’t compared. Calcite peaked at 761 to 1,307 MiB RSS and Pumpkin at 668 to 1,079 MiB.',
 				'On a long run, vanilla with Chunky fills its heap, so it’s given vanilla’s own save-all flush every 120 seconds, which costs it about 8%. C2ME’s benchmark gives vanilla a patched Chunky that isn’t published.',
@@ -462,7 +492,7 @@ export const SERVER_EN: ServerDict = {
 			title: 'Light',
 			p1: "The rig runs its light probe on vanilla's server and on Calcite, 15 times each after a warm-up, on three workloads, and checks that the two engines give every block the same light level, from 0 to 15. They did in every run.",
 			p2Before: 'How the rig checks the rest of vanilla, block for block and packet for packet, is in ',
-			p2Link: 'Worlds and vanilla',
+			p2Link: 'Moving from vanilla or Paper',
 			p2After: '.',
 			p3: "A flat world's light is the sky's, one level at a time, so there's little work either way. Terrain is where the difference shows.",
 			figTitle: 'Milliseconds to light, median of 15',
@@ -505,9 +535,9 @@ export const SERVER_EN: ServerDict = {
 		coversTitle: 'What the API covers',
 		coversLead: 'Each part of the API has a guide page. Native and WASM plugins call the same functions.',
 		whereTitle: 'Where code runs',
-		whereLead: 'The API separates work in one region from server-wide tasks. Simulation still runs on one thread.',
-		samplesTitle: 'The five samples',
-		samplesLead: 'These were first drafted before Calx or the API existed, to find out what both would need. All five now build with the SDK, as native libraries or as WebAssembly, and Calcite tests both builds on a test server.',
+		whereLead: 'The API separates work in one region from server-wide tasks. Entities still tick on one thread.',
+		samplesTitle: 'Sample plugins',
+		samplesLead: 'The first drafts helped shape Calx and the API. Today you can build these plugins with the SDK as native libraries or as WebAssembly modules. Calcite tests both builds on a test server.',
 		samplesTabLabel: 'Sample plugins',
 		stressesLabel: 'Stresses:',
 		settledTitle: 'What the samples settled',
@@ -517,7 +547,7 @@ export const SERVER_EN: ServerDict = {
 	},
 	download: {
 		title: 'Download',
-		devBefore: 'Nightly build. Back up your world before opening it.',
+		devBefore: 'Back up your world before opening it.',
 		devLink: 'What works today',
 		licenseTitle: 'License',
 		licenseLead: 'Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.',

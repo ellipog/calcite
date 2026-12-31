@@ -1,0 +1,63 @@
+/// The particles a plugin shows with options of their own.
+module plugin.particles
+
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED}
+import plugin.item_stacks.{checked_stack}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import world.item.{ItemStack}
+
+/// A particle type and its options, as `ParticleTypes.CODEC` writes them.
+pub struct GivenParticle {
+    pub name: String
+    pub options: Tag
+    /// How many bytes the options are, as given, as written or as sent, whichever is most.
+    pub size: usize
+}
+
+// How many bytes the components of `stack` add to the packet, or `bad_argument` where it can't be
+// written, as with an ID that's longer than a client reads.
+fn sent_size(stack: Tag, codecs: ItemCodecs) -> usize ! i32 {
+    let Tag.Compound(m) = stack else fail STATUS_BAD_ARGUMENT
+    if not m.contains("components") { return 0 }
+    let registries = codecs.item_registries()
+    let size = ItemStack.from_saved(stack).sent(Streams.new(), registries.value).encoded_size() else fail STATUS_BAD_ARGUMENT
+    if size > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    return size
+}
+
+/// The particle `given` holds, a nameless compound of its `type` and its options as `/particle`
+/// takes them: `bad_layout` where it isn't one tag, `unsupported` for a type a plugin registered,
+/// which vanilla's codec has no options for, and `bad_argument` for a type or options vanilla
+/// doesn't read, or an item a plugin can't give or a client can't be sent.
+pub fn read_particle(given: List<u8>, codecs: ItemCodecs) -> GivenParticle ! i32 {
+    if given.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    var at: usize = 0
+    var limit = Accounter.new(2097152, MAX_DEPTH)
+    let tag = match read_any(given, mut at, mut limit) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_LAYOUT,
+    }
+    if at != given.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    let Tag.Str(kind) = m.find("type") else fail STATUS_BAD_ARGUMENT
+    let ok(id) = Identifier.parse(kind) else fail STATUS_BAD_ARGUMENT
+    let name = id.to_string()
+    if codecs.builtin_id("particle_type", name.copy()) == none { fail STATUS_BAD_ARGUMENT }
+    if id.namespace != "minecraft" { fail STATUS_UNSUPPORTED }
+    let options = codecs.particle(tag) else fail STATUS_BAD_ARGUMENT
+    var sent: usize = 0
+    if let Tag.Compound(read) = options {
+        if let item = read.find("item") {
+            _ = try checked_stack(item, codecs)
+            sent = try sent_size(item, codecs)
+        }
+    }
+    var bytes = List<u8>()
+    if let err(_) = options.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+    if bytes.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    return GivenParticle { name: name, options: options, size: given.len().max(bytes.len()).max(sent) }
+}

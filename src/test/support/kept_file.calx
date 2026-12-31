@@ -1,0 +1,84 @@
+/// A file that another program keeps to itself, for tests of what the server does while it can't read one
+/// (CAL-3121, CAL-3141).
+module test.support.kept_file
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{make_dir_all, read, set_mode, write}
+import std.thread.{Task, sleep}
+
+/// A file no other program can read, as Windows lets one that makes a backup keep it, till it's let go of. A
+/// user who may read anything, such as root, still can.
+pub struct Kept {
+    path: String
+    handle: usize
+}
+
+pub fn keep(path: String) -> Kept {
+    if os() != "windows" {
+        set_mode(path, 0o000u32)!
+        return Kept { path: path.copy(), handle: 0 }
+    }
+    // Shared with nobody.
+    return opened(path, 0)
+}
+
+/// On Windows, a file that others can read and write meanwhile but not move or remove, as a program that copies
+/// it has it.
+pub fn keep_in_place(path: String) -> Kept { return opened(path, 3) }
+
+// The file `path` opened to read on Windows, and shared as `share` says.
+fn opened(path: String, share: u32) -> Kept {
+    var wide = List<u16>()
+    for ch in path.replace("/", "\\").chars() { wide.push(u16.wrap(u32(ch))) }
+    wide.push(0)
+    let lib = unsafe { CLibrary.open("kernel32.dll") }!
+    // To read, one that's there.
+    let handle = unsafe {
+        let create = lib.symbol("CreateFileW").to_fn<extern "C" fn(*const u16, u32, u32, usize, u32, u32, usize) -> usize>()
+        create(wide.as_ptr(), 0x80000000, share, 0, 3, 0x80, 0)
+    }
+    unsafe { lib.close() }
+    assert(handle != ~0usize, "{path} couldn't be opened for this test alone")
+    return Kept { path: path.copy(), handle: handle }
+}
+
+pub fn let_go(kept: own Kept) {
+    if os() != "windows" {
+        set_mode(kept.path, 0o644u32)!
+        return
+    }
+    let lib = unsafe { CLibrary.open("kernel32.dll") }!
+    let closed = unsafe {
+        let close = lib.symbol("CloseHandle").to_fn<extern "C" fn(usize) -> i32>()
+        close(kept.handle)
+    }
+    unsafe { lib.close() }
+    assert(closed != 0, "{kept.path} couldn't be let go of")
+}
+
+/// Whether this user can be kept from reading a file, as root can't, tried in the folder `dir`.
+pub fn can_be_kept(dir: String) -> bool {
+    make_dir_all(dir)!
+    let probe = "{dir}/probe"
+    write(probe, [1u8])!
+    let kept = keep(probe)
+    let read_it = match read(probe) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    let_go(kept)
+    return not read_it
+}
+
+/// Lets go of the file it keeps after a second.
+pub struct Later {
+    pub kept: Kept
+}
+
+impl Task for Later {
+    fn run(own self) {
+        unsafe { sleep(1000000000) }
+        let_go(self.kept)
+    }
+}

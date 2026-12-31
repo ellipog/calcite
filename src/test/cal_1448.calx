@@ -42,7 +42,7 @@ import server.configuration.{Configuration}
 import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
-import server.play.{World}
+import server.play.{World, entity_tag_kinds, entity_tag_names}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
@@ -63,7 +63,7 @@ import world.experience_orb.{Follower}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.living.{LivingFacts, Shown, Warding}
 import world.loot.{LootParams}
-import world.mob.{COPPER_GOLEM, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, PIG, VILLAGER, ZOMBIE_VILLAGER, iron_golem_gift_acceptor, iron_golem_gift_candidate}
+import world.mob.{COPPER_GOLEM, CREEPER, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, PIG, SPECIES_TOP, VILLAGER, ZOMBIE_VILLAGER, enemy_kind, iron_golem_gift_acceptor, iron_golem_gift_candidate, species_among, type_name}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
 import world.pos.{BlockPos}
@@ -596,6 +596,32 @@ fn test_unit_fixes(v: Vanilla) {
     check(iron_golem_gift_acceptor(some([pig_kind]), pig_kind, PIG), "tag override acceptor includes pig")
     check(not iron_golem_gift_acceptor(some([pig_kind]), copper_golem_kind, COPPER_GOLEM), "tag override acceptor excludes copper_golem")
 
+    // An iron golem looks for every kind its goals read, whatever the tag holds, and for no more
+    // where the tag's kinds are known (CAL-2684).
+    let seeker = Mob.made(LivingFacts.new(f), mf, IRON_GOLEM, iron_golem_kind, 9, 154i64, 0.5, 1.0, 0.5)
+    let tagged = entity_tag_kinds(v.registries, "candidate_for_iron_golem_gift") ?? panic("no iron golem gift tag")
+    let among = species_among(entity_tag_names(v.registries, "candidate_for_iron_golem_gift"))
+    check(among.contains(VILLAGER) and among.contains(COPPER_GOLEM), "vanilla's iron golem gift tag's kinds are {among}")
+    let forms: List<(List<u32>?, List<i32>?)> = [
+        (none, none),
+        (some(tagged), some(among)),
+        (some([pig_kind]), some(species_among([String("minecraft:pig"), String("minecraft:player"), String("minecraft:armor_stand")]))),
+        (some([pig_kind]), none),
+        (some(List<u32>()), some(List<i32>())),
+    ]
+    for (kinds, species) in forms {
+        var tag_lf = LivingFacts.new(f)
+        tag_lf.iron_golem_gift_candidates = kinds.copy()
+        tag_lf.iron_golem_gift_species = species.copy()
+        for s in 0..SPECIES_TOP {
+            let kind = entity_type_id(v.registries, type_name(s)["minecraft:".len()..])
+            let read = (enemy_kind(s) and s != CREEPER) or s == VILLAGER or iron_golem_gift_candidate(kinds, kind, s)
+            let wanted = seeker.prey_wants_species(s, tag_lf)
+            check(wanted or not read, "an iron golem doesn't look for {type_name(s)} with the gift tag {kinds}")
+            check(read or not wanted or (kinds != none and species == none), "an iron golem looks for {type_name(s)} with the gift tag {kinds}")
+        }
+    }
+
     // Run OfferFlowerGoal in Entities with `#candidate_for_iron_golem_gift = [pig]` and
     // `#accepts_iron_golem_gift = [pig]`, with a closer villager and a pig in range:
     // the golem MUST pick the pig (skipping the villager), offer it a flower, emit
@@ -647,6 +673,33 @@ fn test_unit_fixes(v: Vanilla) {
     }
     check(offered, "iron golem with custom #candidate_for_iron_golem_gift=[pig] never offered flower")
     check(store.mob(10).offered_to == some(12), "iron golem must offer flower to pig (12), not villager (11), got {store.mob(10).offered_to}")
+
+    // Alone with a pig, it offers its first flower in the same tick whether those near it are found
+    // as its tick begins or only as its goal looks (CAL-2684).
+    var first = List<i32>()
+    for early in [true, false] {
+        var yard = Entities.new()
+        yard.find_prey_early(early)
+        var giver = Mob.made(lf, mf, IRON_GOLEM, iron_golem_kind, 20, 155i64, 0.5, 1.0, 0.5)
+        giver.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+        yard.add_mob(giver)
+        var taker = Mob.made(lf, mf, PIG, pig_kind, 21, 157i64, 0.5, 1.0, 3.0)
+        taker.living.snap_to(0.5, 1.0, 3.0, 0.0f32, 0.0f32)
+        taker.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+        yard.add_mob(taker)
+        var at = 0
+        while yard.mob(20).offered_to == none and at < 400000 {
+            at += 1
+            yard.begin_tick()
+            while yard.tick_next(u64.MAX, f, m, t, lf, NoWear {}, w, -64, false, List<Follower>(), mut sounds) {
+                _ = yard.take_shown()
+            }
+            _ = yard.take_shown()
+            sounds.clear()
+        }
+        first.push(at)
+    }
+    check(first[0] < 400000 and first[0] == first[1], "an iron golem offers its first flower in tick {first[1]}, and in {first[0]} with those near it found early")
 
     // Tick through the 400-tick offer duration and verify `Shown.IronGolemGift(12)` fires!
     var gifted: i32? = none

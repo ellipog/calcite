@@ -47,15 +47,13 @@ pub fn ravager_rider(wave: i32, previous: i32) -> i32 {
 }
 
 // How many of each kind a wave has before its bonus, `spawnsPerWaveBeforeBonus`, by wave.
-fn spawns_before_bonus(kind: usize) -> List<i32> {
-    return match kind {
-        0 => [0, 0, 2, 0, 1, 4, 2, 5],
-        1 => [0, 0, 0, 0, 0, 1, 1, 2],
-        2 => [0, 4, 3, 3, 4, 4, 4, 2],
-        3 => [0, 0, 0, 0, 3, 0, 0, 1],
-        _ => [0, 0, 0, 1, 0, 1, 0, 2],
-    }
-}
+const SPAWNS_BEFORE_BONUS: [[i32; 8]; 5] = [
+    [0, 0, 2, 0, 1, 4, 2, 5],
+    [0, 0, 0, 0, 0, 1, 1, 2],
+    [0, 4, 3, 3, 4, 4, 4, 2],
+    [0, 0, 0, 0, 3, 0, 0, 1],
+    [0, 0, 0, 1, 0, 1, 0, 2],
+]
 
 /// A raid, `Raid`: what `MAP_CODEC` keeps of it, by its `id` among its level's raids, then what
 /// it holds only while it's loaded: its random, `RandomSource.create()`, seeded where the rig
@@ -108,15 +106,18 @@ pub struct RaidView {
 /// in their order, the one whose center's nearest, a later one only where it's nearer.
 pub fn raid_at(views: List<RaidView>, pos: (i32, i32, i32)) -> RaidView? {
     var best = 9216.0
-    var found: RaidView? = none
-    for v in views {
-        let d = dist_sqr(v.center, pos)
-        if v.active and d < best {
-            found = some(v.copy())
-            best = d
+    var found: usize? = none
+    for i in 0..views.len() {
+        if views[i].active {
+            let d = dist_sqr(views[i].center, pos)
+            if d < best {
+                found = some(i)
+                best = d
+            }
         }
     }
-    return found
+    let idx = found else return none
+    return some(views[idx].copy())
 }
 
 /// `getNumGroups` of the difficulty by its ID: none in peaceful, 3 on easy, 5 on normal and 7
@@ -185,9 +186,9 @@ impl Raid {
     /// `getDefaultNumSpawns` of the raider kind `kind` in the wave `wave`, the bonus wave's the
     /// one after its last.
     pub fn default_spawns(self, kind: usize, wave: i32, bonus: bool) -> i32 {
-        let counts = spawns_before_bonus(kind)
+        let row = if kind < 5 { kind } else { 4 }
         let at = usize.wrap(if bonus { self.groups } else { wave })
-        return if at < counts.len() { counts[at] } else { 0 }
+        return if at < 8 { SPAWNS_BEFORE_BONUS[row][at] } else { 0 }
     }
 
     /// `getPotentialBonusSpawns` of the raider kind `kind` in the wave `wave` on the difficulty
@@ -275,14 +276,21 @@ impl Raid {
         for v in found {
             _ = self.bar.show_to(v, mut sent)
         }
-        for v in self.bar.viewers.copy() {
+        var i: usize = 0
+        while i < self.bar.viewers.len() {
+            let entity = self.bar.viewers[i].entity
+            let serial = self.bar.viewers[i].serial
             var still = false
             for f in found {
-                if f.entity == v.entity and f.serial == v.serial {
+                if f.entity == entity and f.serial == serial {
                     still = true
+                    break
                 }
             }
-            if not still {
+            if still {
+                i += 1
+            } else {
+                let v = self.bar.viewers[i].copy()
                 _ = self.bar.stop_showing(v, mut sent)
             }
         }
@@ -321,6 +329,32 @@ impl Raid {
         return false
     }
 
+    /// Puts one living raider in the last wave, or takes it out. Joining makes it no leader, as
+    /// with one the game recruits.
+    pub fn set_member(mut self, id: i32, health: f32, join: bool) -> bool {
+        if not health.is_finite() or health <= 0.0f32 or not self.total_health.is_finite() { return false }
+        if join {
+            if self.status != ONGOING or not self.active or self.wave_of(id) != none { return false }
+            let wave = self.groups_spawned
+            let total = self.total_health + health
+            if not total.is_finite() or total <= 0.0f32 { return false }
+            self.raiders.push((wave, id))
+            self.total_health = total
+        } else {
+            if not self.take_raider(id) { return false }
+            self.leaders.retain(|l| l.1 != id)
+            self.total_health = (self.total_health - health).max(0.0f32)
+        }
+        return true
+    }
+
+    /// The raider `id`, whose health was counted as `health`, never came, as plugins refused it: it's in
+    /// no wave, leads none and isn't counted (CAL-2896).
+    pub fn refused(mut self, id: i32, health: f32) {
+        if self.take_raider(id) { self.total_health -= health }
+        self.leaders.retain(|l| l.1 != id)
+    }
+
     /// `addHeroOfTheVillage` of the player `uuid`, into its `HashSet`, which is saved and
     /// rewarded in Java's order, by `UUID.hashCode` (CAL-1071).
     pub fn add_hero(mut self, uuid: (i64, i64)) {
@@ -339,13 +373,7 @@ impl Raid {
 
     /// `removeLeader` of the wave `wave`.
     pub fn drop_leader(mut self, wave: i32) {
-        var kept = List<(i32, i32)>()
-        for (w, r) in self.leaders {
-            if w != wave {
-                kept.push((w, r))
-            }
-        }
-        self.leaders = kept
+        self.leaders.retain(|l| l.0 != wave)
     }
 
     /// Its `MAP_CODEC` fields, with its `id`, as `Raids.RaidWithId` writes them.
@@ -471,18 +499,54 @@ impl Raids {
                 out.ticks = n
             }
         }
-        if data.contains("raids") {
-            if let Tag.List(l) = data["raids"] {
-                for t in l {
-                    if let Tag.Compound(m) = t {
-                        if let r = read_raid(m, mut seeds) {
-                            out.put(r)
+        if let Tag.List(l) = data.find("raids") {
+            var loaded = false
+            for t in l {
+                if let Tag.Compound(m) = t {
+                    if let r = read_raid(m, mut seeds) {
+                        if let k = out.index_of(r.id) {
+                            out.raids[k] = r
+                        } else {
+                            out.table.insert(r.id)
+                            out.raids.push(r)
+                            loaded = true
                         }
                     }
                 }
             }
+            if loaded {
+                out.order()
+            }
         }
         return out
+    }
+
+    /// What the level and the raider agree it belongs to, whether it leads its wave and
+    /// whether the raid is active. A stopped raid can be gone while the mob still names it.
+    /// An entry out for its turn, a double entry or a pending join has no settled answer.
+    pub fn membership(self, id: i32, current: i32?, wave: i32) -> (i32?, bool, bool)? {
+        if self.table.len() != self.raids.len() { return none }
+        var member: i32? = none
+        var leader = false
+        var active = false
+        for raid in self.raids {
+            if not self.table.contains(raid.id) { return none }
+            for (w, other) in raid.raiders {
+                if other != id { continue }
+                if member != none or current != some(raid.id) or w != wave { return none }
+                member = some(raid.id)
+                active = raid.active
+            }
+            for (w, other) in raid.leaders {
+                if other != id { continue }
+                if leader or member != some(raid.id) or w != wave { return none }
+                leader = true
+            }
+        }
+        if let recorded = current {
+            if member == none and self.table.contains(recorded) { return none }
+        }
+        return some((member, leader, active))
     }
 
     /// The raid with the ID `id`, `get`.
@@ -511,7 +575,23 @@ impl Raids {
     /// The raids put in the order their map's iterator goes in, down its table, as `table` has
     /// them now.
     pub fn order(mut self) {
+        if self.raids.len() <= 1 {
+            return
+        }
+        var aligned = true
+        var idx: usize = 0
+        for id in self.table {
+            if idx >= self.raids.len() or self.raids[idx].id != id {
+                aligned = false
+                break
+            }
+            idx += 1
+        }
+        if aligned and idx == self.raids.len() {
+            return
+        }
         var ordered = List<Raid>()
+        ordered.reserve(self.raids.len())
         for id in self.table {
             if let k = self.index_of(id) {
                 ordered.push(self.raids.remove(k))
@@ -558,12 +638,13 @@ impl Raids {
     pub fn nearby(self, pos: (i32, i32, i32), most: f64) -> usize? {
         var best = most
         var found: usize? = none
-        let (x, y, z) = pos
         for (k, r) in self.raids.enumerate() {
-            let d = dist_sqr(r.center, (x, y, z))
-            if r.active and d < best {
-                found = some(k)
-                best = d
+            if r.active {
+                let d = dist_sqr(r.center, pos)
+                if d < best {
+                    found = some(k)
+                    best = d
+                }
             }
         }
         return found
@@ -576,10 +657,12 @@ impl Raids {
         var found = false
         for i in 0..self.raids.len() + 1 {
             let (active, center, me) = if i == k { (raid.active, raid.center, true) } else if i < k { (self.raids[i].active, self.raids[i].center, false) } else { (self.raids[i - 1].active, self.raids[i - 1].center, false) }
-            let d = dist_sqr(center, pos)
-            if active and d < best {
-                found = me
-                best = d
+            if active {
+                let d = dist_sqr(center, pos)
+                if d < best {
+                    found = me
+                    best = d
+                }
             }
         }
         return found
@@ -649,36 +732,25 @@ fn read_raid(m: JavaHashMap<String, Tag>, seeds: mut RaidSeeds) -> Raid? {
     let id = int_field(m, "id") else return none
     let started = bool_field(m, "started") else return none
     let active = bool_field(m, "active") else return none
-    if not m.contains("ticks_active") {
-        return none
-    }
-    let ticks = m["ticks_active"].number_long() else return none
+    let ticks_tag = m.find("ticks_active") else return none
+    let ticks = ticks_tag.number_long() else return none
     let omen = int_field(m, "raid_omen_level") else return none
     let groups_spawned = int_field(m, "groups_spawned") else return none
     let cooldown = int_field(m, "cooldown_ticks") else return none
     let post = int_field(m, "post_raid_ticks") else return none
-    if not m.contains("total_health") {
-        return none
-    }
-    let health = m["total_health"].number_float() else return none
+    let health_tag = m.find("total_health") else return none
+    let health = health_tag.number_float() else return none
     let groups = int_field(m, "group_count") else return none
-    if not m.contains("status") {
-        return none
-    }
-    let Tag.Str(named) = m["status"] else return none
+    let Tag.Str(named) = m.find("status") else return none
     let status = status_named(named.copy()) else return none
-    if not m.contains("center") {
-        return none
-    }
+    let center_tag = m.find("center") else return none
     var error: String? = none
-    let c = m["center"].fixed_ints(3, mut error) else return none
+    let c = center_tag.fixed_ints(3, mut error) else return none
     // `UUIDUtil.CODEC_SET`'s `Sets.newHashSet` of the list, `new HashSet<>(c)`, which the raid's
     // own set takes in, `addAll`, in its order (CAL-1071).
+    let Tag.List(l) = m.find("heroes_of_the_village") else return none
     var listed = List<Uuid>()
-    if not m.contains("heroes_of_the_village") {
-        return none
-    }
-    let Tag.List(l) = m["heroes_of_the_village"] else return none
+    listed.reserve(l.len())
     for t in l {
         var item_error: String? = none
         if let a = t.fixed_ints(4, mut item_error) {
@@ -702,16 +774,12 @@ fn read_raid(m: JavaHashMap<String, Tag>, seeds: mut RaidSeeds) -> Raid? {
 
 // The int at `key`, none where it's missing or isn't a number.
 fn int_field(m: JavaHashMap<String, Tag>, key: str) -> i32? {
-    if not m.contains(key) {
-        return none
-    }
-    return m[key].number_int()
+    let val = m.find(key) else return none
+    return val.number_int()
 }
 
 // The boolean at `key`, a byte, none where it's missing or isn't a number.
 fn bool_field(m: JavaHashMap<String, Tag>, key: str) -> bool? {
-    if not m.contains(key) {
-        return none
-    }
-    return m[key].number_bool()
+    let val = m.find(key) else return none
+    return val.number_bool()
 }

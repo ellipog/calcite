@@ -47,7 +47,7 @@ A part the struct leaves out never runs. Unless the plugin names it somewhere el
 
 ## Contexts and scopes
 
-Every call runs in a context the host made for it, and every function takes that context first. The SDK gives a handler its context as one of five types, and each type only has the methods its scope may call, so a call from the wrong scope doesn't compile.
+Every call runs in a context the host made for it, and every function takes that context first. The SDK gives a handler its context as one of six types, and each type only has the methods its scope may call, so a call from the wrong scope doesn't compile.
 
 | Scope | Context | Runs |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ Every call runs in a context the host made for it, and every function takes that
 | global | `GlobalCtx` | The load and unload, `@every` timers, messages to the global instance and console commands. |
 | worldgen | `WorldgenCtx` | A worldgen provider's calls: chunk stages on chunk worker threads, the spawn position and structure lookup. |
 | net | `NetCtx` | A connection's network handling: status pings, logins, configuration, raw packets and custom payloads. |
+| live | `LiveCtx` | A [live instance](../../docs/plugins/live-instance.md)'s calls, on the server thread, for native plugins with the `live` capability. What its `live_*` functions change is changed at once, anywhere on the server. |
 | storage | `StorageCtx` | A world storage provider's calls, on its own worker. See [World storage](../../docs/plugins/STORAGE.md). |
 
 A context lasts as long as its handler. Handles, such as `Player` or `Task`, can be stored and sent between regions; a handle whose player has left or whose entity is gone gives `stale_handle`.
@@ -84,24 +85,26 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-By default a plugin gets every capability it requests, unless the operator lists it under `deny` in `plugins/capabilities.toml`.
+By default a plugin gets the capabilities it requests except `ore_settings` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` even to a trusted plugin. For this capability `deny` wins over `grant`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 28 capabilities are granted on request, such as `files`. The other 19, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 37 capabilities are granted on request, such as `files`. The other 28, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-In that mode an ID in `trusted-plugins` gets them without a grant, except the six that always need one. The [reference](../../docs/plugins/api/README.md#capabilities) lists which are granted on request, and [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md) has the rules. Without the strict setting, the server logs at startup which of the 17 a plugin got without a grant.
+In that mode an ID in `trusted-plugins` gets them without a grant, except the ones that always need one. The [reference](../../docs/plugins/api/README.md#capabilities) lists which are granted on request, and [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md) has the rules. Without the strict setting, the server logs at startup which of these capabilities a plugin got without a grant.
 
 ## Versions
 
-The ABI is at version 1.11. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`, so `"1.0"` is right for every plugin. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.178. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`. The plugin store turns down a WASM plugin that calls a function newer than its `api_version`, so give the version its newest function came in. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+
+From Calcite 1.0 on, the plugin API only gets additions, so a plugin made for 1.0 goes on working in every Calcite 1.x. A plugin that pins a Minecraft version in `mc_version`, or protocol numbers in `protocol`, still needs a server with those.
 
 ## Status
 
-The pages describe ABI 1.11. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.178. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 
@@ -121,10 +124,13 @@ The pages describe ABI 1.11. The host doesn't implement every function or fire e
 14. [Providers](../../docs/plugins/providers.md)
 15. [World generation](../../docs/plugins/worldgen.md)
 16. [Raw packets and modded clients](../../docs/plugins/raw-packets.md)
-17. [Async I/O](../../docs/plugins/async-io.md)
-18. [Resource packs](../../docs/plugins/resource-packs.md)
-19. [Packaging a native plugin](../../docs/plugins/packaging.md)
-20. [Building a WASM plugin](../../docs/plugins/wasm.md)
-21. [Reloading](../../docs/plugins/reloading.md)
-22. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
-23. [Testing a plugin](../../docs/plugins/testing.md)
+17. [Live instances](../../docs/plugins/live-instance.md)
+18. [Async I/O](../../docs/plugins/async-io.md)
+19. [Resource packs](../../docs/plugins/resource-packs.md)
+20. [Web pages](../../docs/plugins/web-pages.md)
+21. [Packaging a native plugin](../../docs/plugins/packaging.md)
+22. [Building a WASM plugin](../../docs/plugins/wasm.md)
+23. [Reloading](../../docs/plugins/reloading.md)
+24. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)
+25. [Testing a plugin](../../docs/plugins/testing.md)
+26. [Plugin store API](../../docs/plugins/store-api.md)

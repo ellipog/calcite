@@ -1,0 +1,145 @@
+/// Checks what a rider's client says of where a plugin's vehicle is does nothing where its type has
+/// `ignore_rider_moves`, and is logged and sent back without it, as for any vehicle a player rides
+/// but doesn't steer (CAL-2676). With it, a place other than the server's keeps them from idling.
+module test.plugin_rider_moves
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerRot, ServerboundMoveVehicle}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_ENTITY_DISMOUNT, LIVE_PLACE_SET, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+struct Probe {
+    car: u64 = 0
+    cart: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "car", nbt("\{template:'minecraft:interaction',width:1f,height:1f,no_gravity:1b,ignore_rider_moves:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "cart", nbt("\{template:'minecraft:interaction',width:1f,height:1f,no_gravity:1b\}"))
+}
+
+fn spot(x: f64) -> Location {
+    return Location { x: x, y: -58.0, z: 3.5, yaw: 0.0f32, pitch: 0.0f32 }
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_DISMOUNT { say(ctx, "off the {if LiveEntityCall.read(input, 0).entity == self.car { "car" } else { "cart" }}") }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        if n == 1 {
+            self.car = (try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:car"), spot(2.5), [])).raw
+            self.cart = (try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:cart"), spot(4.5), [])).raw
+            say(ctx, "on the car {try ctx.live_entity_ride(me, some(Entity { raw: self.car }), true)}")
+        } else if n == 2 {
+            try ctx.live_entity_place(Entity { raw: self.car }, spot(3.5), LIVE_PLACE_SET)
+        } else if n == 3 {
+            say(ctx, "on the cart {try ctx.live_entity_ride(me, some(Entity { raw: self.cart }), true)}")
+        }
+        let car = try ctx.live_entity(Entity { raw: self.car })
+        let cart = try ctx.live_entity(Entity { raw: self.cart })
+        let on = (try ctx.live_entity(me)).vehicle
+        say(ctx, "car {car.x} {car.y}, cart {cart.x} {cart.y}, on {if on == self.car { "the car" } else if on == self.cart { "the cart" } else { "nothing" }}")
+    }
+}
+"#
+
+// What comes of the client `at` saying for `ticks` ticks that its vehicle is at `x`, high enough to
+// float.
+fn says_at(rig: mut Rig, at: usize, x: f64, ticks: i32) -> String {
+    // Getting off sent them somewhere, and until that's taken no move counts.
+    rig.accept_pending(at)
+    rig.tick_n(1)
+    _ = rig.server.take_logs()
+    _ = hears(mut rig, at)
+    var logged = 0
+    var back = 0
+    for _ in 0..ticks {
+        rig.send(at, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 0.0f32, flags: 0u8 }, State.Play))
+        rig.send(at, packet(ServerboundMoveVehicle { x: x, y: -57.0, z: 3.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: false }, State.Play))
+        rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(1)
+        for e in rig.server.take_logs() {
+            assert(e.message.contains("was expected to be controlling vehicle"), e.message.copy())
+            logged += 1
+        }
+        back += i32.wrap(hears(mut rig, at).filter(|n| n == "move_vehicle").len())
+    }
+    return "logged {logged}, sent back {back}, closed {rig.clients[at].closed}"
+}
+
+// Whether the client `at` is still there after saying for `ticks` ticks that its vehicle is at `x`,
+// `y`.
+fn stays(rig: mut Rig, at: usize, x: f64, y: f64, ticks: i32) -> bool {
+    for _ in 0..ticks {
+        if rig.clients[at].closed { return false }
+        rig.send(at, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 0.0f32, flags: 0u8 }, State.Play))
+        rig.send(at, packet(ServerboundMoveVehicle { x: x, y: y, z: 3.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: false }, State.Play))
+        rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(1)
+    }
+    return not rig.clients[at].closed
+}
+
+pub fn main() {
+    if variable("CALCITE_RIDER_MOVES") == none {
+        let built = live_fixture("rider-moves", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_rider_moves", "CALCITE_RIDER_MOVES", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_RIDER_MOVES")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    rig.clients[steve].listening = true
+    rig.console("gamemode survival Steve")
+    got.push("{step(mut rig, steve, 1)}")
+    // Longer than anything may float, 80 ticks.
+    got.push(says_at(mut rig, steve, 5.5, 200))
+    got.push("{step(mut rig, steve, 2)}")
+    got.push(says_at(mut rig, steve, 6.5, 5))
+    got.push("{step(mut rig, steve, 3)}")
+    got.push(says_at(mut rig, steve, 7.5, 5))
+    got.push("{step(mut rig, steve, 7)}")
+    // Within a block it's logged only a second after the last.
+    got.push(says_at(mut rig, steve, 4.5, 5))
+    // Back on the car, what isn't a number still ends the connection.
+    got.push("{step(mut rig, steve, 1)}")
+    rig.send(steve, packet(ServerboundMoveVehicle { x: 0.0 / 0.0, y: -57.0, z: 3.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: false }, State.Play))
+    rig.tick_n(2)
+    got.push("no number: closed {rig.clients[steve].closed}")
+    // A minute is 1200 ticks.
+    let alex = joined(mut rig, "Alex")
+    rig.console("setidletimeout 1")
+    got.push("{step(mut rig, alex, 1)}")
+    rig.accept_pending(alex)
+    got.push("elsewhere: there {stays(mut rig, alex, 2.51, -58.0, 1400)}")
+    got.push("right there: there {stays(mut rig, alex, 2.5, -58.0, 1100)}, then {stays(mut rig, alex, 2.5, -58.0, 200)}")
+    stopped(mut rig)
+    went(got, [
+        "[on the car true, car 2.5 -58.0, cart 4.5 -58.0, on the car]",
+        "logged 0, sent back 0, closed false",
+        "[car 3.5 -58.0, cart 4.5 -58.0, on the car]",
+        "logged 0, sent back 0, closed false",
+        "[on the cart true, car 3.5 -58.0, cart 4.5 -58.0, on the cart, off the car]",
+        "logged 5, sent back 5, closed false",
+        "[car 3.5 -58.0, cart 4.5 -58.0, on the cart]",
+        "logged 0, sent back 0, closed false",
+        "[on the car true, car 2.5 -58.0, cart 4.5 -58.0, on the car, off the cart]",
+        "no number: closed true",
+        "[on the car true, car 2.5 -58.0, cart 4.5 -58.0, on the car]",
+        "elsewhere: there true",
+        "right there: there true, then false",
+    ])
+}

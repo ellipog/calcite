@@ -1,0 +1,212 @@
+module test.cal_2622
+
+// What placing a template's entities logs, as vanilla 26.4.1's `createEntityIgnoreException` does
+// (CAL-2622), and which of them it adds. The rig compares no logs, so what's wanted here is read
+// from vanilla's code: `EntityType.create` logs an entity whose type isn't there, isn't named or
+// isn't allowed on peaceful, and what its load logs is logged; one whose load throws is left out
+// and nothing said.
+//
+// - `place template`, whose entities the server makes from their data.
+// - `place jigsaw`, whose mobs a worker makes and finalizes, and the server only adds.
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import pack.vanilla.{vanilla_jar}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry, Level as LogLevel}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder, gzipped, write_compressed}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+const DIR: str = "build/test_cal_2622"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn compound(text: String) -> JavaHashMap<String, Tag> {
+    match parse_compound(text.copy()) {
+        ok(Tag.Compound(m)) => return m,
+        _ => panic("not a compound: {text}"),
+    }
+}
+
+// An entity at `x`, 1, 0 of a template, its `nbt` as `data` but turned `rotation`.
+fn entity(x: f64, data: String, rotation: (f32, f32)) -> Tag {
+    var nbt = compound(data)
+    nbt.insert(String("Rotation"), Tag.List([Tag.Float(rotation.0), Tag.Float(rotation.1)]))
+    var e = compound(String("\{blockPos:[0,1,0]\}"))
+    e.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(1.0), Tag.Double(0.5)]))
+    e.insert(String("nbt"), Tag.Compound(nbt))
+    return Tag.Compound(e)
+}
+
+// A template of one block, `palette`, with `entities`.
+fn template(palette: String, nbt: String, entities: own List<Tag>) -> Tag {
+    var t = compound("\{DataVersion:{DATA_VERSION},size:[1,2,1],palette:[{palette}],blocks:[\{pos:[0,0,0],state:0{nbt}\}]\}")
+    t.insert(String("entities"), Tag.List(entities))
+    return Tag.Compound(t)
+}
+
+// `t` as the template `id` in the world's `generated` folder.
+fn save(world: String, id: str, t: Tag) {
+    let (space, path) = id.split_once(":") ?? panic("{id} has no namespace")
+    let file = "{world}/generated/{space}/structure/{path}.nbt"
+    let slash = file.find_last("/") ?? panic("{file} is in no folder")
+    make_dir_all(file[0..slash].copy())!
+    write_compressed(t, file)!
+}
+
+// Vanilla's data with `t` as the template `id` in the pack its generators read. They look in the
+// world's folder only if it was open before they started, which this test's isn't.
+fn with_template(v: Vanilla, id: str, t: Tag) -> Vanilla {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() {
+        files.push((jar.name(i), Place.Archive(0, i)))
+    }
+    files.push(("data/minecraft/structure/{id}.nbt", Place.Bytes(gzipped(t))))
+    var out = v.copy()
+    var setup = out.world.dims[0].place_gen.take()!
+    setup.data = some(Shared(Data.new([jar], files)))
+    out.world.dims[0].place_gen = some(setup)
+    return out
+}
+
+fn invalid(angle: str) -> String {
+    return "ERROR Invalid entity rotation: {angle}, discarding."
+}
+
+fn skipped(id: str) -> String {
+    return "WARN Skipping Entity with id {id}"
+}
+
+// What `command` logs, its own feedback aside, each its level and message.
+fn logged(rig: mut Rig, command: str, reply: str) -> List<String> {
+    _ = rig.server.take_logs()
+    let said = answer(mut rig, String(command))
+    check(said.contains(reply), "{command}: {said}")
+    rig.tick_n(2)
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.contains(said.trim()) {
+            continue
+        }
+        let level = match e.level {
+            LogLevel.Info => "INFO",
+            LogLevel.Warn => "WARN",
+            LogLevel.Error => "ERROR",
+        }
+        out.push("{level} {e.message}")
+    }
+    return out
+}
+
+fn expect(got: List<String>, want: List<String>, what: str) {
+    check(got == want, "{what} logged {got}, want {want}")
+}
+
+// The network ID of the one entity tagged `tag`.
+fn id_of(rig: Rig, tag: str) -> i32 {
+    var found = List<i32>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) {
+            found.push(p.id)
+        }
+    }
+    check(found.len() == 1, "{found.len()} entities are tagged {tag}")
+    return found[0]
+}
+
+// How many entities are tagged `tag`, which it takes off each.
+fn count(rig: mut Rig, tag: str) -> i32 {
+    var n = 0
+    while answer(mut rig, "tag @e[tag={tag},limit=1] remove {tag}").contains("Removed tag") {
+        n += 1
+    }
+    return n
+}
+
+pub fn main() {
+    let nan = f32.NAN
+    let inf = f32.INFINITY
+    let rsa = RsaKey.generate(1024)
+    if is_dir(String(DIR)) {
+        remove_dir_all(String(DIR))!
+    }
+    var lines = List<Entry>()
+    let folder = WorldFolder.open(String(DIR), String("world"), mut lines)!
+    let stone = String(#"{id:"minecraft:stone"}"#)
+    save(folder.path.copy(), "rig:turned", template(stone.copy(), String(), [
+        entity(0.5, String(#"{id:"minecraft:marker",Tags:["yaw"]}"#), (nan, 30.0f32)),
+        entity(0.5, String(#"{id:"minecraft:marker",Tags:["pitch"]}"#), (45.0f32, inf)),
+        entity(0.5, String(#"{id:"minecraft:marker",Tags:["both"]}"#), (-inf, nan)),
+        entity(0.5, String(#"{id:"minecraft:armor_stand",Tags:["stand"]}"#), (nan, nan)),
+        entity(0.5, String(#"{id:"minecraft:cow",NoAI:1b,Tags:["cow"]}"#), (nan, inf)),
+    ]))
+    save(folder.path.copy(), "rig:refused", template(stone, String(), [
+        entity(0.5, String(#"{id:"minecraft:nothing",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
+        entity(0.5, String(#"{Tags:["refused"]}"#), (0.0f32, 0.0f32)),
+        entity(f64.NAN, String(#"{id:"minecraft:marker",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
+        entity(f64.NAN, String(#"{id:"minecraft:cow",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
+        entity(0.5, String(#"{id:"minecraft:zombie",NoAI:1b,Tags:["zombie"]}"#), (0.0f32, 0.0f32)),
+    ]))
+    // The camel's in a desert village, which its pool's one element finalizes.
+    let jigsaw = String(#"{id:"minecraft:jigsaw",properties:{orientation:"down_north"}}"#)
+    let start = String(#",nbt:{id:"minecraft:jigsaw",name:"minecraft:empty",pool:"minecraft:empty",target:"minecraft:empty",joint:"aligned",final_state:"minecraft:air"}"#)
+    let v = with_template(load_vanilla_data(), "village/desert/camel_spawn", template(jigsaw, start, [
+        entity(0.5, String(#"{id:"minecraft:camel",NoAI:1b,Tags:["camel"]}"#), (nan, inf)),
+        entity(f64.NAN, String(#"{id:"minecraft:camel",Tags:["refused"]}"#), (0.0f32, 0.0f32)),
+        entity(0.5, String(#"{id:"minecraft:zombie",NoAI:1b,Tags:["zombie"]}"#), (0.0f32, 0.0f32)),
+    ]))
+
+    let (made, _) = one_player(v, rsa, String("cal_2622"), String("Host"), true)
+    var rig = made
+    rig.server.open_saving(PlayerFiles.open(folder), folder.path.copy())
+    // A level is told of the world's folder as it ticks.
+    rig.tick_n(1)
+
+    let turned = logged(mut rig, "place template rig:turned 2 -60 2", "at 2, -60, 2")
+    expect(turned, [invalid("NaN"), invalid("Infinity"), invalid("-Infinity"), invalid("NaN"), invalid("NaN"), invalid("NaN"), invalid("NaN"), invalid("Infinity")], "a template's turned entities")
+    for tag in ["yaw", "pitch", "both", "stand", "cow"] {
+        check(count(mut rig, tag) == 1, "{tag} wasn't added once")
+    }
+    println("turned: ok")
+
+    let unknown = String("WARN [net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate] Serialization errors:\n: [Warning] Failed to decode value '\"minecraft:nothing\"' from field 'id': Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: minecraft:nothing")
+    let refused = logged(mut rig, "place template rig:refused 2 -60 2", "at 2, -60, 2")
+    expect(refused, [skipped("minecraft:nothing"), skipped("[invalid]"), unknown.copy()], "a template's refused entities")
+    check(count(mut rig, "refused") == 0, "a refused entity was added")
+    check(count(mut rig, "zombie") == 1, "a zombie wasn't added")
+    println("refused: ok")
+
+    let jigsaw_command = "place jigsaw minecraft:village/desert/camel minecraft:empty 1 6 -60 6"
+    let finalized = logged(mut rig, jigsaw_command, "Generated jigsaw")
+    expect(finalized, [invalid("NaN"), invalid("Infinity")], "a pool's entities")
+    // The camel left out took an ID between theirs, as it was made before its load threw.
+    let (camel, zombie) = (id_of(rig, "camel"), id_of(rig, "zombie"))
+    check(zombie == camel + 2, "the camel is {camel} and the zombie {zombie}")
+    check(count(mut rig, "camel") == 1, "a camel wasn't added")
+    check(count(mut rig, "refused") == 0, "a camel at NaN was added")
+    check(count(mut rig, "zombie") == 1, "a pool's zombie wasn't added")
+    println("finalized: ok")
+
+    rig.console(String("difficulty peaceful"))
+    rig.tick_n(2)
+    let calm = logged(mut rig, "place template rig:refused 2 -60 2", "at 2, -60, 2")
+    expect(calm, [skipped("minecraft:nothing"), skipped("[invalid]"), skipped("minecraft:zombie"), unknown], "a template's entities on peaceful")
+    let calm_pool = logged(mut rig, jigsaw_command, "Generated jigsaw")
+    expect(calm_pool, [invalid("NaN"), invalid("Infinity"), skipped("minecraft:zombie")], "a pool's entities on peaceful")
+    check(count(mut rig, "zombie") == 0, "a zombie was added on peaceful")
+    println("peaceful: ok")
+
+    stopped(mut rig)
+    folder.close(mut lines)
+    remove_dir_all(String(DIR))!
+    println("ok")
+}

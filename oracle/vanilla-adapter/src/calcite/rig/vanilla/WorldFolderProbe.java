@@ -56,9 +56,12 @@ import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.stats.ServerStatsCounter;
 import net.minecraft.util.FileUtil;
+import net.minecraft.util.ProblemReporter;
 import net.minecraft.util.StrictJsonParser;
 import net.minecraft.util.datafix.DataFixTypes;
 import net.minecraft.util.datafix.DataFixers;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 import net.minecraft.world.level.storage.LevelResource;
@@ -66,6 +69,8 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.LevelSummary;
 import net.minecraft.world.level.storage.PlayerDataStorage;
 import net.minecraft.world.level.storage.SavedDataStorage;
+import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.level.storage.ValueOutput;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
@@ -76,10 +81,11 @@ import org.apache.logging.log4j.core.config.Property;
  * `world_folder`: operations on a world's folder, `world`, in a new folder of its own, with
  * vanilla's {@link LevelStorageSource} and its access: opening and locking it, reading
  * `level.dat` with its fallback, checking the version as `Main` does, saving it, reading a
- * player's data as they join, reading and writing saved data with {@link SavedDataStorage},
- * reading and writing players' advancements and statistics as {@link PlayerAdvancements} and
- * {@link ServerStatsCounter} do, finding a player's statistics with {@link PlayerList}'s
- * `locateStatsFile`, and the files left. Each result goes into one blob, after what was logged.
+ * player's data as they join, saving it, reading and writing saved data with
+ * {@link SavedDataStorage}, reading and writing players' advancements and statistics as
+ * {@link PlayerAdvancements} and {@link ServerStatsCounter} do, finding a player's statistics with
+ * {@link PlayerList}'s `locateStatsFile`, and the files left. Each result goes into one blob, after
+ * what was logged.
  */
 final class WorldFolderProbe implements Probe {
     @Override
@@ -89,7 +95,7 @@ final class WorldFolderProbe implements Probe {
 
     @Override
     public int version() {
-        return 6;
+        return 7;
     }
 
     // Logs as `PlayerAdvancements` and `ServerStatsCounter` log, for the parts of them run here.
@@ -234,12 +240,7 @@ final class WorldFolderProbe implements Probe {
                     case "player_load" -> {
                         expect(op, k, 2);
                         LevelStorageSource.LevelStorageAccess a = open(access, k);
-                        UUID id;
-                        try {
-                            id = UUID.fromString(Args.asString(op.get(1), "operation " + k + "'s UUID"));
-                        } catch (IllegalArgumentException e) {
-                            throw new CaseError("operation " + k + ": the UUID isn't one");
-                        }
+                        UUID id = uuid(op, k);
                         String player = Args.asString(op.get(2), "operation " + k + "'s name");
                         if (players == null) {
                             // As the server makes it as it starts, which makes `players/data`.
@@ -268,6 +269,20 @@ final class WorldFolderProbe implements Probe {
                             out.write(nbt.toByteArray());
                         }
                     }
+                    case "player_save" -> {
+                        expect(op, k, 3);
+                        LevelStorageSource.LevelStorageAccess a = open(access, k);
+                        UUID id = uuid(op, k);
+                        String player = Args.asString(op.get(2), "operation " + k + "'s name");
+                        if (!(tag(op, k, blobs) instanceof CompoundTag saved)) {
+                            throw new CaseError("operation " + k + ": its blob isn't a compound");
+                        }
+                        if (players == null) {
+                            players = new PlayerDataStorage(a, DataFixers.getDataFixer());
+                        }
+                        players.save(SavedPlayer.of(id, player, saved));
+                        lines.write(out);
+                    }
                     case "saved_load" -> {
                         expect(op, k, 2);
                         SavedDataStorage storage = saved(open(access, k), op, k);
@@ -289,17 +304,7 @@ final class WorldFolderProbe implements Probe {
                         expect(op, k, 3);
                         SavedDataStorage storage = saved(open(access, k), op, k);
                         SavedDataType<Raw> type = type(op, k);
-                        int blob = Args.asInt(op.get(3), "operation " + k + "'s blob");
-                        if (blob < 0 || blob >= blobs.size()) {
-                            throw new CaseError("operation " + k + ": no blob " + blob);
-                        }
-                        Tag tag;
-                        try {
-                            tag = NbtIo.readAnyTag(new DataInputStream(new ByteArrayInputStream(blobs.get(blob))), NbtAccounter.unlimitedHeap());
-                        } catch (IOException e) {
-                            throw new CaseError("operation " + k + ": blob " + blob + " isn't a tag");
-                        }
-                        storage.set(type, new Raw(tag));
+                        storage.set(type, new Raw(tag(op, k, blobs)));
                         String thrown = null;
                         try {
                             storage.saveAndJoin();
@@ -361,12 +366,7 @@ final class WorldFolderProbe implements Probe {
                     }
                     case "stats_locate" -> {
                         expect(op, k, 2);
-                        UUID id;
-                        try {
-                            id = UUID.fromString(Args.asString(op.get(1), "operation " + k + "'s UUID"));
-                        } catch (IllegalArgumentException e) {
-                            throw new CaseError("operation " + k + ": the UUID isn't one");
-                        }
+                        UUID id = uuid(op, k);
                         String player = Args.asString(op.get(2), "operation " + k + "'s name");
                         Path found = locateStatsFile(open(access, k), new GameProfile(id, player));
                         lines.write(out);
@@ -495,17 +495,11 @@ final class WorldFolderProbe implements Probe {
     // `PlayerList.locateStatsFile` itself, on a player list and server made without their
     // constructors, which hold only what it reads: the server, and the server's folder.
     private static Path locateStatsFile(LevelStorageSource.LevelStorageAccess access, GameProfile profile) throws Exception {
-        // `sun.misc.Unsafe`, found by name, since the build takes no warnings.
-        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
-        theUnsafe.setAccessible(true);
-        Object unsafe = theUnsafe.get(null);
-        Method allocate = unsafeClass.getMethod("allocateInstance", Class.class);
-        DedicatedServer server = (DedicatedServer) allocate.invoke(unsafe, DedicatedServer.class);
+        DedicatedServer server = (DedicatedServer) allocate(DedicatedServer.class);
         Field storage = MinecraftServer.class.getDeclaredField("storageSource");
         storage.setAccessible(true);
         storage.set(server, access);
-        DedicatedPlayerList list = (DedicatedPlayerList) allocate.invoke(unsafe, DedicatedPlayerList.class);
+        DedicatedPlayerList list = (DedicatedPlayerList) allocate(DedicatedPlayerList.class);
         Field owner = PlayerList.class.getDeclaredField("server");
         owner.setAccessible(true);
         owner.set(list, server);
@@ -515,6 +509,93 @@ final class WorldFolderProbe implements Probe {
             return (Path) locate.invoke(list, profile);
         } catch (InvocationTargetException e) {
             throw new CaseError("locateStatsFile threw " + e.getCause());
+        }
+    }
+
+    // One of the class, made without its constructor.
+    private static Object allocate(Class<?> type) throws Exception {
+        // `sun.misc.Unsafe`, found by name, since the build takes no warnings.
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Method allocate = unsafeClass.getMethod("allocateInstance", Class.class);
+        return allocate.invoke(theUnsafe.get(null), type);
+    }
+
+    /**
+     * A player for `PlayerDataStorage.save`, made without its constructor: its UUID and name, and
+     * in place of what `saveWithoutId` gathers from a player in a level, the data it's given.
+     */
+    private static final class SavedPlayer extends Player {
+        private String id;
+        private String name;
+        private CompoundTag data;
+
+        // Never run: the player is made with `Unsafe.allocateInstance`.
+        private SavedPlayer() {
+            super(null, null);
+        }
+
+        static SavedPlayer of(UUID id, String name, CompoundTag data) throws Exception {
+            SavedPlayer player = (SavedPlayer) allocate(SavedPlayer.class);
+            player.id = id.toString();
+            player.name = name;
+            player.data = data;
+            return player;
+        }
+
+        @Override
+        public ProblemReporter.PathElement problemPath() {
+            return () -> name;
+        }
+
+        @Override
+        public RegistryAccess registryAccess() {
+            return RegistryAccess.EMPTY;
+        }
+
+        @Override
+        public void saveWithoutId(ValueOutput output) {
+            CompoundTag to = ((TagValueOutput) output).buildResult();
+            for (String key : data.keySet()) {
+                to.put(key, data.get(key));
+            }
+        }
+
+        @Override
+        public String getStringUUID() {
+            return id;
+        }
+
+        @Override
+        public String getPlainTextName() {
+            return name;
+        }
+
+        @Override
+        public GameType gameMode() {
+            return GameType.SURVIVAL;
+        }
+    }
+
+    private static UUID uuid(JsonArray op, int k) {
+        try {
+            return UUID.fromString(Args.asString(op.get(1), "operation " + k + "'s UUID"));
+        } catch (IllegalArgumentException e) {
+            throw new CaseError("operation " + k + ": the UUID isn't one");
+        }
+    }
+
+    // The tag in the blob that's the operation's third argument.
+    private static Tag tag(JsonArray op, int k, List<byte[]> blobs) {
+        int blob = Args.asInt(op.get(3), "operation " + k + "'s blob");
+        if (blob < 0 || blob >= blobs.size()) {
+            throw new CaseError("operation " + k + ": no blob " + blob);
+        }
+        try {
+            return NbtIo.readAnyTag(new DataInputStream(new ByteArrayInputStream(blobs.get(blob))), NbtAccounter.unlimitedHeap());
+        } catch (IOException e) {
+            throw new CaseError("operation " + k + ": blob " + blob + " isn't a tag");
         }
     }
 
@@ -667,7 +748,7 @@ final class WorldFolderProbe implements Probe {
     /**
      * What vanilla logs while an operation runs, with paths made the same everywhere: the
      * folder each run's world is in taken out, `/` between names, and the clock's time and the
-     * random number in names written as `<time>` and `<n>`.
+     * random numbers in names written as `<time>` and `<n>`.
      */
     private static final class Lines extends AbstractAppender {
         final List<LogEvent> taken = new ArrayList<>();
@@ -688,7 +769,8 @@ final class WorldFolderProbe implements Probe {
             return text.replace(folder, "")
                 .replace(File.separatorChar, '/')
                 .replaceAll("_corrupted_\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}", "_corrupted_<time>")
-                .replaceAll("level\\d+\\.dat", "level<n>.dat");
+                .replaceAll("level\\d+\\.dat", "level<n>.dat")
+                .replaceAll("([0-9a-f]{12})-\\d+\\.dat", "$1-<n>.dat");
         }
 
         void write(DataOutputStream out) throws IOException {

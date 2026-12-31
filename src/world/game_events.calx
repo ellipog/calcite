@@ -15,7 +15,8 @@ import nbt.tag.{Tag}
 import world.block_level.{BlockLevel, update_output_signal}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
-import world.vibrations.{Carried, EVENT_FREQ_BY_IDX, EVENT_RADIUS_BY_IDX, EntityListener, GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN, Hearing, LISTENER_CALIBRATED, LISTENER_CATALYST, LISTENER_SENSOR, LISTENER_SHRIEKER, ListenerEntry, MASK_CALIBRATED, MASK_CATALYST, MASK_SENSOR, MASK_SHRIEKER, Vibration, builtin_game_event_index, frequency, notification_radius, redstone_strength}
+import registry.registries.{GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN}
+import world.vibrations.{Carried, EVENT_FREQ_BY_IDX, EVENT_RADIUS_BY_IDX, EntityListener, Hearing, LISTENER_CALIBRATED, LISTENER_CATALYST, LISTENER_SENSOR, LISTENER_SHRIEKER, ListenerEntry, MASK_CALIBRATED, MASK_CATALYST, MASK_SENSOR, MASK_SHRIEKER, Vibration, builtin_game_event_index, frequency, notification_radius, redstone_strength}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
@@ -31,8 +32,12 @@ import worldgen.survive.{facing_of}
 /// first where two are as near.
 pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, x: f64, y: f64, z: f64, source: EventSource, state: u32?) ! Thrown {
     let ev_idx = builtin_game_event_index(event)
-    let radius = if ev_idx >= 0 { EVENT_RADIUS_BY_IDX[usize.wrap(ev_idx)] } else { notification_radius(event.copy()) }
-    let freq = if ev_idx >= 0 { EVENT_FREQ_BY_IDX[usize.wrap(ev_idx)] } else { frequency(event.copy()) }
+    let (radius, freq) = if ev_idx >= 0 {
+        (EVENT_RADIUS_BY_IDX[usize.wrap(ev_idx)], EVENT_FREQ_BY_IDX[usize.wrap(ev_idx)])
+    } else {
+        let profile = if let entries = level.game_event_profiles() { entries.value.get(event) } else { none }
+        if let custom = profile { (custom.radius, custom.frequency) } else { (notification_radius(event.copy()), frequency(event.copy())) }
+    }
     let (cx, cy, cz) = (floor(x), floor(y), floor(z))
     let min_cx = (cx - radius) >> 4
     let max_cx = (cx + radius) >> 4
@@ -166,7 +171,7 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                     }
                     let (dx, dy, dz) = (x - tx, y - ty, z - tz)
                     let distance = f32.nearest((dx * dx + dy * dy + dz * dz).sqrt())
-                    level.vibration_add_candidate_fast(entry.packed, p.x, p.y, p.z, kind, event, freq, distance, x, y, z, source.uuid, source.owner, now)
+                    level.vibration_add_candidate_fast(entry.packed, p.x, p.y, p.z, kind, event, freq, distance, x, y, z, source, now)
                 }
             }
         }
@@ -183,9 +188,8 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
     if level.has_entity_listeners() {
         let is_jukebox = ev_idx == 31 or ev_idx == 32
         let allay_listens = (tag_flags & GE_TAG_ALLAY) != 0u8
-        // Warden.canTargetEntity rejects dying sources even after their UUID leaves the index.
-        let warden_listens = (tag_flags & GE_TAG_WARDEN) != 0u8 and not source.dead_or_dying
-        for l in level.entity_listeners() {
+        let warden_listens = (tag_flags & GE_TAG_WARDEN) != 0u8
+        for l in level.entity_listeners_near(cx, cy, cz) {
             if not reaches(l, cx, cy, cz, radius) {
                 continue
             }
@@ -201,7 +205,10 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                         if avoids_player and l.warden {
                             level.avoided_vibration(source.id)
                         }
-                    } else if not dampened and not l.deaf {
+                    } else if not dampened and not l.deaf and not (l.warden and source.untargetable) {
+                        // `Warden.canTargetEntity` rejects a dying source or an armor stand, also
+                        // once it has left the level. A dying player who steps carefully is told
+                        // they avoided it first, `isValidVibration`.
                         var takes = true
                         if let liked = l.liked {
                             takes = liked == (cx, cy, cz)
@@ -224,7 +231,7 @@ pub fn post<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: String, 
                             if not blocked {
                                 let (ex, ey, ez) = (x - l.x, y - l.y, z - l.z)
                                 let distance = f32.nearest((ex * ex + ey * ey + ez * ez).sqrt())
-                                level.entity_heard(l.id, Hearing.Vibration((Vibration { event: event.copy(), distance: distance, x: x, y: y, z: z, source: source.uuid, owner: source.owner, responsible: source.responsible }, now)))
+                                level.entity_heard(l.id, Hearing.Vibration((Vibration { event: event.copy(), signal: freq, distance: distance, x: x, y: y, z: z, source: source.uuid, owner: source.owner, responsible: source.responsible }, now)))
                             }
                         }
                     }
@@ -386,7 +393,7 @@ pub fn force_step<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y
     let distance = f32.nearest((dx * dx + dy * dy + dz * dz).sqrt())
     let now = level.time_now()
     let p = BlockPos { x: x, y: y, z: z }.pack()
-    level.vibration_add_candidate_fast(p, x, y, z, kind, String("minecraft:step"), 1, distance, ox, oy, oz, source.uuid, source.owner, now)
+    level.vibration_add_candidate_fast(p, x, y, z, kind, String("minecraft:step"), 1, distance, ox, oy, oz, source, now)
 }
 
 /// `VibrationSystem.Ticker.tick` of the sensor at x, y, z, given its decoded `carried`:
@@ -456,7 +463,7 @@ pub fn tick_vibration_carried<L: BlockAccess + BlockLevel>(f: Facts, level: mut 
 
 /// Legacy wrapper for `tick_vibration` from a compound map.
 pub fn tick_vibration<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, tags: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) -> Vibration? ! Thrown {
-    let carried = if tags.contains("listener") { Carried.from_tag(tags["listener"]) } else { Carried {} }
+    let carried = if tags.contains("listener") { Carried.from_registered_tag(tags["listener"], level.game_event_profiles()) } else { Carried {} }
     return try tick_vibration_carried(f, mut level, carried, x, y, z)
 }
 

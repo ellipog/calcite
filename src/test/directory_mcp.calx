@@ -1,21 +1,29 @@
 module test.directory_mcp
 
+import directory.admin_mcp
 import directory.agent.{run as run_agent}
-import directory.routes.{SESSION_COOKIE}
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, PARTS_MAX, REST_MAX, Request, bundle_max, bundle_of, read as read_request}
+import directory.media.{MediaLimits}
+import directory.media_process.{take_if_asked}
+import directory.routes.{SESSION_COOKIE, route}
 import directory.settings.{MediaSettings}
-import plugin.directory_mcp.{valid_said, valid_tag}
+import plugin.directory_mcp.{Tool, valid_said, valid_tag}
 import std.bytes.{base64}
 import std.env.{os, variable}
-import std.fs.{make_dir_all, make_link, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{make_dir_all, make_link, read_text, remove_dir_all, temp_dir, write, write_parts, write_text}
 import std.http.{Header, Response}
 import std.image.{Color, Image, Kind}
 import std.json.{Json, parse}
+import std.memory.{trim}
+import std.net.{Conn, Event, Net}
 import std.process.{Command, current_exe}
-import test.support.directory_uploads.{translated_upload, upload}
-import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, send, service_settings, signed_in, started, write_headers}
+import std.sqlite.{Database, Value}
+import test.support.directory_uploads.{large_upload, translated_upload, upload}
+import test.support.directory_web.{ADMIN, DISK_BLOBS, answered, h, header, json_of, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
 
 const KEY_PATH: str = "/api/v1/creator-keys"
+const WEBHOOKS_CHILD: str = "CALCITE_DIRECTORY_MCP_WEBHOOKS"
 const CREATE: str = #"{"project":"sample","kind":"plugin","name":"Sample","summary":"Draft"}"#
 
 fn request(port: u16, token: String, body: String) -> Response {
@@ -47,6 +55,194 @@ fn rejected(doc: Json) -> bool {
     return doc.pointer("/result/isError") == some(Json.Bool(true))
 }
 
+fn text_of(doc: Json) -> String {
+    return doc.pointer("/result/content/0/text")?.as_str() ?? String()
+}
+
+// The one place that says how large an archive may be over MCP, and who else has to agree: a
+// trailer is as large, and the proxy's limit is worked out by the program that writes its settings.
+fn limits() {
+    assert(BUNDLE_MAX == 52428800 and bundle_max(134217728) == BUNDLE_MAX and bundle_max(4096) == 4096, "50 MiB, or the directory's own limit")
+    assert(MediaLimits {}.trailer_bytes <= u64(BUNDLE_MAX), "a trailer fits a request")
+    assert(BODY_MAX - base64("0".repeat(1024).to_bytes()).len() * (BUNDLE_MAX / 1024) >= 16000, "the largest archive fits a request, with room for its notes")
+    let deployed = read_text("deploy/store/store.calx")! ?? panic("no deploy/store/store.calx")
+    assert(deployed.contains("let mcp = 4 * (({BUNDLE_MAX} + 2) / 3) + 16384\n"), "the proxy's limit is the service's")
+    // Base64 has 3 bytes in 4 characters, so each remainder is a case of its own.
+    for max in [1023usize, 1024, 1025] {
+        for size in [max - 1, max] {
+            let held = bundle_of(base64("a".repeat(size).to_bytes()), max)!
+            assert(held.len() == size, "{size} of {max} bytes: {held.len()}")
+        }
+        for size in [max + 1, max + 2, max + 3, max * 2] {
+            assert(refusal_of(base64("a".repeat(size).to_bytes()), max) == "bundle_too_large: at most {max} bytes", "{size} of {max} bytes")
+        }
+    }
+    assert(refusal_of(String("?"), 1024) == "invalid_bundle_encoding")
+}
+
+fn refusal_of(encoded: own String, max: usize) -> String {
+    return match bundle_of(encoded, max) { ok(_) => String(), err(why) => why }
+}
+
+// What the reader makes of `body`: the tool it calls and with what, or why it's refused.
+fn asked(body: String) -> String {
+    return match read_request(body.to_bytes()) {
+        Request.Work(_, Tool.Upload(draft, encoded), _) => "upload {draft.project}: {encoded.len()}",
+        Request.Work(_, Tool.Media(name, project, fields), _) => "{name} {project}: {fields.get(String("base64"))?.as_str()?.len() ?? 0}",
+        Request.Work(_, Tool.Update(project, revision, _), _) => "update {project} {revision}",
+        Request.Work(_, _, _) => String("another tool"),
+        Request.Reply(reply) => {
+            let doc = parse(String.from_utf8(reply.body)!)!
+            doc.pointer("/error/message")?.as_str() ?? text_of(doc)
+        },
+    }
+}
+
+// `n` empty strings as the members of an object.
+fn members(n: usize) -> String {
+    var all: List<String> = []
+    for i in 0..n { all.push(#""m#{i}":"""#) }
+    return "{'{'}{all.join(",")}{'}'}"
+}
+
+// Only the archive or the media in a request may be long, and only for a tool that takes one. One
+// with more than `REST_MAX` bytes beside it, or more than `PARTS_MAX` parts, is refused, whatever
+// those are.
+fn long_requests() {
+    let long = "0".repeat(REST_MAX)
+    let carried = #""project":"sample","revision":1,"bundle":"#{long}""#
+    let small = #""project":"sample","revision":1,"bundle":"MDA=""#
+    let backslash = "{'\\'}"
+    for (name, args, said) in [
+        ("upload_release", #"{#{carried}}"#, "upload sample: {REST_MAX}"),
+        ("upload_release", #"{"bundle" :#{"\r\n\t"} "#{long}","notes":"\"bundle\":","project":"sample","revision":1}"#, "upload sample: {REST_MAX}"),
+        ("upload_release", #"{"notes":"a \" b\\",#{carried}}"#, "upload sample: {REST_MAX}"),
+        ("upload_media", #"{"project":"sample","kind":"trailer","base64":"#{long}"}"#, "upload_media sample: {REST_MAX}"),
+        ("create_project", #"{#{carried}}"#, String("Request too large")),
+        ("list_media", #"{"project":"sample","base64":"#{long}"}"#, String("Request too large")),
+        ("upload_media", #"{"project":"sample","kind":"trailer","base64":"","url":"https://example.org/a.webm"}"#, String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{carried},"notes":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{carried},"bundle":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"notes":"\"bundle\":\"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"b":["bundle","#{long}"]}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"b":[#{"0,".repeat(REST_MAX / 2)}0]}"#, String("Request too large")),
+        // The request itself has three objects, the arguments' among them, and four commas.
+        ("upload_release", members(PARTS_MAX - 5), String("Request too large")),
+        ("upload_release", members(PARTS_MAX - 6), String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{small},"b":[#{"[],".repeat(PARTS_MAX / 2)}0]}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"notes":"#{"[\{,".repeat(PARTS_MAX)}"}"#, String("invalid_tool_or_arguments")),
+        ("upload_release", #"{#{carried},"base64":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{"project":"sample","revision":1,"#{backslash}u0062undle":"#{long}"}"#, String("Request too large")),
+        ("upload_release", #"{#{small},"bundle":"#{long}"}"#, String("Parse error")),
+        ("upload_release", #"{#{small},"#{backslash}u0062undle":"MDA="}"#, String("Parse error")),
+        ("upload_release", #"{"bundle":"#{long}"#, String("Parse error")),
+        ("upload_release", "[".repeat(REST_MAX - 1000), String("Request too large")),
+        ("upload_release", "[".repeat(PARTS_MAX - 10), String("Parse error")),
+        ("upload_release", "{"[".repeat(PARTS_MAX - 10)}{"]".repeat(PARTS_MAX - 10)}", String("Parse error")),
+        ("upload_release", long_notes(), String("invalid_tool_or_arguments")),
+    ] {
+        let got = asked(line(name, args.copy()))
+        assert(got == said, "{name} with {args[..args.len().min(60)]}: {got}")
+    }
+    // The longest texts a draft can have, in every language, with each character as an escape of
+    // six bytes, and full of what counts as a part outside a text.
+    for text in ["{'\\'}u5b57".repeat(20000), #",[{\"\\"#.repeat(4000)] {
+        var translations: List<String> = []
+        for language in ["en", "zh", "ja", "es", "pt", "nb", "sv", "de", "pl"] {
+            translations.push(#""#{language}":{"description":"#{text}"}"#)
+        }
+        let draft = #"{"project":"sample","revision":3,"description":"#{text}","translations":{#{translations.join(",")}}"#
+        assert(asked(line("update_project", "{draft}{'}'}")) == "update sample 3", "every text of a draft fits a request")
+        // It has 13 objects and 15 commas, and the tags a list and one comma more.
+        let tags = PARTS_MAX - 29
+        let full = #"#{draft},"tags":[#{"0,".repeat(tags - 1)}0]}"#
+        assert(asked(line("update_project", full)) == "update sample 3", "a draft of {PARTS_MAX} parts")
+        let over = #"#{draft},"tags":[#{"0,".repeat(tags)}0]}"#
+        assert(asked(line("update_project", over)) == "Request too large", "a draft of one part more")
+    }
+}
+
+// Arguments of nearly `REST_MAX` bytes, none of them an archive.
+fn long_notes() -> String {
+    return #"{"project":"sample","revision":1,"bundle":"MDA=","notes":"#{"0".repeat(REST_MAX - 1000)}"}"#
+}
+
+// A line of this process's status, in bytes.
+fn status_of(name: str) -> i64 {
+    let status = read_text("/proc/self/status")! ?? panic("no /proc/self/status")
+    for l in status.split("\n") {
+        if l.starts_with(name) { return (i64.parse(l.split_whitespace()[1].copy()) ?? 0) * 1024 }
+    }
+    panic("no {name} in /proc/self/status")
+}
+
+// The memory the process has, after giving back what it can, with the most it has had counted
+// from here on. 0 on other systems than Linux.
+fn memory_now() -> i64 {
+    trim()
+    if os() != "linux" { return 0 }
+    write_text("/proc/self/clear_refs", "5")!
+    return status_of("VmRSS:")
+}
+
+// That the process has had at most `most` bytes more than `before`, `what` naming why.
+fn took_at_most(before: i64, most: usize, what: str) {
+    if os() != "linux" { return }
+    let more = status_of("VmHWM:") - before
+    assert(more < i64.wrap(most), "{what} took {more} bytes more, over {most}")
+    println("ok {what} took {more} bytes more")
+}
+
+// An archive as large as there may be is read whole, and one byte more isn't. Beside the request
+// itself, reading it takes no more than its base64 and the archive.
+fn largest() {
+    let archive = "0".repeat(BUNDLE_MAX).to_bytes()
+    let body = line("upload_release", #"{"project":"sample","revision":1,"bundle":"#{base64(archive.copy())}"}"#).to_bytes()
+    let length = body.len()
+    let before = memory_now()
+    let Request.Work(_, Tool.Upload(_, encoded), _) = read_request(body) else panic("the longest request isn't read")
+    let bytes = bundle_of(encoded, BUNDLE_MAX)!
+    took_at_most(before, length + BUNDLE_MAX, "the largest archive")
+    assert(bytes == archive, "an archive of {BUNDLE_MAX} bytes is read as it was")
+    var over = archive
+    over.push(48)
+    assert(refusal_of(base64(over), BUNDLE_MAX) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "and one byte more is refused")
+}
+
+// Eight requests at once, each as long as one that carries nothing may be. All are answered.
+fn eight_at_once(port: u16, token: String) {
+    let body = line("upload_release", long_notes())
+    let sent = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\n\r\n{body}".to_bytes()
+    let net = Net.new()!
+    var conns: List<Conn> = []
+    var got: List<List<u8>> = []
+    for _ in 0..8 {
+        let c = net.connect("127.0.0.1", port)!
+        net.write(c, sent)
+        conns.push(c)
+        got.push([])
+    }
+    var events = List<Event>()
+    var answers = 0
+    for _ in 0..240 {
+        net.poll(250, mut events)
+        answers = 0
+        for i in 0..conns.len() {
+            _ = net.read(conns[i], mut got[i])
+            if (String.from_utf8(got[i].copy()) ?? String()).contains("invalid_tool_or_arguments") { answers += 1 }
+        }
+        if answers == 8 { break }
+    }
+    assert(answers == 8, "{answers} of 8 long requests were answered")
+    net.free()
+}
+
+// The first line the service answers a request with that says it has a body of `length` bytes and
+// sends none of it.
+fn first_line(port: u16, token: String, length: usize) -> String {
+    return answered(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n", "\r\n")
+}
+
 fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let key_file = "{dir}/agent.key"
     let bundles = "{dir}/bundles"
@@ -61,19 +257,49 @@ fn stdio(dir: String, port: u16, token: String, fixture: List<u8>) {
     let good = line("upload_file", #"{"project":"sample","revision":2,"file":"sample.calcite","tag":"v1.0.0"}"#, 2)
     let traversal = line("upload_file", #"{"project":"sample","revision":2,"file":"../sample.calcite"}"#, 3)
     let link = line("upload_file", #"{"project":"sample","revision":2,"file":"link.calcite"}"#, 4)
+    // One byte too large, and zeros up to that byte.
+    write_parts("{bundles}/large.calcite", [(u64(BUNDLE_MAX), [0u8].to_list())], false)!
+    let over = line("upload_file", #"{"project":"sample","revision":2,"file":"large.calcite"}"#, 5)
     let cmd = if let binary = variable("CALCITE_DIRECTORY_AGENT") {
         Command.new(binary).args(["http://127.0.0.1:{port}/mcp", key_file, bundles])
     } else {
         Command.new(current_exe()).arg("directory_mcp").env("CALCITE_DIRECTORY_AGENT_CHILD", dir).env("CALCITE_DIRECTORY_AGENT_URL", "http://127.0.0.1:{port}/mcp")
     }
-    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n").timeout(30000).output()!
+    let out = cmd.input_text("{listing}\n{notification}\n{good}\n{traversal}\n{link}\n{over}\n").timeout(30000).output()!
     assert(out.status.success(), "stdio agent exit: {out.status}")
     let lines = String.from_utf8(out.stdout)!.trim().split("\n")
-    assert(lines.len() == 4)
+    assert(lines.len() == 5)
     assert(lines[0].find("upload_file") != none)
     assert(data(parse(lines[1].copy())!).pointer("/state")!.as_str()! == "pending")
     assert(rejected(parse(lines[2].copy())!) and rejected(parse(lines[3].copy())!))
+    assert(text_of(parse(lines[4].copy())!) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "a file over the limit: {lines[4]}")
     println("ok stdio agent subprocess")
+}
+
+// The largest archive MCP takes, in a directory with the limits it has unless its settings lower
+// them. One byte more is refused, and the directory goes on answering.
+fn large() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("large-key")
+    let server = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = server.port
+    let (alice, alice_form) = signed_in(port, "100")
+    let (_, token) = key(port, write_headers(alice, alice_form))
+    _ = data(call(port, token.copy(), "create_project", String(CREATE)))
+    let filler = BUNDLE_MAX + 1000 - large_upload("sample", "1.0.0", 1000).len()
+    let over = large_upload("sample", "1.0.0", filler + 1)
+    assert(over.len() == BUNDLE_MAX + 1)
+    let refused = call(port, token.copy(), "upload_release", #"{"project":"sample","revision":1,"bundle":"#{base64(over)}"}"#)
+    assert(rejected(refused) and text_of(refused) == "bundle_too_large: at most {BUNDLE_MAX} bytes", "one byte too many: {refused}")
+    let values = call(port, token.copy(), "upload_release", "[{"0,".repeat(REST_MAX)}0]")
+    assert(values.pointer("/error/message") == some(Json.Str(String("Request too large"))), "a long request that carries nothing: {values}")
+    eight_at_once(port, token.copy())
+    let encoded = base64(large_upload("sample", "1.0.0", filler))
+    let sent = data(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{encoded}"}"#))
+    assert(sent.pointer("/state") == some(Json.Str(String("pending"))), "the largest archive: {sent}")
+    server.stop()
+    gh.stop()
+    remove_dir_all(dir)!
 }
 
 // An upload over the hourly quota is refused as an MCP tool error, not a plain HTTP 429.
@@ -104,7 +330,341 @@ fn quota() {
 // Admin MCP keys and verified publishers: only an admin issues an admin key, it reaches only the
 // admin tools and creator keys don't, and a verified publisher's release and image are approved
 // and published without review.
-fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
+// Finding plugins, featuring them, and verifying a creator by login, with the key `admin`. `other`
+// is listed, by account 200, and the fake GitHub calls everybody `someone`.
+fn featuring(port: u16, dir: String, admin: String, bob_token: String) {
+    let service = Database.open("{dir}/store/service.sqlite")!
+    for (tool, args) in every_tool() {
+        let reply = json_of(request(port, bob_token.copy(), line(tool, args)))
+        assert(rejected(reply) or reply.pointer("/error") != none, "a creator key has no {tool}: {reply}")
+    }
+
+    let shared = call(port, admin.copy(), "verify_creator", #"{"login":"someone"}"#)
+    assert(rejected(shared) and text_of(shared).starts_with("shared_login: ") and text_of(shared).contains("200"), "a login of several accounts: {shared}")
+    _ = service.execute("UPDATE logins SET login = 'Bob-Dev' WHERE account = '200'")!
+    let unknown = call(port, admin.copy(), "verify_creator", #"{"login":"nobody-here"}"#)
+    assert(rejected(unknown) and text_of(unknown).starts_with("unknown_login: ") and text_of(unknown).contains("nobody-here"), "a login nobody has: {unknown}")
+    for bad in [#"{}"#, #"{"login":"bob-dev","account":"200"}"#, #"{"login":"-bob"}"#, #"{"login":"../x"}"#, #"{"login":7}"#, #"{"account":"@bob-dev"}"#] {
+        assert(rejected(call(port, admin.copy(), "verify_creator", String(bad))), "verified by {bad}")
+    }
+    let by_login = data(call(port, admin.copy(), "verify_creator", #"{"login":"bob-dev"}"#))
+    assert("{by_login}" == #"{"verified":true,"changed":true,"account":{"provider":"github","account_id":"200"},"login":"Bob-Dev"}"#, "verified by login: {by_login}")
+
+    let found = data(call(port, admin.copy(), "find_plugins", #"{"query":"BOB"}"#))
+    assert(found.pointer("/plugins")!.len() == 1 and found.pointer("/plugins/0/id") == some(Json.Str(String("other"))) and found.pointer("/more") == some(Json.Bool(false)), "found by creator: {found}")
+    assert("{found.pointer("/plugins/0/creator")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","name":null,"verified":true}"#, "whose it is: {found}")
+    assert(found.pointer("/plugins/0/version") == some(Json.Str(String("1.1.0"))) and found.pointer("/plugins/0/port") == some(Json.Bool(false)), "the newest release: {found}")
+    assert(data(call(port, admin.copy(), "find_plugins", #"{"query":"other elsewhere"}"#)).pointer("/plugins")!.len() == 0, "every word has to match")
+    assert(rejected(call(port, admin.copy(), "find_plugins", #"{}"#)))
+    assert(data(call(port, admin.copy(), "unverify_creator", #"{"login":"BOB-DEV"}"#)).pointer("/account/account_id") == some(Json.Str(String("200"))), "unverified by login")
+
+    let before = data(call(port, admin.copy(), "get_featured", #"{}"#))
+    assert("{before}" == #"{"shelves":[],"event":null,"set_at":null}"#, "nothing featured yet: {before}")
+    for (args, why) in [
+        (#"{"shelves":[{"title":"Picks","items":["other"]},{"title":"More","items":["othr"]}],"set_at":null}"#, "`othr`"),
+        (#"{"shelves":[{"title":"Picks","items":["other","other"]}],"set_at":null}"#, "`other`"),
+        (#"{"shelves":[{"title":"Picks","plugins":["other"]}],"set_at":null}"#, "`plugins`"),
+        (#"{"shelves":[],"event":{"title":"Jam","starts":"2026-12-01","ends":"2026-12-14","entries":["othr"]},"set_at":null}"#, "`othr`"),
+    ] {
+        let refused = call(port, admin.copy(), "set_featured", String(args))
+        assert(rejected(refused) and text_of(refused).starts_with("bad_shelves: ") and text_of(refused).contains(why), "why {args} is refused: {refused}")
+    }
+    let set = data(call(port, admin.copy(), "set_featured", #"{"shelves":[{"title":"Picks","items":["other"]}],"set_at":null}"#))
+    let at = set.pointer("/set_at")!.as_i64()!
+    let after = data(call(port, admin.copy(), "get_featured", #"{}"#))
+    assert("{after}" == #"{"shelves":[{"title":{"en":"Picks"},"items":["other"],"ranked":false}],"event":null,"set_at":#{at}}"#, "featured over MCP: {after}")
+    for stale in [String("null"), "{at - 1}"] {
+        let old = call(port, admin.copy(), "set_featured", #"{"shelves":[],"set_at":#{stale}}"#)
+        assert(rejected(old) and text_of(old).starts_with("changed: "), "set from an old copy: {old}")
+    }
+    // What `get_featured` gave goes back as it is.
+    assert(data(call(port, admin.copy(), "set_featured", "{after}")).pointer("/set_at")!.as_i64()! > at, "set again")
+    service.close()!
+
+    // Text the catalog kept before shelves lost their tabs is still shown, and text that can't be
+    // read shows as nothing.
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    for (kept, shown) in [
+        (#"{"event":null,"shelves":[{"id":"picks","items":["other"],"ranked":true,"tab":"plugins","title":{"en":"Picks","ja":"おすすめ"}}]}"#, #"{"shelves":[{"title":{"en":"Picks","ja":"おすすめ"},"items":["other"],"ranked":true}],"event":null}"#),
+        ("not JSON", #"{"shelves":[],"event":null}"#),
+    ] {
+        _ = catalog.execute("UPDATE featured SET shelves = ?", [Value.Text(String(kept))])!
+        let public = send("GET", port, String("/api/v1/featured"), [], [])
+        assert(public.status == 200 and "{json_of(public)}" == shown, "featured from {kept}: {json_of(public)}")
+    }
+    catalog.close()!
+}
+
+const DIGEST: str = "abababababababababababababababababababababababababababababababab"
+
+// Every admin tool, with arguments that fit it.
+const ADMIN_TOOLS: [(str, str); 30] = [
+    ("list_pending", #"{}"#),
+    ("list_decisions", #"{}"#),
+    ("get_upload", #"{"sha256":"@"}"#),
+    ("get_plugin", #"{"project":"other"}"#),
+    ("get_creator", #"{"account":"200"}"#),
+    ("get_creator", #"{"login":"bob-dev"}"#),
+    ("approve_release", #"{"sha256":"@","account":"200","staged_at":1}"#),
+    ("reject_release", #"{"sha256":"@","account":"200","staged_at":1}"#),
+    ("publish_release", #"{"sha256":"@"}"#),
+    ("revoke_release", #"{"sha256":"@"}"#),
+    ("take_down_release", #"{"sha256":"@","reason":"Malware"}"#),
+    ("force_handover", #"{"project":"other","from_account":"200","to_account":"100","reason":"account_lost"}"#),
+    ("list_pending_media", #"{}"#),
+    ("approve_media", #"{"project":"other","sha256":"@"}"#),
+    ("reject_media", #"{"project":"other","sha256":"@","reason":"Blurry"}"#),
+    ("take_down_media", #"{"sha256":"@","reason":"Stolen"}"#),
+    ("list_verified", #"{}"#),
+    ("verify_creator", #"{"account":"200"}"#),
+    ("verify_creator", #"{"login":"bob-dev"}"#),
+    ("unverify_creator", #"{"account":"200"}"#),
+    ("unverify_creator", #"{"login":"bob-dev"}"#),
+    ("find_plugins", #"{"query":"other"}"#),
+    ("get_featured", #"{}"#),
+    ("set_featured", #"{"shelves":[],"set_at":null}"#),
+    ("list_webhooks", #"{}"#),
+    ("add_webhook", #"{"name":"Reviews","url":"https://hooks.example.com/","events":["review.requested"]}"#),
+    ("delete_webhook", #"{"webhook":1}"#),
+    ("pause_webhook", #"{"webhook":1}"#),
+    ("resume_webhook", #"{"webhook":1}"#),
+    ("rotate_webhook_secret", #"{"webhook":1}"#),
+]
+const RETRY: (str, str) = ("retry_webhook_delivery", #"{"webhook":1,"event":"evt_1"}"#)
+
+// The admin routes with no tool: nothing over MCP makes, lists or revokes the keys it's reached
+// with.
+const NO_TOOL: [str; 3] = ["AdminKeys", "IssueAdminKey", "RevokeAdminKey"]
+
+fn every_tool() -> List<(str, String)> {
+    var out: List<(str, String)> = []
+    for (tool, args) in ADMIN_TOOLS { out.push((tool, args.replace("@", DIGEST))) }
+    out.push((RETRY.0, String(RETRY.1)))
+    return out
+}
+
+// The name of the route in `text`, which starts with it.
+fn route_name(text: String) -> String {
+    var n: usize = 0
+    for b in text.to_bytes() {
+        if not ((b >= 0x41 and b <= 0x5a) or (b >= 0x61 and b <= 0x7a)) { break }
+        n += 1
+    }
+    return text[..n].copy()
+}
+
+// Each admin route has a tool that makes its call, or is one of `NO_TOOL`, so one added without a
+// tool fails here. The routes are read from the source of the function that takes an address.
+fn a_tool_for_every_route() {
+    let source = read_text(String("src/directory/routes.calx"))! ?? panic("no src/directory/routes.calx")
+    let from = source.find("    if p0 != \"admin\" \{") ?? panic("the admin routes have moved")
+    let rest = source[from..].copy()
+    let until = rest.find("\n\}\n") ?? panic("the admin routes have no end")
+    let taken = rest[..until].copy()
+    var routes = Set<String>()
+    for part in taken.split("Route.")[1..] { routes.insert(route_name(part.copy())) }
+    // And those only an admin may send, wherever they're taken.
+    let gate = source.find("pub fn admins_only(self) -> bool \{") ?? panic("admins_only has moved")
+    let gated = source[gate..].copy()
+    let arms = gated[..gated.find("_ => false") ?? panic("admins_only has no end")].copy()
+    for part in arms.split("Route.")[1..] { routes.insert(route_name(part.copy())) }
+    assert(routes.len() > 30, "only {routes.len()} admin routes found")
+
+    let listed = "{admin_mcp.tools()}"
+    var reached = Set<String>()
+    var tools = Set<String>()
+    let page = read_text(String("site/src/lib/store/admin.ts"))! ?? panic("no site/src/lib/store/admin.ts")
+    for (tool, args) in every_tool() {
+        let made = admin_mcp.call(String(tool), parse(args)!) ?? panic("{tool} takes no {args}")
+        let r = route(made.method.copy(), made.path.copy(), String("/auth/callback"))
+        assert(r.admins_only(), "{tool} makes an admin's call: {r}")
+        reached.insert(route_name("{r}"))
+        tools.insert(String(tool))
+        assert(page.contains("name: '{tool}'"), "{tool} is on the MCP page")
+        // A tool that says it only reads makes a call that only reads, and the other way round.
+        let reads = listed.contains(#""name":"#{tool}","#) and annotation(String(tool), "readOnlyHint")
+        assert(reads == (made.method == "GET") and reads != r.writes(), "what {tool} says it does")
+        assert(not (reads and annotation(String(tool), "destructiveHint")), "{tool} can't both only read and destroy")
+    }
+    assert(admin_mcp.tools().len() == tools.len(), "every tool is tried here")
+    for name in routes {
+        var excused = false
+        for n in NO_TOOL { excused = excused or name == n }
+        assert(excused != reached.contains(name), "the admin route {name} has no tool")
+    }
+    for tool in ["reject_release", "revoke_release", "take_down_release", "force_handover", "take_down_media", "set_featured", "delete_webhook", "rotate_webhook_secret"] {
+        assert(annotation(String(tool), "destructiveHint"), "{tool} says it can't be undone")
+    }
+    for (tool, bad) in [
+        ("get_upload", #"{"sha256":"../pending"}"#), ("get_plugin", #"{"project":"../pending"}"#), ("get_creator", #"{"account":"200","login":"bob-dev"}"#),
+        ("get_creator", #"{"login":"../x"}"#), ("force_handover", #"{"project":"other","to_account":"100","reason":"account_lost"}"#),
+        ("force_handover", #"{"project":"other","from_account":"bob-dev","to_account":"100","reason":"account_lost"}"#),
+        ("delete_webhook", #"{"webhook":"1/pause"}"#), ("delete_webhook", #"{"webhook":0}"#), ("pause_webhook", #"{"webhook":1,"event":"evt_1"}"#),
+        ("retry_webhook_delivery", #"{"webhook":1}"#), ("list_webhooks", #"{"limit":201}"#), ("list_mcp_keys", #"{}"#),
+    ] {
+        assert(admin_mcp.call(String(tool), parse(String(bad))!) == none, "{tool} with {bad}")
+    }
+    println("ok a tool for every admin route")
+}
+
+fn annotation(tool: String, hint: str) -> bool {
+    let Json.Array(all) = admin_mcp.tools() else panic("no tools")
+    for t in all {
+        if t.pointer("/name") == some(Json.Str(tool.copy())) {
+            let Json.Bool(on) = t.pointer("/annotations/{hint}") ?? Json.Null else panic("{tool} has no {hint}")
+            return on
+        }
+    }
+    panic("no tool {tool}")
+}
+
+// Reading an upload, a plugin and a creator over MCP, and moving a plugin to another account.
+// `other` is owned by account 200 (Bob-Dev), with two releases published and one rejected.
+fn reading_and_moving(port: u16, admin: String, admin_headers: List<Header>, alice_headers: List<Header>) {
+    let plugin = data(call(port, admin.copy(), "get_plugin", #"{"project":"other"}"#))
+    assert("{plugin.pointer("/owner")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","verified":false}"#, "who owns it: {plugin}")
+    let Json.Array(releases) = plugin.pointer("/releases")! else panic("no releases: {plugin}")
+    var states: List<String> = []
+    for r in releases { states.push("{r.pointer("/version")!.as_str()!} {r.pointer("/state")!.as_str()!} {r.pointer("/published_at") != some(Json.Null)}") }
+    states.sort()
+    assert(states.join(", ") == "1.0.0 approved true, 1.1.0 approved true, 1.2.0 rejected false", "each release's state: {states}")
+    assert(plugin.pointer("/more") == some(Json.Bool(false)) and releases[0].pointer("/publisher/login") == some(Json.Str(String("Bob-Dev"))), "and its publisher: {plugin}")
+
+    for r in releases {
+        let whole = data(call(port, admin.copy(), "get_upload", #"{"sha256":#{r.pointer("/sha256")!}}"#))
+        assert(whole.pointer("/upload/version") == r.pointer("/version") and whole.pointer("/upload/state") == r.pointer("/state"), "the same upload: {whole}")
+        assert(whole.pointer("/upload/entry/name") != none and whole.pointer("/upload/notes") != none and whole.pointer("/upload/decided_by/account_id") != none, "everything about it: {whole}")
+        if r.pointer("/state") == some(Json.Str(String("rejected"))) {
+            assert(whole.pointer("/upload/feedback") == some(Json.Str(String("Not this one"))), "and what its publisher was told: {whole}")
+        }
+    }
+    for (tool, args) in [("get_upload", #"{"sha256":"#{DIGEST}"}"#), ("get_plugin", String(#"{"project":"nothing-here"}"#)), ("get_creator", String(#"{"account":"999"}"#))] {
+        let missing = call(port, admin.copy(), tool, args)
+        assert(rejected(missing) and text_of(missing).starts_with("not_found"), "nothing for {tool}: {missing}")
+    }
+
+    let bob = #"{"account":{"provider":"github","account_id":"200"},"login":"Bob-Dev","verified":false,"plugins":[{"id":"other","owned":true,"published":2,"pending":0}],"more":false}"#
+    assert("{data(call(port, admin.copy(), "get_creator", #"{"account":"200"}"#))}" == bob and "{data(call(port, admin.copy(), "get_creator", #"{"login":"BOB-dev"}"#))}" == bob, "a creator by account or login")
+    let alice = data(call(port, admin.copy(), "get_creator", #"{"account":"100"}"#))
+    assert("{alice.pointer("/plugins")!}" == #"[{"id":"sample","owned":true,"published":1,"pending":0}]"#, "and another, with a plugin of theirs: {alice}")
+    let unknown = call(port, admin.copy(), "get_creator", #"{"login":"nobody-here"}"#)
+    assert(rejected(unknown) and text_of(unknown).starts_with("unknown_login: "), "a login nobody has: {unknown}")
+
+    // Only an admin reads these, in a session too.
+    for path in ["uploads/{DIGEST}", "ids/other", "creators/github/200", "creators/github/@bob-dev"] {
+        assert(send("GET", port, "/api/v1/admin/{path}", alice_headers.copy(), []).status == 403, "a publisher can't read {path}")
+        assert(send("GET", port, "/api/v1/admin/{path}", [], []).status == 401, "nor can nobody")
+        assert(send("POST", port, "/api/v1/admin/{path}", admin_headers.copy(), []).status == 405, "{path} is only read")
+    }
+
+    // A move names the owner as they were shown, and is refused when it's another.
+    let stale = call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"300","to_account":"100","reason":"account_lost"}"#)
+    assert(rejected(stale) and text_of(stale).starts_with("changed: ") and text_of(stale).contains("`other`"), "from who doesn't own it: {stale}")
+    assert(rejected(call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"200","to_account":"100","reason":"boredom"}"#)), "for a reason there's none of")
+    assert(data(call(port, admin.copy(), "get_plugin", #"{"project":"other"}"#)).pointer("/owner/account_id") == some(Json.Str(String("200"))), "nothing moved")
+    let to_alice = #"{"project":"other","from_account":"200","to_account":"100","reason":"account_lost"}"#
+    let moved = data(call(port, admin.copy(), "force_handover", to_alice))
+    assert(moved.pointer("/changed") == some(Json.Bool(true)) and "{moved.pointer("/from")!}" == #"{"provider":"github","account_id":"200","login":"Bob-Dev","verified":false}"#, "whose it was: {moved}")
+    assert(moved.pointer("/to/account_id") == some(Json.Str(String("100"))) and moved.pointer("/to/login") == some(Json.Str(String("someone"))), "and whose it is: {moved}")
+    let twice = call(port, admin.copy(), "force_handover", to_alice)
+    assert(rejected(twice) and text_of(twice).starts_with("changed: "), "moved twice: {twice}")
+    assert(data(call(port, admin.copy(), "get_creator", #"{"account":"100"}"#)).pointer("/plugins/0/id") == some(Json.Str(String("other"))), "it's the new owner's")
+    let session = send("POST", port, String("/api/v1/admin/ids/other/force-handover"), admin_headers.copy(), String(#"{"to":{"provider":"github","account_id":"200"},"reason":"account_lost"}"#).to_bytes())
+    assert(session.status == 400, "a session names the owner too: HTTP {session.status}")
+    assert(data(call(port, admin.copy(), "force_handover", #"{"project":"other","from_account":"100","to_account":"200","reason":"bad_faith"}"#)).pointer("/changed") == some(Json.Bool(true)), "and back")
+
+    // A withdrawn release isn't counted as published, and still listed.
+    let oldest = releases.filter(|r| r.pointer("/version") == some(Json.Str(String("1.0.0"))))[0].pointer("/sha256")!
+    assert(data(call(port, admin.copy(), "revoke_release", #"{"sha256":#{oldest},"reason":"Broken"}"#)).pointer("/changed") == some(Json.Bool(true)), "revoked")
+    assert(data(call(port, admin.copy(), "get_creator", #"{"account":"200"}"#)).pointer("/plugins/0/published") == some(Json.Int(1)), "one is published now")
+    let after = data(call(port, admin, "get_plugin", #"{"project":"other"}"#))
+    assert(after.pointer("/releases")!.len() == 3 and "{after}".contains(#""revoked_reason":"Broken""#), "and the revoked one is listed: {after}")
+}
+
+// Webhooks over MCP, in a process of its own whose log is read: the secrets are printed for the
+// process that started it, each given once.
+fn webhooks_over_mcp() {
+    let gh = FakeGitHub.start("test-key")
+    let dir = temp_dir()!
+    let server = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = server.port
+    let (admin, form) = signed_in(port, ADMIN)
+    let token = json_of(send("POST", port, String("/api/v1/admin/mcp-keys"), write_headers(admin, form), [])).pointer("/token")!.as_str()!
+    let none_yet = data(call(port, token.copy(), "list_webhooks", #"{}"#))
+    assert("{none_yet}" == #"{"hooks":[],"deliveries":[],"events":[]}"#, "no webhooks: {none_yet}")
+    for bad in [#"{"name":"x","url":"http://hooks.example.com/","events":["review.requested"]}"#, #"{"name":"x","url":"https://10.0.0.1/","events":["review.requested"]}"#, #"{"name":"x","url":"https://hooks.example.com/","events":[]}"#] {
+        let refused = call(port, token.copy(), "add_webhook", String(bad))
+        assert(rejected(refused) and text_of(refused).starts_with("bad_webhook: "), "why {bad} is refused: {refused}")
+    }
+    let added = data(call(port, token.copy(), "add_webhook", #"{"name":"Reviews","url":"https://hooks.example.com/calcite","events":["review.requested"]}"#))
+    let id = added.pointer("/hook/id")!.as_i64()!
+    let first = added.pointer("/secret")!.as_str()!
+    assert(data(call(port, token.copy(), "pause_webhook", #"{"webhook":#{id}}"#)).pointer("/changed") == some(Json.Bool(true)), "paused")
+    let again = call(port, token.copy(), "pause_webhook", #"{"webhook":#{id}}"#)
+    assert(rejected(again) and text_of(again).starts_with("unchanged"), "paused twice: {again}")
+    let second = data(call(port, token.copy(), "rotate_webhook_secret", #"{"webhook":#{id}}"#)).pointer("/secret")!.as_str()!
+    assert(first.len() == 64 and second.len() == 64 and first != second, "a new secret")
+
+    // Two failed deliveries. The webhook is paused, so a retry is queued and not sent.
+    let db = Database.open("{dir}/store/webhooks.sqlite")!
+    for (n, event) in [(1, "evt_1"), (2, "evt_2")] {
+        _ = db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', strftime('%s','now') + ?, '\{\}')", [Value.Text(String(event)), Value.Int(i64(n))])!
+        _ = db.execute("INSERT INTO deliveries (hook, event, attempts, status, last_at) VALUES (?, ?, 6, 500, 1)", [Value.Int(id), Value.Text(String(event))])!
+    }
+    db.close()!
+    let last = data(call(port, token.copy(), "list_webhooks", #"{"limit":1}"#))
+    assert(last.pointer("/deliveries")!.len() == 1 and last.pointer("/events")!.len() == 1 and last.pointer("/deliveries/0/event") == some(Json.Str(String("evt_2"))) and last.pointer("/deliveries/0/retry") == some(Json.Bool(true)), "the last delivery: {last}")
+    assert(data(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_2"}"#)).pointer("/changed") == some(Json.Bool(true)), "tried once more")
+    assert(rejected(call(port, token.copy(), "retry_webhook_delivery", #"{"webhook":#{id},"event":"evt_none"}"#)), "a retry of no delivery")
+
+    // An answer longer than any request is whole.
+    let more = Database.open("{dir}/store/webhooks.sqlite")!
+    for n in 0..150 {
+        _ = more.execute("INSERT INTO events (id, kind, created, body) VALUES (?, 'review.requested', strftime('%s','now') - 60, ?)", [Value.Text("evt_long_{n}"), Value.Text(#"{"id":"evt_long_#{n}","data":"#{"x".repeat(200)}"}"#)])!
+    }
+    more.close()!
+    let long = data(call(port, token.copy(), "list_webhooks", #"{"limit":200}"#))
+    assert("{long}".len() > 32768 and long.pointer("/events")!.len() == 152, "a long answer: {long}")
+    let all = data(call(port, token.copy(), "list_webhooks", #"{}"#))
+    assert(all.pointer("/deliveries")!.len() == 2 and all.pointer("/deliveries/0/retry") == some(Json.Bool(false)) and all.pointer("/hooks/0/paused") == some(Json.Bool(true)), "both, one waiting: {all}")
+    assert(not "{all}".contains(first.copy()) and not "{all}".contains(second.copy()), "no secret is listed")
+    assert(data(call(port, token.copy(), "delete_webhook", #"{"webhook":#{id}}"#)).pointer("/changed") == some(Json.Bool(true)), "deleted")
+    for tool in ["delete_webhook", "resume_webhook", "rotate_webhook_secret"] {
+        let gone = call(port, token.copy(), tool, #"{"webhook":#{id}}"#)
+        assert(rejected(gone) and text_of(gone).starts_with("not_found"), "{tool} of no webhook: {gone}")
+    }
+    // One that isn't paused, resumed over MCP.
+    let other = data(call(port, token.copy(), "add_webhook", #"{"name":"Releases","url":"https://hooks.example.com/","events":["release.created"]}"#))
+    let next = other.pointer("/hook/id")!
+    assert(data(call(port, token.copy(), "pause_webhook", #"{"webhook":#{next}}"#)).pointer("/changed") == some(Json.Bool(true)))
+    assert(data(call(port, token, "resume_webhook", #"{"webhook":#{next}}"#)).pointer("/changed") == some(Json.Bool(true)), "resumed")
+    server.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("secret {first}\nsecret {second}\nsecret {other.pointer("/secret")!.as_str()!}")
+}
+
+// The log has each call by its tool's name, and none of the secrets.
+fn webhook_secrets_stay_out_of_the_log() {
+    let out = Command.new(current_exe()).arg("directory_mcp").env(WEBHOOKS_CHILD, "1").timeout(300000).output()!
+    let log = String.from_utf8(out.stderr) ?? panic("a log that isn't UTF-8")
+    let said = String.from_utf8(out.stdout) ?? panic("output that isn't UTF-8")
+    assert(out.status.success(), "webhooks over MCP: {out.status}\n{log}")
+    var secrets = 0
+    for l in said.lines() {
+        if l.starts_with("secret ") {
+            secrets += 1
+            assert(l.len() == 71 and not log.contains(l[7..].copy()), "a webhook's secret is in the log")
+        }
+    }
+    assert(secrets == 3, "three secrets were given")
+    for tool in ["add_webhook", "rotate_webhook_secret", "retry_webhook_delivery", "delete_webhook"] {
+        assert(log.contains(tool), "{tool} is in the log: {log}")
+    }
+    println("ok webhooks over MCP")
+}
+
+fn admin_tools(port: u16, dir: String, admin_headers: List<Header>, alice_headers: List<Header>, bob_headers: List<Header>, bob_token: String, alice_token: String) {
     let admin_keys = "/api/v1/admin/mcp-keys"
     assert(send("POST", port, String(admin_keys), alice_headers.copy(), []).status == 403, "a publisher can't issue an admin key")
     assert(send("POST", port, String(admin_keys), [h("Cookie", admin_headers[0].value.copy())], []).status == 403, "an admin key needs the form token")
@@ -143,10 +703,17 @@ fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Heade
     let pending = data(call(port, admin.copy(), "list_pending", #"{}"#))
     assert(pending.pointer("/pending/0/sha256") == some(Json.Str(waiting.copy())), "pending over MCP: {pending}")
     assert(send("GET", port, "/blobs/{waiting}.calcite", [], []).status == 404)
-    let approved = data(call(port, admin.copy(), "approve_release", #"{"sha256":"#{waiting}","feedback":"Looks good"}"#))
+    // Only as it was shown (CAL-3356).
+    let at = pending.pointer("/pending/0/staged_at")!.as_i64()!
+    for other in [#"{"sha256":"#{waiting}"}"#, #"{"sha256":"#{waiting}","account":"200"}"#, #"{"sha256":"#{waiting}","staged_at":#{at}}"#, #"{"sha256":"#{waiting}","account":"100","staged_at":#{at}}"#, #"{"sha256":"#{waiting}","account":"200","staged_at":#{at - 1}}"#, #"{"sha256":"#{waiting}","account":"200","staged_at":"#{at}"}"#] {
+        assert(rejected(call(port, admin.copy(), "approve_release", other)), "approved as {other}")
+    }
+    assert(send("GET", port, "/blobs/{waiting}.calcite", [], []).status == 404, "it's still in review")
+    let as_shown = #""sha256":"#{waiting}","account":"200","staged_at":#{at}"#
+    let approved = data(call(port, admin.copy(), "approve_release", #"{#{as_shown},"feedback":"Looks good"}"#))
     assert(approved.pointer("/changed") == some(Json.Bool(true)), "approve over MCP: {approved}")
     assert(send("GET", port, "/blobs/{waiting}.calcite", [], []).status == 200, "approving over MCP publishes")
-    assert(rejected(call(port, admin.copy(), "approve_release", #"{"sha256":"#{waiting}"}"#)), "a second approval changes nothing")
+    assert(rejected(call(port, admin.copy(), "approve_release", #"{#{as_shown}}"#)), "a second approval changes nothing")
 
     // Verification: an admin's say only, over the API or MCP, and shown on the publisher's page.
     let bob_path = "/api/v1/admin/verified/github/200"
@@ -203,17 +770,35 @@ fn admin_tools(port: u16, admin_headers: List<Header>, alice_headers: List<Heade
     let third = send("POST", port, String("/api/v1/uploads"), bob_headers, upload("other", "1.2.0", "third"))
     assert(third.status == 202, "unverified again: HTTP {third.status}")
     let held = json_of(third).pointer("/upload/sha256")!.as_str()!
-    assert(rejected(call(port, admin.copy(), "reject_release", #"{"sha256":"#{held}","feedback":7}"#)), "feedback is text")
-    assert(data(call(port, admin.copy(), "reject_release", #"{"sha256":"#{held}","feedback":"Not this one"}"#)).pointer("/changed") == some(Json.Bool(true)))
+    let queue = data(call(port, admin.copy(), "list_pending", #"{}"#))
+    assert(queue.pointer("/pending/0/sha256") == some(Json.Str(held.copy())), "held for review: {queue}")
+    let held_as = #""sha256":"#{held}","account":#{queue.pointer("/pending/0/publisher/account_id")!},"staged_at":#{queue.pointer("/pending/0/staged_at")!}"#
+    assert(rejected(call(port, admin.copy(), "reject_release", #"{#{held_as},"feedback":7}"#)), "feedback is text")
+    assert(rejected(call(port, admin.copy(), "reject_release", #"{"sha256":"#{held}","feedback":"Not this one"}"#)), "whose it was is needed")
+    assert(data(call(port, admin.copy(), "reject_release", #"{#{held_as},"feedback":"Not this one"}"#)).pointer("/changed") == some(Json.Bool(true)))
     assert(rejected(call(port, alice_token, "list_pending", #"{}"#)))
 
+    featuring(port, dir, admin.copy(), bob_token)
+    reading_and_moving(port, admin.copy(), admin_headers.copy(), alice_headers)
+
     // A revoked admin key is refused at once.
-    assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers, []).status == 204)
+    assert(send("DELETE", port, "{admin_keys}/{key_id}", admin_headers.copy(), []).status == 204)
     assert(request(port, admin, String(listing)).status == 401, "a revoked admin key is refused")
+
+    // And so is an expired one, by every tool.
+    let last = json_of(send("POST", port, String(admin_keys), admin_headers, [])).pointer("/token")!.as_str()!
+    assert(request(port, last.copy(), String(listing)).status == 200, "a new admin key")
+    let service = Database.open("{dir}/store/service.sqlite")!
+    _ = service.execute("UPDATE admin_keys SET expires = 1")!
+    service.close()!
+    for (tool, args) in every_tool() {
+        assert(request(port, last.copy(), line(tool, args)).status == 401, "an expired admin key for {tool}")
+    }
     println("ok admin MCP and verified publishers")
 }
 
 pub fn main() {
+    take_if_asked()
     for tag in ["v1.0.0", "release/2.1", "1.0.0+build.5", "a_b-c", "v1.x/rc.1", "a.b/c"] {
         assert(valid_tag(String(tag)), "{tag} is a tag")
     }
@@ -225,6 +810,15 @@ pub fn main() {
         run_agent([variable("CALCITE_DIRECTORY_AGENT_URL")!, "{dir}/agent.key", "{dir}/bundles"])
         return
     }
+    if variable(WEBHOOKS_CHILD) != none {
+        webhooks_over_mcp()
+        return
+    }
+    a_tool_for_every_route()
+    webhook_secrets_stay_out_of_the_log()
+    limits()
+    long_requests()
+    largest()
     let dir = temp_dir()!
     let gh = FakeGitHub.start("test-key")
     var settings = service_settings(dir.copy(), gh, false, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n")
@@ -247,6 +841,10 @@ pub fn main() {
     let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
     assert(request(port, String(), initialize).status == 401)
     assert(request(port, alice.copy(), initialize).status == 401)
+    // Whoever has no key learns nothing of what's wrong with the request itself.
+    for body in [String("\{"), line("upload_release", "[{"0,".repeat(REST_MAX)}0]")] {
+        assert(request(port, "creator_{"A".repeat(43)}", body.copy()).status == 401, "a request without a key is turned away first")
+    }
     assert(json_of(request(port, token, initialize)).pointer("/result/protocolVersion")!.as_str()! == "2025-06-18")
     assert(send("GET", port, "/api/v1/admin/pending", [h("Authorization", "Bearer {admin_token}")], []).status == 401)
     assert(rejected(call(port, admin_token, "decide", #"{}"#)))
@@ -268,20 +866,77 @@ pub fn main() {
     assert(rejected(call(port, other, "delete_project", #"{"project":"sample"}"#)))
     assert(data(call(port, other, "create_project", String(CREATE))).pointer("/revision") == some(Json.Int(1)))
     assert(rejected(call(port, token, "update_project", #"{"project":"sample","revision":1,"translations":{"fr":{"name":"Nom"}}}"#)))
-    let updated = #"{"project":"sample","revision":1,"summary":"Edited","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
+    // A listing's text is at most 256 characters, not bytes, and a port credits its original authors.
+    let long = "字".repeat(256)
+    let wide = data(call(port, token, "create_project", #"{"project":"wide","kind":"plugin","name":"Wide","summary":"#{long}"}"#))
+    assert(wide.pointer("/summary") == some(Json.Str(long.copy())), "a summary of 256 characters is kept whole")
+    assert(rejected(call(port, token, "update_project", #"{"project":"wide","revision":1,"summary":"#{long}字"}"#)), "and one of 257 is refused")
+    assert(data(call(port, token, "delete_project", #"{"project":"wide"}"#)) == Json.Bool(true))
+    let ported = #""project":"ported","kind":"port","name":"Ported","summary":"Draft","upstream":"https://example.org/mod","license":"MIT""#
+    let unnamed = call(port, token, "create_project", #"{#{ported}}"#)
+    assert(rejected(unnamed) and unnamed.pointer("/result/content/0/text") == some(Json.Str(String("invalid_listing: authors: it's missing, and a port has one"))), "a port without its authors is refused: {unnamed}")
+    let long_name = "x".repeat(200)
+    for (tool, args, why) in [
+        ("create_project", String(#"{"project":"admin","kind":"plugin","name":"A","summary":"B"}"#), String("project: no plugin can have it")),
+        ("create_project", #"{"project":"odd","kind":"plugin","name":"A","summary":"B","#{long_name}":1}"#, "{"x".repeat(128)}…: there's no such field"),
+        ("create_project", String(#"{"project":"odd","kind":"plugin","name":"A","summary":"B","revision":1}"#), String("revision: a new draft has none")),
+        ("update_project", String(#"{"project":"sample","revision":1,"translations":{"nb":{"name":7}}}"#), String("translations.nb.name: a translation must be text")),
+    ] {
+        let refused = call(port, token, tool, args)
+        assert(rejected(refused) and refused.pointer("/result/content/0/text") == some(Json.Str("invalid_listing: {why}")), "refused for {why}: {refused}")
+    }
+    // A port's maintainers are kept beside its authors, and a draft from before it had them is still edited.
+    let nameless = data(call(port, token, "create_project", #"{#{ported},"authors":"Ann"}"#))
+    assert(nameless.pointer("/maintainers") == none, "a port draft without maintainers: {nameless}")
+    let retold = data(call(port, token, "update_project", #"{"project":"ported","revision":1,"summary":"Edited"}"#))
+    assert(retold.pointer("/summary") == some(Json.Str(String("Edited"))) and retold.pointer("/maintainers") == none, "and edited: {retold}")
+    let kept = data(call(port, token, "update_project", #"{"project":"ported","revision":2,"maintainers":"Bo, Cy"}"#))
+    assert(kept.pointer("/maintainers") == some(Json.Str(String("Bo, Cy"))) and kept.pointer("/authors") == some(Json.Str(String("Ann"))), "maintainers kept: {kept}")
+    let blank = call(port, token, "update_project", #"{"project":"ported","revision":3,"maintainers":" "}"#)
+    assert(rejected(blank) and blank.pointer("/result/content/0/text") == some(Json.Str(String("invalid_listing: maintainers: it's blank"))), "blank maintainers: {blank}")
+    let cleared = data(call(port, token, "update_project", #"{"project":"ported","revision":3,"maintainers":null}"#))
+    assert(cleared.pointer("/maintainers") == none and cleared.pointer("/authors") != none, "maintainers cleared: {cleared}")
+    let Json.Array(tools) = json_of(request(port, token, String(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))).pointer("/result/tools")! else panic("no tools")
+    var takes_null = 0
+    for tool in tools {
+        if tool.pointer("/inputSchema/properties/maintainers/type/1") == some(Json.Str(String("null"))) { takes_null += 1 }
+    }
+    assert(takes_null == 2, "create_project and update_project say null is allowed")
+    assert(data(call(port, token, "delete_project", #"{"project":"ported"}"#)) == Json.Bool(true))
+    let updated = #"{"project":"sample","revision":1,"summary":"Edited","description":"Long","translations":{"ja":{"name":"Draft Japanese"},"nb":{"name":"Norsk utkast"}}}"#
     let edited = data(call(port, token, "update_project", updated))
     assert(edited.pointer("/id") == some(Json.Str(String("sample"))) and edited.pointer("/revision") == some(Json.Int(2)), "updated draft has its id and revision: {edited}")
+    // The list leaves a draft's long texts to `get_project`.
+    let long_texts = data(call(port, token, "get_project", #"{"project":"sample"}"#))
+    assert(long_texts.pointer("/description") != none and long_texts.pointer("/translations/ja/name") != none, "read draft has its long texts: {long_texts}")
+    let uri = #"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"calcite://studio/projects"}}"#
+    let read = parse(json_of(request(port, token, uri)).pointer("/result/contents/0/text")!.as_str()!)!
+    for rows in [data(call(port, token, "list_projects", #"{}"#)), read] {
+        let Json.Array(items) = rows else panic("the drafts aren't a list: {rows}")
+        var found = 0
+        for item in items {
+            if item.pointer("/id") != some(Json.Str(String("sample"))) { continue }
+            found += 1
+            assert(item.pointer("/summary") == some(Json.Str(String("Edited"))), "listed draft has its summary: {item}")
+            assert(item.pointer("/description") == none and item.pointer("/translations") == none, "listed draft has no long texts: {item}")
+        }
+        assert(found == 1, "the draft is listed once: {rows}")
+    }
     assert(edited.pointer("/updated") != none, "updated draft has its updated time: {edited}")
     assert(edited.pointer("/translations/nb/name") == some(Json.Str(String("Norsk utkast"))))
     assert(edited.pointer("/translations/ja/name") == some(Json.Str(String("Draft Japanese"))))
     assert(rejected(call(port, token, "update_project", updated)))
-    let fixture = translated_upload("sample", "1.0.0", #"{"ja":{"name":"Published Japanese","description":"Readme"}}"#)
+    let fixture = translated_upload("sample", "1.0.0", String(#"{"ja":{"name":"Published Japanese","description":"Readme"}}"#))
     let bundle = base64(fixture.copy())
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":1,"bundle":"#{bundle}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"?"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"bm90IGEgemlw"}"#)))
-    let oversized = base64("a".repeat(1025).to_bytes())
-    assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{oversized}"}"#)))
+    let oversized = call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{base64("a".repeat(1025).to_bytes())}"}"#)
+    assert(rejected(oversized) and text_of(oversized) == "bundle_too_large: at most 1024 bytes", "the refusal names the directory's own limit: {oversized}")
+    assert(first_line(port, token, BODY_MAX) == "HTTP/1.1 100 Continue", "the longest request is asked for")
+    assert(first_line(port, token, BODY_MAX + 1) == "HTTP/1.1 413 Content Too Large", "and one byte more is refused before it's sent")
+    let short = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{initialize}"
+    assert(answered(port, short, "\}\}").contains("Parse error"), "a request longer than it says is read no further")
     let mismatch = base64(upload("other", "1.0.0", "first"))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{mismatch}"}"#)))
     assert(rejected(call(port, token, "upload_release", #"{"project":"sample","revision":2,"bundle":"#{bundle}","tag":"-v1"}"#)))
@@ -294,7 +949,15 @@ pub fn main() {
     assert(rejected(call(port, other, "get_release", #"{"sha256":"#{digest}"}"#)))
     let stored = data(call(port, token, "get_release", #"{"sha256":"#{digest}"}"#))
     assert(stored.pointer("/submission/listing/revision") == some(Json.Int(2)))
+    assert(stored.pointer("/submission/listing/another_owns") == none, "who owns the ID isn't kept with an edited draft: {stored}")
     assert(stored.pointer("/tag") == some(Json.Str(String("v1.0.0"))), "upload_file's tag: {stored}")
+    // The list has the rest of it, and leaves out what can be long.
+    let listed = data(call(port, token, "list_releases", #"{"project":"sample"}"#))
+    assert(listed.len() == 1 and listed.pointer("/0/submission/listing/revision") == some(Json.Int(2)) and listed.pointer("/0/tag") == stored.pointer("/tag"), "the list of releases: {listed}")
+    for text in ["/submission/listing/description", "/submission/listing/translations", "/translations"] {
+        assert(stored.pointer(text) != none, "get_release gives {text}: {stored}")
+        assert(listed.pointer("/0{text}") == none, "list_releases leaves out {text}")
+    }
     assert(data(call(port, other, "list_releases", #"{}"#)).len() == 0)
     let resource = #"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"calcite://studio/releases"}}"#
     assert(json_of(request(port, other, resource)).pointer("/result/contents/0/text")!.as_str()! == "[]")
@@ -312,12 +975,14 @@ pub fn main() {
     assert(rejected(call(port, other, "upload_media", upload_media.copy())))
     assert(rejected(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"World map","url":"https://127.0.0.1/image.png"}"#)))
     assert(rejected(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"World map","url":"https://example.test/i.png","base64":"#{raw}"}"#)))
+    let second_raw = base64(Image.new(640, 360, Kind.Rgb, Color.rgb(20, 120, 200)).encode_png())
+    let second_media = #"{"project":"sample","kind":"gallery","alt":"View","base64":"#{second_raw}"}"#
     let picture = data(call(port, token, "upload_media", upload_media))
+    // The next one, sent as soon as that one is answered.
+    let second = data(call(port, token, "upload_media", second_media)).pointer("/media/sha256")!.as_str()!
     let photo = picture.pointer("/media/sha256")!.as_str()!
     assert(picture.pointer("/media/state") == some(Json.Str(String("pending"))))
     assert(json_of(send("GET", port, "/api/v1/ids/sample/media", alice_headers.copy(), [])).pointer("/media/0/sha256") == some(Json.Str(photo.copy())))
-    let second_raw = base64(Image.new(640, 360, Kind.Rgb, Color.rgb(20, 120, 200)).encode_png())
-    let second = data(call(port, token, "upload_media", #"{"project":"sample","kind":"gallery","alt":"View","base64":"#{second_raw}"}"#)).pointer("/media/sha256")!.as_str()!
     let order = #"{"project":"sample","gallery":["#{second}","#{photo}"]}"#
     let focus = #"{"project":"sample","sha256":"#{photo}","focus":10}"#
     let remove = #"{"project":"sample","sha256":"#{photo}"}"#
@@ -344,6 +1009,11 @@ pub fn main() {
         assert(header(response.headers.copy(), "Cache-Control") == some(String("private, max-age=31536000, immutable")), "{method}: bundle cache policy")
         assert(response.body.is_empty() == (method == "HEAD"), "{method}: bundle body")
     }
+    // It comes from its file, and whole whatever a client asks for, as each is counted.
+    let all = send("GET", port, artifact.copy(), [], [])
+    let part = send("GET", port, artifact, [h("Range", String("bytes=0-9")), h("If-Modified-Since", String("Fri, 01 Jan 2100 00:00:00 GMT"))], [])
+    assert(part.status == 200 and part.body == all.body and not all.body.is_empty(), "a part asked for: HTTP {part.status}")
+    assert(header(part.headers, "Last-Modified") != none, "sent from its file")
     let published = data(call(port, token, "get_release", #"{"sha256":"#{digest}"}"#))
     assert(published.pointer("/entry/summary") == some(Json.Str(String("Set homes and go back to them"))))
     assert(published.pointer("/submission/listing/summary") == some(Json.Str(String("Edited"))))
@@ -357,12 +1027,13 @@ pub fn main() {
     let later = data(call(port, token, "list_events", #"{"project":"sample","after":#{cursor}}"#))
     assert(later.pointer("/0/cursor")!.as_i64()! > cursor)
     assert(data(call(port, other, "list_events", #"{}"#)).len() == 0)
-    admin_tools(port, admin_headers.copy(), alice_headers.copy(), bob_headers, other.copy(), token.copy())
+    admin_tools(port, dir.copy(), admin_headers.copy(), alice_headers.copy(), bob_headers, other.copy(), token.copy())
     assert(send("DELETE", port, "{KEY_PATH}/{id}", alice_headers, []).status == 204)
     assert(request(port, token, initialize).status == 401)
     server.stop()
     gh.stop()
     remove_dir_all(dir)!
     quota()
+    large()
     println("ok")
 }

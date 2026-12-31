@@ -1,0 +1,353 @@
+/// Checks a live instance's marks on maps (CAL-2676): what `live_map` says of one, marks put on it,
+/// changed and taken off, which clients are sent them, the plugin asked about them as the map's
+/// drawn, and two plugins' marks on one map, saved with it, one plugin's while it's away too.
+module test.plugin_live_maps
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_MAP_DECORATION_TYPE}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundMapItemData, ServerboundClientTickEnd, ServerboundUseItem}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, rename, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{joined, lines, plugin_server, probe, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const IMPORTS: str = "AbiError, LIVE_CALL_MAP_MARK_CHECK, LiveMap, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, RegistryEntry"
+
+const CODE: str = #"
+struct Probe {
+    // What it was asked about since it last said, each once.
+    asked: List<String> = List<String>()
+    // Whether it changes the depot's name and takes the post off as it's asked about them.
+    acts: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_MAP_DECORATION_TYPE, "station", nbt("\{track_count:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_MAP_DECORATION_TYPE, "post", nbt("\{\}"))
+}
+
+fn tell(ctx: LiveCtx, map: i32, world: World) {
+    match ctx.live_map(map) {
+        ok(m) => say(ctx, "map {map}: {told(m)}, here {m.world == world.raw}"),
+        err(e) => say(ctx, "map {map}: {e.name()}"),
+    }
+}
+
+fn told(m: LiveMap) -> String {
+    return "{m.center_x} {m.center_z} scale {m.scale} counts {m.counted} flags {m.flags}"
+}
+
+fn put(ctx: LiveCtx, map: i32, key: String, kind: RegistryEntry, x: f64, z: f64, label: List<u8>, data: List<u8>) {
+    let who = if key.len() > 20 { String("a long key") } else if key.is_empty() { String("no key") } else { key.copy() }
+    match ctx.live_map_mark(map, key, kind, x, z, label, data) {
+        ok(on) => say(ctx, "{who} shown {on}"),
+        err(e) => say(ctx, "{who}: {e.name()}"),
+    }
+}
+
+fn data_of(ctx: LiveCtx, map: i32, key: str) -> String {
+    return match ctx.live_map_mark_data(map, key) {
+        ok(d) => "{key} {d}",
+        err(e) => "{key}: {e.name()}",
+    }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_MAP_MARK_CHECK { return false }
+        let map = i32.wrap(u32_le(input, 8))
+        let end = 16 + usize(u32_le(input, 12))
+        let key = String.from_utf8(input[16..end].copy()) ?? "not text"
+        let one = "{key} on {map} {input[end..].copy()}"
+        if u64(u32_le(input, 0)) | u64(u32_le(input, 4)) << 32 != (try ctx.live_map(map)).world { self.asked.push("another world") }
+        if not self.asked.contains(one) { self.asked.push(one) }
+        if self.acts and key == "depot" {
+            _ = try ctx.live_map_mark(map, key, try ctx.id_resolve(REGISTRY_MAP_DECORATION_TYPE, "probe:station"), 10.0, -20.0, nbt("\{text:'Yard'\}"), [4])
+        } else if self.acts and key == "post" {
+            _ = try ctx.live_map_unmark(map, key)
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        let station = try ctx.id_resolve(REGISTRY_MAP_DECORATION_TYPE, "probe:station")
+        let post = try ctx.id_resolve(REGISTRY_MAP_DECORATION_TYPE, "probe:post")
+        let cross = try ctx.id_resolve(REGISTRY_MAP_DECORATION_TYPE, "red_x")
+        if n == 0 {
+            tell(ctx, 0, world)
+            tell(ctx, 5, world)
+        } else if n == 1 {
+            put(ctx, 0, "depot", station, 10.0, -20.0, nbt("\{text:'Depot'\}"), [1, 2, 3])
+            put(ctx, 0, "edge", cross, 63.0, -63.0, [], [])
+            put(ctx, 0, "out", station, 63.5, 0.0, [], [7])
+            put(ctx, 0, "post", post, -40.0, 5.0, [], [])
+            tell(ctx, 0, world)
+        } else if n == 2 {
+            var long = String()
+            for _ in 0..257 { long.push_str("k") }
+            put(ctx, 0, "", station, 0.0, 0.0, [], [])
+            put(ctx, 0, long, station, 0.0, 0.0, [], [])
+            put(ctx, 0, "nowhere", station, 0.0 / 0.0, 0.0, [], [])
+            put(ctx, 0, "a stick", try ctx.id_resolve(REGISTRY_ITEM, "stick"), 0.0, 0.0, [], [])
+            put(ctx, 0, "a bad name", station, 0.0, 0.0, [99], [])
+            put(ctx, 5, "no map", station, 0.0, 0.0, [], [])
+        } else if n == 3 {
+            say(ctx, "{data_of(ctx, 0, "depot")}, {data_of(ctx, 0, "out")}, {data_of(ctx, 0, "flag")}, {data_of(ctx, 5, "depot")}")
+            say(ctx, "off {try ctx.live_map_unmark(0, "edge")} {try ctx.live_map_unmark(0, "edge")} {try ctx.live_map_unmark(0, "flag")}")
+            tell(ctx, 0, world)
+        } else if n == 4 {
+            self.asked.sort()
+            say(ctx, "asked {self.asked.join(", ")}")
+            self.asked.clear()
+        } else if n == 5 {
+            self.acts = true
+        } else if n == 6 {
+            put(ctx, 0, "later", cross, 0.0, 0.0, [], [])
+        }
+    }
+}
+"#
+
+const SPARE_IMPORTS: str = "AbiError, LIVE_CALL_MAP_MARK_CHECK, LIVE_CALL_TICK_END, REGISTRY_MAP_DECORATION_TYPE"
+
+// Another plugin, whose marks have the same key and one of its own. It puts them on as soon as the
+// map is there.
+const SPARE: str = #"
+struct Probe {
+    done: bool = false
+    asked: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_MAP_DECORATION_TYPE, "flag", nbt("\{track_count:1b\}"))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_MAP_MARK_CHECK and not self.asked {
+            self.asked = true
+            say(ctx, "spare is asked about {input[16..].copy()}")
+        }
+        if what != LIVE_CALL_TICK_END or self.done { return false }
+        if let ok(d) = ctx.live_map_mark_data(0, "depot") {
+            self.done = true
+            say(ctx, "spare's is there {d}")
+            return false
+        }
+        let flag = try ctx.id_resolve(REGISTRY_MAP_DECORATION_TYPE, "spare:flag")
+        if let ok(on) = ctx.live_map_mark(0, "depot", flag, -10.0, 30.0, [], [9]) {
+            self.done = true
+            say(ctx, "spare's shown {on}")
+        }
+        return false
+    }
+
+    // The first plugin takes the steps.
+    fn step(self, ctx: LiveCtx, n: i32, _world: World, _player: Player) ! AbiError {
+        say(ctx, "spare's step {n}, done {self.done}")
+    }
+}
+"#
+
+// A server with the plugins `ids` built in `dir`, on a new world where `fresh`.
+fn server_with(dir: String, ids: List<String>, fresh: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.copy() }
+    settings.budgets.tick_ms = 5000
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == ids, "loaded {host.load_order}")
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    return rig
+}
+
+// Lets `ticks` pass, with the players' clients taking their chunks.
+fn pass(rig: mut Rig, ticks: i32) {
+    for _ in 0..ticks {
+        for c in 0..rig.clients.len() {
+            rig.send(c, chunks_received())
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        rig.tick_n(1)
+    }
+}
+
+// Has the client of `name` number the plugins' types 100 on from the server's.
+fn knows(rig: mut Rig, name: str) {
+    var mapping = List<u8>()
+    for kind in [40u32, 41, 42] {
+        put_u32_le(mut mapping, kind)
+        put_u32_le(mut mapping, kind + 100)
+    }
+    assert(rig.server.remap_for(String(name), REGISTRY_MAP_DECORATION_TYPE, mapping) == 0, "the types' numbers")
+}
+
+// Every decoration but the players' the client was last sent of a map, sorted.
+fn view(rig: mut Rig, client: usize) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    rig.clients[client].play_bytes = some(List<(i32, List<u8>)>())
+    var last = String("nothing")
+    for (at, body) in raw {
+        if names[usize.wrap(at)] != "map_item_data" { continue }
+        var r = Reader.new(body.copy())
+        let m = ClientboundMapItemData.read(mut r)!
+        let shown = m.decorations.shown.copy() else continue
+        var out = List<String>()
+        for d in shown {
+            if d.kind == 0 or d.kind == 6 or d.kind == 7 { continue }
+            let name = if let n = d.name { " {named(n.to_nbt())}" } else { String() }
+            out.push("{d.kind} at {d.x} {d.y}{name}")
+        }
+        out.sort()
+        last = "map {m.map} [{out.join(", ")}]"
+    }
+    return last
+}
+
+fn named(t: Tag) -> String {
+    return t.to_snbt()
+}
+
+fn views(rig: mut Rig, steve: usize, alex: usize) -> String {
+    pass(mut rig, 12)
+    return "steve {view(mut rig, steve)}, alex {view(mut rig, alex)}"
+}
+
+// Both plugins on a new map.
+fn first(dir: String) {
+    var rig = server_with(dir, [String("probe"), String("spare")], true)
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    knows(mut rig, "Steve")
+    pass(mut rig, 6)
+    var got = List<String>()
+    got.push("no map {step(mut rig, steve, 0)}")
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:map"))
+    rig.send(steve, packet(ServerboundUseItem { hand: 0, sequence: 90, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    pass(mut rig, 1)
+    for who in ["Steve", "Alex"] { rig.console("item replace entity {who} weapon.mainhand with minecraft:filled_map[map_id=0]") }
+    _ = view(mut rig, steve)
+    _ = view(mut rig, alex)
+    got.push("one of the other plugin's {views(mut rig, steve, alex)}")
+    got.push("the map {step(mut rig, steve, 0)}")
+    got.push("marks {step(mut rig, steve, 1)}")
+    got.push("sent {views(mut rig, steve, alex)}")
+    got.push("wrong {step(mut rig, steve, 2)}")
+    _ = step(mut rig, steve, 4)
+    pass(mut rig, 40)
+    got.push("drawn {step(mut rig, steve, 4)}")
+    got.push("to act {step(mut rig, steve, 5)}")
+    pass(mut rig, 40)
+    got.push("acted {step(mut rig, steve, 4)}")
+    got.push("sent {views(mut rig, steve, alex)}")
+    _ = step(mut rig, steve, 4)
+    pass(mut rig, 40)
+    got.push("drawn again {step(mut rig, steve, 4)}")
+    got.push("taken off {step(mut rig, steve, 3)}")
+    got.push("sent {views(mut rig, steve, alex)}")
+    stopped(mut rig)
+    went(got, [
+        "no map [map 0: not_found, map 5: not_found]",
+        "one of the other plugin's steve map 0 [142 at -19 60], alex map 0 []",
+        "the map [spare's shown true, spare is asked about [100, 101, 112, 111, 116, 9], map 0: 0 0 scale 0 counts 3 flags 2, here true, map 5: not_found]",
+        "marks [depot shown true, edge shown true, out shown false, post shown true, map 0: 0 0 scale 0 counts 4 flags 2, here true]",
+        #"sent steve map 0 [140 at 20 -39 "Depot", 141 at -79 10, 142 at -19 60, 26 at 126 -125], alex map 0 [26 at 126 -125]"#,
+        "wrong [no key: bad_argument, a long key: bad_argument, nowhere: bad_argument, a stick: bad_handle, a bad name: bad_argument, no map: not_found]",
+        "drawn [asked depot on 0 [1, 2, 3], edge on 0 [], out on 0 [7], post on 0 []]",
+        "to act []",
+        "acted [asked depot on 0 [1, 2, 3], depot on 0 [4], edge on 0 [], out on 0 [7], post on 0 []]",
+        #"sent steve map 0 [140 at 20 -39 "Yard", 142 at -19 60, 26 at 126 -125], alex map 0 [26 at 126 -125]"#,
+        "drawn again [asked depot on 0 [4], edge on 0 [], out on 0 [7]]",
+        "taken off [depot [4], out [7], flag: not_found, depot: not_found, off true false false, map 0: 0 0 scale 0 counts 4 flags 2, here true]",
+        #"sent steve map 0 [140 at 20 -39 "Yard", 142 at -19 60], alex map 0 []"#,
+    ])
+}
+
+// Has Steve, whose client knows the types' numbers by now, take the map in hand.
+fn takes(rig: mut Rig, steve: usize) {
+    knows(mut rig, "Steve")
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:filled_map[map_id=0]"))
+    _ = view(mut rig, steve)
+    pass(mut rig, 12)
+}
+
+// The same world without the other plugin, whose marks the map keeps as it's saved again.
+fn away(dir: String) {
+    var rig = server_with(dir, [String("probe")], false)
+    let steve = joined(mut rig, "Steve")
+    takes(mut rig, steve)
+    var got = List<String>()
+    got.push("sent {view(mut rig, steve)}")
+    got.push("the map {step(mut rig, steve, 0)}")
+    got.push("another {step(mut rig, steve, 6)}")
+    pass(mut rig, 12)
+    got.push("sent {view(mut rig, steve)}")
+    stopped(mut rig)
+    went(got, [
+        #"sent map 0 [140 at 20 -39 "Yard"]"#,
+        "the map [map 0: 0 0 scale 0 counts 2 flags 2, here true, map 5: not_found]",
+        "another [later shown true]",
+        #"sent map 0 [140 at 20 -39 "Yard", 26 at 0 0]"#,
+    ])
+}
+
+// Both again.
+fn back(dir: String) {
+    var rig = server_with(dir, [String("probe"), String("spare")], false)
+    _ = lines(mut rig)
+    rig.tick_n(2)
+    var got = List<String>()
+    got.push("started {lines(mut rig)}")
+    let steve = joined(mut rig, "Steve")
+    takes(mut rig, steve)
+    got.push("sent {view(mut rig, steve)}")
+    stopped(mut rig)
+    went(got, [
+        "started [spare's is there [9]]",
+        #"sent map 0 [140 at 20 -39 "Yard", 142 at -19 60, 26 at 0 0]"#,
+    ])
+}
+
+// Moves the other plugin between the plugins' folder and one beside it.
+fn moved(dir: String, from: str, to: str) {
+    make_dir_all(join(dir.copy(), String(to)))!
+    let files: List<String> = ["spare.toml", "spare.{native_ext()}"]
+    for file in files { rename(join(join(dir.copy(), String(from)), file.copy()), join(join(dir.copy(), String(to)), file.copy()))! }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_MAPS") {
+        let part = read_text(join(dir.copy(), "part"))! ?? panic("no part")
+        if part == "first" { first(dir) } else if part == "away" { away(dir) } else { back(dir) }
+        return
+    }
+    let built = live_fixture("maps", "probe", probe(IMPORTS, CODE), "\"live\", \"registries\"")
+    let spare = live_fixture("maps_spare", "spare", probe(SPARE_IMPORTS, SPARE), "\"live\", \"registries\"")
+    let dir = built else return
+    let more = spare else return
+    copy_dir_all(join(more.copy(), "plugins"), join(dir.copy(), "plugins"))!
+    remove_dir_all(more)!
+    // A native plugin is there till its process ends, so each part has its own.
+    for part in ["first", "away", "back"] {
+        if part == "away" { moved(dir, "plugins", "aside") }
+        if part == "back" { moved(dir, "aside", "plugins") }
+        write_text(join(dir.copy(), "part"), String(part))!
+        run_child("plugin_live_maps", "CALCITE_LIVE_MAPS", dir.copy(), keep: part != "back")
+    }
+    println("ok")
+}

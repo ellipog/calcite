@@ -1,0 +1,417 @@
+/// Checks the short way out of a mob's search of the blocks about it, `Level.rings_lack`
+/// (CAL-2846), against the search made place by place, `MoveToBlockGoal.findNearestBlock`: where
+/// it says there's nothing to find the search finds nothing, the server's chunk cache keeps the
+/// same 4 chunks and the same tickets wait in the same order; where it doesn't, it has asked the
+/// cache nothing. On a level's own chunks, on a worker's view of them, and with each region its
+/// own slots; with chunks not loaded, stale palettes, sections past 8 states, and the world's
+/// bottom and top.
+///
+/// The places are gone over in vanilla's order. On a small server each of the mobs that search
+/// finds its block once it's put there, with the level checking each search cut short; and a zombie
+/// keeps no chunk loaded by looking for turtle eggs, where a rabbit does by looking for a garden,
+/// hungry or not, but not past its home.
+module test.cal_2846
+
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.layout.{Layout, Placed}
+import server.level.{Level, SPAWN_RADIUS}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import storage.chunk.{ChunkFormat}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.chunk.{BlockStates}
+import world.collision.{Rings}
+import world.distance.{MAX_CHUNK_COORDINATE}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.goals.{Goal}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{LivingFacts}
+import world.pos.{ChunkPos}
+import worldgen.facts.{BlockSet, Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// How a level's chunks are read: else its own, all from one chunk cache.
+const VIEW: i32 = 1
+const SPLIT: i32 = 2
+
+fn check(held: bool, what: String) {
+    if not held {
+        panic("cal_2846: {what}")
+    }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    return world.take_chunk() ?? panic("no flat chunk")
+}
+
+// A flat level with the chunks about its spawn full and none past them.
+fn make_level(f: Facts, r: Registries, seed: i64) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, ChunkContext { format: ChunkFormat.new(r.copy())!, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..=reach {
+        for z in -reach..=reach {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "spawn chunk {x}, {z} not read")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "spawn not full")
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.set_random(TapedRandom.new(seed))
+    return level
+}
+
+fn block(f: Facts, name: str) -> u32 {
+    return f.block_named(String(name)) ?? panic("no block {name}")
+}
+
+fn blocks_of(f: Facts, names: List<str>) -> BlockSet {
+    var out = BlockSet.empty(f.block_count)
+    for name in names {
+        out.add(block(f, name))
+    }
+    return out
+}
+
+// The searches mobs make: their range, first layer and last, and whether they only peek.
+fn searches() -> List<(i32, i32, i32, bool)> {
+    return [(24, 0, 3, true), (8, 0, 2, false), (12, 0, 1, false), (16, 0, 1, false), (24, -1, 1, false), (8, -2, 6, false), (8, 0, 1, false), (40, 0, 1, true), (1, 0, 0, false)]
+}
+
+fn in_world(level: Level, r: Rings) -> bool {
+    let lowest = r.y + r.first.min(-r.last) - 1
+    let (bottom, top) = level.build_height()
+    return lowest >= bottom and r.y + r.last - 1 < top and (r.x.abs() + r.range) / 16 < MAX_CHUNK_COORDINATE
+}
+
+// The chunks the cache was asked for before the search: some read, some peeked at, some not there.
+fn ask_before(level: Level, seed: i64) {
+    var random = LegacyRandom.new(seed)
+    level.clear_reads()
+    level.clear_pending_chunk_tickets()
+    for _ in 0..random.next_int_below(9) {
+        let (x, z) = ((random.next_int_below(11) - 5) * 16, (random.next_int_below(11) - 5) * 16)
+        if random.next_int_below(2) == 0 {
+            _ = level.collision_state(x, -60, z)
+        } else {
+            _ = level.swept_state(x, -60, z)
+        }
+    }
+}
+
+fn asked(level: Level) -> String {
+    return "{level.asked_chunks_snapshot()} {level.read_slots()}"
+}
+
+struct Counts {
+    lacks: i32 = 0
+    found: i32 = 0
+    cannot: i32 = 0
+}
+
+fn search_both(f: Facts, level: Level, rings: Rings, want: BlockSet, seed: i64, sure: bool, counts: mut Counts, what: String) {
+    ask_before(level, seed)
+    let before = asked(level)
+    let found = rings.first_at(|x, y, z| {
+        let state = if rings.peeks { level.swept_state(x, y, z) } else { level.collision_state(x, y, z) }
+        if let s = state { f.in_set(s, want) } else { false }
+    })
+    let by_place = asked(level)
+    ask_before(level, seed)
+    check(asked(level) == before, "{what}: the cache isn't as it was")
+    let lacks = level.rings_lack(f, rings, want)
+    if lacks {
+        counts.lacks += 1
+        check(found == none, "{what}: told there's nothing to find where there is")
+        check(asked(level) == by_place, "{what}: asked otherwise than place by place:\n{asked(level)}\n{by_place}")
+    } else {
+        check(asked(level) == before, "{what}: asked the cache though it may find one")
+        if found == none { counts.cannot += 1 } else { counts.found += 1 }
+        check(found != none or not sure or not in_world(level, rings), "{what}: can't tell there's none of a block no chunk ever had")
+    }
+}
+
+fn split(level: mut Level) {
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 1, z: 0, simulation: 0, slot: 0 }, Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 1, slot: 1 }]
+    var layout = Layout()
+    _ = layout.update_normalized(placed.copy(), [])
+    let owners = Owners.of_layout(layout, placed)
+    let ids = owners.regions_in(0)
+    check(ids.len() == 2, "two players apart share a region")
+    check(owners.of(0, 1, 0) != owners.of(0, -3, 0), "one region has every chunk searched")
+    level.reconcile_read_owners(0, Shared(owners), ids)
+}
+
+fn fuzz(f: Facts, r: Registries, lf: LivingFacts) {
+    let egg = block(f, "turtle_egg")
+    let others: List<u32> = [block(f, "sand"), block(f, "farmland"), block(f, "water"), block(f, "stone"), block(f, "oak_log"), block(f, "glass"), block(f, "furnace"), block(f, "white_bed"), block(f, "cobblestone"), block(f, "granite"), block(f, "andesite"), block(f, "sweet_berry_bush")]
+    let wants: List<BlockSet> = [f.set_of(egg), blocks_of(f, ["sand", "red_sand"]), blocks_of(f, ["farmland"]), f.set_of(lf.water_block), blocks_of(f, ["white_bed", "red_bed"]), blocks_of(f, ["chest", "furnace", "white_bed"]), lf.berry_blocks.copy(), f.set_of(block(f, "beacon"))]
+    var counts = Counts()
+    for seed in 0i64..36 {
+        var random = LegacyRandom.new(seed)
+        var level = make_level(f, r, seed)
+        // From none to enough that a section has more than 8 states, a few of them taken away
+        // again, which its palette may still name.
+        var placed = List<(i32, i32, i32, u32)>()
+        for _ in 0..random.next_int_below(4) * 12 {
+            let (x, z) = (random.next_int_below(112) - 48, random.next_int_below(112) - 48)
+            let y = random.next_int_below(9) - 62
+            let kind = if random.next_int_below(12) == 0 { egg } else { others[usize.wrap(random.next_int_below(i32.wrap(others.len())))] }
+            _ = level.set_block(x, y, z, f.default_state(kind), UPDATE_ALL)
+            if random.next_int_below(5) == 0 {
+                _ = level.set_block(x, y, z, 0u32, UPDATE_ALL)
+            } else {
+                placed.push((x, y, z, f.default_state(kind)))
+            }
+        }
+        if seed % 2 == 1 {
+            // One section of many states.
+            let (cx, cz) = (random.next_int_below(5) - 2, random.next_int_below(5) - 2)
+            for (i, kind) in others.enumerate() {
+                _ = level.set_block(cx * 16 + i32.wrap(i), -60, cz * 16 + 3, f.default_state(kind), UPDATE_ALL)
+            }
+        }
+        let how = i32.wrap(seed / 2 % 3)
+        if how == SPLIT {
+            split(mut level)
+        }
+        var view = Box(Level.new(0, 0))
+        if how == VIEW {
+            let terrain = level.mob_terrain(none)
+            level.mob_view(mut view, terrain)
+        }
+        for ask in 0i64..60 {
+            let all = searches()
+            let (range, first, last, peeks) = all[usize.wrap(random.next_int_below(i32.wrap(all.len())))]
+            let deep = random.next_int_below(8)
+            let y = if deep == 0 { -64 + random.next_int_below(5) } else if deep == 1 { 314 + random.next_int_below(6) } else { -62 + random.next_int_below(12) }
+            // One in 12 is by the last chunks there can be.
+            let off = if random.next_int_below(12) == 0 { MAX_CHUNK_COORDINATE * 16 - 16 } else { 0 }
+            var rings = Rings { x: random.next_int_below(140) - 70 + off, y: y, z: random.next_int_below(140) - 70, range: range, first: first, last: last, peeks: peeks }
+            var which = usize.wrap(random.next_int_below(i32.wrap(wants.len())))
+            if not placed.is_empty() and random.next_int_below(4) == 0 {
+                // One in 4 is by a block put there, for one like it where a mob looks for such.
+                let (bx, by, bz, there) = placed[usize.wrap(random.next_int_below(i32.wrap(placed.len())))]
+                rings = Rings { x: bx + random.next_int_below(9) - 4, y: by + 1, z: bz + random.next_int_below(9) - 4, range: range, first: first, last: last, peeks: peeks }
+                for (i, want) in wants.enumerate() {
+                    if f.in_set(there, want) {
+                        which = i
+                    }
+                }
+            }
+            let what = "seed {seed}, ask {ask}: the search about {rings.x}, {rings.y}, {rings.z} to {range} from {first} to {last}"
+            let sure = which == wants.len() - 1
+            if how == VIEW {
+                search_both(f, view.value, rings, wants[which], seed * 1000 + ask, sure, mut counts, what)
+            } else {
+                search_both(f, level, rings, wants[which], seed * 1000 + ask, sure, mut counts, what)
+            }
+        }
+    }
+    // Each way it goes is gone enough for the checks to mean something.
+    check(counts.lacks > 900 and counts.found > 150 and counts.cannot > 40, "{counts.lacks} searches cut short, {counts.found} found one, {counts.cannot} couldn't tell")
+    println("ok fuzz: {counts.lacks} searches cut short, {counts.found} found one, {counts.cannot} couldn't tell")
+}
+
+// `findNearestBlock` as vanilla writes it, each of its loops with its own step.
+fn vanilla_order(r: Rings) -> List<(i32, i32, i32)> {
+    var out = List<(i32, i32, i32)>()
+    var y = r.first
+    loop {
+        if y > r.last {
+            break
+        }
+        for ring in 0..r.range {
+            for across in 0..=2 * ring {
+                // 0, 1, -1, 2, -2 and so on, to the ring and its other side.
+                let x = if across % 2 == 1 { (across + 1) / 2 } else { -(across / 2) }
+                let edge = x == ring or x == -ring
+                for along in 0..=2 * ring {
+                    let z = if along % 2 == 1 { (along + 1) / 2 } else { -(along / 2) }
+                    if edge or z == ring or z == -ring {
+                        out.push((r.x + x, r.y + y - 1, r.z + z))
+                    }
+                }
+            }
+        }
+        y = if y > 0 { -y } else { 1 - y }
+    }
+    return out
+}
+
+fn orders() {
+    for (range, first, last, _) in searches() {
+        let rings = Rings { x: 5, y: -7, z: 11, range: range, first: first, last: last }
+        var gone = List<(i32, i32, i32)>()
+        check(rings.first_at(|x, y, z| { gone.push((x, y, z)); false }) == none, "a search that takes nothing found something")
+        check(gone == vanilla_order(rings), "range {range} from {first} to {last} goes over its places in another order")
+        let stop = gone[gone.len() / 2]
+        check(rings.first_at(|x, y, z| (x, y, z) == stop) == some(stop), "range {range} from {first} to {last} went past what it was to stop at")
+    }
+    println("ok orders")
+}
+
+// Where the mob `id`'s goal that searches last found its block, and its ticks till it looks again.
+fn searched(rig: mut Rig, id: i32) -> ((i32, i32, i32), i32) {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    for (_, _, held) in goals.entries_for_test() {
+        if let g = held {
+            match g {
+                Goal.RemoveBlock(x) => return ((x.x, x.y, x.z), x.next_start),
+                Goal.RaidGarden(x) => return ((x.x, x.y, x.z), x.next_start),
+                Goal.ToLava(x) => return ((x.x, x.y, x.z), x.next_start),
+                Goal.CatBlock(x) => {
+                    if x.lie {
+                        return ((x.x, x.y, x.z), x.next_start)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    panic("mob {id} has no goal that searches")
+}
+
+fn quiet_server(v: Vanilla, folder: String) -> Rig {
+    let (made, _) = one_player(v, RsaKey.generate(1024), folder, String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing true", "random_tick_speed 0"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("time set 18000"))
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    rig.server.check_mob_terrain(true)
+    return rig
+}
+
+// The one mob there is.
+fn only(rig: Rig, kind: str) -> i32 {
+    let ids = rig.server.mob_ids_for_test(0)
+    check(ids.len() == 1, "{ids.len()} mobs, not one {kind}")
+    return ids[0]
+}
+
+// Each kind searches with nothing to find, then with its block two chunks off or by it.
+fn finds(v: Vanilla) {
+    var rig = quiet_server(v, String("cal2846-finds"))
+    let named = answer(mut rig, String("data get entity Alice UUID"))
+    let who = named[(named.find("[I;") ?? panic("Alice's UUID is {named}"))..].copy()
+    let still = "attributes:[\{id:\"minecraft:movement_speed\",base:0.0\}],PersistenceRequired:1b"
+    let scenes: List<(str, String, List<str>, (i32, i32, i32))> = [
+        ("zombie", String(""), ["setblock 25 -60 24 minecraft:turtle_egg"], (25, -60, 24)),
+        ("husk", String(""), ["setblock -14 -58 5 minecraft:turtle_egg"], (-14, -58, 5)),
+        ("rabbit", String(""), ["setblock 14 -61 -6 minecraft:farmland", "setblock 14 -60 -6 minecraft:carrots[age=7]"], (14, -61, -6)),
+        ("strider", String(""), ["setblock 9 -61 9 minecraft:lava"], (9, -61, 9)),
+        ("cat", "Owner:{who},", ["setblock 8 -58 1 minecraft:white_bed[part=foot]"], (8, -58, 1)),
+    ]
+    for (kind, data, puts, want) in scenes {
+        rig.console("summon minecraft:{kind} 4.5 -60 4.5 \{{data}{still}\}")
+        rig.tick()
+        let id = only(rig, kind)
+        var cut = 0
+        var last = searched(mut rig, id).1
+        for _ in 0..700 {
+            rig.tick()
+            let (at, wait) = searched(mut rig, id)
+            check(at == (0, 0, 0), "a {kind} found {at} where there's nothing")
+            if wait > last {
+                cut += 1
+            }
+            last = wait
+        }
+        check(cut > 0, "a {kind} never searched")
+        for put in puts {
+            rig.console(String(put))
+        }
+        var found = (0, 0, 0)
+        for _ in 0..700 {
+            rig.tick()
+            found = searched(mut rig, id).0
+            if found != (0, 0, 0) {
+                break
+            }
+        }
+        check(found == want, "a {kind} found {found}, not {want}")
+        rig.console("kill @e[type=minecraft:{kind}]")
+        rig.console(String("fill -20 -60 -20 30 -57 30 minecraft:air"))
+        rig.console(String("fill -20 -61 -20 30 -61 30 minecraft:grass_block"))
+        rig.tick_n(21)
+    }
+    stopped(mut rig)
+    println("ok finds")
+}
+
+// How many times the one of `kind` searched, at rest in the middle of its chunk, and how many ticks
+// left a ticket the thread's block reads add at a chunk its search alone reads.
+fn tickets_left(v: Vanilla, folder: String, kind: str, data: str, puts: List<str>) -> (i32, i32) {
+    var rig = quiet_server(v, folder)
+    for put in puts {
+        rig.console(String(put))
+    }
+    rig.console("summon minecraft:{kind} 8.5 -60 8.5 \{{data}attributes:[\{id:\"minecraft:movement_speed\",base:0.0\}],PersistenceRequired:1b\}")
+    rig.tick()
+    let id = only(rig, kind)
+    var (times, left) = (0, 0)
+    var last = searched(mut rig, id).1
+    for _ in 0..900 {
+        rig.tick()
+        let wait = searched(mut rig, id).1
+        if wait > last {
+            times += 1
+        }
+        last = wait
+        if rig.server.read_ticket_for_test(0, 1, 1) {
+            left += 1
+        }
+    }
+    stopped(mut rig)
+    return (times, left)
+}
+
+fn tickets(v: Vanilla) {
+    // By an egg it can't trample, each block is looked at.
+    let egg: List<str> = ["setblock 4 -60 4 minecraft:turtle_egg", "setblock 4 -59 4 minecraft:stone"]
+    let garden: List<str> = ["setblock 4 -61 4 minecraft:farmland"]
+    let fed = "MoreCarrotTicks:100000,"
+    let scenes: List<(str, str, str, List<str>, bool)> = [
+        ("bare", "zombie", "", [], false),
+        ("egg", "zombie", "", egg, false),
+        ("hungry", "rabbit", "", [], true),
+        ("fed", "rabbit", fed, [], true),
+        ("garden", "rabbit", fed, garden, true),
+        ("home", "rabbit", "home_radius:5,home_pos:[I;8,-60,8],", [], false),
+    ]
+    for (name, kind, data, puts, leaves) in scenes {
+        let (times, left) = tickets_left(v, "cal2846-{name}", kind, data, puts)
+        check(times > 0 and if leaves { left >= times } else { left == 0 }, "{name}: a {kind}'s {times} searches left a ticket in {left} ticks")
+    }
+    println("ok tickets")
+}
+
+pub fn main() {
+    orders()
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("facts: {e}"),
+    }
+    let lf = LivingFacts.new(f)
+    fuzz(f, r, lf)
+    let v = load_vanilla_data()
+    finds(v)
+    tickets(v)
+    println("ok")
+}

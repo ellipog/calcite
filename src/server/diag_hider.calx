@@ -1,0 +1,405 @@
+/// Takes what mustn't be shared out of the text `/diag` writes (CAL-2931): the players' names, the
+/// settings' values and the seeds it's told, and what has the shape of an address, a link, a UUID, a
+/// path or a key.
+module server.diag_hider
+
+import std.fs.{absolute, real_path}
+import std.regex.{Regex}
+
+/// How a join, a leave and the like say a player's name: what's before it, and what's after. An
+/// address, a UUID or an older name may stand between, in brackets.
+const NAMED: [(str, str); 8] = [
+    ("UUID of player ", " is "), ("", " joined the game"), ("", " left the game"),
+    ("", " lost connection: "), ("", " is back after the restart"),
+    ("", " is carried on through the crash"), ("<", "> "), ("Ignored the restart cookie of ", ": "),
+]
+
+fn pattern(text: str) -> Regex {
+    return Regex.new(String(text))!
+}
+
+/// Takes what mustn't be shared out of text, a line at a time: what it was told to hide, and what
+/// has the shape of an address, a link, a UUID, a path or a secret.
+pub struct Hider {
+    /// Whether names, addresses and paths stay, as the owner asked for.
+    pub full: bool
+    // Players' names in lower case, each with the number it's shown by, 0 until it's first hidden.
+    names: Map<String, usize> = Map<String, usize>()
+    numbered: usize = 0
+    // Text hidden wherever it is, and words hidden where they're whole, each with what's shown.
+    anywhere: List<(String, str)> = List<(String, str)>()
+    known: Map<String, bool> = Map<String, bool>()
+    words: Map<String, str> = Map<String, str>()
+    sorted: bool = true
+    // The server's folder as paths begin with it, for the rest of the path to stay.
+    folders: List<String> = List<String>()
+    links: Regex
+    mails: Regex
+    uuids: Regex
+    fours: Regex
+    sixes: Regex
+    long: Regex
+    quoted: Regex
+}
+
+impl Hider {
+    /// One for a server whose folder is `folder`.
+    pub fn new(folder: String, full: bool) -> Hider {
+        var h = Hider {
+            full: full,
+            links: pattern(#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\[\]]*(?:\[[0-9a-fA-F:.%]+\][^\s"'<>()\[\]]*)?"#),
+            mails: pattern(#"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"#),
+            uuids: pattern(#"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|\[I;[^\]]*\]"#),
+            fours: pattern(#"/?\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b(?::[0-9]{1,5}\b)?"#),
+            sixes: pattern(#"/?\[?(?:\b[0-9a-fA-F.]+)?:[0-9a-fA-F:.]*:(?:[0-9a-fA-F:.]*[0-9a-fA-F]\b)?(?:%[A-Za-z0-9]+)?\]?(?::[0-9]{1,5}\b)?"#),
+            long: pattern(#"[A-Za-z0-9_-]{24,}"#),
+            quoted: pattern(#""((?:[^"\\]|\\.){4,})"|'([^']{4,})'|\b([0-9]{5,})\b"#),
+        }
+        let full_path = match absolute(folder) { ok(p) => p, err(_) => folder.copy() }
+        let real = match real_path(folder) { ok(p) => p, err(_) => folder.copy() }
+        for named in [full_path, real] {
+            let bare = named.trim_suffix("/").trim_suffix("\\")
+            // At a disk's root everything's inside it, so nothing is.
+            if bare.len() < 2 or bare == ".." or bare.ends_with(":") { continue }
+            for sep in ["/", "\\"] {
+                h.folders.push("{bare}{sep}")
+                h.folders.push("{bare.replace("\\", "/")}{sep}")
+            }
+        }
+        return h
+    }
+
+    /// Hides the player's name `name`, in any case, where it's a word of its own.
+    pub fn name(mut self, name: String) {
+        // Floodgate puts a dot before a Bedrock player's name.
+        let bare = name.trim().trim_prefix(".")
+        if self.full or bare.is_empty() { return }
+        if bare.to_bytes().all(|b| is_word(b)) {
+            let key = bare.to_lower_root()
+            if not self.names.contains(key) { self.names.insert(key, 0) }
+        } else if bare.len() >= 3 {
+            self.hide(bare.copy(), "[player]")
+        }
+    }
+
+    /// Hides the seed `seed`. One too short to tell from any other number is only left out of the
+    /// crash reports, by its name there.
+    pub fn seed(mut self, seed: i64) {
+        let digits = "{seed}".trim_prefix("-")
+        if digits.len() >= 4 { self.words.insert(digits.copy(), "[seed]") }
+    }
+
+    /// Hides `value`, which a settings file has, and each part of it between commas, as a list has. A
+    /// flag, a small number and an ID of Minecraft's say nothing, and stay. A short word is hidden
+    /// where it's one of its own, and anything else wherever it is.
+    pub fn setting(mut self, value: String) {
+        let v = value.trim()
+        if v.is_empty() or v == "true" or v == "false" or v.starts_with("minecraft:") { return }
+        let number = v.to_bytes().all(|b| (b >= b'0' and b <= b'9') or b == b'-' or b == b'.')
+        if number and v.len() < 4 { return }
+        let word = v.trim_prefix("-")
+        if word.len() < 12 and word.to_bytes().all(|b| is_word(b)) {
+            self.words.insert(word.to_lower_root(), "[setting]")
+        } else {
+            self.hide(v.copy(), "[setting]")
+            // A host's name, say, is often logged in lower case.
+            let lower = v.to_lower_root()
+            if lower != v { self.hide(lower, "[setting]") }
+        }
+        let parts = v.split(",")
+        if parts.len() > 1 {
+            for one in parts {
+                let p = one.trim()
+                if p.len() >= 4 and not p.contains(" ") { self.setting(p.copy()) }
+            }
+        }
+    }
+
+    /// Hides the values in a plugin's config `text`: those in quotes, those after a `:` or a `=`, and
+    /// numbers of 5 digits or more.
+    pub fn config(mut self, text: String) {
+        var found = List<String>()
+        for c in self.quoted.captures_all(text) {
+            if let v = c.get(1) {
+                if v.contains("\\") { found.push(v.replace("\\\"", "\"").replace("\\\\", "\\")) }
+            }
+            for i in 1usize..4 {
+                if let v = c.get(i) { found.push(v) }
+            }
+        }
+        for line in text.lines() {
+            let bare = line.trim()
+            if bare.starts_with("#") or bare.contains("\"") or bare.contains("'") { continue }
+            let colon = bare.find(":") ?? bare.len()
+            let equals = bare.find("=") ?? bare.len()
+            let at = if colon < equals { colon } else { equals }
+            if at == bare.len() { continue }
+            let value = bare[at + 1..].trim().trim_suffix(",")
+            if value.len() >= 4 and not value.starts_with("[") and not value.starts_with("\{") { found.push(value.copy()) }
+        }
+        for v in found { self.setting(v) }
+    }
+
+    /// The path `text` as it's shown: from the server's folder on, `[path]` where it's outside, and none
+    /// where it isn't one.
+    pub fn path(mut self, text: String) -> String? {
+        if text.len() > 2 and path_starts(text, 0) {
+            return some(if self.inside(text) > 0 { self.clean(text) } else { String("[path]") })
+        }
+        return if text.contains(" ") or not (text.contains("/") or text.contains("\\") or text.contains(".")) { none } else { some(self.clean(text)) }
+    }
+
+    // How much of `text` is the server's folder, where it's a path inside it.
+    fn inside(self, text: String) -> usize {
+        var most: usize = 0
+        for f in self.folders {
+            if f.len() > most and text.starts_with(f) { most = f.len() }
+        }
+        return most
+    }
+
+    fn hide(mut self, what: own String, shown: str) {
+        if self.known.contains(what) { return }
+        self.known.insert(what.copy(), true)
+        self.anywhere.push((what, shown))
+        self.sorted = false
+    }
+
+    /// Learns the names of the players the log `text` says came, went or spoke.
+    pub fn names_in(mut self, text: String) {
+        if self.full { return }
+        for line in text.lines() {
+            let from = line.find("]: ") else continue
+            let said = line[from + 3..].trim_prefix("System chat: ").trim_prefix("[Not Secure] ")
+            if said.contains(" with entity id ") {
+                if let at = said.find("[") { self.name(said[..at].copy()) }
+                continue
+            }
+            if let (_, rest) = said.split_once(" (formerly known as ") {
+                if let (old, _) = rest.split_once(")") { self.name(old) }
+            }
+            for (before, after) in NAMED {
+                if not said.starts_with(before) { continue }
+                let rest = said[before.len()..]
+                let to = rest.find(after) else continue
+                let end = rest[..to].find(" (") ?? to
+                // A name has no spaces, so anything longer is a sentence.
+                if end > 0 and not rest[..end].contains(" ") { self.name(rest[..end].copy()) }
+            }
+        }
+    }
+
+    /// The line `line` without what mustn't be shared.
+    pub fn clean(mut self, line: String) -> String {
+        return self.cleaned(line, false)
+    }
+
+    /// The name of a call in a trace, `name`, without what mustn't be shared. The names Calx's compiler
+    /// makes, such as `cx_task_server_rcon__Rcon__start_78`, would look like keys anywhere else.
+    pub fn call(mut self, name: String) -> String {
+        return self.cleaned(name, true)
+    }
+
+    fn cleaned(mut self, line: String, call: bool) -> String {
+        if not self.sorted {
+            // The longest first, as one may be a part of another.
+            self.anywhere.sort_by(|a, b| b.0.len().cmp(a.0.len()))
+            self.sorted = true
+        }
+        var out = line.copy()
+        for (what, shown) in self.anywhere {
+            if out.contains(what) { out = out.replace(what, shown) }
+        }
+        if not self.full {
+            out = self.links.replace_all_with(out, |c| if whole(c.get(0)).starts_with("https://calcitemc.com/") { whole(c.get(0)) } else { String("[link]") })
+            out = self.mails.replace_all(out, "[mail]")
+            out = self.uuids.replace_all(out, "[uuid]")
+            out = self.fours.replace_all_with(out, |c| if is_public_four(whole(c.get(0))) { String("[address]") } else { whole(c.get(0)) })
+            out = self.sixes.replace_all_with(out, |c| if is_six(whole(c.get(0))) { String("[address]") } else { whole(c.get(0)) })
+            out = self.hide_paths(out)
+            out = self.long.replace_all_with(out, |c| if looks_secret(whole(c.get(0))) and not (call and is_code(whole(c.get(0)))) { String("[hidden]") } else { whole(c.get(0)) })
+        }
+        return self.hide_words(out)
+    }
+
+    // `line` with each path outside the server's folder shown as `[path]`, or by its file's name where
+    // that's a line of Calcite's source, and each inside it from there on.
+    fn hide_paths(self, line: String) -> String {
+        var out = String()
+        var kept: usize = 0
+        var i: usize = 0
+        while i < line.len() {
+            if not path_starts(line, i) {
+                i += 1
+                continue
+            }
+            let inside = self.inside(line[i..])
+            let end = if inside > 0 { i + inside } else { path_end(line, i) }
+            if end == i {
+                i += 1
+                continue
+            }
+            out.push_str(line[kept..i])
+            if inside == 0 {
+                out.push_str("[path]")
+                let parts = line[i..end].replace("\\", "/").split("/")
+                let file = parts[parts.len() - 1].copy()
+                if file.contains(".calx:") { out.push_str("/{file}") }
+            }
+            kept = end
+            i = end
+        }
+        out.push_str(line[kept..])
+        return out
+    }
+
+    fn hide_words(mut self, line: String) -> String {
+        var out = String()
+        var kept: usize = 0
+        var i: usize = 0
+        while i < line.len() {
+            if not is_word(line.byte_at(i)) {
+                i += 1
+                continue
+            }
+            var end = i
+            while end < line.len() and is_word(line.byte_at(end)) { end += 1 }
+            // `minecraft:player` is no player, whatever one's called.
+            if i >= 10 and line[..i].ends_with("minecraft:") {
+                i = end
+                continue
+            }
+            if let shown = self.shown_for(line[i..end].to_lower_root()) {
+                out.push_str(line[kept..i])
+                out.push_str(shown)
+                kept = end
+            }
+            i = end
+        }
+        out.push_str(line[kept..])
+        return out
+    }
+
+    // What's shown for the word `word`, in lower case, or none where it stays. A player keeps their
+    // number, so what's said of one can be followed.
+    fn shown_for(mut self, word: String) -> String? {
+        if let shown = self.words.get(word) { return some(String(shown)) }
+        let n = self.names.get(word) else return none
+        if n > 0 { return some("[player {n}]") }
+        self.numbered += 1
+        self.names.insert(word.copy(), self.numbered)
+        return some("[player {self.numbered}]")
+    }
+}
+
+fn whole(text: own String?) -> String {
+    return text ?? String()
+}
+
+/// Whether `b` is a letter, a digit or `_`.
+pub fn is_word(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Whether an IPv4 address says something: not the machine's own, and not every address.
+fn is_public_four(text: String) -> bool {
+    let bare = text.trim_prefix("/")
+    return not bare.starts_with("127.0.0.1") and not bare.starts_with("0.0.0.0")
+}
+
+// Whether text with two colons or more is an IPv6 address, not a time of day.
+fn is_six(text: String) -> bool {
+    var colons = 0
+    var digits = 0
+    for b in text.to_bytes() {
+        if b == b':' { colons += 1 } else if is_word(b) { digits += 1 }
+    }
+    return digits > 0 and (text.contains("::") or colons >= 5)
+}
+
+// Whether a long word looks like a key or a token: hexadecimal, or letters of both cases and digits.
+fn looks_secret(text: String) -> bool {
+    var upper = false
+    var lower = false
+    var digit = false
+    var hex = true
+    for b in text.to_bytes() {
+        upper = upper or (b >= b'A' and b <= b'Z')
+        lower = lower or (b >= b'a' and b <= b'z')
+        digit = digit or (b >= b'0' and b <= b'9')
+        hex = hex and ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F'))
+    }
+    return digit and ((hex and text.len() >= 32) or (upper and lower))
+}
+
+/// Whether `text` is words with `_` between them, as a name in a program is: each is letters, or up to 12
+/// of them with a number after, or a number. A key has digits among its letters.
+pub fn is_code(text: String) -> bool {
+    for word in text.split("_") {
+        let bytes = word.to_bytes()
+        // The compiler ends a long name with 16 hexadecimal digits it makes from all of it.
+        if bytes.len() == 16 and text.starts_with("cx_") and bytes.all(|b| (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) { continue }
+        var letters: usize = 0
+        for b in bytes {
+            if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')) { break }
+            letters += 1
+        }
+        let digits = bytes.len() - letters
+        if not bytes[letters..].all(|b| b >= b'0' and b <= b'9') or digits > 6 or (digits > 0 and letters > 12) { return false }
+    }
+    return true
+}
+
+fn is_separator(b: u8) -> bool {
+    return b == b'/' or b == b'\\'
+}
+
+// Whether a path that isn't relative to the server's folder starts at byte `i` of `line`.
+fn path_starts(line: String, i: usize) -> bool {
+    let c = line.byte_at(i)
+    if not is_separator(c) and c != b'~' and c != b'.' and not is_word(c) { return false }
+    if i > 0 {
+        let before = line.byte_at(i - 1)
+        if is_word(before) or is_separator(before) or before == b'.' or before == b'~' or before == b'-' { return false }
+    }
+    let left = line.len() - i
+    if left < 3 { return false }
+    let (second, third) = (line.byte_at(i + 1), line.byte_at(i + 2))
+    if c == b'/' { return not is_separator(second) and second != b' ' }
+    if c == b'\\' { return second == b'\\' }
+    if c == b'~' { return is_separator(second) }
+    if c == b'.' { return second == b'.' and is_separator(third) }
+    return second == b':' and is_separator(third)
+}
+
+// Where the path that starts at byte `i` of `line` ends, or `i` where it's one name after a slash, as a
+// command is. A folder's name may have spaces, so it goes on to the last word with a separator in it,
+// and past that where it doesn't end as a file does: `/home/anna/My Things` can't be told from a path
+// with words after it.
+fn path_end(line: String, i: usize) -> usize {
+    var stop = i
+    while stop < line.len() {
+        let c = line.byte_at(stop)
+        if c == b'"' or c == b'\'' or c == b'`' or c == b'<' or c == b'>' or c == b'|' or c == b')' or c == b']' or c == b',' or c == b';' or c == b'\t' { break }
+        if c == b':' and stop > i + 1 and (stop + 1 == line.len() or line.byte_at(stop + 1) == b' ') { break }
+        // Another path, or a command.
+        if c == b' ' and stop + 1 < line.len() and path_starts(line, stop + 1) { break }
+        stop += 1
+    }
+    var last = i
+    var separators = 0
+    for k in i..stop {
+        if is_separator(line.byte_at(k)) {
+            last = k
+            separators += 1
+        }
+    }
+    if line.byte_at(i) == b'/' and separators < 2 { return i }
+    // In quotes, all of it is the path.
+    if i > 0 and (line.byte_at(i - 1) == b'"' or line.byte_at(i - 1) == b'\'') { return stop }
+    var end = last
+    while end < stop and line.byte_at(end) != b' ' { end += 1 }
+    let name = line[last + 1..end]
+    let dot = name.find_last(".") ?? 0
+    return if dot > 0 and dot + 1 < name.len() { end } else { stop }
+}

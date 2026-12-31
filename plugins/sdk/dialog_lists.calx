@@ -1,0 +1,209 @@
+/// Data pack dialog lists. Keep references, inline dialogs and tags distinct
+/// until Minecraft resolves them with the rest of the pack.
+module dialog_lists
+
+import calcite.{AbiError, LiveCtx}
+import pack_entries.{bad_entry, check_json, json_component, json_field, json_optional, json_whole, pack_value, resource_key}
+import std.json.{Json}
+
+/// A single destination, by ID or as a complete dialog definition.
+pub enum DialogRef {
+    Named(String)
+    Inline(Json)
+}
+
+/// A tag takes the place of the whole list. Give its ID without the #.
+pub enum Dialogs {
+    Tag(String)
+    Entries(List<DialogRef>)
+}
+
+/// One dialog_list file. Text, body elements, inputs and button actions
+/// keep their pack JSON so an edit can preserve their formatting and data.
+pub struct DialogList {
+    pub title: Json
+    pub dialogs: Dialogs
+    pub external_title: Json? = none
+    pub can_close_with_escape: bool = true
+    pub pause: bool = true
+    pub after_action: String = "close"
+    pub body: Json? = none
+    pub inputs: List<Json> = List<Json>()
+    pub exit_action: Json? = none
+    pub columns: i32 = 2
+    pub button_width: i32 = 150
+}
+
+fn kind(value: Json) -> String ! AbiError {
+    let id = (try json_field(value, "type")).as_str() else fail bad_entry()
+    return try resource_key(id)
+}
+
+fn size(value: Json, name: String, fallback: i32, limit: i32) -> i32 ! AbiError {
+    let field = json_optional(value, name) else return fallback
+    let n = try json_whole(field)
+    if n < 1 or n > i64(limit) { fail bad_entry() }
+    return i32.wrap(n)
+}
+
+fn flag(value: Json, name: String) -> bool ! AbiError {
+    let field = json_optional(value, name) else return true
+    let on = field.as_bool() else fail bad_entry()
+    return on
+}
+
+// A show_dialog action takes one dialog. A tag is legal only in a list's
+// dialogs field. Leave the other action payloads to the game's codecs.
+fn button(value: Json) ! AbiError {
+    _ = try json_component(try json_field(value, "label"))
+    if let tip = json_optional(value, "tooltip") { _ = try json_component(tip) }
+    _ = try size(value, "width", 150, 1024)
+    if let action = json_optional(value, "action") {
+        if (try kind(action)) == "minecraft:show_dialog" {
+            _ = try entry(try json_field(action, "dialog"))
+        }
+    }
+}
+
+fn entry(value: Json) -> DialogRef ! AbiError {
+    if let Json.Str(id) = value { return DialogRef.Named(try resource_key(id)) }
+    let id = try kind(value)
+    _ = try common(value)
+    if id == "minecraft:dialog_list" {
+        _ = try targets(try json_field(value, "dialogs"))
+    } else if id == "minecraft:notice" {
+        if let action = json_optional(value, "action") { try button(action) }
+    } else if id == "minecraft:confirmation" {
+        try button(try json_field(value, "yes"))
+        try button(try json_field(value, "no"))
+    } else if id == "minecraft:multi_action" {
+        let Json.Array(actions) = try json_field(value, "actions") else fail bad_entry()
+        if actions.is_empty() { fail bad_entry() }
+        for action in actions { try button(action) }
+    } else if id != "minecraft:server_links" {
+        fail bad_entry()
+    }
+    if id == "minecraft:dialog_list" or id == "minecraft:server_links" or id == "minecraft:multi_action" {
+        _ = try size(value, "columns", 2, i32.MAX)
+        if id != "minecraft:multi_action" { _ = try size(value, "button_width", 150, 1024) }
+        if let exit = json_optional(value, "exit_action") { try button(exit) }
+    }
+    return DialogRef.Inline(value.copy())
+}
+
+fn targets(value: Json) -> Dialogs ! AbiError {
+    if let Json.Str(id) = value {
+        if id.starts_with("#") { return Dialogs.Tag(try resource_key(id[1..])) }
+    }
+    if let Json.Array(items) = value {
+        var out = List<DialogRef>()
+        for item in items { out.push(try entry(item)) }
+        return Dialogs.Entries(out)
+    }
+    return Dialogs.Entries([try entry(value)])
+}
+
+fn encode(dialogs: Dialogs) -> Json ! AbiError {
+    match dialogs {
+        Dialogs.Tag(id) => return Json.Str("#{try resource_key(id)}"),
+        Dialogs.Entries(items) => {
+            var out = List<Json>()
+            for item in items {
+                match item {
+                    DialogRef.Named(id) => out.push(Json.Str(try resource_key(id))),
+                    DialogRef.Inline(value) => {
+                        let Json.Object(_) = value else fail bad_entry()
+                        out.push(value.copy())
+                    },
+                }
+            }
+            if out.len() == 1 { return out.pop()! }
+            return Json.Array(out)
+        },
+    }
+}
+
+fn common(value: Json) -> (bool, bool, String, List<Json>) ! AbiError {
+    _ = try json_component(try json_field(value, "title"))
+    if let title = json_optional(value, "external_title") { _ = try json_component(title) }
+    let escape = try flag(value, "can_close_with_escape")
+    let pause = try flag(value, "pause")
+    var after = String("close")
+    if let field = json_optional(value, "after_action") {
+        let action = field.as_str() else fail bad_entry()
+        if action != "close" and action != "wait_for_response" and (action != "none" or pause) { fail bad_entry() }
+        after = action
+    }
+    if let body = json_optional(value, "body") {
+        match body {
+            Json.Object(_) => {},
+            Json.Array(parts) => {
+                for part in parts {
+                    let Json.Object(_) = part else fail bad_entry()
+                }
+            },
+            _ => fail bad_entry(),
+        }
+    }
+    var inputs = List<Json>()
+    if let field = json_optional(value, "inputs") {
+        let Json.Array(items) = field else fail bad_entry()
+        for item in items {
+            let Json.Object(_) = item else fail bad_entry()
+        }
+        inputs = items.copy()
+    }
+    return (escape, pause, after, inputs)
+}
+
+impl DialogList {
+    /// Read a pack entry, accepting a tag, a single dialog or a list, including
+    /// an empty one. Entries keep their order and may occur more than once.
+    pub fn read(value: Json) -> DialogList ! AbiError {
+        try check_json(value, 0)
+        if (try kind(value)) != "minecraft:dialog_list" { fail bad_entry() }
+        let (escape, pause, after, inputs) = try common(value)
+        let out = DialogList {
+            title: try json_field(value, "title"),
+            dialogs: try targets(try json_field(value, "dialogs")),
+            external_title: json_optional(value, "external_title"),
+            can_close_with_escape: escape,
+            pause: pause,
+            after_action: after,
+            body: json_optional(value, "body"),
+            inputs: inputs,
+            exit_action: json_optional(value, "exit_action"),
+            columns: try size(value, "columns", 2, i32.MAX),
+            button_width: try size(value, "button_width", 150, 1024),
+        }
+        if let exit = out.exit_action { try button(exit) }
+        return out
+    }
+
+    /// Write the contents of data/<namespace>/dialog/<path>.json. A single
+    /// destination is written on its own. Defaults may be left out.
+    pub fn json(self) -> Json ! AbiError {
+        var out = LinkedMap<String, Json>()
+        out.insert("type", Json.Str("minecraft:dialog_list"))
+        out.insert("title", self.title.copy())
+        out.insert("dialogs", try encode(self.dialogs))
+        if let title = self.external_title { out.insert("external_title", title.copy()) }
+        if not self.can_close_with_escape { out.insert("can_close_with_escape", Json.Bool(false)) }
+        if not self.pause { out.insert("pause", Json.Bool(false)) }
+        if self.after_action != "close" { out.insert("after_action", Json.Str(self.after_action.copy())) }
+        if let body = self.body { out.insert("body", body.copy()) }
+        if not self.inputs.is_empty() { out.insert("inputs", Json.Array(self.inputs.copy())) }
+        if let exit = self.exit_action { out.insert("exit_action", exit.copy()) }
+        if self.columns != 2 { out.insert("columns", Json.Int(i64(self.columns))) }
+        if self.button_width != 150 { out.insert("button_width", Json.Int(i64(self.button_width))) }
+        let value = Json.Object(out)
+        _ = try DialogList.read(value)
+        return value
+    }
+
+    /// Read the selected pack file. The server resolves the references when
+    /// it loads the packs.
+    pub fn live(ctx: LiveCtx, name: String) -> DialogList ! AbiError {
+        return try DialogList.read(try pack_value(ctx, "dialog", name))
+    }
+}

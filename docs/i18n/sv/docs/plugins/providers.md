@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:, ops:, stages:)` sätts på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, som också kan misslyckas med `AbiError`. `op` är åtgärdens id från tabellen nedan och `input` är resten av dess indata. `target` är vad anspråket täcker, som `minecraft:overworld`, och har standardvärdet `*`, allt. `replace: true` ersätter systemet. Utan det är anspråket en omslutning, som körs före systemet och skickar vidare varje åtgärd med `provider_call_next`. `"permissions"` och `"auth"` tar inga omslutningar, och `"worldgen"` tar dem bara för chunkstegen som namnges i `stages:`, som [Världsgenerering](worldgen.md) säger. En omslutning som inte är tillåten misslyckas, så pluginen laddas inte. `ops:` begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-anspråk till vissa åtgärder, som [Strid](#combat) säger.
+`@override("name", target:, replace:, priority:, ops:, stages:)` sätts på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, som också kan misslyckas med `AbiError`. `op` är åtgärdens id från tabellen nedan och `input` är resten av dess indata. `target` är vad anspråket täcker, som `minecraft:overworld`, och har standardvärdet `*`, allt. `replace: true` ersätter systemet. Utan det är anspråket en omslutning, som körs före systemet och skickar vidare varje åtgärd med `provider_call_next`. `"permissions"` och `"auth"` tar inga omslutningar, och `"worldgen"` tar dem bara för chunkstegen som namnges i `stages:`, som [Världsgenerering](worldgen.md) säger. En omslutning som inte är tillåten misslyckas, så pluginen laddas inte. `ops:` begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-anspråk till vissa åtgärder, som [Strid](#combat) säger.
 
 Att göra anspråk på en leverantör kräver behörigheten `providers`. Med `require-trusted-plugins=true` måste operatören lita på pluginen eller bevilja behörigheten:
 
@@ -50,17 +50,19 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras.
+En låsning för en dimension slår `*`-låsningen. En låsning som namnger en plugin som inte har något anspråk loggas och ignoreras. Det finns ett undantag. Om `permissions` anger ett giltigt id och ingen plugin tar hand om behörigheterna använder Calcite samma begränsningar som när leverantören är inaktiverad. Om det händer vid start skriver Calcite en varning i loggen. Starta om servern när du har rättat valet. Om andra anmäler sig avgör fortfarande prioriteten. Calcite kontrollerar valet vid start och när en plugin tar över, behåller eller lämnar ifrån sig ansvaret vid omladdning.
+
+Ett `"worldgen"`-anspråk som redan har ersatt en del av en världs chunkar går före ett med högre prioritet. Om en låsning väljer en annan där startar servern inte förrän världens lista över generatorer har rensats. Se [Världsgenerering](worldgen.md).
 
 ## Anrop {#calls}
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | Anspråket. `@override` gör det åt dig, medan pluginen laddas. | `missing_capability` utan `providers`. `unsupported` för en leverantör som värden inte dirigerar, `"worldgen"` utan featuren `worldgen`, ett `"mob_ai"`-anspråk på `*` eller på en typ utan målväljare eller Brain, ett `"pathfinding"`- eller `"physics"`-anspråk på `*` eller på en typ som inte är en mobb, ett `"combat"`-anspråk på ett annat mål än `*`, `minecraft:player` eller en mobbtyp, ett `"block_rules"`-anspråk på `*`, eller ett `"spawning"`-, `"fluid_rules"`- eller `"trades"`-anspråk på ett mål som dess avsnitt inte namnger. `denied` för `"auth"` utan behörigheten `auth`, eller för `local:identity` från en plugin som operatören inte har ställt in för det. `bad_argument` för en omslutning av `"permissions"`, `"auth"` eller `"worldgen"`, ett `"permissions"`-mål som inte är allt, ett `"auth"`-mål som inte är allt eller `local:identity`, ett `"worldgen"`- eller `"combat"`-mål som inte är `*` eller ett id med namnrymd, eller ett `"mob_ai"`-, `"pathfinding"`-, `"physics"`- eller `"block_rules"`-mål som inte är ett id med namnrymd. `conflict` för ett andra anspråk på samma mål, eller för `"auth"` när en plugin redan har det. `wrong_phase` efter laddningen. |
+| `provider_claim(provider, target, mode, priority)` | Anspråket. `@override` gör det åt dig, medan pluginen laddas. | `missing_capability` utan `providers`. `unsupported` för en leverantör som värden inte dirigerar, `"worldgen"` utan featuren `worldgen`, `"feature"` utan featuren `feature_types`, ett `"feature"`-anspråk på en av vanillas typer, ett `"mob_ai"`-anspråk på `*` eller på en typ utan målväljare eller Brain, ett `"pathfinding"`- eller `"physics"`-anspråk på `*` eller på en typ som inte är en mobb, ett `"combat"`-anspråk på ett annat mål än `*`, `minecraft:player` eller en mobbtyp, ett `"block_rules"`-anspråk på `*`, ett `"loot"`-anspråk på `*` eller på en tabell som servern aldrig frågar om, eller ett `"spawning"`-, `"fluid_rules"`- eller `"trades"`-anspråk på ett mål som dess avsnitt inte namnger. `denied` för `"auth"` utan behörigheten `auth`, eller för `local:identity` från en plugin som operatören inte har ställt in för det. `bad_argument` för en omslutning av `"permissions"`, `"auth"`, `"worldgen"` eller `"feature"`, ett `"feature"`-mål som inte är ett id med namnrymd, ett `"permissions"`-mål som inte är allt, ett `"auth"`-mål som inte är allt eller `local:identity`, ett `"worldgen"`- eller `"combat"`-mål som inte är `*` eller ett id med namnrymd, eller ett `"mob_ai"`-, `"pathfinding"`-, `"physics"`-, `"block_rules"`- eller `"loot"`-mål som inte är ett id med namnrymd. `conflict` för ett andra anspråk på samma mål, eller för `"auth"` när en plugin redan har det. `wrong_phase` efter laddningen. |
 | `worldgen_claim(target, mode, priority, stages)` | Anspråket. Omsluter eller ersätter världsgenereringsstegen i masken `stages`. `stages:` på `@override` gör det åt dig. | Se [Världsgenerering](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | Nästa lagers utdata för den aktuella åtgärden, körd med `input`. `provider` är anspråket som anropet kom för. Se [Omslutningar](#wraps). | `wrong_phase` utanför anspråkets egna anrop, i ett `goal`-anrop för `"mob_ai"`, eller för ett andra anrop i en åtgärd. I åtgärder för `"mob_ai"` och `"block_rules"` körs `provider_call_next` och `provider_call_vanilla` en gång var. I de andra leverantörernas åtgärder körs bara en av de två, en gång. `stale_handle` i ett anrop för något annat anspråk än dess eget, eller för ett nästa lager vars plugin inaktiverats. `unsupported` för ett `"permissions"`-, `"auth"`- eller lagringsanspråk. `bad_layout` för en indata som inte är en hel indata för åtgärden. `"pathfinding"`, `"spawning"`, `"trades"` och `"worldgen"` tar bara åtgärdens egen indata, oförändrad. `denied` efter djupgränsen. `budget_exceeded` eller `service_failed` som [Omslutningar](#wraps) säger, och nästa lagers eget fel. |
+| `provider_call_next(provider, input)` | Nästa lagers utdata för den aktuella åtgärden, körd med `input`. `provider` är anspråket som anropet kom för. Se [Omslutningar](#wraps). | `wrong_phase` utanför anspråkets egna anrop, i ett `goal`-anrop för `"mob_ai"`, eller för ett andra anrop i en åtgärd. I åtgärder för `"mob_ai"` och `"block_rules"` körs `provider_call_next` och `provider_call_vanilla` en gång var. I de andra leverantörernas åtgärder körs bara en av de två, en gång. `stale_handle` i ett anrop för något annat anspråk än dess eget, eller för ett nästa lager vars plugin inaktiverats. `unsupported` för ett `"permissions"`-, `"auth"`- eller lagringsanspråk. `bad_layout` för en indata som inte är en hel indata för åtgärden. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` och `"worldgen"` tar bara åtgärdens egen indata, oförändrad. `denied` efter djupgränsen. `budget_exceeded` eller `service_failed` som [Omslutningar](#wraps) säger, och nästa lagers eget fel. |
 | `provider_call_vanilla(provider, input)` | Vanillas utdata för den aktuella åtgärden, och hoppar över resten av kedjan. | Som `provider_call_next`, utan felen från ett nästa lager. |
-| `provider_claim_ops(provider, ops)` | Ingenting. Begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-anspråk till åtgärderna som `ops` namnger, `1 << op` för var och en, som [Strid](#combat) säger. `ops:` på `@override` gör anropet åt dig, utom för `"worldgen"`, där du gör det själv. | `unsupported` för en annan leverantörs anspråk. `bad_handle` för ett handtag som inte är ett anspråk. `bad_argument` för 0 eller en bit för en åtgärd som leverantören inte har. `stale_handle` för en annan plugins anspråk. `wrong_phase` efter laddningen. |
+| `provider_claim_ops(provider, ops)` | Ingenting. Begränsar ett `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-anspråk till åtgärderna som `ops` namnger, `1 << op` för var och en, som [Strid](#combat) säger. `ops:` på `@override` gör anropet åt dig, utom för `"worldgen"`, där du gör det själv. | `unsupported` för en annan leverantörs anspråk. `bad_handle` för ett handtag som inte är ett anspråk. `bad_argument` för 0 eller en bit för en åtgärd som leverantören inte har. `stale_handle` för en annan plugins anspråk. `wrong_phase` efter laddningen. |
 | `permission_invalidate()` | Ingenting. Varje cachat behörighetssvar går ut och inloggade spelare får nya kommandoträd. Anropa det efter att en spelares rang ändrats. | `denied` om inte den här pluginen är behörighetsleverantören som används, eller när det anropas under en behörighetskontroll. |
 | `goal_remove(target, selector, goal, priority)` | Ingenting. Tar bort ett mål ur en mobbtyps mål, som [Mobbmål](#mob-goals) säger. | `missing_capability` utan `providers`. `not_found` för ett namn som inget vanilla-mål har. `unsupported` för en typ som inte är en måldriven mobb, som en bybo. `bad_argument` för en väljare som inte är 0 eller 1, `*` eller ett mål som inte är ett id med namnrymd, eller en prioritet under -1. `conflict` för ett mål som en tidigare ändring täcker. `wrong_phase` efter laddningen. |
 | `goal_move(target, selector, goal, priority, to)` | Ingenting. Ger målet prioriteten `to`. | Som `goal_remove`, och `bad_argument` för en `to` under 0. |
@@ -90,7 +92,7 @@ Bara en autentiserad lokal brygga utan Java-chattsession kan skicka icke-tom lit
 
 En `"permissions"`-leverantör besvarar varje `permission_check`, från pluginer och från vanillas kommandon. Åtgärd 0, `check`, får spelarens handtag som en little-endian `u64` och sedan noden i UTF-8. Den returnerar en byte: 1 beviljad, 0 nekad, 2 ingen åsikt, så att nodens standardvärde gäller.
 
-Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet.
+Under en kontroll får leverantören bara läsa spelaren som kontrolleras: `player_location` och `player_game_mode` svarar för den spelaren, och andra spelares handtag är `stale_handle`. Ett kontrollresultat cachas i regionen resten av ticken. Om leverantören har använt 90 % av sin tickbudget, eller om kontrollen misslyckas, nekas noden i stället för att följa standardvärdet. Om leverantören inaktiveras eller ett giltigt id har angetts utan att någon har anmält sig behåller bara operatörer på nivå 4 de tillgängliga noderna tills servern startas om eller en annan plugin tar över. Med `plugin-permission-fallback=true` i `calcite.properties` gäller varje nods standardvärde. Ingen får en nod med standardvärdet `nobody`.
 
 ## Mobb-AI {#mob-ai}
 
@@ -146,6 +148,8 @@ Ordrarna, alla på mobben själv:
 | `entity_add_effect` eller `entity_remove_effect` | Ger den en effekt som `/effect give` gör, eller tar bort en. Varje effekt är sin egen sort. | När anropet returnerar. |
 
 Order som gäller när anropet returnerar går i ordningen för sina sista anrop, och när en dödar mobben gäller inga av dess andra order. Ett mål eller en anfallare är en mobb eller spelare i regionen: en i en annan region är `out_of_region`, en som är borta är `stale_handle`, och mobben själv som mål är `bad_argument`. Ingen spelare krediteras en plugins skada eller ett slag som den beordrar: en anfallare som är en spelare, eller ett tämjt djur eller en häst med en ägare, är `bad_argument`, och en tämjd varg vars typ en plugin ersätter ger sin ägare ingenting för det den tilldelar. Under bara omslutningar ger bara slagen som dess order tilldelar dess ägare ingenting. En mobb som en spelare skadat de senaste 100 tickarna räknas ändå som den spelarens dödande, som med `/damage` i vanilla.
+
+Händelser, uppgifter och kommandon kan också ge `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` och `mob_attack` till en mobb även om ett plugin ersätter dess AI. Om båda ger en order av samma typ gäller leverantörens order. Se [Order till mobbar](entities.md#mob-orders).
 
 När ingen plugin längre ersätter en typ, eller en annan plugin tar över den, släpper dess mobbar målet som pluginen gav dem när nästa tick börjar; till dess behåller en plugin som inaktiverats under ticken sitt anspråk, utan order. En ändring av bara en typs omslutningar släpper ingenting, eftersom dess mål fortfarande körs. Effekter som en plugin gav finns kvar, som `/effect give` lämnar dem.
 
@@ -422,23 +426,26 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De äldre lagringsåtgärderna för hela chunkar, som det inte går att göra anspråk på. En plugin erbjuder en världs lagring med `storage_claim` i stället. Dess lagerfiler stöder `storage_file_read_at`, `storage_file_write_at` och `storage_file_size`. `storage_current_handle` returnerar lagringshandtaget i alla lagringsanrop. Se [chunklagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | En mobbtyps AI, i en skrivskyddad fas och en ändrande fas, och målen som pluginer lägger till. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Vägsökningar och nodkostnader för mobbar. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturliga och särskilda spawners. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturliga och särskilda spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Skada, rustning, förtrollningar, knuff, svep, sköldar och skadenedkylningen. Se [Strid](#combat). |
 | `"physics"` | `providers` | 0 `move` | Förflyttning före kollision för serverstyrda mobbar med anspråk. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Blockbeteende, för egna och vanilla-block. Se [Blockregler](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Schemalagd spridning av vatten och lava. Se [Vätskeregler](#fluid-rules). |
-| `"loot"` | `providers` | 0 `roll` | Slag i loot-tabeller. |
+| `"loot"` | `providers` | 0 `roll` | Slag i loot-tabeller. Se [Loot](#loot). |
 | `"recipes"` | `providers` | 0 `match` | Receptmatchning och resultat. |
 | `"trades"` | `providers` | 0 `offers` | Erbjudanden från bybor och vandrande handlare. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Direkta offline-inloggningar och betrodda lokala identiteter](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Behörighetskontroller. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Vad varje spelare får skickat, för block och förklädnader per spelare. |
+| `"feature"` | `feature_types` | 0 `place` | En featuretyp från pluginen, för datapakets features. Se [Featuretyper](worldgen.md#feature-types). |
 
 [Leverantörsreferensen](api/providers.md) ger varje åtgärds indata- och utdatabytes.
 
-Routas i dag: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Att göra anspråk på någon annan leverantör misslyckas med `unsupported`, så en plugin med en `@override` för den laddas inte. Varje åtgärd för de här leverantörerna anropas. Ett `"worldgen"`-anspråk som görs utan `stages:` täcker bara steget `terrain`.
+Routas i dag: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Att göra anspråk på någon annan leverantör misslyckas med `unsupported`, så en plugin med en `@override` för den laddas inte. Varje åtgärd för de här leverantörerna anropas. Ett `"worldgen"`-anspråk som görs utan `stages:` täcker bara steget `terrain`.
 
-Gör anspråk på `spawning` på en mobbkategori med namnrymd som `minecraft:monster` för `natural`, eller på `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` för `special`. Båda åtgärderna returnerar en binär NBT-lista (tom för att undertrycka) eller byte `0` för vanilla. Använd `provider_claim_ops` för att aktivera `caps` på en kategori och åsidosätta dess globala, regionala eller lokala gräns. Gör anspråk på `minecraft:spawner` eller `minecraft:trial_spawner` för att delegera, hoppa över eller ersätta SpawnData för en förfallen cykel eller ett förfallet försök. Gruvvagnar och spawning under chunkgenerering dirigeras inte.
+Gör anspråk på `spawning` på en mobbkategori med namnrymd som `minecraft:monster` för `natural`, eller på `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` för `special`. Båda åtgärderna returnerar en binär NBT-lista (tom för att undertrycka) eller byte `0` för vanilla. Använd `provider_claim_ops` för att aktivera `caps` på en kategori och åsidosätta dess globala, regionala eller lokala gräns. Gör anspråk på `minecraft:spawner` eller `minecraft:trial_spawner` för att delegera, hoppa över eller ersätta SpawnData för en förfallen cykel eller ett förfallet försök. Spawning under chunkgenerering dirigeras inte.
+
+Gör ett separat anspråk på `minecraft:spawner_minecart` för `spawner_minecart` (åtgärd 6, API 1.126). Servern frågar en gång före de försök som `SpawnCount` anger för varje aktuell cykel. Använd `cart` för att skilja vagnarna åt under anropet även om de står i samma block. Handtaget ger ingen åtkomst till entiteten. Spara det inte. `world` anger dimensionen och `pos` blocket där vagnen står. Returnera byte `0` för att använda `spawn_data`, byte `1` för att hoppa över alla försök utan att starta om väntetiden eller ett nytt SpawnData-compound som bara gäller denna cykel. Vid ogiltiga svar, okända entitetstyper eller spelartypen används ursprungliga data.
 
 Gör anspråk på `minecraft:raid` för `raid_wave`. Servern anropar den en gång efter att vågens block valts, innan sammansättningen slumpas. Delegering returnerar vanilla-markören, inte de slumpade mobbarna. Att hoppa över flyttar fram en våg och behåller den vanliga nedräkningen. Servern validerar hela ersättningen mot vanillas maxvärden för varje typ, svårighetsgrad, våg och bonusstatus, inklusive de vanliga ryttarna som den lägger till och sätter upp. Positioner stannar inom det valda blocket på vanilla-höjd. Värden behåller rädens tillstånd, bossmätaren, omenet, kaptenerna, spårningen av plundrare och räkningen av vågor.
 
@@ -446,10 +453,118 @@ För en ersättning av en patrull leder den första godtagna pillagern patrullen
 
 `"physics"` kör `move` före kollision under en serverstyrd mobbs egen förflyttning när det finns anspråk på den. Gör anspråk på en konkret vanilla-mobbtyp; omslutningar körs efter prioritet, sedan laddningsordning, följt av den vinnande ersättningen. Det skrivskyddade anropet får subjektets aktuella ögonblicksbild och den önskade förflyttningen. Returnera en ändlig vektor upp till 10 block på varje axel eller skicka vidare den ursprungliga rörelsen oförändrad. Ogiltiga svar använder vanilla. Kollision, fallskada, blockeffekter och rörelsen för spelare, fordon och projektiler förblir vanillas.
 
+## Loot {#loot}
+
+Leverantör 8, åtgärd 0 (`roll`), körs efter att servern har slagit i en loot-tabell som en plugin gör anspråk på. Gör anspråk på en tabell med dess hela id, till exempel `minecraft:gameplay/piglin_bartering` eller `minecraft:entities/blaze`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen.
+
+Servern slår innan den frågar, så ett anspråk ändrar aldrig vad vanilla drar. Delegera en gång med den ursprungliga indatan. `provider_call_next` går till nästa lager eller till vanilla, och `provider_call_vanilla` returnerar stackarna som redan har dragits.
+
+Efter `import calcite.loot_roll.{LootRoll}` använder du `try LootRoll.read(op, input)` i en `@override`-hanterare eller `try LootRoll.from_input(input)` för hela bufferten från `invocation_input`. Både det sparade verktyget `tool` och varje entitetsroll är valfria i ögonblicksbilden. Exempelvis kan `attacking_player` saknas, och även profilen `player` är valfri. Okända fält ignoreras. Fel åtgärd, felaktiga fält eller extra byte på slutet ger `bad_layout`. Skicka vidare de ursprungliga bytevärdena utan ändringar.
+
+Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-compound. Fält som slaget inte har utelämnas.
+
+| Fält | Typ | Vad det är |
+| --- | --- | --- |
+| `table` | sträng | Tabellens id. |
+| `seed` | long | Slagets eget frö, eller 0 om det drar från tabellens slumpsekvens eller världens slump. |
+| `world` | long | Världens handtag. |
+| `luck` | float | Turen som slaget använde. |
+| `origin` | lista med tre doubles | Var slaget sker. |
+| `tool` | compound | Verktyget, som en sparad föremålsstack. |
+| `state` | int | Blocktillståndets id, som `block_get` ger det. |
+| `damage_type` | sträng | Vad som dödade entiteten, till exempel `minecraft:player_attack`. |
+| `this`, `attacker`, `direct_attacker`, `attacking_player`, `interacting_entity`, `target_entity` | compound | Entiteterna, med de namn vanilla ger dem. |
+
+Varje entitet har strängen `type` och, när de är kända, `pos` (tre doubles) och `entity`, dess handtag som en long. En spelare har också `player`, sitt handtag som en long, och strängarna `uuid` och `name`. När en mobb dör är `this` mobben och `attacking_player` spelaren som får äran för dödandet.
+
+Returnera en namnlös NBT-lista med sparade föremålsstackar (`id`, `count`, `components`). En tom lista släpper ingenting. Servern använder vanillas stackar om anropet misslyckas, om en stack inte går att läsa eller är större än föremålet tillåter, eller om listan har över 1024 stackar. Anrop kan inte ändra världen, och indatan är allt de får läsa om slaget. Använd handtagen för att känna igen entiteter och spelare från händelser, eller spara dem till ett senare anrop. `random_u64` drar från pluginens egen ström.
+
+Servern frågar när mobbar, spelare och rustningsställ dör, och vid byteshandel med pigliner, fiske, klippning, borstning, bärplockning, pumpasnidning, jordbearbetning med hacka, gåvor och föremål som mobbar lämnar efter sig, mobbars utrustning, trial spawners, valv, belöningar för framsteg och `/loot` med en namngiven tabell.
+
+Den frågar inte om dessa slag:
+
+- Det som block släpper, även med `/loot mine`. Ändra det med `drops` i händelsen `block_break`.
+- Kistor, andra behållare och fordon med kista.
+- Det som en utmatare får när den använder ett föremål på ett block, till exempel när den klipper en bikupa.
+- En tabell inuti en annan tabell. Gör anspråk på den yttre.
+- En tabell som skrivs direkt på plats, och föremålet som ett valv visar upp.
+- Det som en [liveinstans](live-instance.md) slår fram eller dödar i sina egna anrop.
+
+Använd [`loot_table_add`](registries.md#loot-tables) för att lägga till pooler i en tabell, även i dessa.
+
+Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` misslyckas med `unsupported`, utom valvbelöningarna `minecraft:chests/trial_chambers/reward` och `minecraft:chests/trial_chambers/reward_ominous`. Servern kan inte veta var ett datapaket slår i sina egna tabeller, så ett anspråk på en av dem laddas även om servern aldrig frågar om den.
+
 ## Handel {#trades}
 
 Leverantör 10, åtgärd 0 (`offers`), körs bara när servern drar nya erbjudanden. Gör anspråk på `minecraft:villager` eller `minecraft:wandering_trader`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen. Delegera en gång med den ursprungliga indatan: `provider_call_next` går till nästa lager eller till vanilla; `provider_call_vanilla` returnerar samma vanilla-omgång utan att dra igen.
 
 Åtgärdens id som en little-endian `u32` föregår ett NBT-compound som är namnlöst på tråden med strängarna `trader` och `profession` och en int `level`. Vandrande handlare använder `minecraft:none` och nivå 1. Returnera en namnlös NBT-lista med sparade erbjudande-compounds (`buy`, `sell`, valfri `buyB`, och sparade fält för pris, lager och XP). En tom lista undertrycker omgången; en krasch eller ogiltig lista faller tillbaka på vanilla. Servern äger fortfarande påfyllning, priser, betalningar och XP.
+
+I en `@override` skickar du `op` och `input` till `TradeDraw.read`. Vid ett direkt anrop använder du `TradeDraw.from_input` med operations-id:t kvar i indata. Den här funktionen tar emot svaret från `call_next` och lägger till en bok sist bland erbjudandena från en bibliotekarie på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` ger oberoende kopior i den ordning erbjudandena drogs. Antalet för varje `TradeItem` är 1 till 99. De komponenter som anges för betalningen måste stämma exakt. Endast i resultatet kan du ta bort en komponent med en tom sammansatt tagg under en nyckel som börjar med `!`. `write_offers` kontrollerar de sparade talen och begränsar både kodad storlek och beräknad minnesåtgång till 1 MiB vardera. Servern kontrollerar föremålens och komponenternas namn och beräknar priset för kunden.
+
+Här betalar kunden fyra smaragder för en kompass med eget namn och förtrollningsglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalningen måste matcha varje komponent som du har angett uttryckligen, även om värdet är detsamma som föremålets standardvärde. Använd `reset` för att utelämna komponenten ur priset. Använd `item.edit(ctx)` för att få tillbaka betalningen eller resultatet som en `ItemEdit`. Det misslyckas för en kostnad med ett antal över stapelgränsen. En kostnad kan inte ta bort komponenter. Efter `remove_data` anropar du också `reset("custom_data")`. Konverteringarna avvisar `calcite:inactive_enchantments` på rotnivå och extra fält i sparade data.
+
+`TradeCosts.new()` börjar med en tom lista. `offer.costs()` hämtar kostnaderna från ett erbjudande. `add` lägger till en kostnad sist och `replace` ersätter listan. `items()` ger en kopia i samma ordning. `remove(0)` tar bort den första kostnaden och returnerar den. `costs.offer(sell)` och `offer.with_costs(costs)` kräver en eller två kostnader.
+
+`offer.adjust_item(ctx, item)` kopierar en giltig stapel och ändrar bara antalet utifrån erbjudandets sparade villkor och stapelns egen gräns. Lager och kunduppgifter förblir oförändrade. Anropet använder `trade_price` från API 1.140.
+
+Använd `offer.adjusted_buy(ctx)` för den första kostnaden med den sparade justeringen eller `offer.villager_buy(ctx, 10, some(0))` för en kund med anseende 10 och Byns hjälte I. Utelämna det sista argumentet om kunden saknar effekten. Båda ger en kopia som tar hänsyn till efterfrågan och stapelgränsen. De ändrar inte den andra kostnaden, kontrollerar inte lagret och öppnar ingen meny. Båda anropar `trade_price` med ett erbjudande.
+
+Sätt `offer.keep_special_price = true` för att behålla `special_price` vid kundbyte och påfyllning. Anseende och Byns hjälte ger då varken rabatt eller tillägg. Efterfrågan kan fortfarande ändra priset. Sätt multiplikatorn till noll för att bortse från den också.
+
+Innan du förlitar dig på `keep_special_price` eller `trade_price` måste du kontrollera att `ctx.abi_version()` returnerar minst `0x1008c` (API `1.140`). Äldre servrar godtar en `api_version` med samma huvudversion. De slänger flaggan redan när de drar erbjudandet, så nästa kund kan ändra specialpriset utan förvarning. Vanilla ignorerar också flaggan.
+
+För att beräkna ett pris i en region skickar du `i64`-värdet från `weighted()` direkt till `villager_buy`. Exemplet utgår från att kunden saknar effekten Byns hjälte. Om skvaller eller en post för kunden saknas blir anseendet noll. Läsfel skickas vidare.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referens: [provider](api/provider.md), [providers](api/providers.md).

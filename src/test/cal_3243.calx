@@ -1,0 +1,114 @@
+/// Checks a chunk from before 1.18 that's put away part-way, between its terrain and its decoration, as
+/// the generator starts again or the server stops (CAL-3243), on the overworld's own generator, read from
+/// the server jar at oracle/jars/, so it's run from the repository's root: what's saved of it says it's
+/// made again below zero, as vanilla's `ProtoChunk` keeps its `RetroGen`, so once it's read back it's
+/// decorated below zero only, gets none of the mobs of a new chunk, and keeps what its upgrade from
+/// before 1.13 left to do. Read back by the same server it ends as one that was never put away does. A
+/// second time it's put away decorated, and it still says so.
+module test.cal_3243
+
+import storage.chunk.{ChunkData}
+import test.support.old_chunk.{Till, named, old_chunk, work, written_and_read}
+import test.support.refs_saved.{OverworldEnv, blocks_hash, load_overworld}
+import worldgen.generator.{Worker, parked_data}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Scheduler, scheduler_for}
+fn check(got: bool, what: String) {
+    if not got { panic(what) }
+}
+
+// How the origin's chunk came out.
+struct Ended {
+    blocks: u64
+    // The ores in its middle, where no chunk beside it places any.
+    ores: i32
+    upgrading: bool
+    upgrade: bool
+    // Whether it was decorated below zero only.
+    below_zero: bool
+}
+
+// Puts away what `s` has part-way, the origin's chunk among it, over what `disk` has; the chunks of it
+// that aren't decorated.
+fn put_away(s: mut Scheduler, w: Worker, env: OverworldEnv, disk: mut Map<i64, ChunkData>, decorated: bool) -> Map<i64, bool> {
+    var own_terrain = Map<i64, bool>()
+    var there = false
+    _ = s.parked_starts()
+    for p in s.parked() {
+        let key = chunk_key(p.x, p.z)
+        if not p.decorated { own_terrain.insert(key, true) }
+        let data = written_and_read(env.format, parked_data(env.format, w.table(), p))
+        if p.x == 0 and p.z == 0 {
+            there = true
+            check(p.decorated == decorated, "the old chunk was put away decorated: {p.decorated}, not {decorated}")
+            let r = data.retrogen.copy() ?? panic("what's saved of the old chunk, decorated {decorated}, doesn't say it's made again below zero")
+            check(r.has_below_zero_retrogen and r.past_features and r.past_spawn and r.statuses_to_rerun.len() == 3, "the old chunk's retrogen isn't as it was, decorated {decorated}")
+        } else {
+            check(data.retrogen == none, "the new chunk at {p.x}, {p.z} says it's made again below zero")
+        }
+        disk.insert(key, data)
+    }
+    check(there, "the old chunk wasn't put away, decorated {decorated}")
+    return own_terrain
+}
+
+fn ended(s: mut Scheduler, env: OverworldEnv, below: bool) -> Ended {
+    let f = env.setup.block_facts()!
+    let coal = named(f, "minecraft:coal_ore")
+    let copper = named(f, "minecraft:copper_ore")
+    let iron = named(f, "minecraft:iron_ore")
+    while let (x, z, chunk, rest) = s.take_finished() {
+        if x != 0 or z != 0 { continue }
+        var ores = 0
+        for y in 0..66 {
+            for bz in 6..10 {
+                for bx in 6..10 {
+                    let b = chunk.block(bx, y, bz)
+                    if b == coal or b == copper or b == iron { ores += 1 }
+                }
+            }
+        }
+        return Ended { blocks: blocks_hash(chunk), ores: ores, upgrading: rest.upgrading, upgrade: rest.upgrade != none, below_zero: below }
+    }
+    panic("the old chunk wasn't handed over")
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    let old = old_chunk(env, w, [env.format.plains], "minecraft:spawn")
+    let nothing = Map<i64, ChunkData>()
+
+    var whole = scheduler_for(env.zip.copy(), env.setup.copy())!
+    whole.want(0, 0)
+    let whole_below = work(mut whole, mut w, env, old, nothing, Till.Finished)
+    let kept = ended(mut whole, env, whole_below)
+    check(kept.below_zero and kept.upgrading and kept.upgrade, "a chunk never put away: below zero {kept.below_zero}, upgrading {kept.upgrading}, upgrade {kept.upgrade}")
+
+    for restart in [false, true] {
+        let how = if restart { "read by servers started again" } else { "read back by the same server" }
+        var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+        s.want(0, 0)
+        _ = work(mut s, mut w, env, old, nothing, Till.Terrain)
+        var disk = Map<i64, ChunkData>()
+        let own_terrain = put_away(mut s, w, env, mut disk, false)
+        var next = if restart { scheduler_for(env.zip.copy(), env.setup.copy())! } else { s.renewed() }
+        if not restart { next.own_terrain = own_terrain }
+        next.want(0, 0)
+        let below = work(mut next, mut w, env, old, disk, if restart { Till.Decorated } else { Till.Finished })
+        if restart {
+            // Put away again, now with what its save said of it, and read by a third server.
+            _ = put_away(mut next, w, env, mut disk, true)
+            next = scheduler_for(env.zip.copy(), env.setup.copy())!
+            next.want(0, 0)
+            _ = work(mut next, mut w, env, old, disk, Till.Finished)
+        }
+        let got = ended(mut next, env, below)
+        check(got.below_zero, "the old chunk {how} was decorated from zero up")
+        check(got.upgrading, "the old chunk {how} gets a new chunk's mobs")
+        check(got.upgrade, "the old chunk {how} lost what its upgrade left to do")
+        check(got.ores == kept.ores, "the old chunk {how} has {got.ores} ores in its middle, not {kept.ores}")
+        if not restart { check(got.blocks == kept.blocks, "the old chunk {how} has other blocks than one never put away") }
+    }
+    println("ok")
+}

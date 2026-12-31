@@ -1,0 +1,376 @@
+module test.cal_3075
+
+// CAL-3075: the clock decides whether a `locate` search is answered as its command runs or on a later
+// tick, and on which tick the chunks vanilla's search reads are read. A recording keeps each where it
+// came, so its replay goes the same way:
+//
+// - `in time`: answered as the command runs, the chunks read some ticks later, beside the same search
+//   for an `execute store`, which waits for all of it.
+// - `late`: three answered some ticks later, one of them searched for on in two more dimensions.
+// - `out of order`: the later of two is answered first, and the later answered has its chunks read
+//   first.
+// - `gone`: a player who leaves and a mob that dies before their searches are answered.
+// - `stopped`: the server stops with one unanswered.
+// - `saved`: in a world with saved chunks, whose saved starts a search looks at once and not again, and
+//   one unanswered beside one for an `execute store` that looks at more of them in the same tick.
+// - `old`: a recording made before any of it was kept, with a search that has nothing left to read,
+//   replays as it did.
+//
+// The tests choose the side of the wait and the tick, `hold_locates_for_test`.
+
+import nbt.tag.{Tag}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import server.link.{Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage}
+import server.log.{Entry}
+import server.network.{Network}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.regions.{StartsScan}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.input_log.{count_of, sizes_of, without}
+import world.pos.{BlockPos}
+import worldgen.locate.{Nearest}
+
+const STARTS: u8 = 28
+const LOCATED: u8 = 80
+const FORTRESS: str = "execute in minecraft:the_nether run locate structure minecraft:fortress"
+const CITY: str = "execute in minecraft:the_end run locate structure minecraft:end_city"
+const FOREST: str = "execute in minecraft:the_nether run locate biome minecraft:warped_forest"
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+// A server that records, on a new world where `fresh`.
+fn recording(v: Vanilla, name: str, fresh: bool = true) -> Rig {
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), "{WORLDS}/cal3075-{name}", fresh)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the console has heard since this was last asked.
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for e in rig.server.take_logs() { out.push(e.message.copy()) }
+    return out
+}
+
+// Types `lines` into the console, which the next tick runs. What it heard by the tick's end.
+fn typed(rig: mut Rig, lines: List<str>) -> List<String> {
+    for line in lines { rig.server.command(line) }
+    rig.tick()
+    return heard(mut rig)
+}
+
+fn waiting(rig: Rig, answers: usize, reads: usize, what: str) {
+    let (a, r) = rig.server.locates_waiting_for_test()
+    check(a == answers and r == reads, "{what}: {a} searches unanswered and {r} with chunks to read, not {answers} and {reads}")
+}
+
+// Ticks till every search is answered and its chunks are read, then three times more. What the
+// console heard.
+fn finished(rig: mut Rig) -> List<String> {
+    rig.server.hold_locates_for_test(false)
+    let start = unsafe { Instant.now() }
+    var out = List<String>()
+    while rig.server.locates_waiting_for_test() != (0, 0) {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "the searches didn't end: {rig.server.locates_waiting_for_test()}")
+        rig.tick()
+        out.extend(heard(mut rig))
+    }
+    rig.tick_n(3)
+    out.extend(heard(mut rig))
+    return out
+}
+
+fn ended(rig: mut Rig) -> List<u8> {
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    return log
+}
+
+// Replays `log`, which ends with `unanswered` searches waiting.
+fn replayed(v: Vanilla, log: own List<u8>, what: str, unanswered: usize = 0) {
+    var server: Network = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal3075-replay", true, false)
+    let report = server.replay_all()
+    check(report.same() and report.compared > 0, "{what}: the recording doesn't replay the same: {report.to_string()}")
+    let left = server.locates_waiting_for_test()
+    check(left == (unanswered, 0), "{what}: the replay ends with {left} searches waiting")
+    println("ok {what}")
+}
+
+// The recording without what was kept of its searches goes another way, as one did before.
+fn needed(v: Vanilla, log: List<u8>, what: str) {
+    var server: Network = open_server_on(v, Link.replay(without(log, LOCATED))!, "{WORLDS}/cal3075-replay", true, false)
+    let report = server.replay_all()
+    check(not report.same(), "{what}: replays the same without its searches: {report.to_string()}")
+}
+
+fn told(lines: List<String>, of: str) -> usize {
+    return lines.count(|l| l.contains("The nearest {of}"))
+}
+
+fn in_time(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "in-time")
+    _ = rig.join(String("Alice"))
+    _ = typed(mut rig, ["scoreboard objectives add far dummy"])
+    rig.server.hold_locates_for_test(false)
+    let said = typed(mut rig, [FORTRESS])
+    check(told(said, "minecraft:fortress") == 1, "not answered as its command ran: {said}")
+    waiting(rig, 0, 1, "in time")
+    rig.server.hold_locates_for_test(true)
+    rig.tick_n(3)
+    waiting(rig, 0, 1, "in time, some ticks on")
+    // Its chunks aren't read yet, so this one, which waits for them, reads them.
+    var rest = typed(mut rig, ["execute store result score #fortress far in minecraft:the_nether run locate structure minecraft:fortress"])
+    waiting(rig, 0, 1, "stored")
+    rest.extend(finished(mut rig))
+    check(told(rest, "minecraft:fortress") == 1, "the stored one said: {rest}")
+    let log = ended(mut rig)
+    let kept = count_of(log, LOCATED)
+    check(kept == 2, "{kept} records for one answer and its reads")
+    return log
+}
+
+fn late(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "late")
+    _ = rig.join(String("Alice"))
+    _ = heard(mut rig)
+    rig.server.hold_locates_for_test(true)
+    var before = typed(mut rig, [FORTRESS, FOREST, "locate structure minecraft:end_city"])
+    waiting(rig, 3, 0, "late")
+    rig.tick_n(3)
+    waiting(rig, 3, 0, "late, some ticks on")
+    before.extend(heard(mut rig))
+    check(told(before, "") == 0, "answered while they were held: {before}")
+    let said = finished(mut rig)
+    for of in ["minecraft:fortress", "minecraft:warped_forest", "minecraft:end_city"] {
+        check(told(said, of) == 1, "{of}: {said}")
+    }
+    return ended(mut rig)
+}
+
+// Lets in only the search at `answer` and the reads at `reads`, till so many of each are left.
+fn let_in(rig: mut Rig, answer: usize?, reads: usize?, left: (usize, usize)) {
+    rig.server.let_locates_in_for_test(answer, reads)
+    let start = unsafe { Instant.now() }
+    while rig.server.locates_waiting_for_test() != left {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{answer} {reads}: {rig.server.locates_waiting_for_test()} are left, not {left}")
+        rig.tick()
+    }
+}
+
+fn out_of_order(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "order")
+    _ = rig.join(String("Alice"))
+    _ = heard(mut rig)
+    rig.server.hold_locates_for_test(true)
+    _ = typed(mut rig, [FORTRESS, CITY])
+    waiting(rig, 2, 0, "out of order")
+    let_in(mut rig, some(1), none, (1, 1))
+    let second = heard(mut rig)
+    check(told(second, "minecraft:end_city") == 1 and told(second, "") == 1, "answered first: {second}")
+    let_in(mut rig, some(0), none, (0, 2))
+    let_in(mut rig, none, some(1), (0, 1))
+    _ = finished(mut rig)
+    return ended(mut rig)
+}
+
+fn stopped_early(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "stopped")
+    _ = rig.join(String("Alice"))
+    rig.server.hold_locates_for_test(true)
+    _ = typed(mut rig, [FORTRESS])
+    rig.tick_n(3)
+    waiting(rig, 1, 0, "stopped")
+    return ended(mut rig)
+}
+
+fn saved(v: Vanilla) -> List<u8> {
+    let stored = "execute store result score #city far in minecraft:the_end run locate structure minecraft:end_city"
+    // The fortress's chunk is made whole and saved with its starts, and the city's with its starts
+    // alone, which a search looks at but doesn't take.
+    var first = recording(v, "saved")
+    _ = first.join(String("Alice"))
+    first.server.hold_locates_for_test(false)
+    let said = typed(mut first, [FORTRESS])
+    check(said.any(|l| l.contains("minecraft:fortress is at [112, ~, -80]")), "the fortress is elsewhere: {said}")
+    _ = typed(mut first, ["scoreboard objectives add far dummy", stored, "execute in minecraft:the_nether run forceload add 112 -80"])
+    let start = unsafe { Instant.now() }
+    while first.server.block_state_for_test(1, 112, 0, -80) == 0 {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, String("the fortress's chunk wasn't made"))
+        first.tick()
+    }
+    _ = typed(mut first, ["execute in minecraft:the_nether run forceload remove 112 -80"])
+    _ = finished(mut first)
+    _ = ended(mut first)
+
+    var rig = recording(v, "saved", false)
+    _ = rig.join(String("Alice"))
+    _ = typed(mut rig, ["scoreboard objectives add far dummy"])
+    for _ in 0..2 {
+        rig.server.hold_locates_for_test(false)
+        _ = typed(mut rig, [FORTRESS])
+        _ = finished(mut rig)
+    }
+    rig.server.hold_locates_for_test(true)
+    _ = typed(mut rig, [CITY, stored])
+    waiting(rig, 1, 0, "saved")
+    _ = finished(mut rig)
+    let log = ended(mut rig)
+    // Each search has an answer and its reads, and the city's that it wasn't there yet. The first
+    // answer has the fortress's saved start, which the second search knew.
+    let sizes = sizes_of(log, LOCATED)
+    check(sizes.len() == 7 and sizes[0] > sizes[2] + 100, "the second search looked at saved starts again: {sizes}")
+    // The stored search's look is kept as it was before.
+    let looks = count_of(log, STARTS)
+    check(looks > 0, "the stored search's look isn't kept")
+    return log
+}
+
+fn gone(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "gone")
+    let alice = rig.join(String("Alice"))
+    let bob = rig.join(String("Bob"))
+    _ = typed(mut rig, ["op Alice", #"summon minecraft:pig 4.5 -60 4.5 {Tags:["asks"],NoAI:1b}"#])
+    rig.server.hold_locates_for_test(true)
+    rig.send(alice, packet(ServerboundChatCommand { command: String(FORTRESS) }, State.Play))
+    _ = typed(mut rig, ["execute as @e[tag=asks] in minecraft:the_nether run locate structure minecraft:bastion_remnant"])
+    // Her packet may take a tick more.
+    for _ in 0..200 {
+        if rig.server.locates_waiting_for_test() == (2, 0) { break }
+        rig.tick()
+    }
+    waiting(rig, 2, 0, "gone")
+    let conn = rig.clients[alice].conn
+    rig.net.close(conn)
+    var between = typed(mut rig, ["kill @e[tag=asks]"])
+    rig.tick_n(3)
+    between.extend(heard(mut rig))
+    check(between.any(|l| l.contains("Alice left the game")), "Alice is still there: {between}")
+    waiting(rig, 2, 0, "gone, with neither there")
+    let said = finished(mut rig)
+    check(told(said, "minecraft:bastion_remnant") == 1, "the dead pig's search: {said}")
+    check(not rig.clients[bob].closed, "Bob left")
+    return ended(mut rig)
+}
+
+// The stored search reads every chunk vanilla's does, so the next has none left to read, and what it
+// was as it ran is all there was to replay.
+fn old(v: Vanilla) -> List<u8> {
+    var rig = recording(v, "old")
+    _ = rig.join(String("Alice"))
+    _ = typed(mut rig, ["scoreboard objectives add far dummy", "execute store result score #fortress far in minecraft:the_nether run locate structure minecraft:fortress"])
+    rig.server.hold_locates_for_test(false)
+    let said = typed(mut rig, [FORTRESS, FOREST])
+    check(told(said, "minecraft:fortress") == 1 and told(said, "minecraft:warped_forest") == 1, "not answered as they ran: {said}")
+    _ = finished(mut rig)
+    let log = ended(mut rig)
+    let kept = count_of(log, LOCATED)
+    check(kept == 3, "{kept} records for two answers and one's reads")
+    let before = without(log, LOCATED)
+    check(count_of(before, LOCATED) == 0 and before.len() < log.len(), "the records are still there")
+    return before
+}
+
+fn found() -> Nearest {
+    var lines = List<Entry>()
+    lines.push(Entry.warn(String("a start")))
+    return Nearest {
+        at: some((-1, 64, 30000000)), chunk: some((3, -4)), structure: "minecraft:fortress", biome: 7, invalid: true, placed: true,
+        stopped_at: some(5000000000), missing: ["one", "two"], problems: ["three"], nanos: 12345678901, logged: lines,
+        reads: [(1, -2), (-3, 4)],
+        scans: [(5, 6, StartsScan { stored: true, structures: some(Tag.Int(9)) }), (-7, 8, StartsScan { failed: true, unavailable: true })],
+    }
+}
+
+fn text(n: Nearest) -> String {
+    var scans = List<String>()
+    for (x, z, s) in n.scans { scans.push("{x} {z} {s.structures} {s.stored} {s.failed} {s.unavailable} {s.lines.len()}") }
+    var logged = List<String>()
+    for e in n.logged { logged.push(e.message.copy()) }
+    return "{n.at} {n.chunk} {n.structure} {n.biome} {n.invalid} {n.placed} {n.stopped_at} {n.missing} {n.problems} {n.nanos} {logged} {n.reads} {scans}"
+}
+
+fn came(got: LocateCame?) -> String {
+    let what = got else return String("none")
+    return match what {
+        LocateCame.Late => String("late"),
+        LocateCame.Found(n) => text(n),
+    }
+}
+
+// Each is taken where it was recorded and nowhere else, whole, behind a provider's answer where one
+// was asked first and passed.
+fn records_round_trip() {
+    let asked = LocateRequest { dim: 1, structure: "minecraft:fortress", from: BlockPos { x: 1, y: 2, z: 3 } }
+    var rec = Link.record(Net.new()!)
+    _ = rec.worldgen_locate(asked, some(LocateAnswer.Vanilla))
+    check(came(rec.locate_came(LocateStage.Asked(1), some(LocateCame.Late))) == "late", "the recording's own answer")
+    check(came(rec.locate_came(LocateStage.Answered(0), none)) == "none", "nothing had come")
+    check(came(rec.locate_came(LocateStage.Answered(200), some(LocateCame.Found(found())))) == text(found()), "the recording's own answer, late")
+    _ = rec.locate_came(LocateStage.Reads(2), some(LocateCame.Found(Nearest { reads: [(8, 9)] })))
+    rec.halt()
+    let log = rec.take_log()
+    check(count_of(log, LOCATED) == 3, "{count_of(log, LOCATED)} records")
+
+    var back = Link.replay(log.copy())!
+    check(came(back.locate_came(LocateStage.Asked(1), none)) == "none", "taken before the provider's answer")
+    _ = back.worldgen_locate(asked, none)
+    check(came(back.locate_came(LocateStage.Asked(0), none)) == "none", "taken for another dimension")
+    check(came(back.locate_came(LocateStage.Reads(1), none)) == "none", "taken for reads")
+    check(came(back.locate_came(LocateStage.Asked(1), none)) == "late", "not late")
+    for i in 0..200usize { check(came(back.locate_came(LocateStage.Answered(i), none)) == "none", "taken by search {i}") }
+    let got = came(back.locate_came(LocateStage.Answered(200), none))
+    check(got == text(found()), "came back as {got}, not {text(found())}")
+    check(came(back.locate_came(LocateStage.Reads(2), none)) == text(Nearest { reads: [(8, 9)] }), "the reads")
+    let halted = match back.next_input() {
+        some(Input.Halt) => true,
+        _ => false,
+    }
+    check(halted and back.report().stopped == none, "more than the search's records was taken")
+
+    // One nobody asks for is the server going another way.
+    var other = Link.record(Net.new()!)
+    _ = other.locate_came(LocateStage.Asked(1), some(LocateCame.Late))
+    let one = other.take_log()
+    var unasked = Link.replay(one.copy())!
+    check(unasked.next_input() == none, "a search's record was handed over by the loop")
+    let why = unasked.report().stopped ?? String()
+    check(why.contains("looked for what a locate search had come to"), "stopped: {why}")
+
+    // A record cut short, and one with more in it than there should be.
+    let bodies: List<(List<u8>, str)> = [([0u8, 1u8], "cut short"), ([0u8, 1u8, 0u8, 0u8], "too long"), ([0u8, 1u8, 1u8, 0u8], "an answer cut short")]
+    for (bytes, what) in bodies {
+        var w = Writer.new()
+        w.raw(without(one, LOCATED))
+        w.u8(LOCATED)
+        w.byte_array(bytes)
+        var damaged = Link.replay(w.into_bytes())!
+        check(came(damaged.locate_came(LocateStage.Asked(1), none)) == "none", "{what}: taken")
+        let stop = damaged.report().stopped ?? String()
+        check(stop.contains("the log is damaged"), "{what}: stopped: {stop}")
+    }
+    println("ok records")
+}
+
+pub fn main() {
+    records_round_trip()
+    let v = load_vanilla_data()
+    let quick = in_time(v)
+    needed(v, quick, "in time")
+    replayed(v, quick, "in time")
+    let slow = late(v)
+    needed(v, slow, "late")
+    replayed(v, slow, "late")
+    replayed(v, out_of_order(v), "out of order")
+    replayed(v, gone(v), "gone")
+    replayed(v, stopped_early(v), "stopped", 1)
+    replayed(v, saved(v), "saved")
+    replayed(v, old(v), "old")
+    println("ok")
+}

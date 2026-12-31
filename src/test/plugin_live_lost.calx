@@ -1,0 +1,254 @@
+/// Checks what a live instance that's gone leaves (CAL-2676): one whose memory a failed event or
+/// task freed isn't asked to save, and the next is told of its start and all there is before anything
+/// else; a call that hangs ends within its budget, with no other in that tick; menus are closed, and
+/// told of, before the last save, at a stop and at a reload; and a use a plugin leaves to the server
+/// goes on with what the plugin left in the hand.
+module test.plugin_live_lost
+
+import plugin.loader.{PluginHost}
+import protocol.play.{ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{glob}
+import std.nbt.{NbtFile, Tag}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{all_loaded, joined, lines, plugin_server, probe, probe_settings, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, BLOCK_CALLBACK_USE, DATA_OWNER_GLOBAL, EVENT_ENTITY_DAMAGE, EntityInteractCall, ITEM_CALLBACK_FINISH, ItemUseCall, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LiveMenuCall, PRIORITY_NORMAL, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, TASK_OWNER_GLOBAL"
+
+const CODE: str = #"
+import std.nbt.{Tag}
+
+struct Probe {
+    started: bool = false
+    value: i32 = 0
+    // What fails next: an event with 1, a task with 2.
+    breaks: i32 = 0
+    // What the cursor holds in its menu.
+    carried: List<u8> = List<u8>()
+    // Whether it changes the hands of who uses something, and how often it has.
+    meddles: bool = false
+    turns: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "vault", nbt("\{blocks:['probe:vault']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vault", nbt("\{template:'minecraft:stone',block_entity:'probe:vault'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "vat", nbt("\{template:'minecraft:composter',item:'probe:vat',callbacks:['use']\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "vat", nbt("\{base:'minecraft:composter',block:'probe:vat'\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "soup", nbt("\{base:'minecraft:paper',components:\{'minecraft:consumable':\{consume_seconds:0.2f\}\},callbacks:['finish']\}"))
+    _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
+}
+
+fn item(ctx: LiveCtx, name: str, count: i32) -> List<u8> ! AbiError {
+    return stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, name)).raw), count, "")
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 2000 or what == 5000 {
+            say(ctx, "{if what == 2000 { "event" } else { "task" }}, started {self.started}")
+            if self.breaks == (if what == 2000 { 1 } else { 2 }) { panic("broken") }
+        } else if what == LIVE_CALL_START {
+            self.started = true
+            let kept = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "value")
+            if not kept.is_empty() {
+                var at: usize = 0
+                if let Tag.Compound(m) = decode_any(kept, mut at)! { self.value = i32.wrap(m["v"].as_int() ?? 0) }
+            }
+            say(ctx, "start with {self.value}")
+        } else if what == LIVE_CALL_CHUNK_LOAD or what == LIVE_CALL_ENTITY_LOAD or what == LIVE_CALL_PLAYER_JOIN {
+            say(ctx, "{if what == LIVE_CALL_CHUNK_LOAD { "chunk" } else if what == LIVE_CALL_ENTITY_LOAD { "entity" } else { "player" }}, started {self.started}")
+        } else if what == LIVE_CALL_SAVE {
+            try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "value", nbt("\{v:{self.value}\}"))
+            say(ctx, "save {self.value}, started {self.started}")
+        } else if what == LIVE_CALL_STOP {
+            say(ctx, "stop")
+        } else if what == LIVE_CALL_MENU_CLOSE {
+            _ = try ctx.live_player_give(Player { raw: LiveMenuCall.read(input, 0).player }, self.carried, false)
+            say(ctx, "close with {shown(self.carried).split(" ")[1]}")
+            self.carried.clear()
+        } else if self.meddles and self.turns < 2 and what == LIVE_CALL_ITEM_USE {
+            self.turns += 1
+            let hand = if self.turns == 1 { try item(ctx, "snowball", 2) } else { try item(ctx, "stick", 1) }
+            try ctx.live_player_stack_set(Player { raw: EntityInteractCall.read(input, 0).player }, 0, hand)
+        } else if self.meddles and what == LIVE_CALL_ITEM_USE_ON {
+            try ctx.live_player_stack_set(Player { raw: BlockUseCall.read(input, 0).player }, 0, try item(ctx, "probe:vat", 2))
+        } else if self.meddles and what == 1000 and u32_le(input, 0) == BLOCK_CALLBACK_USE {
+            try ctx.live_player_stack_set(Player { raw: BlockUseCall.read(input, 4).player }, 0, try item(ctx, "wheat_seeds", 1))
+        } else if what == 1000 and u32_le(input, 0) == ITEM_CALLBACK_FINISH {
+            try ctx.live_player_stack_set(Player { raw: ItemUseCall.read(input, 4).player }, 0, try item(ctx, "probe:soup", 2))
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = world
+        if n == 0 {
+            self.value = 7
+        } else if n == 1 {
+            self.breaks = 1
+        } else if n == 2 {
+            self.breaks = 2
+            _ = try ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 2, 0, 1, [])
+        } else if n == 3 {
+            _ = try ctx.live_menu_open(player, try ctx.id_resolve(REGISTRY_MENU, "generic_9x1"), [])
+            self.carried = try item(ctx, "stick", 3)
+            try ctx.live_menu_slot(player, -1, self.carried)
+        } else if n == 4 {
+            var spins: u64 = 1
+            while spins != 0 { spins = spins % 1000003 + 1 }
+        } else if n == 5 {
+            say(ctx, "value {self.value}, started {self.started}")
+        } else if n == 6 {
+            self.meddles = true
+        }
+    }
+}
+"#
+
+// What was said, without the notices of a reload.
+fn said(rig: mut Rig) -> List<String> {
+    return lines(mut rig).filter(|l| l != "a notice")
+}
+
+fn held(rig: mut Rig) -> String {
+    let told = answer(mut rig, "data get entity Steve SelectedItem")
+    let at = told.find("\{") else return String("nothing")
+    return told[at..].copy()
+}
+
+// Steve holds `stack` and uses it, on the block at `on` where there's one: what he holds `n` ticks later.
+fn used(rig: mut Rig, steve: usize, stack: str, on: (i32, i32, i32)?, n: i32, sequence: i32) -> String {
+    rig.console("item replace entity Steve weapon.mainhand with {stack}")
+    rig.tick_n(6)
+    if let (x, y, z) = on {
+        rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    } else {
+        rig.send(steve, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    }
+    rig.tick_n(n)
+    return held(mut rig)
+}
+
+// The sticks in the inventory that the only player's file in `dir` holds.
+fn saved_sticks(dir: String) -> i64 {
+    var sticks: i64 = 0
+    for file in glob(join(dir, "*.dat"))! {
+        let Tag.Compound(data) = NbtFile.open(file)!.root else panic("no player")
+        let Tag.List(slots) = data["Inventory"] else panic("no inventory")
+        for s in slots {
+            let Tag.Compound(one) = s else continue
+            if one["id"] == Tag.String("minecraft:stick") { sticks += one["count"].as_int() ?? 0 }
+        }
+    }
+    return sticks
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_LOST") else {
+        let built = live_fixture("lost", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\", \"events\", \"persistence\"") else return
+        run_child("plugin_live_lost", "CALCITE_LIVE_LOST", built)
+        println("ok")
+        return
+    }
+    var settings = probe_settings(dir.copy(), ID, false, [])
+    settings.hold_ms = 1000
+    var host = PluginHost.boot(settings, [], some(load_vanilla_data().registries.copy()))
+    all_loaded(mut host, ID, [])
+    var rig = plugin_server(host, dir.copy(), true, saving: true)
+    rig.console("gamerule spawn_mobs false")
+    rig.server.server_started()
+    let steve = joined(mut rig, "Steve")
+    var got = List<String>()
+    rig.console("setblock 5 -60 8 probe:vault")
+    rig.console("summon probe:crate 8 -60 8")
+    rig.console("summon cow 12 -60 8 \{NoAI:1b,Silent:1b\}")
+    rig.tick_n(3)
+    _ = said(mut rig)
+
+    // An event fails, and all is saved before the next tick.
+    _ = step(mut rig, steve, 0)
+    rig.console("save-all")
+    got.push("saved {said(mut rig)}")
+    _ = step(mut rig, steve, 1)
+    rig.console("damage @e[type=cow,limit=1] 1")
+    rig.console("save-all")
+    got.push("event {said(mut rig)}")
+    rig.tick_n(1)
+    got.push("then {said(mut rig)}")
+    got.push("knows {step(mut rig, steve, 5)}")
+    // A task.
+    _ = step(mut rig, steve, 2)
+    rig.tick_n(4)
+    got.push("task {said(mut rig)}")
+    rig.console("save-all")
+    got.push("saved {said(mut rig)}")
+
+    // A call that hangs is stopped, and one that comes in the same tick isn't made.
+    let began = unsafe { Instant.now() }
+    let hung = step(mut rig, steve, 4)
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(took < 20.0, "a call that hangs was stopped after {took} s")
+    got.push("hung {hung.len()} {hung.join("; ").contains("past its 1000 ms budget")}")
+    rig.tick_n(1)
+    got.push("then {said(mut rig)}")
+
+    // What's in the hand once a plugin that changed it left the use to the server.
+    rig.console("gamemode survival Steve")
+    rig.console("setblock 4 -60 5 stone")
+    rig.console("setblock 2 -60 6 probe:vat")
+    rig.tick_n(2)
+    _ = step(mut rig, steve, 6)
+    got.push("thrown {used(mut rig, steve, "snowball 5", none, 2, 100)}")
+    got.push("another {used(mut rig, steve, "snowball 5", none, 2, 101)}")
+    got.push("placed {used(mut rig, steve, "probe:vat 5", some((4, -60, 5)), 2, 102)} {answer(mut rig, "execute if block 4 -59 5 probe:vat")}")
+    got.push("block {used(mut rig, steve, "beetroot_seeds 5", some((2, -60, 6)), 2, 103)}")
+    got.push("eaten {used(mut rig, steve, "probe:soup 5", none, 12, 104)}")
+    _ = said(mut rig)
+
+    // A menu is closed before the last save, and what its cursor held is the player's.
+    rig.console("clear Steve")
+    _ = step(mut rig, steve, 3)
+    rig.console("plugin reload {ID}")
+    var reloaded = List<String>()
+    let start = unsafe { Instant.now() }
+    while not reloaded.any(|l| l.starts_with("start with")) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "the reload took too long: {reloaded}")
+        rig.tick_n(1)
+        reloaded.extend(said(mut rig))
+    }
+    got.push("reload {reloaded}")
+    got.push("holds {held(mut rig)}")
+    _ = step(mut rig, steve, 3)
+    _ = said(mut rig)
+    stopped(mut rig)
+    got.push("stop {said(mut rig)}")
+    got.push("sticks {saved_sticks(join(dir, "world/players/data"))}")
+    went(got, [
+        "saved [save 7, started true]",
+        "event [event, started true, fault in entity_damage: broken]",
+        "then [start with 7, chunk, started true, entity, started true, player, started true]",
+        "knows [value 7, started true]",
+        "task [task, started true, fault in task: broken, start with 7, chunk, started true, entity, started true, player, started true]",
+        "saved [save 7, started true]",
+        "hung 1 true",
+        "then [start with 7, chunk, started true, entity, started true, player, started true]",
+        "thrown \{count: 1, id: \"minecraft:snowball\"\}",
+        "another \{count: 1, id: \"minecraft:stick\"\}",
+        "placed \{count: 1, id: \"probe:vat\"\} Test passed",
+        "block \{count: 1, id: \"minecraft:wheat_seeds\"\}",
+        "eaten \{count: 1, id: \"probe:soup\"\}",
+        "reload [close with x3, save 7, started true, stop, start with 7, chunk, started true, entity, started true, player, started true]",
+        "holds \{count: 3, id: \"minecraft:stick\"\}",
+        "stop [close with x3, save 7, started true, stop]",
+        "sticks 6",
+    ])
+}

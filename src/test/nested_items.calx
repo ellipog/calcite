@@ -1,12 +1,18 @@
 /// Checks that an item a creative client nests within items is read to 64 deep and refused past it,
 /// as are effects hidden by effects, and doesn't overflow the stack, which would end the server
-/// (D2523).
+/// (D2523). So are items within a plugin's component (CAL-2676), and what NBT may nest of those is
+/// written.
 module test.nested_items
 
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.value_codec.{Codec, ComponentDef}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
-import registry.registries.{Registries, builtin_registries}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.streams.{Streams, network_id}
+import json.tree.{Json}
+import resources.identifier.{Identifier}
 
 // A stone whose `use_remainder` is a stone with one of its own, `depth` components deep, as a
 // creative client sends it.
@@ -68,7 +74,129 @@ fn hidden(r: Registries, depth: i32) -> List<u8> {
     return w.into_bytes()
 }
 
+// A stone with a plugin's component `name` that holds a stone with one of its own, `depth` deep:
+// what comes before each and what ends the last one's value is as its shape has it on the wire.
+fn plugin_held(r: Registries, name: String, depth: i32) -> List<u8> {
+    let item = network_id(r, String("minecraft:item"), String("minecraft:stone")) ?? panic("no stone")
+    let kind = network_id(r, String("minecraft:data_component_type"), name.copy()) ?? panic("no {name}")
+    var value = Writer.new()
+    for _ in 1..depth {
+        match name {
+            "test:item" => {
+                value.varint(1)
+                value.varint(item)
+            },
+            // A list of one record, whose field that may be left out is there.
+            "test:record" => {
+                value.varint(1)
+                value.bool(true)
+                value.varint(1)
+                value.varint(item)
+            },
+            // One filled slot.
+            "test:items" => {
+                value.varint(1)
+                value.bool(true)
+                value.varint(item)
+                value.varint(1)
+            },
+            _ => {},
+        }
+        value.varint(1)
+        value.varint(0)
+        value.varint(kind)
+    }
+    value.varint(0)
+    if name == "test:components" { value.varint(0) }
+    let bytes = value.into_bytes()
+    var w = Writer.new()
+    w.varint(1)
+    w.varint(item)
+    w.varint(1)
+    w.varint(0)
+    w.varint(kind)
+    w.varint(i32.wrap(bytes.len()))
+    w.raw(bytes)
+    return w.into_bytes()
+}
+
+// The registries with a component of a plugin's for each shape that holds items.
+fn with_plugin() -> Registries {
+    var builtin = builtin_registries()
+    var ext = ItemExtensions()
+    let record = Codec.List(Box(Codec.Record([("of", Codec.Optional(Box(Codec.Item)))])))
+    for (name, codec) in [("item", Codec.Item), ("items", Codec.Items), ("components", Codec.Components), ("record", record)] {
+        ext.components.insert("test:{name}", ComponentDef { codec: codec.copy() })
+        for i in 0..builtin.len() {
+            if builtin[i].name.path == "data_component_type" { builtin[i].add(Identifier { namespace: "test", path: String(name) }, none) }
+        }
+    }
+    return Registries { synced: [], builtin: builtin, item_extensions: some(Shared(ext)) }
+}
+
+// A stone with the plugin's component `name` that holds a stone with one, `depth` deep, in NBT.
+fn plugin_saved(name: String, depth: i32) -> Tag {
+    let stone = #"id:"minecraft:stone",count:1"#
+    let (open, shut) = match name {
+        "test:item" => ("\{{stone},components:\{\"{name}\":", "\}\}"),
+        "test:record" => ("[\{of:\{{stone},components:\{\"{name}\":", "\}\}\}]"),
+        "test:items" => ("[\{slot:0,item:\{{stone},components:\{\"{name}\":", "\}\}\}]"),
+        _ => ("\{\"{name}\":", "\}"),
+    }
+    let last = if name == "test:record" or name == "test:items" { "[]" } else { "\{\}" }
+    var text = String()
+    text.push_str("\{{stone},components:\{\"{name}\":")
+    for _ in 1..depth { text.push_str(open) }
+    text.push_str(last)
+    for _ in 1..depth { text.push_str(shut) }
+    text.push_str("\}\}")
+    return parse(text)!
+}
+
+// Items within a plugin's component come back to the reader as those within vanilla's do.
+fn plugins() {
+    let shared = Shared(with_plugin())
+    var codecs = ItemCodecs.new(shared.copy())
+    codecs.bind_defaults()
+    let streams = Streams.new()
+    // How many levels of each fit in the 512 NBT nests.
+    for (what, most) in [("test:item", 250), ("test:items", 125), ("test:components", 500), ("test:record", 125)] {
+        let name = String(what)
+        for depth in [1, 32, 64] {
+            var rd = Reader.new(plugin_held(shared.value, name.copy(), depth))
+            let read = match codecs.read_untrusted(mut rd, streams) {
+                ok(some(t)) => t,
+                ok(none) => panic("{name} {depth} deep read as nothing"),
+                err(e) => panic("{name} {depth} deep didn't read: {e.message}"),
+            }
+            assert(rd.left() == 0, "{name} {depth} deep left {rd.left()} bytes")
+            var w = Writer.new()
+            streams.write_stack(some(read.copy()), Json.Null, shared.value, mut w)
+            var again = Reader.new(w.into_bytes())
+            match codecs.read_trusted(mut again, streams) {
+                ok(some(t)) => assert(t == read, "{name} {depth} deep came back as {t.to_snbt()}"),
+                ok(none) => panic("{name} {depth} deep was written as nothing"),
+                err(e) => panic("{name} {depth} deep written didn't read: {e.message}"),
+            }
+        }
+        for depth in [65, 1000, 100000] {
+            var rd = Reader.new(plugin_held(shared.value, name.copy(), depth))
+            match codecs.read_untrusted(mut rd, streams) {
+                ok(_) => panic("{name} {depth} deep was read"),
+                err(e) => assert(e.message.contains("an item nests deeper than 64"), "{name} {depth} deep: {e.message}"),
+            }
+        }
+        // A command or a saved item may nest more than a client's.
+        let saved = plugin_saved(name.copy(), most)
+        let kept = codecs.stack(saved.copy(), false) ?? panic("{name} {most} deep doesn't read as an item")
+        var w = Writer.new()
+        streams.write_stack(some(kept), Json.Null, shared.value, mut w)
+        assert(w.into_bytes().len() > usize.wrap(most) * 3, "{name} {most} deep wasn't written whole")
+    }
+}
+
 pub fn main() {
+    plugins()
     let shared = Shared(Registries { synced: [], builtin: builtin_registries() })
     var codecs = ItemCodecs.new(shared.copy())
     codecs.bind_defaults()

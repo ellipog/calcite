@@ -1,0 +1,199 @@
+/// A restart asked for while players configure again for a plugin's new registry entries (CAL-3139), in
+/// the server's own program with a player on it over TCP: the server runs on till they're back in the
+/// world, and then restarts with them.
+module test.support.restart_waits
+
+import java.uuid.{Uuid}
+import protocol.codec.{Codec}
+import protocol.common.{ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundConfigurationAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.fs.{copy_dir_all, make_dir_all, write_text}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.process.{Child, Command, Stdio}
+import std.time.{Instant}
+import test.support.hostile.{Client, accept_teleport, chunks_received, core, information, named, packet}
+
+/// A plugin with a block, and one more once its config says so.
+pub const LAMPS: str = #"
+import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "lamps", api: "1.0")
+pub struct Lamps {
+    content: Content
+}
+
+pub struct Content {}
+
+fn stone() -> List<u8> {
+    var out = List<u8>()
+    if let ok(t) = parse_snbt("\{template: 'minecraft:stone'\}") { encode_any(t, mut out) }
+    return out
+}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", stone())
+        if (try ctx.config_read()).contains("more = true") { _ = try ctx.registry_register(REGISTRY_BLOCK, "lantern", stone()) }
+    }
+}
+"#
+
+// How long the server or the player may take to get anywhere. It only has to catch a hang.
+const WAIT_S: f64 = 120.0
+
+struct Played {
+    child: Child
+    net: Net
+    client: Client
+    logs: List<String> = []
+}
+
+impl Played {
+    // What the server has said and sent since, taken in.
+    fn step(mut self) {
+        while let line = self.child.read_line(0) { self.logs.push(line) }
+        var events = List<Event>()
+        self.net.poll(20, mut events)
+        for e in events {
+            match e {
+                Event.Received(_) => _ = self.client.receive(self.net),
+                Event.Closed(_) => self.client.disconnected(),
+                _ => {},
+            }
+        }
+        if let id = self.client.keep_alive.take() {
+            var w = Writer.new()
+            w.i64(id)
+            self.client.send(self.net, named(String("keep_alive"), w))
+        }
+    }
+
+    // Fails the test with all the server said.
+    fn die(mut self, why: String) -> never {
+        while let line = self.child.read_line(2000) { self.logs.push(line) }
+        self.child.kill_tree()
+        panic("{why}\n{self.logs.join("\n")}")
+    }
+
+    fn until<F: Fn(Played) -> bool>(mut self, what: String, there: F) {
+        let start = unsafe { Instant.now() }
+        while not there(self) {
+            if self.client.closed or self.child.ended() { self.die("the server let go of the player before {what}") }
+            if unsafe { Instant.now() }.secs_since(start) > WAIT_S { self.die("no {what}") }
+            self.step()
+        }
+    }
+
+    // Waits for a line with `needle` past the first `from` it logged.
+    fn says(mut self, needle: str, from: usize = 0) {
+        self.until("line with \"{needle}\"", |p| p.logs[from..].any(|line| line.contains(needle)))
+    }
+
+    fn types(mut self, line: str) -> usize {
+        let from = self.logs.len()
+        if let err(_) = self.child.write_text("{line}\n") { self.die("the server was gone before {line}") }
+        return from
+    }
+
+    // Has the server reload the plugin, till the player's asked back to configuration. It's asked again
+    // where it refuses, as it does while chunks are on their way to the disk or from it.
+    fn reloads(mut self) {
+        for _ in 0..30 {
+            let from = self.types("plugin reload lamps")
+            self.until("word of the reload", |p| p.asked_back() or p.logs[from..].any(|line| line.contains("wasn't reloaded")))
+            if self.asked_back() { return }
+            for _ in 0..25 { self.step() }
+        }
+        self.die("the server never reloaded the plugin")
+    }
+
+    fn asked_back(self) -> bool { return self.client.heard.contains(String("start_configuration")) }
+
+    fn send(mut self, p: own List<u8>) { self.client.send(self.net, p) }
+
+    // Runs configuration to its end, and joins the world.
+    fn configures(mut self) {
+        self.client.state = State.Configuration
+        self.client.finished = false
+        self.send(packet(ServerboundClientInformation { information: information() }, State.Configuration))
+        self.send(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+        self.until("end of configuration", |p| p.client.finished)
+        self.client.state = State.Play
+        self.client.heard.clear()
+        self.client.pending = false
+        self.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+        self.until("place in the world", |p| p.client.pending)
+        let (id, at) = (self.client.teleport, self.client.at)
+        self.send(accept_teleport(id, at))
+        self.send(named(String("player_loaded"), Writer.new()))
+        self.send(chunks_received())
+    }
+}
+
+/// Runs `program` as the server in `root` with the plugin of `plugins`, which holds `LAMPS` built.
+pub fn check_restart_waits(program: String, plugins: String, root: String) {
+    let folder = join(root.copy(), "plugins")
+    copy_dir_all(plugins, folder.copy())!
+    write_text(join(folder.copy(), "capabilities.toml"), "[plugins.lamps]\ngrant = [\"registries\"]\n")!
+    let config = join(folder, "lamps")
+    make_dir_all(config.copy())!
+    write_text(join(config.copy(), "config.toml"), "more = false\n")!
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    net.free()
+    write_text(join(root.copy(), "eula.txt"), "eula=true\n")!
+    write_text(join(root.copy(), "server.properties"), "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nnetwork-compression-threshold=-1\ndifficulty=peaceful\nlevel-type=minecraft:flat\nlevel-seed=12345\nview-distance=2\nsimulation-distance=2\n")!
+    write_text(join(root.copy(), "calcite.properties"), "auto-update=off\nconsole-dashboard=off\nlanguage=en\ncrash-guard=false\nheartbeat=false\nchunk-workers=1\ntrusted-plugins=lamps\nplugin-tick-budget-ms=5000\nplugin-reload-registry-policy=reconfigure\n")!
+    // The stack depth check gets no report from it, as `boot_settle`'s servers give none.
+    let child = Command.new(program).dir(root).env("CALCITE_CI_ROLE", "server").env_remove("STACK_REPORT_DIR").own_group().stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var logs = List<String>()
+    while not logs.any(|line| line.contains("Done (")) {
+        let line = child.read_line(120000) else {
+            child.kill_tree()
+            panic("the server didn't start:\n{logs.join("\n")}")
+        }
+        logs.push(line)
+    }
+
+    let mine = Net.new()!
+    let conn = mine.connect("127.0.0.1", port)!
+    var p = Played { child: child, net: mine, client: Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: "Alex", listening: true }, logs: logs }
+    p.send(packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
+    p.send(packet(ServerboundHello { name: "Alex", profile_id: Uuid.new(0, 0) }, State.Login))
+    p.until("end of the login", |c| c.client.finished)
+    p.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    p.configures()
+
+    // The plugin registers one more block, for which the player is asked back to configuration. They don't
+    // answer yet, and a restart is asked for.
+    write_text(join(config, "config.toml"), "more = true\n")!
+    p.reloads()
+    let asked = p.types("restart")
+    p.says("estarting", asked)
+    // It runs on, and hasn't begun to.
+    let on = p.types("list")
+    p.says("There are 1 of a max", on)
+    assert(not p.logs.any(|line| line.contains("Restarting into")), "the restart didn't wait for the player:\n{p.logs.join("\n")}")
+
+    // Once they're back in the world it restarts, with them still on.
+    p.send(packet(ServerboundConfigurationAcknowledged {}, State.Play))
+    p.configures()
+    p.says("Took over 1 players", asked)
+    let after = p.types("list")
+    p.says("There are 1 of a max", after)
+    let sent = p.client.got
+    p.until("packet from the new process", |c| c.client.got > sent)
+    _ = p.types("stop")
+    if p.child.wait_timeout(60000) == none { p.die(String("the server didn't stop")) }
+    println("ok a restart waits for a player who configures again")
+}

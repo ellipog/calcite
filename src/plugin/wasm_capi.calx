@@ -7,7 +7,9 @@
 /// stays safe Calx around each `unsafe` call.
 module plugin.wasm_capi
 
+import plugin.capabilities.{WASM_STACK}
 import std.c.{CLibrary}
+import std.env.{os}
 import std.text.utf8
 
 extern "C" {
@@ -16,8 +18,14 @@ extern "C" {
 
 /// `WASMTIME_EXTERN_FUNC`, an export that's a function.
 pub const EXTERN_FUNC: u8 = 0
+/// `WASMTIME_EXTERN_GLOBAL`, an export that's a global.
+pub const EXTERN_GLOBAL: u8 = 1
 /// `WASMTIME_EXTERN_MEMORY`, an export that's a linear memory.
 pub const EXTERN_MEMORY: u8 = 3
+/// `WASMTIME_I32`, the `wasmtime_valkind_t` for an `i32`.
+const VAL_I32: u8 = 0
+/// Size of `wasmtime_val_t` in 64-bit words (32 bytes with GC enabled in Wasmtime 48.0.11).
+const VAL_WORDS: usize = 4
 /// `WASM_EXTERN_FUNC`, an import or export type that's a function's.
 pub const EXTERNTYPE_FUNC: u8 = 0
 /// `WASMTIME_TRAP_CODE_UNREACHABLE_CODE_REACHED`, which a Calx panic on `wasm32` ends with.
@@ -32,6 +40,40 @@ pub const UPDATE_DEADLINE_CONTINUE: u8 = 0
 pub const EXTERN_WORDS: usize = 4
 /// The words of a `wasmtime_instance_t`.
 pub const INSTANCE_WORDS: usize = 2
+/// How much address space has to be free for each memory to have 4 GiB of its own: 1 TiB, enough for 250. A plugin has
+/// one for each thread that calls it.
+/// Where there's that much there's far more, unless somebody set a limit in between.
+const PLENTY: u64 = 1099511627776
+/// How far a memory can grow in place where it hasn't got that: 16 MiB.
+const GROWTH: u64 = 16777216
+
+/// Whether this process can take `PLENTY` of address space. It can't under a limit on that (`ulimit -v`), nor on some
+/// small boards, whose kernel gives a process less.
+pub unsafe fn has_space() -> bool {
+    unsafe {
+        if os() == "windows" {
+            let ok(kernel) = CLibrary.open("kernel32.dll") else return false
+            let take = kernel.symbol("VirtualAlloc")
+            let give = kernel.symbol("VirtualFree")
+            if take.is_null() or give.is_null() { return false }
+            // MEM_RESERVE and PAGE_NOACCESS, then MEM_RELEASE.
+            let at = take.to_fn<extern "C" fn(*u8, usize, u32, u32) -> *u8>()(null().p, usize.wrap(PLENTY), 0x2000, 1)
+            if at.addr() == 0 { return false }
+            _ = give.to_fn<extern "C" fn(*u8, usize, u32) -> i32>()(at, 0, 0x8000)
+            return true
+        }
+        let ok(libc) = CLibrary.open(if os() == "macos" { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" }) else return false
+        let take = libc.symbol("mmap")
+        let give = libc.symbol("munmap")
+        if take.is_null() or give.is_null() { return false }
+        // No access, and MAP_PRIVATE, MAP_ANON and MAP_NORESERVE.
+        let flags = if os() == "macos" { 0x1042 } else { 0x4022 }
+        let at = take.to_fn<extern "C" fn(*u8, usize, i32, i32, i32, i64) -> *u8>()(null().p, usize.wrap(PLENTY), 0, flags, -1, 0)
+        if at.addr() == usize.wrap(-1) { return false }
+        _ = give.to_fn<extern "C" fn(*u8, usize) -> i32>()(at, usize.wrap(PLENTY))
+        return true
+    }
+}
 
 /// A pointer Wasmtime gave, or null: an engine, module, linker, store, context, trap or error.
 pub struct Raw {
@@ -69,6 +111,9 @@ pub struct Api {
     config_consume_fuel: extern "C" fn(*u8, bool)
     config_epoch_interruption: extern "C" fn(*u8, bool)
     config_signals_based_traps: extern "C" fn(*u8, bool)
+    config_memory_reservation: extern "C" fn(*u8, u64)
+    config_memory_guard_size: extern "C" fn(*u8, u64)
+    config_memory_reservation_for_growth: extern "C" fn(*u8, u64)
     config_wasm_simd: extern "C" fn(*u8, bool)
     config_wasm_relaxed_simd: extern "C" fn(*u8, bool)
     config_wasm_function_references: extern "C" fn(*u8, bool)
@@ -77,6 +122,7 @@ pub struct Api {
     config_wasm_stack_switching: extern "C" fn(*u8, bool)
     config_wasm_threads: extern "C" fn(*u8, bool)
     config_wasm_multi_memory: extern "C" fn(*u8, bool)
+    config_max_wasm_stack: extern "C" fn(*u8, usize)
     engine_new_with_config: extern "C" fn(*u8) -> *u8
     engine_delete: extern "C" fn(*u8)
     engine_increment_epoch: extern "C" fn(*u8)
@@ -114,6 +160,8 @@ pub struct Api {
     instance_export_get: extern "C" fn(*u8, *u8, *const u8, usize, *u8) -> bool
     func_type: extern "C" fn(*u8, *u8) -> *u8
     func_call_unchecked: extern "C" fn(*u8, *u8, *u8, usize, *u8) -> *u8
+    global_get: extern "C" fn(*u8, *const u8, *u8)
+    global_set: extern "C" fn(*u8, *const u8, *const u8) -> *u8
     caller_export_get: extern "C" fn(*u8, *const u8, usize, *u8) -> bool
     caller_context: extern "C" fn(*u8) -> *u8
     memory_data: extern "C" fn(*u8, *const u8) -> *u8
@@ -146,7 +194,7 @@ pub fn compile_probe(library: String, bytes: List<u8>) ! String {
     unsafe {
         let wasmtime = try Wasmtime.open(library)
         let api = wasmtime.api
-        let engine = api.engine_new()
+        let engine = api.engine_new(has_space())
         if engine.is_null() { fail String("Wasmtime could not create an engine") }
         match api.compile(engine, bytes) {
             ok(compiled) => {
@@ -185,6 +233,9 @@ impl Wasmtime {
                 config_consume_fuel: (try find(lib, "wasmtime_config_consume_fuel_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_epoch_interruption: (try find(lib, "wasmtime_config_epoch_interruption_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_signals_based_traps: (try find(lib, "wasmtime_config_signals_based_traps_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_memory_reservation: (try find(lib, "wasmtime_config_memory_reservation_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_guard_size: (try find(lib, "wasmtime_config_memory_guard_size_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                config_memory_reservation_for_growth: (try find(lib, "wasmtime_config_memory_reservation_for_growth_set", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
                 config_wasm_simd: (try find(lib, "wasmtime_config_wasm_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_relaxed_simd: (try find(lib, "wasmtime_config_wasm_relaxed_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_function_references: (try find(lib, "wasmtime_config_wasm_function_references_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
@@ -193,6 +244,7 @@ impl Wasmtime {
                 config_wasm_stack_switching: (try find(lib, "wasmtime_config_wasm_stack_switching_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_threads: (try find(lib, "wasmtime_config_wasm_threads_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
                 config_wasm_multi_memory: (try find(lib, "wasmtime_config_wasm_multi_memory_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_max_wasm_stack: (try find(lib, "wasmtime_config_max_wasm_stack_set", path.copy())).p.to_fn<extern "C" fn(*u8, usize)>(),
                 engine_new_with_config: (try find(lib, "wasm_engine_new_with_config", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
                 engine_delete: (try find(lib, "wasm_engine_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 engine_increment_epoch: (try find(lib, "wasmtime_engine_increment_epoch", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
@@ -230,6 +282,8 @@ impl Wasmtime {
                 instance_export_get: (try find(lib, "wasmtime_instance_export_get", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, *const u8, usize, *u8) -> bool>(),
                 func_type: (try find(lib, "wasmtime_func_type", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
                 func_call_unchecked: (try find(lib, "wasmtime_func_call_unchecked", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, *u8, usize, *u8) -> *u8>(),
+                global_get: (try find(lib, "wasmtime_global_get", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, *u8)>(),
+                global_set: (try find(lib, "wasmtime_global_set", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, *const u8) -> *u8>(),
                 caller_export_get: (try find(lib, "wasmtime_caller_export_get", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> bool>(),
                 caller_context: (try find(lib, "wasmtime_caller_context", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
                 memory_data: (try find(lib, "wasmtime_memory_data", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8) -> *u8>(),
@@ -369,15 +423,21 @@ impl Api {
         }
     }
 
-    /// A new engine with fuel and epoch interruption on, and signal-based traps off: WebAssembly
-    /// checks its own bounds and stack, so Wasmtime installs no `SIGSEGV` handler beside the crash
-    /// guard's.
-    pub unsafe fn engine_new(self) -> Raw {
+    /// A new engine with fuel and epoch interruption on, and signal-based traps too: WebAssembly's memory lies in
+    /// address space of its own, so an access past its end is a fault instead of a check in the code. Wasmtime's
+    /// handler takes those, and leaves every other fault to the crash guard's (D2717). Where it isn't `roomy`, as
+    /// `has_space` tells, a memory has what it uses and `GROWTH` more, and the code checks each access.
+    pub unsafe fn engine_new(self, roomy: bool) -> Raw {
         unsafe {
             let cfg = (self.config_new)()
             (self.config_consume_fuel)(cfg, true)
             (self.config_epoch_interruption)(cfg, true)
-            (self.config_signals_based_traps)(cfg, false)
+            (self.config_signals_based_traps)(cfg, true)
+            if not roomy {
+                (self.config_memory_reservation)(cfg, 0)
+                (self.config_memory_guard_size)(cfg, 0)
+                (self.config_memory_reservation_for_growth)(cfg, GROWTH)
+            }
             (self.config_wasm_simd)(cfg, false)
             (self.config_wasm_relaxed_simd)(cfg, false)
             (self.config_wasm_function_references)(cfg, false)
@@ -386,6 +446,7 @@ impl Api {
             (self.config_wasm_stack_switching)(cfg, false)
             (self.config_wasm_threads)(cfg, false)
             (self.config_wasm_multi_memory)(cfg, false)
+            (self.config_max_wasm_stack)(cfg, WASM_STACK)
             return Raw { p: (self.engine_new_with_config)(cfg) }
         }
     }
@@ -564,6 +625,40 @@ impl Api {
             let found = (self.instance_export_get)(ctx.p, instance.as_mut_ptr().cast<u8>(), name.as_ptr(), name.len(), ext.as_mut_ptr().cast<u8>())
             return found and u8.wrap(ext[0] & 0xff) == EXTERN_MEMORY
         }
+    }
+
+    /// Fills `ext` (`EXTERN_WORDS` words) with `instance`'s export `name`, and says whether it's
+    /// there and a global.
+    pub unsafe fn export_global(self, ctx: Raw, instance: mut List<u64>, name: String, ext: mut List<u64>) -> bool {
+        unsafe {
+            let found = (self.instance_export_get)(ctx.p, instance.as_mut_ptr().cast<u8>(), name.as_ptr(), name.len(), ext.as_mut_ptr().cast<u8>())
+            return found and u8.wrap(ext[0] & 0xff) == EXTERN_GLOBAL
+        }
+    }
+
+    /// Reads the current `i32` value of the global in `ext`, or `none` if it isn't an `i32`.
+    pub unsafe fn global_get_i32(self, ctx: Raw, ext: List<u64>) -> i32? {
+        var val = words(VAL_WORDS)
+        unsafe {
+            (self.global_get)(ctx.p, ext.as_ptr().add(1).cast<u8>(), val.as_mut_ptr().cast<u8>())
+        }
+        if u8.wrap(val[0] & 0xff) != VAL_I32 { return none }
+        return some(i32.wrap(i64(u32.wrap(val[1]))))
+    }
+
+    /// Sets the `i32` value of the global in `ext`, returning whether Wasmtime accepted it.
+    pub unsafe fn global_set_i32(self, ctx: Raw, ext: List<u64>, value: i32) -> bool {
+        var val = words(VAL_WORDS)
+        val[0] = u64(VAL_I32)
+        val[1] = u64(u32.wrap(value))
+        unsafe {
+            let e = Raw { p: (self.global_set)(ctx.p, ext.as_ptr().add(1).cast<u8>(), val.as_ptr().cast<u8>()) }
+            if not e.is_null() {
+                _ = self.take_error(e)
+                return false
+            }
+        }
+        return true
     }
 
     /// The parameter and result value kinds of the function in `ext`.

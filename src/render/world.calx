@@ -1,0 +1,519 @@
+/// A world's folder as a picture's ground (CAL-2496): the chunks a dimension's region files hold,
+/// read as they are, with no lock, no game data and nothing changed, so it can be a world a server
+/// has open. A chunk that server is writing right then may not read; it's one of those counted.
+///
+/// A chunk an older version saved is upgraded first, as the server does when it loads one. It's left
+/// out where the game hasn't finished it, as those around the edge of every world are, and where a
+/// newer version saved it, as nothing here knows what that one changed.
+///
+/// Blocks and biomes are read by name. The game's own have the colors `render.colors` gives them,
+/// and any other, a plugin's or a data pack's, the one made from its name.
+module render.world
+
+import datafix.chunk.{ChunkContext, fix_chunk}
+import datafix.util.{namespaced, take_compound}
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import protocol.ids.{DATA_VERSION}
+import registry.codecs.{builtin_registry}
+import render.cells.{Cells, Found, Grid, Ground, Kind, Layer, Look, clear}
+import render.colors.{BIOMES, BLOCKS, WATER, left_out, named, see_through}
+import render.filter.{Filter}
+import render.shapes.{NONE, THIN, WHOLE, is_thin, shapes_of_states}
+import server.log.{Entry}
+import std.fs.{FsError, Kind as FileKind, list, metadata, read, read_part}
+import std.palette.{BitStorage}
+import storage.chunk.{HeldStart, StructureIndex}
+import storage.region.{External, file_name, index_of, stored_in, unpack_cut}
+import storage.regions.{RegionStorage}
+import world.block_facts.{state_fluids, state_map_colors}
+import world.pos.{ChunkPos}
+import world.states.{StateCodec}
+
+// The farthest region from the middle a world has chunks in, which end 30,000,000 blocks from it.
+const FARTHEST: i32 = 58594
+// The largest region file that's read, 2 GiB. 1,024 chunks, each as large as fits in one, take half.
+const MOST_REGION: u64 = 2147483648
+// The largest file of a chunk's own that's read, 32 MiB, which is what its bytes may inflate to.
+const MOST_CHUNK: u64 = 33554432
+// The most a chunk's NBT may take, as vanilla counts it, 256 MiB.
+const MOST_NBT: i64 = 268435456
+// The farthest a structure reaches from the chunk it starts in, in chunks, as the game has it.
+const REACH: i32 = 8
+
+/// What the blocks and biomes a saved chunk names look like.
+pub struct Palette {
+    states: StateCodec
+    // Each block state's map color number.
+    colors: List<u32>
+    // Each biome's color, by its full name.
+    biomes: Map<String, u32>
+    // Each block state's fluid, as `world.block_facts.state_fluids` has it, and its shape.
+    fluids: List<u32>
+    shapes: List<u16>
+    /// Which blocks there are, or none for all.
+    pub filter: Filter? = none
+}
+
+fn water() -> Look {
+    return Look { kind: Kind.Water, color: BLOCKS[usize(WATER)], through: true }
+}
+
+impl Palette {
+    pub fn new() -> Palette {
+        var biomes = Map<String, u32>()
+        for (name, color) in BIOMES {
+            biomes.insert("minecraft:{name}", color)
+        }
+        let blocks = builtin_registry(String("block")) else panic("there's no block registry")
+        return Palette { states: StateCodec.new(blocks), colors: state_map_colors(), biomes: biomes, fluids: state_fluids(), shapes: shapes_of_states() }
+    }
+
+    fn shows(self, name: String) -> bool {
+        return if let f = self.filter { f.shows(name) } else { true }
+    }
+
+    /// How the block a chunk's palette names looks.
+    pub fn block(self, entry: Tag) -> Look {
+        let named_by = match entry {
+            Tag.Str(id) => some(id.copy()),
+            Tag.Compound(fields) => text(fields, "id"),
+            _ => none,
+        }
+        let given = named_by else return clear()
+        let name = namespaced(given)
+        let shown = self.shows(name)
+        let state = match self.states.decode(entry) {
+            ok(s) => usize(s),
+            err(_) => return if shown { Look { kind: Kind.Solid, color: named(given) } } else { clear() },
+        }
+        let number = self.colors[state]
+        let wet = (self.fluids[state] >> 4) & 7 == 1 and self.shows(String("minecraft:water"))
+        if number == WATER {
+            // Kelp, seagrass and bubbles are drawn as the water they're in, so they go with it.
+            let dry = if let f = self.filter { f.leaves_out(String("minecraft:water")) } else { false }
+            return if not dry and (shown or wet) { water() } else { clear() }
+        }
+        if not shown {
+            return if wet { water() } else { clear() }
+        }
+        let short = name["minecraft:".len()..]
+        var look = Look { kind: if short == "bedrock" { Kind.Roof } else { Kind.Solid }, color: BLOCKS[usize(number)], shape: u32(self.shapes[state]), through: see_through(short), wet: wet }
+        if look.shape == NONE and self.fluids[state] != 0 {
+            // Lava, which the game has no outline for.
+            look.shape = WHOLE
+        } else if is_thin(short) {
+            look.shape += THIN
+        }
+        if number == 0 {
+            let color = left_out(short) else return clear()
+            let picked = if let f = self.filter { f.picks(name) } else { false }
+            look.kind = if picked { Kind.Solid } else { Kind.Clear }
+            look.color = color
+        }
+        return look
+    }
+
+    /// The color of the biome `name`.
+    pub fn biome(self, name: String) -> u32 {
+        let id = namespaced(name)
+        return self.biomes.get(id) ?? named(id)
+    }
+}
+
+/// A dimension's region files.
+pub struct World {
+    // Its `region` folder.
+    folder: String
+    // Its ID.
+    dimension: String
+    pub palette: Palette
+    /// Whether the structures of its chunks are read too.
+    pub structures: bool = false
+    // The region file opened last, whole, and whether it could be read.
+    bytes: List<u8> = List<u8>()
+    readable: bool = true
+}
+
+impl World {
+    /// The region files in `folder`, those of `dimension`.
+    pub fn new(folder: String, dimension: String) -> World {
+        return World { folder: folder.copy(), dimension: dimension.copy(), palette: Palette.new() }
+    }
+
+    /// The regions it has files of, each once. Fails where the folder can't be read.
+    pub fn regions(self) -> List<ChunkPos> ! FsError {
+        // `RegionStorage` takes such a folder for an empty one.
+        _ = try list(self.folder)
+        var out = List<ChunkPos>()
+        var seen = Set<ChunkPos>()
+        for r in RegionStorage.new(self.folder, false).regions() {
+            if r.x < -FARTHEST or r.x > FARTHEST or r.z < -FARTHEST or r.z > FARTHEST or seen.contains(r) {
+                continue
+            }
+            seen.insert(r)
+            // A name such as `r.01.0.mca` is no region's file, and something else can have a
+            // region's name, which reading might never come back from.
+            match metadata(self.path(r)) {
+                ok(m) => {
+                    if m.kind == FileKind.File {
+                        out.push(r)
+                    }
+                },
+                err(FsError.NotFound) => {},
+                err(_) => out.push(r),
+            }
+        }
+        return out
+    }
+
+    /// The first and last chunk its files of `regions` have, across and down, from the files'
+    /// headers alone, or none if there's no chunk in any. A file that can't be read may have any.
+    pub fn bounds(self, regions: List<ChunkPos>) -> (ChunkPos, ChunkPos)? {
+        var out: (ChunkPos, ChunkPos)? = none
+        for region in regions {
+            let header: List<u8> = match read_part(self.path(region), 0, 4096) {
+                ok(b) => b,
+                err(_) => [1; 4096],
+            }
+            for i in 0..header.len() / 4 {
+                if header[i * 4] == 0 and header[i * 4 + 1] == 0 and header[i * 4 + 2] == 0 and header[i * 4 + 3] == 0 {
+                    continue
+                }
+                let x = region.x * 32 + i32.wrap(i % 32)
+                let z = region.z * 32 + i32.wrap(i / 32)
+                out = some(match out {
+                    some((from, to)) => (ChunkPos { x: from.x.min(x), z: from.z.min(z) }, ChunkPos { x: to.x.max(x), z: to.z.max(z) }),
+                    none => (ChunkPos { x: x, z: z }, ChunkPos { x: x, z: z }),
+                })
+            }
+        }
+        return out
+    }
+
+    fn path(self, region: ChunkPos) -> String {
+        return "{self.folder}/{file_name(ChunkPos { x: region.x * 32, z: region.z * 32 })}"
+    }
+
+    // Whether the region opened last has the chunk at `pos`, readable or not.
+    fn has(self, pos: ChunkPos) -> bool {
+        return self.readable and stored_in(self.bytes, index_of(pos)) != none
+    }
+
+    /// The NBT the chunk at `pos`, in the region opened last, is saved as, or none where it isn't
+    /// there or can't be read. Where its bytes are cut off it's what there is of them, which may still
+    /// be all of the chunk.
+    pub fn saved(self, pos: ChunkPos) -> List<u8>? {
+        if not self.readable {
+            return none
+        }
+        var stored = stored_in(self.bytes, index_of(pos)) else return none
+        if let External.Missing(_) = stored.external {
+            // It's too large for the region file, so it has a file of its own.
+            let path = "{self.folder}/c.{pos.x}.{pos.z}.mcc"
+            match whole(path, MOST_CHUNK) {
+                ok(b) => stored.external = External.Bytes(b),
+                err(_) => return none,
+            }
+        }
+        var lines = List<Entry>()
+        return match unpack_cut(pos, stored, mut lines) {
+            ok(some(u)) => some(u.bytes),
+            _ => none,
+        }
+    }
+}
+
+impl Ground for World {
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>) {
+        self.bytes = List<u8>()
+        self.readable = true
+        match whole(self.path(region), MOST_REGION) {
+            ok(b) => self.bytes = b,
+            err(FsError.NotFound) => {},
+            err(_) => self.readable = false,
+        }
+    }
+
+    fn chunk(self, pos: ChunkPos) -> Found {
+        if not self.has(pos) {
+            return if self.readable { Found.Missing } else { Found.Unreadable }
+        }
+        let bytes = self.saved(pos) else return Found.Unreadable
+        var at: usize = 0
+        var accounter = Accounter.with_quota(MOST_NBT)
+        let root = match read_unnamed(bytes, mut at, mut accounter) {
+            ok(Tag.Compound(m)) => m,
+            _ => return Found.Unreadable,
+        }
+        return chunk_cells(pos, root, self.dimension, self.palette, self.structures)
+    }
+}
+
+// The bytes of the file at `path`. Fails where it's no plain file, or one of more than `most`.
+fn whole(path: String, most: u64) -> List<u8> ! FsError {
+    let m = try metadata(path)
+    if m.kind != FileKind.File or m.size > most {
+        fail FsError.BadPath
+    }
+    return try read(path)
+}
+
+/// The chunk of `dimension` at `pos` from its NBT, `root`, as it's saved, and with `structures` those
+/// in it.
+pub fn chunk_cells(pos: ChunkPos, root: own JavaHashMap<String, Tag>, dimension: String, palette: Palette, structures: bool = false) -> Found {
+    let version = int(root, "DataVersion") ?? -1
+    if version > DATA_VERSION {
+        return Found.Newer
+    }
+    var fields = root
+    if version < DATA_VERSION {
+        var warned = List<String>()
+        // The generator's name decides only what a server makes anew once it has the chunk.
+        let context = ChunkContext { dimension: dimension.copy(), generator: none }
+        let upgraded = fix_chunk(trimmed(fields, version, structures), version, context, mut warned) else return Found.Unreadable
+        fields = upgraded
+    }
+    // One read while a server moves its chunks can be another's.
+    if int(fields, "xPos") != some(pos.x) or int(fields, "zPos") != some(pos.z) {
+        return Found.Unreadable
+    }
+    if not finished(fields, version) {
+        if structures {
+            if let saved = fields.remove("structures") {
+                let (starts, _) = structures_of(saved, pos)
+                return Found.Unfinished(starts)
+            }
+        }
+        return Found.Missing
+    }
+    var sections = match fields.remove("sections") {
+        some(Tag.List(items)) => items,
+        _ => return Found.Unreadable,
+    }
+    var made = List<(i32, Layer)>()
+    while let item = sections.pop() {
+        let Tag.Compound(section) = item else return Found.Unreadable
+        var parts = section
+        // Its height as the server reads it, a byte whatever it's saved as, so that a damaged one
+        // can't ask for more than 256 layers.
+        let y = i32(byte(parts, "Y"))
+        // A section of nothing but light, past the world's top and bottom.
+        let saved = parts.remove("block_states") else continue
+        let blocks = grid(saved, 4, 1, |entry: Tag| some(palette.block(entry))) else return Found.Unreadable
+        var biomes = Grid<u32> { values: [], which: none }
+        // A chunk from before a biome was saved for each block has one for every 4 × 4 × 4.
+        let (key, each) = if parts.contains("biomes") { ("biomes", 1) } else { ("noise_biomes", 4) }
+        if let b = parts.remove(key) {
+            let named_ones = grid(b, 1, each, |entry: Tag| match entry {
+                Tag.Str(name) => some(palette.biome(name)),
+                _ => none,
+            }) else return Found.Unreadable
+            biomes = named_ones
+        }
+        made.push((y, Layer { blocks: blocks, biomes: biomes }))
+    }
+    if made.is_empty() {
+        return Found.Missing
+    }
+    var bottom = made[0].0
+    var top = bottom
+    for (y, _) in made {
+        bottom = bottom.min(y)
+        top = top.max(y)
+    }
+
+    var layers = List<Layer?>()
+    for _ in bottom..top + 1 {
+        layers.push(none)
+    }
+    while let (y, layer) = made.pop() {
+        layers[usize.wrap(y - bottom)] = some(layer)
+    }
+    var out = Cells { bottom: bottom, layers: layers }
+    if structures {
+        if let saved = fields.remove("structures") {
+            let (starts, started_in) = structures_of(saved, pos)
+            out.starts = starts
+            out.started_in = started_in
+        }
+    }
+    return Found.Chunk(out)
+}
+
+// The structures that start in the chunk at `pos`, from its `structures`, and those that reach into it,
+// each with the other chunk where it starts. A start with no pieces is what's kept of one that wasn't
+// made.
+fn structures_of(saved: Tag, pos: ChunkPos) -> (List<HeldStart>, List<(String, ChunkPos)>) {
+    let index = StructureIndex.of(saved)
+    var starts = List<HeldStart>()
+    for s in index.starts {
+        if s.whole != none {
+            starts.push(s.copy())
+        }
+    }
+    var others = List<(String, ChunkPos)>()
+    for (id, chunks) in index.references {
+        for key in chunks {
+            let at = ChunkPos { x: i32.wrap(key), z: i32.wrap(key >> 32) }
+            if reaches(at.x, pos.x) and reaches(at.z, pos.z) and at != pos {
+                others.push((id.copy(), at))
+            }
+        }
+    }
+    return (starts, others)
+}
+
+fn reaches(from: i32, to: i32) -> bool {
+    return (i64(from) - i64(to)).abs() <= i64(REACH)
+}
+
+// A chunk of an older `version` with only what a picture is made from, so that nothing else in it
+// costs an upgrade: its structures only where they're asked for.
+fn trimmed(root: own JavaHashMap<String, Tag>, version: i32, structures: bool) -> JavaHashMap<String, Tag> {
+    var kept: List<str> = ["DataVersion", "Level", "xPos", "zPos", "Status", "status", "sections", "below_zero_retrogen", "retrogen"]
+    var kept_level: List<str> = ["xPos", "zPos", "Status", "Sections", "Biomes", "TerrainPopulated", "LightPopulated", "convertedFromAlphaFormat", "TileEntities"]
+    if structures {
+        kept.push("structures")
+        kept_level.push("Structures")
+    }
+    var out = only(root, kept)
+    if let whole_level = take_compound(mut out, "Level") {
+        var level = only(whole_level, kept_level)
+        // Up to 1451 a block's kind can be in its block entity: a bed's color, a pot's flower.
+        let entities = level.remove("TileEntities")
+        if version <= 1451 {
+            if let Tag.List(items) = entities ?? Tag.End {
+                level.insert("TileEntities", Tag.List(each_only(items, ["id", "x", "y", "z", "note", "powered", "color", "Item", "Data", "SkullType", "Rot", "Base"])))
+            }
+        }
+        trim_sections(mut level, "Sections")
+        if let sections = level.remove("Sections") {
+            level.insert("Sections", without_light_past_edges(sections))
+        }
+        out.insert("Level", Tag.Compound(level))
+    }
+    trim_sections(mut out, "sections")
+    return out
+}
+
+// The chunk's sections, at `key`, with only their blocks and biomes.
+fn trim_sections(fields: mut JavaHashMap<String, Tag>, key: str) {
+    match fields.remove(key) {
+        some(Tag.List(items)) => fields.insert(String(key), Tag.List(each_only(items, ["Y", "Palette", "BlockStates", "Blocks", "Data", "Add", "block_states", "biomes", "noise_biomes"]))),
+        some(other) => fields.insert(String(key), other),
+        none => {},
+    }
+}
+
+// A chunk's sections without those of nothing but light under and over the 16 a world had before
+// 1.18. The upgrade would fill them with air, as if the world went on there.
+fn without_light_past_edges(sections: own Tag) -> Tag {
+    let Tag.List(items) = sections else return sections
+    var kept = List<Tag>()
+    for item in items {
+        if let Tag.Compound(s) = item {
+            let y = byte(s, "Y")
+            if (y < 0 or y > 15) and not s.contains("Palette") and not s.contains("Blocks") {
+                continue
+            }
+        }
+        kept.push(item.copy())
+    }
+    return Tag.List(kept)
+}
+
+// `items`, each that's a compound with only its fields named in `keys`.
+fn each_only(items: own List<Tag>, keys: List<str>) -> List<Tag> {
+    var from = items
+    var out = List<Tag>()
+    while let item = from.pop() {
+        out.push(match item {
+            Tag.Compound(m) => Tag.Compound(only(m, keys)),
+            other => other,
+        })
+    }
+    out.reverse()
+    return out
+}
+
+// The fields of `given` named in `keys`.
+fn only(given: own JavaHashMap<String, Tag>, keys: List<str>) -> JavaHashMap<String, Tag> {
+    var from = given
+    var out = JavaHashMap<String, Tag>()
+    for key in keys {
+        if let value = from.remove(key) {
+            out.insert(String(key), value)
+        }
+    }
+    return out
+}
+
+// Whether the game has finished the chunk, which `version` saved: made it whole, or did before an
+// update that has more to add to it.
+fn finished(fields: JavaHashMap<String, Tag>, version: i32) -> bool {
+    if text(fields, "status") == some("minecraft:full") {
+        return true
+    }
+    let more = fields.find("retrogen") else return false
+    let Tag.Compound(m) = more else return false
+    let target = text(m, "target_status") else return false
+    return match target {
+        "minecraft:full" => true,
+        // What's left of a chunk made whole before 1.13, or before 1.18 put more ground below it.
+        "minecraft:spawn" => version < 1466 or byte(m, "has_below_zero_retrogen") != 0,
+        // The same of one from before 1.13 whose light wasn't worked out.
+        "minecraft:features" => version < 1466,
+        _ => false,
+    }
+}
+
+// A section's blocks or biomes from their `palette` and `data`, one for every `each` blocks each
+// way, with each palette entry as `look` gives it, in as many bits as the palette takes and no fewer
+// than `least`: none where they don't read.
+fn grid<T: Copy, F: Fn(Tag) -> T?>(saved: own Tag, least: i32, each: i32, look: F) -> Grid<T>? {
+    let Tag.Compound(m) = saved else return none
+    var fields = m
+    let Tag.List(entries) = fields.remove("palette") else return none
+    if entries.is_empty() {
+        return none
+    }
+    var values = List<T>()
+    for e in entries {
+        let value = look(e) else return none
+        values.push(value)
+    }
+    if values.len() == 1 {
+        return some(Grid<T> { values: values, which: none, each: each })
+    }
+    var bits = least
+    while (1usize << usize.wrap(bits)) < values.len() {
+        bits += 1
+    }
+    let longs = match fields.remove("data") {
+        some(Tag.LongArray(l)) => l,
+        _ => return none,
+    }
+    let across = usize.wrap(16 / each)
+    return match BitStorage.from_longs(bits, across * across * across, longs) {
+        ok(which) => some(Grid<T> { values: values, which: some(which), each: each }),
+        err(_) => none,
+    }
+}
+
+// As vanilla's `getByteOr` with 0: the low byte of a whole number.
+fn byte(fields: JavaHashMap<String, Tag>, key: str) -> i8 {
+    return if let t = fields.find(key) { t.byte_value() ?? 0 } else { 0 }
+}
+
+fn int(fields: JavaHashMap<String, Tag>, key: str) -> i32? {
+    return if let t = fields.find(key) { t.int_value() } else { none }
+}
+
+fn text(fields: JavaHashMap<String, Tag>, key: str) -> String? {
+    if let t = fields.find(key) {
+        if let Tag.Str(s) = t {
+            return some(s.copy())
+        }
+    }
+    return none
+}

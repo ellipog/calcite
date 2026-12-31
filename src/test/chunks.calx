@@ -5,7 +5,9 @@
 /// player's; and that chunks that aren't ready wait, in their place, until they are.
 module test.chunks
 
-import server.chunks.{ChunkSender, Chunks, NEAR, Next, Spiral, chunks_held, column, in_view, in_view_all, in_view_count}
+import server.chunks.{ChunkSender, Chunks, LightSource, NEAR, Next, Spiral, chunks_held, column, in_view, in_view_all, in_view_count}
+import std.bytes.{i32_le, u32_le, u64_le}
+import world.light_again.{LightAgain, MAX_LIGHT_AGAIN}
 import world.pos.{ChunkPos}
 
 // Every chunk is ready.
@@ -51,6 +53,31 @@ impl Chunks for Gate {
     fn ready(self, pos: ChunkPos) -> bool {
         return not self.closed.contains(pos.pack())
     }
+}
+
+// Light that's been through `done` of what it was told, and how often it was asked.
+struct Lamps {
+    told: u64 = 0
+    done: u64 = 0
+    gone: bool = false
+}
+
+impl LightSource for Lamps {
+    fn may_have_light(self, pos: ChunkPos) -> bool { return not self.gone }
+
+    fn ask_light_after(mut self, pos: ChunkPos) -> u64 {
+        self.told += 1
+        return self.told
+    }
+
+    fn has_light_after(self, pos: ChunkPos, after: u64) -> bool {
+        return self.done >= after
+    }
+}
+
+// The light of the chunk at 0, 0 in its sections from `low` to `high`.
+fn ask(low: i32, high: i32) -> List<LightAgain> {
+    return [LightAgain { chunk: 0, lowest: low, highest: high }]
 }
 
 fn check_int(got: i64, want: i64) {
@@ -195,6 +222,64 @@ fn batch(sender: mut ChunkSender, reference: mut Reference, spiral: mut Spiral, 
     return got.len()
 }
 
+// Compare the exported bits with the independent queue while the center, width and
+// radius change. In particular, a chunk in view may still be waiting for its first batch.
+fn snapshot(sender: ChunkSender, reference: Reference, center: ChunkPos, view: i32) {
+    var data = List<u8>()
+    assert(sender.write_sent(73, 1048576, mut data))
+    assert(u32_le(data, 0) == 32 and i32_le(data, 4) == view and u64_le(data, 8) == 73)
+    assert(i32_le(data, 16) == center.x and i32_le(data, 20) == center.z and u32_le(data, 28) == 0)
+    let width = i32_le(data, 24)
+    assert(width == 2 * view + 3)
+    assert(data.len() == 32 + 8 * ((usize.wrap(width * width) + 63) / 64))
+    // Every bit of the square, those outside the view and those that fill it up included.
+    var count = 0usize
+    for bit in 0..(data.len() - 32) * 8 {
+        let set = (u32(data[32 + bit / 8]) & (1u32 << (bit % 8))) != 0
+        let at = i32.wrap(bit)
+        let p = ChunkPos { x: center.x - view - 1 + at / width, z: center.z - view - 1 + at % width }
+        assert(set == (at < width * width and sender.has(p)))
+        if set { count += 1 }
+    }
+    assert(count + reference.pending.len() == in_view_all(center, view).len())
+    for p in reference.pending { assert(not sender.has(p)) }
+}
+
+fn snapshot_bounds() {
+    var sender = ChunkSender()
+    var data = List<u8>()
+    assert(not sender.write_sent(1, 31, mut data))
+    assert(sender.write_sent(1, 32, mut data) and data.len() == 32)
+    assert(i32_le(data, 24) == 0)
+    sender.move_to(ChunkPos { x: -20, z: 4 }, 1024)
+    assert(sender.write_sent(1, 1048576, mut data))
+    let n = data.len()
+    assert(n == 32 + 8 * ((2051usize * 2051 + 63) / 64))
+    assert(not sender.write_sent(1, n - 1, mut data) and data.len() == n)
+    // The sender's own square stays wide, and what's given fits the view.
+    sender.move_to(ChunkPos { x: 30, z: -4 }, 2)
+    assert(sender.write_sent(1, n, mut data))
+    assert(i32_le(data, 4) == 2 and i32_le(data, 24) == 7 and data.len() == 40)
+}
+
+// The chunks of a batch count once it's queued, and no others change meanwhile.
+fn held_out(sender: mut ChunkSender) {
+    let had = sender.view_chunks().filter(|p| sender.has(p))
+    assert(had.len() > 3)
+    var before = List<u8>()
+    assert(sender.write_sent(1, 1048576, mut before))
+    let going: List<ChunkPos> = [had[0], had[had.len() / 2]]
+    sender.hold_out(going.copy())
+    var data = List<u8>()
+    assert(sender.write_sent(1, 1048576, mut data))
+    var fewer = 0
+    for i in 32..data.len() { fewer += before[i].count_ones() - data[i].count_ones() }
+    assert(fewer == 2)
+    for p in had { assert(sender.has(p) and sender.sent_now(p) == not going.contains(p)) }
+    sender.hold_out([])
+    assert(sender.write_sent(1, 1048576, mut data) and data == before)
+}
+
 fn sending() {
     var seed: u64 = 7
     var sender = ChunkSender()
@@ -203,6 +288,8 @@ fn sending() {
     var center = ChunkPos { x: 0, z: 0 }
     var view = 3
     step(mut sender, mut reference, mut spiral, center, 0, center, view)
+    snapshot_bounds()
+    snapshot(sender, reference, center, view)
     for turn in 0..600 {
         let old = center
         let old_view = view
@@ -220,7 +307,9 @@ fn sending() {
         for _ in 0..roll(mut seed, 4) {
             _ = batch(mut sender, mut reference, mut spiral, center, f32.nearest(f64(1 + roll(mut seed, 64))))
         }
+        snapshot(sender, reference, center, view)
     }
+    held_out(mut sender)
     // What's left goes in the same order, and then nothing's left of either.
     while batch(mut sender, mut reference, mut spiral, center, 64.0) > 0 {
     }
@@ -613,6 +702,194 @@ fn stable_ready_ties() {
     println("ok stable ready ties")
 }
 
+// Single chunks asked for go first and once, in the order they were asked for, and only those the client has.
+fn one_first() {
+    var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32).in_batches(1)
+    var spiral = Spiral()
+    spiral.fit(3)
+    let center = ChunkPos { x: 0, z: 0 }
+    sender.move_to(center, 3)
+    sender.mark_all()
+    var gate = Gate()
+    sender.moved(center, -1, gate)
+    let far = ChunkPos { x: 3, z: 1 }
+    let near = ChunkPos { x: 0, z: -1 }
+    // The client has none yet.
+    sender.send_first_again([far.pack()])
+    check_int(i64.wrap(sender.to_send_again()), 0)
+    var had = 0usize
+    for _ in 0..60 {
+        had += sender.next_batch(mut spiral, mut gate).len()
+        sender.batch_received(9.0f32)
+    }
+    assert(sender.has(far) and sender.has(near), "the client has {had} chunks, but not both of these")
+
+    // By itself, without the others, and the client keeps it meanwhile.
+    sender.send_first_again([far.pack()])
+    assert(not sender.idle_tick_no_chunks(), "a tick with a chunk to send again was idle")
+    assert(sender.has(far), "the client lost the chunk it's sent again")
+    assert(sender.next_batch(mut spiral, mut gate) == [far], "another chunk was sent than the one asked for")
+    sender.batch_received(9.0f32)
+    check_int(i64.wrap(sender.next_batch(mut spiral, mut gate).len()), 0)
+
+    // Ahead of all of them, and not once more with them. One far out of the view isn't sent.
+    sender.send_again(center)
+    let all = sender.to_send_again()
+    sender.send_first_again([far.pack(), near.pack(), far.pack(), ChunkPos { x: 50, z: 50 }.pack()])
+    check_int(i64.wrap(sender.to_send_again()), i64.wrap(all))
+    var again = List<ChunkPos>()
+    for _ in 0..60 {
+        again.extend(sender.next_batch(mut spiral, mut gate))
+        sender.batch_received(9.0f32)
+    }
+    check_int(i64.wrap(again.len()), i64.wrap(all))
+    assert(again[0] == far and again[1] == near, "sent first: {again[0].x}, {again[0].z} and {again[1].x}, {again[1].z}")
+    for i in 1..again.len() { assert(not again[..i].contains(again[i]), "{again[i].x}, {again[i].z} was sent again twice") }
+}
+
+// Light asked for goes once light has been through what it was told by then, one for each chunk, and
+// what's asked for meanwhile waits its turn behind it. None goes for a chunk the client hasn't.
+fn light_once_more() {
+    var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32).in_batches(1)
+    var spiral = Spiral()
+    spiral.fit(3)
+    let center = ChunkPos { x: 0, z: 0 }
+    sender.move_to(center, 3)
+    sender.mark_all()
+    var gate = Gate()
+    sender.moved(center, -1, gate)
+    var lamps = Lamps()
+    _ = sender.light_again(ask(1, 1))
+    check_int(i64.wrap(sender.next_light(mut lamps).len()), 0)
+    assert(not sender.owes_light() and lamps.told == 0, "light was asked for a chunk the client hasn't")
+    for _ in 0..60 {
+        _ = sender.next_batch(mut spiral, mut gate)
+        sender.batch_received(9.0f32)
+    }
+
+    _ = sender.light_again(ask(1, 2))
+    check_int(i64.wrap(sender.next_light(mut lamps).len()), 0)
+    // Two more meanwhile, which go as one behind the first.
+    _ = sender.light_again(ask(4, 4))
+    _ = sender.light_again(ask(0, 1))
+    check_int(i64.wrap(sender.next_light(mut lamps).len()), 0)
+    check_int(i64.wrap(lamps.told), 1)
+    lamps.done = 1
+    let first = sender.next_light(mut lamps)
+    assert(first.len() == 1 and first[0].lowest == 1 and first[0].highest == 2, "{first.len()} went first")
+    assert(sender.owes_light() and lamps.told == 2, "what was asked for meanwhile is lost")
+    lamps.done = 2
+    let then = sender.next_light(mut lamps)
+    assert(then.len() == 1 and then[0].lowest == 0 and then[0].highest == 4, "{then.len()} went behind it")
+    assert(not sender.owes_light(), "there's light to send, and none was asked for")
+
+    // One whose chunk is unloaded doesn't wait for ever, asked for already or not.
+    _ = sender.light_again(ask(1, 1))
+    check_int(i64.wrap(sender.next_light(mut lamps).len()), 0)
+    _ = sender.light_again(ask(2, 2))
+    lamps.gone = true
+    check_int(i64.wrap(sender.next_light(mut lamps).len()), 0)
+    assert(not sender.owes_light(), "the light of an unloaded chunk is still waited for")
+    lamps.gone = false
+
+    // All chunks once more bring their light, so none is owed then.
+    _ = sender.light_again(ask(1, 1))
+    sender.mark_all()
+    assert(not sender.owes_light(), "light is still owed with all chunks to come")
+
+    // There's room for the light of so many chunks, and one more is refused, but not one that waits.
+    var many = List<LightAgain>()
+    for i in 0..i32.wrap(MAX_LIGHT_AGAIN) { many.push(LightAgain { chunk: ChunkPos { x: i, z: 0 }.pack(), lowest: 1, highest: 1 }) }
+    assert(sender.light_again(many) and sender.light_again(many), "the light of {many.len()} chunks had no room")
+    assert(not sender.light_again([LightAgain { chunk: ChunkPos { x: -1, z: 0 }.pack(), lowest: 1, highest: 1 }]), "one too many had room")
+}
+
+// A client with chunks still to get is sent those it has once more, `send_again`: behind those it
+// lacks, nearest first, each once, in the same batches, while it still has them. One that left the
+// view isn't sent, and one that isn't ready waits till it is.
+fn once_more() {
+    for view in [3, 40] {
+        var sender = ChunkSender.with_rate(64, 1.0f32, 1.0f32).in_batches(1)
+        var spiral = Spiral()
+        spiral.fit(view)
+        let center = ChunkPos { x: 0, z: 0 }
+        sender.move_to(center, view)
+        sender.mark_all()
+        var gate = Gate()
+        sender.moved(center, -1, gate)
+        // Nothing to send again yet.
+        sender.send_again(center)
+        check_int(i64.wrap(sender.to_send_again()), 0)
+        var had = List<ChunkPos>()
+        for _ in 0..3 {
+            had.extend(sender.next_batch(mut spiral, mut gate))
+            sender.batch_received(9.0f32)
+        }
+        check_int(i64.wrap(had.len()), 27)
+        let player = ChunkPos { x: 1, z: 0 }
+        sender.send_again(player)
+        // Asked for twice, it starts over.
+        sender.send_again(player)
+        check_int(i64.wrap(sender.to_send_again()), 27)
+        assert(not sender.idle_tick_no_chunks(), "a tick with chunks to send again was idle")
+        let shut = ChunkPos { x: 0, z: 1 }
+        gate.closed.insert(shut.pack())
+        var again = List<ChunkPos>()
+        for _ in 0..1000 {
+            for c in had { check_int(if sender.has(c) { 1 } else { 0 }, 1) }
+            let got = sender.next_batch(mut spiral, mut gate)
+            assert(got.len() <= 9, "{got.len()} chunks in a tick of 9")
+            for c in got {
+                if had.contains(c) {
+                    again.push(c)
+                } else {
+                    assert(again.is_empty(), "a chunk was sent again before one the client lacks")
+                }
+            }
+            sender.batch_received(9.0f32)
+            if again.len() == 26 { break }
+        }
+        check_int(i64.wrap(again.len()), 26)
+        for i in 1..again.len() {
+            assert(again[i - 1].distance_squared(player) <= again[i].distance_squared(player), "sent again out of order: {again}")
+            assert(not again[..i].contains(again[i]), "{again[i].x}, {again[i].z} was sent again twice")
+        }
+        assert(not again.contains(shut), "a chunk that isn't ready was sent again")
+        check_int(i64.wrap(sender.to_send_again()), 1)
+        gate.closed.clear()
+        assert(sender.next_batch(mut spiral, mut gate) == [shut], "the chunk that came to be ready wasn't sent again")
+        sender.batch_received(9.0f32)
+        check_int(i64.wrap(sender.to_send_again()), 0)
+        check_int(i64.wrap(sender.next_batch(mut spiral, mut gate).len()), 0)
+        // One that left the view meanwhile isn't.
+        sender.send_again(player)
+        let left = sender.to_send_again()
+        let gone = again[0]
+        assert(sender.drop_chunk(gone), "the client didn't have {gone.x}, {gone.z}")
+        let next = sender.next_batch(mut spiral, mut gate)
+        check_int(i64.wrap(next.len()), 9)
+        assert(not next.contains(gone), "a chunk the client no longer has was sent again")
+        check_int(i64.wrap(sender.to_send_again()), i64.wrap(left - 10))
+    }
+    // A client may ask for its whole view in a tick, but gets no more than vanilla's most again.
+    var sender = ChunkSender.with_rate(0, 1.0f32, 1.0f32).in_batches(1)
+    var spiral = Spiral()
+    spiral.fit(10)
+    let center = ChunkPos { x: 0, z: 0 }
+    sender.move_to(center, 10)
+    sender.mark_all()
+    var gate = Gate()
+    sender.moved(center, -1, gate)
+    sender.batch_received(5000.0f32)
+    let all = sender.next_batch(mut spiral, mut gate).len()
+    assert(all > 300 and sender.all_sent(), "{all} chunks went in a tick")
+    sender.batch_received(5000.0f32)
+    sender.send_again(center)
+    check_int(i64.wrap(sender.next_batch(mut spiral, mut gate).len()), 64)
+    check_int(i64.wrap(sender.to_send_again()), i64.wrap(all - 64))
+    println("ok once more")
+}
+
 pub fn main() {
     columns()
     held()
@@ -624,5 +901,8 @@ pub fn main() {
     vanilla_join()
     from_player()
     stable_ready_ties()
+    once_more()
+    one_first()
+    light_once_more()
     println("ok")
 }

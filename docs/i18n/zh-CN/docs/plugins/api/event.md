@@ -1,9 +1,9 @@
 ---
-title: 事件
-description: calcite_v1 事件组中的函数。
+title: 事件函数
+description: 订阅服务器事件，更改或取消事件，并定义插件自己的事件。
 ---
 
-# 事件
+# 事件函数
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
@@ -11,7 +11,7 @@ description: calcite_v1 事件组中的函数。
 
 ## event_subscribe
 
-让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。
+让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。 `player_teleport_result`、`player_drop_result` 和 `terrain_result` 还需要 `world_write`。`plugin_broadcast` 需要 `broadcast_filter`。订阅 `service_change` 还需 `messaging`。`player_profile_result` 还需要 `net_http`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,11 +30,11 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 ## event_cancel
 
-取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。`player_break_check` 或 `block_break_check` 中的否决不可撤销，尝试撤销会返回 `denied`。
+取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。`player_break_check`、`block_break_check` 或 `player_sign_command` 中的否决不可撤销，尝试撤销会返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 75 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 76 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ int32_t calcite_v1_event_cancelled(uint64_t ctx);
 
 ## event_set_field
 
-修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
+修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于内置事件，值的类型错误或超出字段范围，或者物品（单独或在列表中）无效或无法保存（例如缺少 `id`、物品未知或数据嵌套过深）时，返回 `bad_argument`。`block_break` 的 `drops` 也不能包含耐久已耗尽的工具。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 77 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | 不绑定协议版本 |
+| 79 | 1.0 | region, global, server, live | `messaging` | `plugin_events` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,71 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | 事件名称。 |
 
 结果： `u32`. 事件 ID。
+
+## event_flags
+
+处理程序可以对当前事件做什么：能否取消它或修改它的某个字段，以及它目前是否已被取消。有些事件并非总能取消，例如 `block_break`，因此在执行以取消事件为前提的操作之前请先读取。`observe` 处理程序不会得到 `cancellable` 或 `writable`。在事件处理程序之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+结果： [`enum:EventFlag`](types.md#eventflag). `EventFlag` 位。
+
+## event_subscribe_filtered
+
+只针对通过过滤器的实体订阅事件，其他实体不会调用处理器。适用于 `entity_death`、`entity_land`、`mob_block_contact`、`player_attack_entity`、`player_spin_contact`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`sulfur_launch`、`projectile_hit`、`projectile_enter_liquid`、`portal_use` 和 `portal_exit`，其他事件返回 `bad_argument`。对于这两个弹射物事件，过滤器都检查弹射物本身。无论是否带过滤器，插件在每个优先级只能订阅同一事件一次，第二次返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | 事件 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 处理器何时运行。 |
+| `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
+
+结果： [`handle:subscription`](README.md#handles). 订阅。
+
+## event_set_required
+
+设置插件被禁用后，玩家能否在没有该插件优先级为 `priority` 的 `player_break_check` 处理程序的情况下继续破坏方块。除非通过此调用另行设置，否则处理程序是必需的：其插件被禁用期间，所有破坏都会被拒绝，直到服务器重启。`required` 为 false 时，没有它也可以继续破坏。插件运行期间，处理程序的某次调用失败仍会拒绝那一次破坏。对其他事件返回 `unsupported`，对从不阻止破坏的 `observe` 返回 `bad_argument`，若插件未以 `priority` 订阅则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | `player_break_check` 的 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 订阅该处理程序时的优先级。 |
+| `required` | `bool` | 没有该处理程序时是否拒绝破坏。 |
+
+成功时返回 0。
+
+## event_mend_plan
+
+在 `item_mend` 中预览本次修补，计入目前对目标、修补量和剩余经验的所有修改。取消修补或目标无效时不消耗经验。在此事件之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 Int 类型的 `target`、`amount`、`spent` 和 `left`，以及 Byte 类型的 `cancelled`。修补量以目标的损伤值为上限。后续处理器仍可修改此方案。

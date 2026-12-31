@@ -42,7 +42,7 @@ pub fn signal<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32, wi
 fn vanilla_signal<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32, wires: bool) -> i32 ! Thrown {
     let state = try r.state(f, x, y, z)
     let given = try vanilla_weak_of(f, r, state, x, y, z, d, wires)
-    if redstone_conductor_at(f, r, state, x, y, z) {
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
         return given.max(try vanilla_strongly_powered(f, r, x, y, z, wires))
     }
     return given
@@ -51,7 +51,7 @@ fn vanilla_signal<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32
 fn routed_signal<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32, wires: bool) -> i32 ! Thrown {
     let state = try r.state(f, x, y, z)
     let given = try routed_weak_of(f, r, state, x, y, z, d, wires)
-    if redstone_conductor_at(f, r, state, x, y, z) {
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
         return given.max(try routed_strongly_powered(f, r, x, y, z, wires))
     }
     return given
@@ -163,6 +163,45 @@ pub fn best_neighbour_signal_with<R: BlockAccess, const ROUTED: usize>(f: Facts,
     return most
 }
 
+/// How far along X and Z from a block its signals are read: a block beside it passes on the strong
+/// power of dust beside that, which points where the blocks around it let it (D3033).
+pub const SIGNAL_REACH: i32 = 3
+// How many steps from it the blocks are that give or pass on those signals.
+const POWER_STEPS: i32 = 2
+
+/// The signals on the six sides of the block at x, y, z, each four bits a side in `Direction`'s
+/// order, for a plugin that asks (D3033): what the block on each side gives it, `getSignal`, and
+/// powers it with, `getDirectSignal`; what it gives each; and the power of the dust on each side.
+pub fn side_signals<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> (u32, u32, u32, u32) ! Thrown {
+    var (received, direct, given, dust) = (0u32, 0u32, 0u32, 0u32)
+    for d in 0..6 {
+        let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
+        let side = u32.wrap(d) * 4
+        received |= u32.wrap((try signal(f, r, nx, ny, nz, d, true)).max(0).min(15)) << side
+        direct |= u32.wrap((try direct_signal(f, r, nx, ny, nz, d, true)).max(0).min(15)) << side
+        given |= u32.wrap((try signal(f, r, x, y, z, opposite(d), true)).max(0).min(15)) << side
+        let beside = try r.state(f, nx, ny, nz)
+        if f.is(beside, f.ids.redstone_wire) { dust |= u32.wrap(f.wire_power(beside)) << side }
+    }
+    return (received, direct, given, dust)
+}
+
+/// Whether a plugin's `redstone_power` rule decides for a block whose power the signals at x, y, z
+/// come from.
+pub fn power_ruled<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let rules = r.block_rules() else return false
+    if not rules.has_power() { return false }
+    for dx in -POWER_STEPS..=POWER_STEPS {
+        for dy in -POWER_STEPS..=POWER_STEPS {
+            for dz in -POWER_STEPS..=POWER_STEPS {
+                if dx.abs() + dy.abs() + dz.abs() > POWER_STEPS { continue }
+                if rules.claims(f.block(try r.state(f, x + dx, y + dy, z + dz)), RULE_POWER) { return true }
+            }
+        }
+    }
+    return false
+}
+
 /// `SignalGetter.getControlInputSignal`: what the block at x, y, z gives the side of a diode,
 /// toward `d`: a diode's strong signal; or, unless `diodes_only`, the redstone block's 15,
 /// wire's power, or another source's strong signal.
@@ -238,6 +277,7 @@ fn routed_strong_of<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
 }
 
 fn rule_power<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32, d: i32, direct: bool, wires: bool) -> i32? {
+    if let kept = r.kept_power(x, y, z, d, direct) { return some(kept) }
     let rules = r.block_rules() else return none
     let block = f.block(state)
     if not rules.claims(block, RULE_POWER) { return none }
@@ -360,7 +400,7 @@ fn wire_side_connects<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d:
     let nz = z + step_z(d)
     let next = try r.state(f, nx, y, nz)
     if up {
-        let placeable = f.is_a(f.block(next), "TrapDoorBlock") or try wire_holds(f, r, next, nx, y, nz)
+        let placeable = f.is_trapdoor(f.block(next)) or try wire_holds(f, r, next, nx, y, nz)
         if placeable and wire_joins(f, try r.state(f, nx, y + 1, nz), -1) {
             return true
         }
@@ -431,7 +471,7 @@ pub fn wire_side<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32,
     let nz = z + step_z(d)
     let next = try r.state(f, nx, y, nz)
     if up {
-        let placeable = f.is_a(f.block(next), "TrapDoorBlock") or try wire_holds(f, r, next, nx, y, nz)
+        let placeable = f.is_trapdoor(f.block(next)) or try wire_holds(f, r, next, nx, y, nz)
         if placeable and wire_joins(f, try r.state(f, nx, y + 1, nz), -1) {
             return String(if sturdy_face(f, r, next, nx, y, nz, opposite(d), FULL) { "up" } else { "side" })
         }
@@ -452,8 +492,11 @@ pub fn wire_holds<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z:
 }
 
 // `shouldRedstoneWireConnectTo` toward `d`, -1 for none: wire always, an observer from behind, a
-// repeater along it, any other signal source from a side.
+// repeater along it, any other signal source from a side, a custom block from the sides it says.
 fn wire_joins(f: Facts, state: u32, d: i32) -> bool {
+    if let sides = f.wire_sides(state) {
+        return sides & (1u32 << u32.wrap(if d < 0 { 6 } else { d })) != 0
+    }
     let block = f.block(state)
     if block == f.ids.redstone_wire {
         return true

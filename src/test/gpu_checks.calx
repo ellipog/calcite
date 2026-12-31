@@ -1,0 +1,237 @@
+/// Checks what a worker does with what the graphics card gave of a chunk (D2619), without a card:
+/// this test's own program stands in for its process, and knows what a world of air comes to. The
+/// first chunks and one in 16 after are worked out here too, chunks that are right are made of what
+/// it gave, and one that's wrong is found at a check, whether it's a corner, a block, a height or no
+/// number at all, is made here instead, and has the card off for good.
+module test.gpu_checks
+
+import gpu.helper.{MARK, SAY_DONE, SAY_HERE, SAY_READY, this_build}
+import gpu.plan.{put_count, put_text, put_u32, u32_of}
+import gpu.service.{CHECKED_FIRST, CHECK_EVERY, CardSettings, CardSetup, CardUse, Standing, Ticket, Verdict, start_card}
+import json.tree.{parse}
+import pack.data.{Data, Place}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag as RegTag}
+import resources.identifier.{Identifier}
+import server.play.{block_states}
+import std.env.{args}
+import std.io.{flush, read_exact, write}
+import std.process.{current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+import worldgen.generator.{GenSetup, Job, Made, TerrainJob, Worker}
+
+// A world of air: its density goes from -1 at the bottom to -385 at the top, a block at a time.
+const HEIGHT: usize = 384
+const UP: usize = 49
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn files() -> Shared<Data> {
+    var out = List<(String, Place)>()
+    for n in ["clay_bands_offset", "surface", "surface_secondary", "badlands_pillar", "badlands_pillar_roof", "badlands_surface", "iceberg_pillar", "iceberg_pillar_roof", "iceberg_surface"] {
+        out.push(("data/minecraft/worldgen/noise/{n}.json", Place.Bytes(String(#"{"base_octave":-1}"#).to_bytes())))
+    }
+    out.push((String("data/minecraft/worldgen/biome/plains.json"), Place.Bytes(String(#"{"has_precipitation":false,"temperature":0.8,"downfall":0.4,"carvers":[],"features":[]}"#).to_bytes())))
+    out.push((String("data/minecraft/tags/worldgen/feature/can_spawn_from_bone_meal.json"), Place.Bytes(String(#"{"values":[]}"#).to_bytes())))
+    return Shared(Data.new([], out))
+}
+
+// The world of air, with the card or without.
+fn setup(data: Shared<Data>, card: own CardSetup?) -> GenSetup {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    var blocks: usize = 0
+    var fluids: usize = 0
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        if names[i] == "block" { blocks = i }
+        if names[i] == "fluid" { fluids = i }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.tags.push(RegTag { name: Identifier { namespace: "minecraft", path: "mineshaft_blocking" }, values: [] })
+    let table = block_states(Registries { synced: [biomes.copy()], builtin: builtin.copy(), world: [] })!
+    let density = String(#"{"type":"minecraft:upscale","input":{"type":"minecraft:negate","input":{"type":"minecraft:distance_to_point","point":[-1,-65,-113],"metric":"manhattan"}},"x":{"cell_size":4,"mode":"interpolate_linear"},"y":{"cell_size":8,"mode":"interpolate_linear"},"z":{"cell_size":4,"mode":"interpolate_linear"}}"#)
+    let noise = String(#"{"legacy_random_source":false,"disable_mob_generation":true,"sea_level":-200,"default_fluid":"minecraft:water","noise":{"min_y":-64,"height":384},"noise_router":{"temperature":0.0,"vegetation":0.0,"continents":0.0,"erosion":0.0,"depth":0.0,"ridges":0.0,"final_density":DENSITY,"chunk_surface_level":0.0},"material_rule":{"type":"minecraft:sequence","sequence":[]}}"#).replace("DENSITY", density)
+    return GenSetup {
+        settings: String("minecraft:overworld"),
+        inline_settings: some(parse(noise)!),
+        blocks: builtin[blocks].copy(),
+        fluids: builtin[fluids].copy(),
+        biomes: biomes,
+        table: table,
+        uncarvable: [],
+        seed: 3070,
+        source: some(parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!),
+        data: some(data.copy()),
+        structures: false,
+        card: card,
+    }
+}
+
+/// The stand-in: `how` is the card asked for, which is `checks`, what it gets wrong, the first chunk
+/// it gets wrong, and how many words are corners and how many there are of a chunk, with spaces
+/// between.
+pub fn stand_in(how: String) {
+    let said = how.split(" ")
+    let what = said[1].copy()
+    let from = usize.parse(said[2])!
+    let corners = usize.parse(said[3])!
+    let words = usize.parse(said[4])!
+    var body = List<u8>()
+    put_text(mut body, this_build())
+    say(SAY_HERE, body)
+    let head = next(8) ?? { return }
+    _ = next(usize(u32_of(head, 4))) ?? { return }
+    body.clear()
+    put_text(mut body, String("a stand-in"))
+    say(SAY_READY, body)
+    var done: usize = 0
+    loop {
+        let asked = next(16) ?? { return }
+        let n = usize(u32_of(asked, 8))
+        let spots = next(n * 8) ?? { return }
+        body.clear()
+        put_u32(mut body, u32_of(asked, 4))
+        put_u32(mut body, 100u32)
+        for k in 0..n {
+            // A corner's as far below 0 as it's from the density's point, which is just outside.
+            let near = usize(u32_of(spots, k * 8)) * 16 + 3
+            for i in 0..words {
+                var v = if i < corners { (-f32.nearest(near + i % UP * 8 + i / UP * 4 % 20 + i / (UP * 5) * 4)).to_bits() } else { 0u32 }
+                if done >= from {
+                    if what == "corner" and i == corners - 1 { v += 1 }
+                    if what == "nan" and i == 0 { v = 0x7FC00000u32 }
+                    // The lowest block of the chunk, and a column's highest solid one.
+                    if what == "block" and i == corners { v = 1u32 }
+                    if what == "height" and i == corners + HEIGHT * 16 + 256 * 12 { v = 7u32 }
+                }
+                put_u32(mut body, v)
+            }
+            done += 1
+        }
+        say(SAY_DONE, body)
+    }
+}
+
+fn say(kind: u32, body: List<u8>) {
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_u32(mut out, kind)
+    put_count(mut out, body.len())
+    out.extend(body)
+    write(out)
+    flush()
+}
+
+fn next(n: usize) -> List<u8>? {
+    var out = List<u8>()
+    if not read_exact(mut out, n) {
+        return none
+    }
+    return some(out)
+}
+
+// The states of the chunk `worker` makes at `x`, with what the card gave of it or without.
+fn chunk(worker: mut Worker, x: i32, ticket: Shared<Ticket>?) -> List<u16> {
+    var job = TerrainJob { x: x, z: -7, beard: none, biomes: [] }
+    for _ in 0..9 {
+        let quarts: List<i32> = [0; HEIGHT * 4]
+        job.biomes.push(Shared(quarts))
+    }
+    job.corners = ticket.copy()
+    match worker.run(Job.Terrain(job)) {
+        Made.Terrain(at, z, made, _) => {
+            assert(at == x and z == -7, "another chunk")
+            return made.filled.states.copy()
+        },
+        _ => panic("no terrain of chunk {x}"),
+    }
+}
+
+// Has a card that gets `what` wrong from the chunk `from` on give `n` chunks, makes them, and says
+// how they were taken.
+fn made_with(data: Shared<Data>, what: str, from: usize, n: i32, air: List<u16>) -> Shared<Standing> {
+    let standing = Shared(Standing.new(Shared(Verdict.new())))
+    let settings = CardSettings { use: CardUse.Always, program: current_exe(), verdict: Shared(Verdict.new()) }
+    var worker = Worker.new_shared(data.copy(), setup(data, some(CardSetup { settings: settings, standing: standing.copy() })))!
+    let terrain = worker.card_terrain() ?? panic("no card's part")
+    let program = terrain.value.program.copy() ?? panic("the card won't do: {terrain.value.refused}")
+    let fill = program.fill ?? panic("the card won't fill: {program.no_fill}")
+    let words = program.plan.result_bytes() / 4
+    assert(program.up == i32.wrap(UP) and fill.states == 25 * UP and fill.heights == fill.states + HEIGHT * 16 + 256 * fill.mark_words and fill.mark_words == 12, "another layout than the stand-in's")
+    var card = start_card(program.plan.copy(), current_exe(), "checks {what} {from} {fill.states} {words}", standing.copy())
+    // In their order, a few at a time, as the card gives those asked for together.
+    var i = 0
+    while i < n {
+        let t = Shared(Ticket.new(i, -7, words))
+        card.ask(t.copy())
+        let began = unsafe { Instant.now() }
+        while not t.value.ready() {
+            assert(unsafe { Instant.now() }.nanos_since(began) < 30000000000, "chunk {i} of `{what}` never came")
+            unsafe { sleep(200000) }
+        }
+        assert(chunk(mut worker, i, some(t.copy())) == air, "chunk {i} of `{what}` is another")
+        i += 1
+        if standing.value.off() {
+            assert(not t.value.used(), "chunk {i - 1} is made of what was wrong")
+            break
+        }
+        assert(t.value.used(), "chunk {i - 1} isn't made of what the card gave")
+    }
+    card.close()
+    return standing
+}
+
+fn checks() {
+    let data = files()
+    var alone = Worker.new_shared(data.copy(), setup(data, none))!
+    assert(alone.card_terrain() == none, "a card's part without a card")
+    let air = chunk(mut alone, 0, none)
+    assert(air.all(|s| s == 0), "a world of air has blocks")
+
+    // Those that are right: the first ones checked, then one in so many.
+    let first = i32.wrap(CHECKED_FIRST)
+    let every = i32.wrap(CHECK_EVERY)
+    let right = made_with(data, "nothing", 0, first + every * 2 + 1, air)
+    assert(not right.value.off() and right.value.wrong_at() == none, "a card that's right is off")
+    assert(right.value.used() == u64.wrap(first + every * 2 + 1) and right.value.missed() == 0, "{right.value.used()} chunks used")
+    assert(right.value.checked() == CHECKED_FIRST + 3, "{right.value.checked()} chunks checked")
+
+    // The first is wrong, each way it can be.
+    for what in ["corner", "nan", "block", "height"] {
+        let wrong = made_with(data, what, 0, 3, air)
+        assert(wrong.value.off() and wrong.value.found_wrong() and wrong.value.wrong_at() == some((0, -7)), "a wrong {what} isn't found")
+        assert(wrong.value.checked() == 1 and wrong.value.wrong() == 1, "{wrong.value.checked()} chunks checked for a wrong {what}")
+    }
+
+    // One that's right to begin with is found at the next check after, 16 chunks at most.
+    let late = made_with(data, "corner", 20, 40, air)
+    assert(late.value.off() and late.value.wrong_at() == some((32, -7)), "a card that's wrong later on isn't found")
+    assert(late.value.used() == 33 and late.value.checked() == CHECKED_FIRST + 2 and late.value.wrong() == 1, "{late.value.checked()} of {late.value.used()} chunks checked")
+
+    // What's no number is seen as it comes, also of a chunk the processor wouldn't have checked.
+    let none_at = made_with(data, "nan", 20, 40, air)
+    assert(none_at.value.off() and none_at.value.wrong_at() == some((20, -7)) and none_at.value.used() == 20, "what's no number is made a chunk of: {none_at.value.used()} chunks used")
+}
+
+pub fn main() {
+    let a = args()
+    if a.len() > 1 and a[0] == "--internal-gpu" {
+        stand_in(a[1].copy())
+    } else {
+        checks()
+        println("ok")
+    }
+}

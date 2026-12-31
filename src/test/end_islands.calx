@@ -1,0 +1,99 @@
+/// End density volumes must give exactly the point samples, and filling a chunk must
+/// agree with resolving each quart, including the biomes fixed by the blender.
+module test.end_islands
+
+import json.tree.{Json, parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import worldgen.biome_source.{BiomeSource, ClimateSampler, read_source}
+import worldgen.density.{Functions}
+import worldgen.noise.{Volume}
+import worldgen.sampler.{Context, Program, fill, sample, volume, zeros}
+
+fn check_volume(p: Program, s: usize, v: Volume) -> bool {
+    var single = Context.new(false)
+    var bulk = Context.new(true)
+    var out = zeros(v.size())!
+    fill(p, mut bulk, s, mut out, v)!
+    var island = false
+    for z in 0..v.size_z {
+        for x in 0..v.size_x {
+            let bx = v.block_x(x)
+            let bz = v.block_z(z)
+            let want = sample(p, mut single, s, bx, v.min_y, bz)!
+            if want > -0.84375f32 {
+                island = true
+            }
+            for y in 0..v.size_y {
+                let got = out[usize.wrap(v.index(x, y, z))]
+                assert(got.to_bits() == want.to_bits(), "End density at {bx}, {bz}, layer {y}: got {got}, want {want}")
+            }
+        }
+    }
+    return island
+}
+
+fn check_chunk(source: BiomeSource, p: Program, s: usize, cx: i32, cz: i32, fixed: List<i32>) {
+    let c = ClimateSampler { temperature: 0, humidity: 0, continentalness: 0, erosion: s, depth: 0, weirdness: 0 }
+    var last = 37
+    var out: List<i32> = [-2]
+    source.chunk_fixed(p, c, cx, cz, 0, 128, fixed, mut last, mut out)!
+    assert(last == 37 and out.len() == 513usize and out[0] == -2, "End chunk changed the previous output or search state")
+    var single = Context.new(true)
+    for k in 0..512usize {
+        let q = i32.wrap(k)
+        let want = if k < fixed.len() and fixed[k] >= 0 {
+            fixed[k]
+        } else {
+            source.biome_at(p, mut single, c, cx * 4 + (q / 16) % 4, q / 64 * 4 + (q / 4) % 4, cz * 4 + q % 4, mut last)!
+        }
+        assert(out[k + 1usize] == want, "wrong End biome in {cx}, {cz} at quart {q}")
+    }
+}
+
+pub fn main() {
+    let data = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
+    var registry = Registry.new(Identifier { namespace: "minecraft", path: "biome" }, false)
+    for name in ["the_end", "end_highlands", "end_midlands", "small_end_islands", "end_barrens"] {
+        registry.add(Identifier { namespace: "minecraft", path: String(name) }, none)
+    }
+    let source = read_source(data, registry, parse(String(#"{"type":"minecraft:the_end"}"#))!)!
+    var fixed: List<i32> = [-1; 130]
+    fixed[0] = 1
+    fixed[3] = 2
+    fixed[129] = 3
+    var found = false
+    for seed in [0i64, -715i64] {
+        var f = Functions.new(false, seed)
+        let outer = f.read(data, parse(String(#"{"type":"minecraft:end_outer_islands"}"#))!)!
+        let s = f.sampler(outer)!
+        for v in [
+            volume(3, 33, 3, 1792, 0, -4096, 8, 4, 8)!,
+            volume(16, 1, 16, -1031, 0, -9, 1, 1, 1)!,
+            volume(9, 1, 9, -64, 0, 4097, 16, 1, 16)!,
+            volume(5, 3, 4, -29999879, -64, 29999897, 13, 4, 11)!,
+            volume(3, 1, 2, 0, 0, 0, 1024, 1, 2048)!,
+            volume(3, 1, 2, i32.MAX - 7, 0, i32.MIN, 8, 1, 8)!,
+            volume(3, 3, 3, i32.MAX - 16, 0, i32.MIN, 8, 4, 8)!,
+            volume(16, 1, 16, i32.MIN, 0, i32.MAX - 15, 1, 1, 1)!,
+            volume(1, 1, 1, 16384, 0, -32768, 1, 1, 1)!,
+        ] {
+            found = check_volume(f.program, s, v) or found
+        }
+        let islands = f.read(data, Json.Str("minecraft:end/islands"))!
+        let erosion = f.sampler(islands)!
+        check_chunk(source, f.program, erosion, 64, 0, [])
+        check_chunk(source, f.program, erosion, -65, -2, fixed)
+        check_chunk(source, f.program, erosion, 103, -212, [])
+        // A pack can give the End a different erosion at each height.
+        let gradient = f.read(data, parse(String(#"{"type":"minecraft:gradient","axis":"y","from_coordinate":0,"to_coordinate":120,"from_value":-1.0,"to_value":1.0}"#))!)!
+        let sloped = f.sampler(gradient)!
+        check_chunk(source, f.program, sloped, 128, 128, fixed)
+    }
+    assert(found, "the volume comparisons did not include any outer islands")
+    // An entirely fixed chunk never consults the sampler.
+    check_chunk(source, Program.new(), 0, 128, 128, [2; 512])
+    println("ok")
+}

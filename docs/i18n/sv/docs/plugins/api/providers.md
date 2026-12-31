@@ -1,6 +1,6 @@
 ---
 title: Leverantörer
-description: Varje utbytbart spelsystem i calcite_v1 och dess åtgärder.
+description: Alla spelsystem en plugin kan ersätta, som världsgenerering, strid och loot, med anropen som vart och ett får.
 ---
 
 # Leverantörer
@@ -19,7 +19,7 @@ Chunkgenerering för en dimension, hel eller per steg, på chunkarbetartrådar. 
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Kör ett `WorldgenStage` för en chunk. | Åtgärdens id. Läs chunken med `worldgen_stage` och dess sektioner med `worldgen_section_read`. | För `structure_starts`, returnera en NBT-lista med start-compounds i sparat format med `invocation_output`. Ogiltiga starter avvisar hela resultatet. Andra steg returnerar ingenting: skriv sektioner, höjdkartor, entiteter och blockentiteter med världsgenereringens funktioner. |
+| `stage` | 0 | Kör ett `WorldgenStage` för en chunk. | Åtgärdens id. Läs chunken med `worldgen_stage` och dess sektioner med `worldgen_section_read`. | För `structure_starts`, returnera en NBT-lista med start-compounds i sparat format med `invocation_output`. Ogiltiga starter avvisar hela resultatet. För `complete`, returnera 16 biom-ID:n (u32 little-endian, X varierar före Z) för utelämnade luftsektioner. Skrivna sektioner har 64 egna ID:n (X, sedan Z, sist Y), ett per kub på 4 × 4 × 4 block. Andra steg returnerar ingenting: skriv sektioner, höjdkartor, entiteter och blockentiteter med världsgenereringens funktioner. |
 | `spawn_position` | 1 | Väljer världens spawnposition. | Åtgärdens id, sedan världens handtag som en little-endian `u64`. | En `BlockPos`. |
 | `locate_structure` | 2 | Hittar närmaste struktur för `/locate`. | Åtgärdens id, sedan ett NBT-objekt: `structure`, det id eller den `#`-tagg som efterfrågades, `structures`, en lista med de id:n den står för, och `from` som en int-array med X, Y och Z. | En `BlockPos`, eller ingenting om det inte finns någon inom räckvidd. |
 | `init` | 3 | Välj det med `provider_claim_ops`. Körs vid första användningen av anspråket i en genereringsarbetares kopia. För anspråk som valt det lägger stegets indata till cachebytes efter åtgärdens id. | Åtgärdens id, sedan rå seed som en `i64`, minsta Y och höjd som `i32`, allt little-endian, sedan världens id i UTF-8. | Upp till 64 KiB oföränderliga cachebytes via `invocation_output`. |
@@ -78,12 +78,13 @@ Naturliga och särskilda spawners: vad som spawnar var och när.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Väljer en chunks naturliga spawns för en tick. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `chunk` (X/Z-int-array), `category` (sträng med namnrymd) och `caps` (int `count` och `limit`, byte `regional` och `local_eligible`). | Byte `0` för vanilla, eller en namnlös binär NBT-lista med upp till 16 compounds med `type` (sträng), `pos` (XYZ-lista med double) och `nbt` (compound). En tom lista undertrycker försöket. |
+| `natural` | 0 | Väljer en chunks naturliga spawns för en tick. `regional` är 1 när `count` och `limit` gäller chunkens egen region: kategorin har en regiongräns från `caps` och nivån har flera regioner. Annars är den 0, och de gäller hela nivån. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `chunk` (X/Z-int-array), `category` (sträng med namnrymd) och `caps` (int `count` och `limit`, byte `regional` och `local_eligible`). | Byte `0` för vanilla, eller en namnlös binär NBT-lista med upp till 16 compounds med `type` (sträng), `pos` (XYZ-lista med double) och `nbt` (compound). En tom lista undertrycker försöket. |
 | `special` | 1 | Kör en särskild spawner. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `spawner` (sträng med namnrymd) och valfri `origin` (XYZ-lista med double). | Byte `0` för vanilla, eller en namnlös binär NBT-lista med upp till 16 compounds med `type` (sträng), `pos` (XYZ-lista med double) och `nbt` (compound). En tom lista undertrycker försöket. |
 | `spawner_block` | 2 | Körs en gång per förfallen cykel för ett `minecraft:spawner`-block, inte en gruvvagn. En ersättning gäller bara den här cykeln. Servern behåller fördröjningar, gränser i närheten och effekter; att hoppa över räknas som misslyckade försök. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `pos` (XYZ-int-array) och `spawn_data` (compound). | Byte `0` för vanilla, byte `1` för att hoppa över, eller ett namnlöst binärt NBT-compound med SpawnData (högst 16384 byte). |
 | `trial_spawner` | 3 | Körs en gång per förfallet försök för ett `minecraft:trial_spawner`-block. En ersättning gäller bara det här försöket. Servern behåller effekter, fördröjningar och spårning av UUID; att hoppa över räknas som ett misslyckat försök. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `pos` (XYZ-int-array), `spawn_data` (compound) och `ominous` (byte). | Byte `0` för vanilla, byte `1` för att hoppa över, eller ett namnlöst binärt NBT-compound med SpawnData (högst 16384 byte). |
-| `caps` | 4 | Sätter en kategoris naturliga mobbtak en gång per nivåtick innan chunkar filtreras, när det finns anspråk på kategorin. Regiongränser gäller bara på en delad nivå. Välj den här åtgärden uttryckligen med `provider_claim_ops`. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `category` (sträng med namnrymd), `count`, `global`, `region` och `local` (int) och `regional` (byte). | Byte `0` för vanilla, eller ett namnlöst binärt NBT-compound med valfria int-gränser `global`, `region` och `local` i 0..1024. Utelämnade gränser förblir vanilla. |
+| `caps` | 4 | Sätter en kategoris naturliga mobbtak en gång per nivåtick innan chunkar filtreras, när det finns anspråk på kategorin. `regional` är 1 medan nivån har flera regioner. Bara då gäller en regiongräns, för kategorins mobbar i varje region för sig. Spelare långt ifrån varandra är i var sin region, och ett område som fortsätter att ticka långt från alla spelare, till exempel ett som `/forceload` håller laddat, är också en egen region. Välj den här åtgärden uttryckligen med `provider_claim_ops`. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `category` (sträng med namnrymd), `count`, `global`, `region` och `local` (int) och `regional` (byte). | Byte `0` för vanilla, eller ett namnlöst binärt NBT-compound med valfria int-gränser `global`, `region` och `local` i 0..1024. Utelämnade gränser förblir vanilla. |
 | `raid_wave` | 5 | Gör anspråk på `minecraft:raid`. Anropas en gång efter att en våg har valt sitt spawnblock, innan vanilla slumpar sammansättningen. Delegering returnerar vanilla-markören; krascher och ogiltiga svar faller tillbaka på vanilla. Att hoppa över räknar en våg och behåller den vanliga nedräkningen. En ersättning valideras i sin helhet mot vågens gränser per typ, inklusive ryttarna som servern lägger till och sätter upp. Servern behåller rädens tillstånd, kaptener och vågornas bokföring. | Åtgärdens id i little-endian, sedan ett namnlöst binärt NBT-compound: `world` (long), `raid`, `wave` (räknat från ett), `difficulty` och `omen` (int), `bonus` (byte), `pos` (XYZ-int-array) och `limits` (int-array i ordningen vindicator, evoker, pillager, häxa, ravager, ryttare inräknade). | Byte `0` för vanilla, byte `1` för att hoppa över, eller byte `2` följt av en eller flera poster på nio byte: ett typindex för en plundrare i gränsernas ordning, sedan little-endian f32-förskjutningar för X och Z i [0, 1) relativt spawnblocket. Y stannar på vanillas spawnhöjd. |
+| `spawner_minecart` | 6 | Gör ett separat anspråk på `minecraft:spawner_minecart`. Anropas en gång före försöken i varje aktuell cykel. Om cykeln hoppas över är vagnen fortfarande redo. En ersättning gäller bara för den cykeln. | Åtgärdens id i little-endian följt av ett namnlöst binärt NBT-compound med `world` och `cart` (handtag av typen long), `pos` (blockets XYZ som int-array) och `spawn_data` (compound). | Byte `0` för vanilla, byte `1` för att hoppa över, eller ett namnlöst binärt NBT-compound med SpawnData (högst 16384 byte). |
 
 ## combat
 
@@ -130,7 +131,7 @@ Blockbeteende, för vanilla- och egna block. Ett anspråks mål är ett blocks i
 
 ## loot
 
-Slag i loot-tabeller.
+Slag i loot-tabellen som ett anspråk namnger.
 
 | ID | Sedan | Omfång | Feature | Exklusiv |
 | --- | --- | --- | --- | --- |
@@ -138,7 +139,7 @@ Slag i loot-tabeller.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Slår en loot-tabell. | Åtgärdens id, sedan ett NBT-compound: `table`, `seed` och loot-kontexten. | En NBT-lista med föremålsstackar. |
+| `roll` | 0 | Anropas efter att vanilla har slagit i tabellen. Vid fel använder värden vanillas stackar. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: `table` (sträng), `seed` och `world` (longs), `luck` (float) och, när slaget har dem, `origin`, `tool`, `state`, `damage_type` och loot-kontextens entiteter med sina vanilla-namn. | En namnlös binär NBT-lista med sparade föremålsstackar. En tom lista släpper ingenting. |
 
 ## recipes
 
@@ -162,7 +163,7 @@ Erbjudanden från bybor och vandrande handlare.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genererar en omgång när handlaren behöver nya erbjudanden. Vid fel använder värden vanilla. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: strängarna `trader` och `profession` och en int `level`. | En namnlös binär NBT-lista med sparade erbjudanden. En tom lista utelämnar omgången. |
+| `offers` | 0 | Genererar en omgång när handlaren behöver nya erbjudanden. Vid fel använder värden vanilla. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: strängarna `trader` och `profession` och en int `level`. | En namnlös binär NBT-lista med sparade erbjudanden. En tom lista utelämnar omgången. Den valfria byten `calcite:keep_special_price` med värdet 1 bevarar `specialPrice` när bybon beräknar priset för en kund. Efterfrågan räknas fortfarande. |
 
 ## auth
 
@@ -213,3 +214,15 @@ Schemalagd spridning av vatten och lava. Gör anspråk på `minecraft:water` ell
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Körs efter kontrollen av den aktiva vätskan och före någon ändring eller slumpdragning. | Åtgärdens id som en little-endian `u32` följt av en `FluidTickCall`. | Ett `FluidTickAnswer`. Vanilla returnerar åtgärden 0 utan att köra ticken inne i anropet. |
 | `spread` | 1 | Körs före en vald placering. Att hoppa över den upprepar inte sökningen efter lutning. | Åtgärdens id som en little-endian `u32` följt av en `FluidSpreadCall`. | En little-endian `u32`: 0 placera som vanilla, 1 hoppa över det här målet. |
+
+## feature
+
+En feature-typ från pluginen. Anspråkets mål är typens id, till exempel `create:layered_ore`, aldrig en av vanillas. Datapaketens filer i `worldgen/feature` kan då ha den som `type`, och `/place feature`, placerade features och biomer placerar dem. Körs på tråden som placerar featuren, flera på en gång, och aldrig i pluginens liveinstans.
+
+| ID | Sedan | Omfång | Feature | Exklusiv |
+| --- | --- | --- | --- | --- |
+| 15 | 1.22 | worldgen | `feature_types` | ja |
+
+| Åtgärd | ID | Gör | Indata | Utdata |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Placerar en feature, `Feature.place`. Den läser och skriver världen med `worldgen_height`, `worldgen_blocks_read` och `worldgen_blocks_write`, och slumpar med `worldgen_random_next`. Ett anrop som misslyckas placerar inget mer, och det som redan har lagts ner står kvar. | Åtgärdens id, sedan origos X, Y och Z, världens lägsta Y och dess höjd, alla som little-endian tal på 4 byte, sedan featurens JSON i UTF-8 så som dess paket har den. | En byte, 1 när den placerade något. Ingenting eller 0 när den inte gjorde det. |

@@ -1,0 +1,176 @@
+/// Checks what a recovery from the rescue journal says of how far it is (CAL-3290).
+///
+/// - `many`: a large journal says how many chunks it has, then how far each step is, never going back. A quick one
+///   says only how many. What's written is the same as without. A supervisor is told at least once for each chunk.
+/// - `goes_on`: so does a start that goes on with one that was cut off.
+/// - `few`: a small journal says nothing of it, however long it takes.
+module test.cal_3290
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_progress, log_rescue_putting_back}
+import server.log.{Entry}
+import std.fs.{copy_dir_all, exists, make_dir_all, remove_dir_all, temp_dir, write}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+// Chunks and entity chunks each, in two region files, and few enough to say nothing.
+const MANY: i32 = 300
+const FEW: i32 = 40
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn at(i: i32) -> ChunkPos { return ChunkPos { x: i % 50, z: i / 50 } }
+
+fn chunk(i: i32) -> List<u8> {
+    return encode_tag(compound([("xPos", Tag.Int(at(i).x)), ("zPos", Tag.Int(at(i).z)), ("LastUpdate", Tag.Long(200)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(i))]), Compression.Deflate)
+}
+
+fn entities(i: i32) -> List<u8> {
+    let spot: List<i32> = [at(i).x, at(i).z]
+    return encode_tag(compound([("Position", Tag.IntArray(spot)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([])), ("n", Tag.Int(i))]), Compression.Deflate)
+}
+
+// A world with nothing in it but its `level.dat`, and a journal of `count` chunks and as many entity chunks.
+fn set_up(case: String, count: i32) {
+    make_dir_all("{case}/world")!
+    write("{case}/world/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION))]))])))!
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 }
+    var j = Journal.open(setup, "{case}/world", mut lines)
+    for i in 0..count {
+        j.add(u64.wrap(i) + 1, [(spatial_key(String(REGION), at(i)), u64.wrap(i) + 1, chunk(i)), (spatial_key(String(ENTITIES), at(i)), u64.wrap(i) + 1, entities(i))], mut lines)
+    }
+    j.close()
+    assert(lines.is_empty(), "cal_3290: the journal logged {lines}")
+}
+
+// A start's stores: the world's own region files. It keeps what's told at once, and copies the case into `to`
+// before its change `cut`, as a start that's killed there leaves it.
+struct Start {
+    every: u64
+    told: List<String> = List<String>()
+    moved: usize = 0
+    case: String = String()
+    to: String = String()
+    cut: usize = 0
+    changes: usize = 0
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.changes += 1
+        if self.changes == self.cut { copy_dir_all(self.case.copy(), self.to.copy())! }
+    }
+
+    fn moved_on(mut self) { self.moved += 1 }
+
+    fn told_every(self) -> u64 { return self.every }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) { self.told.push(line.message.copy()) }
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn start(case: String, stores: mut Start) {
+    var lines = List<Entry>()
+    let result = recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String("2026-12-25_10-00-00"), some(String("crash.txt")), Locale.En, mut stores, mut lines)
+    let Recovery.Done(_) = result else panic("cal_3290: {case}: not recovered: {lines}")
+    assert(lines.len() == 1, "cal_3290: {case}: logged {lines}")
+}
+
+// Whether the world in `case` has all of the journal's.
+fn check_world(case: String, count: i32) {
+    for folder in [REGION, ENTITIES] {
+        var store = RegionStorage.new("{case}/world/{folder}", false)
+        var lines = List<Entry>()
+        for i in 0..count {
+            let Tag.Compound(m) = store.read(at(i), mut lines)!! else panic("cal_3290: {folder} {i} isn't a compound")
+            assert(m["n"] == Tag.Int(i), "cal_3290: {folder} {i} is {m["n"]}")
+        }
+        store.close()!
+    }
+}
+
+// That `told` says once how many there are, and has each step in order, none going back.
+fn check_told(case: String, told: List<String>) {
+    let first = log_rescue_putting_back(Locale.En, usize.wrap(MANY), usize.wrap(MANY))
+    assert(told.count(|l| l == first) == 1, "cal_3290: {case}: told {told}")
+    var (step, percent) = (1usize, 0usize)
+    var steps = Set<usize>()
+    for line in told {
+        if line == first {
+            // Nothing is said before that.
+            assert(steps.is_empty(), "cal_3290: {case}: how many there are came at step {step}")
+            continue
+        }
+        while line != log_rescue_progress(Locale.En, step, percent) {
+            percent += 1
+            if percent > 100 {
+                step += 1
+                percent = 0
+            }
+            assert(step <= 3, "cal_3290: {case}: {line} is out of order in {told}")
+        }
+        steps.insert(step)
+    }
+    assert(steps.len() == 3, "cal_3290: {case}: only the steps {steps} are told of")
+}
+
+fn many(case: String) {
+    set_up(case, MANY)
+    copy_dir_all(case.copy(), "{case}-quick")!
+    var stores = Start { every: 0 }
+    start(case, mut stores)
+    check_told(case, stores.told)
+    check_world(case, MANY)
+    assert(stores.moved >= usize.wrap(MANY) * 4, "cal_3290: a supervisor was told {stores.moved} times")
+    // With the time there is between two lines.
+    var quick = Start { every: 600000000000 }
+    start("{case}-quick", mut quick)
+    let only: List<String> = [log_rescue_putting_back(Locale.En, usize.wrap(MANY), usize.wrap(MANY))]
+    assert(quick.told == only, "cal_3290: a quick one told {quick.told}")
+}
+
+fn goes_on(case: String) {
+    set_up(case, MANY)
+    // Killed as it goes from the chunks, all written, to the entity chunks, none of them.
+    var first = Start { every: 0, case: case.copy(), to: "{case}-cut", cut: 6 }
+    start(case, mut first)
+    assert(exists("{case}-cut/world/{REGION}/r.1.0.mca") and not exists("{case}-cut/world/{ENTITIES}"), "cal_3290: the start wasn't killed between the two folders, of {first.changes} changes")
+    var second = Start { every: 0 }
+    start("{case}-cut", mut second)
+    check_told("{case}-cut", second.told)
+    check_world("{case}-cut", MANY)
+}
+
+fn few(case: String) {
+    set_up(case, FEW)
+    var stores = Start { every: 0 }
+    start(case, mut stores)
+    assert(stores.told.is_empty(), "cal_3290: a small journal told {stores.told}")
+    check_world(case, FEW)
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    many("{dir}/many")
+    goes_on("{dir}/goes-on")
+    few("{dir}/few")
+    remove_dir_all(dir)!
+    println("ok")
+}

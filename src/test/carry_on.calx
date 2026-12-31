@@ -9,7 +9,8 @@
 /// one, a full chunk beside one that isn't saved is made again from nothing, each job as with
 /// nothing saved at all. A chunk the generator parks (D683) is written and read back as it was,
 /// and a scheduler started again from what an old one parked makes what the old one would have,
-/// the block entities of a chunk it carries on with in the order they would have gone in.
+/// the block entities of a chunk it carries on with in the order they would have gone in. A chunk
+/// decorated beside after the server saved it is put over that save.
 module test.carry_on
 
 import nbt.tag.{Tag}
@@ -18,15 +19,16 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import std.palette.{BitStorage}
+import std.palette.{BitStorage, PalettedContainer}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, Retrogen, SavedTick, Upgrade}
 import storage.regions.{read_root}
 import world.chunk.{BlockStates, Chunk, OCEAN_FLOOR_WG, WORLD_SURFACE}
 import world.pos.{ChunkPos}
 import worldgen.facts.{Facts}
-import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, parked_data}
+import world.structure_mobs.{SEEDED_UUID}
+import worldgen.generator.{FinishJob, Job, Made, Parked, TerrainJob, decorated_chunk, decorated_parts, late_data, named_entities, parked_data, place_uuid}
 import worldgen.pieces.{Start}
-import worldgen.region.{BlockEntity, Region, RegionChunk}
+import worldgen.region.{BlockEntity, Region, RegionChunk, Tick}
 import worldgen.biome_manager.{Zoom}
 import worldgen.blending.{BlendTables, old_chunk_of}
 import random.any.{AnyRandom}
@@ -34,7 +36,61 @@ import random.legacy.{LegacyRandom}
 import worldgen.references.{chunk_key}
 import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{RingSearch, Structure, StructureSet, Structures}
-import worldgen.terrain.{air_filled}
+import worldgen.terrain.{air_filled, air_filled_from}
+
+// Take the prefix out of a real non-empty terrain fill, then dirty and refill
+// its old storage while the first region still owns its compact rows.
+fn recycled_terrain_states(f: Facts) {
+    var spare = List<List<u16>>()
+    let stone = u16.wrap(named(f, "stone"))
+    let air = u16.wrap(f.ids.air_state)
+    let n = 384usize * 256usize
+    let last = 9usize * 4096usize - 1usize
+    var first = air_filled(-64, 384)
+    first.states[0] = stone
+    first.states[last] = stone
+    first.marked[8].push(1u16)
+    first.world_surface[0] = 80
+    let plain = RegionChunk.of(f, first.copy())
+    // Compare addresses only. Never dereference a pointer after moving its owner.
+    let original = unsafe { first.states.as_ptr().addr() }
+    let kept = RegionChunk.of_recycling(f, first, mut spare)
+    assert(kept.filled.states.len() == last + 1usize and kept.non_air_mask == plain.non_air_mask)
+    assert(spare.len() == 1usize and spare[0].len() == n and spare[0].capacity() == n)
+    assert(original != 0usize and spare[0][last] == stone)
+    assert(unsafe { spare[0].as_ptr().addr() == original })
+    assert(unsafe { kept.filled.states.as_ptr().addr() != original })
+    spare[0][0] = air
+    spare[0][n - 1usize] = stone
+    var next = air_filled_from(-64, 384, spare.pop())
+    assert(next.states.len() == n and next.states.all(|state| state == air))
+    assert(unsafe { next.states.as_ptr().addr() == original })
+    next.states[1] = stone
+    let other = RegionChunk.of_recycling(f, next, mut spare)
+    assert(other.filled.states.len() == 4096usize and other.filled.states[1] == stone)
+    assert(kept.filled.states == plain.filled.states and kept.non_air == plain.non_air)
+    assert(kept.filled.marked == plain.filled.marked and kept.filled.world_surface == plain.filled.world_surface)
+    assert(spare.len() == 1usize)
+    assert(unsafe { spare[0].as_ptr().addr() == original })
+    let empty = RegionChunk.of_recycling(f, air_filled(-64, 384), mut spare)
+    assert(empty.filled.states.is_empty() and spare.len() == 1usize and spare[0][1] == stone)
+    var full_column = air_filled_from(-64, 384, spare.pop())
+    full_column.states[n - 1usize] = stone
+    let top = RegionChunk.of_recycling(f, full_column, mut spare)
+    assert(spare.is_empty() and top.filled.states.len() == n and top.filled.states[n - 1usize] == stone)
+    var wide = air_filled(-64, 384)
+    wide.set_state(0usize, 65536u32)
+    wide.set_state(0usize, u32(stone))
+    let promoted = RegionChunk.of_recycling(f, wide, mut spare)
+    assert(spare.is_empty() and promoted.filled.wide_states.len() == 4096usize)
+    assert(promoted.filled.wide_states[0] == u32(stone))
+    var short = air_filled(-64, 384)
+    short.states.truncate(8192usize)
+    _ = RegionChunk.of_recycling(f, short, mut spare)
+    assert(spare.is_empty())
+    _ = RegionChunk.of_recycling(f, air_filled(-64, 400), mut spare)
+    assert(spare.is_empty())
+}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -186,6 +242,67 @@ fn part_way(f: Facts, format: ChunkFormat, cx: i32, cz: i32) -> ChunkData {
     surface.set(0, u32.wrap(200 + 64))
     data.heightmaps[usize.wrap(WORLD_SURFACE)] = some(surface.longs())
     return data
+}
+
+// Compare every block against a scalar palette read at each indexed
+// width, then at a width large enough to switch to registry IDs.
+fn saved_palette_sections(f: Facts, format: ChunkFormat) {
+    let empty = Chunk.new(f.table.copy(), -64, 24, format.plains)
+    var data = ChunkData.generated(format, ChunkPos { x: -2, z: 3 }, empty, ChunkRest.empty(24))
+    let sizes: List<usize> = [2usize, 17usize, 33usize, 65usize, 129usize, 257usize]
+    for (s, count) in sizes.enumerate() {
+        var b = PalettedContainer.new(0u32, f.table.block_strategy())
+        for k in 0..4096usize {
+            b.set_at(k, u32.wrap((k * 167usize + s) % count))
+        }
+        data.sections[s].blocks = some(b)
+    }
+    let loaded = RegionChunk.saved(f, data.copy(), -64, 384)
+    assert(not loaded.filled.is_wide() and loaded.filled.state_len() == sizes.len() * 4096usize)
+    assert(loaded.non_air_mask == 63u64)
+    for s in 0..sizes.len() {
+        let b = data.sections[s].blocks.take()!
+        var non_air = 0
+        for k in 0..4096usize {
+            let state = b.get_at(k)
+            assert(loaded.filled.state_at(s * 4096usize + k) == state)
+            if not f.is_air(state) { non_air += 1 }
+        }
+        assert(loaded.non_air[s] == non_air)
+    }
+}
+
+fn saved_air_sections(f: Facts, format: ChunkFormat) {
+    let table = f.table.copy()
+    let empty = Chunk.new(table, -64, 24, format.plains)
+    let blank = ChunkData.generated(format, ChunkPos { x: 0, z: 0 }, empty, ChunkRest.empty(24))
+    let air = RegionChunk.saved(f, blank.copy(), -64, 384)
+    assert(air.filled.states.is_empty() and air.non_air.len() == 24usize and air.non_air_mask == 0u64)
+    assert(air.upscaled_biomes.len() == 24usize and air.filled.marked.len() == 24usize)
+    let stone = named(f, "stone")
+    var area = region_about(f, air, 0, 0)
+    _ = area.set_block(f, 15, 319, 15, stone, 3)
+    assert(area.chunks[4].filled.state_at(at(15, 319, 15)) == stone and area.chunks[4].non_air[23] == 1)
+
+    // The last block entry wins, even when that entry is plain air.
+    var data = blank.copy()
+    let duplicate = data.sections[22].copy()
+    data.sections[22].blocks = some(PalettedContainer.new(stone, table.block_strategy()))
+    data.sections.push(duplicate)
+    let replaced = RegionChunk.saved(f, data, -64, 384)
+    assert(replaced.filled.states.is_empty() and replaced.non_air.len() == 24usize)
+
+    // Cave air is empty for the count, but its actual state has to survive.
+    var sparse = blank.copy()
+    let cave = named(f, "cave_air")
+    sparse.sections[4].blocks = some(PalettedContainer.new(cave, table.block_strategy()))
+    sparse.sections[7].blocks = none
+    sparse.sections[23].y = 42
+    sparse.sections[23].blocks = some(PalettedContainer.new(stone, table.block_strategy()))
+    let kept = RegionChunk.saved(f, sparse, -64, 384)
+    assert(kept.filled.states.len() == 5usize * 4096usize and kept.non_air.len() == 24usize)
+    assert(kept.non_air[4] == 0 and kept.filled.state_at(at(15, 15, 15)) == cave)
+    assert(kept.upscaled_biomes.is_empty())
 }
 
 // `RegionChunk.saved` of a chunk saved part-way.
@@ -565,6 +682,157 @@ fn parking_one(f: Facts, format: ChunkFormat) {
     }
 }
 
+// A part-way chunk's saved final heightmap is kept when it's parked again, as vanilla's
+// `SerializableChunkData.copyOf` saves the heightmaps its `ProtoChunk` holds.
+fn saved_final_heights(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    let data = part_way(f, format, 2, -3)
+    let made = RegionChunk.saved(f, data, -64, 384)
+    let biomes: List<i32> = [0; 1536]
+    let p = Parked { x: 2, z: -3, made: made, biomes: biomes, structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true }
+    let back = written_and_read(format, parked_data(format, table, p))
+    let longs = back.heightmaps[usize.wrap(WORLD_SURFACE)] else panic("no WORLD_SURFACE heightmap")
+    let hm = BitStorage.from_longs(9, 256, longs.copy())!
+    check("{hm.get(0)} {hm.get(85)}", "{u32.wrap(200 + 64)} {u32.wrap(71 + 64)}", "a parked chunk's saved final heightmap")
+}
+
+// A saved heightmap of the wrong size is logged and primed from the blocks at once, as vanilla's
+// `Heightmap.setRawData` warns and primes it.
+fn bad_saved_heights(f: Facts, format: ChunkFormat) {
+    var data = part_way(f, format, 2, -3)
+    data.heightmaps[usize.wrap(OCEAN_FLOOR_WG)] = some([1i64; 2])
+    data.heightmaps[usize.wrap(WORLD_SURFACE)] = some([1i64; 3])
+    var lines = List<Entry>()
+    let c = RegionChunk.saved_logging(f, data.copy(), -64, 384, mut lines)
+    var said = List<String>()
+    for e in lines {
+        said.push(e.message.copy())
+    }
+    check(said.join("|"), "Ignoring heightmap data for chunk [2, -3], size does not match; expected: 37, got: 3|Ignoring heightmap data for chunk [2, -3], size does not match; expected: 37, got: 2", "wrong-size heightmap warnings")
+    check("{c.filled.ocean_floor[0]} {c.finals[usize.wrap(WORLD_SURFACE)].len()} {c.finals[usize.wrap(WORLD_SURFACE)][0]} {c.finals[usize.wrap(WORLD_SURFACE)][85]}", "1 256 1 71", "wrong-size heightmaps primed at load")
+}
+
+// The entity `id`, with `uuid` where it's given one, marked as its decoration's where `seeded`.
+fn entity(id: str, uuid: Tag?, seeded: bool) -> Tag {
+    var data = JavaHashMap<String, Tag>()
+    data.insert("id", Tag.Str("minecraft:{id}"))
+    if let u = uuid { data.insert("UUID", u.copy()) }
+    if seeded { data.insert(SEEDED_UUID, Tag.Byte(1)) }
+    return Tag.Compound(data)
+}
+
+fn uuids_of(entities: List<Tag>) -> List<Tag> {
+    var out = List<Tag>()
+    for tag in entities {
+        let Tag.Compound(data) = tag else panic("an entity isn't a compound")
+        out.push(data["UUID"].copy())
+    }
+    return out
+}
+
+// A chunk read from a save and parked again, twice, and handed over decorated between (CAL-2837):
+// the entity saved with a UUID keeps it, and so does the mob whose decoration drew its own, marked
+// so. The one saved without and the one made since are given their places'. Only the first is known
+// as one that was given its UUID.
+fn uuids_kept(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    let saved = Tag.IntArray([1, 2, 3, 4])
+    let drawn = Tag.IntArray([5, 6, 7, 8])
+    var data = part_way(f, format, 2, -3)
+    data.status = format.part_way_status(true)
+    data.entities = [entity("pig", some(saved.copy()), false), entity("cow", none, false)]
+    var made = RegionChunk.saved(f, data, -64, 384)
+    made.entities.push(entity("zombie", some(drawn.copy()), true))
+    made.entities.push(entity("sheep", some(Tag.IntArray([9, 9, 9, 9])), false))
+    let want: List<Tag> = [saved, place_uuid(2, -3, 1), drawn, place_uuid(2, -3, 3)]
+    let biomes: List<i32> = [0; 1536]
+    for round in ["parked", "parked again"] {
+        let p = Parked { x: 2, z: -3, made: made.copy(), biomes: biomes.copy(), structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true }
+        let back = written_and_read(format, parked_data(format, table, p))
+        check("{uuids_of(back.entities)}", "{want}", "the UUIDs of a chunk {round}")
+        let known = named_entities(back)
+        check("{known.len()} {known[0] == some(back.entities[0].copy())} {known[1..4].all(|n| n == none)}", "4 true true", "who was given a UUID in a chunk {round}")
+        let (_, rest) = decorated_chunk(table, p)
+        check("{uuids_of(rest.entities)}", "{want}", "the UUIDs of a chunk {round}, handed over decorated")
+        let Tag.Compound(seeded) = rest.entities[2] else panic("an entity isn't a compound")
+        check("{seeded.contains(SEEDED_UUID)}", "true", "the mark of a mob in a chunk {round}")
+        made = RegionChunk.saved(f, back, -64, 384)
+    }
+}
+
+// The structures a chunk saves that refers to those started at `from`, in that order.
+fn referring(from: List<i64>) -> Tag {
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert("minecraft:village_plains", Tag.LongArray(from.copy()))
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", Tag.Compound(JavaHashMap<String, Tag>()))
+    structures.insert("References", Tag.Compound(refs))
+    return Tag.Compound(structures)
+}
+
+// A chunk decorated beside after the server saved it, put over that save (CAL-2884). What that
+// decoration put in it is in it: a block, with the heights it gives its column, a block entity, a
+// block's tick and a fluid's, a block to update and an entity. And what only the save has stays:
+// its status, its light, its times, the order of its references and the UUID the server gave its
+// pig. An entity the save has another of at the same place gets its own.
+fn later_over_save(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    var data = part_way(f, format, 2, -3)
+    data.status = format.part_way_status(true)
+    data.entities = [entity("pig", none, false), entity("cow", none, false)]
+    let made = RegionChunk.saved(f, data, -64, 384)
+    let biomes: List<i32> = [0; 1536]
+    let near = chunk_key(2, -2)
+    let far = chunk_key(3, -4)
+    let first = Parked { x: 2, z: -3, made: made.copy(), biomes: biomes.copy(), structures: referring([near, far]), decorated: true }
+    let (_, _, held) = decorated_parts(format, table, first)
+    var saved = held
+    let given = Tag.IntArray([1, 2, 3, 4])
+    saved.entities = [entity("pig", some(given.copy()), false), entity("goat", some(Tag.IntArray([5, 6, 7, 8])), false)]
+    saved.last_update = 77
+    saved.inhabited_time = 5
+    saved.structures = referring([far, near])
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    let sky_layer: List<u8> = [0x5a; 2048]
+    let block_layer: List<u8> = [0x21; 2048]
+    for i in 0..26 {
+        sky.push(if i == 9 { some(sky_layer.copy()) } else { none })
+        block.push(if i == 3 { some(block_layer.copy()) } else { none })
+    }
+    saved.add_light(sky, block)
+
+    var r = region_about(f, made, 2, -3)
+    let gold = named(f, "gold_block")
+    let x = 2 * 16 + 9
+    let z = -3 * 16 + 9
+    check("{r.set_block(f, x, 90, z, gold, 3)}", "true", "the later block")
+    check("{r.set_block(f, x + 1, 91, z, named(f, "chest"), 3)}", "true", "the later chest")
+    r.add_entity(x, z, entity("zombie", none, false))!
+    r.chunks[4].block_ticks.push(Tick { kind: f.block(gold), x: x, y: 90, z: z, priority: 0 })
+    r.chunks[4].fluid_ticks.push(Tick { kind: 1, x: x, y: 92, z: z, priority: 0 })
+    r.chunks[4].filled.marked[9].push(u16.wrap(9u32 | (10u32 << 4) | (9u32 << 8)))
+    let later = Parked { x: 2, z: -3, made: r.chunks[4].copy(), biomes: biomes, structures: referring([near, far]), decorated: true }
+
+    let back = written_and_read(format, late_data(format, table, later, written_and_read(format, saved)))
+    check("{back.status} {back.last_update} {back.inhabited_time}", "{format.init_light_status()} 77 5", "the save's status and times under a later decoration")
+    check("{back.structures}", "{referring([far, near])}", "the save's references under a later decoration")
+    var lit = List<String>()
+    for s in back.sections {
+        if let l = s.sky_light { lit.push("sky {s.y} {l[0]} {l.len()}") }
+        if let l = s.block_light { lit.push("block {s.y} {l[0]} {l.len()}") }
+    }
+    check(lit.join(", "), "block -2 33 2048, sky 4 90 2048", "the save's light under a later decoration")
+    let cow = place_uuid(2, -3, 1)
+    let zombie = place_uuid(2, -3, 2)
+    check("{uuids_of(back.entities)}", "{[given, cow, zombie]}", "the entities under a later decoration")
+    check("{"{back.entities[1]}".contains("cow")} {"{back.entities[2]}".contains("zombie")}", "true true", "the later decoration's entity")
+    let c = RegionChunk.saved(f, back, -64, 384)
+    check("{c.filled.states[at(9, 90, 9)]} {c.filled.states[at(5, 70, 5)]}", "{gold} {gold}", "the later block and one before it")
+    check("{c.finals[usize.wrap(WORLD_SURFACE)][9 * 16 + 9]} {c.finals[usize.wrap(WORLD_SURFACE)][9 * 16 + 10]} {c.filled.ocean_floor[0]}", "91 92 30", "the heights a later block gives")
+    check("{c.block_entities.len()} {c.block_ticks.len()} {c.fluid_ticks.len()} {c.filled.marked[8].len()} {c.filled.marked[9].len()}", "3 2 1 1 1", "the later block entity, ticks and mark")
+}
+
 // The chunks a scheduler keeps once the chunk at 0, 0 is finished, parked (CAL-114), and a new
 // one carrying on from them to finish the chunk at 1, 0: it reads each parked chunk's terrain,
 // decorates none parked decorated, knows the chunk at 0, 0, finished and not yet written, as
@@ -810,6 +1078,48 @@ fn retrogen_reading(f: Facts, format: ChunkFormat) {
     check("{c.filled.world_surface[5 + 5 * 16]} {c.upgrade != none} {c.upgrading}", "71 true true", "the heightmap and the upgrade")
 }
 
+// A chunk saved before the world grew down keeps its saved times and light when it's made again
+// below zero, as vanilla's `SerializableChunkData.read` sets the `InhabitedTime` and light engine
+// of the `ProtoChunk` it makes again, and `copyOf` saves them back.
+fn retrogen_saved_state(f: Facts, format: ChunkFormat) {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = Chunk.new(table, -64, 24, format.plains)
+    let stone = named(f, "stone")
+    _ = chunk.set_block(table, 5, 70, 5, stone)
+    var data = ChunkData.generated(format, ChunkPos { x: 2, z: -3 }, chunk, ChunkRest.empty(24))
+    data.status = format.statuses.parse("minecraft:noise_biomes")!
+    data.retrogen = some(Retrogen { target_status: format.statuses.parse("minecraft:full")!, statuses_to_rerun: [format.statuses.parse("minecraft:biomes")!], has_below_zero_retrogen: true, missing_bedrock: [] })
+    data.last_update = 4294967303
+    data.inhabited_time = 314159
+    check("{data.keeps_light(format)}", "true", "the old chunk keeps its light")
+    var sky = List<List<u8>?>()
+    var block = List<List<u8>?>()
+    for _ in 0..26 {
+        sky.push(none)
+        block.push(none)
+    }
+    var layer = List<u8>()
+    for i in 0..2048usize {
+        layer.push(if i == 0 { 7u8 } else { 0u8 })
+    }
+    sky[1] = some(layer)
+    data.add_light(sky, block)
+    let old = RegionChunk.saved(f, data, -64, 384)
+    let c = RegionChunk.retrogen(f, none, old, [], none, false)
+    check("{c.saved_last_update} {c.saved_inhabited_time} {c.saved_light != none}", "4294967303 314159 true", "saved times and light kept through retrogen")
+    let biomes: List<i32> = [0; 1536]
+    let p = Parked { x: 2, z: -3, made: c, biomes: biomes, structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true }
+    let back = written_and_read(format, parked_data(format, table, p))
+    check("{back.last_update} {back.inhabited_time}", "4294967303 314159", "saved times written after retrogen")
+    var has_light = false
+    for s in back.sections {
+        if s.sky_light != none or s.block_light != none {
+            has_light = true
+        }
+    }
+    check("{has_light}", "true", "saved light written after retrogen")
+}
+
 // A chunk saved before the world grew down, at 0, 0, carried to `minecraft:features` with
 // nothing saved around it (CAL-74): its terrain made with what it saved, decorated only below
 // zero, as the chunks around it are decorated as any, and finished with its blocks from zero up.
@@ -897,7 +1207,8 @@ fn retrogen_scheduling(f: Facts, format: ChunkFormat) {
 // as `getHighestGeneratedStatus` counts its target, so the blenders about it have it, though it
 // wasn't saved with its biomes, so its biome step runs; and that step, `fillBiomesFromNoise` over
 // `UPGRADE_HEIGHT_ACCESSOR`, makes its biomes below zero alone, keeping what it saved from zero up.
-fn retrogen_blending(f: Facts, format: ChunkFormat) {
+// With `again`, the scheduler was started again first, which changes none of it (CAL-2637).
+fn retrogen_blending(f: Facts, format: ChunkFormat, again: bool) {
     let table = BlockStates.new([1], [1], 1)
     let chunk = Chunk.new(table, -64, 24, format.plains)
     var data = ChunkData.generated(format, ChunkPos { x: 0, z: 0 }, chunk, ChunkRest.empty(24))
@@ -919,6 +1230,9 @@ fn retrogen_blending(f: Facts, format: ChunkFormat) {
     var s = scheduler()
     s.set_blend_tables(BlendTables { ground: [false], surface: [false] })
     s.set_retained([9])
+    if again {
+        s = s.renewed()
+    }
     var near = String()
     var finished_biomes = List<i32>()
     s.want(0, 0)
@@ -985,7 +1299,7 @@ fn retrogen_blending(f: Facts, format: ChunkFormat) {
     }
     check(near, "1 1 ", "the old chunks the blenders have data of")
     let biomes_at = "{finished_biomes[10]} {finished_biomes[11]} {finished_biomes[3 * 64 + 63]} {finished_biomes[4 * 64]} {finished_biomes[6 * 64 + 10]} {finished_biomes[23 * 64 + 63]}"
-    check(biomes_at, "9 104 104 104 106 123", "the biomes below zero, from the noise or at height 0, and from zero up as saved")
+    check(biomes_at, "9 104 104 104 106 123", "the biomes below zero, from the noise or at height 0, and from zero up as saved, started again: {again}")
 }
 
 // A full chunk read through an imposter (CAL-1185): no ticks, entities or marks; its `_WG`
@@ -1211,14 +1525,23 @@ pub fn main() {
     map_ordering(f)
     set_ordering(f)
     worldgen_warnings(f)
+    saved_final_heights(f, format)
+    bad_saved_heights(f, format)
     retrogen_reading(f, format)
+    retrogen_saved_state(f, format)
     retrogen_scheduling(f, format)
-    retrogen_blending(f, format)
+    retrogen_blending(f, format, false)
+    retrogen_blending(f, format, true)
+    recycled_terrain_states(f)
     reading(f, format)
+    saved_air_sections(f, format)
+    saved_palette_sections(f, format)
     provider_reads_unavailable()
     overlapping_decoration_after_ticket_churn(f)
     scheduling(f, format)
     parking_one(f, format)
+    uuids_kept(f, format)
+    later_over_save(f, format)
     parking(f, format)
     parked_histories(f, format)
     full_beside_finished(f, format)

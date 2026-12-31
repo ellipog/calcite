@@ -1,6 +1,6 @@
 ---
 title: 提供器
-description: calcite_v1 中所有可替换的游戏系统及其操作。
+description: 插件可以替换的所有游戏系统，例如世界生成、战斗和战利品，以及每个系统会收到的调用。
 ---
 
 # 提供器
@@ -19,7 +19,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | 对区块运行一个 `WorldgenStage`。 | 操作 ID。用 `worldgen_stage` 读取区块，用 `worldgen_section_read` 读取区段。 | 对于 `structure_starts`，通过 `invocation_output` 返回一个 NBT 列表，其中的复合标签采用结构起点的保存格式。任何无效起点都会使整个结果被拒绝。其他阶段不需要返回值，可使用世界生成函数写入区段、高度图、实体和方块实体。 |
+| `stage` | 0 | 对区块运行一个 `WorldgenStage`。 | 操作 ID。用 `worldgen_stage` 读取区块，用 `worldgen_section_read` 读取区段。 | 对于 `structure_starts`，通过 `invocation_output` 返回一个 NBT 列表，其中的复合标签采用结构起点的保存格式。任何无效起点都会使整个结果被拒绝。对于 `complete`，为省略的空气区段返回 16 个生物群系 ID（小端 u32，X 先变化，然后是 Z）。写入的区段使用自己的 64 个 ID（X、Z、Y 依次变化），每个 ID 对应 4 × 4 × 4 个方块。其他阶段不需要返回值，可使用世界生成函数写入区段、高度图、实体和方块实体。 |
 | `spawn_position` | 1 | 选择世界的出生位置。 | 操作 ID，后跟小端序 `u64` 的世界句柄。 | 一个 `BlockPos`。 |
 | `locate_structure` | 2 | 为 `/locate` 查找最近的结构。 | 操作 ID，然后是一个 NBT 对象：`structure` 为所请求的 ID 或带 `#` 的标签，`structures` 为其代表的 ID 列表，`from` 为包含 X、Y 和 Z 的整型数组。 | 一个 `BlockPos`；范围内找不到时无返回。 |
 | `init` | 3 | 使用 `provider_claim_ops` 显式启用。生成工作线程的副本首次使用该声明时运行。阶段调用的输入会在操作 ID 后附加缓存字节。 | 依次为小端序的操作 ID、原始种子（`i64`）、最低 Y 和高度（`i32`），随后是 UTF-8 世界 ID。 | 通过 `invocation_output` 返回最多 64 KiB 的不可变缓存。 |
@@ -43,7 +43,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 ## mob_ai
 
-某类生物的 AI 分为两个阶段，以便拥挤的区域能并行执行第一阶段（CAL-1561）。替换基于目标的类型（如 `minecraft:zombie`）时，每刻以 `sense` 和 `act` 代替原有目标；原版仍负责移动、操纵载具和感知。`wrap` 声明包装该类型的 AI，各层用 `provider_call_next` 或 `provider_call_vanilla` 转交操作，详见提供器指南的包装部分。也可以声明村民、猪灵等由 Brain 驱动的类型。`*`、非生物类型及没有受支持调度器的生物返回 `unsupported`。`plugins/overrides.toml` 的 `[mob_ai]` 在声明同一类型的插件中作选择。`goal` 无需声明即可运行插件通过 `goal_add` 为该类型添加的目标。
+某类生物的 AI 分为两个阶段，以便拥挤的区域能并行执行第一阶段（CAL-1561）。替换生物类型时，每刻以 `sense` 和 `act` 代替其目标或 Brain 刻；原版仍负责移动、操纵载具。`wrap` 声明包装该类型的 AI，各层用 `provider_call_next` 或 `provider_call_vanilla` 转交操作，详见提供器指南的包装部分。Brain 生物使用 `brain_sensor_edit` 和 `brain_behavior_edit` 修改原版调度，而无需声明该类型。`*`、非生物类型及没有受支持调度器的生物返回 `unsupported`。`plugins/overrides.toml` 的 `[mob_ai]` 在声明同一类型的插件中作选择。`goal` 无需声明即可运行插件通过 `goal_add` 为该类型添加的目标。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |
@@ -78,12 +78,13 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | 选出区块在本刻自然生成的实体。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`chunk`（X/Z 整型数组）、`category`（字符串）和 `caps`（整型 `count`、`limit` 及字节型 `regional`、`local_eligible`）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
+| `natural` | 0 | 选出区块在本刻自然生成的实体。若该类别有 `caps` 给出的区域上限，且维度分为多个区域，则 `regional` 为 1，`count` 和 `limit` 是该区块所在区域的数值；否则为 0，二者是整个维度的数值。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`chunk`（X/Z 整型数组）、`category`（字符串）和 `caps`（整型 `count`、`limit` 及字节型 `regional`、`local_eligible`）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
 | `special` | 1 | 运行一种特殊生成逻辑。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`spawner`（带命名空间的字符串）和可选的 `origin`（XYZ double 列表）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
 | `spawner_block` | 2 | 刷怪笼方块每个到期周期调用一次，不包括矿车。服务器保留延时、附近实体上限与效果。跳过计为尝试失败。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`pos`（XYZ int 数组）及 `spawn_data`（复合标签）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本周期。 |
 | `trial_spawner` | 3 | 试炼刷怪笼每次到期尝试调用一次。服务器保留效果、延时与 UUID 跟踪。跳过计为尝试失败。 | 同 `spawner_block`，另含 `ominous`（byte）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本次尝试。 |
-| `caps` | 4 | 每个维度每 tick 在筛选区块前设定所声明类别的上限。区域上限仅适用于已拆分的维度。需用 `provider_claim_ops` 显式选择此操作。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`category`（带命名空间的字符串）、`count`、`global`、`region`、`local`（int）及 `regional`（byte）。 | 字节 `0` 表示原版，也可返回无名 NBT 复合标签，包含可选的 `global`、`region`、`local` int 上限（0 至 1024）。省略的上限维持原版。 |
+| `caps` | 4 | 每个维度每 tick 在筛选区块前设定所声明类别的上限。维度分为多个区域时，`regional` 为 1。只有此时区域上限才适用，分别限制每个区域内该类别的生物。相距很远的玩家处于不同的区域；远离所有玩家但仍在运算的地方（例如由 `/forceload` 保持加载的区块）也自成一个区域。需用 `provider_claim_ops` 显式选择此操作。 | 小端序操作 ID 和一个无名 NBT 复合标签：`world`（long）、`category`（带命名空间的字符串）、`count`、`global`、`region`、`local`（int）及 `regional`（byte）。 | 字节 `0` 表示原版，也可返回无名 NBT 复合标签，包含可选的 `global`、`region`、`local` int 上限（0 至 1024）。省略的上限维持原版。 |
 | `raid_wave` | 5 | 认领 `minecraft:raid`。每波在抽取组成前调用一次。委托返回原版标记。跳过计作一波，并保留正常倒计时。服务器验证整个列表（含它添加的骑手），并保留袭击状态和队长。 | 小端操作 ID 后跟无名 NBT 复合标签：`world`（long）、`raid`、从 1 开始的 `wave`、`difficulty`、`omen`（int）、`bonus`（byte）、`pos`（XYZ int 数组）及 `limits`（按卫道士、唤魔者、掠夺者、女巫、劫掠兽排序的 int 数组，包含骑手）。 | 字节 `0` 表示原版，`1` 表示跳过，`2` 后跟九字节记录：类型下标和相对方块的小端 f32 X、Z 偏移，范围为 [0, 1)。高度保持不变。 |
+| `spawner_minecart` | 6 | 单独声明 `minecraft:spawner_minecart`。每个到期周期在刷怪尝试前调用一次。跳过后矿车仍可立即重试。替换只对本周期有效。 | 小端序操作 ID，后跟一个无名二进制 NBT 复合标签，包含 `world` 和 `cart`（long 句柄）、`pos`（方块 XYZ 坐标的 int 数组）和 `spawn_data`（复合标签）。 | 字节 `0` 表示原版，`1` 表示跳过，也可返回不超过 16384 字节的无名 SpawnData 复合标签，仅用于本周期。 |
 
 ## combat
 
@@ -130,7 +131,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 ## loot
 
-战利品表的随机抽取。
+声明所指定的战利品表的抽取。
 
 | ID | 引入版本 | 作用域 | 特性 | 独占 |
 | --- | --- | --- | --- | --- |
@@ -138,7 +139,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | 从战利品表抽取战利品。 | 操作 ID，后跟包含 `table`、`seed` 和战利品上下文的 NBT 复合标签。 | 物品堆叠的 NBT 列表。 |
+| `roll` | 0 | 原版抽取该表后调用。失败时使用原版物品。 | 操作 ID，后跟不含名称字段的 NBT 复合标签：`table`（字符串）、`seed` 和 `world`（长整数）、`luck`（单精度浮点数），以及本次抽取具有的 `origin`、`tool`、`state`、`damage_type` 和战利品上下文中的实体，实体名称与原版一致。 | 不含名称字段的存档格式物品堆叠 NBT 列表。空列表表示什么都不掉落。 |
 
 ## recipes
 
@@ -162,7 +163,7 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | 在商人需要新报价时生成一批报价。失败时使用原版报价。 | 操作 ID 后跟不含名称字段的 NBT 复合标签，其中 `trader` 和 `profession` 为字符串，`level` 为整数。 | 不含名称字段的存档格式报价 NBT 列表。空列表取消本批报价。 |
+| `offers` | 0 | 在商人需要新报价时生成一批报价。失败时使用原版报价。 | 操作 ID 后跟不含名称字段的 NBT 复合标签，其中 `trader` 和 `profession` 为字符串，`level` 为整数。 | 不含名称字段的存档格式报价 NBT 列表。空列表取消本批报价。 将可选字节 `calcite:keep_special_price` 设为 1 后，村民为顾客计算价格时会保留 `specialPrice`。需求仍会影响价格。 |
 
 ## auth
 
@@ -213,3 +214,15 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | 在确认当前流体之后、修改或抽取随机数之前调用。 | 小端 `u32` 操作 ID，后接 `FluidTickCall`。 | `FluidTickAnswer`。原版返回动作 0，不执行流体刻。 |
 | `spread` | 1 | 放置之前调用。跳过目标不会重新搜索坡度。 | 小端 `u32` 操作 ID，后接 `FluidSpreadCall`。 | 小端 `u32`：0 按原版放置，1 跳过目标。 |
+
+## feature
+
+插件的一种特征类型。声明的目标是该类型的 ID，例如 `create:layered_ore`，不能是原版的。之后数据包的 `worldgen/feature` 文件可以使用该 `type`，并由 `/place feature`、已放置的特征和生物群系放置。在放置特征的线程上运行，可同时运行多个，绝不在插件的 live 实例中运行。
+
+| ID | 引入版本 | 作用域 | 特性 | 独占 |
+| --- | --- | --- | --- | --- |
+| 15 | 1.22 | worldgen | `feature_types` | 是 |
+
+| 操作 | ID | 说明 | 输入 | 输出 |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | 放置一个特征，`Feature.place`。用 `worldgen_height`、`worldgen_blocks_read` 和 `worldgen_blocks_write` 读写世界，用 `worldgen_random_next` 取随机数。失败的调用不再放置任何东西，已放下的保留。 | 操作 ID，然后是原点的 X、Y 和 Z、世界的最低 Y 及其高度，均为 4 字节小端序数，最后是该特征在其数据包中的 JSON，采用 UTF-8。 | 一个字节，放置了任何东西则为 1。没有放置则没有内容或为 0。 |

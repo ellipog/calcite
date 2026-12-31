@@ -1,0 +1,421 @@
+/// Checks a hot restart while a player on another version of the game is on, whose connection a
+/// plugin translates. One whose plugin can't take the connection up again in play isn't handed over:
+/// they're told to join again and leave as anyone does, while everyone else is handed on. Where the
+/// restart then fails, the server runs on, and they join again with what they had.
+///
+/// One whose plugin can, `TranslateFlag.resume`, is handed over with their client's handshake. The
+/// new process shows its own plugins that, and the one that claims the connection has the client
+/// asked back to configuration, or, for a client from before there was one, answers for it. They
+/// join again where they were, without a word. Where no plugin claims it there, or the one that does
+/// fails, they're closed, and join again with what they had. And where the restart fails, they never
+/// left. What plugins kept for such a connection comes back before its translator is asked, which has
+/// the last word.
+module test.restart_translated
+
+import chat.language.{Language}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_FRAME, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, STATUS_OK, TRANSLATE_FLAG_RESUME}
+import plugin.net_hooks.{FrameOp, NetActions, NetHooks, NetPlugins}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ClientboundDisconnect, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundConfigurationAcknowledged}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader, Writer}
+import resources.identifier.{Identifier}
+import server.handoff.{HandedHooks, HandedPlayer, Received, from_blob}
+import server.network.{Network}
+import std.crypto.{RsaKey}
+import std.env.{os}
+import std.fs.{make_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Client, Rig, Vanilla, WORLDS, answer, chunks_received, load_vanilla_data, named, new_server, open_server, packet, stopped}
+import world.pos.{BlockPos}
+
+fn check(cond: bool, msg: String) {
+    if not cond { panic("restart_translated: {msg}") }
+}
+
+// Claims every connection but the second, and passes on what each is sent as it is.
+struct AllButSecond {
+    handshakes: i32 = 0
+}
+
+impl NetPlugins for AllButSecond {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        _ = target
+        _ = connection
+        _ = input
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            self.handshakes += 1
+            if self.handshakes != 2 { out.translate_claim = some((777, 0u32)) }
+        }
+        return out
+    }
+}
+
+// Claims a connection by the host its client said it connected to, `older` for 1.20.1's protocol and
+// `newer`, `orphan` and `faulty` for 1.21.4's, each to be taken up again in play, but for a host in
+// `not_here`. Where it `answers`, it plays the part of an `older` client in configuration, which that
+// game doesn't have, and fails on the first frame for a `faulty` one. Where it doesn't, it has the
+// server move what `newer`'s player steers and compare their clicks by item, and where it does, it
+// only takes the first back.
+struct ByHost {
+    not_here: List<String> = []
+    answers: bool = false
+    older: Set<u64> = Set<u64>()
+    faulty: Set<u64> = Set<u64>()
+}
+
+fn clientbound(state: State, name: str) -> u32 {
+    let names = packet_names(state, Bound.Clientbound)
+    for i in 0..names.len() {
+        if names[i] == name { return u32.wrap(i) }
+    }
+    panic("no packet {name}")
+}
+
+impl NetPlugins for ByHost {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = plugin
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            var r = Reader.new(input.copy())
+            let host = ClientIntention.read(mut r)!.host_name
+            if self.not_here.contains(host.copy()) { return out }
+            out.state_write = some(host.to_bytes())
+            if host == "older" {
+                self.older.insert(connection)
+                out.translate_claim = some((763, TRANSLATE_FLAG_RESUME))
+            } else if host == "newer" or host == "orphan" or host == "faulty" {
+                if host == "faulty" { self.faulty.insert(connection) }
+                if host == "newer" {
+                    out.server_steers = some(not self.answers)
+                    if not self.answers { out.clicks_by_item = some(true) }
+                }
+                out.translate_claim = some((769, TRANSLATE_FLAG_RESUME))
+            }
+            return out
+        }
+        if self.answers and self.faulty.contains(connection) { return NetActions { failed: true } }
+        if kind != CALL_KIND_FRAME or not self.answers or not self.older.contains(connection) { return out }
+        if u32.wrap(target >> 8) & 0xFF != DIRECTION_CLIENTBOUND { return out }
+        let state = u32.wrap(target & 0xFF)
+        let id = u32.wrap(target >> 16)
+        if state == PROTOCOL_STATE_PLAY and id == clientbound(State.Play, "start_configuration") {
+            out.cancelled = true
+            out.frame_ops.push(FrameOp.EmitIn(packet(ServerboundConfigurationAcknowledged {}, State.Play)))
+        } else if state == PROTOCOL_STATE_CONFIGURATION {
+            out.cancelled = true
+            if id == clientbound(State.Configuration, "select_known_packs") {
+                out.frame_ops.push(FrameOp.EmitIn(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration)))
+            } else if id == clientbound(State.Configuration, "finish_configuration") {
+                out.frame_ops.push(FrameOp.EmitIn(packet(ServerboundFinishConfiguration {}, State.Configuration)))
+            }
+        }
+        return out
+    }
+}
+
+fn frozen(rig: mut Rig) {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        check(not rig.server.restart_failed(), String("the restart's saves failed"))
+        check(unsafe { Instant.now() }.secs_since(start) < 30.0, String("the restart's saves didn't settle"))
+        rig.wait_step()
+    }
+    rig.settle()
+}
+
+// How many times the client `c` was told that a player's gone, from the packets it was sent.
+fn told_gone(rig: Rig, c: usize) -> i32 {
+    var n = 0
+    for name in rig.clients[c].heard {
+        if name == "player_info_remove" { n += 1 }
+    }
+    return n
+}
+
+// Why the client `c` was disconnected in play, from the packets kept.
+fn told_why(rig: Rig, c: usize, lang: Language) -> String? {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let kept = rig.clients[c].play_bytes else panic("the packets weren't kept")
+    for (id, bytes) in kept {
+        if names[usize.wrap(id)] == "disconnect" {
+            var r = Reader.new(bytes.copy())
+            return some(ClientboundDisconnect.read(mut r)!.reason.get_string(lang))
+        }
+    }
+    return none
+}
+
+// Has `server` keep its players' files in `folder`.
+fn keep_players(server: mut Network, folder: String) {
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    make_dir_all(files.folder.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    server.open_saving(files, folder.copy())
+}
+
+// A server in `folder`, made empty first where `wipe`, whose one plugin is `plugin`.
+fn served(v: Vanilla, folder: str, now: u64, wipe: bool, plugin: own ByHost) -> Rig {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), "{WORLDS}/{folder}", wipe)
+    keep_players(mut server, "{WORLDS}/{folder}")
+    var hooks = NetHooks()
+    check(hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL) == STATUS_OK, String("the handshake isn't intercepted"))
+    hooks.plugins = plugin
+    hooks.freeze()
+    server.set_net_hooks(hooks)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+}
+
+fn joined(rig: mut Rig, name: str, host: str) -> usize {
+    let at = rig.configure(String(name), host)
+    rig.finish_join(at)
+    return at
+}
+
+// Where `name` stands, as the console says it.
+fn place(rig: mut Rig, name: str) -> String {
+    return answer(mut rig, "data get entity {name} Pos")
+}
+
+// The names of those handed over who chose Spanish with /language.
+fn speaking_spanish(players: List<HandedPlayer>) -> List<String> {
+    var out = List<String>()
+    for p in players {
+        if p.locale_override == "es" { out.push(p.profile.name.copy()) }
+    }
+    return out
+}
+
+// What plugins know of Newer's connection: their client's channels, whether the server moves what
+// they steer and compares their clicks by item, and what's kept for it beside its translator's own.
+fn kept_for(players: List<HandedPlayer>) -> String {
+    for p in players {
+        if p.profile.name == "Newer" { return "{p.hooks.channels} {p.hooks.server_steers} {p.hooks.clicks_by_item} {p.hooks.states.map(|s| s.0.copy())}" }
+    }
+    return String("they aren't there")
+}
+
+// Those with a plugin that can begin in play, through a restart: handed over, and joined again in
+// the new process where they were. The old one is a build that hands over in format `from`: 12 is
+// without where anyone connected but for the handshake that those plugins are shown again, and both
+// 12 and 14 without what plugins know of anyone.
+fn resumed(v: Vanilla, from: u8) {
+    var old = served(v, "restart-resumed", 0, true, ByHost {})
+    let names = ["Native", "Older", "Newer", "Orphan", "Faulty"]
+    var at = List<usize>()
+    for (name, host) in [("Native", "localhost"), ("Older", "older"), ("Newer", "newer"), ("Orphan", "orphan"), ("Faulty", "faulty")] {
+        at.push(joined(mut old, name, host))
+    }
+    for (i, name) in names.enumerate() {
+        _ = answer(mut old, "tp {name} {i * 2}.5 -60 3.5")
+        old.accept_pending(at[i])
+    }
+    old.tick_n(5)
+    _ = answer(mut old, "op Newer")
+    old.send(at[2], packet(ServerboundChatCommand { command: "language es" }, State.Play))
+    old.send(at[2], packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "keeper:turns".to_bytes() }, State.Play))
+    old.tick()
+    var stood = List<String>()
+    for name in names { stood.push(place(mut old, name)) }
+    for i in at { old.clients[i].listening = true }
+    frozen(mut old)
+    for (i, name) in names.enumerate() {
+        check(not old.clients[at[i]].closed and not old.clients[at[i]].heard.contains("disconnect"), "{name} was turned away at the freeze: {old.clients[at[i]].heard}")
+    }
+
+    // The restart fails: this server runs on with all of them.
+    old.tick_n(5)
+    for name in names {
+        let there = answer(mut old, "execute if entity {name}")
+        check(there.contains("passed"), "{name} isn't in the world after a restart that failed: {there}")
+    }
+
+    // It's asked again, and the new process takes them. Net.pair is Unix-only.
+    if os() == "windows" {
+        stopped(mut old)
+        println("ok resumed, but for the new process")
+        return
+    }
+    frozen(mut old)
+    var handed = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    check(handed.players.len() == names.len(), "{handed.players.len()} players are handed over")
+    check(speaking_spanish(handed.players) == ["Newer"], String("Newer's language isn't handed over"))
+    check(kept_for(handed.players) == "[keeper:turns] true true []", "handed over with what plugins know of Newer's connection: {kept_for(handed.players)}")
+    // On a server without plugins nothing knows the channels their client told of.
+    old.server.set_net_hooks(NetHooks())
+    let unknown = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    check(kept_for(unknown.players).starts_with("[] "), "handed over with channels no plugin knows: {kept_for(unknown.players)}")
+    if from < 15 {
+        for p in mut handed.players {
+            p.hooks = HandedHooks()
+            if from < 13 { p.handshake = none }
+            if from < 14 { p.pack_known = false }
+        }
+    }
+    let blob = handed.to_blob()
+    check(blob[1 + 15 + 3] == from, "the handoff is in format {blob[1 + 15 + 3]}")
+    match from_blob(blob) {
+        Received.Handed(read) => handed = read,
+        Received.Refused(why) => panic("the handoff doesn't read: {why.reason}"),
+    }
+    stopped(mut old)
+
+    var rig = served(v, "restart-resumed", old.now, false, ByHost { not_here: ["orphan"], answers: true })
+    rig.server.continue_counts(handed)
+    for p in mut handed.players {
+        let claim = p.claim.copy()
+        if p.profile.name == "Native" {
+            check(claim == none, String("Native's connection is handed over to be claimed"))
+        } else {
+            let host = p.profile.name.to_lower_root()
+            check(claim != none and claim!.handshake.host_name == host, "{p.profile.name}'s handshake isn't what their client said")
+            check(claim!.state == host.to_bytes(), "{p.profile.name}'s connection lost what its plugin kept for it")
+        }
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), listening: true })
+    }
+    rig.server.stage_handed(handed.players, rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.staged_ready() {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, String("the players weren't staged"))
+        rig.wait_step()
+    }
+    let came = rig.server.adopt_handed(rig.net, handed.players, [], rig.now)
+    check(came == 3, "{came} players were taken over, not Native, Older and Newer")
+    rig.settle()
+    check(rig.clients[3].closed, String("Orphan's connection, which no plugin claims, is still open"))
+    check(rig.clients[4].closed, String("Faulty's connection, whose plugin failed, is still open"))
+    check(not rig.clients[0].heard.contains("start_configuration"), String("Native was asked back to configuration"))
+    check(told_gone(rig, 0) == 1, "Native's tab list was cleared {told_gone(rig, 0)} times, not once, of those who are away")
+    check(rig.clients[2].heard.contains("start_configuration"), "Newer's client wasn't asked back to configuration: {rig.clients[2].heard}")
+    check(not rig.clients[1].heard.contains("start_configuration"), String("Older's client was sent what its plugin answers for it"))
+
+    rig.clients[0].seen.clear()
+    rig.clients[0].heard.clear()
+    rig.reconfigure(2)
+    rig.tick_n(5)
+    rig.accept_pending(1)
+    rig.send(1, named(String("player_loaded"), Writer.new()))
+    rig.send(1, chunks_received())
+    rig.tick_n(5)
+    check(rig.clients[1].heard.contains("login"), "Older's client wasn't sent the game again: {rig.clients[1].heard}")
+    check(rig.clients[0].heard.contains("player_info_update") and not rig.clients[0].heard.contains("system_chat"), "Native wasn't told of the others again, quietly: {rig.clients[0].heard}")
+    check(rig.clients[0].seen.len() >= 2, "Native doesn't see the others again: {rig.clients[0].seen}")
+    for i in 0usize..3 {
+        check(not rig.clients[i].closed, "{names[i]} was disconnected")
+        let stands = place(mut rig, names[i])
+        check(stands == stood[i], "{names[i]} stood at {stood[i]} and came back at {stands}")
+    }
+    // The next restart carries them on as well.
+    check(rig.server.in_world_sockets(rig.net).len() == 3, String("the next restart would leave somebody behind"))
+    // Those who were closed never joined here, so what the old server saved of them is as it was.
+    for i in 3usize..5 {
+        _ = joined(mut rig, names[i], "localhost")
+        let stands = place(mut rig, names[i])
+        check(stands == stood[i], "{names[i]} stood at {stood[i]} and joined again at {stands}")
+    }
+    // What they chose with /language is kept, and handed on again.
+    frozen(mut rig)
+    let again = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    check(speaking_spanish(again.players) == ["Newer"], String("Newer's language was lost in the restart"))
+    check(kept_for(again.players) == if from < 15 { "[] false false []" } else { "[keeper:turns] false true []" }, "after the restart, what plugins know of Newer's connection: {kept_for(again.players)}")
+    // So is where each connected, which for Native only a build that hands it over knows.
+    var connected = List<String>()
+    for p in again.players { connected.push("{p.profile.name} {if let h = p.handshake { h.host.copy() } else { String("unknown") }}") }
+    for one in [if from < 13 { "Native unknown" } else { "Native localhost" }, "Older older", "Newer newer"] {
+        check(connected.contains(one), "{one} isn't handed on: {connected}")
+    }
+    stopped(mut rig)
+    println("ok resumed{if from == 15 { String() } else { " from format {from}" }}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    left_behind(v)
+    resumed(v, 15)
+    resumed(v, 14)
+    resumed(v, 12)
+    println("ok")
+}
+
+fn left_behind(v: Vanilla) {
+    let rsa = RsaKey.generate(1024)
+    let folder = "{WORLDS}/restart-translated"
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, folder.copy())
+    keep_players(mut server, folder.copy())
+    var hooks = NetHooks()
+    check(hooks.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_NORMAL) == STATUS_OK, String("the handshake isn't intercepted"))
+    hooks.plugins = AllButSecond()
+    hooks.freeze()
+    server.set_net_hooks(hooks)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    let older = rig.join(String("Older"))
+    let native = rig.join(String("Native"))
+    let younger = rig.join(String("Younger"))
+    let dropped = rig.join(String("Dropped"))
+    _ = answer(mut rig, String("give Older minecraft:diamond 3"))
+    _ = answer(mut rig, String("give Dropped minecraft:diamond 2"))
+    rig.tick()
+
+    // Only the one it can carry over is what a restart goes by, and it runs in place.
+    if let why = rig.server.hot_restart_refused() { panic("restart_translated: a translated player keeps the restart from running in place: {why}") }
+    // Windows has no sockets to hand over, and restarts by transfer, which freezes the same way.
+    let carried = if os() == "windows" { 0usize } else { 1usize }
+    let sockets = rig.server.in_world_sockets(rig.net)
+    check(sockets.len() == carried and (carried == 0 or sockets[0].1 == rig.clients[native].id), "the new process would be handed the sockets of {sockets.len()} players, not {carried}, Native's alone")
+
+    rig.clients[older].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[native].listening = true
+    rig.clients[younger].listening = true
+    // Dropped's connection closes just before the freeze, with no tick between to take them out.
+    let conn = rig.clients[dropped].conn
+    rig.net.close(conn)
+    rig.clients[dropped].closed = true
+    rig.settle()
+    check(told_gone(rig, native) == 0, String("Dropped was taken out before the freeze"))
+    frozen(mut rig)
+    let why = told_why(rig, older, v.lang.value) ?? panic("restart_translated: Older wasn't told why they're disconnected")
+    check(why == "The server is restarting. Join again in a moment.", "Older was told: {why}")
+    check(rig.clients[older].closed and rig.clients[younger].closed, String("Older's or Younger's connection is still open"))
+    check(not rig.clients[native].closed, String("Native's connection was closed"))
+    let heard = rig.clients[native].heard.copy()
+    check(heard.contains("system_chat") and told_gone(rig, native) == 3, "Native wasn't told once each that Older, Younger and Dropped left: {heard}")
+    check(rig.clients[younger].heard.contains("disconnect") and told_gone(rig, younger) == 0, "Younger was told another left as they did: {rig.clients[younger].heard}")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 1000, rig.now)
+    check(handed.players.len() == carried and (carried == 0 or handed.players[0].profile.name == "Native"), "{handed.players.len()} players are handed over, not {carried}, Native alone")
+
+    // The new process fails: this one runs on with Native, and Older comes back with their diamonds.
+    rig.tick_n(5)
+    let there = answer(mut rig, String("execute if entity Native"))
+    check(there.contains("passed"), "Native isn't in the world after a restart that failed: {there}")
+    let gone = answer(mut rig, String("execute if entity Older"))
+    check(gone.contains("failed"), "Older is still in the world: {gone}")
+    let again = rig.join(String("Older"))
+    let kept = answer(mut rig, String("clear Older minecraft:diamond 0"))
+    check(kept.contains("3"), "Older came back without their diamonds: {kept}")
+    check(not rig.clients[again].closed, String("Older couldn't join again"))
+    _ = rig.join(String("Dropped"))
+    let also = answer(mut rig, String("clear Dropped minecraft:diamond 0"))
+    check(also.contains("2"), "Dropped came back without their diamonds: {also}")
+    let on = rig.server.in_world_sockets(rig.net)
+    check(on.len() == carried, "{on.len()} players would be handed over with Older and Dropped back, not {carried}")
+    stopped(mut rig)
+    println("ok left behind")
+}

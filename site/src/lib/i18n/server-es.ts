@@ -2,8 +2,8 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ES: ServerDict = {
 	site: {
-		title: 'calcite · servidor de Minecraft escrito en Calx',
-		description: 'Configura un servidor de Minecraft: Java Edition para Linux, macOS o Windows y compara la generación de mundos con Pumpkin, vanilla, Paper y C2ME.',
+		title: 'Calcite: servidor de Minecraft Java con generación de mundos rápida',
+		description: 'Un servidor de Minecraft: Java Edition para Windows, Linux y macOS. Configúralo y compara su generación de mundos con Pumpkin, vanilla, Paper y C2ME.',
 		lead: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.',
@@ -11,10 +11,18 @@ export const SERVER_ES: ServerDict = {
 		softwareSubCategory: 'Servidor de Minecraft',
 		softwareRequirements: 'Requiere Minecraft para conectarse',
 	},
+	search: {
+		download: {
+			title: 'Descargar Calcite para Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite es un servidor para Minecraft: Java Edition {version}. Descárgalo para Windows, Linux o macOS y consulta cómo configurarlo y qué necesita.',
+		},
+		reference: '{title} (referencia de la API)',
+		guide: '{title} (guía de plugins)',
+	},
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Generación de mundos junto a Pumpkin, vanilla, Paper y C2ME, iluminación junto a vanilla, y un cliente real que entra y vuela.',
+			description: 'Compara la generación de mundos en Calcite, SteelMC, Pumpkin, vanilla, Paper y C2ME. Consulta las pruebas de iluminación, conexión y vuelo.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -22,7 +30,7 @@ export const SERVER_ES: ServerDict = {
 		},
 		download: {
 			title: 'Descargar',
-			description: 'Compilaciones nightly para Windows, Linux y macOS.',
+			description: 'Calcite para Windows, Linux y macOS.',
 		},
 		profile: {
 			title: 'Perfilador',
@@ -61,7 +69,7 @@ export const SERVER_ES: ServerDict = {
 		docs: 'Documentación',
 	},
 	docPage: {
-		groups: { running: 'Ejecutar un servidor', plugins: 'Plugins', reference: 'Referencia de la ABI de plugins (en inglés)' },
+		groups: { running: 'Ejecutar un servidor', plugins: 'Plugins', reference: 'Referencia de la ABI de plugins' },
 		colSetting: 'Ajuste',
 		colDefault: 'Por defecto',
 		colWhatItDoes: 'Qué hace',
@@ -90,9 +98,10 @@ export const SERVER_ES: ServerDict = {
 		whatWorksToday: 'Qué funciona hoy',
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
-		warning: 'Solo hay versiones de desarrollo. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		activeServers: { words: { one: 'servidor activo', other: 'servidores activos' }, caption: 'Máximo simultáneo por día' },
 		worlds: { title: 'Migrar un mundo vanilla', text: 'Usa una copia de la carpeta del mundo. Los datapacks, la whitelist y server.properties no necesitan conversión.' },
-		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. La simulación sigue en un solo hilo.' },
+		cores: { title: 'Uso de varios núcleos', text: 'La generación, la iluminación y el guardado se reparten entre hilos. También la aparición de mobs, el crecimiento y el clima si los jugadores están lejos entre sí. Las entidades siguen en un solo hilo.' },
 		plugins: { title: 'Plugins', text: 'Calcite carga plugins nativos de Calx y plugins WebAssembly, no de Bukkit. Prueba un comando de jugador con una comprobación de permisos.' },
 		uptime: {
 			lead: 'En Linux y macOS los jugadores siguen conectados durante reinicios y fallos. Windows los reconecta tras un reinicio, pero un fallo detiene el servidor.',
@@ -122,7 +131,7 @@ export const SERVER_ES: ServerDict = {
 			statLostLabel: 'Máximo progreso perdido',
 			statLostNote: 'en cualquier fallo; {offRolled} guardando como vanilla',
 			statDupLabel: 'Ítems perdidos o duplicados',
-			statDupNote: '{offDuplicated} duplicados guardando como vanilla',
+			statDupNote: '{low} a {high} de {total} duplicados guardando como vanilla',
 		},
 		performance: {
 			title: 'Generación de mundos',
@@ -133,7 +142,7 @@ export const SERVER_ES: ServerDict = {
 				done: 'los {total} en {s} s',
 				again: 'Generar de nuevo',
 				clock: '{s} s',
-				caption: 'Cada cuadrado representa los {total} chunks del benchmark de un mundo visto desde arriba, un punto por chunk, generados por archivos de región en el mismo {cpu} (mediana de {passes} pasadas): Calcite y Pumpkin en Minecraft 26.4.1, servidores Java en 26.3.',
+				caption: 'Cada cuadrado representa los {total} chunks del benchmark de un mundo visto desde arriba, un punto por chunk, generados por archivos de región en el mismo {cpu} (mediana de {passes} pasadas): Calcite en Minecraft 26.4.1, Pumpkin en 26.4, servidores Java en 26.3.',
 				captionPacks: 'Cada cuadrado representa los {total} chunks del benchmark con Terralith y Terratonic en el mismo {cpu} con Minecraft 26.3 (mediana de {passes} pasadas).',
 				aria: '{name}: {v} chunks por segundo en {threads}',
 			},
@@ -147,10 +156,21 @@ export const SERVER_ES: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Todas las pruebas usaron compilaciones de producción en el mismo equipo con {os}: {cpu}, {cores} núcleos, {threads} hilos y {memory} GiB de RAM.',
+		lead: 'Salvo la comparación con SteelMC, todas las pruebas se hicieron con versiones de producción en un mismo equipo con {os}, {cpu}, {cores} núcleos, {threads} hilos y {memory} GiB de RAM.',
 		onThisPage: 'En esta página',
 		recordedIn: 'Registrado en ',
 		atCommit: ' en el commit {commit}.',
+		steel: {
+			title: 'Calcite y SteelMC',
+			lead: 'Rique realizó estas pruebas en su propio PC con {os} y {cpu}. Ambos servidores solicitaron los mismos {chunks} chunks alrededor del origen en mundos nuevos con la misma semilla. En cada ronda se alternó el orden de arranque. Los tiempos son las medianas de {passes} pruebas por configuración, usando solo la CPU.',
+			server: 'Servidor',
+			workers: 'Hilos de trabajo',
+			task: 'Generación',
+			total: 'Tiempo total',
+			note: 'Las barras indican los chunks por segundo durante la tarea. La última columna incluye el arranque, el guardado y el apagado. La primera prueba usa SteelMC 0.17.4 para Minecraft 26.3. No hubo jugadores conectados. SteelMC omitió algunas entidades de las estructuras.',
+			method: 'Cómo repetir la prueba',
+			port: 'Misma versión de Minecraft · versión de desarrollo de SteelMC',
+		},
 		contents: {
 			client: 'Entrada y vuelo',
 			worldgen: 'Generación de mundo',
@@ -207,7 +227,7 @@ export const SERVER_ES: ServerDict = {
 			cols: ['hilos', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU Calcite, s'],
 			memCol: 'Memoria Calcite, MiB',
 			pointsLeftVanilla: [
-				'Terreno vanilla sin datapacks, con la semilla de C2ME, {seed} (Linux, mediana de {passes} pasadas rotadas, un servidor a la vez). Calcite y Pumpkin corrieron en Minecraft 26.4.1; las referencias Java son de 26.3 en la misma máquina.',
+				'Terreno vanilla sin datapacks, con la semilla de C2ME, {seed} (Linux, mediana de {passes} pasadas rotadas, un servidor a la vez). Calcite corrió en Minecraft 26.4.1 y Pumpkin en 26.4; las referencias Java son de 26.3 en la misma máquina.',
 				'Cada ejecución parte de un mundo nuevo con calentamiento de {warmup} bloques en el origen y luego mide un radio de {radius} bloques alrededor de 1,000,000, 1,000,000: {chunks} chunks.',
 				'Los servidores Java corren en JDK 25 con las flags de C2ME y un heap preasignado de 16 GiB, así que su memoria máxima es ese heap y no se compara. Calcite alcanzó de 761 a 1,307 MiB RSS y Pumpkin de 668 a 1,079 MiB.',
 				'En una ejecución larga, vanilla con Chunky llena el heap, por lo que ejecuta save-all flush cada 120 segundos (unos 8% de coste). El benchmark de C2ME usa un Chunky parcheado que no está publicado.',
@@ -237,7 +257,7 @@ export const SERVER_ES: ServerDict = {
 			title: 'Iluminación',
 			p1: 'El banco de pruebas ejecuta su sonda de luz en vanilla y en Calcite 15 veces tras calentar, sobre tres cargas de trabajo, verificando que ambos motores den a cada bloque el mismo nivel de luz de 0 a 15. Coincidieron en todas.',
 			p2Before: 'Cómo comprueba el banco el resto de vanilla, bloque por bloque y paquete por paquete, está en ',
-			p2Link: 'Mundos y vanilla',
+			p2Link: 'Pasar de vanilla o Paper a Calcite',
 			p2After: '.',
 			p3: 'La luz de un mundo plano es solo luz del cielo capa a capa, así que hay poco trabajo en ambos. En terreno real es donde se nota la diferencia.',
 			figTitle: 'Milisegundos para iluminar, mediana de 15',
@@ -280,9 +300,9 @@ export const SERVER_ES: ServerDict = {
 		coversTitle: 'Qué cubre la API',
 		coversLead: 'Cada parte de la API tiene su página en la guía. Los plugins nativos y los WASM llaman a las mismas funciones.',
 		whereTitle: 'Dónde se ejecuta el código',
-		whereLead: 'La API separa el trabajo de una región de las tareas globales del servidor. La simulación aún se ejecuta en un solo hilo.',
-		samplesTitle: 'Los cinco ejemplos',
-		samplesLead: 'Se esbozaron antes de que existieran Calx o la API para descubrir qué necesitarían ambos. Ahora los cinco se compilan con el SDK, como bibliotecas nativas o como WebAssembly, y Calcite prueba ambas compilaciones en un servidor de pruebas.',
+		whereLead: 'La API separa el trabajo de una región de las tareas globales del servidor. Las entidades aún se ejecutan en un solo hilo.',
+		samplesTitle: 'Plugins de ejemplo',
+		samplesLead: 'Los primeros bocetos ayudaron a definir Calx y la API. Hoy puedes compilar estos plugins con el SDK como bibliotecas nativas o como módulos WebAssembly. Calcite prueba ambas versiones en un servidor de pruebas.',
 		samplesTabLabel: 'Plugins de ejemplo',
 		stressesLabel: 'Pone a prueba:',
 		settledTitle: 'Qué definieron los ejemplos',
@@ -292,7 +312,7 @@ export const SERVER_ES: ServerDict = {
 	},
 	download: {
 		title: 'Descargar',
-		devBefore: 'Compilación nightly. Haz una copia de seguridad de tu mundo antes de abrirlo.',
+		devBefore: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
 		devLink: 'Qué funciona hoy',
 		licenseTitle: 'Licencia',
 		licenseLead: 'Calcite es código abierto bajo la Licencia MIT. Cualquiera puede ejecutarlo u ofrecerlo, incluidos servidores comerciales y empresas de hosting. Cada archivo incluye LICENSE y NOTICE.',

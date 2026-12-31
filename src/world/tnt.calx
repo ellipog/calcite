@@ -27,7 +27,7 @@ import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or, 
 import world.uuids.{uuid_of, uuid_tag}
 import world.collision.{CollisionBlocks}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, TNT_FUSE, TNT_STATE, Value, tnt_data}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FREEZE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FREEZE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.movement.{MovementStates}
@@ -54,7 +54,60 @@ pub struct PrimedTnt {
     /// takes as it's ticked: its way through a portal, and what's missing.
     pub acted: List<Acted> = List<Acted>()
     pub acted_after: List<usize> = List<usize>()
+    /// The tick its last turn was in, by `Entities.tnt_now`.
+    pub turn: i64 = 0
 }
+
+/// What primed TNT is saved as, taken for another thread to write, `PrimedTnt.snap`.
+pub struct TntSnap {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    y_rot: f32
+    x_rot: f32
+    fall: f64
+    fire: i32
+    air: i32
+    on_ground: bool
+    invulnerable: bool
+    portal_cooldown: i32
+    uuid: (i64, i64)
+    no_gravity: bool
+    fuse: i32
+    power: f32
+    owner: (i64, i64)?
+    block: Shared<Tag>
+}
+
+impl TntSnap {
+    /// As `PrimedTnt.saved` of what it was taken of.
+    pub fn saved(self) -> Tag {
+        var t = PrimedTnt.made(0, 0, self.x, self.y, self.z, 0u32, self.block.value.copy())
+        t.body.vx = self.vx
+        t.body.vy = self.vy
+        t.body.vz = self.vz
+        t.body.y_rot = self.y_rot
+        t.body.x_rot = self.x_rot
+        t.body.fall = self.fall
+        t.body.fire = self.fire
+        t.body.air = self.air
+        t.body.on_ground = self.on_ground
+        t.body.invulnerable = self.invulnerable
+        t.body.portal_cooldown = self.portal_cooldown
+        t.body.uuid = self.uuid
+        t.body.no_gravity = self.no_gravity
+        t.set_fuse(self.fuse)
+        t.power = self.power
+        t.owner = self.owner
+        return t.saved()
+    }
+}
+
+// The fuse TNT that waits for its turns is shown with.
+const WAITING_FUSE: i32 = 32000
 
 impl PrimedTnt {
     // `Entity`'s fields, its random first, then its UUID, at x, y, z; showing the block `state`,
@@ -86,6 +139,28 @@ impl PrimedTnt {
     /// Its fuse set to `ticks`, `setFuse`.
     pub fn set_fuse(mut self, ticks: i32) {
         self.data.set(TNT_FUSE, Value.Number(ticks))
+    }
+
+    /// Whether nothing of what's sent of it changed but its fuse, and gravity pulls it.
+    pub fn only_burns(self) -> bool {
+        return not self.body.no_gravity and self.data.only_dirty_at(TNT_FUSE)
+    }
+
+    /// Its data as it's shown while it waits for its turns: with no gravity and a fuse no client
+    /// sees the end of, what changes by it, then all that isn't its default.
+    pub fn standing(self) -> (List<u8>?, List<u8>?) {
+        var shown = self.data.copy()
+        shown.clear_dirty()
+        shown.set(NO_GRAVITY, Value.Bool(true))
+        shown.set(TNT_FUSE, Value.Number(WAITING_FUSE))
+        let changed = shown.pack_dirty()
+        return (changed, shown.pack_non_default())
+    }
+
+    /// Marks what `standing` changed to be sent as it is.
+    pub fn show_moving(mut self) {
+        self.data.mark(NO_GRAVITY)
+        self.data.mark(TNT_FUSE)
     }
 
     /// Whether it's silent, `isSilent`.
@@ -126,7 +201,7 @@ impl PrimedTnt {
         }
         self.body.vy = self.body.vy - self.body.gravity_now()
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
-        self.body.move_by(f, m, t, blocks, vx, vy, vz)
+        self.body.move_by_no_fall(f, m, t, blocks, vx, vy, vz)
         if self.body.has_moved_acts() {
             for (a, heard) in self.body.moved_acts(f, t, blocks, false, mut sounds) {
                 self.act(a.copy(), heard)
@@ -160,7 +235,7 @@ impl PrimedTnt {
             if not self.body.posted.is_empty() {
                 for (event, at) in self.body.take_posted() {
                     let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid) }
-                    self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+                    self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
                 }
             }
         }
@@ -190,11 +265,21 @@ impl PrimedTnt {
         let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         let was = (false, froze, self.body.fire)
         let asked = blocks.intersections_asked()
+        let dy = risen(self.body.last_moves)
         let (inside, said) = inside_told_for(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, self.body.fall, asked)
         if inside.is_empty() and not asked and not froze and self.body.fire == 0 {
+            self.land(f, t, blocks, dy, mut sounds)
+            self.body.ask_rain(blocks)
             return
         }
-        self.apply_inside(f, t, blocks, inside, said, was, asked, mut sounds)
+        self.apply_inside(f, t, blocks, inside, said, was, asked, dy, mut sounds)
+    }
+
+    // Its fall along moves that took it up by `dy`, after what it's inside, `Body.land`.
+    fn land<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64, sounds: mut List<EntitySound>) {
+        for (a, heard) in self.body.land(f, t, blocks, dy, none, mut sounds) {
+            self.act(a.copy(), heard)
+        }
     }
 
     fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
@@ -207,14 +292,17 @@ impl PrimedTnt {
         let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         let was = (false, froze, self.body.fire)
         let asked = blocks.intersections_asked()
+        let dy = risen(moves)
         let (inside, said) = inside_told_for(f, t.inside, blocks, moves, self.body.width, self.body.height, self.body.fall, asked)
         if inside.is_empty() and not asked and not froze and self.body.fire == 0 {
+            self.land(f, t, blocks, dy, mut sounds)
+            self.body.ask_rain(blocks)
             return
         }
-        self.apply_inside(f, t, blocks, inside, said, was, asked, mut sounds)
+        self.apply_inside(f, t, blocks, inside, said, was, asked, dy, mut sounds)
     }
 
-    fn apply_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, inside: List<Inside>, said: own Told, was: (bool, bool, i32), asked: bool, sounds: mut List<EntitySound>) {
+    fn apply_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, inside: List<Inside>, said: own Told, was: (bool, bool, i32), asked: bool, dy: f64, sounds: mut List<EntitySound>) {
         var told = said
         if not inside.is_empty() {
             var c = Collector()
@@ -290,6 +378,7 @@ impl PrimedTnt {
             if not self.body.removed {
                 self.tell_met(told.rest(), sounds.len())
             }
+            self.body.ask_inside(f, mut c)
             for e in c.finish() {
                 if self.body.removed {
                     break
@@ -315,7 +404,8 @@ impl PrimedTnt {
         } else if asked and not self.body.removed {
             self.tell_met(told.rest(), sounds.len())
         }
-        let rained = if self.body.fire > 0 { self.body.in_rain(blocks) } else { false }
+        self.land(f, t, blocks, dy, mut sounds)
+        let rained = self.body.doused_by_rain(blocks)
         let freezing = was.1 and not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         if rained or was.1 or self.body.fire != 0 or was.2 != 0 {
             self.body.after_inside(true, was, freezing, rained, mut sounds)
@@ -356,6 +446,20 @@ impl PrimedTnt {
             t.insert(String("owner"), uuid_tag(owner))
         }
         return Tag.Compound(t)
+    }
+
+    /// What `saved` writes of it, for another thread to write, its block `block`: none where it
+    /// has more than most, as what it was loaded with or what rides it.
+    pub fn snap(self, block: Shared<Tag>) -> TntSnap? {
+        if self.body.without_id or not self.body.extras.is_empty() or not self.body.passengers.is_empty() {
+            return none
+        }
+        return some(TntSnap {
+            x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz, y_rot: self.body.y_rot, x_rot: self.body.x_rot,
+            fall: self.body.fall, fire: self.body.fire, air: self.body.air, on_ground: self.body.on_ground, invulnerable: self.body.invulnerable,
+            portal_cooldown: self.body.portal_cooldown, uuid: self.body.uuid, no_gravity: self.body.no_gravity, fuse: self.fuse(),
+            power: self.power, owner: self.owner, block: block.copy(),
+        })
     }
 
     /// The primed TNT `tag` saves, with the ID `id` and a random seeded `seed`, as

@@ -15,12 +15,14 @@ module plugin.directory_client
 import directory.remote_blobs.{base_problem}
 import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, VerifiedBlob, VerifiedFile, download_limit}
 import plugin.directory_seen.{Refusal, accept_index}
-import server.build_info.{BUILD_TAG}
-import server.i18n.{Locale, plugin_directory_bad_blob, plugin_directory_bad_source, plugin_directory_below_floor, plugin_directory_changed, plugin_directory_expired, plugin_directory_no_download, plugin_directory_not_set_up, plugin_directory_not_text, plugin_directory_rollback, plugin_directory_state, plugin_directory_status, plugin_directory_too_long, plugin_directory_unreachable, plugin_directory_untrusted}
+import server.build_info.{BUILD_DATE, BUILD_TAG}
+import server.i18n.{Locale, plugin_directory_bad_blob, plugin_directory_bad_source, plugin_directory_below_floor, plugin_directory_busy, plugin_directory_changed, plugin_directory_expired, plugin_directory_no_download, plugin_directory_not_set_up, plugin_directory_not_text, plugin_directory_rollback, plugin_directory_state, plugin_directory_status, plugin_directory_too_long, plugin_directory_unreachable, plugin_directory_untrusted}
 import std.fs.{File, create_new}
 import std.http
 import std.http.{Header, Version}
 import std.time.{DateTime, Instant, Timestamp}
+import std.zlib
+import std.zlib.{Format, decompress}
 
 // The longest a connection may take to make, the longest wait for anything to come, and the
 // longest a whole document request may take, in milliseconds.
@@ -29,6 +31,10 @@ const READ_MS: u32 = 30000
 const DOCUMENT_MS: u32 = 120000
 // A bundle may be up to 64 MiB, so its whole download gets longer.
 const BLOB_MS: u32 = 1800000
+// How often a bundle's download is told how far it is, at least, in milliseconds.
+const TOLD_MS: u32 = 1000
+// The longest wait a busy directory may ask for that's told as one, in seconds.
+const RETRY_MAX: i64 = 3600
 // A directory behind a CDN may redirect once or twice; more is a loop.
 const REDIRECTS: u32 = 3
 
@@ -36,6 +42,10 @@ const REDIRECTS: u32 = 3
 /// `blobs/<sha256>.calcite` under one base URL.
 pub struct Source {
     url: String
+    /// How long a bundle's download may bring nothing before it fails, in milliseconds, and how long
+    /// it has until the first of the bundle comes.
+    pub quiet_ms: u32 = READ_MS
+    pub first_ms: u32 = DOCUMENT_MS
 }
 
 impl Source {
@@ -64,6 +74,9 @@ pub enum FetchProblem {
     Unreachable(String, String)
     /// A file was answered with this HTTP status, not 200: which, and the status.
     Status(String, u32)
+    /// The directory was too busy to give a file, and said in how many seconds to ask again:
+    /// which file, and the seconds.
+    Busy(String, i64)
     /// A file is longer than Calcite reads: which, and the most bytes it reads.
     TooLong(String, u64)
     /// A document isn't UTF-8 text: which.
@@ -84,6 +97,7 @@ impl FetchProblem {
             FetchProblem.BadSource(why) => why.copy(),
             FetchProblem.Unreachable(file, why) => "can't fetch {file}: {why}",
             FetchProblem.Status(file, status) => "{file} was answered with HTTP {status}",
+            FetchProblem.Busy(file, seconds) => "the directory is too busy for {file}: try again in {seconds} s",
             FetchProblem.TooLong(file, max) => "{file} is longer than {max} bytes",
             FetchProblem.NotText(file) => "{file} isn't UTF-8 text",
             FetchProblem.Refused(Refusal.Untrusted(p)) => "not trusted: {p.describe()}",
@@ -101,6 +115,7 @@ impl FetchProblem {
             FetchProblem.BadSource(why) => plugin_directory_bad_source(loc, why.copy()),
             FetchProblem.Unreachable(file, why) => plugin_directory_unreachable(loc, file.copy(), why.copy()),
             FetchProblem.Status(file, status) => plugin_directory_status(loc, file.copy(), status),
+            FetchProblem.Busy(_, seconds) => plugin_directory_busy(loc, seconds),
             FetchProblem.TooLong(file, max) => plugin_directory_too_long(loc, file.copy(), max),
             FetchProblem.NotText(file) => plugin_directory_not_text(loc, file.copy()),
             FetchProblem.Refused(Refusal.Untrusted(p)) => match p {
@@ -130,11 +145,21 @@ pub fn clock_floor(wall: i64, build: i64) -> i64 {
     return wall.max(build)
 }
 
-/// The time this build's release tag dates it, or 0 for a build without a dated tag, such as a
-/// local one. It comes from the tag the release was stamped with, never from when it was compiled,
-/// so two builds of one release are the same.
+/// The time this build's release tag dates it, or its commit's time where the tag has no date, as
+/// `v1.0.0` hasn't (CAL-3272). 0 for a local build. It comes from what the release was stamped with,
+/// never from when it was compiled, so two builds of one release are the same.
 pub fn build_time() -> i64 {
-    return tag_time(String(BUILD_TAG))
+    return stamped_time(String(BUILD_TAG), String(BUILD_DATE))
+}
+
+/// `build_time` for a build stamped with `tag` and its commit's time, `date`.
+pub fn stamped_time(tag: String, date: String) -> i64 {
+    let dated = tag_time(tag)
+    if dated > 0 {
+        return dated
+    }
+    let at = Timestamp.parse_iso(date) else return 0
+    return at.unix_ms / 1000
 }
 
 /// The start, in UTC, of the day a release tag ends with: `nightly-2026-12-10` and
@@ -173,25 +198,48 @@ fn digits(text: String) -> bool {
     return true
 }
 
-fn fetch(source: Source, file: own String, limit: u64, total_ms: u32) -> List<u8> ! FetchProblem {
+fn fetch(source: Source, file: own String, headers: List<Header>, limit: u64, total_ms: u32) -> http.Response ! FetchProblem {
     let cap = usize.wrap(limit)
-    var r = http.get("{source.url}{file}", List<Header>(), total_ms, cap, Version.Http1, REDIRECTS, CONNECT_MS, READ_MS)
+    var r = http.get("{source.url}{file}", headers, total_ms, cap, Version.Http1, REDIRECTS, CONNECT_MS, READ_MS)
     let resp = match r.wait() {
         ok(x) => x,
         err(http.Error.TooLong) => fail FetchProblem.TooLong(file, limit),
         err(e) => fail FetchProblem.Unreachable(file, "{e}"),
     }
     if resp.status != 200 {
-        fail FetchProblem.Status(file, resp.status)
+        fail refused(file, resp.status, resp.header(String("Retry-After")))
     }
     if u64(resp.body.len()) > limit {
         fail FetchProblem.TooLong(file, limit)
     }
-    return resp.body
+    return resp
 }
 
+// Why `file` was answered with `status`, not 200, and `retry_after`.
+fn refused(file: String, status: u32, retry_after: String?) -> FetchProblem {
+    if status == 503 or status == 429 {
+        if let seconds = i64.parse(retry_after.copy() ?? String()) {
+            if seconds >= 1 and seconds <= RETRY_MAX {
+                return FetchProblem.Busy(file.copy(), seconds)
+            }
+        }
+    }
+    return FetchProblem.Status(file.copy(), status)
+}
+
+// A document, compressed on its way where the directory does that. `limit` holds for what's sent and
+// for what it unpacks to, as nothing in it is checked yet.
 fn fetch_text(source: Source, file: str, limit: usize) -> String ! FetchProblem {
-    let bytes = try fetch(source, String(file), u64(limit), DOCUMENT_MS)
+    let resp = try fetch(source, String(file), [Header { name: "Accept-Encoding", value: "gzip" }], u64(limit), DOCUMENT_MS)
+    let coding = (resp.header(String("Content-Encoding")) ?? String()).trim().to_lower_root()
+    var bytes = resp.body
+    if coding == "gzip" or coding == "x-gzip" {
+        bytes = match decompress(bytes, Format.Gzip, limit) {
+            ok(b) => b,
+            err(zlib.Error.TooLong) => fail FetchProblem.TooLong(String(file), u64(limit)),
+            err(e) => fail FetchProblem.Unreachable(String(file), "gzip: {e}"),
+        }
+    }
     let text = String.from_utf8(bytes) else fail FetchProblem.NotText(String(file))
     return text
 }
@@ -222,15 +270,17 @@ pub fn fetch_release(source: Source, index: Index, release: own Release) -> Veri
         fail FetchProblem.BadBlob(file, String("it isn't one of the checked index's releases"))
     }
     let limit = download_limit(release.copy()) else fail FetchProblem.NoDownload(file)
-    let bytes = try fetch(source, file.copy(), limit, BLOB_MS)
-    return match index.verified_blob(release, bytes) {
+    let resp = try fetch(source, file.copy(), [], limit, BLOB_MS)
+    return match index.verified_blob(release, resp.body) {
         ok(b) => b,
         err(why) => fail FetchProblem.BadBlob(file, why),
     }
 }
 
 /// Streams a release into a new file in the caller's staging directory, then verifies it.
-pub fn stage_release(source: Source, index: Index, release: own Release, path: own String) -> VerifiedFile ! FetchProblem {
+/// `go_on` is given how many bytes are in the file as some come, and about once a second while none
+/// does. The download ends where it says false.
+pub fn stage_release(source: Source, index: Index, release: own Release, path: own String, go_on: FnMut(u64) -> bool) -> VerifiedFile ! FetchProblem {
     let file = "blobs/{release.sha256}.calcite"
     if not index.contains_release(release) {
         fail FetchProblem.BadBlob(file, String("it isn't one of the checked index's releases"))
@@ -240,7 +290,7 @@ pub fn stage_release(source: Source, index: Index, release: own Release, path: o
         ok(f) => f,
         err(e) => fail FetchProblem.Unreachable(file, "{path}: {e}"),
     }
-    if let err(e) = stream_bundle(source, file.copy(), limit, part) {
+    if let err(e) = stream_bundle(source, file.copy(), limit, part, go_on) {
         if let err(_) = part.close() {}
         fail e
     }
@@ -253,29 +303,57 @@ pub fn stage_release(source: Source, index: Index, release: own Release, path: o
     }
 }
 
-fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchProblem {
+fn stream_bundle(source: Source, file: String, limit: u64, part: File, go_on: FnMut(u64) -> bool) ! FetchProblem {
     let start = unsafe { Instant.now() }
-    var stream = http.stream_get("{source.url}{file}", [], BLOB_MS, READ_MS, Version.Http1, REDIRECTS, CONNECT_MS)
-    let head = match stream.head() {
-        ok(h) => h,
-        err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
-    }
-    if head.status != 200 {
-        fail FetchProblem.Status(file.copy(), head.status)
-    }
-    if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
-        if length > limit {
-            fail FetchProblem.TooLong(file.copy(), limit)
-        }
-    }
+    // The headers and the first bytes have as long as a whole document, since a store may read the
+    // bundle first. The headers are looked at once a read is done, as only `read` waits for a limited
+    // time, so a store that stops right after them has as long.
+    var stream = http.stream_get("{source.url}{file}", [], source.first_ms, TOLD_MS, Version.Http1, REDIRECTS, CONNECT_MS)
     var at: u64 = 0
+    var came = start
+    var answered = false
     loop {
+        let asked = unsafe { Instant.now() }
+        var waited = false
         let chunk = match stream.read() {
             ok(b) => b,
+            err(http.Error.Timeout) => {
+                waited = true
+                none
+            },
             err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
         }
-        if unsafe { Instant.now() }.nanos_since(start) >= u64(BLOB_MS) * 1000000 {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(start) >= u64(BLOB_MS) * 1000000 {
             fail FetchProblem.Unreachable(file.copy(), "{http.Error.Timeout}")
+        }
+        if waited {
+            if not go_on(at) {
+                fail FetchProblem.Unreachable(file.copy(), String("stopped"))
+            }
+            // A read that waited its second can be tried again. One that failed at once is the
+            // connection's or the headers' own time being up.
+            let quiet = if answered { source.quiet_ms } else { source.first_ms }
+            if now.nanos_since(asked) >= u64(TOLD_MS) * 500000 and now.nanos_since(came) < u64(quiet) * 1000000 {
+                continue
+            }
+            fail FetchProblem.Unreachable(file.copy(), "{http.Error.Timeout}")
+        }
+        came = now
+        if not answered {
+            answered = true
+            let head = match stream.head() {
+                ok(h) => h,
+                err(e) => fail FetchProblem.Unreachable(file.copy(), "{e}"),
+            }
+            if head.status != 200 {
+                fail refused(file, head.status, head.header(String("Retry-After")))
+            }
+            if let length = u64.parse(head.header(String("Content-Length")) ?? String()) {
+                if length > limit {
+                    fail FetchProblem.TooLong(file.copy(), limit)
+                }
+            }
         }
         let bytes = chunk else break
         let size = u64(bytes.len())
@@ -286,5 +364,8 @@ fn stream_bundle(source: Source, file: String, limit: u64, part: File) ! FetchPr
             fail FetchProblem.Unreachable(file.copy(), "{part.path()}: {e}")
         }
         at += size
+        if not go_on(at) {
+            fail FetchProblem.Unreachable(file.copy(), String("stopped"))
+        }
     }
 }

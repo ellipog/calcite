@@ -1,6 +1,6 @@
 ---
 title: 管理 RPC
-description: calcite_v1 RPC 组中的函数。
+description: 为服务器的管理 API 添加方法，供其他程序调用。
 ---
 
 # 管理 RPC

@@ -1,0 +1,97 @@
+/// What the levels' threads hold in memory while the disk doesn't take it (CAL-2984, D2671). While the
+/// rescue journal can't be written, chunks and entities wait for it. Once too much does, the world is
+/// saved past the journal, and then a region file that can't be written is tried again, as the journal has
+/// nothing of what goes in it. The saver asks each thread how much it holds, and where it's more than
+/// there's room for, tells it how much to let go of.
+module server.holding
+
+/// What the saver tells the threads that the journal is on the disk up to, once the world is saved past
+/// it: everything may be written.
+pub const PASSED: u64 = 18446744073709551614
+
+/// What a write waits for that the disk refused, till it's tried again: more than `PASSED`.
+pub const REFUSED: u64 = 18446744073709551615
+
+/// How many bytes something held takes besides its own: its places in the lists and maps that have it. It was
+/// 196 as measured in each of them (CAL-2984).
+pub const HELD_ENTRY: u64 = 256
+
+/// Whether a new rescue journal can begin, as the saver says once the world is saved whole past the one
+/// before: it can; not yet, as something isn't written; or not yet, as the old one can't be removed or the
+/// disk takes no new one, which the saver has logged.
+pub enum PastEnd {
+    Anew
+    Unwritten
+    Refused
+}
+
+const RETRY_FIRST_NS: u64 = 1000000000
+const RETRY_MOST_NS: u64 = 30000000000
+
+/// What a thread holds: its bytes, with `HELD_ENTRY` for each, how many of its writes the disk refused, and
+/// why it refused the last of them.
+pub struct Holding {
+    pub bytes: u64 = 0
+    pub refused: usize = 0
+    pub why: String = String()
+}
+
+/// When a thread tries what the disk refused again, by its own clock: a second after, then twice as long
+/// each time, up to 30 seconds.
+pub struct Retry {
+    at: u64? = none
+    wait: u64 = 0
+    /// Why the last was refused.
+    pub why: String = String()
+}
+
+impl Retry {
+    /// The disk refused something at `now`.
+    pub fn refused(mut self, now: u64, why: String) {
+        self.why = why.copy()
+        if self.at != none { return }
+        self.wait = if self.wait == 0 { RETRY_FIRST_NS } else { (self.wait * 2).min(RETRY_MOST_NS) }
+        self.at = some(now + self.wait)
+    }
+
+    /// How long till it's to be tried again, none where nothing was refused.
+    pub fn left(self, now: u64) -> u64? {
+        let at = self.at else return none
+        return some(at.saturating_sub(now))
+    }
+
+    /// Whether it's to be tried again now, which it then is.
+    pub fn take_due(mut self, now: u64) -> bool {
+        if self.left(now) != some(0) { return false }
+        self.at = none
+        return true
+    }
+
+    /// What was refused before was taken: where nothing else waits to be tried again, the next wait is a
+    /// short one.
+    pub fn worked(mut self) {
+        if self.at == none { self.wait = 0 }
+    }
+}
+
+@test
+fn waits_longer_each_time() {
+    var retry = Retry {}
+    assert(retry.left(5) == none and not retry.take_due(5))
+    var now: u64 = 0
+    var waits = List<u64>()
+    for _ in 0..7 {
+        retry.refused(now, String("no room"))
+        // Another refused in the same round doesn't put it off.
+        retry.refused(now, String("no room"))
+        let left = retry.left(now)!
+        waits.push(left / 1000000000)
+        assert(not retry.take_due(now + left - 1))
+        now += left
+        assert(retry.take_due(now))
+    }
+    assert(waits == [1u64, 2, 4, 8, 16, 30, 30], "it's tried again after {waits} seconds")
+    retry.worked()
+    retry.refused(now, String("no room"))
+    assert(retry.left(now) == some(1000000000u64))
+}

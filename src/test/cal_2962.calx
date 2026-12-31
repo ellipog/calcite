@@ -1,0 +1,118 @@
+/// Test for CAL-2962: what a player falls through takes their fall away though the moves that take
+/// them to the bottom come in one tick, `ServerPlayer.fallDamageResettingHack`.
+///
+/// A player falls nine blocks in one tick, eight moves together, as after a lag: into water a block
+/// deep, which takes the fall away; through a cobweb, which forgets it where they pass it, so only what's
+/// below it counts; beside the cobweb and beside the water, which hurts; and over the same water a tick
+/// after they left it, which hurts as well.
+///
+/// The look at what they fall through loads the chunks it reads: at the edge of one nothing has loaded
+/// their fall goes on counting, and a spectator who loads no chunks loads the one they go down in, not
+/// the one they go across in.
+module test.cal_2962
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, answer_fast, load_vanilla_data, one_player, packet, stopped}
+
+// Their health, as `/data get` has it.
+fn health(rig: mut Rig) -> f64 {
+    let said = answer(mut rig, String("data get entity Faller Health"))
+    let colon = said.find(": ") else {
+        for e in rig.server.take_logs() {
+            println(e.message)
+        }
+        panic("cal_2962: no health in: {said}")
+    }
+    let number = said[colon + 2..said.len()].trim()
+    return f64.parse(number[0..number.len() - 1]) ?? panic("cal_2962: bad health in: {said}")
+}
+
+// The player falls from `top` to `ground` at x, z in one tick, seven eighths of a block a move, and
+// lands: how much it hurt them, healed first, and the last fall's hurt long enough ago to be hurt again.
+fn fall(rig: mut Rig, player: usize, x: f64, z: f64, top: f64, ground: f64) -> f64 {
+    rig.tick_n(20)
+    rig.console("tp Faller {x} {top} {z}")
+    rig.accept_pending(player)
+    rig.tick()
+    rig.console(String("effect give Faller minecraft:instant_health 1 9"))
+    rig.tick()
+    let before = health(mut rig)
+    var y = top
+    while y > ground {
+        y = if y - 0.875 > ground { y - 0.875 } else { ground }
+        rig.send(player, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if y == ground { 1u8 } else { 0u8 } }, State.Play))
+        rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+    rig.tick()
+    return before - health(mut rig)
+}
+
+// How far they've fallen so far, as `/data get` has it, with no tick in between.
+fn fallen(rig: mut Rig) -> f64 {
+    let said = answer_fast(mut rig, String("data get entity Faller fall_distance"))
+    let colon = said.find(": ") else panic("cal_2962: no fall in: {said}")
+    let number = said[colon + 2..said.len()].trim()
+    return f64.parse(number[0..number.len() - 1]) ?? panic("cal_2962: bad fall in: {said}")
+}
+
+fn moved(rig: mut Rig, player: usize, x: f64, y: f64, z: f64) {
+    rig.send(player, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 0u8 }, State.Play))
+    rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+fn check(got: f64, want: f64, what: str) {
+    if got != want {
+        panic("cal_2962: a fall {what} gave {got}, not {want}")
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let (made, player) = one_player(v, RsaKey.generate(1024), String("cal2962"), String("Faller"), true, some(100))
+    var rig = made
+    rig.console(String("gamemode survival Faller"))
+    rig.console(String("setblock 4 -61 4 water"))
+    rig.console(String("setblock 8 -56 8 cobweb"))
+    rig.tick_n(5)
+    // How much each hurts.
+    check(fall(mut rig, player, 6.5, 4.5, -51.0, -60.0), 6.0, "beside the water")
+    check(fall(mut rig, player, 4.5, 4.5, -52.0, -61.0), 0.0, "into water a block deep")
+    check(fall(mut rig, player, 6.5, 4.5, -51.0, -60.0), 6.0, "beside the water, a tick after being in it")
+    check(fall(mut rig, player, 8.5, 8.5, -51.0, -60.0), 1.0, "through a cobweb, from where it last held them")
+    check(fall(mut rig, player, 10.5, 8.5, -51.0, -60.0), 6.0, "beside the cobweb")
+    // At the edge of a chunk, the one beyond it not loaded, in the End, which isn't flat.
+    rig.console(String("execute in minecraft:the_end run tp Faller 40.5 200 40.5"))
+    rig.accept_pending(player)
+    rig.tick_n(20)
+    rig.console(String("execute in minecraft:the_end run tp Faller 8000.0 200 8.5"))
+    rig.accept_pending(player)
+    let before = fallen(mut rig)
+    for i in 1..4 { moved(mut rig, player, 8000.0, 200.0 - f64(i) * 0.125, 8.5) }
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    check(fallen(mut rig) - before, 0.375, "at the edge of a chunk nothing has loaded")
+    assert(rig.server.chunk_full_for_test(2, 499, 0), "cal_2962: the chunk beside the player wasn't loaded")
+    rig.settle()
+    // A spectator who loads no chunks.
+    rig.console(String("execute in minecraft:overworld run tp Faller 40.5 200 40.5"))
+    rig.accept_pending(player)
+    rig.console(String("gamerule spectators_generate_chunks false"))
+    rig.console(String("gamemode spectator Faller"))
+    rig.tick_n(20)
+    rig.console(String("tp Faller 12008.5 200 8.5"))
+    rig.accept_pending(player)
+    rig.tick_n(5)
+    moved(mut rig, player, 12009.5, 200.0, 8.5)
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    assert(not rig.server.chunk_full_for_test(0, 750, 0), "cal_2962: a spectator going across loaded a chunk")
+    moved(mut rig, player, 12009.5, 199.5, 8.5)
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    assert(rig.server.chunk_full_for_test(0, 750, 0), "cal_2962: a spectator going down loaded no chunk")
+    rig.settle()
+    stopped(mut rig)
+    println("ok")
+}

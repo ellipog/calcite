@@ -1,9 +1,9 @@
 ---
-title: プロバイダー
-description: calcite_v1 のプロバイダーグループの関数。
+title: プロバイダー関数
+description: Mob の AI、権限の確認、チャンクの保存先など、ゲームシステムを置き換えるかラップします。
 ---
 
-# プロバイダー
+# プロバイダー関数
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
@@ -36,7 +36,7 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage | なし | `providers` | プロトコルバージョンに非依存 |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage | なし | `providers` | プロトコルバージョンに非依存 |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net | `providers` | `providers` | プロトコルバージョンに非依存 |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

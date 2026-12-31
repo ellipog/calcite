@@ -17,13 +17,15 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped, use_item}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on, typed}
 import world.effects.{BAD_OMEN, FIRE_RESISTANCE, HASTE, INSTANT_HEALTH, JUMP_BOOST, RESISTANCE, SLOWNESS, SPEED, WATER_BREATHING}
 
 const VIALS: str = #"
-import calcite.{AbiError, Entity, GAME_MODE_ADVENTURE, GAME_MODE_SURVIVAL, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, TELEPORT_CAUSE_CHORUS_FRUIT}
-import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, to_bytes}
+import calcite.{AbiError, BlockBox, Entity, GAME_MODE_ADVENTURE, GAME_MODE_SURVIVAL, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, TELEPORT_CAUSE_CHORUS_FRUIT}
+import calcite.attrs.{command, on, plugin}
+import calcite.items.{ItemEffect}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import calcite.potions.{CloudEdit, CloudState}
 import std.nbt.{Tag}
 
 @plugin(id: "vials", api: "1.6")
@@ -32,6 +34,102 @@ pub struct Vials {
     dose: Dose
     ended: Ended
     teleported: Teleported
+    cloud: CloudCheck
+}
+
+fn cloud_nearby(ctx: RegionCtx) -> Entity ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:area_effect_cloud")
+    let box = BlockBox { min_x: 7, min_y: -61, min_z: 7, max_x: 9, max_y: -59, max_z: 9 }
+    for found in try ctx.entities_in_box(world, box) {
+        if found.kind == kind.raw { return Entity { raw: found.entity } }
+    }
+    fail AbiError { code: STATUS_NOT_FOUND }
+}
+
+fn invalid_cloud_edits(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let bad = AbiError { code: -1 }
+    for change in [
+        CloudEdit {},
+        CloudEdit { duration: some(-2) },
+        CloudEdit { wait_time: some(-1) },
+        CloudEdit { reapplication_delay: some(-1) },
+        CloudEdit { radius: some(-0.01f32) },
+        CloudEdit { radius: some(32.01f32) },
+        CloudEdit { radius: some(f32.NAN) },
+        CloudEdit { radius_on_use: some(f32.INFINITY) },
+        CloudEdit { radius_per_tick: some(-f32.INFINITY) },
+        CloudEdit { base: some(String("example:drink")) },
+        CloudEdit { custom_effects: some([ItemEffect { id: "example:speed", ticks: 10 }]) },
+        CloudEdit { custom_color: some(1), custom_effects: some([ItemEffect { id: "speed", ticks: 1, amplifier: 256 }]) },
+    ] {
+        let err(refused) = change.apply(ctx, cloud) else fail bad
+        assert(refused.code == STATUS_BAD_ARGUMENT)
+    }
+    let missing = CloudEdit { base: some(String("minecraft:absent_cloud_test")), custom_color: some(2) }
+    let err(unknown) = missing.apply(ctx, cloud) else fail bad
+    assert(unknown.code == STATUS_NOT_FOUND)
+}
+
+@command("cloud")
+pub fn cloud_check(ctx: RegionCtx, src: Source, step: String) -> Text ! Text {
+    let player = src.player() else fail Text.plain("player required")
+    let cloud = try cloud_nearby(ctx)
+    let state = try CloudState.read(ctx, cloud)
+    assert(state.owner == some(try ctx.player_uuid(player)))
+    assert(state.duration_scale == 0.5f32 and state.age >= 7)
+    assert(state.contents.custom_name == some(String("mist")))
+    if step == "change" {
+        let wrong = try ctx.player_entity(player)
+        let err(kind) = CloudState.read(ctx, wrong) else fail Text.plain("player read as cloud")
+        assert(kind.code == STATUS_BAD_ARGUMENT)
+        let wrong_edit = CloudEdit { radius: some(1.0f32) }
+        let err(write) = wrong_edit.apply(ctx, wrong) else fail Text.plain("edited a player")
+        assert(write.code == STATUS_BAD_ARGUMENT)
+        try invalid_cloud_edits(ctx, cloud)
+        assert(state.wait_time == 600 and state.duration == 240 and state.radius == 2.5f32)
+        var mix = state.contents.copy()
+        assert(mix.custom_effects.len() == 1 and (try mix.has_custom("speed")))
+        let strong = ItemEffect { id: "speed", ticks: 150, amplifier: 255, ambient: true, particles: false }
+        assert(not (try mix.put_custom(strong.copy())))
+        assert(mix.custom_effects[0].ticks == 80)
+        assert(try mix.put_custom(strong, replace: true))
+        assert(try mix.put_custom(ItemEffect { id: "slowness", ticks: -1 }))
+        mix.custom_effects.push(ItemEffect { id: "minecraft:speed", ticks: 1 })
+        var other = mix.copy()
+        assert(try other.remove_custom("minecraft:speed"))
+        assert(other.custom_effects.len() == 1 and (try other.has_custom("slowness")))
+        assert(not (try other.remove_custom("speed")))
+        let zero = CloudEdit { radius: some(0.0f32) }
+        try zero.apply(ctx, cloud)
+        let change = CloudEdit {
+            duration: some(-1), wait_time: some(1000), reapplication_delay: some(0), duration_on_use: some(-3),
+            radius: some(32.0f32), radius_on_use: some(-0.25f32), radius_per_tick: some(0.125f32),
+            custom_effects: some(mix.custom_effects.copy()),
+        }
+        try change.apply(ctx, cloud)
+        assert((try CloudState.read(ctx, cloud)).radius == 2.5f32)
+    } else if step == "clear" {
+        assert(state.duration == -1 and state.wait_time == 1000 and state.reapplication_delay == 0)
+        assert(state.duration_on_use == -3 and state.radius == 32.0f32)
+        assert(state.radius_on_use == -0.25f32 and state.radius_per_tick == 0.125f32)
+        assert(state.contents.base == some(String("minecraft:water")) and state.contents.custom_color == some(123456))
+        let effects = state.contents.custom_effects.copy()
+        assert(effects.len() == 3 and effects[0].id == "minecraft:speed" and effects[0].ticks == 150)
+        assert(effects[0].amplifier == 255 and effects[0].ambient and not effects[0].particles and effects[0].icon)
+        assert(effects[1].id == "minecraft:slowness" and effects[1].ticks == -1)
+        assert(effects[2].id == effects[0].id and effects[2].ticks == 1)
+        let clear = CloudEdit { custom_effects: some([]), base: some(String("swiftness")), custom_color: some(654321) }
+        try clear.apply(ctx, cloud)
+    } else if step == "shrink" {
+        assert(state.contents.custom_effects.is_empty() and state.contents.base == some(String("minecraft:swiftness")))
+        assert(state.contents.custom_color == some(654321) and state.radius == 32.0f32 and state.duration == -1)
+        let shrink = CloudEdit { wait_time: some(0), radius: some(0.5f32), radius_per_tick: some(-0.25f32) }
+        try shrink.apply(ctx, cloud)
+    } else {
+        fail Text.plain("unexpected step")
+    }
+    return Text.plain("cloud checked {step}")
 }
 
 fn emerald_stack() -> List<u8> {
@@ -804,6 +902,24 @@ fn isolated_effects(rig: mut Rig, steve: usize, alex: usize, active: bool, trace
     rig.tick_n(2)
 }
 
+// Read each committed edit in the next command. The last one lets the cloud
+// tick below the minimum radius, before it can apply a dose.
+fn cloud_edits(rig: mut Rig, steve: usize) {
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    let id = GameProfile.offline(String("Steve")).id.ints()
+    let owner = "[I;{id[0]},{id[1]},{id[2]},{id[3]}]"
+    let contents = #"{potion:"minecraft:water",custom_color:123456,custom_name:"mist",custom_effects:[{id:"minecraft:speed",duration:80}]}"#
+    rig.console("summon minecraft:area_effect_cloud 8.5 -60 8.5 \{Age:7,Radius:2.5f,WaitTime:600,Duration:240,Owner:{owner},potion_duration_scale:0.5f,potion_contents:{contents}\}")
+    rig.tick_n(2)
+    for step in ["change", "clear", "shrink"] {
+        let result = typed(mut rig, steve, "vials:cloud {step}")
+        assert(result.contains("cloud checked {step}"), result)
+        rig.tick_n(2)
+    }
+    check(mut rig, "unless entity @e[type=minecraft:area_effect_cloud]")
+}
+
 fn scene(rig: mut Rig, active: bool) -> List<String> {
     let start = rig.game_time() + 40
     let steve = rig.join("Steve", some(start))
@@ -826,6 +942,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     consumables(mut rig, steve, active, mut trace, source)
     removals(mut rig, steve, alex, active, mut trace)
     isolated_effects(mut rig, steve, alex, active, mut trace)
+    if active { cloud_edits(mut rig, steve) }
     return trace
 }
 
@@ -884,7 +1001,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "vials", String(VIALS), "\"events\", \"player_admin\", \"world_write\"", runtime == "wasm", "1.6"))
+            assert(build_plugin(dir.copy(), "vials", String(VIALS), "\"commands\", \"events\", \"player_admin\", \"world_write\"", runtime == "wasm", "1.6"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_potions", "CALCITE_POTIONS_CONTROL", dir.copy(), true)

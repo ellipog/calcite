@@ -1,0 +1,160 @@
+/// A stack of riders as tall as saved data can hold falls and is hurt, is teleported, pushed, taken to another
+/// level and back, and loses its lowest, without the server running out of stack, as what each does for its
+/// riders is kept in a list and isn't a call inside the one before it (CAL-3050). A group that branches shows a
+/// player the same as before, in the same order, as it lands: a rider's share of the fall comes before what the
+/// one it rides shows after, and one of them dies of it.
+module test.cal_3050
+
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, stopped}
+
+// The tallest saved data can hold, `cal_3012`.
+const TALL: i32 = 254
+// What falls: a minecart with a pig and an armor stand in it, each with riders of its own, which have some too.
+const GROUP: str = #"{Passengers:[{id:"pig",NoAI:1b,Passengers:[{id:"armor_stand",Passengers:[{id:"cow",NoAI:1b}]},{id:"minecart",Passengers:[{id:"villager",NoAI:1b},{id:"sheep",NoAI:1b}]}]},{id:"armor_stand",Passengers:[{id:"pig",NoAI:1b,Health:1.0f,Passengers:[{id:"cow",NoAI:1b}]},{id:"sheep",NoAI:1b}]}]}"#
+// What a player is told as it lands, each entity by its place in the order they were read.
+const LANDED: str = "sound 505 at -453, damage_event of 3, sound 317 at -453, sound 63 at -469, sound 505 at -469, damage_event of 5, sound 1171 at -469, sound 505 at -467, damage_event of 6, sound 997 at -467, sound 505 at -476, damage_event of 1, sound 895 at -476, sound 505 at -453, damage_event of 9, sound 317 at -453, sound 505 at -460, damage_event of 8, sound 896 at -460, event 3 of 8, sound 505 at -460, damage_event of 10, sound 997 at -460, sound 63 at -476, event 60 of 8, gone 8"
+const TOLD: [str; 6] = ["sound", "sound_entity", "damage_event", "hurt_animation", "entity_event", "remove_entities"]
+
+fn opened(v: Vanilla, rsa: RsaKey, folder: String) -> Rig {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder, false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    for level in ["overworld", "the_nether"] {
+        rig.console("execute in minecraft:{level} run forceload add 0 0")
+    }
+    rig.tick_n(6)
+    return rig
+}
+
+// The first tag of each entity in the level `d` that has one, its ID and its vehicle's, as they tick.
+fn tagged(rig: Rig, d: usize) -> List<(String, i32, i32?)> {
+    var out = List<(String, i32, i32?)>()
+    for (p, _, _, mount, _) in rig.server.entity_turns(d) {
+        if not p.tags.is_empty() { out.push((p.tags[0].copy(), p.id, mount)) }
+    }
+    return out
+}
+
+// Whether the stack is whole in the level `d` from its entity `from` up, each on the one below it.
+fn whole(rig: Rig, d: usize, from: i32, when: str) {
+    let all = tagged(rig, d)
+    var ids = Map<String, i32>()
+    for (tag, id, _) in all { ids.insert(tag.copy(), id) }
+    assert(all.len() == usize.wrap(TALL - from), "{when}: {all.len()} of {TALL - from} pigs are in the level")
+    for (tag, _, mount) in all {
+        let n = i32.parse(tag.trim_prefix("p"))!
+        let below: i32? = if n == from { none } else { ids.get("p{n - 1}") }
+        assert(mount == below, "{when}: pig {n} rides {mount}, not {below}")
+    }
+}
+
+fn lands(v: Vanilla, rsa: RsaKey) {
+    let folder = temp_dir()!
+    var rig = opened(v, rsa, folder.copy())
+    rig.console(String("gamerule mob_drops false"))
+    let steve = rig.join(String("Steve"))
+    rig.accept_pending(steve)
+    rig.tick_n(20)
+    rig.clients[steve].seen.clear()
+    rig.clients[steve].play_bytes = some([])
+    rig.console("summon minecart 4.5 -54 4.5 {GROUP}")
+    rig.tick_n(45)
+    let first = rig.clients[steve].seen[0]
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var told = List<String>()
+    for (id, bytes) in rig.clients[steve].play_bytes.take()! {
+        let name = names[usize.wrap(id)].copy()
+        if not TOLD.any(|t| name == t) { continue }
+        var r = Reader.new(bytes.copy())
+        if name == "sound" {
+            // Which sound, from where in the group: its height in eighths of a block.
+            let sound = r.varint()!
+            _ = r.varint()!
+            _ = r.i32()!
+            told.push("sound {sound} at {r.i32()!}")
+        } else if name == "sound_entity" {
+            let sound = r.varint()!
+            _ = r.varint()!
+            told.push("sound {sound} of {r.varint()! - first}")
+        } else if name == "entity_event" {
+            let who = r.i32()! - first
+            told.push("event {r.i8()!} of {who}")
+        } else if name == "remove_entities" {
+            _ = r.varint()!
+            told.push("gone {r.varint()! - first}")
+        } else {
+            told.push("{name} of {r.varint()! - first}")
+        }
+    }
+    stopped(mut rig)
+    remove_dir_all(folder)!
+    let got = told.join(", ")
+    assert(got == LANDED, "as the group landed: {got}")
+}
+
+fn tower(v: Vanilla, rsa: RsaKey) {
+    let folder = temp_dir()!
+    var rig = opened(v, rsa, folder.copy())
+    var top = "\{id:\"pig\",PersistenceRequired:1b,Tags:[\"p{TALL - 1}\"]\}"
+    for i in 2..TALL {
+        top = "\{id:\"pig\",PersistenceRequired:1b,Tags:[\"p{TALL - i}\"],Passengers:[{top}]\}"
+    }
+    // High enough to be hurt as it lands, which each tells what rides it.
+    rig.console("summon pig 4.5 -54 4.5 \{PersistenceRequired:1b,Tags:[\"p0\"],Passengers:[{top}]\}")
+    whole(rig, 0, 0, "summoned")
+    rig.tick_n(30)
+    whole(rig, 0, 0, "landed")
+    let hurt = answer(mut rig, "data get entity @e[tag=p{TALL - 1},limit=1] Health")
+    assert(hurt.contains("7.0f"), "the highest pig wasn't hurt by the fall: {hurt}")
+    rig.console(String("tp @e[tag=p0] 8.5 -60 8.5"))
+    rig.tick_n(2)
+    whole(rig, 0, 0, "teleported")
+    rig.console(String("setblock 7 -60 8 piston[facing=east]"))
+    rig.console(String("setblock 6 -60 8 redstone_block"))
+    rig.tick_n(6)
+    whole(rig, 0, 0, "pushed")
+    rig.console(String("execute in minecraft:the_nether run tp @e[tag=p0] 8.5 100 8.5"))
+    rig.tick_n(2)
+    whole(rig, 1, 0, "in the Nether")
+    rig.console(String("execute in minecraft:overworld run tp @e[tag=p0] 8.5 -60 8.5"))
+    rig.tick_n(2)
+    whole(rig, 0, 0, "back")
+    rig.console(String("forceload remove 0 0"))
+    for _ in 0..200 {
+        if tagged(rig, 0).is_empty() { break }
+        rig.tick()
+    }
+    assert(tagged(rig, 0).is_empty(), "the chunk didn't unload")
+    rig.console(String("forceload add 0 0"))
+    for _ in 0..200 {
+        if not tagged(rig, 0).is_empty() { break }
+        rig.tick()
+    }
+    whole(rig, 0, 0, "loaded again")
+    rig.console(String("save-all flush"))
+    stopped(mut rig)
+
+    rig = opened(v, rsa, folder.copy())
+    whole(rig, 0, 0, "after a restart")
+    rig.console(String("kill @e[tag=p0]"))
+    rig.tick_n(30)
+    whole(rig, 0, 1, "without the lowest")
+    stopped(mut rig)
+    remove_dir_all(folder)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    lands(v, rsa)
+    tower(v, rsa)
+    println("ok")
+}

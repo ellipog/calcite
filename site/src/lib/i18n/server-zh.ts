@@ -2,8 +2,8 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'calcite · 使用 Calx 编写的 Minecraft 服务端',
-		description: '配置适用于 Linux、macOS 和 Windows 的 Minecraft Java 版服务端，对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
+		title: 'Calcite：世界生成快速的 Minecraft Java 版服务端',
+		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。了解如何配置，并对比 Pumpkin、原版、Paper 和 C2ME 的世界生成速度。',
 		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
@@ -11,10 +11,18 @@ export const SERVER_ZH: ServerDict = {
 		softwareSubCategory: 'Minecraft 服务端',
 		softwareRequirements: '需使用 Minecraft 加入',
 	},
+	search: {
+		download: {
+			title: '下载适用于 Minecraft {version} 的 Calcite（Windows、Linux、macOS）',
+			description: 'Calcite 是 Minecraft Java 版 {version} 的服务端。下载 Windows、Linux 或 macOS 版本，并查看配置方法和系统要求。',
+		},
+		reference: '{title}（API 参考）',
+		guide: '{title}（插件指南）',
+	},
 	pages: {
 		benchmarks: {
 			title: '基准测试',
-			description: '与 Pumpkin、原版、Paper 和 C2ME 对比世界生成，与原版对比光照，以及真实客户端的进服与飞行。',
+			description: '比较 Calcite、SteelMC、Pumpkin、原版、Paper 和 C2ME 的世界生成速度，查看光照、进服耗时和飞行测试结果。',
 		},
 		plugins: {
 			title: '插件',
@@ -22,7 +30,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 		download: {
 			title: '下载',
-			description: 'Windows、Linux 和 macOS 每夜构建。',
+			description: '适用于 Windows、Linux 和 macOS 的 Calcite。',
 		},
 		profile: {
 			title: '性能分析',
@@ -61,7 +69,7 @@ export const SERVER_ZH: ServerDict = {
 		docs: '查看文档',
 	},
 	docPage: {
-		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考（英文）' },
+		groups: { running: '运行服务端', plugins: '插件', reference: '插件 ABI 参考' },
 		colSetting: '配置项',
 		colDefault: '默认值',
 		colWhatItDoes: '作用',
@@ -90,9 +98,10 @@ export const SERVER_ZH: ServerDict = {
 		whatWorksToday: '目前支持的功能',
 		setup: '配置服务器',
 		start: '安装指南',
-		warning: '目前仅提供每夜构建版。打开世界前请先备份。',
+		warning: '打开世界前请先备份。',
+		activeServers: { words: { one: '台服务器正在运行', other: '台服务器正在运行' }, caption: '每日最高同时活跃数' },
 		worlds: { title: '迁移原版世界', text: '请使用世界文件夹的副本。数据包、白名单和 server.properties 无需转换。' },
-		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。游戏模拟仍在单个线程上运行。' },
+		cores: { title: '多线程处理', text: '世界生成、光照计算和存档由多个线程处理。玩家相距较远时，生物生成、作物生长和天气也是如此。实体在单个线程上运行。' },
 		plugins: { title: '插件支持', text: 'Calcite 加载 Calx 原生插件和 WebAssembly 插件，不支持 Bukkit 插件。可试用带权限检查的玩家命令。' },
 		uptime: {
 			lead: '在 Linux 和 macOS 上，重启或崩溃时玩家仍保持连接。在 Windows 上，重启后玩家会自动重连，但崩溃会导致服务器停止运行。',
@@ -122,7 +131,7 @@ export const SERVER_ZH: ServerDict = {
 			statLostLabel: '最多回滚进度',
 			statLostNote: '任意崩溃下；按原版方式保存为 {offRolled}',
 			statDupLabel: '丢失或复制物品',
-			statDupNote: '按原版方式保存时复制了 {offDuplicated}',
+			statDupNote: '按原版方式保存时，{total} 件中复制了 {low} 至 {high} 件',
 		},
 		performance: {
 			title: '世界生成',
@@ -133,7 +142,7 @@ export const SERVER_ZH: ServerDict = {
 				done: '全部 {total} 用时 {s} 秒',
 				again: '重新生成',
 				clock: '{s} 秒',
-				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、{passes} 轮中位数）上的实测速率实时填充：Calcite 与 Pumpkin 为 Minecraft 26.4.1，Java 服务端为 26.3。',
+				caption: '每个方格对应基准测试的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、{passes} 轮中位数）上的实测速率实时填充：Calcite 为 Minecraft 26.4.1，Pumpkin 为 26.4，Java 服务端为 26.3。',
 				captionPacks: '每个方格对应启用 Terralith 与 Terratonic 时的 {total} 个俯视区块（每点一个区块），按各服务端在同一台机器（{cpu}、Minecraft 26.3、{passes} 轮中位数）上的实测速率实时填充。',
 				aria: '{name}：{threads} 下每秒 {v} 个区块',
 			},
@@ -147,10 +156,21 @@ export const SERVER_ZH: ServerDict = {
 	},
 	benchmarks: {
 		title: '基准测试',
-		lead: '所有测试均使用发布版构建，在同一台 {os} 机器上运行：{cpu}，{cores} 核 {threads} 线程，{memory} GiB 内存。',
+		lead: '除了单独进行的 SteelMC 测试，其余测试都用发布版在同一台 {os} 电脑上运行，配备 {cpu}、{cores} 核 {threads} 线程和 {memory} GiB 内存。',
 		onThisPage: '本页目录',
 		recordedIn: '记录于 ',
 		atCommit: '（提交 {commit}）。',
+		steel: {
+			title: 'Calcite 与 SteelMC',
+			lead: 'Rique 在自己的电脑（{os}，{cpu}）上完成了这组测试。两个服务端使用相同的种子新建世界，请求生成原点周围相同的 {chunks} 个区块。每轮交换启动顺序，仅使用 CPU。每种设置测试 {passes} 次，耗时取中位数。',
+			server: '服务端',
+			workers: '工作线程',
+			task: '生成耗时',
+			total: '从启动到退出',
+			note: '条形图显示任务期间每秒生成的区块数。最后一列还包括启动、保存和关服的时间。第一组测试使用适用于 Minecraft 26.3 的 SteelMC 0.17.4。测试期间没有玩家在线。SteelMC 跳过了部分结构中的实体。',
+			method: '复现方法',
+			port: '相同的 Minecraft 版本 · SteelMC 开发版',
+		},
 		contents: {
 			client: '进服与飞行',
 			worldgen: '世界生成',
@@ -207,7 +227,7 @@ export const SERVER_ZH: ServerDict = {
 			cols: ['线程数', 'Calcite', 'C2ME', 'Paper', '原版', 'Calcite CPU（秒）'],
 			memCol: 'Calcite 内存（MiB）',
 			pointsLeftVanilla: [
-				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}（Linux 下严格单进程轮换 {passes} 轮取中位数）。Calcite 与 Pumpkin 运行于 Minecraft 26.4.1；Java 服务端基线为同机 26.3 数据。',
+				'不加载数据包的原版地形，使用 C2ME 的种子 {seed}（Linux 下严格单进程轮换 {passes} 轮取中位数）。Calcite 运行于 Minecraft 26.4.1，Pumpkin 运行于 26.4；Java 服务端基线为同机 26.3 数据。',
 				'每次启动均从新世界开始，先在原点预热 {warmup} 格半径，再测量坐标 (1,000,000, 1,000,000) 周围 {radius} 格半径共 {chunks} 个区块。',
 				'Java 服务端均在 JDK 25 上使用 C2ME 参数及预触碰的 16 GiB 堆运行，不纳入内存对比。Calcite 峰值 RSS 为 761 至 1,307 MiB，Pumpkin 为 668 至 1,079 MiB。',
 				'长时间运行中，原版配 Chunky 会填满堆内存，因此每 120 秒执行一次原版 save-all flush，约损失 8% 速度。C2ME 的基准使用了未公开的魔改 Chunky。',
@@ -237,7 +257,7 @@ export const SERVER_ZH: ServerDict = {
 			title: '光照引擎',
 			p1: '对照测试平台在原版服务端与 Calcite 上对三组工作负载各预热后运行 15 次光照探针，并校验两者为每个方块算出的 0 至 15 光照等级是否完全一致。每一轮全部一致。',
 			p2Before: '关于测试平台如何逐方块、逐数据包校验其余原版行为，请参阅',
-			p2Link: '世界与原版',
+			p2Link: '从原版或 Paper 迁移',
 			p2After: '。',
 			p3: '超平坦世界只有天空光逐层衰减，双方工作量都很小；真正拉开差距的是复杂地形。',
 			figTitle: '光照耗时（毫秒，15 次中位数）',
@@ -280,9 +300,9 @@ export const SERVER_ZH: ServerDict = {
 		coversTitle: 'API 覆盖范围',
 		coversLead: 'API 的每个部分都有对应的指南页面。原生插件与 WASM 插件调用相同的函数。',
 		whereTitle: '代码运行位置',
-		whereLead: 'API 将区域内的工作与全服任务分开。世界模拟目前仍在单个线程上运行。',
-		samplesTitle: '五个示例插件',
-		samplesLead: '这五个示例最初起草时 Calx 与 API 都还不存在，用来弄清两者需要哪些能力。现在它们都能用 SDK 构建，既可编译为原生库，也可编译为 WebAssembly，Calcite 会在测试服务器上测试这两种构建。',
+		whereLead: 'API 将区域内的工作与全服任务分开。实体目前仍在单个线程上运行。',
+		samplesTitle: '示例插件',
+		samplesLead: '最早的草稿帮助开发者确定了 Calx 和 API 需要哪些功能。现在可以用 SDK 将这些插件构建为原生库或 WebAssembly 模块。Calcite 会在测试服务器上测试这两种构建。',
 		samplesTabLabel: '示例插件',
 		stressesLabel: '重点验证：',
 		settledTitle: '示例敲定的设计结论',
@@ -292,7 +312,7 @@ export const SERVER_ZH: ServerDict = {
 	},
 	download: {
 		title: '下载',
-		devBefore: '每夜构建。打开已有世界前请先备份。',
+		devBefore: '打开已有世界前请先备份。',
 		devLink: '目前支持的功能',
 		licenseTitle: '许可证',
 		licenseLead: 'Calcite 基于 MIT 许可证开源，任何人（包括商业服与托管服务商）都可以自由运行或提供服务。每个压缩包内均附带 LICENSE 与 NOTICE 文件。',

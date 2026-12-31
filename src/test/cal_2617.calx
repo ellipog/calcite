@@ -1,0 +1,206 @@
+module test.cal_2617
+
+// Angles and places that aren't numbers, as vanilla 26.4.1 takes them. The rig's `nonfinite` session
+// compares the same with vanilla, but not what's logged.
+//
+// - A projectile shot to a place that's NaN across is shown to nobody, as
+//   `ChunkMap.TrackedEntity.updatePlayer`'s `distanceSquared <= rangeSquared` is false (CAL-2617).
+// - A player saved turned NaN or infinitely keeps the turn `LivingEntity`'s constructor drew, and
+//   each angle is logged as `Entity.load` discards it and again as `snapTo` does (CAL-2619).
+// - A player joining is shown to the others with their head the way they face (CAL-2726).
+
+import auth.profile.{GameProfile}
+import nbt.tag.{Accounter, Tag, read_any}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{ClientboundAddEntity, ClientboundPlayerPosition}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.log.{Entry, Level as LogLevel}
+import std.crypto.{RsaKey}
+import std.fs.{is_dir, remove_dir_all}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.item_tracker.{pack_degrees}
+import world.pos.{BlockPos}
+
+const DIR: str = "build/test_cal_2617"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Vanilla's data with `minecraft:default_projectile`, an arrow's, shot from Infinity times the way
+// the dispenser faces, as a pack's `1e400` reads.
+fn infinite_shots(v: Vanilla) -> Vanilla {
+    var registries = v.registries.value.copy()
+    let place = registries.find(String("minecraft:dispense_behavior")) ?? panic("no dispense behaviors")
+    var changed = 0
+    for i in 0..registries.synced[place].entries.len() {
+        if registries.synced[place].entries[i].to_string() != "minecraft:default_projectile" {
+            continue
+        }
+        var pos: usize = 0
+        var accounter = Accounter.unlimited()
+        let read = match read_any(registries.synced[place].contents[i], mut pos, mut accounter) {
+            ok(t) => t,
+            err(_) => panic("default_projectile didn't read"),
+        }
+        var behaviors = List<Tag>()
+        let Tag.List(all) = read else panic("default_projectile isn't a list")
+        for b in all {
+            let Tag.Compound(m) = b else panic("a behavior isn't a compound")
+            var fields = m.copy()
+            fields.insert(String("scale"), Tag.Double(f64.INFINITY))
+            behaviors.push(Tag.Compound(fields))
+        }
+        var bytes = List<u8>()
+        match Tag.List(behaviors).write_any(mut bytes) {
+            ok => {},
+            err(e) => panic("default_projectile didn't write: {e}"),
+        }
+        registries.synced[place].contents[i] = bytes
+        changed += 1
+    }
+    check(changed == 1, "changed {changed} dispense behaviors")
+    return with_registries(v, registries)
+}
+
+// The entities the client at `at` has been shown since it was last asked, each its packet.
+fn shown(rig: mut Rig, at: usize) -> List<List<u8>> {
+    let added = ClientboundAddEntity.id(State.Play)
+    var out = List<List<u8>>()
+    if let packets = rig.clients[at].play_bytes {
+        for (id, bytes) in packets {
+            if id == added {
+                out.push(bytes.copy())
+            }
+        }
+    }
+    rig.clients[at].play_bytes = some([])
+    return out
+}
+
+fn check_nan_shot(rig: mut Rig, host: usize) {
+    _ = shown(mut rig, host)
+    rig.console(String(#"setblock 3 -60 3 dispenser[facing=up]{Items:[{Slot:0b,id:"minecraft:arrow",count:1}]}"#))
+    rig.console(String("setblock 3 -60 4 redstone_block"))
+    rig.tick_n(8)
+    let pos = answer(mut rig, String("data get entity @e[type=minecraft:arrow,limit=1] Pos"))
+    check(pos.contains("[NaNd, Infinityd, NaNd]"), "the arrow isn't at NaN: {pos}")
+    let nan = shown(mut rig, host).len()
+    check(nan == 0, "an arrow at NaN was shown to a player: {nan} entities")
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    rig.console(String("summon minecraft:arrow 2.5 -58.0 2.5 \{NoGravity:1b\}"))
+    rig.tick_n(3)
+    let near = shown(mut rig, host).len()
+    check(near == 1, "an arrow in sight showed {near} entities")
+    rig.console(String("kill @e[type=minecraft:arrow]"))
+    println("an arrow at NaN: ok")
+}
+
+// `name` saved 3 blocks east of Host, turned `rotation`, with a NaN in their motion.
+fn saved_turned(files: PlayerFiles, name: str, rotation: (f32, f32)) {
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    tag.insert(String("Dimension"), Tag.Str(String("minecraft:overworld")))
+    tag.insert(String("Pos"), Tag.List([Tag.Double(3.5), Tag.Double(-60.0), Tag.Double(0.5)]))
+    tag.insert(String("Motion"), Tag.List([Tag.Double(0.5), Tag.Double(f64.NAN), Tag.Double(0.25)]))
+    tag.insert(String("Rotation"), Tag.List([Tag.Float(rotation.0), Tag.Float(rotation.1)]))
+    var lines = List<Entry>()
+    files.save(GameProfile.offline(String(name)).id, String(name), Tag.Compound(tag), mut lines)
+}
+
+// The yaw and pitch `name` is told they face as they join. Host, at `host`, must be shown them
+// facing that way, their head too, and `logged` be the angles said to be discarded, before they're
+// said to have logged in.
+fn joins(rig: mut Rig, host: usize, name: str, logged: List<str>) -> (f32, f32) {
+    _ = shown(mut rig, host)
+    _ = rig.server.take_logs()
+    let at = rig.configure(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.tick_n(3)
+    var told: ClientboundPlayerPosition? = none
+    if let packets = rig.clients[at].play_bytes {
+        for (id, bytes) in packets {
+            if told == none and id == ClientboundPlayerPosition.id(State.Play) {
+                var r = Reader.new(bytes.copy())
+                told = some(ClientboundPlayerPosition.read(mut r)!)
+            }
+        }
+    }
+    let to = told ?? panic("{name} wasn't told where they are")
+    let others = shown(mut rig, host)
+    check(others.len() == 1, "Host was shown {others.len()} entities as {name} joined")
+    // `add_entity` ends with the pitch, the yaw and the head's yaw, a byte each, and a player's data, 0.
+    let n = others[0].len()
+    let faces = [i8.wrap(others[0][n - 4]), i8.wrap(others[0][n - 3]), i8.wrap(others[0][n - 2]), i8.wrap(others[0][n - 1])]
+    let want = [pack_degrees(to.x_rot), pack_degrees(to.y_rot), pack_degrees(to.y_rot), 0i8]
+    check(faces == want, "{name} was shown facing {faces}, want {want}")
+    var said = List<String>()
+    var there = false
+    for e in rig.server.take_logs() {
+        if e.message.contains(" logged in with entity id ") {
+            there = true
+        } else if e.message.contains("Invalid entity rotation") {
+            check(e.level == LogLevel.Error, "{name}: not an error: {e.message}")
+            check(not there, "{name} was said to have logged in before: {e.message}")
+            said.push(e.message.copy())
+        }
+    }
+    check(there, "{name} wasn't said to have logged in")
+    var expected = List<String>()
+    for a in logged {
+        expected.push("Invalid entity rotation: {a}, discarding.")
+    }
+    check(said == expected, "{name}: logged {said}, want {expected}")
+    rig.console("kick {name}")
+    rig.tick_n(3)
+    println("{name}: ok")
+    return (to.y_rot, to.x_rot)
+}
+
+fn drawn(yaw: f32) -> bool {
+    return yaw > 0.0f32 and yaw < 360.0f32
+}
+
+pub fn main() {
+    let v = infinite_shots(load_vanilla_data())
+    let rsa = RsaKey.generate(1024)
+    if is_dir(String(DIR)) {
+        remove_dir_all(String(DIR))!
+    }
+    let (made, host) = one_player(v, rsa, String(DIR), String("Host"), true)
+    var rig = made
+    rig.clients[host].play_bytes = some([])
+    check_nan_shot(mut rig, host)
+
+    var lines = List<Entry>()
+    let folder = WorldFolder.open(String(DIR), String("world"), mut lines)!
+    let files = PlayerFiles.open(folder)
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 45.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    let nan = f32.NAN
+    saved_turned(files, "Both", (nan, nan))
+    saved_turned(files, "Yaw", (f32.NEG_INFINITY, 30.0f32))
+    saved_turned(files, "Pitch", (135.0f32, nan))
+    saved_turned(files, "Steep", (-135.0f32, 200.0f32))
+    let (both_yaw, both_pitch) = joins(mut rig, host, "Both", ["NaN", "NaN", "NaN", "NaN"])
+    check(drawn(both_yaw) and both_pitch == 0.0f32, "Both faces {both_yaw}, {both_pitch}")
+    let (yaw, pitch) = joins(mut rig, host, "Yaw", ["-Infinity", "-Infinity"])
+    check(drawn(yaw) and yaw != both_yaw and pitch == 30.0f32, "Yaw faces {yaw}, {pitch}")
+    let level = joins(mut rig, host, "Pitch", ["NaN", "NaN"])
+    check(level == (135.0f32, 0.0f32), "Pitch faces {level.0}, {level.1}")
+    let steep = joins(mut rig, host, "Steep", List<str>())
+    check(steep == (-135.0f32, 90.0f32), "Steep faces {steep.0}, {steep.1}")
+    let first = joins(mut rig, host, "Fresh", List<str>())
+    check(first == (45.0f32, 0.0f32), "Fresh faces {first.0}, {first.1}")
+    stopped(mut rig)
+    folder.close(mut lines)
+    remove_dir_all(String(DIR))!
+    println("ok")
+}

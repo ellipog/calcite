@@ -240,11 +240,13 @@ pub enum Value {
     /// A profile, `RESOLVABLE_PROFILE`, as `ResolvableProfile.STREAM_CODEC` writes it, a
     /// mannequin's (CAL-485).
     Profile(List<u8>)
+    /// A value of a plugin's mob's own (CAL-3395), as its codec writes it.
+    Own(List<u8>)
     Empty
 }
 
-// One value: its serializer, what it is, what it was defined as, `initialValue`, and whether it's
-// changed since it was sent.
+// One value: its serializer, what it is, what it was defined as, `initialValue`, and overflow
+// dirty flag (consulted only when `id >= 63` and `EntityData.dirty_mask` has bit 63 set).
 struct Item {
     serializer: i32
     value: Value
@@ -252,15 +254,22 @@ struct Item {
     dirty: bool = false
 }
 
+const DIRTY_OVERFLOW: u64 = 1u64 << 63
+
 // Same-TU copy-on-write list backing for `EntityData` (`CAL-1866`). Keeping it in this module
 // lets clang inline `view`/`take_own`/`put_own` into hot getters (`byte`, `flag`, `number`,
 // `float`, `set`) while still preventing direct indexing on `EntityData.items`.
 struct CowItems {
     owned: List<Item>? = some(List<Item>())
     shared: Shared<List<Item>>? = none
+    exact: bool = false
 }
 
 impl CowItems {
+    fn from_exact(xs: own List<Item>) -> CowItems {
+        return CowItems { owned: some(xs), shared: none, exact: true }
+    }
+
     fn share(mut self) {
         if let _ = self.shared {
             return
@@ -291,16 +300,6 @@ impl CowItems {
         return 0
     }
 
-    fn copy_list(self) -> List<Item> {
-        if let xs = self.owned {
-            return xs.copy()
-        }
-        if let s = self.shared {
-            return s.value.copy()
-        }
-        return List<Item>()
-    }
-
     fn view<R, F: Fn(List<Item>) -> R>(self, f: F) -> R {
         if let xs = self.owned {
             return f(xs)
@@ -327,11 +326,15 @@ impl CowItems {
     }
 
     fn shrink(mut self) {
+        if self.exact {
+            return
+        }
         if let _ = self.shared {
             return
         }
         let xs = self.take_own()
         self.put_own(xs.copy())
+        self.exact = true
     }
 }
 
@@ -341,15 +344,19 @@ pub struct EntityData {
     // Bit `id` (63 for every ID from 63 on) for a value `set`, `force` or `take_first` wrote, so
     // a clear bit's value is still what it was defined as.
     touched: u64 = 0u64
-    fast_mask: u16 = 0u16
-    dirty: bool = false
+    // Bit `id` for `id < 63` if dirty; bit 63 (`DIRTY_OVERFLOW`) if any `id >= 63` has `Item.dirty`.
+    dirty_mask: u64 = 0u64
+    fast_mask: u32 = 0u32
     pub lazy_falling: bool = false
-    c_place8_dirty: bool = false
     c_byte0: i8 = 0i8
     c_bool4: bool = false
     c_bool5: bool = false
     c_byte8: i8 = 0i8
+    c_num8: i32 = 0
+    c_bool10: bool = false
+    c_byte11: i8 = 0i8
     c_byte15: i8 = 0i8
+    c_bool16: bool = false
     c_num1: i32 = 0
     c_num6: i32 = 0
     c_num7: i32 = 0
@@ -359,6 +366,27 @@ pub struct EntityData {
     c_num16: i32 = 0
     c_flt17: f32 = 0.0f32
 }
+
+const FM_BYTE0: u32 = 1u32
+const FM_NUM1: u32 = 2u32
+const FM_NUM6: u32 = 4u32
+const FM_FLT9: u32 = 8u32
+const FM_FLT17: u32 = 16u32
+const FM_BYTE15: u32 = 32u32
+const FM_NUM16: u32 = 64u32
+const FM_BOOL4: u32 = 128u32
+const FM_BOOL5: u32 = 256u32
+const FM_NUM7: u32 = 512u32
+const FM_BYTE8: u32 = 1024u32
+const FM_NUM12: u32 = 2048u32
+const FM_NUM13: u32 = 4096u32
+const FM_NUM8: u32 = 8192u32
+const FM_BOOL10: u32 = 16384u32
+const FM_BYTE11: u32 = 32768u32
+const FM_BOOL16: u32 = 65536u32
+
+const FM_ENTITY: u32 = FM_BYTE0 | FM_NUM1 | FM_BOOL4 | FM_BOOL5 | FM_NUM6 | FM_NUM7
+const FM_LIVING: u32 = FM_ENTITY | FM_BYTE8 | FM_FLT9 | FM_NUM12 | FM_NUM13
 
 impl EntityData {
     /// Trims unused doubling slack after initial entity data definitions.
@@ -378,12 +406,12 @@ impl EntityData {
 
     /// Exact equality of every item and dirty flag for `CALCITE_CHECK_ENTITIES`.
     pub fn equals_for_check(self, other: EntityData) -> bool {
-        if self.dirty != other.dirty {
+        if self.dirty_mask != other.dirty_mask {
             return false
         }
         if self.lazy_falling or other.lazy_falling {
             if self.lazy_falling and other.lazy_falling {
-                return self.c_place8_dirty == other.c_place8_dirty and self.c_num12 == other.c_num12 and self.c_num13 == other.c_num13 and self.c_num16 == other.c_num16
+                return self.c_num12 == other.c_num12 and self.c_num13 == other.c_num13 and self.c_num16 == other.c_num16
             }
             var a = self.copy()
             var b = other.copy()
@@ -391,11 +419,16 @@ impl EntityData {
             b.materialize_falling()
             return a.equals_for_check(b)
         }
+        let check_overflow = (self.dirty_mask & DIRTY_OVERFLOW) != 0u64
         return self.items.view(|a: List<Item>| other.items.view(|b: List<Item>| {
             var eq = a.len() == b.len()
             if eq {
                 for i in 0..a.len() {
-                    if not item_exact(a[i], b[i]) {
+                    if i >= 63usize and check_overflow and a[i].dirty != b[i].dirty {
+                        eq = false
+                        break
+                    }
+                    if a[i].serializer != b[i].serializer or not same_exact(self.effective_value(i, a[i].value), other.effective_value(i, b[i].value)) or not same_exact(a[i].initial, b[i].initial) {
                         eq = false
                         break
                     }
@@ -405,111 +438,200 @@ impl EntityData {
         }))
     }
 
+    fn effective_value(self, id: usize, fallback: Value) -> Value {
+        if id <= 17usize {
+            let fm = self.fast_mask
+            match id {
+                0usize => if (fm & FM_BYTE0) != 0u32 { return Value.Byte(self.c_byte0) },
+                1usize => if (fm & FM_NUM1) != 0u32 { return Value.Number(self.c_num1) },
+                4usize => if (fm & FM_BOOL4) != 0u32 { return Value.Bool(self.c_bool4) },
+                5usize => if (fm & FM_BOOL5) != 0u32 { return Value.Bool(self.c_bool5) },
+                6usize => if (fm & FM_NUM6) != 0u32 { return Value.Number(self.c_num6) },
+                7usize => if (fm & FM_NUM7) != 0u32 { return Value.Number(self.c_num7) },
+                8usize => if (fm & FM_BYTE8) != 0u32 { return Value.Byte(self.c_byte8) } else if (fm & FM_NUM8) != 0u32 { return Value.Number(self.c_num8) },
+                9usize => if (fm & FM_FLT9) != 0u32 { return Value.Float(self.c_flt9) },
+                10usize => if (fm & FM_BOOL10) != 0u32 { return Value.Bool(self.c_bool10) },
+                11usize => if (fm & FM_BYTE11) != 0u32 { return Value.Byte(self.c_byte11) },
+                12usize => if (fm & FM_NUM12) != 0u32 { return Value.Number(self.c_num12) },
+                13usize => if (fm & FM_NUM13) != 0u32 { return Value.Number(self.c_num13) },
+                15usize => if (fm & FM_BYTE15) != 0u32 { return Value.Byte(self.c_byte15) },
+                16usize => if (fm & FM_NUM16) != 0u32 { return Value.Number(self.c_num16) } else if (fm & FM_BOOL16) != 0u32 { return Value.Bool(self.c_bool16) },
+                17usize => if (fm & FM_FLT17) != 0u32 { return Value.Float(self.c_flt17) },
+                _ => {},
+            }
+        }
+        return fallback.copy()
+    }
+
+    fn is_effective_default(self, id: usize, item: Item) -> bool {
+        if id <= 17usize {
+            let fm = self.fast_mask
+            match id {
+                0usize => if (fm & FM_BYTE0) != 0u32 { return match item.initial { Value.Byte(b) => self.c_byte0 == b, _ => false } },
+                1usize => if (fm & FM_NUM1) != 0u32 { return match item.initial { Value.Number(n) => self.c_num1 == n, _ => false } },
+                4usize => if (fm & FM_BOOL4) != 0u32 { return match item.initial { Value.Bool(b) => self.c_bool4 == b, _ => false } },
+                5usize => if (fm & FM_BOOL5) != 0u32 { return match item.initial { Value.Bool(b) => self.c_bool5 == b, _ => false } },
+                6usize => if (fm & FM_NUM6) != 0u32 { return match item.initial { Value.Number(n) => self.c_num6 == n, _ => false } },
+                7usize => if (fm & FM_NUM7) != 0u32 { return match item.initial { Value.Number(n) => self.c_num7 == n, _ => false } },
+                8usize => if (fm & FM_BYTE8) != 0u32 { return match item.initial { Value.Byte(b) => self.c_byte8 == b, _ => false } } else if (fm & FM_NUM8) != 0u32 { return match item.initial { Value.Number(n) => self.c_num8 == n, _ => false } },
+                9usize => if (fm & FM_FLT9) != 0u32 { return match item.initial { Value.Float(v) => self.c_flt9.to_bits() == v.to_bits(), _ => false } },
+                10usize => if (fm & FM_BOOL10) != 0u32 { return match item.initial { Value.Bool(b) => self.c_bool10 == b, _ => false } },
+                11usize => if (fm & FM_BYTE11) != 0u32 { return match item.initial { Value.Byte(b) => self.c_byte11 == b, _ => false } },
+                12usize => if (fm & FM_NUM12) != 0u32 { return match item.initial { Value.Number(n) => self.c_num12 == n, _ => false } },
+                13usize => if (fm & FM_NUM13) != 0u32 { return match item.initial { Value.Number(n) => self.c_num13 == n, _ => false } },
+                15usize => if (fm & FM_BYTE15) != 0u32 { return match item.initial { Value.Byte(b) => self.c_byte15 == b, _ => false } },
+                16usize => if (fm & FM_NUM16) != 0u32 { return match item.initial { Value.Number(n) => self.c_num16 == n, _ => false } } else if (fm & FM_BOOL16) != 0u32 { return match item.initial { Value.Bool(b) => self.c_bool16 == b, _ => false } },
+                17usize => if (fm & FM_FLT17) != 0u32 { return match item.initial { Value.Float(v) => self.c_flt17.to_bits() == v.to_bits(), _ => false } },
+                _ => {},
+            }
+        }
+        return same(item.value, item.initial)
+    }
+
+    fn write_effective(self, w: mut Writer, id: usize, item: Item) {
+        if id <= 17usize {
+            let fm = self.fast_mask
+            match id {
+                0usize => if (fm & FM_BYTE0) != 0u32 { w.i8(self.c_byte0); return },
+                1usize => if (fm & FM_NUM1) != 0u32 { w.varint(self.c_num1); return },
+                4usize => if (fm & FM_BOOL4) != 0u32 { w.bool(self.c_bool4); return },
+                5usize => if (fm & FM_BOOL5) != 0u32 { w.bool(self.c_bool5); return },
+                6usize => if (fm & FM_NUM6) != 0u32 { w.varint(self.c_num6); return },
+                7usize => if (fm & FM_NUM7) != 0u32 { w.varint(self.c_num7); return },
+                8usize => if (fm & FM_BYTE8) != 0u32 { w.i8(self.c_byte8); return } else if (fm & FM_NUM8) != 0u32 { w.varint(self.c_num8); return },
+                9usize => if (fm & FM_FLT9) != 0u32 { w.f32(self.c_flt9); return },
+                10usize => if (fm & FM_BOOL10) != 0u32 { w.bool(self.c_bool10); return },
+                11usize => if (fm & FM_BYTE11) != 0u32 { w.i8(self.c_byte11); return },
+                12usize => if (fm & FM_NUM12) != 0u32 { w.varint(self.c_num12); return },
+                13usize => if (fm & FM_NUM13) != 0u32 { w.varint(self.c_num13); return },
+                15usize => if (fm & FM_BYTE15) != 0u32 { w.i8(self.c_byte15); return },
+                16usize => if (fm & FM_NUM16) != 0u32 { w.varint(self.c_num16); return } else if (fm & FM_BOOL16) != 0u32 { w.bool(self.c_bool16); return },
+                17usize => if (fm & FM_FLT17) != 0u32 { w.f32(self.c_flt17); return },
+                _ => {},
+            }
+        }
+        write_value(mut w, item.value)
+    }
+
     fn cache_fast(mut self, id: usize, value: Value) {
-        if id == 0usize {
-            match value {
+        if id > 17usize {
+            return
+        }
+        match id {
+            0usize => match value {
                 Value.Byte(b) => {
                     self.c_byte0 = b
-                    self.fast_mask |= 1u16
+                    self.fast_mask |= FM_BYTE0
                 },
-                _ => self.fast_mask &= ~1u16,
-            }
-        } else if id == 1usize {
-            match value {
+                _ => self.fast_mask &= ~FM_BYTE0,
+            },
+            1usize => match value {
                 Value.Number(n) => {
                     self.c_num1 = n
-                    self.fast_mask |= 2u16
+                    self.fast_mask |= FM_NUM1
                 },
-                _ => self.fast_mask &= ~2u16,
-            }
-        } else if id == 4usize {
-            match value {
+                _ => self.fast_mask &= ~FM_NUM1,
+            },
+            4usize => match value {
                 Value.Bool(b) => {
                     self.c_bool4 = b
-                    self.fast_mask |= 128u16
+                    self.fast_mask |= FM_BOOL4
                 },
-                _ => self.fast_mask &= ~128u16,
-            }
-        } else if id == 5usize {
-            match value {
+                _ => self.fast_mask &= ~FM_BOOL4,
+            },
+            5usize => match value {
                 Value.Bool(b) => {
                     self.c_bool5 = b
-                    self.fast_mask |= 256u16
+                    self.fast_mask |= FM_BOOL5
                 },
-                _ => self.fast_mask &= ~256u16,
-            }
-        } else if id == 6usize {
-            match value {
+                _ => self.fast_mask &= ~FM_BOOL5,
+            },
+            6usize => match value {
                 Value.Number(n) => {
                     self.c_num6 = n
-                    self.fast_mask |= 4u16
+                    self.fast_mask |= FM_NUM6
                 },
-                _ => self.fast_mask &= ~4u16,
-            }
-        } else if id == 7usize {
-            match value {
+                _ => self.fast_mask &= ~FM_NUM6,
+            },
+            7usize => match value {
                 Value.Number(n) => {
                     self.c_num7 = n
-                    self.fast_mask |= 512u16
+                    self.fast_mask |= FM_NUM7
                 },
-                _ => self.fast_mask &= ~512u16,
-            }
-        } else if id == 8usize {
-            match value {
+                _ => self.fast_mask &= ~FM_NUM7,
+            },
+            8usize => match value {
                 Value.Byte(b) => {
                     self.c_byte8 = b
-                    self.fast_mask |= 1024u16
+                    self.fast_mask = (self.fast_mask & ~FM_NUM8) | FM_BYTE8
                 },
-                _ => self.fast_mask &= ~1024u16,
-            }
-        } else if id == 9usize {
-            match value {
+                Value.Number(n) => {
+                    self.c_num8 = n
+                    self.fast_mask = (self.fast_mask & ~FM_BYTE8) | FM_NUM8
+                },
+                _ => self.fast_mask &= ~(FM_BYTE8 | FM_NUM8),
+            },
+            9usize => match value {
                 Value.Float(v) => {
                     self.c_flt9 = v
-                    self.fast_mask |= 8u16
+                    self.fast_mask |= FM_FLT9
                 },
-                _ => self.fast_mask &= ~8u16,
-            }
-        } else if id == 12usize {
-            match value {
+                _ => self.fast_mask &= ~FM_FLT9,
+            },
+            10usize => match value {
+                Value.Bool(b) => {
+                    self.c_bool10 = b
+                    self.fast_mask |= FM_BOOL10
+                },
+                _ => self.fast_mask &= ~FM_BOOL10,
+            },
+            11usize => match value {
+                Value.Byte(b) => {
+                    self.c_byte11 = b
+                    self.fast_mask |= FM_BYTE11
+                },
+                _ => self.fast_mask &= ~FM_BYTE11,
+            },
+            12usize => match value {
                 Value.Number(n) => {
                     self.c_num12 = n
-                    self.fast_mask |= 2048u16
+                    self.fast_mask |= FM_NUM12
                 },
-                _ => self.fast_mask &= ~2048u16,
-            }
-        } else if id == 13usize {
-            match value {
+                _ => self.fast_mask &= ~FM_NUM12,
+            },
+            13usize => match value {
                 Value.Number(n) => {
                     self.c_num13 = n
-                    self.fast_mask |= 4096u16
+                    self.fast_mask |= FM_NUM13
                 },
-                _ => self.fast_mask &= ~4096u16,
-            }
-        } else if id == 15usize {
-            match value {
+                _ => self.fast_mask &= ~FM_NUM13,
+            },
+            15usize => match value {
                 Value.Byte(b) => {
                     self.c_byte15 = b
-                    self.fast_mask |= 32u16
+                    self.fast_mask |= FM_BYTE15
                 },
-                _ => self.fast_mask &= ~32u16,
-            }
-        } else if id == 16usize {
-            match value {
+                _ => self.fast_mask &= ~FM_BYTE15,
+            },
+            16usize => match value {
                 Value.Number(n) => {
                     self.c_num16 = n
-                    self.fast_mask |= 64u16
+                    self.fast_mask = (self.fast_mask & ~FM_BOOL16) | FM_NUM16
                 },
-                _ => self.fast_mask &= ~64u16,
-            }
-        } else if id == 17usize {
-            match value {
+                Value.Bool(b) => {
+                    self.c_bool16 = b
+                    self.fast_mask = (self.fast_mask & ~FM_NUM16) | FM_BOOL16
+                },
+                _ => self.fast_mask &= ~(FM_NUM16 | FM_BOOL16),
+            },
+            17usize => match value {
                 Value.Float(v) => {
                     self.c_flt17 = v
-                    self.fast_mask |= 16u16
+                    self.fast_mask |= FM_FLT17
                 },
-                _ => self.fast_mask &= ~16u16,
-            }
+                _ => self.fast_mask &= ~FM_FLT17,
+            },
+            _ => {},
         }
     }
 
@@ -520,24 +642,14 @@ impl EntityData {
         let px = self.c_num12
         let py = self.c_num13
         let pz = self.c_num16
-        let p_dirty = self.c_place8_dirty
         self.lazy_falling = false
-        self.c_place8_dirty = false
         self.c_num12 = 0
         self.c_num13 = 0
         self.c_num16 = 0
-        var xs = List<Item>()
-        xs.reserve(9usize)
-        xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
-        xs.push(Item { serializer: INT, value: Value.Number(300), initial: Value.Number(300) })
-        xs.push(Item { serializer: OPTIONAL_COMPONENT, value: Value.Empty, initial: Value.Empty })
-        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
-        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
-        xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
-        xs.push(Item { serializer: POSE, value: Value.Number(STANDING), initial: Value.Number(STANDING) })
-        xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
-        xs.push(Item { serializer: BLOCK_POS, value: Value.Place(px, py, pz), initial: Value.Place(0, 0, 0), dirty: p_dirty })
+        var xs = entity_list(9usize)
+        xs.push(Item { serializer: BLOCK_POS, value: Value.Place(px, py, pz), initial: Value.Place(0, 0, 0) })
         self.items.put_own(xs)
+        self.items.exact = true
     }
 
     /// `define`: the next value, its ID the count before it, as it starts, not changed.
@@ -548,6 +660,7 @@ impl EntityData {
         self.cache_fast(id, value)
         xs.push(Item { serializer: serializer, value: value.copy(), initial: value })
         self.items.put_own(xs)
+        self.items.exact = false
     }
 
     /// The value `id` defined again as `value`, what it was defined as too and not changed, as a
@@ -555,9 +668,35 @@ impl EntityData {
     pub fn redefine(mut self, id: usize, value: own Value) {
         self.materialize_falling()
         self.cache_fast(id, value)
+        if id < 63usize {
+            self.dirty_mask &= ~(1u64 << u64(id))
+            if let xs = mut self.items.owned {
+                xs[id].value = value.copy()
+                xs[id].initial = value
+                xs[id].dirty = false
+                return
+            }
+            var xs = self.items.take_own()
+            xs[id].value = value.copy()
+            xs[id].initial = value
+            xs[id].dirty = false
+            self.items.put_own(xs)
+            return
+        }
         var xs = self.items.take_own()
         xs[id].value = value.copy()
         xs[id].initial = value
+        xs[id].dirty = false
+        var any_hi = false
+        for i in 63usize..xs.len() {
+            if xs[i].dirty {
+                any_hi = true
+                break
+            }
+        }
+        if not any_hi {
+            self.dirty_mask &= ~DIRTY_OVERFLOW
+        }
         self.items.put_own(xs)
     }
 
@@ -565,118 +704,185 @@ impl EntityData {
     /// (CAL-200), as a trident read as an arrow keeps what an arrow and a trident share.
     pub fn take_first(mut self, from: EntityData, n: usize) {
         self.materialize_falling()
-        var xs = self.items.take_own()
-        let src = if from.lazy_falling {
+        if from.lazy_falling {
             var fc = from.copy()
             fc.materialize_falling()
-            fc.items.copy_list()
+            self.take_first(fc, n)
+            return
+        }
+        var xs = self.items.take_own()
+        let from_dirty = from.dirty_mask
+        let copy_mask = if n >= 63usize { ~DIRTY_OVERFLOW } else { (1u64 << u64(n)) - 1u64 }
+        var new_dirty = (self.dirty_mask & ~copy_mask) | (from_dirty & copy_mask)
+        var any_overflow = false
+        if let src = from.items.owned {
+            for i in 0..n {
+                let v = from.effective_value(i, src[i].value)
+                self.cache_fast(i, v)
+                xs[i].value = v
+                if i >= 63usize {
+                    xs[i].dirty = src[i].dirty
+                }
+            }
+        } else if let s = from.items.shared {
+            for i in 0..n {
+                let v = from.effective_value(i, s.value[i].value)
+                self.cache_fast(i, v)
+                xs[i].value = v
+                if i >= 63usize {
+                    xs[i].dirty = s.value[i].dirty
+                }
+            }
+        }
+        if xs.len() > 63usize {
+            for i in 63usize..xs.len() {
+                if xs[i].dirty {
+                    any_overflow = true
+                    break
+                }
+            }
+        }
+        if any_overflow {
+            new_dirty |= DIRTY_OVERFLOW
         } else {
-            from.items.copy_list()
+            new_dirty &= ~DIRTY_OVERFLOW
         }
-        for i in 0..n {
-            self.cache_fast(i, src[i].value)
-            xs[i].value = src[i].value.copy()
-            xs[i].dirty = src[i].dirty
-        }
-        self.touched |= if n >= 64 { ~0u64 } else { (1u64 << u64(n)) - 1u64 }
+        self.touched |= if n >= 64usize { ~0u64 } else { (1u64 << u64(n)) - 1u64 }
+        self.dirty_mask = new_dirty
         self.items.put_own(xs)
-        self.dirty = from.dirty
     }
 
     /// Each of `to`'s values `set` on it, those of an entity of the same type, so only those that
     /// differ are changed, as a plugin's fake entity changed shows them (CAL-2075).
     pub fn set_all(mut self, to: EntityData) {
         self.materialize_falling()
-        let src = if to.lazy_falling {
+        if to.lazy_falling {
             var tc = to.copy()
             tc.materialize_falling()
-            tc.items.copy_list()
-        } else {
-            to.items.copy_list()
+            self.set_all(tc)
+            return
         }
-        let n = self.items.len().min(src.len())
-        for i in 0..n { self.set(i, src[i].value.copy()) }
+        if let src = to.items.owned {
+            let n = self.items.len().min(src.len())
+            for i in 0..n {
+                self.set(i, to.effective_value(i, src[i].value))
+            }
+        } else if let s = to.items.shared {
+            let n = self.items.len().min(s.value.len())
+            for i in 0..n {
+                self.set(i, to.effective_value(i, s.value[i].value))
+            }
+        }
     }
 
     /// `set`: the value `id` made `value`, changed if that's not what it was.
     pub fn set(mut self, id: usize, value: own Value) {
-        if id == 0usize and (self.fast_mask & 1u16) != 0u16 {
-            if let Value.Byte(b) = value {
-                if b == self.c_byte0 {
-                    return
-                }
-            }
-        } else if id == 1usize and (self.fast_mask & 2u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num1 {
-                    return
-                }
-            }
-        } else if id == 4usize and (self.fast_mask & 128u16) != 0u16 {
-            if let Value.Bool(b) = value {
-                if b == self.c_bool4 {
-                    return
-                }
-            }
-        } else if id == 5usize and (self.fast_mask & 256u16) != 0u16 {
-            if let Value.Bool(b) = value {
-                if b == self.c_bool5 {
-                    return
-                }
-            }
-        } else if id == 6usize and (self.fast_mask & 4u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num6 {
-                    return
-                }
-            }
-        } else if id == 7usize and (self.fast_mask & 512u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num7 {
-                    return
-                }
-            }
-        } else if id == 8usize and (self.fast_mask & 1024u16) != 0u16 {
-            if let Value.Byte(b) = value {
-                if b == self.c_byte8 {
-                    return
-                }
-            }
-        } else if id == 9usize and (self.fast_mask & 8u16) != 0u16 {
-            if let Value.Float(v) = value {
-                if v.to_bits() == self.c_flt9.to_bits() {
-                    return
-                }
-            }
-        } else if id == 12usize and (self.fast_mask & 2048u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num12 {
-                    return
-                }
-            }
-        } else if id == 13usize and (self.fast_mask & 4096u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num13 {
-                    return
-                }
-            }
-        } else if id == 15usize and (self.fast_mask & 32u16) != 0u16 {
-            if let Value.Byte(b) = value {
-                if b == self.c_byte15 {
-                    return
-                }
-            }
-        } else if id == 16usize and (self.fast_mask & 64u16) != 0u16 {
-            if let Value.Number(n) = value {
-                if n == self.c_num16 {
-                    return
-                }
-            }
-        } else if id == 17usize and (self.fast_mask & 16u16) != 0u16 {
-            if let Value.Float(v) = value {
-                if v.to_bits() == self.c_flt17.to_bits() {
-                    return
-                }
+        if id <= 17usize {
+            let fm = self.fast_mask
+            let not_lazy = not self.lazy_falling
+            let bit = 1u64 << u64(id)
+            match id {
+                0usize => if (fm & FM_BYTE0) != 0u32 {
+                    if let Value.Byte(b) = value {
+                        if b == self.c_byte0 { return }
+                        if not_lazy { self.c_byte0 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                1usize => if (fm & FM_NUM1) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num1 { return }
+                        if not_lazy { self.c_num1 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                4usize => if (fm & FM_BOOL4) != 0u32 {
+                    if let Value.Bool(b) = value {
+                        if b == self.c_bool4 { return }
+                        if not_lazy { self.c_bool4 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                5usize => if (fm & FM_BOOL5) != 0u32 {
+                    if let Value.Bool(b) = value {
+                        if b == self.c_bool5 { return }
+                        if not_lazy { self.c_bool5 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                6usize => if (fm & FM_NUM6) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num6 { return }
+                        if not_lazy { self.c_num6 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                7usize => if (fm & FM_NUM7) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num7 { return }
+                        if not_lazy { self.c_num7 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                8usize => if (fm & FM_BYTE8) != 0u32 {
+                    if let Value.Byte(b) = value {
+                        if b == self.c_byte8 { return }
+                        if not_lazy { self.c_byte8 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                } else if (fm & FM_NUM8) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num8 { return }
+                        if not_lazy { self.c_num8 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                9usize => if (fm & FM_FLT9) != 0u32 {
+                    if let Value.Float(v) = value {
+                        if v.to_bits() == self.c_flt9.to_bits() { return }
+                        if not_lazy { self.c_flt9 = v; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                10usize => if (fm & FM_BOOL10) != 0u32 {
+                    if let Value.Bool(b) = value {
+                        if b == self.c_bool10 { return }
+                        if not_lazy { self.c_bool10 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                11usize => if (fm & FM_BYTE11) != 0u32 {
+                    if let Value.Byte(b) = value {
+                        if b == self.c_byte11 { return }
+                        if not_lazy { self.c_byte11 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                12usize => if (fm & FM_NUM12) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num12 { return }
+                        if not_lazy { self.c_num12 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                13usize => if (fm & FM_NUM13) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num13 { return }
+                        if not_lazy { self.c_num13 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                15usize => if (fm & FM_BYTE15) != 0u32 {
+                    if let Value.Byte(b) = value {
+                        if b == self.c_byte15 { return }
+                        if not_lazy { self.c_byte15 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                16usize => if (fm & FM_NUM16) != 0u32 {
+                    if let Value.Number(n) = value {
+                        if n == self.c_num16 { return }
+                        if not_lazy { self.c_num16 = n; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                } else if (fm & FM_BOOL16) != 0u32 {
+                    if let Value.Bool(b) = value {
+                        if b == self.c_bool16 { return }
+                        if not_lazy { self.c_bool16 = b; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                17usize => if (fm & FM_FLT17) != 0u32 {
+                    if let Value.Float(v) = value {
+                        if v.to_bits() == self.c_flt17.to_bits() { return }
+                        if not_lazy { self.c_flt17 = v; self.touched |= bit; self.dirty_mask |= bit; return }
+                    }
+                },
+                _ => {},
             }
         }
         if self.lazy_falling {
@@ -688,41 +894,66 @@ impl EntityData {
                     self.c_num12 = x
                     self.c_num13 = y
                     self.c_num16 = z
-                    self.c_place8_dirty = true
                     self.touched |= touched_bit(FALLING_START)
-                    self.dirty = true
+                    self.dirty_mask |= touched_bit(FALLING_START)
                     return
                 }
             }
             self.materialize_falling()
         }
-        let unchanged = self.items.view(|xs: List<Item>| same(xs[id].value, value))
+        let unchanged = self.items.view(|xs: List<Item>| same(self.effective_value(id, xs[id].value), value))
         if unchanged {
             return
         }
         self.cache_fast(id, value)
+        let bit = touched_bit(id)
+        if let xs = mut self.items.owned {
+            xs[id].value = value
+            if id >= 63usize {
+                xs[id].dirty = true
+            }
+            self.touched |= bit
+            self.dirty_mask |= bit
+            return
+        }
         var xs = self.items.take_own()
         xs[id].value = value
-        xs[id].dirty = true
+        if id >= 63usize {
+            xs[id].dirty = true
+        }
         self.items.put_own(xs)
-        self.touched |= touched_bit(id)
-        self.dirty = true
+        self.touched |= bit
+        self.dirty_mask |= bit
     }
 
     /// The values changed since they were last sent but back as they were defined, by ID: what
     /// the entity's data, saved and read again, wouldn't have as changed (CAL-575).
     pub fn changed_as_defined(self) -> List<i32> {
+        let dm = self.dirty_mask
+        if dm == 0u64 {
+            return List<i32>()
+        }
         if self.lazy_falling {
-            if self.c_place8_dirty and self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0 {
+            if (dm & touched_bit(FALLING_START)) != 0u64 and self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0 {
                 return [i32.wrap(FALLING_START)]
             }
             return List<i32>()
         }
         return self.items.view(|xs: List<Item>| {
             var out = List<i32>()
-            for i in 0..xs.len() {
-                if xs[i].dirty and same(xs[i].value, xs[i].initial) {
-                    out.push(i32.wrap(i))
+            var rem = dm & ~DIRTY_OVERFLOW
+            while rem != 0u64 {
+                let id = usize.wrap(rem.trailing_zeros())
+                rem &= rem - 1u64
+                if id < xs.len() and self.is_effective_default(id, xs[id]) {
+                    out.push(i32.wrap(id))
+                }
+            }
+            if (dm & DIRTY_OVERFLOW) != 0u64 {
+                for i in 63usize..xs.len() {
+                    if xs[i].dirty and same(xs[i].value, xs[i].initial) {
+                        out.push(i32.wrap(i))
+                    }
                 }
             }
             out
@@ -733,31 +964,68 @@ impl EntityData {
     pub fn mark_changed(mut self, id: usize) {
         if self.lazy_falling {
             if id == FALLING_START {
-                self.c_place8_dirty = true
-                self.dirty = true
+                self.dirty_mask |= touched_bit(FALLING_START)
                 return
             }
             self.materialize_falling()
         }
         if id < self.items.len() {
+            if id < 63usize {
+                self.dirty_mask |= 1u64 << u64(id)
+                return
+            }
             var xs = self.items.take_own()
             xs[id].dirty = true
             self.items.put_own(xs)
-            self.dirty = true
+            self.dirty_mask |= DIRTY_OVERFLOW
         }
     }
 
     /// `set(id, value, true)`, forced (CAL-484): the value `id` made `value` and changed whether
     /// or not that's what it was, as a display's interpolation delay is set.
     pub fn force(mut self, id: usize, value: own Value) {
+        if not self.lazy_falling and id <= 17usize {
+            let fm = self.fast_mask
+            let bit = 1u64 << u64(id)
+            match id {
+                0usize => if (fm & FM_BYTE0) != 0u32 { if let Value.Byte(b) = value { self.c_byte0 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                1usize => if (fm & FM_NUM1) != 0u32 { if let Value.Number(n) = value { self.c_num1 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                4usize => if (fm & FM_BOOL4) != 0u32 { if let Value.Bool(b) = value { self.c_bool4 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                5usize => if (fm & FM_BOOL5) != 0u32 { if let Value.Bool(b) = value { self.c_bool5 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                6usize => if (fm & FM_NUM6) != 0u32 { if let Value.Number(n) = value { self.c_num6 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                7usize => if (fm & FM_NUM7) != 0u32 { if let Value.Number(n) = value { self.c_num7 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                8usize => if (fm & FM_BYTE8) != 0u32 { if let Value.Byte(b) = value { self.c_byte8 = b; self.touched |= bit; self.dirty_mask |= bit; return } } else if (fm & FM_NUM8) != 0u32 { if let Value.Number(n) = value { self.c_num8 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                9usize => if (fm & FM_FLT9) != 0u32 { if let Value.Float(v) = value { self.c_flt9 = v; self.touched |= bit; self.dirty_mask |= bit; return } },
+                10usize => if (fm & FM_BOOL10) != 0u32 { if let Value.Bool(b) = value { self.c_bool10 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                11usize => if (fm & FM_BYTE11) != 0u32 { if let Value.Byte(b) = value { self.c_byte11 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                12usize => if (fm & FM_NUM12) != 0u32 { if let Value.Number(n) = value { self.c_num12 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                13usize => if (fm & FM_NUM13) != 0u32 { if let Value.Number(n) = value { self.c_num13 = n; self.touched |= bit; self.dirty_mask |= bit; return } },
+                15usize => if (fm & FM_BYTE15) != 0u32 { if let Value.Byte(b) = value { self.c_byte15 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                16usize => if (fm & FM_NUM16) != 0u32 { if let Value.Number(n) = value { self.c_num16 = n; self.touched |= bit; self.dirty_mask |= bit; return } } else if (fm & FM_BOOL16) != 0u32 { if let Value.Bool(b) = value { self.c_bool16 = b; self.touched |= bit; self.dirty_mask |= bit; return } },
+                17usize => if (fm & FM_FLT17) != 0u32 { if let Value.Float(v) = value { self.c_flt17 = v; self.touched |= bit; self.dirty_mask |= bit; return } },
+                _ => {},
+            }
+        }
         self.materialize_falling()
         self.cache_fast(id, value)
+        let bit = touched_bit(id)
+        if let xs = mut self.items.owned {
+            xs[id].value = value
+            if id >= 63usize {
+                xs[id].dirty = true
+            }
+            self.touched |= bit
+            self.dirty_mask |= bit
+            return
+        }
         var xs = self.items.take_own()
         xs[id].value = value
-        xs[id].dirty = true
+        if id >= 63usize {
+            xs[id].dirty = true
+        }
         self.items.put_own(xs)
-        self.touched |= touched_bit(id)
-        self.dirty = true
+        self.touched |= bit
+        self.dirty_mask |= bit
     }
 
     /// The value `id` as a vector's or quaternion's floats, none for a value of another kind
@@ -788,6 +1056,38 @@ impl EntityData {
 
     /// `setSharedFlag`: the byte `id` with the bits `flag` set if `on`, or cleared.
     pub fn set_flag(mut self, id: usize, flag: i32, on: bool) {
+        if not self.lazy_falling {
+            if id == 0usize and (self.fast_mask & FM_BYTE0) != 0u32 {
+                let b = i32(self.c_byte0)
+                let now = i8.wrap(if on { b | flag } else { b & ~flag })
+                if now != self.c_byte0 {
+                    self.c_byte0 = now
+                    self.touched |= 1u64
+                    self.dirty_mask |= 1u64
+                }
+                return
+            }
+            if id == 8usize and (self.fast_mask & FM_BYTE8) != 0u32 {
+                let b = i32(self.c_byte8)
+                let now = i8.wrap(if on { b | flag } else { b & ~flag })
+                if now != self.c_byte8 {
+                    self.c_byte8 = now
+                    self.touched |= 1u64 << 8
+                    self.dirty_mask |= 1u64 << 8
+                }
+                return
+            }
+            if id == 15usize and (self.fast_mask & FM_BYTE15) != 0u32 {
+                let b = i32(self.c_byte15)
+                let now = i8.wrap(if on { b | flag } else { b & ~flag })
+                if now != self.c_byte15 {
+                    self.c_byte15 = now
+                    self.touched |= 1u64 << 15
+                    self.dirty_mask |= 1u64 << 15
+                }
+                return
+            }
+        }
         let b = i32(self.byte(id))
         let now = if on { b | flag } else { b & ~flag }
         self.set(id, Value.Byte(i8.wrap(now)))
@@ -797,13 +1097,16 @@ impl EntityData {
     /// and the others like it give their default where there's no value `id`, as a player's data
     /// before it's in the world has none (#9).
     pub fn byte(self, id: usize) -> i8 {
-        if id == 0usize and (self.fast_mask & 1u16) != 0u16 {
+        if id == 0usize and (self.fast_mask & FM_BYTE0) != 0u32 {
             return self.c_byte0
         }
-        if id == 8usize and (self.fast_mask & 1024u16) != 0u16 {
+        if id == 8usize and (self.fast_mask & FM_BYTE8) != 0u32 {
             return self.c_byte8
         }
-        if id == 15usize and (self.fast_mask & 32u16) != 0u16 {
+        if id == 11usize and (self.fast_mask & FM_BYTE11) != 0u32 {
+            return self.c_byte11
+        }
+        if id == 15usize and (self.fast_mask & FM_BYTE15) != 0u32 {
             return self.c_byte15
         }
         if let xs = self.items.owned {
@@ -828,23 +1131,18 @@ impl EntityData {
     }
 
     pub fn number(self, id: usize) -> i32 {
-        if id == 1usize and (self.fast_mask & 2u16) != 0u16 {
-            return self.c_num1
-        }
-        if id == 6usize and (self.fast_mask & 4u16) != 0u16 {
-            return self.c_num6
-        }
-        if id == 7usize and (self.fast_mask & 512u16) != 0u16 {
-            return self.c_num7
-        }
-        if id == 12usize and (self.fast_mask & 2048u16) != 0u16 {
-            return self.c_num12
-        }
-        if id == 13usize and (self.fast_mask & 4096u16) != 0u16 {
-            return self.c_num13
-        }
-        if id == 16usize and (self.fast_mask & 64u16) != 0u16 {
-            return self.c_num16
+        if id <= 16usize {
+            let fm = self.fast_mask
+            match id {
+                1usize => if (fm & FM_NUM1) != 0u32 { return self.c_num1 },
+                6usize => if (fm & FM_NUM6) != 0u32 { return self.c_num6 },
+                7usize => if (fm & FM_NUM7) != 0u32 { return self.c_num7 },
+                8usize => if (fm & FM_NUM8) != 0u32 { return self.c_num8 },
+                12usize => if (fm & FM_NUM12) != 0u32 { return self.c_num12 },
+                13usize => if (fm & FM_NUM13) != 0u32 { return self.c_num13 },
+                16usize => if (fm & FM_NUM16) != 0u32 { return self.c_num16 },
+                _ => {},
+            }
         }
         if let xs = self.items.owned {
             if id >= xs.len() {
@@ -891,10 +1189,10 @@ impl EntityData {
     }
 
     pub fn float(self, id: usize) -> f32 {
-        if id == 9usize and (self.fast_mask & 8u16) != 0u16 {
+        if id == 9usize and (self.fast_mask & FM_FLT9) != 0u32 {
             return self.c_flt9
         }
-        if id == 17usize and (self.fast_mask & 16u16) != 0u16 {
+        if id == 17usize and (self.fast_mask & FM_FLT17) != 0u32 {
             return self.c_flt17
         }
         if let xs = self.items.owned {
@@ -920,11 +1218,15 @@ impl EntityData {
 
     /// The value `id` as a bool, false for a value of another kind.
     pub fn flag(self, id: usize) -> bool {
-        if id == 4usize and (self.fast_mask & 128u16) != 0u16 {
-            return self.c_bool4
-        }
-        if id == 5usize and (self.fast_mask & 256u16) != 0u16 {
-            return self.c_bool5
+        if id <= 16usize {
+            let fm = self.fast_mask
+            match id {
+                4usize => if (fm & FM_BOOL4) != 0u32 { return self.c_bool4 },
+                5usize => if (fm & FM_BOOL5) != 0u32 { return self.c_bool5 },
+                10usize => if (fm & FM_BOOL10) != 0u32 { return self.c_bool10 },
+                16usize => if (fm & FM_BOOL16) != 0u32 { return self.c_bool16 },
+                _ => {},
+            }
         }
         if let xs = self.items.owned {
             if id >= xs.len() {
@@ -1013,38 +1315,95 @@ impl EntityData {
     /// Whether the value `id` is what it was defined as, `isSetToDefault`.
     pub fn is_default(self, id: usize) -> bool {
         if self.lazy_falling {
+            if id >= 9usize {
+                panic("entity data id {id} out of bounds for falling block")
+            }
             if id == FALLING_START {
                 return self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0
             }
             return true
         }
-        return self.items.view(|xs: List<Item>| same(xs[id].value, xs[id].initial))
+        return self.items.view(|xs: List<Item>| self.is_effective_default(id, xs[id]))
+    }
+
+    /// How many values it has.
+    pub fn len(self) -> usize {
+        return if self.lazy_falling { 9usize } else { self.items.len() }
     }
 
     /// `isDirty`: whether a value changed since they were last sent.
     pub fn is_dirty(self) -> bool {
-        return self.dirty
+        return self.dirty_mask != 0u64
     }
 
     pub fn is_dirty_at(self, id: usize) -> bool {
+        if id >= self.len() {
+            panic("entity data id {id} out of bounds")
+        }
+        if id < 63usize {
+            return (self.dirty_mask & (1u64 << u64(id))) != 0u64
+        }
+        if (self.dirty_mask & DIRTY_OVERFLOW) == 0u64 {
+            return false
+        }
         return self.items.view(|xs: List<Item>| xs[id].dirty)
     }
 
-    pub fn clear_dirty(mut self) {
-        if not self.dirty {
-            return
+    /// Whether no value but the one at `id` waits to be sent.
+    pub fn only_dirty_at(self, id: usize) -> bool {
+        let dm = self.dirty_mask
+        if dm == 0u64 {
+            return true
         }
-        if self.lazy_falling {
-            self.c_place8_dirty = false
-            self.dirty = false
+        if id < 63usize {
+            return (dm & ~(1u64 << u64(id))) == 0u64
+        }
+        if (dm & ~DIRTY_OVERFLOW) != 0u64 {
+            return false
+        }
+        return self.items.view(|xs: List<Item>| {
+            var only = true
+            for i in 63usize..xs.len() {
+                if xs[i].dirty and i != id {
+                    only = false
+                    break
+                }
+            }
+            only
+        })
+    }
+
+    /// Marks the value at `id` to be sent though it's as it was.
+    pub fn mark(mut self, id: usize) {
+        if self.lazy_falling and id != FALLING_START {
+            self.materialize_falling()
+        }
+        if id >= self.len() {
+            panic("entity data id {id} out of bounds")
+        }
+        if id < 63usize {
+            self.dirty_mask |= 1u64 << u64(id)
             return
         }
         var xs = self.items.take_own()
-        for id in 0..xs.len() {
-            xs[id].dirty = false
-        }
+        xs[id].dirty = true
         self.items.put_own(xs)
-        self.dirty = false
+        self.dirty_mask |= DIRTY_OVERFLOW
+    }
+
+    pub fn clear_dirty(mut self) {
+        let dm = self.dirty_mask
+        if dm == 0u64 {
+            return
+        }
+        self.dirty_mask = 0u64
+        if (dm & DIRTY_OVERFLOW) != 0u64 {
+            var xs = self.items.take_own()
+            for id in 63usize..xs.len() {
+                xs[id].dirty = false
+            }
+            self.items.put_own(xs)
+        }
     }
 
     pub fn only_tnt_fuse_non_default(self) -> bool {
@@ -1058,7 +1417,7 @@ impl EntityData {
                     if id == TNT_FUSE {
                         continue
                     }
-                    if not same(xs[id].value, xs[id].initial) {
+                    if not self.is_effective_default(id, xs[id]) {
                         good = false
                         break
                     }
@@ -1068,25 +1427,56 @@ impl EntityData {
         })
     }
 
-    /// `packDirty`: the values changed since they were last sent, as the packet writes them, and
-    /// marked sent; none where nothing changed.
-    pub fn pack_dirty(mut self) -> List<u8>? {
-        if not self.dirty {
+    fn pack_dirty_inner(mut self, terminate: bool) -> List<u8>? {
+        let dm = self.dirty_mask
+        if dm == 0u64 {
             return none
         }
+        self.dirty_mask = 0u64
         if self.lazy_falling {
-            self.c_place8_dirty = false
-            self.dirty = false
-            var w = Writer.new()
+            var w = Writer.with_capacity(if terminate { 11usize } else { 10usize })
             w.u8(u8.wrap(FALLING_START))
             w.varint(BLOCK_POS)
             w.i64(((i64(self.c_num12) & 67108863i64) << 38) | ((i64(self.c_num16) & 67108863i64) << 12) | (i64(self.c_num13) & 4095i64))
-            w.u8(255u8)
+            if terminate {
+                w.u8(255u8)
+            }
             return some(w.into_bytes())
         }
+        let low = dm & ~DIRTY_OVERFLOW
+        let cap = usize.wrap(low.count_ones()) * 6usize + 2usize
+        if (dm & DIRTY_OVERFLOW) == 0u64 {
+            return some(self.items.view(|xs: List<Item>| {
+                var w = Writer.with_capacity(cap)
+                var rem = low
+                while rem != 0u64 {
+                    let id = usize.wrap(rem.trailing_zeros())
+                    rem &= rem - 1u64
+                    if id < xs.len() {
+                        w.u8(u8.wrap(id))
+                        w.varint(xs[id].serializer)
+                        self.write_effective(mut w, id, xs[id])
+                    }
+                }
+                if terminate {
+                    w.u8(255u8)
+                }
+                w.into_bytes()
+            }))
+        }
         var xs = self.items.take_own()
-        var w = Writer.new()
-        for id in 0..xs.len() {
+        var w = Writer.with_capacity(cap + 16usize)
+        var rem = low
+        while rem != 0u64 {
+            let id = usize.wrap(rem.trailing_zeros())
+            rem &= rem - 1u64
+            if id < xs.len() {
+                w.u8(u8.wrap(id))
+                w.varint(xs[id].serializer)
+                self.write_effective(mut w, id, xs[id])
+            }
+        }
+        for id in 63usize..xs.len() {
             if xs[id].dirty {
                 xs[id].dirty = false
                 w.u8(u8.wrap(id))
@@ -1095,24 +1485,27 @@ impl EntityData {
             }
         }
         self.items.put_own(xs)
-        w.u8(255u8)
-        self.dirty = false
+        if terminate {
+            w.u8(255u8)
+        }
         return some(w.into_bytes())
+    }
+
+    /// `packDirty`: the values changed since they were last sent, as the packet writes them, and
+    /// marked sent; none where nothing changed.
+    pub fn pack_dirty(mut self) -> List<u8>? {
+        return self.pack_dirty_inner(true)
     }
 
     /// `pack_dirty` and `pack_non_default` without the 255 that ends them, empty where there are
     /// none, for a packet that writes values of its own about them, an item's or orb's
     /// (CAL-1128).
     pub fn dirty_entries(mut self) -> List<u8> {
-        var packed = self.pack_dirty() ?? List<u8>()
-        _ = packed.pop()
-        return packed
+        return self.pack_dirty_inner(false) ?? List<u8>()
     }
 
     pub fn non_default_entries(self) -> List<u8> {
-        var packed = self.pack_non_default() ?? List<u8>()
-        _ = packed.pop()
-        return packed
+        return self.pack_non_default_inner(false) ?? List<u8>()
     }
 
     /// What `Entity.load` sets of an item's or orb's values that nothing else does (CAL-1128):
@@ -1128,45 +1521,67 @@ impl EntityData {
         self.set(SILENT, Value.Bool(silent))
     }
 
-    /// `getNonDefaultValues`: the values that aren't what they were defined as, as the packet
-    /// writes them, in ID order, which an entity's pairing sends; none where they all are. They
-    /// stay as changed as they were.
-    pub fn pack_non_default(self) -> List<u8>? {
+    fn pack_non_default_inner(self, terminate: bool) -> List<u8>? {
         if self.lazy_falling {
             if self.c_num12 == 0 and self.c_num13 == 0 and self.c_num16 == 0 {
                 return none
             }
-            var w = Writer.new()
+            var w = Writer.with_capacity(if terminate { 11usize } else { 10usize })
             w.u8(u8.wrap(FALLING_START))
             w.varint(BLOCK_POS)
             w.i64(((i64(self.c_num12) & 67108863i64) << 38) | ((i64(self.c_num16) & 67108863i64) << 12) | (i64(self.c_num13) & 4095i64))
-            w.u8(255u8)
+            if terminate {
+                w.u8(255u8)
+            }
             return some(w.into_bytes())
         }
         let touched = self.touched
+        if touched == 0u64 {
+            return none
+        }
+        let low = touched & ~DIRTY_OVERFLOW
+        let cap = usize.wrap(low.count_ones()) * 6usize + 2usize
         return self.items.view(|xs: List<Item>| {
-            var w = Writer.new()
+            var w = Writer.with_capacity(cap)
             var any = false
-            for id in 0..xs.len() {
-                if touched & touched_bit(id) != 0u64 and not same(xs[id].value, xs[id].initial) {
+            var rem = low
+            while rem != 0u64 {
+                let id = usize.wrap(rem.trailing_zeros())
+                rem &= rem - 1u64
+                if id < xs.len() and not self.is_effective_default(id, xs[id]) {
                     any = true
                     w.u8(u8.wrap(id))
                     w.varint(xs[id].serializer)
-                    write_value(mut w, xs[id].value)
+                    self.write_effective(mut w, id, xs[id])
+                }
+            }
+            if (touched & DIRTY_OVERFLOW) != 0u64 {
+                for id in 63usize..xs.len() {
+                    if not same(xs[id].value, xs[id].initial) {
+                        any = true
+                        w.u8(u8.wrap(id))
+                        w.varint(xs[id].serializer)
+                        write_value(mut w, xs[id].value)
+                    }
                 }
             }
             var out: List<u8>? = none
             if any {
-                w.u8(255u8)
+                if terminate {
+                    w.u8(255u8)
+                }
                 out = some(w.into_bytes())
             }
             out
         })
     }
-}
 
-fn item_exact(a: Item, b: Item) -> bool {
-    return a.serializer == b.serializer and a.dirty == b.dirty and same_exact(a.value, b.value) and same_exact(a.initial, b.initial)
+    /// `getNonDefaultValues`: the values that aren't what they were defined as, as the packet
+    /// writes them, in ID order, which an entity's pairing sends; none where they all are. They
+    /// stay as changed as they were.
+    pub fn pack_non_default(self) -> List<u8>? {
+        return self.pack_non_default_inner(true)
+    }
 }
 
 // Structural equality for `EntityData.equals_for_check`, matching wire encoding.
@@ -1284,6 +1699,10 @@ fn same(a: Value, b: Value) -> bool {
             Value.Profile(y) => x == y,
             _ => false,
         },
+        Value.Own(x) => match b {
+            Value.Own(y) => x == y,
+            _ => false,
+        },
     }
 }
 
@@ -1316,7 +1735,7 @@ fn write_value(w: mut Writer, v: Value) {
             w.bool(true)
             w.nbt(t)
         },
-        Value.Text(t) => w.string(t.copy(), 32767),
+        Value.Text(t) => w.string(t, 32767),
         Value.Component(t) => w.nbt(t),
         Value.Pos(x, y, z) => {
             w.bool(true)
@@ -1365,6 +1784,7 @@ fn write_value(w: mut Writer, v: Value) {
             w.f32(q)
         },
         Value.Profile(bytes) => w.raw(bytes),
+        Value.Own(bytes) => w.raw(bytes),
         Value.Empty => w.varint(0),
     }
 }
@@ -1385,6 +1805,86 @@ fn same_particles(a: List<(i32, i32?)>, b: List<(i32, i32?)>) -> bool {
     return true
 }
 
+fn push_item(xs: mut List<Item>, serializer: i32, value: own Value) {
+    xs.push(Item { serializer: serializer, value: value.copy(), initial: value })
+}
+
+fn entity_list(cap: usize) -> List<Item> {
+    var xs = List<Item>()
+    xs.reserve(cap)
+    xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
+    xs.push(Item { serializer: INT, value: Value.Number(300), initial: Value.Number(300) })
+    xs.push(Item { serializer: OPTIONAL_COMPONENT, value: Value.Empty, initial: Value.Empty })
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    xs.push(Item { serializer: POSE, value: Value.Number(STANDING), initial: Value.Number(STANDING) })
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    return xs
+}
+
+fn living_list(cap: usize) -> List<Item> {
+    var xs = entity_list(cap)
+    xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(1.0f32), initial: Value.Float(1.0f32) })
+    xs.push(Item { serializer: PARTICLES, value: Value.Empty, initial: Value.Empty })
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    xs.push(Item { serializer: OPTIONAL_BLOCK_POS, value: Value.Empty, initial: Value.Empty })
+    return xs
+}
+
+fn mob_list(cap: usize) -> List<Item> {
+    var xs = living_list(cap)
+    xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
+    return xs
+}
+
+fn ageable_list(cap: usize) -> List<Item> {
+    var xs = mob_list(cap)
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    xs.push(Item { serializer: BOOLEAN, value: Value.Bool(false), initial: Value.Bool(false) })
+    return xs
+}
+
+fn display_list(cap: usize) -> List<Item> {
+    var xs = entity_list(cap)
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    xs.push(Item { serializer: INT, value: Value.Number(0), initial: Value.Number(0) })
+    xs.push(Item { serializer: VECTOR3, value: Value.Vector(0.0f32, 0.0f32, 0.0f32), initial: Value.Vector(0.0f32, 0.0f32, 0.0f32) })
+    xs.push(Item { serializer: VECTOR3, value: Value.Vector(1.0f32, 1.0f32, 1.0f32), initial: Value.Vector(1.0f32, 1.0f32, 1.0f32) })
+    xs.push(Item { serializer: QUATERNION, value: Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32), initial: Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32) })
+    xs.push(Item { serializer: QUATERNION, value: Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32), initial: Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32) })
+    xs.push(Item { serializer: BYTE, value: Value.Byte(0i8), initial: Value.Byte(0i8) })
+    xs.push(Item { serializer: INT, value: Value.Number(-1), initial: Value.Number(-1) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(1.0f32), initial: Value.Float(1.0f32) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(0.0f32), initial: Value.Float(0.0f32) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(1.0f32), initial: Value.Float(1.0f32) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(0.0f32), initial: Value.Float(0.0f32) })
+    xs.push(Item { serializer: FLOAT, value: Value.Float(0.0f32), initial: Value.Float(0.0f32) })
+    xs.push(Item { serializer: INT, value: Value.Number(-1), initial: Value.Number(-1) })
+    return xs
+}
+
+fn finish_entity(xs: own List<Item>, extra_mask: u32) -> EntityData {
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_ENTITY | extra_mask,
+        c_num1: 300,
+    }
+}
+
+fn finish_living(xs: own List<Item>, extra_mask: u32) -> EntityData {
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_LIVING | extra_mask,
+        c_num1: 300,
+        c_flt9: 1.0f32,
+    }
+}
+
 // `Entity`'s values, 0 to 7: not on fire, 300 air, no name, not silent, with gravity, standing,
 // not frozen.
 fn define_entity(d: mut EntityData) {
@@ -1398,32 +1898,18 @@ fn define_entity(d: mut EntityData) {
     d.define(INT, Value.Number(0))
 }
 
-// `Entity`'s and `LivingEntity`'s values, 0 to 14: `Entity`'s, then no living flags, 1 health
-// until it's set, no effects, arrows or stingers, and not sleeping.
-fn define_living(d: mut EntityData) {
-    define_entity(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(FLOAT, Value.Float(1.0f32))
-    d.define(PARTICLES, Value.Empty)
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(INT, Value.Number(0))
-    d.define(INT, Value.Number(0))
-    d.define(OPTIONAL_BLOCK_POS, Value.Empty)
-}
-
 /// A player's values as `Player`'s constructor defines them: not on fire or crouching, 300 air, no
 /// name, standing, 1 health until it's set, the right hand their main, no skin parts shown until
 /// their client says, no absorption, no score and no parrots.
 pub fn player_data() -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(HUMANOID_ARM, Value.Number(1))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(FLOAT, Value.Float(0.0f32))
-    d.define(INT, Value.Number(0))
-    d.define(OPTIONAL_UNSIGNED_INT, Value.Empty)
-    d.define(OPTIONAL_UNSIGNED_INT, Value.Empty)
-    return d
+    var xs = living_list(21usize)
+    push_item(mut xs, HUMANOID_ARM, Value.Number(1))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, FLOAT, Value.Float(0.0f32))
+    push_item(mut xs, INT, Value.Number(0))
+    push_item(mut xs, OPTIONAL_UNSIGNED_INT, Value.Empty)
+    push_item(mut xs, OPTIONAL_UNSIGNED_INT, Value.Empty)
+    return finish_living(xs, FM_FLT17)
 }
 
 /// A mannequin's values as `Mannequin`'s constructor defines them (CAL-485): `Entity`'s and
@@ -1431,13 +1917,13 @@ pub fn player_data() -> EntityData {
 /// then shows all of, `ALL_LAYERS`; and its own, the empty profile, `ResolvableProfile.Static.EMPTY`,
 /// not immovable, and its description `description`, `DEFAULT_DESCRIPTION`'s tag.
 pub fn mannequin_data(empty_profile: own List<u8>, description: own Tag) -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(HUMANOID_ARM, Value.Number(1))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(RESOLVABLE_PROFILE, Value.Profile(empty_profile))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(OPTIONAL_COMPONENT, Value.Name(description))
+    var xs = living_list(20usize)
+    push_item(mut xs, HUMANOID_ARM, Value.Number(1))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, RESOLVABLE_PROFILE, Value.Profile(empty_profile))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    push_item(mut xs, OPTIONAL_COMPONENT, Value.Name(description))
+    var d = finish_living(xs, 0u32)
     d.set(MODE_CUSTOMISATION, Value.Byte(127i8))
     return d
 }
@@ -1446,22 +1932,18 @@ pub fn mannequin_data(empty_profile: own List<u8>, description: own Tag) -> Enti
 /// `LivingEntity`'s, then `Mob`'s flags, none; `AgeableMob`'s, not a baby and its age not locked;
 /// and its type, `Variant.DEFAULT`, red.
 pub fn mooshroom_data() -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(INT, Value.Number(0))
-    return d
+    var xs = ageable_list(19usize)
+    push_item(mut xs, INT, Value.Number(0))
+    return finish_living(xs, FM_BYTE15 | FM_BOOL16)
 }
 
 /// A cow's values as `Cow`'s constructor defines them, after an ageable mob's: its variant and
 /// sound variant, `variant` and `sound` by their IDs, the defaults.
 pub fn cow_data(variant: i32, sound: i32) -> EntityData {
-    var d = ageable_data()
-    d.define(COW_VARIANT, Value.Number(variant))
-    d.define(COW_SOUND_VARIANT, Value.Number(sound))
-    return d
+    var xs = ageable_list(20usize)
+    push_item(mut xs, COW_VARIANT, Value.Number(variant))
+    push_item(mut xs, COW_SOUND_VARIANT, Value.Number(sound))
+    return finish_living(xs, FM_BYTE15 | FM_BOOL16)
 }
 
 /// A wolf's, after an ageable mob's (CAL-201): `TamableAnimal`'s flags, none, and its owner,
@@ -1757,26 +2239,26 @@ pub fn creeper_data() -> EntityData {
 /// A zombie's, `Zombie`'s: whether it's a baby (16), its special type (17), whether it's
 /// becoming a drowned (18), and whether it's becoming a frostbite (19, `DATA_FROSTBITE_CONVERSION_ID`).
 pub fn zombie_data() -> EntityData {
-    var d = mob_data()
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(INT, Value.Number(0))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = mob_list(20usize)
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    push_item(mut xs, INT, Value.Number(0))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_living(xs, FM_BYTE15 | FM_BOOL16)
 }
 
 /// A skeleton's, `Skeleton`'s: whether it's becoming a stray, not.
 pub fn skeleton_data() -> EntityData {
-    var d = mob_data()
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = mob_list(17usize)
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_living(xs, FM_BYTE15 | FM_BOOL16)
 }
 
 /// A spider's, `Spider`'s: its flags, climbing the first, none.
 pub fn spider_data() -> EntityData {
-    var d = mob_data()
-    d.define(BYTE, Value.Byte(0i8))
-    return d
+    var xs = mob_list(17usize)
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    return finish_living(xs, FM_BYTE15)
 }
 
 /// A snow golem's, `SnowGolem`'s: its pumpkin, a byte's flag 16, on, `DATA_PUMPKIN_ID` (CAL-201).
@@ -1968,11 +2450,11 @@ pub fn zombie_villager_data() -> EntityData {
 /// `DATA_UNHAPPY_COUNTER`, 0, then its data, `DATA_VILLAGER_DATA`, a plains villager with no
 /// profession at level 1, and whether that's final, `DATA_VILLAGER_DATA_FINALIZED`, not yet.
 pub fn villager_data() -> EntityData {
-    var d = ageable_data()
-    d.define(INT, Value.Number(0))
-    d.define(VILLAGER_DATA, Value.Villager(2, 0, 1))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = ageable_list(21usize)
+    push_item(mut xs, INT, Value.Number(0))
+    push_item(mut xs, VILLAGER_DATA, Value.Villager(2, 0, 1))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_living(xs, FM_BYTE15 | FM_BOOL16)
 }
 
 /// A wandering trader's, `AbstractVillager`'s: its unhappiness, `DATA_UNHAPPY_COUNTER`, 0
@@ -2037,58 +2519,47 @@ pub fn wither_data() -> EntityData {
 
 /// `Entity`'s, `LivingEntity`'s and `Mob`'s flags, as they're defined.
 pub fn mob_data() -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    return d
+    return finish_living(mob_list(16usize), FM_BYTE15)
 }
 
 // `Entity`'s, `LivingEntity`'s, `Mob`'s flags and `AgeableMob`'s baby and age lock, as they're
 // defined.
 fn ageable_data() -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    return finish_living(ageable_list(18usize), FM_BYTE15 | FM_BOOL16)
 }
 
 /// An arrow's values as `Arrow`'s constructor defines them (CAL-159): `Entity`'s, then no flags, no
 /// piercing, not in the ground, and no potion's colour, -1.
 pub fn arrow_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(INT, Value.Number(-1))
-    return d
+    var xs = entity_list(12usize)
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    push_item(mut xs, INT, Value.Number(-1))
+    return finish_entity(xs, FM_BYTE8 | FM_BOOL10)
 }
 
 /// A spectral arrow's, `SpectralArrow`'s (CAL-214): `AbstractArrow`'s, `Entity`'s then its flags,
 /// its pierce level and whether it's in the ground, without an arrow's colour.
 pub fn spectral_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = entity_list(11usize)
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_entity(xs, FM_BYTE8 | FM_BOOL10)
 }
 
 /// A thrown trident's, `ThrownTrident`'s (CAL-200): `AbstractArrow`'s, `Entity`'s then its flags,
 /// its pierce level and whether it's in the ground, without an arrow's colour; then its loyalty,
 /// `ID_LOYALTY`, and whether it glints, `ID_FOIL`.
 pub fn trident_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = entity_list(13usize)
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_entity(xs, FM_BYTE8 | FM_BOOL10 | FM_BYTE11)
 }
 
 /// A thrown potion's values but its stack (D527): `Entity`'s, 0 to 7. Its stack,
@@ -2097,26 +2568,23 @@ pub fn trident_data() -> EntityData {
 /// A wither skull's values, `WitherSkull.defineSynchedData` (CAL-401): `Entity`'s, then whether
 /// it's a blue one, `DATA_DANGEROUS`, not.
 pub fn skull_data() -> EntityData {
-    var d = thrown_data()
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = entity_list(9usize)
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_entity(xs, 0u32)
 }
 
 pub fn thrown_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    return d
+    return finish_entity(entity_list(8usize), 0u32)
 }
 
 /// A fishing hook's values as `FishingHook.defineSynchedData` defines them (CAL-214): `Entity`'s,
 /// then what it's hooked in, its ID and 1, 0 for nothing, `DATA_HOOKED_ENTITY`, and whether a
 /// fish bites, `DATA_BITING`.
 pub fn hook_data() -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(INT, Value.Number(0))
-    d.define(BOOLEAN, Value.Bool(false))
-    return d
+    var xs = entity_list(10usize)
+    push_item(mut xs, INT, Value.Number(0))
+    push_item(mut xs, BOOLEAN, Value.Bool(false))
+    return finish_entity(xs, FM_NUM8)
 }
 
 /// A fishing hook's `DATA_HOOKED_ENTITY` and `DATA_BITING` (CAL-214).
@@ -2153,11 +2621,15 @@ pub const CRYSTAL_BOTTOM: usize = 9
 /// Primed TNT's values as `PrimedTnt` defines them (CAL-182): `Entity`'s, then its fuse,
 /// `DATA_FUSE_ID`, 80; and the block it shows, `DATA_BLOCK_STATE_ID`, `state`, TNT's default.
 pub fn tnt_data(state: u32) -> EntityData {
-    var d = EntityData()
-    define_entity(mut d)
-    d.define(INT, Value.Number(80))
-    d.define(BLOCK_STATE, Value.Number(i32.wrap(state)))
-    return d
+    var xs = entity_list(10usize)
+    push_item(mut xs, INT, Value.Number(80))
+    push_item(mut xs, BLOCK_STATE, Value.Number(i32.wrap(state)))
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_ENTITY | FM_NUM8,
+        c_num1: 300,
+        c_num8: 80,
+    }
 }
 
 /// A falling block's values (CAL-243): `Entity`'s, then where it began, the world's origin until
@@ -2170,12 +2642,12 @@ pub fn falling_block_data() -> EntityData {
 /// table unless another synced field is written.
 pub fn falling_block_data_at(x: i32, y: i32, z: i32) -> EntityData {
     let changed = x != 0 or y != 0 or z != 0
+    let bit = if changed { touched_bit(FALLING_START) } else { 0u64 }
     return EntityData {
-        touched: if changed { touched_bit(FALLING_START) } else { 0u64 },
-        fast_mask: 1u16 | 2u16 | 4u16 | 128u16 | 256u16 | 512u16,
-        dirty: changed,
+        touched: bit,
+        dirty_mask: bit,
+        fast_mask: FM_ENTITY,
         lazy_falling: true,
-        c_place8_dirty: changed,
         c_num1: 300,
         c_num12: x,
         c_num13: y,
@@ -2253,16 +2725,15 @@ pub const ITEM_STACK: i32 = 7
 /// An armor stand's values as `ArmorStand`'s constructor defines them: `Entity`'s and
 /// `LivingEntity`'s, then no flags, and its poses, `DEFAULT_HEAD_POSE` to `DEFAULT_RIGHT_LEG_POSE`.
 pub fn armor_stand_data() -> EntityData {
-    var d = EntityData()
-    define_living(mut d)
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(ROTATIONS, Value.Rotations(0.0f32, 0.0f32, 0.0f32))
-    d.define(ROTATIONS, Value.Rotations(0.0f32, 0.0f32, 0.0f32))
-    d.define(ROTATIONS, Value.Rotations(-10.0f32, 0.0f32, -10.0f32))
-    d.define(ROTATIONS, Value.Rotations(-15.0f32, 0.0f32, 10.0f32))
-    d.define(ROTATIONS, Value.Rotations(-1.0f32, 0.0f32, -1.0f32))
-    d.define(ROTATIONS, Value.Rotations(1.0f32, 0.0f32, 1.0f32))
-    return d
+    var xs = living_list(22usize)
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    push_item(mut xs, ROTATIONS, Value.Rotations(0.0f32, 0.0f32, 0.0f32))
+    push_item(mut xs, ROTATIONS, Value.Rotations(0.0f32, 0.0f32, 0.0f32))
+    push_item(mut xs, ROTATIONS, Value.Rotations(-10.0f32, 0.0f32, -10.0f32))
+    push_item(mut xs, ROTATIONS, Value.Rotations(-15.0f32, 0.0f32, 10.0f32))
+    push_item(mut xs, ROTATIONS, Value.Rotations(-1.0f32, 0.0f32, -1.0f32))
+    push_item(mut xs, ROTATIONS, Value.Rotations(1.0f32, 0.0f32, 1.0f32))
+    return finish_living(xs, FM_BYTE15)
 }
 
 /// A leash knot's values, `Entity`'s alone, `LeashFenceKnotEntity.defineSynchedData` (CAL-179).
@@ -2402,56 +2873,49 @@ pub const DISPLAY_BACKGROUND: usize = 25
 pub const DISPLAY_TEXT_OPACITY: usize = 26
 pub const DISPLAY_STYLE_FLAGS: usize = 27
 
-// `Display.defineSynchedData`: `Entity`'s, then no delay or durations, no translation, a scale
-// of 1, no rotations, fixed, no brightness override, -1, a view range of 1, no shadow radius, a
-// shadow strength of 1, 0 wide and high, and no glow colour override, -1.
-fn define_display(d: mut EntityData) {
-    define_entity(mut d)
-    d.define(INT, Value.Number(0))
-    d.define(INT, Value.Number(0))
-    d.define(INT, Value.Number(0))
-    d.define(VECTOR3, Value.Vector(0.0f32, 0.0f32, 0.0f32))
-    d.define(VECTOR3, Value.Vector(1.0f32, 1.0f32, 1.0f32))
-    d.define(QUATERNION, Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32))
-    d.define(QUATERNION, Value.Quaternion(0.0f32, 0.0f32, 0.0f32, 1.0f32))
-    d.define(BYTE, Value.Byte(0i8))
-    d.define(INT, Value.Number(-1))
-    d.define(FLOAT, Value.Float(1.0f32))
-    d.define(FLOAT, Value.Float(0.0f32))
-    d.define(FLOAT, Value.Float(1.0f32))
-    d.define(FLOAT, Value.Float(0.0f32))
-    d.define(FLOAT, Value.Float(0.0f32))
-    d.define(INT, Value.Number(-1))
-}
-
 /// A block display's values, `BlockDisplay.defineSynchedData` (CAL-484): a display's, then air's
 /// default state, `air`.
 pub fn block_display_data(air: u32) -> EntityData {
-    var d = EntityData()
-    define_display(mut d)
-    d.define(BLOCK_STATE, Value.Number(i32.wrap(air)))
-    return d
+    var xs = display_list(24usize)
+    push_item(mut xs, BLOCK_STATE, Value.Number(i32.wrap(air)))
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_ENTITY | FM_NUM8 | FM_BYTE15 | FM_NUM16 | FM_FLT17,
+        c_num1: 300,
+        c_num16: -1,
+        c_flt17: 1.0f32,
+    }
 }
 
 /// An item display's values, `ItemDisplay.defineSynchedData` (CAL-484): a display's, then no item
 /// and the context `none`, 0.
 pub fn item_display_data() -> EntityData {
-    var d = EntityData()
-    define_display(mut d)
-    d.define(ITEM_STACK, Value.Stack([0u8]))
-    d.define(BYTE, Value.Byte(0i8))
-    return d
+    var xs = display_list(25usize)
+    push_item(mut xs, ITEM_STACK, Value.Stack([0u8]))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_ENTITY | FM_NUM8 | FM_BYTE15 | FM_NUM16 | FM_FLT17,
+        c_num1: 300,
+        c_num16: -1,
+        c_flt17: 1.0f32,
+    }
 }
 
 /// A text display's values, `TextDisplay.defineSynchedData` (CAL-484): a display's, then empty
 /// text, a line width of 200, a background of 0x40000000, a text opacity of -1 and no flags.
 pub fn text_display_data() -> EntityData {
-    var d = EntityData()
-    define_display(mut d)
-    d.define(COMPONENT, Value.Component(Tag.Str(String(""))))
-    d.define(INT, Value.Number(200))
-    d.define(INT, Value.Number(1073741824))
-    d.define(BYTE, Value.Byte(-1i8))
-    d.define(BYTE, Value.Byte(0i8))
-    return d
+    var xs = display_list(28usize)
+    push_item(mut xs, COMPONENT, Value.Component(Tag.Str(String(""))))
+    push_item(mut xs, INT, Value.Number(200))
+    push_item(mut xs, INT, Value.Number(1073741824))
+    push_item(mut xs, BYTE, Value.Byte(-1i8))
+    push_item(mut xs, BYTE, Value.Byte(0i8))
+    return EntityData {
+        items: CowItems.from_exact(xs),
+        fast_mask: FM_ENTITY | FM_NUM8 | FM_BYTE15 | FM_NUM16 | FM_FLT17,
+        c_num1: 300,
+        c_num16: -1,
+        c_flt17: 1.0f32,
+    }
 }

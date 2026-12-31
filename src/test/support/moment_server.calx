@@ -1,0 +1,105 @@
+/// A server of its own with an agent's key, for the tests of moments (CAL-3709).
+module test.support.moment_server
+
+import std.env.{variable}
+import std.fs.{read_text, write_text}
+import std.http.{Header, post}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.server_console.{Console, free_port, give_program, give_settings, give_vanilla}
+
+/// Starts the server in `startup` with the test's own program, till it's ready, and with the library
+/// `wasmtime` for WebAssembly plugins. A restart does what `hot-test-once.txt` says.
+pub fn start(startup: String, wasmtime: String = "") -> Console {
+    var command = Command.new(give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())).args([String("--hot-test"), String("files")]).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    if not wasmtime.is_empty() { command = command.env("CALCITE_WASMTIME", wasmtime) }
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+/// An AI agent with full access to the server at `port`.
+pub struct Agent {
+    pub port: u16
+    pub key: String
+}
+
+impl Agent {
+    /// The answer to one tool, none where no server answers.
+    pub fn asks(self, tool: str, arguments: String) -> String? {
+        let headers: List<Header> = [Header { name: "Authorization", value: "Bearer {self.key}" }, Header { name: "Content-Type", value: "application/json" }]
+        let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{tool}","arguments":#{arguments}}}"#
+        var pending = post("http://127.0.0.1:{self.port}/mcp", headers, body.to_bytes(), 120000, 1048576, redirects: 0)
+        return match pending.wait() {
+            ok(r) => if r.status == 200 { String.from_utf8(r.body) } else { none },
+            err(_) => none,
+        }
+    }
+
+    /// The answer to one tool, which has to be no error and to hold `want`.
+    pub fn must(self, console: Console, tool: str, arguments: String, want: str) -> String {
+        let got = self.asks(tool, arguments) ?? String("nothing")
+        if not got.contains(want) or got.contains(#""isError":true"#) { console.give_up("{tool} {arguments} answered {got}, without {want}") }
+        return got
+    }
+
+    /// What a command says, which has to go well.
+    pub fn runs(self, console: Console, command: String) -> String {
+        let got = self.must(console, "run_command", #"{"command":#{Json.Str(command.copy())}}"#, #""failed":0"#)
+        return "{parse(got)!.pointer("/result/structuredContent/said") ?? Json.Null}"
+    }
+
+    /// Whether a command's test passes.
+    pub fn passes(self, command: str) -> bool {
+        let got = self.asks("run_command", #"{"command":#{Json.Str(String(command))}}"#) ?? String()
+        return got.contains("Test passed")
+    }
+
+    /// What `list_moments` says came of the last going back.
+    pub fn last_back(self) -> String? {
+        let got = self.asks("list_moments", String("\{\}")) ?? String()
+        let ok(j) = parse(got) else return none
+        return (j.pointer("/result/structuredContent/last_going_back") ?? Json.Null).as_str()
+    }
+
+    /// Goes back to `name` and waits for what came of it, which has to hold `want`.
+    pub fn goes_back(self, console: Console, name: str, want: str, run: bool = false) {
+        let before = self.last_back()
+        _ = self.must(console, "go_back", #"{"name":"#{name}","run":#{run}}"#, #""name":"#)
+        let began = unsafe { Instant.now() }
+        loop {
+            let now = self.last_back()
+            if now != none and now != before {
+                if not now!.contains(want) { console.give_up("going back to {name} ended with {now!}") }
+                return
+            }
+            if unsafe { Instant.now() }.secs_since(began) > 180.0 { console.give_up("the server never went back to {name}") }
+            unsafe { sleep(100000000) }
+        }
+    }
+
+    /// Everything about the mobs, in the order of their UUIDs, which come from the moment too.
+    pub fn mobs(self, console: Console) -> String {
+        var out = String()
+        for part in ["UUID", "Pos", "Motion", "Rotation", "Health"] { out.push_str(self.runs(console, "execute as @e[type=!player] run data get entity @s {part}")) }
+        return out
+    }
+}
+
+/// Gives `startup` what a server with agents' tools needs and starts it, with an agent of its own.
+/// `properties` are more lines for `server.properties`.
+pub fn start_with_agent(startup: String, settings: str, wasmtime: String = "", properties: str = "") -> (Console, Agent) {
+    give_vanilla(startup)
+    give_settings(startup, settings)
+    let port = free_port()
+    let path = join(startup.copy(), "server.properties")
+    write_text(path.copy(), "{read_text(path)!!}management-server-host=localhost\nmanagement-server-port={port}\npause-when-empty-seconds=0\n{properties}")!
+    var console = start(startup, wasmtime)
+    console.enter("agents add tester full")
+    console.hear(0, "Added the agent tester (full)")
+    let key = read_text(join(startup, "agents/tester.key"))!!.trim().copy()
+    return (console, Agent { port: port, key: key })
+}

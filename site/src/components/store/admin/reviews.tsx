@@ -5,7 +5,7 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, utc, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decideMedia, decisions, pendingMedia, publish, REASON_MAX, revoke, takeDown, formatTimestamp, type Named, type PendingMedia, type ReleaseDetails } from '@/lib/store/admin';
 import { listedCapabilities } from '@/lib/store/directory';
 import { number, size } from '@/lib/store/format';
 import { directoryText, httpsUrl, imageSrc } from '@/lib/store/safe';
@@ -123,7 +123,7 @@ function ReviewForm({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<vo
 		const data = new FormData(form);
 		const feedback = String(data.get('feedback') ?? '').trim();
 		void run(async () => {
-			await decide(token, r.sha256, {
+			await decide(token, r, {
 				decision,
 				...(r.entry.port ? { official: data.get('official') === 'on' } : {}),
 				...(feedback ? { feedback } : {}),
@@ -210,7 +210,7 @@ function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 					{a.publish}
 				</button>
 			)}
-			{live && (
+			{(live || r.by_creator) && (
 				<button type="button" className="link" onClick={() => setWithdrawing('revoke')}>
 					{a.revoke}
 				</button>
@@ -236,12 +236,12 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 						{directoryText(r.entry.name)} v{r.version}
 					</b>
 					<small>
-						<span>{named(r.publisher, d.creators.unnamed)}</span> <span>{utc(intl, r.staged_at)}</span>
+						<span>{named(r.publisher, d.creators.unnamed)}</span> <span>{formatTimestamp(intl, r.staged_at)}</span>
 					</small>
 				</span>
 				{r.state !== 'pending' && (
-					<small className="state" data-state={r.revoked_at !== null ? 'revoked' : r.published_at !== null ? 'published' : r.state}>
-						{r.revoked_at !== null ? (r.taken_down ? a.takenDown : a.revoked) : r.published_at !== null ? a.published : (a.states[r.state] ?? r.state)}
+					<small className="state" data-state={r.by_creator ? 'taken_out' : r.revoked_at !== null ? 'revoked' : r.published_at !== null ? 'published' : r.state}>
+						{r.by_creator ? d.studio.releaseStates.taken_out : r.revoked_at !== null ? (r.taken_down ? a.takenDown : a.revoked) : r.published_at !== null ? a.published : (a.states[r.state] ?? r.state)}
 					</small>
 				)}
 				<Icon name="down" size={14} />
@@ -269,11 +269,11 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 				<Rows
 					rows={[
 						...(r.decided_by ? [[a.decidedBy, named(r.decided_by, a.anAdmin)] as [string, ReactNode]] : []),
-						...(r.decided_at !== null ? [[a.decided, utc(intl, r.decided_at)] as [string, ReactNode]] : []),
+						...(r.decided_at !== null ? [[a.decided, formatTimestamp(intl, r.decided_at)] as [string, ReactNode]] : []),
 						...(r.official ? [[a.official, a.yes] as [string, ReactNode]] : []),
-						...(r.published_at !== null ? [[a.published, utc(intl, r.published_at)] as [string, ReactNode]] : []),
-						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
-						...(r.revoked_by ? [[a.withdrawnBy, named(r.revoked_by, a.anAdmin)] as [string, ReactNode]] : []),
+						...(r.published_at !== null ? [[a.published, formatTimestamp(intl, r.published_at)] as [string, ReactNode]] : []),
+						...(r.revoked_at !== null ? [[r.by_creator ? a.takenOut : r.taken_down ? a.takenDown : a.revoked, formatTimestamp(intl, r.revoked_at)] as [string, ReactNode]] : []),
+						...(r.revoked_by ? [[a.withdrawnBy, named(r.revoked_by, r.by_creator ? d.creators.unnamed : a.anAdmin)] as [string, ReactNode]] : []),
 						...(r.revoked_reason ? [[a.reason, r.revoked_reason] as [string, ReactNode]] : []),
 					]}
 				/>

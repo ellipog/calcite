@@ -1,6 +1,6 @@
 ---
 title: RPC för hantering
-description: Funktionerna i calcite_v1 i gruppen rpc.
+description: Lägg till metoder i serverns administrations-API som andra program kan anropa.
 ---
 
 # RPC för hantering

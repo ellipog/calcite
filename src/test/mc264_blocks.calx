@@ -4,6 +4,8 @@ module test.mc264_blocks
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 import rig.registries.{Loaded, load_vanilla}
@@ -13,7 +15,9 @@ import storage.chunk.{ChunkFormat}
 import storage.level.{VANILLA_FEATURES}
 import world.block_entity_ticks.{jukebox_playlist_pos, tick_block_entity, ticker_of}
 import world.block_level.{Breaker}
+import world.block_sounds.{BlockSounds}
 import world.block_use.{Handed, User, use_item_on}
+import world.body.{Body, BodyFacts, EntitySound, Stepped}
 import world.bone_meal.{Meal, grow_crop}
 import world.chunk.{BlockStates}
 import world.containers.{opening as open_container}
@@ -150,6 +154,20 @@ fn heard_sound(heard: List<Heard>, name: str) -> bool {
         }
     }
     return false
+}
+
+fn sound_volume_pitch(heard: List<Heard>, name: str) -> (f32, f32)? {
+    for h in heard {
+        match h {
+            Heard.Sound(s) => {
+                if s.sound == name or s.sound == "minecraft:{name}" {
+                    return some((s.volume, s.pitch))
+                }
+            },
+            _ => {},
+        }
+    }
+    return none
 }
 
 fn heard_event(heard: List<Heard>, kind: i32) -> bool {
@@ -603,6 +621,110 @@ fn test_data_driven_dispensers(loaded: Loaded, f: Facts) {
     println("ok data_driven_dispensers")
 }
 
+fn set_sound_set(regs: mut Registries, name: String, snbt: str) {
+    let at = regs.find(String("minecraft:block_sound_set")) else panic("no block_sound_set registry")
+    let id = regs.synced[at].id_named(name) else panic("no block sound set {name}")
+    var bytes = List<u8>()
+    parse(String(snbt))!.write_any(mut bytes)!
+    regs.synced[at].contents[usize.wrap(id)] = bytes
+}
+
+fn dynamic_sound_items(loaded: Loaded) -> ItemCodecs {
+    var regs = loaded.registries.copy()
+    set_sound_set(mut regs, String("minecraft:amethyst_block"), #"{"volume":0.75,"pitch":1.5,"break_sound":"minecraft:block.amethyst_block.break","step_sound":"minecraft:block.stone.step","place_sound":"minecraft:block.stone.place","hit_sound":"minecraft:block.stone.hit","fall_sound":"minecraft:block.stone.fall"}"#)
+    set_sound_set(mut regs, String("minecraft:stone"), #"{"volume":0.75,"pitch":1.5,"break_sound":"minecraft:block.amethyst_block.break","step_sound":"minecraft:block.amethyst_block.step","place_sound":"minecraft:block.amethyst_block.place","hit_sound":"minecraft:block.amethyst_block.hit","fall_sound":"minecraft:block.amethyst_block.fall"}"#)
+    set_sound_set(mut regs, String("minecraft:sculk_sensor"), #"{"place_sound":"minecraft:block.amethyst_block.place"}"#)
+    return ItemCodecs.new(Shared(regs))
+}
+
+fn test_dynamic_block_sounds(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    let items = dynamic_sound_items(loaded)
+    let amethyst = named(f, "amethyst_block")
+    let stone = named(f, "stone")
+
+    // Every sound of a block sound set takes the loaded registry's override.
+    let sounds = BlockSounds.with_sets(some(f.copy()), items.copy())
+    let (pl, pv, pp) = sounds.place(amethyst)
+    check_eq(pl, String("block.stone.place"), "dynamic place_sound")
+    check(pv == 0.75f32 and pp == 1.5f32, "dynamic place volume and pitch")
+    let (br, _, _) = sounds.break_sound(amethyst)
+    check_eq(br, String("block.amethyst_block.break"), "dynamic break_sound")
+    let (st, sv, sp) = sounds.step(amethyst)
+    check_eq(st, String("block.stone.step"), "dynamic step_sound")
+    check(sv == 0.75f32 and sp == 1.5f32, "dynamic step volume and pitch")
+    let (fa, _, _) = sounds.fall(amethyst)
+    check_eq(fa, String("block.stone.fall"), "dynamic fall_sound")
+    let (hi, _, _) = sounds.hit(amethyst)
+    check_eq(hi, String("block.stone.hit"), "dynamic hit_sound")
+    let (st_place, _, _) = sounds.place(stone)
+    check_eq(st_place, String("block.amethyst_block.place"), "dynamic stone place_sound")
+
+    // LivingFacts step and fall sounds use the overlay.
+    var lf = LivingFacts.new(f)
+    lf.apply_sound_sets(items.copy())
+    let (lf_step, lf_step_v, lf_step_p) = lf.step_sound(amethyst)
+    check_eq(lf_step, String("block.stone.step"), "living dynamic step_sound")
+    check(lf_step_v == 0.75f32 and lf_step_p == 1.5f32, "living dynamic step volume and pitch")
+    let (lf_fall, lf_fall_v, lf_fall_p) = lf.fall_sound(amethyst)
+    check_eq(lf_fall, String("block.stone.fall"), "living dynamic fall_sound")
+    check(lf_fall_v == 0.75f32 and lf_fall_p == 1.5f32, "living dynamic fall volume and pitch")
+
+    // Player placement's PlaceFacts also uses the overlay.
+    let pf = PlaceFacts.build(some(items.copy()), some(f.copy()))
+    let (pf_place, pf_v, pf_p) = pf.place_sound(amethyst)
+    check_eq(pf_place, String("block.stone.place"), "PlaceFacts dynamic place_sound")
+    check(pf_v == 0.75f32 and pf_p == 1.5f32, "PlaceFacts dynamic place volume and pitch")
+
+    // Non-living entity steps use BodyFacts' overlaid sounds.
+    var t = BodyFacts.new(f)
+    t.apply_sound_sets(items.copy())
+    var body = Body { id: 1, uuid: (1i64, 2i64), x: 2.0, y: 3.0, z: 4.0, width: 0.5f32, height: 0.5f32, eyes: 0.13f32, gravity: 0.05, random: LegacyRandom.new(0i64) }
+    body.stepped.push(Stepped { state: some(amethyst), heard: true, felt: false, at: (2.0, 3.0, 4.0) })
+    var entity_sounds = List<EntitySound>()
+    _ = body.take_stepped(f, t.sounds, mut entity_sounds)
+    check_eq(entity_sounds.len(), 1usize, "body dynamic step sound count")
+    check_eq(entity_sounds[0].sound, String("block.stone.step"), "body dynamic step sound")
+    check(entity_sounds[0].volume == 0.75f32 * 0.15f32 and entity_sounds[0].pitch == 1.5f32, "body dynamic step volume and pitch")
+
+    // A dispenser placing a block uses the placed state's overlaid place sound and volume/pitch.
+    var level = make_level(loaded, f)
+    level.place_facts = some(PlaceFacts.build(some(items.copy()), some(f.copy())))
+    let dispenser = with_prop(f, named(f, "dispenser"), "facing", "east")
+    check(level.set_block(0, -60, 0, dispenser, UPDATE_ALL), "set dispenser for sound")
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:shulker_box\",count:1\}"))), "load shulker_box")
+    _ = level.take_heard()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    check(f.is(state_at(level, f, 1, -60, 0), f.named_block(String("shulker_box"))!), "dispenser placed shulker_box")
+    let h_dispense = level.take_heard()
+    let (dv, dp) = sound_volume_pitch(h_dispense, "block.amethyst_block.place") else panic("dispenser dynamic place sound missing")
+    check(dv == (0.75f32 + 1.0f32) / 2.0f32 and dp == 1.5f32 * 0.8f32, "dispenser dynamic place volume and pitch")
+
+    // Sculk growth plays the new state's overlaid place sound at volume 1 and pitch 1.
+    let catalyst = named(f, "sculk_catalyst")
+    let sculk = named(f, "sculk")
+    check(level.set_block(0, -60, 6, catalyst, UPDATE_ALL), "set catalyst for sound")
+    check(level.set_block(6, -60, 6, sculk, UPDATE_ALL), "set sculk for sound")
+    add_cursors(mut level, 0, -60, 6, (6, -60, 6), 500)
+    _ = level.take_heard()
+    var sculk_sound: (f32, f32)? = none
+    for _ in 0..1000 {
+        update_cursors_with(f, mut level, 0, -60, 6, false)!
+        for h in level.take_heard() {
+            match h {
+                Heard.Sound(s) => if s.sound == "block.amethyst_block.place" {
+                    sculk_sound = some((s.volume, s.pitch))
+                },
+                _ => {},
+            }
+        }
+    }
+    let (sv2, sp2) = sculk_sound else panic("sculk growth dynamic place sound missing")
+    check(sv2 == 1.0f32 and sp2 == 1.0f32, "sculk growth sound volume and pitch")
+
+    println("ok dynamic_block_sounds")
+}
+
 fn test_block_sound_sets(loaded: Loaded, f: Facts) {
     let items = loaded.items.value.copy()
     let pf = PlaceFacts.with_sound_sets(items)
@@ -638,6 +760,56 @@ fn test_block_sound_sets(loaded: Loaded, f: Facts) {
     check(not ic_place.is_empty(), "ice_crystal has a place sound")
 
     println("ok block_sound_sets")
+}
+
+fn meal_used(meal: Meal) -> bool {
+    return match meal {
+        Meal.Used => true,
+        _ => false,
+    }
+}
+
+fn test_cave_vines_bonemeal(loaded: Loaded, f: Facts) {
+    let e = make_env(f)
+    var level = make_level(loaded, f)
+    let rticks = RandomTicks.new(f)!
+    let stone = named(f, "stone")
+    let head = with_prop(f, with_prop(f, named(f, "cave_vines"), "age", "7"), "berries", "false")
+    let plant = with_prop(f, named(f, "cave_vines_plant"), "berries", "false")
+
+    // A head without berries under stone: bone meal sets berries on the head itself with flags
+    // 2; it does not grow a cave_vines_plant below as a generic growing plant head does.
+    check(level.set_block(4, -58, 4, stone, UPDATE_ALL), "set ceiling above cave vines head")
+    check(level.set_block(4, -59, 4, head, UPDATE_ALL), "set cave vines head")
+    check(meal_used(grow_crop(e, rticks, mut level, 4, -59, 4)!), "cave vines head bone meal used")
+    let after_head = state_at(level, f, 4, -59, 4)
+    check(f.is(after_head, f.block(head)), "cave vines head changed block")
+    check(f.get_bool(after_head, "berries"), "cave vines head did not get berries")
+    check_eq(f.get_int(after_head, "age") ?? -1, 7, "cave vines head lost age")
+    check(f.is_air(state_at(level, f, 4, -60, 4)), "cave vines head grew a plant instead of berries")
+
+    // Once it has berries, bone meal is refused and changes nothing.
+    check(not meal_used(grow_crop(e, rticks, mut level, 4, -59, 4)!), "ripe cave vines head bone meal refused")
+    check_eq(state_at(level, f, 4, -59, 4), after_head, "ripe cave vines head changed")
+    check(f.is_air(state_at(level, f, 4, -60, 4)), "ripe cave vines head grew a plant")
+
+    // A cave_vines_plant body without berries: bone meal sets berries on the body with flags 2;
+    // a generic growing plant body looks for its head past its body and refuses without one.
+    check(level.set_block(8, -58, 4, stone, UPDATE_ALL), "set ceiling above cave vines plant")
+    check(level.set_block(8, -59, 4, plant, UPDATE_ALL), "set cave vines plant")
+    check(meal_used(grow_crop(e, rticks, mut level, 8, -59, 4)!), "cave vines plant bone meal used")
+    let after_plant = state_at(level, f, 8, -59, 4)
+    check(f.is(after_plant, f.block(plant)), "cave vines plant changed block")
+    check(f.get_bool(after_plant, "berries"), "cave vines plant did not get berries")
+    check_eq(state_at(level, f, 8, -58, 4), stone, "cave vines plant bone meal changed its ceiling")
+    check(f.is_air(state_at(level, f, 8, -60, 4)), "cave vines plant grew a body")
+
+    // A cave_vines_plant body with berries: refused, unchanged.
+    check(not meal_used(grow_crop(e, rticks, mut level, 8, -59, 4)!), "ripe cave vines plant bone meal refused")
+    check_eq(state_at(level, f, 8, -59, 4), after_plant, "ripe cave vines plant changed")
+    check(f.is_air(state_at(level, f, 8, -60, 4)), "ripe cave vines plant grew a body")
+
+    println("ok cave_vines_bonemeal")
 }
 
 fn test_other_264_diffs(loaded: Loaded, f: Facts) {
@@ -766,6 +938,18 @@ fn test_other_264_diffs(loaded: Loaded, f: Facts) {
     elist.remove(12)
     let resp_after = elist.responsible_sources(empty_followers, [player_uuid])
     check_eq(resp_after.len(), 3usize, "gone_sources retains ArmorStand/Hanging/LeashKnot blame")
+    elist.game_time += 99
+    for id in 13..77 {
+        elist.remember_gone_source(EventSource { id: id }, player_uuid)
+    }
+    check_eq(elist.responsible_sources(empty_followers, [player_uuid]).len(), 67usize, "owners retained through tick 99")
+    elist.game_time += 1
+    elist.remember_gone_source(EventSource { id: 77 }, player_uuid)
+    check_eq(elist.gone_sources.len(), 65usize, "only the first three sources expire at tick 100")
+    let remaining = elist.responsible_sources(empty_followers, [player_uuid])
+    for (i, source) in remaining.enumerate() {
+        check_eq(source.id, 13 + i32.wrap(i), "source order after expiry")
+    }
 
     // 9. SculkSpreader.can_place_shriekers = false prevents placing shriekers.
     let catalyst = named(f, "sculk_catalyst")
@@ -816,6 +1000,8 @@ pub fn main() {
     test_jukebox_playlists(loaded, f)
     test_data_driven_dispensers(loaded, f)
     test_block_sound_sets(loaded, f)
+    test_dynamic_block_sounds(loaded, f)
+    test_cave_vines_bonemeal(loaded, f)
     test_other_264_diffs(loaded, f)
     println("ok")
 }

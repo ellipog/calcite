@@ -1,6 +1,6 @@
 ---
 title: Config
-description: The calcite_v1 functions in the config group.
+description: Read the plugin's config.toml, and write one with default values if there's none.
 ---
 
 # Config
@@ -15,7 +15,7 @@ The plugin's config as of this tick. A reload takes effect at the barrier.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 88 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 88 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_config_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -38,5 +38,24 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `toml` | `str` | The default config, as TOML. |
+
+Returns 0 on success.
+
+## ore_setting
+
+Queues one setting from a command handler. A successful command with no failure reply saves its changes together off the tick. Check the server log for the old and new values or a write failure. Returns `wrong_phase` outside a command or in a `live` one, `denied` when writes are off, inputs are being recorded or replayed, or the server is shutting down or restarting, `conflict` for a repeated key or a pending write, `bad_argument` for an invalid key or value and `not_found` for an unknown block.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `key` | `str` | One of `hide-ores`, `hide-ores-raycast`, `hide-ores-decoys` or `hide-ores-extra-blocks`. |
+| `value` | `str` | `true` or `false`. For decoys use `false`, `veins` (`true`) or `full`. For extra blocks use up to 64 comma-separated block IDs or an empty string to clear the list. At most 4,096 bytes. |
 
 Returns 0 on success.

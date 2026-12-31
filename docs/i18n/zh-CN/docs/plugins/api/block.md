@@ -1,6 +1,6 @@
 ---
 title: 方块和区块
-description: calcite_v1 方块组中的函数。
+description: 逐个或批量读取和设置方块，更改箱子等方块实体，并像玩家一样破坏方块。
 ---
 
 # 方块和区块
@@ -15,7 +15,7 @@ description: calcite_v1 方块组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 58 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 60 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 62 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const ui
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 64 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chun
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chu
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 66 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 67 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 ## try_break_as_player
 
-将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。拥有 `mine_from_origin` 时，也可以选择正常触及范围外与最初采掘位置的三维距离不超过 16 格的目标。后续采掘不会移动中心或延长期限。
+将一个方块加入队列，留待之后的游戏刻处理。请先订阅 `player_mined` 和 `player_break_result`。玩家在生存模式下最近一次成功的直接挖掘可授权最多 200 个游戏刻内的请求。服务器会在挖掘前重新检查在线玩家、世界、区域、触及距离、方块和工具。被拒绝的请求不会挖掘方块。拥有 `mine_from_origin` 时，也可以选择正常触及范围外与最初采掘位置的三维距离不超过 16 格，或不超过管理员为该插件设置的距离的目标。后续采掘不会移动中心或延长期限。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | 无 | `core` | 不绑定协议版本 |
+| 224 | 1.5 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则。自定义状态保留原 ID。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
+先镜像再旋转长方体区域内的方块状态。位置和状态遵循原版结构放置规则，而原版没有上下颠倒。翻转时，对于上下两种形式都有的方块，其状态会互换顶部与底部、地面与天花板、朝上与朝下，其他方块保持不变。插件的方块按其定义旋转，否则保持不变。此操作不会读写世界中的方块。缓冲区不含方块实体数据或实体。无法访问区域当前的注册表时返回 `wrong_phase`。范围、缓冲区长度、状态 ID、镜像或旋转参数无效时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+| 239 | 1.6 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -299,7 +299,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | 不绑定协议版本 |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | 不绑定协议版本 |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -333,3 +333,236 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | 起始索引从零开始。负值或超过 `count` 的值返回 `bad_argument`。若有效索引大于或等于已确定的结果数，则返回空页。 |
 
 结果： `bytes`. 未命名的 NBT 复合标签，包含 `origin:Long`、`count:Int`、`offset:Int` 和 `results:List<Compound>`。每条结果包含 `pos:IntArray`、`op:Long` 和 `reason:String`。除 `player_break_result` 的原因外，还包括父方块挖掘失败时的 `blocked` 和保留最低耐久度时的 `tool_reserve`。
+
+## block_decay_leaves
+
+为距离为 7 的非持久树叶安排一次自然刻。检查、预算和顺序与 `block_set` 相同。成功仅表示请求入队。执行时跳过状态已变的位置、其他方块、有支撑或持久的树叶以及受保护的位置。遵循正常的刻和掉落规则。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+成功时返回 0。
+
+## block_info
+
+获取原版或插件方块状态的性质：所属方块、硬度、光照、流体、燃烧特性等。不需要世界，且服务器运行期间同一状态的结果始终相同。数字不是方块状态时返回 `bad_argument`；加载期间自定义方块尚未齐全，返回 `wrong_phase`；存储调用以及世界生成提供者的 `init` 和 `shutdown` 中同样如此。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： [`layout:BlockInfo`](types.md#blockinfo). 该状态的信息。
+
+## block_shape
+
+获取组成方块状态形状的框，不针对特定实体，也不含随位置产生的偏移。在世界中可能有所不同：花、竹子、滴水石锥等少数方块会稍微偏离中心，脚手架和细雪取决于查询者，打开的潜影盒和移动中的活塞取决于其方块实体。数字不是方块状态或 `BlockShapeKind` 时返回 `bad_argument`；`block_info` 返回 `wrong_phase` 的情况下也返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
+
+结果： `bytes`. 每个框 48 字节：依次为最小角的 X、Y、Z 和最大角的 X、Y、Z，均为小端序 `f64`，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。框可能超出方块，例如栅栏的碰撞箱。
+
+## block_fluid_current
+
+根据周围四列中已生效的方块，计算某个状态的流体在该处流向哪边。同一次调用中先前放置的方块不计入。结果只是方向，不表示推力的大小。状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 中心方块及其东南西北四个相邻方块必须位于本区域已加载的区块中。 |
+| `state` | `u32` | 要在中心位置测试的运行时状态 ID。 |
+
+结果： [`layout:Vec3`](types.md#vec3). 单位向量。方块没有流体或流体静止时返回零向量。
+
+## block_poi
+
+此方块状态对应的兴趣点。调用条件与 `block_info` 相同，不读取区块。有效状态没有兴趣点时返回 `not_found`，状态无效时返回 `bad_argument`，加载期间或缺少注册表时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `type`（带命名空间的字符串）、`max_tickets`（Int，该类型的容量）和 `valid_range`（Int，生物到达该点所需接近的距离，单位为方块）。以后的版本可能会增加键，以及你不认识的类型。
+
+## chunk_structure_starts
+
+按保存顺序复制完全加载的区块自身索引中的结构起点。跳过没有部件包围盒的起点，不沿引用查找，也不加载区块。区块不再完全加载时返回 `not_found`，超过 65536 字节时返回 `budget_exceeded`，不返回部分结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 通过 `chunk_at` 或当前 `chunk_load` 事件取得的本区域区块。 |
+
+结果： `bytes`. 区块的 X 和 Z 坐标以小端序的 `i32` 存储，随后是结构起点记录，直至数据末尾。每个起点和每个部件都以 `u32` 类型的有效载荷长度开头，长度不含长度字段本身。每个起点依次包含 UTF-8 编码的 ID 长度（`u32`）、引用计数（`i32`）、部件数量（`u32`）、ID 和按保存顺序排列的部件。每个部件依次包含 UTF-8 编码的类型名称长度（`u32`）、包含边界的 `BlockBox` 和类型名称。类型未知时名称为空。跳过每条记录末尾的剩余字节。
+
+## block_conditions
+
+读取已完整加载的区块，不会加载或生成地形。超出建筑高度范围时返回 `bad_argument`，缺少方块、生物群系或气候数据时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`。如果服务器调用能看到待生效的方块写入，则返回 `conflict`。权限判定和 `mob_ai` 调用会收到 `wrong_phase`，无法访问世界的调用会收到 `unsupported`。世界句柄无效时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 要读取的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在该世界中的位置。 |
+
+结果： [`layout:BlockConditions`](types.md#blockconditions). 此方块的状态与环境。
+
+## block_traits
+
+`block_info` 没有给出的方块状态信息：声音、各面还能支撑什么，以及方块对活塞的要求。不读取任何世界。声音由服务器启动时加载的数据包决定。数字不是方块状态时返回 `bad_argument`；在 `block_info` 不可用的阶段或数据包读取之前返回 `wrong_phase`。各面的支撑判定只考虑形状。`unstable_bottom_center` 等放置规则仍然适用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： `bytes`. 无名称的 NBT 复合标签。`push` 是方块对活塞的要求：`push_pull`、`push`、`popped`、`immoveable` 或 `ignore_entity`。`BlockInfo.push` 是活塞随后的实际作用。如果方块能遮挡相邻方块的面，`occludes`（Byte）为 1。`center` 和 `rigid`（Int）分别标出能支撑灯笼和铁轨的面，每面一位，编号与 `BlockInfo.sturdy` 相同。`sounds` 是它的声音组，写法与数据包中相同。`sound_set` 是该组的键，游戏的静音组没有此项。以后的版本可能会增加键和未知的反应。
+
+## block_shape_at
+
+方块状态的形状在某位置的各个框，不针对特定实体。花和竹子会偏离中心，潜影盒的开启程度与该处的潜影盒相同，移动中的活塞位于其方块实体所示的位置。无论该处是什么方块，都可以试用任何状态。从不加载区块。状态、种类或高度不存在时返回 `bad_argument`，区块未完全加载或正在卸载时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`，在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+| `state` | `u32` | 运行时方块状态 ID，例如 `block_get` 返回的 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
+
+结果： `bytes`. 与 `block_shape` 格式相同的框，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。
+
+## block_ray
+
+线段与某一位置的方块相交的情况，不管它还经过哪里。中间的方块不会阻挡它。如果同时命中方块及其流体，则两者都返回，较近的在前，距离相同时方块在前。从不加载区块。点或高度在世界之外时返回 `bad_argument`，本次服务器调用在该处的方块更改尚未生效时返回 `conflict`，其他错误与 `block_shape_at` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 要检查的那个方块。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 线段的起点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 线段的终点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 使用方块的哪种形状。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | 计入哪些流体。 |
+
+结果： [`layouts:LiveRayHit`](types.md#liverayhit). 每次相交对应一个 `LiveRayHit`。没有命中或线段没有长度时返回空列表。
+
+## block_signals
+
+某位置的红石信号。红石粉的指向取决于周围的方块，因此 3 格内的所有区块都必须完全加载且不在卸载中，在区域调用中还必须属于该区域，否则返回 `not_found` 或 `out_of_region`，绝不猜测。同一次调用中尚未生效的更改还不算在内。如果插件的 `block_rules` 决定此方块或 2 格以内某个方块的能量，则返回 `conflict`；服务器不了解某个方块的信号时返回 `unsupported`；高度在世界之外时返回 `bad_argument`；在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+
+结果： [`layout:BlockSignals`](types.md#blocksignals). 六个面上的信号。
+
+## block_check
+
+方块状态能否留在某位置，以及是否会使那里的实体窒息。不放置任何方块。1 格内的所有区块都必须完全加载，在区域调用中还必须属于该区域。同一次调用中尚未生效的更改还不算在内。服务器不了解某个方块的规则时返回 `unsupported`，其他错误与 `block_shape_at` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+| `state` | `u32` | 要试用的方块状态的运行时 ID。 |
+
+结果： `u32`. `BlockCheck` 的位。

@@ -172,6 +172,8 @@ struct Made {
     target: String
     folder: String
     secret: String
+    // Whether it keeps its entities in the world, so one whose chunk goes is there again with it.
+    entities: bool = false
 }
 
 fn settings(m: Made) -> LoginSettings {
@@ -198,6 +200,9 @@ fn new_server(link: own Link, m: Made, discovery: String, replay: bool) -> Netwo
     network.set_restart_secret_path(m.secret.copy())
     if not replay {
         network.open_saving(PlayerFiles { folder: players.copy() }, m.folder.copy())
+    }
+    if m.entities {
+        network.open_entities(if replay { [] } else { ["{m.folder}/entities", "{m.folder}/nether", "{m.folder}/end"] })
     }
     return network
 }
@@ -455,8 +460,13 @@ impl Side {
         self.clients[at].state = State.Configuration
         self.send(mut web, at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(mut web, at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
-        self.tick(mut web, 50)
-        self.clients[at].drain()
+        // Till the server's done with it, which is once what's about their place is loaded.
+        let start = unsafe { Instant.now() }
+        while not self.clients[at].seen.contains(" finish_configuration") {
+            assert(not self.clients[at].io.closed and unsafe { Instant.now() }.secs_since(start) < 60.0, "the configuration of {self.clients[at].name} never ended:{self.clients[at].seen}")
+            self.tick(mut web, 50)
+            self.clients[at].drain()
+        }
         self.clients[at].state = State.Play
         self.send(mut web, at, packet(ServerboundFinishConfiguration {}, State.Configuration))
         self.tick(mut web, 50)
@@ -778,14 +788,15 @@ fn fallback(web: mut Web) {
 }
 
 // Cookies the server turns down, each logged with why, the player joining as anyone does; and a
-// good one for a player with no saved data, put where it says, on the boat it names.
+// good one for a player with no saved data, put where it says, on the boat it names, which isn't
+// loaded till they're there.
 fn turned_down(web: mut Web) {
     let root = String("build/test/restart_transfer/turned_down")
     fresh(root)
     let world = "{root}/world"
     let secret = "{root}/calcite-restart.secret"
     let discovery = web.url("/discovery")
-    var b = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy() }, discovery.copy())
+    var b = Side.new(Made { accepts_transfers: true, target: String(), folder: world.copy(), secret: secret.copy(), entities: true }, discovery.copy())
     // No secret yet: a transferred login isn't asked for a cookie, as vanilla's isn't.
     let first = b.come_back(mut web, "Steve", none, false)
     b.clients[first].drain()
@@ -836,16 +847,28 @@ fn turned_down(web: mut Web) {
     b.leave(mut web, none_at)
 
     // A good token for a player with no saved data, riding a boat the new server has: they're
-    // put where it says, and on the boat.
+    // put where it says, and on the boat once it's read from the disk. Nobody's on, so its chunk
+    // goes first. How soon hangs on the machine (CAL-3816).
     b.server.rcon(String("summon minecraft:oak_boat 7.5 -60 7.5 \{UUID:[I;9,8,7,6],NoGravity:1b\}"))
     check(b.server.rcon_reply(), "commands.summon.success")
+    var ticks = 0
+    while b.server.entity_turns(0).any(|row| row.0.kind == "minecraft:oak_boat") {
+        assert(ticks < 1200, "the boat's chunk was never unloaded")
+        b.tick(mut web, 50)
+        ticks += 1
+    }
     var riding = place.copy()
     riding.vehicle = some(Uuid.new(0x0000000900000008, 0x0000000700000006))
     let good = seal(s, token_for(id_of("Notch"), now, nonce(mut seed), some(riding)))
     let notch = b.come_back(mut web, "Notch", some(good), true)
-    b.tick(mut web, 50)
-    b.clients[notch].drain()
-    let log2 = b.logs()
+    var log2 = b.logs()
+    let back = unsafe { Instant.now() }
+    while b.clients[notch].riding.is_empty() {
+        b.tick(mut web, 50)
+        b.clients[notch].drain()
+        log2.push_str(b.logs())
+        assert(not log2.contains("Couldn't put Notch") and unsafe { Instant.now() }.secs_since(back) < 60.0, "Notch wasn't put back on the boat: {log2}")
+    }
     assert(log2.contains("came back from the restart with no saved place, so they're put where their restart token says|"), "Notch wasn't put where the token says: {log2}")
     check(logged_place(log2, "Notch"), "7.5 -60.0 7.5")
     assert(log2.contains("Notch is back after the restart|"), "Notch wasn't let in quietly: {log2}")

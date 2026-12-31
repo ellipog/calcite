@@ -1,0 +1,135 @@
+/// A recording keeps the chunks that couldn't be made and when they were asked for again, so it
+/// replays the same (CAL-3445): one that's made later, one given up on before it is, and one asked
+/// for by a block read that waits.
+module test.terrain_unavailable_replay
+
+import server.link.{Link}
+import server.network.{Network}
+import std.net.{Net}
+import std.thread
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_on, stopped}
+import test.support.input_log.{count_of, without}
+import world.chunk.{BlockStates, Chunk}
+import worldgen.density.{DensitySource}
+import worldgen.generator.{TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+
+const WORLDS: str = "build/worlds"
+const UNAVAILABLE: u8 = 83
+const TERRAIN_RETRIED: u8 = 84
+
+// A provider with no memory for some chunks, each refused as often as the list in `left` says, which
+// the generator's threads take in turn.
+struct Refuses {
+    left: Shared<Receiver<List<(i32, i32, i32)>>>
+}
+
+impl TerrainProvider for Refuses {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = states
+        _ = chunk
+        _ = density
+        _ = registries
+        var turns = self.left.value.share()
+        var back = turns.sender()
+        var held = turns.wait()!
+        var refused = false
+        for i in 0..held.len() {
+            let (at_x, at_z, times) = held[i]
+            if at_x == x and at_z == z and times > 0 {
+                held[i] = (at_x, at_z, times - 1)
+                refused = true
+            }
+        }
+        back.send(held)
+        return if refused { TerrainResult.Unavailable } else { TerrainResult.Vanilla }
+    }
+}
+
+fn full_by(rig: mut Rig, x: i32, z: i32, ticks: i32) -> bool {
+    for _ in 0..ticks {
+        if rig.server.chunk_full_for_test(0, x, z) { return true }
+        rig.tick()
+        unsafe { thread.sleep(5000000) }
+    }
+    return false
+}
+
+fn recorded(v: Vanilla) -> List<u8> {
+    var hooked = v.copy()
+    var flat = hooked.world.dims[0].place_gen.copy()!
+    let never = 1000000
+    let left = Shared(Receiver<List<(i32, i32, i32)>>())
+    var first = left.value.sender()
+    first.send([(0, 0, 2), (40, 0, 3), (80, 0, never), (120, 0, 1)])
+    flat.terrain_hook = some(TerrainHook.new(Refuses { left: left.copy() }))
+    hooked.world.dims[0].gen = some(flat)
+    let net = Net.new()!
+    let server = open_server_on(hooked, Link.record(net), "{WORLDS}/terrain-unavailable", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+
+    // Refused three times, then made.
+    rig.console("forceload add 640 0")
+    assert(full_by(mut rig, 40, 0, 1000), "never came: spawn {rig.server.chunk_full_for_test(0, 0, 0)} {rig.server.take_logs().map(|e| e.message.copy())}")
+    assert(answer(mut rig, "execute if block 640 -61 0 minecraft:grass_block").contains("Test passed"))
+
+    // Never made, and let go of while it's asked for and while it isn't.
+    for wait in [2, 60, 90] {
+        rig.console("forceload add 1280 0")
+        for _ in 0..wait {
+            rig.tick()
+            unsafe { thread.sleep(5000000) }
+        }
+        assert(not rig.server.chunk_full_for_test(0, 80, 0), "a refused chunk was made")
+        rig.console("forceload remove 1280 0")
+        rig.tick_n(3)
+    }
+
+    // A portal's exit reads its chunk and waits for it, in the tick.
+    rig.console("execute in minecraft:the_end run forceload add 1280 0")
+    rig.tick_n(2)
+    rig.console("setworldspawn 1920 -60 0")
+    rig.console("execute in minecraft:the_end run setblock 1280 49 0 minecraft:end_portal")
+    rig.console(#"execute in minecraft:the_end run summon item 1280.5 49.5 0.5 {NoGravity:1b,PickupDelay:1000,Item:{id:"minecraft:diamond",count:7}}"#)
+    rig.tick_n(6)
+    rig.console("forceload add 1920 0")
+    assert(full_by(mut rig, 120, 0, 1000), "the portal's exit never came")
+
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    let (refused, again) = (count_of(log, UNAVAILABLE), count_of(log, TERRAIN_RETRIED))
+    assert(refused >= 7 and again >= 5, "{refused} refused, asked for again {again} times")
+    var turns = left.value.share()
+    let over = turns.wait()!
+    assert(over[0].2 == 0 and over[1].2 == 0 and over[2].2 < never and over[3].2 == 0, "not refused as often as it was to be: {over}")
+    return log
+}
+
+fn replayed(v: Vanilla, log: own List<u8>) -> (bool, String) {
+    var server: Network = open_server_on(v, Link.replay(log)!, "{WORLDS}/terrain-unavailable-replay", true, false)
+    let report = server.replay_all()
+    return (report.same() and report.compared > 0, report.to_string())
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    let log = recorded(v)
+    // The replay's own generator has all the memory it wants.
+    v.world.dims[0].gen = v.world.dims[0].place_gen.copy()
+    let (same, report) = replayed(v, log.copy())
+    assert(same, "the recording doesn't replay the same: {report}")
+    // Without either kind of record it goes another way, as one did before they were kept.
+    for tag in [UNAVAILABLE, TERRAIN_RETRIED] {
+        let (as_before, _) = replayed(v, without(log, tag))
+        assert(not as_before, "it replays the same without its records {tag}")
+    }
+    println("ok")
+}

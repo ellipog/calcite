@@ -22,6 +22,11 @@ import java.number.{parse_long}
 import json.tree.{Json}
 import server.log.{Level, Log}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
+import server.agent_files.{is_file_call, run_file_call}
+import server.agent_mcp.{AgentAnswer, AgentCall, MCP_MAX, MCP_PATH, McpRequest, mcp_answer, read_mcp, speaks}
+import server.agent_plugins.{PluginDesk, PluginStep, is_plugin_call}
+import server.agent_secrets.{Secrets}
+import server.agents.{Agent, agent_with, log_agent}
 import server.log.{Entry}
 import server.rpc.{Message, Run, notification, read_text, status_json}
 import std.bytes.{base64}
@@ -29,10 +34,11 @@ import std.crypto.pkcs12.{read_pkcs12}
 import std.env.{variable}
 import std.fs.{is_file, read}
 import std.hash.{sha1}
+import std.json.{Json as Doc, parse as parse_doc}
 import std.net.{Address, Certificate, CertificateError, Conn, Event, Ip, Net, Waker}
 import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 
 extern "C" fn cx_tls_wipe(p: *const u8, n: usize)
 
@@ -42,6 +48,25 @@ pub struct Job {
     pub conn: u32
     pub client: i32
     pub runs: List<Run>
+    /// A tool an agent asked for, in place of requests (CAL-3518).
+    pub agent: AgentCall? = none
+}
+
+/// What the thread serves agents with, over MCP at `/mcp` (CAL-3518).
+pub struct AgentSide {
+    /// Who may connect, until `ToManagement.Agents` says otherwise.
+    pub agents: List<Agent>
+    pub secrets: Secrets
+    /// The folder of the agents' logs.
+    pub logs: String
+    /// The server's folder, with its settings and its log.
+    pub dir: String
+    /// The `calx` agents' plugins are built with (CAL-3708).
+    pub calx: String = "calx"
+    /// Whether vanilla's management server is on too. Without it, everything but `/mcp` is a 404.
+    pub web: bool
+    /// How long an agent's connection may go without asking or taking anything.
+    pub idle: u64 = AGENT_IDLE_NS
 }
 
 /// What the server's thread tells the management thread.
@@ -54,8 +79,14 @@ pub enum ToManagement {
     Status(Json)
     /// The server's made, so methods may run, `notificationManager.setServer`.
     Ready
+    /// The server's loop runs, so agents' calls will be answered (CAL-3676).
+    Running
     /// The heartbeat's period in seconds, none at 0, as `scheduleHeartbeat` sets it.
     Heartbeat(i32)
+    /// The agents there are now, after `/agents` changed them.
+    Agents(List<Agent>)
+    /// What the agents' call of this number, `AgentCall.number`, answered.
+    Answered(u64, AgentAnswer)
     /// The server's stopping: every client's connection is closed, `ManagementServer.stop`.
     Stop
 }
@@ -86,6 +117,25 @@ const STOP_DRAIN_NS: u64 = 1000000000
 /// The most management clients that may be connected at once.
 const MAX_CLIENTS: usize = 32
 
+/// How long an agent's connection may wait for its next request, or the rest of one.
+const AGENT_IDLE_NS: u64 = 60000000000
+
+// The most bytes of answers an agent may leave unread and still ask for more.
+const AGENT_UNREAD_MAX: usize = 1048576
+
+// The most calls that wait for the server's thread at once. One stays when its client hangs up, so
+// without a limit they'd pile up while the server starts, saves or has a long tick.
+const AGENT_CALLS: usize = 64
+
+// The most connections agents have at once, so management clients always have some left.
+const AGENT_CLIENTS: usize = 24
+
+// What of a tool's arguments goes in an agent's log.
+const LOGGED_MAX: usize = 4096
+// How much of an answer an agent has to take in `AGENT_IDLE_NS` to have as long again: about 1 KB a
+// second, so one that takes a byte now and then doesn't keep its connection.
+const AGENT_TAKEN: u64 = 65536
+
 /// The thread, `Task`: its `Net`, listening; who may connect, by the secret, and from which
 /// origins where the secret's given as a subprotocol; and its queues.
 pub struct Management {
@@ -103,12 +153,16 @@ pub struct Management {
     pub port: u16
     /// Whether the listener terminates TLS (`wss://`), for Hixie-75's `websocket-location`.
     pub tls: bool = false
+    /// The agents' side of it, none with `agent-tools` off.
+    pub agents: AgentSide? = none
 }
 
 impl Task for Management {
     fn run(own self) {
         thread_name("Management")
+        let desk = if let side = self.agents { PluginDesk.new(side.dir, side.calx) } else { PluginDesk.new(".", "calx") }
         var s = Serving {
+            desk: desk,
             net: self.net,
             secret: self.secret,
             origins: self.origins,
@@ -119,11 +173,16 @@ impl Task for Management {
             threads: self.threads.max(1),
             port: self.port,
             tls: self.tls,
+            agents: self.agents,
+            calls: 0,
+            open: [],
             // The listener took the event loop group's first thread.
             nexts: 1,
             clients: [],
             numbered: 0,
             ready: false,
+            running: false,
+            files: Deque<AgentCall>(),
             status: status_value(),
             period: 0,
             due: 0,
@@ -134,6 +193,11 @@ impl Task for Management {
         s.schedule(self.heartbeat)
         s.serve()
     }
+}
+
+// Whether a tool that works on files needs the server's thread after them.
+fn needs_server(tool: String) -> bool {
+    return tool == "load_plugin" or tool == "remove_plugin"
 }
 
 // The status a heartbeat sends before the server's state is told: not started.
@@ -147,6 +211,27 @@ enum Mode {
     Frames
     // Hixie-75's frames, where a request had no version.
     Hixie
+    // An agent's requests, once one with a key has come.
+    Agent
+}
+
+// Where a chunked request body stands.
+enum ChunkPhase {
+    Size
+    Data
+    End
+    Trailers
+}
+
+// A chunked request whose head has been read, while its body is decoded and dropped.
+struct Chunked {
+    head: Head
+    phase: ChunkPhase
+    left: usize
+    total: usize
+    trailers: usize
+    // Whether 413 or 417 already answered it, so the body is only drained.
+    refused: bool
 }
 
 // A connection.
@@ -164,6 +249,8 @@ struct Client {
     skip: usize
     // Whether 100 Continue was sent for the request whose body is being read.
     continued: bool = false
+    // A chunked request whose body is being taken, after its head was read.
+    chunks: Chunked? = none
     // Whether what comes is dropped: after a request that couldn't be read, as Netty's decoder
     // drops what follows, or once the connection's closing.
     dropping: bool
@@ -178,6 +265,25 @@ struct Client {
     connected_at: u64 = 0
     // Where a fragmented text message's UTF-8 stands after its frames so far.
     utf8: Utf8State = Utf8State {}
+    // Whether the log says it's open: not for an agent's, whose requests may each have one.
+    said: bool = false
+    // The number of the call an agent waits for on this connection, one of `Serving.open`.
+    asking: u64? = none
+    // Whether an agent's connection closes with its next answer, as its request asked or HTTP/1.0 does.
+    last: bool = false
+    // When an agent's connection last sent something or was answered, on `Serving.start`'s clock.
+    used_at: u64 = 0
+    // How much an agent's end had taken when `used_at` was set.
+    taken: u64 = 0
+}
+
+// A tool on the server's thread: the request's ID, whose it is, the call's number in the agent's log,
+// and when it was asked for. It outlives a connection that closes before the answer.
+struct Asking {
+    id: Doc
+    agent: String
+    call: u64
+    from: u64
 }
 
 // The bytes still expected of a UTF-8 sequence cut short at a frame's end, and the range of the
@@ -202,6 +308,9 @@ struct Serving {
     clients: List<Client>
     numbered: i32
     ready: bool
+    // Whether its loop runs, and the agents' calls that wait for a file.
+    running: bool
+    files: Deque<AgentCall>
     status: Json
     period: i32
     due: u64
@@ -210,6 +319,13 @@ struct Serving {
     stop_deadline: u64
     port: u16
     tls: bool
+    agents: AgentSide?
+    // The plugins agents write, and the build under way.
+    desk: PluginDesk
+    // How many tools agents have asked for, which numbers them in the logs.
+    calls: u64
+    // The calls that aren't answered yet.
+    open: List<Asking>
 }
 
 impl Serving {
@@ -239,8 +355,7 @@ impl Serving {
                     wait = if self.due > poll_now { i64.wrap((self.due - poll_now + 999999) / 1000000) } else { 0 }
                 }
                 for client in self.clients {
-                    if client.mode == Mode.Http and not client.dropping {
-                        let deadline = client.connected_at + HANDSHAKE_TIMEOUT_NS
+                    if let deadline = self.deadline_of(client) {
                         let left = if deadline > poll_now { i64.wrap((deadline - poll_now + 999999) / 1000000) } else { 0 }
                         if wait < 0 or left < wait {
                             wait = left
@@ -248,7 +363,13 @@ impl Serving {
                     }
                 }
             }
+            if not self.files.is_empty() { wait = 0 }
             self.net.poll(wait, mut events)
+            // What the server said comes first: a key it has said it added opens the very next request, and
+            // one it has said it removed doesn't (CAL-3759).
+            while let m = self.told.next() {
+                self.told_of(m)
+            }
             for e in events {
                 match e {
                     Event.Accepted(c) => self.accepted(c),
@@ -257,14 +378,14 @@ impl Serving {
                     _ => {},
                 }
             }
-            while let m = self.told.next() {
-                self.told_of(m)
-            }
+            self.answer_file()
             let after_now = self.now()
             if not self.stopping {
                 for i in 0..self.clients.len() {
-                    if self.clients[i].mode == Mode.Http and not self.clients[i].dropping and after_now >= self.clients[i].connected_at + HANDSHAKE_TIMEOUT_NS {
-                        self.close(i)
+                    if let deadline = self.deadline_of(self.clients[i]) {
+                        if after_now >= deadline and not self.still_taking(i) {
+                            if self.clients[i].mode == Mode.Agent { self.let_go(i) } else { self.close(i) }
+                        }
                     }
                 }
                 if self.period > 0 and after_now >= self.due {
@@ -288,7 +409,7 @@ impl Serving {
                         let number = self.clients[i].number
                         let peer = self.clients[i].peer.copy()
                         self.net.close(conn, 0)
-                        self.info(thread, "RPC Connection #{number}: Management connection closed for {peer}")
+                        if self.clients[i].said { self.info(thread, "RPC Connection #{number}: Management connection closed for {peer}") }
                     }
                     self.clients.clear()
                     return
@@ -320,15 +441,25 @@ impl Serving {
         let thread = "Management server IO #{self.nexts % self.threads}"
         self.nexts += 1
         let peer = java_address(self.net.peer(c))
-        let number = self.numbered
-        self.info(thread.copy(), "RPC Connection #{number}: Management connection opened for {peer}")
         self.clients.push(Client { conn: c, number: self.numbered, thread: thread, peer: peer, buf: [], mode: Mode.Http, fresh: 0, skip: 0, dropping: false, pieces: none, binary: false, pending: none, held: [], connected_at: self.now() })
+        // An agent's isn't told apart until its first request is in.
+        let last = self.clients.len() - 1
+        if self.agents == none { self.say_open(last) }
+    }
+
+    // Logs that the connection's open, `Connection.channelActive`, unless it's been said.
+    fn say_open(mut self, i: usize) {
+        if self.clients[i].said { return }
+        self.clients[i].said = true
+        let thread = self.clients[i].thread.copy()
+        let line = "RPC Connection #{self.clients[i].number}: Management connection opened for {self.clients[i].peer}"
+        self.info(thread, line)
     }
 
     fn closed(mut self, c: Conn) {
         let i = self.find(c) else return
         let client = self.clients.remove(i)
-        self.info(client.thread.copy(), "RPC Connection #{client.number}: Management connection closed for {client.peer}")
+        if client.said { self.info(client.thread.copy(), "RPC Connection #{client.number}: Management connection closed for {client.peer}") }
     }
 
     fn received(mut self, c: Conn) {
@@ -339,9 +470,12 @@ impl Serving {
         }
         let before = self.clients[i].buf.len()
         _ = self.net.read(c, mut self.clients[i].buf)
-        if self.clients[i].pending != none {
+        if self.clients[i].mode == Mode.Agent and not self.clients[i].dropping { self.clients[i].used_at = self.now() }
+        if self.clients[i].pending != none or self.clients[i].asking != none {
             if self.clients[i].buf.len() > MAX_BUFFER {
-                if self.clients[i].mode == Mode.Frames {
+                if self.clients[i].mode == Mode.Agent {
+                    self.close(i)
+                } else if self.clients[i].mode == Mode.Frames {
                     self.violation(i, 1009, "Buffered data exceeds {MAX_BUFFER} bytes while a request is pending.")
                 } else {
                     self.bye(i)
@@ -367,7 +501,10 @@ impl Serving {
             ToManagement.Note(text) => self.note(text.copy()),
             ToManagement.Status(text) => self.status = text.copy(),
             ToManagement.Ready => self.ready = true,
+            ToManagement.Running => self.running = true,
             ToManagement.Heartbeat(period) => self.schedule(period),
+            ToManagement.Agents(list) => if let side = mut self.agents { side.agents = list.copy() },
+            ToManagement.Answered(call, answer) => self.answered(call, answer),
             ToManagement.Stop => {
                 // `ManagementServer.stop`: the event loops shut down, which closes each channel
                 // with no close frame.
@@ -378,6 +515,10 @@ impl Serving {
                 // The listener too, so its port is free at once, for a hot restart's new process
                 // while this one waits to see it run (CAL-909, CAL-925).
                 _ = self.net.stop_listening(self.port)
+                let left = self.open.copy()
+                self.open = []
+                self.files.clear()
+                for asking in left { self.log_done(asking, some(String("The server stopped before this was answered"))) }
                 for i in 0..self.clients.len() {
                     if not self.clients[i].dropping {
                         if self.clients[i].mode != Mode.Http {
@@ -398,7 +539,7 @@ impl Serving {
     // being answered, as Netty runs a write from another thread after what it's reading.
     fn note(mut self, text: String) {
         for i in 0..self.clients.len() {
-            if self.clients[i].mode == Mode.Http or self.clients[i].dropping {
+            if self.clients[i].mode == Mode.Http or self.clients[i].mode == Mode.Agent or self.clients[i].dropping {
                 continue
             }
             if self.clients[i].pending != none {
@@ -443,11 +584,12 @@ impl Serving {
                 self.clients[i].fresh = 0
                 return
             }
-            if self.clients[i].pending != none {
+            if self.clients[i].pending != none or self.clients[i].asking != none {
                 return
             }
             let took = match self.clients[i].mode {
                 Mode.Http => self.request(i),
+                Mode.Agent => self.request(i),
                 Mode.Frames => self.read_frame(i),
                 Mode.Hixie => self.read_hixie(i),
             }
@@ -481,6 +623,23 @@ impl Serving {
         self.net.close(self.clients[i].conn)
     }
 
+    // Closes an agent's connection at once, with what it hasn't read of its answers.
+    fn cut(mut self, i: usize) {
+        self.clients[i].dropping = true
+        self.net.abort(self.clients[i].conn)
+    }
+
+    // Closes an agent's connection once its time is up. With all of its answers handed to the system, the
+    // close is graceful, as Windows throws away what the agent hasn't read yet when it's cut.
+    fn let_go(mut self, i: usize) {
+        if self.net.queued(self.clients[i].conn) > 0 {
+            self.cut(i)
+            return
+        }
+        self.clients[i].used_at = self.now()
+        if not self.clients[i].dropping { self.close(i) }
+    }
+
     // Closes an upgraded connection as `WebSocketProtocolHandler.close` does, with `1000 Bye`.
     fn bye(mut self, i: usize) {
         if self.clients[i].mode == Mode.Hixie {
@@ -505,6 +664,9 @@ impl Serving {
             self.clients[i].skip -= dropped
             return true
         }
+        if self.clients[i].chunks != none {
+            return self.chunked_body(i)
+        }
         // CRLFs before a request are skipped by read_head; drop them as they come so a client
         // can't grow the buffer without bound with them.
         var lead: usize = 0
@@ -517,6 +679,14 @@ impl Serving {
         }
         let bytes = self.clients[i].buf[..n].copy()
         let head = read_head(bytes) else return false
+        if self.agents != none {
+            if not head.invalid and head.path() == MCP_PATH { return self.agent_request(i, head) }
+            if self.clients[i].mode == Mode.Agent or not self.serves_web() {
+                return self.agent_refuse(i, "404 Not Found")
+            }
+            self.say_open(i)
+        }
+        let chunked = head.has_token("transfer-encoding", "chunked")
         // In 26.4, `AuthenticationHandler` runs before `HttpObjectAggregator`, so unauthenticated
         // requests are rejected immediately without waiting for or aggregating the body.
         var used = head.used
@@ -536,7 +706,11 @@ impl Serving {
                 if head.http_11() {
                     if expect.to_lower_root() != "100-continue" {
                         self.consume(i, used)
-                        self.clients[i].skip = head.content_length ?? 0
+                        if chunked {
+                            self.clients[i].chunks = some(Chunked { head: head, phase: ChunkPhase.Size, left: 0, total: 0, trailers: 0, refused: true })
+                        } else {
+                            self.clients[i].skip = head.content_length ?? 0
+                        }
                         self.net.write(self.clients[i].conn, String("HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\n\r\n").to_bytes())
                         return true
                     }
@@ -564,12 +738,360 @@ impl Serving {
         if head.invalid {
             self.clients[i].dropping = true
         }
+        if not head.invalid and chunked {
+            self.clients[i].chunks = some(Chunked { head: head, phase: ChunkPhase.Size, left: 0, total: 0, trailers: 0, refused: false })
+            return true
+        }
         self.handle(i, head)
         // Netty's decoder drops what follows a request it couldn't read, but for what it answers.
         if head.invalid and self.clients[i].mode == Mode.Http {
             self.clients[i].buf = []
         }
         return true
+    }
+
+    // --- Agents (CAL-3518) ---
+
+    // Whether vanilla's management server is served on this port.
+    fn serves_web(self) -> bool {
+        return if let side = self.agents { side.web } else { true }
+    }
+
+    // Answers an agent's request with `status`, a code and its phrase, and `body`.
+    fn agent_reply(mut self, i: usize, status: str, body: Doc?, more: String = "") {
+        let text = if let b = body { "{b}" } else { String() }
+        let kind = if body == none { "" } else { "content-type: application/json\r\n" }
+        let ends = if self.clients[i].last { "connection: close\r\n" } else { "" }
+        self.clients[i].taken = self.net.delivered(self.clients[i].conn) ?? 0
+        self.net.write(self.clients[i].conn, "HTTP/1.1 {status}\r\n{kind}{ends}cache-control: no-store\r\n{more}content-length: {text.len()}\r\n\r\n{text}".to_bytes())
+        self.clients[i].used_at = self.now()
+        if self.clients[i].last { self.close(i) }
+    }
+
+    // As `agent_reply`, for a request that's refused before its body is read: the connection closes.
+    fn agent_refuse(mut self, i: usize, status: str, more: str = "") -> bool {
+        self.clients[i].last = true
+        self.agent_reply(i, status, none, more)
+        return true
+    }
+
+    // A request to `/mcp` whose head is `head`: whether it took it, which it can't until its body is in.
+    // The key and the origin are checked first, so nobody else's body is ever kept.
+    fn agent_request(mut self, i: usize, head: Head) -> bool {
+        let side = self.agents.copy() else return false
+        let given = head.get("authorization") ?? String()
+        let key = if given.to_lower_root().starts_with("bearer ") { java_trim(given["bearer ".len()..]) } else { String() }
+        let agent = agent_with(side.agents, key) else return self.agent_refuse(i, "401 Unauthorized", "www-authenticate: Bearer\r\n")
+        // A web page in a browser sends its origin, so none can reach the port unless it's allowed.
+        if let origin = head.get("origin") {
+            if origin.is_empty() or not self.origins.contains(origin) { return self.agent_refuse(i, "403 Forbidden") }
+        }
+        // One that asks on without reading its answers would fill the server's memory with them.
+        if self.net.queued(self.clients[i].conn) > AGENT_UNREAD_MAX {
+            // What was just answered hasn't been offered to the system yet.
+            self.net.flush()
+            if self.net.queued(self.clients[i].conn) > AGENT_UNREAD_MAX {
+                self.cut(i)
+                return true
+            }
+        }
+        // There's no stream to open with GET and no session to end with DELETE.
+        if head.method != "POST" { return self.agent_refuse(i, "405 Method Not Allowed", "allow: POST\r\n") }
+        let length = head.content_length else return self.agent_refuse(i, "411 Length Required")
+        if length > MCP_MAX { return self.agent_refuse(i, "413 Content Too Large") }
+        if let version = head.get("mcp-protocol-version") {
+            if not speaks(version) { return self.agent_refuse(i, "400 Bad Request") }
+        }
+        if self.clients[i].mode == Mode.Http {
+            var agents: usize = 0
+            for c in self.clients {
+                if c.mode == Mode.Agent { agents += 1 }
+            }
+            if agents >= AGENT_CLIENTS { return self.agent_refuse(i, "503 Service Unavailable") }
+            self.clients[i].mode = Mode.Agent
+            self.clients[i].used_at = self.now()
+        }
+        if self.readable(i) < head.used + length {
+            if head.http_11() and (head.get("expect") ?? String()).to_lower_root() == "100-continue" and not self.clients[i].continued {
+                self.clients[i].continued = true
+                self.net.write(self.clients[i].conn, String("HTTP/1.1 100 Continue\r\n\r\n").to_bytes())
+            }
+            return false
+        }
+        self.clients[i].continued = false
+        self.clients[i].last = not head.http_11() or head.has_token("connection", "close")
+        let body = self.clients[i].buf[head.used..head.used + length].copy()
+        self.consume(i, head.used + length)
+        match read_mcp(body, agent) {
+            McpRequest.Reply(status, answer) => self.agent_reply(i, if status == 200 { "200 OK" } else if status == 202 { "202 Accepted" } else { "400 Bad Request" }, answer),
+            McpRequest.Refused(id, call, why) => {
+                if let asking = self.log_call(id, call) { self.log_done(asking, some(why.copy())) }
+                self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
+            },
+            McpRequest.Call(id, call) => {
+                if let asking = self.log_call(id, call) {
+                    // Until the server runs nothing answers a call it's needed for, and if its start fails
+                    // nothing ever does.
+                    let files = is_file_call(call) or is_plugin_call(call.tool)
+                    if (not self.running and (not files or needs_server(call.tool))) or self.open.len() >= AGENT_CALLS {
+                        let why = String(if self.open.len() >= AGENT_CALLS { "Too many calls are waiting, so nothing was done. Try again later" } else { "The server is still starting, so nothing was done. Try again soon" })
+                        self.log_done(asking, some(why.copy()))
+                        self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
+                        return true
+                    }
+                    var numbered = call
+                    numbered.number = asking.call
+                    self.clients[i].asking = some(asking.call)
+                    self.open.push(asking)
+                    if files {
+                        self.files.push_last(numbered)
+                        return true
+                    }
+                    self.jobs.send(Job { conn: self.clients[i].conn.id(), client: self.clients[i].number, runs: [], agent: some(numbered) })
+                    self.game.wake()
+                } else {
+                    self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(String("The agent's log couldn't be written, so nothing was done")))))
+                }
+            },
+        }
+        return true
+    }
+
+    // When a connection that's said nothing for too long is closed: one with no handshake after
+    // vanilla's 10 seconds, and an agent's between its requests, or while it doesn't read the last of its
+    // answers. None for one that may stay.
+    fn deadline_of(self, c: Client) -> u64? {
+        let idle = if let side = self.agents { side.idle } else { AGENT_IDLE_NS }
+        if c.mode == Mode.Agent and c.dropping { return some(c.used_at + idle) }
+        if c.dropping or c.asking != none { return none }
+        return match c.mode {
+            Mode.Http => some(c.connected_at + HANDSHAKE_TIMEOUT_NS),
+            Mode.Agent => some(c.used_at + idle),
+            _ => none,
+        }
+    }
+
+    // Whether an agent whose time is up has taken `AGENT_TAKEN` more of its answer since, and so has as
+    // long again.
+    fn still_taking(mut self, i: usize) -> bool {
+        if self.clients[i].mode != Mode.Agent { return false }
+        let taken = self.net.delivered(self.clients[i].conn) else return false
+        if taken < self.clients[i].taken + AGENT_TAKEN { return false }
+        self.clients[i].taken = taken
+        self.clients[i].used_at = self.now()
+        return true
+    }
+
+    // Answers the first call that waits for a file. `serve` has one answered at a time, so everyone
+    // else on this thread is heard in between, vanilla's clients too.
+    fn answer_file(mut self) {
+        let call = self.files.pop_first() else return
+        let side = self.agents.copy() else return
+        var may = false
+        for a in side.agents { may = may or (a.name == call.agent and a.digest == call.digest) }
+        if not may {
+            self.answered(call.number, AgentAnswer.Failed(String("This agent's key was removed")))
+            return
+        }
+        if not is_plugin_call(call.tool) {
+            self.answered(call.number, run_file_call(side.dir, side.secrets, call))
+            return
+        }
+        match self.desk.run(call) {
+            PluginStep.Answer(a) => self.answered(call.number, a),
+            // Its files are in place, and the server's thread does the rest and answers.
+            PluginStep.Server => {
+                self.jobs.send(Job { conn: 0, client: 0, runs: [], agent: some(call) })
+                self.game.wake()
+            },
+        }
+    }
+
+    // The call of this number answered by the server's thread, with every secret in the answer hidden.
+    // Its connection may have closed since, and then it's only logged.
+    fn answered(mut self, call: u64, answer: AgentAnswer) {
+        let side = self.agents.copy() else return
+        var at: usize? = none
+        for k in 0..self.open.len() {
+            if self.open[k].call == call { at = some(k) }
+        }
+        let k = at else return
+        let asking = self.open.remove(k)
+        let shown = without_secrets(side.secrets, answer)
+        self.log_done(asking, failure(shown))
+        for i in 0..self.clients.len() {
+            if self.clients[i].asking == some(call) {
+                self.clients[i].asking = none
+                if not self.clients[i].dropping { self.agent_reply(i, "200 OK", some(mcp_answer(asking.id, shown))) }
+                self.pump(i)
+                return
+            }
+        }
+    }
+
+    // Writes in the agent's log that it asks for a tool, before the tool runs. None where it can't be
+    // written, and then the tool mustn't run.
+    fn log_call(mut self, id: Doc, call: AgentCall) -> Asking? {
+        self.calls += 1
+        let text = "{call.arguments}"
+        let arguments = if text.len() > LOGGED_MAX { Doc.Str("{text.len()} bytes") } else { call.arguments.copy() }
+        let line = parse_doc(#"{"call":#{self.calls},"tool":#{Doc.Str(call.tool.copy())},"arguments":#{arguments}}"#)!
+        if not self.agent_line(call.agent, line) { return none }
+        return some(Asking { id: id.copy(), agent: call.agent.copy(), call: self.calls, from: self.now() })
+    }
+
+    // Writes in the agent's log how the call went, `why` it failed where it did.
+    fn log_done(mut self, asking: Asking, why: String?) {
+        let ms = (self.now() - asking.from) / 1000000
+        let error = if let w = why { #","error":#{Doc.Str(if w.len() > LOGGED_MAX { "{w.len()} bytes" } else { w.copy() })}"# } else { String() }
+        _ = self.agent_line(asking.agent, parse_doc(#"{"call":#{asking.call},"ok":#{why == none},"ms":#{ms}#{error}}"#)!)
+    }
+
+    // Whether the line could be written.
+    fn agent_line(mut self, agent: String, line: Doc) -> bool {
+        let side = self.agents.copy() else return false
+        if let err(e) = log_agent(side.logs, agent, unsafe { Timestamp.now() }, side.secrets.scrub(line)) {
+            self.log.log("Management", Level.Warn, "An agent's log couldn't be written: {e}")
+            return false
+        }
+        return true
+    }
+
+    // One step of a chunked request body, as Netty's decoder and `HttpObjectAggregator` take it:
+    // the bytes are dropped, more than 65536 answer 413 once, and the handler runs after the last
+    // chunk's trailers. Whether it took or finished a step.
+    fn chunked_body(mut self, i: usize) -> bool {
+        let n = self.readable(i)
+        let c = self.clients[i].chunks.take() else return false
+        var state = c
+        match state.phase {
+            ChunkPhase.Size => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                var lf: usize? = none
+                for k in 0..n {
+                    if self.clients[i].buf[k] == 10 {
+                        lf = some(k)
+                        break
+                    }
+                }
+                let end = lf else {
+                    if n > MAX_INITIAL_LINE + 1 {
+                        self.close(i)
+                        return true
+                    }
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if end == 0 or self.clients[i].buf[end - 1] != 13 or end - 1 > MAX_INITIAL_LINE {
+                    self.close(i)
+                    return true
+                }
+                let size = chunk_size_line(self.clients[i].buf[..end - 1].copy()) else {
+                    self.close(i)
+                    return true
+                }
+                self.consume(i, end + 1)
+                if size == 0 {
+                    state.phase = ChunkPhase.Trailers
+                    state.trailers = 0
+                } else {
+                    state.phase = ChunkPhase.Data
+                    state.left = size
+                }
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.Data => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                let take = n.min(state.left)
+                if take > 0 {
+                    if not state.refused and state.total + take > MAX {
+                        state.refused = true
+                        self.net.write(self.clients[i].conn, String("HTTP/1.1 413 Request Entity Too Large\r\ncontent-length: 0\r\n\r\n").to_bytes())
+                    }
+                    state.total += take
+                    state.left -= take
+                    self.consume(i, take)
+                    if state.left == 0 {
+                        state.phase = ChunkPhase.End
+                    }
+                }
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.End => {
+                if n < 2 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if self.clients[i].buf[0] != 13 or self.clients[i].buf[1] != 10 {
+                    self.close(i)
+                    return true
+                }
+                self.consume(i, 2)
+                state.phase = ChunkPhase.Size
+                self.clients[i].chunks = some(state)
+                return true
+            },
+            ChunkPhase.Trailers => {
+                if n == 0 {
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                var lf: usize? = none
+                for k in 0..n {
+                    if self.clients[i].buf[k] == 10 {
+                        lf = some(k)
+                        break
+                    }
+                }
+                let end = lf else {
+                    if n > MAX_HEADER + 1 {
+                        self.close(i)
+                        return true
+                    }
+                    self.clients[i].chunks = some(state)
+                    return false
+                }
+                if end == 0 or self.clients[i].buf[end - 1] != 13 {
+                    self.close(i)
+                    return true
+                }
+                let line_len = end - 1
+                if state.trailers + line_len > MAX_HEADER {
+                    self.close(i)
+                    return true
+                }
+                state.trailers += line_len
+                if line_len > 0 {
+                    let line = decode_lossy(self.clients[i].buf[..line_len].copy(), 0, line_len)
+                    let (name, value) = line.split_once(":") else {
+                        self.close(i)
+                        return true
+                    }
+                    if not valid_header_name(name.copy()) or not valid_header_value(value.trim()) {
+                        self.close(i)
+                        return true
+                    }
+                }
+                self.consume(i, end + 1)
+                if line_len == 0 {
+                    self.clients[i].chunks = none
+                    if not state.refused {
+                        self.handle(i, state.head)
+                    }
+                } else {
+                    self.clients[i].chunks = some(state)
+                }
+                return true
+            },
+        }
     }
 
     // A request, through `AuthenticationHandler` then the handshake.
@@ -651,12 +1173,12 @@ impl Serving {
 
     // --- Frames ---
 
-    // `WebSocket08FrameDecoder`'s protocol violation: a close with the code and reason, then the
-    // connection closed. The close counts as sent, so `WebSocketProtocolHandler` sends no
-    // further close frame.
+    // `WebSocket08FrameDecoder`'s protocol violation: its close with the code and reason, then
+    // the connection closed as `WebSocketProtocolHandler.close` does when
+    // `Connection.exceptionCaught` closes the channel, with `1000 Bye`.
     fn violation(mut self, i: usize, code: u32, reason: String) {
         self.net.write(self.clients[i].conn, close_frame(code, reason))
-        self.close(i)
+        self.bye(i)
     }
 
     // One frame, if a whole one has come, as `WebSocket08FrameDecoder` reads it, then what it
@@ -758,19 +1280,23 @@ impl Serving {
         self.consume(i, at + 4 + size)
         if op == 8 {
             // A close is answered with itself, `WebSocketServerHandshaker.close`, unless its code
-            // isn't one, or its reason isn't UTF-8, which `WebSocket08FrameDecoder` refuses with a
-            // close frame of its own.
+            // isn't one, or its reason isn't UTF-8. `WebSocket08FrameDecoder` counts the closing
+            // handshake as received before it checks the body, so such a fault writes no close
+            // frame of its own, and closing sends only `WebSocketProtocolHandler`'s `1000 Bye`.
             if payload.len() >= 2 {
                 let code = u32(payload[0]) * 256 + u32(payload[1])
                 // Netty 4.2.19 `WebSocketCloseStatus.isValidStatusCode(short)`: accepts
                 // negative signed shorts (`code >= 32768`), 1000..=1003, 1007..=1014, and >= 3000.
                 let valid = (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014) or code >= 3000
                 if not valid {
-                    self.violation(i, 1002, "Invalid close frame getStatus code: {code}")
+                    self.bye(i)
                     return true
                 }
-                if String.from_utf8(payload[2..].copy()) == none {
-                    self.violation(i, 1007, String("bytes are not UTF-8"))
+                // `checkCloseFrameBody` checks the reason with `Utf8Validator.check` and not
+                // `finish`, so a sequence left incomplete at the end is accepted.
+                var reason = Utf8State {}
+                if not utf8_step(mut reason, payload[2..].copy(), false) {
+                    self.bye(i)
                     return true
                 }
             }
@@ -855,7 +1381,7 @@ impl Serving {
                 if (b & 0x80) == 0 {
                     break
                 }
-                if at >= MAX_HIXIE_LENGTH_DIGITS {
+                if at > MAX_HIXIE_LENGTH_DIGITS {
                     self.bye(i)
                     return true
                 }
@@ -923,6 +1449,22 @@ impl Serving {
         self.clients[i].pending = some(m)
         self.jobs.send(Job { conn: self.clients[i].conn.id(), client: self.clients[i].number, runs: runs })
         self.game.wake()
+    }
+}
+
+fn without_secrets(secrets: Secrets, answer: AgentAnswer) -> AgentAnswer {
+    return match answer {
+        AgentAnswer.Data(data) => AgentAnswer.Data(secrets.scrub(data)),
+        AgentAnswer.Picture(picture, data) => AgentAnswer.Picture(picture.copy(), secrets.scrub(data)),
+        AgentAnswer.Failed(why) => AgentAnswer.Failed(secrets.scrub_text(why)),
+    }
+}
+
+// Why a tool gave no data, or none where it did.
+fn failure(answer: AgentAnswer) -> String? {
+    return match answer {
+        AgentAnswer.Data(_) | AgentAnswer.Picture(_, _) => none,
+        AgentAnswer.Failed(why) => some(why.copy()),
     }
 }
 
@@ -1027,6 +1569,11 @@ pub struct Head {
 }
 
 impl Head {
+    // Its URI without a query.
+    fn path(self) -> String {
+        return if let (before, _) = self.uri.split_once("?") { before.copy() } else { self.uri.copy() }
+    }
+
     /// The first value of the header `name`, in lower case, in any case.
     pub fn get(self, name: str) -> String? {
         for (k, v) in self.headers {
@@ -1273,7 +1820,156 @@ pub fn read_head(bytes: List<u8>) -> Head? {
             }
         }
     }
+    // `HttpObjectDecoder.readHeaders` for Transfer-Encoding: only HTTP/1.1, the last coding
+    // chunked and only once, and never beside a Content-Length.
+    var encodings = List<String>()
+    for (k, v) in head.headers {
+        if k.to_lower_root() == "transfer-encoding" {
+            encodings.push(v.copy())
+        }
+    }
+    if not encodings.is_empty() {
+        if head.version.to_lower_root() != "http/1.1" {
+            head.invalid = true
+        }
+        var count = 0usize
+        var last_chunked = false
+        var any = false
+        for value in encodings {
+            for part in value.split(",") {
+                let token = part.trim()
+                if token.is_empty() {
+                    continue
+                }
+                any = true
+                last_chunked = token.to_lower_root() == "chunked"
+                if last_chunked {
+                    count += 1
+                }
+            }
+        }
+        if not any or not last_chunked or count != 1 {
+            head.invalid = true
+        }
+        if head.content_length != none {
+            head.invalid = true
+        }
+    }
     return some(head)
+}
+
+// A chunk-size line's bytes without CRLF, as Netty reads it: hex digits up to a signed int,
+// then optional BWS and RFC 9112 chunk extensions (a token name, optionally `= token` or a
+// quoted-string). None where the line can't be read that way.
+fn chunk_size_line(bytes: List<u8>) -> usize? {
+    var at: usize = 0
+    var size: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        var digit: u64 = 0
+        if b >= 48 and b <= 57 {
+            digit = u64(b - 48)
+        } else if b >= 65 and b <= 70 {
+            digit = u64(b - 65 + 10)
+        } else if b >= 97 and b <= 102 {
+            digit = u64(b - 97 + 10)
+        } else {
+            break
+        }
+        size = size * 16 + digit
+        if size > 2147483647 {
+            return none
+        }
+        at += 1
+    }
+    if at == 0 {
+        return none
+    }
+    var spaced = false
+    while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+        at += 1
+        spaced = true
+    }
+    if at == bytes.len() {
+        return if spaced { none } else { some(usize.wrap(size)) }
+    }
+    if bytes[at] != 59 {
+        return none
+    }
+    loop {
+        if bytes[at] != 59 {
+            return none
+        }
+        at += 1
+        while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+            at += 1
+        }
+        let name_start = at
+        while at < bytes.len() and token_unit(bytes[at]) {
+            at += 1
+        }
+        if at == name_start {
+            return none
+        }
+        while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+            at += 1
+        }
+        if at < bytes.len() and bytes[at] == 61 {
+            at += 1
+            while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+                at += 1
+            }
+            if at >= bytes.len() {
+                return none
+            }
+            if bytes[at] == 34 {
+                at += 1
+                var closed = false
+                while at < bytes.len() {
+                    let b = bytes[at]
+                    if b == 34 {
+                        at += 1
+                        closed = true
+                        break
+                    }
+                    if b == 92 {
+                        at += 1
+                        if at >= bytes.len() {
+                            return none
+                        }
+                        let e = bytes[at]
+                        if (e < 32 and e != 9) or e == 127 {
+                            return none
+                        }
+                        at += 1
+                        continue
+                    }
+                    if (b < 32 and b != 9) or b == 127 {
+                        return none
+                    }
+                    at += 1
+                }
+                if not closed {
+                    return none
+                }
+            } else {
+                let val_start = at
+                while at < bytes.len() and token_unit(bytes[at]) {
+                    at += 1
+                }
+                if at == val_start {
+                    return none
+                }
+            }
+            while at < bytes.len() and (bytes[at] == 32 or bytes[at] == 9) {
+                at += 1
+            }
+        }
+        if at == bytes.len() {
+            break
+        }
+    }
+    return some(usize.wrap(size))
 }
 
 // `HttpHeaderValidationUtil.validateToken`: an RFC 7230 `tchar`, which every header name's byte is.

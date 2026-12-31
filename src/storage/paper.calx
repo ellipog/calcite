@@ -1,0 +1,107 @@
+/// Where Paper 26.4.1 keeps a world's settings, for a world that comes from it (CAL-3288, D2684). Vanilla
+/// and Calcite have one of each in the world's own `data/minecraft`. Paper has one for each dimension, in
+/// the dimension's `data/minecraft`, and none in the world's own but a `world_clocks.dat` that it writes
+/// once and never reads. The Overworld's stand for the world's here. They're only read: a save writes the
+/// world's own, and Paper finds its files as it left them.
+module storage.paper
+
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.fs.{is_file}
+import storage.saved.{SavedFiles}
+import storage.world.{WorldFolder, join}
+import storage.world_gen.{world_gen_id}
+import world.clocks.{saved_id as clocks_id}
+import world.game_rule_map.{game_rules_id}
+import world.scheduled.{saved_id as scheduled_id}
+import world.spawners.{trader_id}
+import world.weather.{saved_id as weather_id}
+
+/// The Overworld's folder of saved data, in the world's.
+pub const OVERWORLD_DATA: str = "dimensions/minecraft/overworld/data"
+
+/// The settings that are read from the Overworld's folder.
+pub fn paper_ids() -> List<Identifier> {
+    return [world_gen_id(), game_rules_id(), weather_id(), clocks_id(), trader_id(), scheduled_id()]
+}
+
+/// Where a world's settings are read from.
+pub struct PaperSettings {
+    home: SavedFiles
+    overworld: SavedFiles
+    // Whether Paper was the last to save the world, as its mark in `level.dat` tells, `LevelData.paper`.
+    last: bool
+    /// The files read from the Overworld's folder, by their names.
+    pub taken: List<String> = List<String>()
+}
+
+impl PaperSettings {
+    pub fn new(world: WorldFolder, last: bool) -> PaperSettings {
+        return PaperSettings { home: SavedFiles.world(world), overworld: SavedFiles.at(world.resource(OVERWORLD_DATA)), last: last }
+    }
+
+    /// The folders to read the settings `id` from, each with whether it's the Overworld's: the one they're
+    /// in first, then the other if it has the file too, for where the first's is damaged. That's the
+    /// Overworld's where the world's own has none, or where Paper saved the world last, as it reads only
+    /// the Overworld's. And the world's own clocks aren't its time where it has no generator's settings,
+    /// which each first save writes: they're those that Paper left.
+    pub fn places(self, id: Identifier) -> List<(SavedFiles, bool)> {
+        let home = (SavedFiles.at(self.home.folder), false)
+        if not has(self.overworld, id) { return [home] }
+        let overworld = (SavedFiles.at(self.overworld.folder), true)
+        if not has(self.home, id) { return [overworld] }
+        let theirs = self.last or (id == clocks_id() and not has(self.home, world_gen_id()))
+        return if theirs { [overworld, home] } else { [home, overworld] }
+    }
+
+    /// Notes that `id` was read from the Overworld's folder.
+    pub fn took(mut self, id: Identifier) {
+        self.taken.push("{id.path}.dat")
+    }
+
+    /// The game rules and scheduled functions of the other dimensions in `dims` that differ from those
+    /// read from the Overworld's folder, which aren't the world's: each dimension with its files' names.
+    /// Their weather and clocks aren't compared, as they differ in nearly every world: Paper has no
+    /// weather outside the Overworld, and `time set` changes only the clocks of where it's run.
+    pub fn left_behind(self, world: WorldFolder, dims: List<Identifier>) -> List<String> {
+        var out = List<String>()
+        for dim in dims {
+            var names = List<String>()
+            for id in [game_rules_id(), scheduled_id()] {
+                let name = "{id.path}.dat"
+                if not self.taken.contains(name) { continue }
+                let theirs = data_of(SavedFiles.at(join(world.dimension(dim), "data")), id)
+                if theirs.is_empty() or theirs == data_of(self.overworld, id) { continue }
+                names.push(name)
+            }
+            if not names.is_empty() { out.push("{dim.path} ({names.join(", ")})") }
+        }
+        return out
+    }
+}
+
+fn has(files: SavedFiles, id: Identifier) -> bool {
+    return match files.file(id) {
+        ok(path) => is_file(path),
+        err(_) => false,
+    }
+}
+
+// What's saved for `id` in `files`, each tag by its name, in the order of the names, or none where there's
+// no file, or it can't be read, or it holds nothing.
+fn data_of(files: SavedFiles, id: Identifier) -> List<String> {
+    var out = List<String>()
+    var ignored = List<Entry>()
+    let root = files.load(id, mut ignored) else return out
+    if not root.contains("data") { return out }
+    let Tag.Compound(data) = root["data"] else return out
+    for (key, value) in data {
+        if let Tag.List(l) = value {
+            if l.is_empty() { continue }
+        }
+        out.push("{key}={value.to_snbt()}")
+    }
+    out.sort()
+    return out
+}

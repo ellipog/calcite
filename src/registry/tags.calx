@@ -5,7 +5,7 @@
 /// one that can't be built is logged as vanilla logs it.
 module registry.tags
 
-import json.tree.{Json, Member, get, parse}
+import json.tree.{Json, Member, parse}
 import pack.resources.{Resources}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
@@ -64,10 +64,50 @@ pub fn tag_entries(files: TagFiles, name: Identifier) -> List<Identifier>? {
     if not files.builders.contains(name) {
         return none
     }
-    var out = List<Identifier>()
-    var seen = List<Identifier>()
+    var out = TagEntries()
+    var seen = JavaHashSet<Identifier>()
     collect_entries(files, name, mut out, mut seen)
-    return some(out)
+    return some(out.entries)
+}
+
+// Keep first occurrence order. Small tags need only the list, but scanning it for
+// every recipe in a large tag would compare every pair of identifiers.
+const INDEX_AT: usize = 16
+
+struct TagEntries {
+    entries: List<Identifier> = List<Identifier>()
+    keys: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
+}
+
+impl TagEntries {
+    fn add(mut self, id: Identifier) {
+        if self.entries.len() < INDEX_AT {
+            if self.entries.contains(id) { return }
+            self.entries.push(id.copy())
+            if self.entries.len() == INDEX_AT {
+                for entry in self.entries { self.keys.insert(entry.copy()) }
+            }
+            return
+        }
+        if not self.keys.contains(id) {
+            self.keys.insert(id.copy())
+            self.entries.push(id.copy())
+        }
+    }
+}
+
+@test
+fn tag_entries_keep_first_occurrences_across_indexing() {
+    var out = TagEntries()
+    for i in 0..INDEX_AT + 2 {
+        out.add(Identifier { namespace: "minecraft", path: "recipe_{i}" })
+    }
+    for i in 0..INDEX_AT + 2 {
+        out.add(Identifier { namespace: "minecraft", path: "recipe_{i}" })
+        assert(out.entries[i].path == "recipe_{i}")
+    }
+    out.add(Identifier { namespace: "pack", path: "recipe_0" })
+    assert(out.entries.len() == INDEX_AT + 3 and out.entries[INDEX_AT + 2].namespace == "pack")
 }
 
 /// The entries of the tag `name` in `files` as vanilla's `TagLoader.build` builds it for a
@@ -75,62 +115,130 @@ pub fn tag_entries(files: TagFiles, name: Identifier) -> List<Identifier>? {
 /// entry or tag that isn't there left out; none where there's no such tag, or where one of its
 /// required entries or tags isn't there, as it isn't built then.
 pub fn tag_entries_present(files: TagFiles, name: Identifier, present: JavaHashMap<String, usize>) -> List<Identifier>? {
-    var path = List<Identifier>()
-    return built_entries(files, name, present, mut path)
-}
-
-// `tag_entries_present`'s tag `name`, `path` the tags on the way to it, none of which it's
-// built of again (CAL-1317).
-fn built_entries(files: TagFiles, name: Identifier, present: JavaHashMap<String, usize>, path: mut List<Identifier>) -> List<Identifier>? {
-    if path.contains(name) or not files.builders.contains(name) {
+    if not files.builders.contains(name) {
         return none
     }
-    path.push(name.copy())
-    var out = List<Identifier>()
+    var build = TagBuild()
+    let got = built_entries(files, name, present, mut build) else return none
+    return some(got.value.copy())
+}
+
+// Only for this lookup, since the available recipes can change on reload. A cycle
+// can make an optional reference succeed on one path and fail on another. Stop
+// remembering results as soon as we encounter one.
+struct TagBuild {
+    path: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
+    done: JavaHashMap<Identifier, Shared<List<Identifier>>?> = JavaHashMap<Identifier, Shared<List<Identifier>>?>()
+    key_buf: String = String()
+    cyclic: bool = false
+}
+
+fn built_entries(files: TagFiles, name: Identifier, present: JavaHashMap<String, usize>, build: mut TagBuild) -> Shared<List<Identifier>>? {
+    if build.done.contains(name) { return build.done[name].copy() }
+    if not files.builders.contains(name) { return none }
+    var out = TagEntries()
     var built = true
+    var nested = false
     for e in files.builders[name] {
         if e.tag {
-            match built_entries(files, e.id, present, mut path) {
+            // Only a tag that references another tag can be part of a cycle.
+            if not nested {
+                if build.path.contains(name) {
+                    build.cyclic = true
+                    return none
+                }
+                build.path.insert(name.copy())
+                nested = true
+            }
+            match built_entries(files, e.id, present, mut build) {
                 some(held) => {
-                    for v in held {
-                        if not out.contains(v) {
-                            out.push(v.copy())
-                        }
+                    for v in held.value {
+                        out.add(v)
                     }
                 },
                 none => if e.required {
                     built = false
                 },
             }
-        } else if present.contains(e.id.to_string()) {
-            if not out.contains(e.id) {
-                out.push(e.id.copy())
+        } else {
+            build.key_buf.clear()
+            build.key_buf.push_str(e.id.namespace)
+            build.key_buf.push(':')
+            build.key_buf.push_str(e.id.path)
+            if present.contains(build.key_buf) {
+                out.add(e.id)
+            } else if e.required {
+                built = false
             }
-        } else if e.required {
-            built = false
         }
     }
-    _ = path.pop()
-    if not built {
-        return none
+    if nested { build.path.remove(name) }
+    let result: Shared<List<Identifier>>? = if built { some(Shared(out.entries)) } else { none }
+    if not build.cyclic and not build.path.is_empty() {
+        build.done.insert(name.copy(), result.copy())
     }
-    return some(out)
+    return result
+}
+
+@test
+fn plain_recipe_tags_in_groups_are_cached() {
+    let root = Identifier.parse("test:root")!
+    let group = Identifier.parse("test:group")!
+    let plain = Identifier.parse("test:plain")!
+    var files = TagFiles.empty()
+    files.builders.insert(root.copy(), [reference("#test:group", true, "test")!])
+    files.builders.insert(group.copy(), [reference("#test:plain", true, "test")!])
+    files.builders.insert(plain.copy(), [reference("minecraft:stick", true, "test")!])
+    var present = JavaHashMap<String, usize>()
+    present.insert("minecraft:stick", 0)
+    var build = TagBuild()
+    let result = built_entries(files, root, present, mut build)!
+    assert(result.value.len() == 1 and result.value[0].to_string() == "minecraft:stick")
+    assert(build.path.is_empty())
+    assert(build.done.len() == 2 and build.done.contains(group) and build.done.contains(plain))
+}
+
+// A cycle is found after the plain recipe before it is read, and still fails a required tag and
+// is left out of an optional one.
+@test
+fn recipe_tag_cycles_after_a_plain_recipe() {
+    let first = Identifier.parse("test:first")!
+    let second = Identifier.parse("test:second")!
+    var present = JavaHashMap<String, usize>()
+    present.insert("minecraft:stick", 0)
+    present.insert("minecraft:oak_planks", 1)
+    for required in [true, false] {
+        var files = TagFiles.empty()
+        files.builders.insert(first.copy(), [reference("minecraft:stick", true, "test")!, reference("#test:second", required, "test")!])
+        files.builders.insert(second.copy(), [reference("minecraft:oak_planks", true, "test")!, reference("#test:first", required, "test")!])
+        var build = TagBuild()
+        let got = built_entries(files, first, present, mut build)
+        assert(build.cyclic and build.path.is_empty() and build.done.is_empty())
+        match got {
+            some(held) => assert(not required and held.value.len() == 2 and held.value[0].path == "stick" and held.value[1].path == "oak_planks"),
+            none => assert(required),
+        }
+    }
 }
 
 // The entries of the tag `name` in `files`, and of those it holds, not yet in `out`, put in it,
 // each tag once, `seen` (CAL-497).
-fn collect_entries(files: TagFiles, name: Identifier, out: mut List<Identifier>, seen: mut List<Identifier>) {
+fn collect_entries(files: TagFiles, name: Identifier, out: mut TagEntries, seen: mut JavaHashSet<Identifier>) {
     if seen.contains(name) or not files.builders.contains(name) {
         return
     }
-    seen.push(name.copy())
+    seen.insert(name.copy())
     for e in files.builders[name] {
         if e.tag {
             collect_entries(files, e.id, mut out, mut seen)
-        } else if not out.contains(e.id) {
-            out.push(e.id.copy())
+        } else {
+            out.add(e.id)
         }
     }
+}
+
+fn tag_read_problem(id: Identifier, stack_id: Identifier, source: String) -> String {
+    return "Couldn't read tag list {id.to_string()} from {stack_id.to_string()} in data pack {source}"
 }
 
 /// Reads the tag files under `directory` from `resources`, logging those that can't be read. A
@@ -147,34 +255,37 @@ fn read_tag_files_checked(resources: Resources, directory: String, logs: mut Lis
     for stack in try resources.stacks(directory, String(".json"), mut logs) {
         let path = stack.id.path[prefix_len..stack.id.path.len() - 5]
         let id = Identifier { namespace: stack.id.namespace.copy(), path: path }
+        var created = false
+        var acc = List<TagEntry>()
         for r in stack.resources {
             let source = resources.pack_id(r.pack)
-            let problem = "Couldn't read tag list {id.to_string()} from {stack.id.to_string()} in data pack {source}"
             let bytes = match resources.read_shared(r) {
                 ok(b) => b,
                 err(_) => {
                     read_ok = false
-                    logs.push(Entry.error(problem))
+                    logs.push(Entry.error(tag_read_problem(id, stack.id, source)))
                     continue
                 },
             }
             let text = decode_lossy(bytes.value, 0, bytes.value.len())
             let json = parse(text) else {
-                logs.push(Entry.error(problem))
+                logs.push(Entry.error(tag_read_problem(id, stack.id, source)))
                 continue
             }
             // The tag exists once its file is JSON, even if it's not a tag file, as in vanilla.
-            _ = builders.compute_if_absent(id.copy(), List<TagEntry>())
+            created = true
             let file = read_file(json, source) else {
-                logs.push(Entry.error(problem))
+                logs.push(Entry.error(tag_read_problem(id, stack.id, source)))
                 continue
             }
-            if file.replace {
-                builders[id].clear()
+            if file.replace or acc.is_empty() {
+                acc = file.entries
+            } else {
+                acc.extend(file.entries)
             }
-            for e in file.entries {
-                builders[id].push(e.copy())
-            }
+        }
+        if created {
+            builders.insert(id, acc)
         }
     }
     return TagFiles { builders: builders }
@@ -184,49 +295,73 @@ fn read_tag_files_checked(resources: Resources, directory: String, logs: mut Lis
 /// does, logging those that can't be built; gives the entries a synchronized registry's tags
 /// need that it hasn't.
 pub fn build_tags(files: TagFiles, registry: mut Registry, logs: mut List<Entry>) -> List<Identifier> {
-    var contents = JavaHashMap<Identifier, List<TagEntry>>()
-    for (id, entries) in files.builders {
-        contents.insert(id.copy(), entries.copy())
-    }
     // Each tag's dependencies, those it needs before those it may have, leaving out any that
     // would make a cycle, in the sets of Guava's `HashMultimap`.
     var dependencies = JavaHashMap<Identifier, JavaHashSet<Identifier>>(17)
+    var cyclic_seen = JavaHashSet<Identifier>()
     for pass in 0..2 {
         let required = pass == 0
-        for (id, entries) in contents {
+        for (id, entries) in files.builders {
             for e in entries {
-                if e.tag and e.required == required and not cyclic(dependencies, id, e.id) {
-                    _ = dependencies.compute_if_absent(id.copy(), JavaHashSet<Identifier>(3))
+                if e.tag and e.required == required and not cyclic(dependencies, id, e.id, mut cyclic_seen) {
+                    if not dependencies.contains(id) {
+                        dependencies.insert(id.copy(), JavaHashSet<Identifier>(3))
+                    }
                     dependencies[id].insert(e.id.copy())
                 }
             }
         }
     }
     var built = JavaHashMap<Identifier, List<i32>>()
-    var visited = Set<String>()
+    var visited = JavaHashSet<Identifier>()
     var unbound = List<Identifier>()
-    for (id, _) in contents {
-        visit(id, contents, dependencies, mut visited, mut built, registry, mut unbound, mut logs)
+    var seen_gen = List<u32>()
+    let n_entries = registry.entries.len()
+    seen_gen.reserve(n_entries)
+    for _ in 0..n_entries {
+        seen_gen.push(0u32)
+    }
+    var gen = 0u32
+    for (id, _) in files.builders {
+        visit(id, files.builders, dependencies, mut visited, mut built, mut seen_gen, mut gen, registry, mut unbound, mut logs)
     }
     var tags = List<Tag>()
+    tags.reserve(built.len())
     for (id, values) in built {
         tags.push(Tag { name: id.copy(), values: values.copy() })
     }
     tags.sort()
     registry.tags = tags
+    registry.fill_shared_tags()
     return unbound
 }
 
 // Whether `to` depends on `from`, so a dependency of `from` on it would make a cycle.
-fn cyclic(dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, from: Identifier, to: Identifier) -> bool {
+fn cyclic(dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, from: Identifier, to: Identifier, seen: mut JavaHashSet<Identifier>) -> bool {
     if not dependencies.contains(to) {
         return false
     }
     if dependencies[to].contains(from) {
         return true
     }
-    for d in dependencies[to] {
-        if cyclic(dependencies, from, d) {
+    seen.clear()
+    seen.insert(to.copy())
+    return cyclic_dfs(dependencies, from, to, mut seen)
+}
+
+fn cyclic_dfs(dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, from: Identifier, cur: Identifier, seen: mut JavaHashSet<Identifier>) -> bool {
+    for d in dependencies[cur] {
+        if seen.contains(d) {
+            continue
+        }
+        seen.insert(d.copy())
+        if not dependencies.contains(d) {
+            continue
+        }
+        if dependencies[d].contains(from) {
+            return true
+        }
+        if cyclic_dfs(dependencies, from, d, mut seen) {
             return true
         }
     }
@@ -234,39 +369,63 @@ fn cyclic(dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, from: 
 }
 
 // Builds the tags `id` depends on, then `id`, as `DependencySorter.visitDependenciesAndElement`.
-fn visit(id: Identifier, contents: JavaHashMap<Identifier, List<TagEntry>>, dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, visited: mut Set<String>, built: mut JavaHashMap<Identifier, List<i32>>, registry: Registry, unbound: mut List<Identifier>, logs: mut List<Entry>) {
-    let key = id.to_string()
-    if visited.contains(key) {
+fn visit(id: Identifier, contents: JavaHashMap<Identifier, List<TagEntry>>, dependencies: JavaHashMap<Identifier, JavaHashSet<Identifier>>, visited: mut JavaHashSet<Identifier>, built: mut JavaHashMap<Identifier, List<i32>>, seen_gen: mut List<u32>, gen: mut u32, registry: Registry, unbound: mut List<Identifier>, logs: mut List<Entry>) {
+    if visited.contains(id) {
         return
     }
-    visited.insert(key)
+    visited.insert(id.copy())
     if dependencies.contains(id) {
         for d in dependencies[id] {
-            visit(d, contents, dependencies, mut visited, mut built, registry, mut unbound, mut logs)
+            visit(d, contents, dependencies, mut visited, mut built, mut seen_gen, mut gen, registry, mut unbound, mut logs)
         }
     }
     if not contents.contains(id) {
         return
     }
+    build_tag_entry(id, contents, mut built, mut seen_gen, mut gen, registry, mut unbound, mut logs)
+}
+
+fn build_tag_entry(id: Identifier, contents: JavaHashMap<Identifier, List<TagEntry>>, built: mut JavaHashMap<Identifier, List<i32>>, seen_gen: mut List<u32>, gen: mut u32, registry: Registry, unbound: mut List<Identifier>, logs: mut List<Entry>) {
     // The entries in the order they're listed, each once, as a `LinkedHashSet` keeps them.
+    if gen == u32.MAX {
+        for i in 0..seen_gen.len() {
+            seen_gen[i] = 0u32
+        }
+        gen = 1u32
+    } else {
+        gen += 1u32
+    }
+    let mark = gen
     var values = List<i32>()
-    var seen = Set<i32>()
+    var extra_seen = Set<i32>()
     var missing = String()
     for e in contents[id] {
         if e.tag {
             if built.contains(e.id) {
                 for v in built[e.id] {
-                    if not seen.contains(v) {
-                        seen.insert(v)
+                    if v >= 0 and usize.wrap(v) < seen_gen.len() {
+                        let idx = usize.wrap(v)
+                        if seen_gen[idx] != mark {
+                            seen_gen[idx] = mark
+                            values.push(v)
+                        }
+                    } else if not extra_seen.contains(v) {
+                        extra_seen.insert(v)
                         values.push(v)
                     }
                 }
                 continue
             }
         } else {
-            if let v = registry.id(e.id) {
-                if not seen.contains(v) {
-                    seen.insert(v)
+            if let v = registry.tagged_id(e.id) {
+                if v >= 0 and usize.wrap(v) < seen_gen.len() {
+                    let idx = usize.wrap(v)
+                    if seen_gen[idx] != mark {
+                        seen_gen[idx] = mark
+                        values.push(v)
+                    }
+                } else if not extra_seen.contains(v) {
+                    extra_seen.insert(v)
                     values.push(v)
                 }
                 continue
@@ -297,31 +456,40 @@ struct TagFile {
     replace: bool
 }
 
-// The value under `key`, or none if there is none or it is null, which `JsonOps` MapLike reads
-// as nothing.
-fn member(members: List<Member>, key: String) -> Json? {
-    return match get(members, key) {
-        some(Json.Null) => none,
-        value => value,
+// Where the last member with `key` is, or none if there is none or it is null, which `JsonOps`
+// MapLike reads as nothing.
+fn find_member(members: List<Member>, key: str) -> usize? {
+    var i = members.len()
+    while i > 0 {
+        i -= 1
+        if members[i].key == key {
+            return match members[i].value {
+                Json.Null => none,
+                _ => some(i),
+            }
+        }
     }
+    return none
 }
 
 // A tag file, as vanilla's `TagFile.CODEC` reads it: `values`, a list of identifiers, `#` and a
 // tag's, or objects with `id` and an optional `required`, and an optional `replace`.
 fn read_file(json: Json, source: String) -> TagFile? {
     let Json.Object(members) = json else return none
-    let values = member(members, "values") else return none
-    let Json.Array(items) = values else return none
+    let vi = find_member(members, "values") else return none
+    let Json.Array(items) = members[vi].value else return none
     var entries = List<TagEntry>()
+    entries.reserve(items.len())
     for item in items {
         let e = read_entry(item, source) else return none
         entries.push(e)
     }
     var replace = false
-    match member(members, "replace") {
-        some(Json.Bool(b)) => replace = b,
-        none => {},
-        _ => return none,
+    if let ri = find_member(members, "replace") {
+        match members[ri].value {
+            Json.Bool(b) => replace = b,
+            _ => return none,
+        }
     }
     return some(TagFile { entries: entries, replace: replace })
 }
@@ -330,13 +498,14 @@ fn read_entry(item: Json, source: String) -> TagEntry? {
     match item {
         Json.Str(s) => return reference(s, true, source),
         Json.Object(fields) => {
-            let id = member(fields, "id") else return none
-            let Json.Str(s) = id else return none
+            let ii = find_member(fields, "id") else return none
+            let Json.Str(s) = fields[ii].value else return none
             var required = true
-            match member(fields, "required") {
-                some(Json.Bool(b)) => required = b,
-                none => {},
-                _ => return none,
+            if let ri = find_member(fields, "required") {
+                match fields[ri].value {
+                    Json.Bool(b) => required = b,
+                    _ => return none,
+                }
             }
             return reference(s, required, source)
         },
@@ -346,10 +515,14 @@ fn read_entry(item: Json, source: String) -> TagEntry? {
 
 // An entry's or, after `#`, a tag's identifier.
 fn reference(text: String, required: bool, source: String) -> TagEntry? {
-    let tag = text.starts_with("#")
-    let name = if tag { text[1..] } else { text.copy() }
-    return match Identifier.parse(name) {
-        ok(id) => some(TagEntry { id: id, tag: tag, required: required, source: source.copy() }),
+    if text.starts_with("#") {
+        return match Identifier.parse(text[1..]) {
+            ok(id) => some(TagEntry { id: id, tag: true, required: required, source: source.copy() }),
+            err(_) => none,
+        }
+    }
+    return match Identifier.parse(text) {
+        ok(id) => some(TagEntry { id: id, tag: false, required: required, source: source.copy() }),
         err(_) => none,
     }
 }

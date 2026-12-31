@@ -1,12 +1,19 @@
 // What the store shows of each listing, as the directory service's public API gives it (CAL-1990):
-// the signed entry, the publishing account, when the release was published, and its approved
-// images, the release's description, commands and trailer link, and the plugin's download count
-// and trend. All of it but the counts is publisher text: the pages render it as text, never as HTML, link https
-// addresses only, and show images only from https or this site.
+// the signed entry, publisher and accepted credits, publication date, approved images, description,
+// commands, trailer link, download count and trend. The pages render publisher text as text, never
+// as HTML, link https addresses only, and show images only from https or this site.
 
-import { LOCALES, type Locale } from '@/lib/i18n/config';
+import type { Locale } from '@/lib/i18n/config';
+import { isAccount, sameAccount } from './creators';
 import type { Entry } from './directory';
 import { httpsUrl, imageSrc } from './safe';
+
+/** The directory accepts these languages for listings and featured titles. The site can have more.
+ *  Keep the fallback first, as in directory_featured.TITLE_LANGUAGES. */
+export const DIRECTORY_LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl'] as const satisfies readonly Locale[];
+export type DirectoryLocale = (typeof DIRECTORY_LOCALES)[number];
+
+export const editorLocale = (locale: string): DirectoryLocale => DIRECTORY_LOCALES.find((l) => l === locale) ?? DIRECTORY_LOCALES[0];
 
 export const SUMMARY_MAX = 256;
 export const TAGS_MAX = 5;
@@ -16,6 +23,7 @@ export const TAG = /^[a-z0-9-]{1,24}$/;
 export const DESCRIPTION_MAX = 20000;
 export const TRANSLATED_NAME_MAX = 256;
 export type Translations = Partial<Record<Locale, Partial<Record<'name' | 'summary' | 'description', string>>>>;
+export const CO_CREATORS_MAX = 8;
 export const COMMANDS_MAX = 16;
 /** Cap on a command's length, in characters. */
 export const COMMAND_MAX = 128;
@@ -34,7 +42,7 @@ export interface DirectoryTable {
 	issues?: string;
 }
 
-/** A publishing account. Profiles with display names come later (CAL-1930). */
+/** A directory account, identified independently of its display name. */
 export interface Account {
 	provider: string;
 	account_id: string;
@@ -66,6 +74,8 @@ export interface ApiListing {
 	id: string;
 	entry: Entry;
 	publisher: Account;
+	/** Accepted credits for the project, sent by /api/v1/listings/<id>. */
+	co_creators?: Account[];
 	order: number;
 	/** Its version, to when it was published in Unix seconds. */
 	published: Record<string, number>;
@@ -95,24 +105,20 @@ export interface Listing {
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
 	description?: string;
+	/** The languages of the texts above that aren't in the reader's. */
+	from?: Partial<Record<'summary' | 'description', Locale>>;
+	/** The summary as its creator wrote it, where the page shows a translation the browser made. */
+	original?: string;
 	commands?: string[];
 	trailer?: string;
 }
 
-// Earlier directory entries have no Norwegian or Swedish title. Preserve that when editing them.
-type OptionalTitleLocale = 'nb' | 'sv';
-type FeaturedTitle = Record<Exclude<Locale, OptionalTitleLocale>, string> & Partial<Record<OptionalTitleLocale, string>>;
-
-/** Whether a featured title may leave out `locale`, as catalogs from before it was added do. */
-export function optionalTitle(locale: Locale): locale is OptionalTitleLocale {
-	return locale === 'nb' || locale === 'sv';
-}
+/** A featured title: the one every language falls back to, and any translations of it. */
+export type FeaturedTitle = { en: string } & Partial<Record<Locale, string>>;
 
 /** A featured list an admin sets: the shape the directory service's
  *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
-	id: string;
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	/** Approval IDs, in order. */
 	items: string[];
@@ -123,7 +129,6 @@ export interface Shelf {
 /** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
  *  UTC days, its art, and its entries, which the store tags with its title. */
 export interface StoreEvent {
-	tab: 'plugins' | 'ports';
 	title: FeaturedTitle;
 	starts: string;
 	ends: string;
@@ -142,16 +147,16 @@ export interface Category {
 
 /** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
 export const CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt' } },
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração', nb: 'Administrasjon', sv: 'Administration', de: 'Verwaltung', pl: 'Administracja', ru: 'Администрирование' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat', nb: 'Chat', sv: 'Chatt', de: 'Chat', pl: 'Czat', ru: 'Чат' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia', nb: 'Økonomi', sv: 'Ekonomi', de: 'Wirtschaft', pl: 'Ekonomia', ru: 'Экономика' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade', nb: 'Spillmekanikk', sv: 'Spelmekanik', de: 'Spielmechanik', pl: 'Rozgrywka', ru: 'Игровой процесс' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas', nb: 'Biblioteker', sv: 'Bibliotek', de: 'Bibliotheken', pl: 'Biblioteki', ru: 'Библиотеки' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos', nb: 'Minispill', sv: 'Minispel', de: 'Minispiele', pl: 'Minigry', ru: 'Мини-игры' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção', nb: 'Beskyttelse', sv: 'Skydd', de: 'Schutz', pl: 'Ochrona', ru: 'Защита' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários', nb: 'Verktøy', sv: 'Verktyg', de: 'Werkzeuge', pl: 'Narzędzia', ru: 'Утилиты' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo', nb: 'Verden', sv: 'Värld', de: 'Welt', pl: 'Świat', ru: 'Мир' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros', nb: 'Annet', sv: 'Övrigt', de: 'Sonstiges', pl: 'Inne', ru: 'Прочее' } },
 ];
 
 type Json = Record<string, unknown>;
@@ -164,7 +169,7 @@ const isCommand = (c: unknown): c is string => typeof c === 'string' && c.starts
 export function translationsOf(value: unknown): Translations {
 	const translations: Translations = {};
 	if (!isObject(value)) return translations;
-	for (const locale of LOCALES) {
+	for (const locale of DIRECTORY_LOCALES) {
 		const fields = value[locale];
 		if (!isObject(fields)) continue;
 		const name = text(fields.name)?.trim();
@@ -184,6 +189,22 @@ export function imageOf(v: unknown): Image | null {
 	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}), ...(count(v.pixels) ? { pixels: v.pixels } : {}) } : null;
 }
 
+function coCreatorsOf(value: unknown, publisher: Account): Account[] {
+	const creators: Account[] = [];
+	if (!Array.isArray(value)) return creators;
+	for (const item of value) {
+		if (!isObject(item)) continue;
+		const provider = text(item.provider);
+		const account_id = text(item.account_id);
+		if (!provider || !account_id || !isAccount(provider, account_id)) continue;
+		const account = { provider, account_id };
+		if (sameAccount(publisher, account) || creators.some((a) => sameAccount(a, account))) continue;
+		creators.push(account);
+		if (creators.length === CO_CREATORS_MAX) break;
+	}
+	return creators;
+}
+
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;
  *  the entry itself the directory signed after checking it against entry-v1.schema.json. */
 export function apiListingOf(v: unknown): ApiListing | null {
@@ -196,12 +217,15 @@ export function apiListingOf(v: unknown): ApiListing | null {
 	const provider = text(v.publisher.provider);
 	const account = text(v.publisher.account_id);
 	if (!provider || !account) return null;
+	const publisher = { provider, account_id: account };
+	const coCreators = coCreatorsOf(v.co_creators, publisher);
 	const published: Record<string, number> = {};
 	for (const [version, at] of Object.entries(v.published)) if (count(at)) published[version] = at;
 	return {
 		id,
 		entry: e as unknown as Entry,
-		publisher: { provider, account_id: account },
+		publisher,
+		...(coCreators.length ? { co_creators: coCreators } : {}),
 		order: typeof v.order === 'number' ? v.order : 0,
 		published,
 		icon: imageOf(v.icon),
@@ -217,21 +241,17 @@ export function apiListingOf(v: unknown): ApiListing | null {
 }
 
 function titleOf(value: unknown): FeaturedTitle | null {
-	if (!isObject(value)) return null;
-	const entries = LOCALES.filter((l) => !optionalTitle(l) || value[l] !== undefined);
-	if (!entries.every((l) => typeof value[l] === 'string')) return null;
-	return Object.fromEntries(entries.map((l) => [l, value[l]])) as FeaturedTitle;
+	const en = isObject(value) && text(value.en);
+	if (!isObject(value) || !en) return null;
+	return { en, ...Object.fromEntries(DIRECTORY_LOCALES.flatMap((l) => (l !== 'en' && text(value[l]) ? [[l, value[l]]] : []))) };
 }
 
 /** A shelf from the service, or null when it is malformed. */
 export function shelfOf(v: unknown): Shelf | null {
 	if (!isObject(v) || !Array.isArray(v.items)) return null;
-	const id = text(v.id);
 	const title = titleOf(v.title);
-	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !title) return null;
+	if (!title) return null;
 	return {
-		id,
-		tab: v.tab,
 		title,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
@@ -249,10 +269,9 @@ export function eventOf(v: unknown): StoreEvent | null {
 	const title = titleOf(v.title);
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
-	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (v.placement !== 'feature' && v.placement !== 'strip') return null;
 	if (!isDay(starts) || !isDay(ends) || ends < starts || !title) return null;
 	return {
-		tab: v.tab,
 		title,
 		starts,
 		ends,
@@ -262,19 +281,73 @@ export function eventOf(v: unknown): StoreEvent | null {
 	};
 }
 
+// Words that are common in one language, for telling which one a text is in.
+const COMMON = {
+	en: 'the and of to a an in is are for with on your you that it its by from or as be this can not at when without into each',
+	es: 'el la los las de del y en un una con para por que se tu tus su sus al es sin cuando cada desde o sobre',
+	pt: 'o os a as de da do das dos e em um uma com para por que se seu sua ao é sem não quando cada no na nos nas ou',
+	nb: 'og i på til av en et ett som er med for du din ditt dine deg den det de kan ikke å når fra eller uten hver ved',
+	sv: 'och i på till av en ett som är med för du din ditt dina dig den det de kan inte att när från eller utan varje vid',
+	de: 'der die das und in ein eine einen mit für von zu den dem ist sind auf du dein deine nicht wenn im aus oder ohne jeder bei',
+	pl: 'i w we na z ze do się nie jest są dla przez oraz że od po twój kiedy gdy lub jak to bez każdy a o',
+	ru: 'и в на из к за по во не для что как при если или от это вы все без можно чтобы когда ваш только',
+};
+type Lettered = keyof typeof COMMON;
+const COMMON_WORDS = (Object.keys(COMMON) as Lettered[]).map((l) => [l, new Set(COMMON[l].split(' '))] as const);
+
+/** The language of a text that doesn't say, leaving out its code and addresses: Chinese or Japanese
+ *  when it has more of their characters than words in other scripts, else the one it has clearly
+ *  the most common words of, else English. */
+export function sourceOf(text: string): Locale {
+	const said = text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|https?:\/\/[\x21-\x7e]+/g, ' ');
+	const characters = said.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+	const words = said.toLowerCase().match(/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]+/gu) ?? [];
+	if (characters > words.length) return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(said) ? 'ja' : 'zh';
+	const [first, second] = COMMON_WORDS.map(([locale, common]) => ({ locale, n: words.filter((w) => common.has(w)).length })).sort((x, y) => y.n - x.n);
+	return first.n > second.n + 1 ? first.locale : 'en';
+}
+
+/** The language of a text for a reader who has another, or undefined when it's in theirs or has no words. */
+export function foreign(text: string, locale: Locale): Locale | undefined {
+	const from = sourceOf(text);
+	return from !== locale && /\p{L}/u.test(text) ? from : undefined;
+}
+
+/** A creator's text, and the language it's in when that isn't the reader's. */
+export interface Written {
+	text: string;
+	from?: Locale;
+}
+
+/** A field for a reader of `locale`: its translation, else the default when that's in their
+ *  language, else the creator's English one, else the default. */
+export function localized(l: ApiListing, field: 'name' | 'summary', locale: Locale): Written;
+export function localized(l: ApiListing, field: 'description', locale: Locale): Written | null;
+export function localized(l: ApiListing, field: 'name' | 'summary' | 'description', locale: Locale): Written | null {
+	const own = l.translations?.[locale]?.[field];
+	if (own) return { text: own };
+	const given = field === 'description' ? l.description : l.entry[field];
+	const en = l.translations?.en?.[field];
+	if (en && (!given || sourceOf(given) !== locale)) return { text: en, from: 'en' };
+	if (given === null) return null;
+	const from = foreign(given, locale);
+	return { text: given, ...(from ? { from } : {}) };
+}
+
 const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
 
 /** What a project's page shows from its newest release. */
 export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 	const e = l.entry;
-	const translation = l.translations?.[locale];
-	const description = translation?.description ?? l.description;
+	const summary = localized(l, 'summary', locale);
+	const description = localized(l, 'description', locale);
+	const from = { ...(summary.from ? { summary: summary.from } : {}), ...(description?.from ? { description: description.from } : {}) };
 	const links = isObject(e.links) ? e.links : {};
 	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
 	return {
 		id: l.id,
 		directory: {
-			summary: translation?.summary ?? e.summary,
+			summary: summary.text,
 			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
 			...(tags.length ? { tags } : {}),
 			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),
@@ -286,7 +359,8 @@ export function listingOf(l: ApiListing, locale: Locale = 'en'): Listing {
 		gallery: l.gallery,
 		...(l.video ? { video: l.video } : {}),
 		...(e.license ? { license: e.license } : {}),
-		...(description ? { description } : {}),
+		...(description?.text ? { description: description.text } : {}),
+		...(from.summary || from.description ? { from } : {}),
 		...(l.commands.length ? { commands: l.commands } : {}),
 		...(l.trailer ? { trailer: l.trailer } : {}),
 	};

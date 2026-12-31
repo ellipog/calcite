@@ -1,6 +1,6 @@
 ---
 title: Block och chunkar
-description: Funktionerna i calcite_v1 i gruppen block.
+description: Läs och sätt block ett i taget eller många samtidigt, ändra blockentiteter som kistor och ha sönder block som en spelare gör.
 ---
 
 # Block och chunkar
@@ -15,7 +15,7 @@ Blocktillståndet på en position, från världen som den är medan anropet kör
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | ingen | `core` | versionstålig |
+| 58 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Sätter blocktillståndet på en position, som vanillas `setBlock` gör med `fla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Varje blocktillstånd i en låda, i ett anrop, varje block som `block_get` läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | ingen | `core` | versionstålig |
+| 60 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Sätter varje blocktillstånd i en låda, i ett anrop, vart och ett som `block_s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ En blockentitets NBT, som `/data get block` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | ingen | `core` | versionstålig |
+| 62 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Slår ihop NBT med en blockentitet, som `/data merge block` gör, och synkar den
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ En hel chunksektions blocktillstånd och biomer.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | ingen | `core` | versionstålig |
+| 64 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Ersätter en hel chunksektions blocktillstånd och biomer, belyser den på nytt 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ Chunken på chunkkoordinater, för chunkdata och chunkuppgifter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | ingen | `core` | versionstålig |
+| 66 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ En chunks okomprimerade Anvil-NBT i filformat, i en tillfällig buffert.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | ingen | `core` | versionstålig |
+| 67 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Sätter den ej slumpade loot-tabellen och seeden för en inläst blockbehållare
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ Returnerar 0 vid framgång.
 
 ## try_break_as_player
 
-Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
+Ställ ett block i kö för en senare tick. Prenumerera först på `player_mined` och `player_break_result`. Den senaste lyckade direkta brytningen i överlevnad godkänner förfrågningar i upp till 200 tickar. Servern kontrollerar den levande spelaren, världen, regionen, räckvidden, blocket och verktyget igen innan brytningen. En avvisad förfrågan bryter aldrig blocket. Med `mine_from_origin` godtas också ett mål utanför normal räckvidd inom högst 16 block från den ursprungliga brytningen i tre dimensioner, eller så långt serverägaren har angett för pluginen. Följdbrytningar flyttar aldrig centrum och förnyar inte tidsgränsen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | versionstålig |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Läser ett block i en publicerad världs färdiga chunk, även utanför den anro
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | ingen | `core` | versionstålig |
+| 224 | 1.5 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ Resultat: `u32`. Blocktillståndets id vid körning.
 
 ## blocks_transform
 
-Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering. Egna tillstånd behåller sina id:n. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
+Speglar en låda med blocktillstånd och vrider den sedan. Positioner och tillstånd följer vanillas strukturplacering, som inte har något upp och ner. När det vänds byter ett tillstånd plats på topp och botten, golv och tak, och upp och ner där blocket har båda, och andra förblir som de är. En plugins block vrids som deras definitioner säger, eller förblir som de är. Inga block läses eller skrivs. Bufferten bär ingen blockentitetsdata eller entiteter. Returnerar `wrong_phase` utan regionens aktiva register och `bad_argument` för en ogiltig låda, buffertlängd, tillstånds-id, spegling eller vridning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | ingen | `core` | versionstålig |
+| 239 | 1.6 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speglingen som ska tillämpas först. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Vridningen efter speglingen. |
 
-Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Y förblir oförändrat.
+Resultat: `bytes`. Samma layout för `blocks_write`, med start vid det nya lägsta hörnet. En kvarts vridning byter längderna för X och Z. Längden i Y förblir oförändrad.
 
 ## break_blocks_as_player
 
@@ -299,7 +299,7 @@ Ställ 1 till 1024 distinkta block i kö i ordning efter en direkt brytning i ö
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | versionstålig |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Med start nästa tick, läs upp till 64 avgjorda resultat i ordning. Gå framåt
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | versionstålig |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -333,3 +333,236 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Nollbaserat startindex. Utanför 0 till `count` returnerar `bad_argument`. Vid eller förbi det avgjorda prefixet är sidan tom. |
 
 Resultat: `bytes`. Ett namnlöst NBT-compound med `origin:Long`, `count:Int`, `offset:Int` och `results:List<Compound>`. Varje post har `pos:IntArray`, `op:Long` och `reason:String`. Orsakerna matchar `player_break_result` plus `blocked` för en misslyckad förälder och `tool_reserve` för hållbarhetsgränsen.
+
+## block_decay_leaves
+
+Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma kontroller, budget och ordning som `block_set`. Ett lyckat anrop köar bara begäran. Ändrade tillstånd, andra block, löv med stöd, permanenta löv och skyddade platser hoppas över. Vanliga tickregler och föremålsdroppar gäller.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen, i den här regionen. |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Returnerar 0 vid framgång.
+
+## block_info
+
+Hur ett blocktillstånd är, vanillas eller en plugins: dess block, hårdhet, ljus, vätska, hur det brinner och mer. Det behöver ingen värld, och svaret för ett tillstånd är detsamma så länge servern körs. Returnerar `bad_argument` för ett tal som inte är ett tillstånd, och `wrong_phase` under laddningen, när alla egna block inte finns på plats ännu, och i ett lagringsanrop eller i `init` eller `shutdown` hos en världsgenereringsleverantör.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hur det är.
+
+## block_shape
+
+Lådorna som utgör ett blocktillstånds form, utan någon entitet i åtanke och innan den flyttas efter sin plats. I världen kan den skilja sig: blommor, bambu, spetsig droppsten och några få till står lite vid sidan av mitten, byggnadsställningar och pudersnö beror på vem som frågar, och en öppen shulkerlåda och en kolv i rörelse på sin blockentitet. Returnerar `bad_argument` för ett tal som inte är ett tillstånd eller en `BlockShapeKind`, och `wrong_phase` där `block_info` gör det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Vilken form. |
+
+Resultat: `bytes`. 48 byte per låda: X, Y och Z för dess minsta hörn och sedan för dess största, som little-endian `f64`, i block från blockets minsta hörn. Ingenting för en tom form. En låda kan nå utanför blocket, som ett stakets kollision gör.
+
+## block_fluid_current
+
+Beräknar åt vilket håll vätskan i ett tillstånd strömmar på en plats, utifrån de genomförda blocken i de fyra intilliggande kolumnerna. Ett block som satts tidigare i samma anrop räknas inte. Resultatet är en riktning och säger inget om hur hårt vätskan knuffar. Ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Mittblocket och dess fyra grannar måste ligga i inlästa chunks i den här regionen. |
+| `state` | `u32` | Tillståndets ID att prova i mitten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller noll för ett torrt block eller stillastående vätska.
+
+## block_poi
+
+Intressepunkten för det här blocktillståndet. Anropet är tillgängligt på samma villkor som `block_info` och läser ingen chunk. Det ger `not_found` för ett giltigt tillstånd utan intressepunkt, `bad_argument` för ett ogiltigt tillstånd och `wrong_phase` under inläsning eller när registren saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med `type` (sträng med namnrymd), `max_tickets` (Int, typens kapacitet) och `valid_range` (Int, hur nära en mob måste komma i block). Senare versioner kan lägga till nycklar, och typer du inte känner till.
+
+## chunk_structure_starts
+
+Kopierar de indexerade strukturstarter som hör till en fullständigt inläst chunk i sparad ordning. Hoppar över starter utan avgränsningslådor för delarna, följer inga referenser och läser inte in några chunkar. Ger `not_found` om chunken inte längre är helt inläst och `budget_exceeded` över 65536 byte, utan delresultat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i den här regionen från `chunk_at` eller den aktuella händelsen `chunk_load`. |
+
+Resultat: `bytes`. Chunkens X och Z som `i32` i little-endian, sedan starter fram till slutet. Varje start och varje del börjar med nyttolastens längd som `u32`, utan att räkna med själva längdfältet. En start innehåller id-längden i UTF-8 som `u32`, antalet referenser som `i32`, antalet delar som `u32`, id och delarna i sparad ordning. Varje del innehåller typens längd i UTF-8 som `u32`, en `BlockBox` där gränserna ingår och typen, som är tom om den är okänd. Hoppa över eventuella återstående byte i slutet av varje post.
+
+## block_conditions
+
+Läser en helt inläst chunk utan att läsa in eller generera terräng. Ger `bad_argument` utanför bygghöjden, `not_found` om block-, biom- eller klimatdata saknas, `out_of_region` utanför den anropande regionen och `conflict` om serveranropet ser en väntande blockändring. En behörighetskontroll eller ett `mob_ai`-anrop får `wrong_phase`. Anrop utan tillgång till världar får `unsupported`. Ett ogiltigt världshandtag ger `stale_handle`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen att läsa från. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blockets position i den världen. |
+
+Resultat: [`layout:BlockConditions`](types.md#blockconditions). Förhållandena vid det här blocket.
+
+## block_traits
+
+Det `block_info` utelämnar om ett blocktillstånd: dess ljud, vad dess sidor mer håller uppe och vad blocket ber en kolv om. Läser ingen värld. Ljuden kommer från paketen som lästes in när servern startade. Returnerar `bad_argument` för ett tal som inte är ett tillstånd och `wrong_phase` där `block_info` gör det eller innan datapaketen har lästs. Stödet på en sida gäller bara formen. Placeringsregler som `unstable_bottom_center` gäller fortfarande.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Resultat: `bytes`. En namnlös NBT-compound. `push` är vad blocket ber en kolv om: `push_pull`, `push`, `popped`, `immoveable` eller `ignore_entity`. `BlockInfo.push` är vad en kolv sedan gör. `occludes` (Byte) är 1 om det kan dölja sidorna på blocken bredvid. `center` och `rigid` (Int) har en bit för varje sida som håller uppe en lykta eller en räls, numrerade som i `BlockInfo.sturdy`. `sounds` är dess ljuduppsättning, skriven som i ett datapaket. `sound_set` är uppsättningens nyckel och utelämnas för spelets tysta. Senare versioner kan lägga till nycklar och reaktioner som du inte känner till.
+
+## block_shape_at
+
+Lådorna i ett tillstånds form som de är på en position, utan någon entitet i åtanke. Blommor och bambu står vid sidan av mitten, en shulkerlåda är lika öppen som den som står där, och en kolv i rörelse är där dess blockentitet har den. Alla tillstånd kan prövas, vad som än står där. Läser aldrig in en chunk. Returnerar `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns, `not_found` där chunken inte är helt inläst eller är på väg ut, `out_of_region` utanför den anropande regionen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen i den världen. |
+| `state` | `u32` | Blocktillståndets id vid körning, till exempel det från `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Vilken form. |
+
+Resultat: `bytes`. Lådor som `block_shape` ger dem, i block från blockets minsta hörn. Ingenting för en tom form.
+
+## block_ray
+
+Vad en linje träffar av blocket på en position, vart den än går i övrigt. Block emellan stoppar den inte. Träffar den både blocket och dess vätska returneras båda, den närmaste först och blocket först vid lika avstånd. Läser aldrig in en chunk. Returnerar `bad_argument` för en punkt eller en höjd utanför världen, `conflict` om en blockändring från det här serveranropet fortfarande väntar där, och annars samma som `block_shape_at`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Det enda block som testas. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Var linjen börjar. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Var den slutar. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Vilken av blockets former som räknas. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träff. En miss eller en linje utan längd ger en tom lista.
+
+## block_signals
+
+Redstonesignalerna på en position. Redstonedamm pekar dit blocken runt det tillåter, så varje chunk inom 3 block måste vara helt inläst, inte på väg ut och, i ett regionanrop, tillhöra regionen. Annars returneras `not_found` eller `out_of_region`, aldrig en gissning. Väntande ändringar från samma anrop räknas inte ännu. Returnerar `conflict` om `block_rules` i en plugin avgör styrkan hos det här blocket eller ett upp till 2 block bort, `unsupported` för ett block vars signal servern inte känner till, `bad_argument` för en höjd utanför världen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen i den världen. |
+
+Resultat: [`layout:BlockSignals`](types.md#blocksignals). Signalerna på dess sex sidor.
+
+## block_check
+
+Om ett blocktillstånd kunde stå kvar på en position, och om det skulle kväva någon där. Placerar ingenting. Varje chunk inom 1 block måste vara helt inläst och, i ett regionanrop, tillhöra regionen. Väntande ändringar från samma anrop räknas inte ännu. Returnerar `unsupported` för ett block vars regel servern inte känner till, och annars samma som `block_shape_at`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Positionen i den världen. |
+| `state` | `u32` | Id vid körning för blocktillståndet som prövas. |
+
+Resultat: `u32`. Bitarna i `BlockCheck`.

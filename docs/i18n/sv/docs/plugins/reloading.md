@@ -10,11 +10,11 @@ description: Sätta en plugins nya version på plats på en server som körs med
 ## Vad som händer {#what-happens}
 
 1. Kommandot svarar direkt. Den nya versionen görs redo utanför ticken: värden hittar pluginens fil via dess id, kontrollerar den och avgör dess behörigheter som en start gör, och packar upp, bygger eller kopierar dess native bibliotek, eller kompilerar dess WASM-modul.
-2. I slutet av en tick körs den gamla versionens `on_unload`, sedan den nya versionens `on_load`.
+2. I slutet av en tick får den gamla versionens [liveinstans](live-instance.md#the-life-of-an-instance), om den har en, `save` och `stop`. Sedan körs dess `on_unload`, och därefter den nya versionens `on_load`.
 3. Om det lyckas tar den nya versionen den gamlas plats i laddningsordningen. Dess `@on_reload`-funktion körs med versionen den ersatte, och spelare får det nya kommandoträdet.
 4. Operatörer får veta att den laddades om, från vilken version till vilken, och hur lång tid bytet tog, eller varför det inte gjorde det.
 
-Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller kraschar, fortsätter den gamla versionen att köras som den var: dess kommandon, behörighetsnoder, uppgifter, händelser, mobbanspråk och konfiguration sätts tillbaka, och det som den nya versionen lagrade, skickade eller drog kastas. Dess `on_unload` har körts då, och den laddas inte igen, som när en hot restart misslyckas.
+Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller kraschar, fortsätter den gamla versionen att köras som den var: dess kommandon, behörighetsnoder, uppgifter, händelser, mobbanspråk och konfiguration sätts tillbaka, och det som den nya versionen lagrade, skickade eller drog kastas. Dess `on_unload` har körts då, och den laddas inte igen, som när en hot restart misslyckas. Dess liveinstans får `start` igen.
 
 ## Vad den nya versionen behåller {#what-the-new-version-keeps}
 
@@ -26,6 +26,7 @@ Om den nya versionen inte blir redo, eller dess `on_load` misslyckas eller krasc
 | Dess plats i laddningsordningen, och mobbtyperna som den gör anspråk på igen i `on_load`. | Händelser som den prenumererade på. Den nya versionen prenumererar i `on_load`. |
 | Målen som den lägger till igen i `on_load` som den gamla versionen lade till dem, med samma prioritet och kontroller och i samma ordning. De behåller sina platser i mobbar, körande eller inte, och den nya versionen besvarar deras anrop. | Ändringar av mål och vägar. Den nya versionen gör sina egna i `on_load`. Ett mål som den inte längre lägger till, eller lägger till på ett annat sätt, tas bort ur dess mobbar vid nästa tick utan ett `stop`-anrop, och ett straff eller en vägtyp som den inte längre sätter går tillbaka till vanillas vid nästa tick. |
 | Andra pluginers handtag till tjänsterna som den exporterar igen, med en version som de bad om. | Dess egna uppslag av andra pluginers tjänster. Den nya versionen slår upp dem igen. |
+| | Minnet i dess [liveinstans](live-instance.md#the-life-of-an-instance), som först får veta att den ska spara. |
 | | Dess virtuella objekt. De tas bort från varje spelare när den nya versionen har laddats. |
 
 Konfigurationen läses igen före den nya versionens `on_load`, så `Config.get` returnerar det som filen innehåller nu. Standardvärdena som den nya versionen skriver till den sparas när den tar över, så en version som nekas efter sin `on_load` lämnar filen som den var.
@@ -65,8 +66,8 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 - pluginen är den lokala identitetsleverantören som används, eller översätter en aktiv anslutning;
 - krascher har satt pluginen i karantän, eller en native plugin har laddats om 32 gånger under den här körningen;
 - den nya versionen inte klarar kontrollerna som en start gör: dess API- eller protokollversion, dess förtroende eller dess bygge;
-- pluginen genererar terräng, ändrar nätverkskrokar, tar bort eller ersätter egna registerposter, eller lägger till poster medan standardpolicyn för register används;
-- den nya versionen får andra behörigheter eller betros annorlunda, eller levererar andra data- eller resurspaket;
+- pluginen genererar terräng, ändrar nätverkskrokar eller gör en registerändring som operatörens policy inte tillåter.
+- den nya versionen får andra behörigheter eller betros annorlunda, anger en annan datamapp, eller så har dess paket ett annat datapaket;
 - en plugin som beror på den behöver en version som den nya inte är, och inte laddas om efter den med en ny version som godtar den, eller den nya behöver en plugin som inte körs i versionen den ber om;
 - den nya versionen bryter en plugin som anropar en av dess tjänster, och den pluginen inte laddas om efter den;
 - den nya versionen tar bort ett fält från en händelse som pluginen definierar, eller ändrar ett fälts typ eller om det är föränderligt;
@@ -74,9 +75,11 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 
 Varje nekande som kräver en omstart säger att man ska använda `/restart`, och varje som `--cascade` skulle släppa igenom säger det.
 
+Med `reconfigure` kan en plugin lägga till, ändra eller ta bort egna [recept](registries.md#recipes) vid `/plugin reload`. Om bara recepten ändras kan spelarna fortsätta utan att klienten konfigureras om.
+
 Den gamla versionen kör `on_unload` innan ersättningen kör `on_load`. Om ersättningens registreringar eller tjänsteexporter är inkompatibla, eller arbetarna inte kan byta till de nya registren, återupptas den gamla versionen med sina registreringar och tjänster.
 
-Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta tillägg utan att koppla från spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Borttagningar, ersättningar och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
+Standardvärdet `plugin-reload-registry-policy=refuse` kräver `/restart` för ändringar i synkade register. Sätt `reconfigure` för att tillåta nya poster och [kompatibla ändringar av föremål](registries.md#items-on-vanilla-clients) utan att koppla bort spelare. Befintliga id:n, intervall för blocktillstånd och handtag förblir desamma. Pluginen kan också ersätta, inaktivera eller återställa egna föremål som bygger på vanilla-föremål. Övriga ändringar i befintliga poster, med undantag för pluginens egna recept, och ändringar av nätverkskrokar kräver fortfarande `/restart`. Omladdningar nekas under inspelning eller uppspelning.
 
 ## Native bibliotek {#native-libraries}
 

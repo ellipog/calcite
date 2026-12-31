@@ -1,32 +1,33 @@
 'use client';
 
-// The bar over every store page: its three lists, the way to publish, and the account.
+// Navigation, publishing and the signed-in account on every store page.
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
-import { session, signInTo, type Session } from '@/lib/store/admin';
-import { ADMIN, STUDIO, tabPath, type Tab } from '@/lib/store/config';
+import { signInTo, type Session } from '@/lib/store/admin';
+import { ADMIN, FORUM_BASE, STORE_BASE, STUDIO, tabPath } from '@/lib/store/config';
 import { CREATORS } from '@/lib/store/creators';
 import { Avatar } from './avatar';
-import { useStore } from './context';
+import { useStore, useStoreAccount } from './context';
 import { Icon } from './icons';
+import { browseAll } from './prefs';
 
-export type StoreList = Tab | 'creators';
+export type StoreList = 'plugins' | 'creators' | 'forums';
 
 /** The store's lists. `current` is the one the page is, or with `inside` the one it belongs to. */
 export function StoreTabs({ current, inside = false }: { current?: StoreList; inside?: boolean }) {
-	const { d, href } = useStore();
-	const tabs = [
-		['plugins', tabPath('plugins'), d.tabs.plugins],
-		['ports', tabPath('ports'), d.tabs.ports],
+	const { d, forum, forumMode, href } = useStore();
+	const tabs: [StoreList, string, string][] = [
+		['plugins', STORE_BASE, d.tabs.plugins],
 		['creators', CREATORS, d.creators.title],
-	] as const;
+	];
+	if (forumMode !== 'off') tabs.push(['forums', FORUM_BASE, forum.title]);
 	return (
 		<nav className="tabs" aria-label={d.tabs.label}>
 			{tabs.map(([key, path, label]) => (
-				<Link key={key} href={href(path)} prefetch={current !== key} aria-current={current === key ? (inside ? 'true' : 'page') : undefined}>{label}</Link>
+				<Link key={key} href={href(path)} prefetch={current !== key} aria-current={current === key ? (inside ? 'true' : 'page') : undefined} onNavigate={key === 'plugins' && current === key && !inside ? browseAll : undefined}>{label} </Link>
 			))}
 		</nav>
 	);
@@ -60,7 +61,7 @@ export function StoreAccountActions({ current }: { current: Session }) {
 		<details className="store-account" ref={menu}>
 			<summary className="account"><Avatar account={current.account} /> <span>{d.studio.title}</span> <Icon name="down" size={12} /></summary>
 			<div>
-				<Link href={studio} onClick={close}>{d.studio.title}</Link>
+				<Link href={studio} onClick={close}>{d.studio.title}</Link>{' '}
 				<Link href={href(ADMIN)} onClick={close}>{d.admin.title}</Link>
 			</div>
 		</details>
@@ -71,30 +72,22 @@ export function StoreAccountActions({ current }: { current: Session }) {
 export function listAt(path: string): { current?: StoreList; inside: boolean } {
 	const under = (base: string) => path === base || path.startsWith(`${base}/`);
 	if (under(CREATORS)) return { current: 'creators', inside: path !== CREATORS };
-	if (under(tabPath('ports'))) return { current: 'ports', inside: path !== tabPath('ports') };
+	if (under(FORUM_BASE)) return { current: 'forums', inside: path !== FORUM_BASE };
 	if (under(STUDIO) || under(ADMIN)) return { inside: false };
-	if (under(tabPath('plugins'))) return { current: 'plugins', inside: path !== tabPath('plugins') };
+	if (under(STORE_BASE)) return { current: 'plugins', inside: path !== STORE_BASE && path !== tabPath('ports') };
 	return { inside: false };
 }
 
 export function StoreBar() {
 	const { d, href } = useStore();
 	// A page built ahead of time has the locale in its path where the browser's address doesn't.
-	const path = stripLocale(usePathname() ?? '').path.replace(/\/$/, '') || tabPath('plugins');
-	const [account, setAccount] = useState<Session | null | undefined>(undefined);
-	useEffect(() => {
-		let live = true;
-		session().then(
-			(value) => { if (live) setAccount(value); },
-			() => { if (live) setAccount(null); },
-		);
-		return () => { live = false; };
-	}, []);
+	const path = stripLocale(usePathname() ?? '').path.replace(/\/$/, '') || STORE_BASE;
+	const account = useStoreAccount();
 	return (
 		<div className="store-bar">
 			<StoreTabs {...listAt(path)} />
 			<div className="store-bar-end">
-				<Link className="publish" href={href(`${STUDIO}/new`)}>{d.studio.publishPlugin}</Link>
+				<Link className="publish" href={href(`${STUDIO}/new`)}>{d.studio.publishPlugin}</Link>{' '}
 				{account ? <StoreAccountActions current={account} /> : <a className="account" href={signInTo(href(path))} data-pending={account === undefined ? '' : undefined}>{d.studio.signIn}</a>}
 			</div>
 		</div>

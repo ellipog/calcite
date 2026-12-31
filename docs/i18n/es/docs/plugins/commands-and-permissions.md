@@ -57,10 +57,12 @@ El plugin solicita la capacidad `commands` en `plugin.toml`, que se concede al s
 
 `@command("name")` se pone en una función y la registra como `/name` cuando se carga el plugin. Sus parámetros indican cómo se ejecuta:
 
-- El primero es el contexto. Con `ctx: RegionCtx`, solo lo ejecutan jugadores, en la región en la que están. Con `ctx: GlobalCtx`, se ejecuta en la instancia global, y la consola y RCON pueden ejecutarlo además de los jugadores.
+- El primero es el contexto. Con `ctx: RegionCtx`, solo lo ejecutan jugadores, en la región en la que están. Con `ctx: GlobalCtx`, se ejecuta en la instancia global, y la consola y RCON pueden ejecutarlo además de los jugadores. Con `ctx: ServerCtx`, en un plugin al que se concede `whole_world`, se ejecuta en el ámbito del servidor, y los jugadores, la consola y RCON pueden ejecutarlo.
 - Después, un `src: Source` opcional indica quién lo ejecutó: `Source.Player(p)`, `Source.Console` o `Source.Rcon`. `src.player()` da el jugador, si lo ejecutó un jugador.
 - Los demás son los argumentos del comando, en orden. Un argumento de tipo opcional (`Player?`) o con valor predeterminado se puede omitir, y todos los argumentos que van después también deben ser opcionales.
 - `requires: "node"` indica el nodo de permiso que necesita, y `aliases: "a, b"` registra el mismo comando con otros nombres.
+- El nombre y cada alias pueden tener hasta ocho palabras. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registra tres rutas con el mismo manejador, argumentos, sugerencias y permiso. `/help trip show` solo muestra el texto si el remitente puede ejecutar el comando.
+- `@command` comprueba el texto de ayuda durante la compilación. El servidor lo comprueba al registrar el comando.
 
 La función no devuelve nada o devuelve un `Text`, que el remitente ve como respuesta. Falla con un `Text`, que el remitente ve en rojo. Una llamada al host fallida dentro de ella, propagada con `try`, aparece como "the server refused it" con el nombre del estado.
 
@@ -89,37 +91,82 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 
 | Función auxiliar | Hace |
 | --- | --- |
-| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
+| `CommandInput.read(data)` | Lee la entrada de una llamada de comando: `command` (el nombre con el que se registró), `path` (todas las palabras de su ruta), `sender` (un `Source`), `args` por nombre, y `suggest`, el argumento y el texto parcial de una solicitud de completado. |
 | `arg_text(cmd, name)` | Un argumento `String`, o el texto sin procesar de un argumento del plugin. |
 | `arg_value<T>(cmd, name)` | Un argumento leído como `T`, como `i32`, `BlockPos` o `Greedy`. |
 | `arg_player(cmd, name)` | Un argumento `Player`. |
 | `arg_parsed<T>(cmd, name)` | Un argumento del plugin, leído por `T.parse_arg`. |
 | `need(value, name)` | El valor, o el fallo "missing argument" para uno obligatorio que falta. |
 | `reply(ctx, text, failure)` | Envía `text` al remitente, en rojo cuando `failure` es true. |
-| `suggest(ctx, options)` | Responde a una solicitud de completado. Se envían las primeras 256 opciones. |
-| `command_spec(path, args, optional_from, permission, scope)` | Construye la especificación que recibe `command_register`. `arg_spec` construye cada argumento. |
+| `suggest(ctx, options)` | Responde a una solicitud de completado. Se envían las primeras 256 opciones, que sustituyen todo el argumento. Para completar una palabra posterior de uno `greedy`, pon como salida un compuesto con `options` y `from`, las unidades UTF-16 anteriores a esa palabra. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Construye la especificación que recibe `command_register`; `replace` es opcional y, si es true, toma `/<name>` de vanilla, como la clave de la especificación de abajo. `arg_spec` construye cada argumento. |
 
 Las funciones `arg_` devuelven `none` para un argumento que no se dio, y fallan con un `Text` para uno que no se puede leer como el tipo.
 
+### Elegir un parser {#choosing-a-parser}
+
+Usa `parsers` en `@command` para elegir el parser de cada parámetro por su nombre. Separa los pares `name=parser` con comas. Indica cada parámetro una sola vez y usa el tipo de la tabla. Los alias usan los mismos parsers.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+El comando `/measure 1.25s 2..4 1..2 eyes` responde `25 ticks true true eyes`. El alias `/sample 0 4 ..1.125` usa el valor predeterminado `feet`.
+
+| Tipo | Parser | Entrada y resultado |
+| --- | --- | --- |
+| `i32` | `time` | Ticks con `t` o sin sufijo, segundos con `s` (20 ticks) y días con `d` (24000 ticks). |
+| `IntRange` | `int_range` | Intervalo de enteros con límites inclusivos de tipo `i32?`. |
+| `DoubleRange` | `float_range` | Intervalo de decimales con límites inclusivos de tipo `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Un criterio como `dummy` o una estadística válida como `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Nombres de color por orden de ID, del 0 al 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` devuelve 0, `sidebar` 1 y `below_name` 2. Para `sidebar.team.<color>`, suma 3 al ID del color. `sidebar.team.gold` devuelve 9. |
+
+En `CommandInput.args`, `i32` y `String` se representan con `Tag.Int` y `Tag.String`. Cada intervalo es un `Tag.Compound` con `min` y `max` de tipo `Tag.Int` para enteros o `Tag.Double` para decimales. Un solo valor fija ambos límites. `2..` omite el superior y `..4` el inferior. El límite omitido se lee como `none`. Los intervalos sin límites o con los límites invertidos dan error.
+
 ### La especificación {#the-spec}
 
-Una especificación da a los comandos más de lo que permite `@command`, como una ruta de varias palabras o un número con límites. Es un compuesto NBT:
+Usa un compuesto NBT para especificar reglas de argumentos más precisas, como límites numéricos.
 
 | Clave | Contiene |
 | --- | --- |
-| `path` | Una lista con las palabras literales del comando, de 1 a 8. |
+| `path` | Una lista con las palabras literales del comando, de 1 a 8. La primera puede empezar con una `/`, lo que da un comando como `//set`. |
 | `args` | Una lista con sus argumentos, hasta 16. |
 | `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
 | `permission` | El nodo que necesita, o una cadena vacía. |
-| `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
+| `scope` | `"region"` solo para jugadores, en su región, `"global"` para la instancia global, también desde la consola y RCON, o `"live"` para lo mismo en la [instancia live](live-instance.md#the-calls-it-gets) del plugin. |
+| `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
+| `help` | Texto sin formato opcional para `/help`, de hasta ocho líneas y 2048 bytes en UTF-8. El único carácter de control de los grupos C0 y C1 permitido es LF. Se prohíben los tabuladores, DEL y el signo de sección (`U+00A7`) que introduce los códigos de color. |
 
-Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
+Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
+
+Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` y `word`.
 
 `props` depende del parser:
 
 - `integer`, `long`, `float` y `double` aceptan `min` y `max`, del mismo tipo que el parser. Ambos deben ser finitos, y `min` no puede ser mayor que `max`. El cliente rechaza un número fuera de ellos antes de enviarlo.
+- `time` convierte la duración a ticks y redondea al entero más cercano. En caso de empate, elige el mayor. Después comprueba los límites inclusivos `min` y `max` de `props`, ambos de tipo `i32` con signo. Deben estar en `-2147483648..2147483647`. El intervalo predeterminado es `0..2147483647`. Para aceptar de −20 a 200 ticks, importa `time_arg` de `calcite.kit` y pasa `[time_arg("delay", -20, some(200))]` como `args` a `command_spec`.
 - `entity` acepta los bytes `single` (una sola coincidencia) y `players` (solo jugadores).
 - `resource` acepta `registry`, el registro en el que debe estar el ID.
+- `pattern` valida `props.pattern` en el cliente y el servidor. El campo opcional `props.error` admite texto con formato de hasta 256 bytes en UTF-8. La función del SDK `pattern_arg(name, pattern, error, ask_server)` acepta un `Text` o `none` y de forma predeterminada no solicita sugerencias. El cliente y el servidor muestran `props.error` cuando nada coincide al principio del argumento. Si solo coincide la primera parte, como en `vault:main!`, muestran el mensaje de Minecraft sobre un espacio que falta. Lee la coincidencia con `arg_text` o conviértela con `arg_parsed<T>`. Responde a las solicitudes de sugerencias antes de analizar una entrada parcial.
+
+  Tanto el patrón como su coincidencia más larga admiten hasta 128 caracteres ASCII. Usa letras, dígitos, `_`, `-`, `:`, `/` y `#`. Una clase `[...]` también admite `.` y rangos ascendentes dentro de `a-z`, `A-Z` o `0-9`. Coloca el guion literal al final de la clase. Repite un carácter o una clase con `{n}` o `{min,max}` usando números decimales positivos sin ceros iniciales, con `min` menor o igual que `max`. Tras una repetición variable, el carácter o la clase siguiente no puede compartir caracteres con ella. Por ejemplo, `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` acepta `vault:main/blue-2.0`.
 
 Este componente registra `/kit give <player> <count>`, con una cantidad de 1 a 64:
 
@@ -144,7 +191,9 @@ impl Part for KitCommand {
 }
 ```
 
-Después, su `part_call` procesa la llamada, como en el ejemplo Homes.
+Después, su `part_call` procesa la llamada, como en el ejemplo Homes. `CommandInput.read` da en `path` todas las palabras de la ruta, así que se pueden distinguir los comandos que comparten la primera. `command` es solo la primera palabra. Un servidor más antiguo no envía nada más, y entonces `path` tiene una sola palabra. En ese caso, compara el `target` de la llamada con el handle que devolvió `command_register`.
+
+Un comando registrado con la ruta `["/set"]`, o con `@command("/set")`, es `//set` en el chat y `/<plugin>:/set` con el ID del plugin. La consola y RCON quitan una `/` del principio de la línea, así que allí también es `//set`. Una línea de un archivo de función no puede empezar con `/`, así que ahí escribe `<plugin>:/set`. `command_run_console` usa su línea tal cual, así que en ella es `/set`. Un servidor más antiguo rechaza un nombre así con `bad_layout`.
 
 ## Nodos de permiso {#permission-nodes}
 
@@ -157,8 +206,9 @@ Quién tiene un nodo por defecto lo indica un `PermissionDefault`:
 | `default: Access.Everyone` (el valor predeterminado) | `everyone` | Todos los jugadores. |
 | `default: Access.Op, level: n` | de `op_level_1` a `op_level_4` | Los operadores de nivel `n` o superior. `level` es 1 si no se indica. |
 | `default: Access.Nobody` | `nobody` | Nadie, hasta que un proveedor de permisos lo concede. |
+| Solo `permission_register` | `not_op` | Todos los jugadores que no son operadores. |
 
-Un plugin que reclama el proveedor de permisos puede conceder o denegar cualquier nodo a cualquier jugador. Donde no tiene opinión, se aplica el valor predeterminado. Consulta [Proveedores](providers.md). Un nodo que ningún plugin registró solo lo tienen los operadores de nivel 4.
+Un plugin que reclama el proveedor de permisos puede conceder o denegar cualquier nodo a cualquier jugador. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. Donde no tiene opinión, se aplica el valor predeterminado. Consulta [Proveedores](providers.md). Un nodo que ningún plugin registró solo lo tienen los operadores de nivel 4. Un proveedor que permita los comandos de Minecraft debería pedir `session_op` en su `plugin.toml`.
 
 Un comando con `requires` se omite del árbol que se envía a cada jugador que no tiene el nodo, y ese jugador no puede ejecutarlo. Cuando cambia lo que un jugador puede usar, porque se registra un nodo, un plugin se carga o se descarga, un proveedor de permisos lo indica con `permission_invalidate` o cambia su nivel de operador, el servidor le envía un árbol nuevo. La consola y RCON pueden ejecutar todos los comandos globales, sea cual sea su nodo, y ningún comando de región.
 
@@ -168,13 +218,16 @@ Las respuestas se guardan en caché en cada región durante el resto del tick, a
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.`, más de 16 argumentos, dos argumentos con el mismo nombre, un argumento `message` cuyo nombre pasa de 16 caracteres, límites que no encajan con el parser, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `wrong_phase` después de la carga. |
-| `command_reply(text, failure)` | Responde a quien ejecutó el comando actual, en rojo cuando `failure` es true. `text` es un componente de texto NBT. Las respuestas se envían en orden cuando la llamada termina, y se descartan si falla. En una región o en la instancia global. | `bad_argument` si `text` no es un componente de texto o pasa de 1 MiB. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
-| `command_run_console(line)` | Encola un comando sin la `/` para ejecutarlo como la consola en la barrera. Se descartan los comandos de una llamada fallida. Instancia global. Requiere `console`, que ejecuta cualquier comando que exista, así que con `require-trusted-plugins=true` un operador tiene que [concederla](capabilities-and-budgets.md#capabilities) o confiar en el plugin. | `bad_argument` si la línea está vacía o contiene un salto de línea; `budget_exceeded` si la llamada agota su presupuesto de efectos. |
-| `permission_register(node, granted_to)` | Registra un nodo con su `PermissionDefault`. Registrarlo otra vez cambia su valor predeterminado. `@permission` la llama. Instancia global, solo durante la carga. | `bad_argument` para un nodo no válido o un valor predeterminado mayor que 5. `conflict` para un nodo que registró otro plugin. `wrong_phase` después de la carga. |
-| `permission_register_namespace(prefix, granted_to)` | Fija el valor predeterminado de todos los nodos que están bajo `prefix`, incluidos los que se usan por primera vez más tarde, como `homes.warp.spawn` bajo `homes.warp`. El prefijo en sí no queda cubierto. Dura hasta que se descarga el plugin. Instancia global, solo durante la carga. | `bad_argument` para un prefijo que no es el ID del plugin ni está bajo él, uno de más de 126 bytes o un valor predeterminado mayor que 5. `wrong_phase` después de la carga. |
-| `permission_check(player, node)` | Si el jugador tiene el nodo: 1 para sí, 0 para no. Pregunta al proveedor de permisos, si hay uno reclamado, y si no se guía por el valor predeterminado y el nivel de operador del jugador. En una región, en la instancia global y en el ámbito net. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `denied` dentro de la propia comprobación de un proveedor de permisos. |
+| `command_register(spec)` | Registra un comando a partir de una especificación NBT: su ruta literal, sus argumentos con sus parsers, el primer argumento opcional, su nodo de permiso y su ámbito. Devuelve el handle del comando. `@command` la llama. Instancia global, solo durante la carga. Requiere `commands`. | `bad_layout` para una especificación que no se puede leer, con el motivo en el log del servidor: una ruta de más de 8 palabras, una palabra que no tenga de 1 a 64 letras minúsculas, dígitos, `_`, `-` o `.` (la primera puede llevar una `/` delante), más de 16 argumentos, dos argumentos con el mismo nombre, un argumento `message` cuyo nombre pasa de 16 caracteres, límites que no encajan con el parser, o un parser que el comando de un plugin no puede usar. `conflict` para una ruta que el plugin ya registró, o un literal y un argumento con el mismo nombre en el mismo lugar. `bad_argument` para un ID de plugin con un `.`, que no puede servir de prefijo de un comando. `missing_capability` cuando `replace` es true en un plugin sin `whole_world`. `wrong_phase` después de la carga. |
+| `command_reply(text, failure)` | Responde a quien ejecutó el comando actual, en rojo cuando `failure` es true. `text` es un componente de texto NBT. Las respuestas se envían en orden cuando la llamada termina, y se descartan si falla. En una región, en la instancia global y en los ámbitos server y live. | `bad_argument` si `text` no es un componente de texto o pasa de 1 MiB. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
+| `command_run_console(line)` | Encola un comando sin la `/` para ejecutarlo como la consola en la barrera. Se descartan los comandos de una llamada fallida. En la instancia global y en los ámbitos server y live. Requiere `console`, que ejecuta cualquier comando que exista, así que con `require-trusted-plugins=true` un operador tiene que [concederla](capabilities-and-budgets.md#capabilities) o confiar en el plugin. | `bad_argument` si la línea está vacía o contiene un salto de línea; `budget_exceeded` si la llamada agota su presupuesto de efectos. |
+| `permission_register(node, granted_to)` | Registra un nodo con su `PermissionDefault`. Registrarlo otra vez cambia su valor predeterminado. `@permission` la llama. Instancia global, solo durante la carga. | `bad_argument` para un nodo no válido o un valor predeterminado mayor que 6. `conflict` para un nodo que registró otro plugin. `wrong_phase` después de la carga. |
+| `permission_register_namespace(prefix, granted_to)` | Fija el valor predeterminado de todos los nodos que están bajo `prefix`, incluidos los que se usan por primera vez más tarde, como `homes.warp.spawn` bajo `homes.warp`. El prefijo en sí no queda cubierto. Dura hasta que se descarga el plugin. Instancia global, solo durante la carga. | `bad_argument` para un prefijo que no es el ID del plugin ni está bajo él, uno de más de 126 bytes o un valor predeterminado mayor que 6. `wrong_phase` después de la carga. |
+| `permission_list(in_namespaces, after, limit)` | Enumera primero los nodos registrados y luego los espacios de nombres, con el ID del plugin y el valor predeterminado declarado en cada caso. La función `calcite.permissions.registrations` del SDK lee hasta 128 filas por llamada en una llamada global, de servidor o live. Empieza con `false` y un nombre vacío. Después, pasa los valores de `is_namespace` y `name` de la última fila hasta que recibas una página vacía. Mientras se cargan los plugins, la lista solo contiene lo registrado hasta ese momento. | `bad_argument` si el límite está fuera del intervalo de 1 a 128 o si el nombre no está vacío y no es válido. |
+| `permission_check(player, node)` | Si el jugador tiene el nodo: 1 para sí, 0 para no. Pregunta al proveedor de permisos, si hay uno reclamado, y si no se guía por el valor predeterminado y el nivel de operador del jugador. En una región, en la instancia global y en los ámbitos net, server y live. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 
 Cuando se aplican varios, tiene prioridad la respuesta del proveedor de permisos, después el registro del propio nodo y, por último, el prefijo más largo.
+
+Para buscar la declaración de `homes.edit`, importa `PermissionLookup` de `calcite.permissions` y empieza con `var lookup = try PermissionLookup.new("homes.edit")`. Los nombres no válidos, incluidos los que contienen mayúsculas, producen `bad_argument`. Llama a `lookup.add(page)` por cada página de registros dentro de la misma función de retorno. Tras la última página, `lookup.found()` devuelve el registro correspondiente o `none`. Un espacio de nombres solo se aplica si el prefijo va seguido de un punto. El valor predeterminado declarado puede diferir del permiso efectivo del jugador. Usa `permission_check` para decidir si le das acceso.
 
 Referencia (en inglés): [comando](../../../../../docs/plugins/api/command.md), [permiso](../../../../../docs/plugins/api/permission.md).

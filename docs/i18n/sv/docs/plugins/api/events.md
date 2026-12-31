@@ -1,6 +1,6 @@
 ---
 title: Händelser
-description: Varje händelse i calcite_v1, omfången som dess hanterare körs i, och dess fält.
+description: Alla händelser en plugin kan hantera, till exempel att en spelare ansluter eller ett block slås sönder, med fälten och om de kan avbrytas.
 ---
 
 # Händelser
@@ -83,6 +83,7 @@ En spelare lämnade.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Meddelandet om att spelaren lämnat, utelämnat för att inte skicka något. Valfritt. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nej | Varför sessionen avslutades. Sedan 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nej | De ursprungliga flaggorna för relativa värden. Koordinaterna i `to` är alltid absoluta. |
 
 ## player_change_world
 
@@ -182,7 +184,7 @@ Ett kommando ska just köras, från en spelare i spelarens region eller från ko
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skickade det, utelämnad för konsolen. Valfritt. |
-| `command` | `str` | ja | Kommandot, utan `/`. |
+| `command` | `str` | ja | Kommandot, utan det `/` som en spelare skriver. Ett som ändrats till att börja med `/` körs bara om en plugins kommando har det namnet, till exempel `//set`. Annars kastas det. |
 
 ## player_interact_block
 
@@ -199,6 +201,8 @@ En spelare använde ett föremål på ett block, eller klickade på det med tom 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Föremålet i den handen, utelämnat om den är tom. Valfritt. |
+| `use_block` | `bool` | ja | Låter det klickade blocket reagera, till exempel öppna en meny. Förvalt värde är `true`. Om klicket fortsätter kan en aktiv instans fortfarande hantera det och öppna sin egen meny. |
+| `use_item` | `bool` | ja | Låter blocket använda föremålet i handen och föremålet verka eller placeras. Förvalt värde är `true`. |
 
 ## player_interact_entity
 
@@ -213,6 +217,7 @@ En spelare använde ett föremål på en entitet, eller klickade på den med tom
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `drop_leads` | `bool` | ja | Om koppel som lossas med detta klick släpps som föremål. Standardvärdet är `true`. Ange `false` för att hindra detta utan att avbryta klicket. Från 1.110. |
 
 ## block_break
 
@@ -272,6 +277,8 @@ En spelare ska just plocka upp en föremålsentitet.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
 | `item` | `item` | nej | Dess stack. |
+| `remaining` | `i32` | nej | Hur många föremål som skulle bli kvar på marken med det inventarium som spelaren hade innan hanterarna kördes. Från 1.108. |
+| `show_pickup` | `bool` | ja | Om spelare som följer föremålet ska få animationen när hela stapeln plockas upp. Börjar som true. Klienter spelar ljudet när föremålet plockas upp tillsammans med animationen. Från 1.108. |
 
 ## item_consumed
 
@@ -302,6 +309,10 @@ En spelare klickade i en öppen behållare eller sitt inventarium, även i en vi
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
+| `reserved_view` | `i64` | nej | Vynumret för den reserverade menyn. Från och med 1.62. Valfritt. |
+| `reserved_by` | `str` | nej | Insticksprogrammet som äger den reserverade vyn. Från och med 1.62. Valfritt. |
+| `loot_prepare` | `bool` | nej | Är `true` vid det andra anropet, som bara ägaren får när de övriga kontrollerna har godkänt klicket. Från och med 1.62. Valfritt. |
+| `loot_approve` | `bool` | ja | Bara ägaren kan godkänna klicket. Ägaren måste ange `true` i båda anropen och kan återkalla godkännandet med `false`. Från och med 1.62. Valfritt. |
 
 ## container_open
 
@@ -316,6 +327,9 @@ En spelare håller på att öppna en behållare.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Behållarens block, utelämnat för en behållare utan block, som en entitets. Valfritt. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nej | Behållarens inventarium. |
+| `reserved_by` | `str` | nej | Insticksprogrammet som reserverade den här oöppnade behållaren. Från och med 1.62. Valfritt. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | ja | Bara ägaren kan begära `roll` (nytt byte) eller `resume` (återuppta en sparad vy). Med `none` drar ägaren tillbaka sin begäran. Från och med 1.62. Valfritt. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | nej | Bara ägaren får resultatet. Vid `resume` är inventariet tomt och vid `roll` innehåller det det nya bytet. Från och med 1.62. Valfritt. |
 
 ## container_close
 
@@ -351,7 +365,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
+En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håller den borta. Den är inte där ännu: bara händelsens hanterare kan läsa den, och det de ber om görs när den är på plats. Det som kommer tillbaka med en sparad chunk eller en spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -361,10 +375,12 @@ En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den h
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
+| `parent` | [`handle:entity`](README.md#handles) | nej | Satt när en shulker delar sig: den ursprungliga shulkern, som redan har teleporterat sig. Om du avbryter skapas ingen kopia och originalet stannar på målplatsen. Senare versioner kan ta med det för andra entiteter också, så kontrollera entitetens typ. Valfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nej | Vad som gav det nya erfarenhetsklotet, om det är känt. Sedan 1.114. Senare versioner kan sätta det för andra klot, så behandla ett fält som saknas som okänt. Valfritt. |
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
+En entitet är borta för gott: dödad, kasserad eller despawnad. Händelsen utlöses efter mobbarnas turer i den ticken, och bara dess hanterare kan fortfarande läsa entiteten, som den var när den försvann. Det som laddas ur med sin chunk eller spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -373,11 +389,11 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
-| `reason` | `str` | nej | Vanillas orsak till borttagningen, som `killed` eller `discarded`. |
+| `reason` | `str` | nej | Vanillas orsak till borttagningen: `killed`, även med `/kill`, eller `discarded` för allt annat. |
 
 ## entity_damage
 
-En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
+En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen aldrig kom.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -388,8 +404,10 @@ En entitet ska just ta skada. Servern utlöser inte den här händelsen ännu.
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `amount` | `f32` | ja | Skadan, före rustning. |
-| `knockback` | `f64` | ja | Knuffens styrka. |
+| `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
+| `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
+| `context_owner` | `str` | nej | ID för insticksprogrammet som angav sammanhanget. Valfritt. |
+| `context` | `nbt` | nej | Den sammansatta tagg som programmet angav för träffen. Valfritt. |
 
 ## entity_death
 
@@ -412,7 +430,7 @@ En mobb dog.
 
 ## entity_heal
 
-En spelare ska just läka. Andra entiteter utlöser den inte ännu.
+En spelare eller en mobb ska just läka.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -423,6 +441,7 @@ En spelare ska just läka. Andra entiteter utlöser den inte ännu.
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `amount` | `f32` | ja | Hälsopoäng, ändligt och minst 0. |
 | `reason` | `str` | nej | Orsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nej | Det som återställer hälsan. Sedan 1.111. Äldre värdar anger orsaken bara i `reason`. Valfritt. |
 
 ## effect_apply
 
@@ -451,7 +470,7 @@ Innan en effekt från en brygd eller ett förbrukningsföremål når ett mål. A
 
 ## projectile_hit
 
-En projektil träffade en entitet eller ett block. Att avbryta låter den passera. Servern utlöser inte den här händelsen ännu.
+En projektil är på väg att träffa en entitet eller ett block. Om du avbryter en träff på en entitet flyger den vidare förbi den. Om du avbryter en träff på ett block lämnas blocket som det är, och projektilen gör inte det den annars skulle ha gjort där.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -484,7 +503,7 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 
 ## entity_target
 
-En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
+En mobb väljer ett nytt mål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -497,7 +516,7 @@ En mobb väljer ett nytt mål. Servern utlöser inte den här händelsen ännu.
 
 ## portal_use
 
-En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter utlöser den inte ännu.
+En spelare eller en annan entitet ska just gå genom en portal, innan utgången byggs.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -507,7 +526,11 @@ En spelare ska just gå genom en portal, innan utgången byggs. Andra entiteter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | nej | Världen spelaren går till. |
+| `to` | [`handle:world`](README.md#handles) | nej | Världen den går till. |
+| `entry` | `block_pos` | nej | Portalblocket i `from` som startade resan. För en åskådare är det blocket som åskådaren klickade på. Från 1.115. |
+| `gateway_exact` | `bool` | nej | Endast för en End-port. Anger om porten använder exakt det länkade blocket. Valfritt. |
+| `gateway_link` | `block_pos` | nej | Det sparade utgångsblocket, om det finns. Sökningen kan ge en annan landningsplats. Valfritt. |
+| `gateway_destination` | `vec3` | ja | Exakt landningsplats för den här resan i samma värld. Kräver `world_write`. Valfritt. |
 
 ## chunk_load
 
@@ -599,11 +622,11 @@ En världs väder ändras.
 
 ## tick_start
 
-En tick börjar. En regionhanterare kan prenumerera, men servern utlöser den bara i den globala fasen i dag.
+En tick börjar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | nej | `core` |
+| 39 | 1.0 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -796,11 +819,11 @@ En spelare dog, efter att föremål med Curse of Vanishing är borta och innan n
 
 ## player_swing
 
-En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen hand; servern använder huvudhanden.
+Klienten bad om en sving med huvudhanden. Om du avbryter den ser andra spelare den inte. Attackstyrkan nollställs ändå. Kan avbrytas från 1.113.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nej | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -931,7 +954,7 @@ Ett skrivskyddat besked till ägaren av en meny som följs. De vanliga hanterarn
 | `button` | `i32` | nej | Musknappen eller snabbfältstangenten. Valfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. Valfritt. |
 | `carried` | `item` | nej | Stacken på markören, utelämnad om den är tom. Valfritt. |
-| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Valfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild i menyns platsordning, giltig bara under det här återanropet. Vid `click` kommer menyns platser först och sedan spelarens. Vid `closed` är det bara menyns egna, och bara om spelare kunde flytta föremål i den. Valfritt. |
 
 ## block_break_check
 
@@ -1035,8 +1058,9 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Den hållna stacken. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
-| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
-| `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
+| `handled` | `bool` | ja | Sätt true för att ersätta normal användning. En begärd nedkylning gäller det ursprungliga föremålet. Föremålet blir kvar i handen om varken `after_use` eller en transaktion ändrar det. |
+| `cooldown_ticks` | `i32` | ja | 1 till 72000 startar en nedkylning på så många tickar för stackens vanliga grupp, oavsett om användningen ersätts. Den startar när användningen startar och ersätter föremålets egen nedkylning. 0 startar ingen, och en normal användning behåller föremålets egen. |
+| `after_use` | `item` | ja | Föreslagen stapel. Kräver `world_write`. En tom sammansatt NBT-tagg tömmer handen. En tom byteföljd drar tillbaka förslaget. Ogiltiga staplar, staplar som inte kan sparas, ökat antal och ändringar av föremålets ID eller gällande `use_cooldown` ger `bad_argument`. Efter en transaktion i samma användning blir svaret `conflict`. Förslaget slopas om `handled` är false när hanteraren återvänder. `Observe` ser förslaget innan det tillämpas. Om användningen avbryts eller innehållet i handen ändras slopas både ändringen och nedkylningen. Valfritt. |
 
 ## player_crafted
 
@@ -1125,6 +1149,10 @@ En slutförd spelarhandling som inte kan avbrytas. Valfria fält gäller bara de
 | `slot` | `str` | nej | Utrustningsplatsen för det reparerade föremålet. Valfritt. |
 | `amount` | `i32` | nej | Hållbarhetspoäng som reparationen gav tillbaka. Valfritt. |
 | `block` | `block_pos` | nej | Målblocket, om åtgärden har ett. Valfritt. |
+| `mend_slot` | `i32` | nej | Föremålets plats i inventariet när det reparerades, eller -1 utanför inventariet. Endast för `mending`. Valfritt. |
+| `xp_spent` | `i32` | nej | Erfarenhet som förbrukades i detta steg av `mending`. En gratis reparation ger värdet noll. Valfritt. |
+| `xp_left` | `i32` | nej | Erfarenhet som fanns kvar direkt efter detta steg av `mending`, före nästa reparation eller händelsen för mottagen erfarenhet. Valfritt. |
+| `xp_source` | `str` | nej | Källan till erfarenheten för `mending`, antingen `orb` eller `mining`. Valfritt. |
 
 ## block_placed
 
@@ -1189,3 +1217,771 @@ En spelare är i andra märkta boxar från denna plugins egen `world_guards_set`
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen de är i nu, där boxarna de gick in i finns. |
 | `change` | `nbt` | nej | En compound med två heltalsarrayer av märken: `entered` och `left`. Boxarna i `left` kan vara i världen de var i tidigare. |
+
+## player_experience_gain
+
+En spelare ska just få erfarenhet från ett klot eller från en skörd med `instant_xp`, efter att Lagning tagit sin del. Avbryts den får spelaren inget, men klotet förbrukas ändå. Kommandon, framsteg och plugins utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `amount` | `i32` | ja | Erfarenhetspoäng, minst 0. |
+| `reason` | `str` | nej | Var de kommer från: `orb` eller `mining`. |
+
+## player_level_change
+
+En spelares nivå är inte längre den som plugins senast kände till, oavsett orsak: erfarenhet, förtrollning, ett städ, ett kommando, ett plugin eller att återuppstå utan den. Levereras vid nästa pluginbarriär, med ändringar däremellan sammanslagna till en. Att ansluta utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `old_level` | `i32` | nej | Nivån innan. |
+| `new_level` | `i32` | nej | Nivån nu. |
+
+## world_state_change
+
+En världs tid flyttades, dess klocka startade eller stannade, eller dess väder, svårighetsgrad, PvP eller mobbar som dyker upp är inte längre som förut, vad som än ändrade det. Att tiden går utlöser den inte. Levereras vid nästa pluginbarriär i den ordning saker ändrades, en händelse för varje värld och fält, med ändringar däremellan sammanslagna till en. `weather_change` kan neka vädret i förväg.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | nej | Vad som ändrades. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade det, det sista där det var flera. |
+| `before` | `i64` | nej | Värdet före, så som `what` anger. |
+| `after` | `i64` | nej | Värdet det ändrades till. En klocka som går kan ha gått vidare sedan dess. |
+
+## game_rule_change
+
+En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i ordning tillsammans med `world_state_change`, med ändringar däremellan sammanslagna till en. Att sätta en regel till värdet den redan har utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `rule` | `str` | nej | Regelns ID, till exempel `minecraft:keep_inventory`. |
+| `cause` | [`enum:StateCause`](types.md#statecause) | nej | Vad som ändrade den, det sista där det var flera. |
+| `before` | `str` | nej | Värdet före: `true`, `false` eller ett heltal. |
+| `after` | `str` | nej | Värdet nu. |
+
+## player_advancement_awarded
+
+Händelsen anger vilket kriterium som fick spelaren att slutföra ett framsteg. Den utlöses före belöningar och tillkännagivanden, som kan dröja. Om framsteget återkallas och spelaren slutför det igen kommer en ny avisering. Att ge samma kriterium två gånger har ingen effekt. Händelsen utlöses inte om spelaren slutför framsteget under ett liveanrop från ett plugin, även om kriteriet ges med `live_player_grant`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som slutförde framsteget. |
+| `advancement` | `str` | nej | Framstegets register-id, till exempel `minecraft:story/root`. |
+| `criterion` | `str` | nej | Kriteriet som gjorde framsteget komplett när spelaren fick det. |
+
+## projectile_launch
+
+Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, enderpärla, snöboll, isboll, ett ägg, en erfarenhetsflaska eller vindladdning, eller kastar ut en fiskekrok. Varje skott kan avbrytas för sig. Då skapas ingen projektil och de förtrollningar som annars skulle aktiveras när den skapas uteblir. Föremålet räknas fortfarande som använt, med vanlig förbrukning och vanligt slitage på vapnet. Bara `velocity` kan ändras. Handtaget `projectile` saknar ögonblicksbild tills entiteten kommer in i världen. En fiskekrok saknar `item`. Ett kast med treudd utlöser inte händelsen och både inventariet och projektilen fungerar som vanligt. Händelsen utlöses inte heller av skott från mobbar eller automater, raketer som används för hand eller entiteter som frammanas, överförs eller läses in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som avfyrar projektilen. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen som ska avfyras. Den får sitt handtag innan den kommer in i världen. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Entitetshandtaget för spelaren som avfyrar projektilen. |
+| `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
+| `pos` | `vec3` | nej | Startpositionen i block. |
+| `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+| `fishing_max_distance` | `f64` | ja | Bara vid kast med fiskespö. Hur långt från ägaren kroken får vara, i block, 32 från början. En handler kan sätta det till över 0 och upp till 512, och kan inte ta bort det. Valfritt. |
+
+## recipe_book_place
+
+En spelare valde ett recept i receptboken, så servern ska just flytta deras föremål till tillverkningsrutnätet eller ugnen de har öppen. Den kommer även när de har för få föremål och bara skulle se vad som saknas. Att avbryta flyttar ingenting. Inget `inventory_click` kommer för det. Den kommer även för `crafting_transfer`, när spelaren har föremålen och de ger ett recept.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | Det öppna inventariet. |
+| `recipe` | `str` | nej | Receptets ID. |
+| `all` | `bool` | nej | Om de bad om så många som får plats, med skift-klick. |
+
+## player_attack_block
+
+En spelare vänsterklickade på ett block: spelaren börjar gräva i det, eller bryter det direkt i kreativt läge eller där det går av en enda träff. Den tillfrågas innan något händer med det, alltså innan ett notblock spelar, redstonemalm lyser upp eller ett verktygs träffeffekter körs, och före `player_break_check`. Att avbryta lämnar blocket som det är och avslutar grävandet, så det bryts inte heller av att knappen hålls nere. Blocket och det som finns i det, som en skylts text, skickas till spelaren igen. Den tillfrågas inte för ett block utom räckhåll, i skyddet runt spawn eller utanför världsgränsen, för ett som en skyddsbox hindrar spelaren från att bryta eller som är dolt för spelaren, eller där äventyrsläget inte låter spelaren bryta det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen de är i. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
+| `state` | `u32` | nej | Dess blocktillstånds-id vid körning. |
+| `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
+
+## projectile_prepare
+
+Utlöses en gång innan en spelare laddar ett armborst, skjuter en salva, kastar ett föremål, kastar ut fiskelinan, skickar i väg ett enderöga eller använder en raket. Avbryt för att behålla ammunition, laddning och hållbarhet. Laddning och avfyrning är separata handlingar. Att veva in linan och använda Riptide utlöser inte händelsen. Om frågan hoppas över nekas också användningen. Ett enderöga frågar innan sökningen efter ett fäste börjar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Den valda ammunitionsstapeln före uttag eller den första laddade projektilen när ett armborst avfyras. Utelämnas utan separat ammunition. Valfritt. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | nej | Om spelaren laddar eller skjuter. |
+| `power` | `f32` | nej | Bågens skottstyrka från 0,1 till 1. Saknas för andra föremål. Valfritt. |
+
+## projectile_fired
+
+Utlöses en gång per spelarprojektil som världen godkänner, även kastade treuddar, raketer som avfyras för hand och enderögon. Uteblir om avfyrningen avbryts eller projektilen nekas inträde i världen. Körs före de förtrollningar som verkar när projektilen skapas. Meddelandet kan utebli om spelarens budget tar slut eller händelsen är för stor. Räkna inte ammunition med hjälp av meddelandena.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som använder föremålet. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. |
+| `item` | `item` | nej | Hela stapeln i handen före användning, inklusive alla laddade projektiler. |
+| `ammo` | `item` | nej | Exakt den pil eller raket som vapnet avfyrade. Utelämnas utan separat ammunition. Valfritt. |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Den godkända projektilen. Känn igen den på det här handtaget i `projectile_hit`. |
+| `shot` | `i64` | nej | Ett positivt skottnummer för spelarens aktuella anslutning. Alla projektiler i en salva har samma nummer. |
+| `index` | `i32` | nej | Platsen i salvan räknat från 0, alltid 0 för ett enskilt skott. Avbrutna, nekade eller överhoppade projektiler lämnar luckor. |
+
+## item_damage
+
+Ett föremål som en spelare använder eller bär är på väg att förlora hållbarhet. Avbryt för att skona föremålet. Handlingen fortsätter.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+| `can_break` | `bool` | nej | Om denna användning kan förstöra föremålet. |
+
+## mob_item_damage
+
+En varelses utrustning är på väg att förlora hållbarhet. Avbryt för att skona föremålet.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som använder eller bär föremålet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `amount` | `i32` | ja | Förlust av hållbarhet efter förtrollningar. Ange noll för att undvika förlusten. |
+| `asked` | `i32` | nej | Kostnad i hållbarhet före förtrollningar. |
+| `left` | `i32` | nej | Återstående hållbarhet före ändringen. |
+| `max` | `i32` | nej | Maximal hållbarhet. |
+
+## item_mend
+
+Erfarenhet ska reparera ett föremål. Avbryt för att lämna föremålet som det är och ge spelaren den återstående erfarenheten.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln före ändringen. |
+| `slot` | `i32` | nej | Ursprunglig inventarieplats eller -1 för ett föremål på markören eller utanför inventariet. |
+| `orb` | [`handle:entity`](README.md#handles) | nej | Erfarenhetsklotet. Utelämnas för erfarenhet från gruvdrift. Valfritt. |
+| `points` | `i32` | nej | Erfarenhet som fortfarande är tillgänglig. |
+| `amount` | `i32` | ja | Hållbarhet som ska återställas. Kan överstiga worth upp till skadan på målet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där entiteten finns. |
+| `equipment` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `target` | `i32` | ja | Platsen med föremålet som ska repareras. Ange ett inventarieindex från 0 till 40. |
+| `worth` | `i32` | nej | Hållbarhet som den tillgängliga erfarenheten skulle kunna återställa. |
+| `left` | `i32` | ja | Erfarenhet att behålla, från noll till points. Den vanliga kostnaden avrundas nedåt och kan bli noll. Valfritt. |
+
+## anvil_prepare
+
+Ett städ räknar ut vad dess staplar ger efter att någon av dem eller namnet har ändrats. Den utlöses inte när den första platsen är tom. Det hanterarna lämnar efter sig är det menyn visar, det spelaren får genom att ta resultatet och vad det kostar. Avbryts den finns inget att ta. Att ta resultatet tömmer den första platsen, använder `materials` av den andra och `cost` nivåer, och kan skada städet. En spelare i kreativt läge betalar inget och har ingen `limit`. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Städet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `first` | `item` | nej | Stapeln på den första platsen. |
+| `second` | `item` | nej | Stapeln på den andra platsen. Utelämnas om den är tom. Valfritt. |
+| `name` | `str` | nej | Namnet som skrivits, högst 50 tecken, tomt om det inte finns något. Klienten skickar ett för varje tangenttryckning. |
+| `result` | `item` | ja | Det som blir till. Utelämnas om det inte blir något. Det finns med även när det är för dyrt för att erbjudas. Sätt det för att göra något som vanilla inte gör. Valfritt. |
+| `cost` | `i32` | ja | Nivåerna det kostar, 0 till 32767. 0 gör det gratis. |
+| `materials` | `i32` | ja | Hur många av den andra stapeln som används, högst så många som finns. |
+| `limit` | `i32` | ja | Kostnaden där det blir för dyrt, 40 i vanilla och minst 1. Att bara byta namn är aldrig för dyrt. Klienten visar ”För dyrt!” från 40 oavsett vad det här är, men resultatet går att ta. |
+| `uncapped` | `item` | nej | Det som skulle bli till utan att någon förtrollning hålls till sin högsta nivå. Utelämnas om det inte är någon skillnad. Valfritt. |
+| `uncapped_cost` | `i32` | nej | Vad `uncapped` skulle kosta. Det kan vara mer än 32767. En hanterare kan sätta `cost` till högst 32767. Valfritt. |
+
+## grindstone_prepare
+
+En slipsten räknar ut vad dess staplar ger efter att någon av dem har ändrats. Den utlöses inte när båda platserna är tomma. Det hanterarna lämnar efter sig är det menyn visar och det spelaren får genom att ta resultatet. Avbryts den finns inget att ta. Att ta resultatet tömmer båda platserna. Båda platserna tar som i vanilla bara emot föremål som kan slitas eller har förtrollningar. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Slipstenen. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `first` | `item` | nej | Stapeln på den övre platsen. Utelämnas om den är tom. Valfritt. |
+| `second` | `item` | nej | Stapeln på den nedre platsen. Utelämnas om den är tom. Valfritt. |
+| `result` | `item` | ja | Det som blir till. Utelämnas om det inte blir något. Sätt det för att göra något som vanilla inte gör. Valfritt. |
+| `xp_min` | `i32` | ja | Den minsta erfarenheten den släpper, 0 till 1000000. |
+| `xp_max` | `i32` | ja | Den största erfarenheten den släpper, 0 till 1000000. Mängden dras mellan de två när resultatet tas. Under `xp_min` räknas den som `xp_min`. |
+
+## enchanting_prepare
+
+Ett förtrollningsbord räknar ut sina tre erbjudanden efter att dess föremål eller lapis lazuli har ändrats. Den utlöses för alla föremål, men inte utan något. Det hanterarna lämnar efter sig är det menyn visar och det varje knapp ger. Avbryts den finns inga erbjudanden. Fröet förblir detsamma.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Bordet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `item` | `item` | nej | Föremålet. |
+| `enchantable` | `bool` | nej | Om vanilla förtrollar föremålet vid ett bord. Vanilla gör inga erbjudanden för annat, men det kan en hanterare. |
+| `shelves` | `i32` | nej | Bokhyllor som når bordet, 0 till 32. Vanilla räknar högst 15. |
+| `lapis` | `i32` | nej | Lapis lazuli i bordet. |
+| `seed` | `i32` | nej | Fröet som erbjudandena görs av. |
+| `offers` | `list:nbt` | ja | De tre erbjudandena uppifrån och ned, vart och ett ett compound med `required_level`, nivån det kräver från 0 till 32767, där 0 är inget erbjudande, `enchantments`, allt det ger, som nivåer från 1 till 255 efter ID, och `clue` och `clue_level`, den förtrollning spelaren får se. Saknas `clue` väljer servern en av dem erbjudandet ger, och är den tom visas ingen. Det första tar 1 nivå och 1 lapis lazuli, det andra 2 och det tredje 3. Ändras det ett erbjudande ger flyttas ledtråden till något det fortfarande ger, om inte ledtråden ändras samtidigt. |
+
+## enchanting_apply
+
+En spelare är på väg att förtrolla ett föremål vid ett förtrollningsbord. Spelaren har nivån och den lapis lazuli som erbjudandet kräver, utom i kreativt läge. Avbryts den tas ingenting, och erbjudandena och fröet är som förut. Den utlöses inte för ett erbjudande som inte ger något.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Bordet. Utelämnas om menyn öppnades utan ett block. Valfritt. |
+| `button` | `i32` | nej | Erbjudandet, 0 till 2 uppifrån och ned. |
+| `item` | `item` | ja | Föremålet innan det förtrollas. Sätt det för att förtrolla ett annat i stället. En bok blir en förtrollad bok efteråt. |
+| `enchantments` | `nbt` | ja | Det som det är på väg att få, som nivåer från 1 till 255 efter ID. En förtrollning som föremålet har på en högre nivå behåller den nivån. Ett tomt compound lägger inte till någon, men resten händer ändå. |
+| `clue` | `str` | nej | Förtrollningen spelaren fick se. Utelämnas om det inte var någon. Valfritt. |
+| `clue_level` | `i32` | nej | Nivån på `clue`. Valfritt. |
+| `required_level` | `i32` | nej | Nivån erbjudandet kräver. |
+| `levels` | `i32` | ja | Nivåer det tar, 1 till 3 i vanilla och minst 0. En spelare i kreativt läge betalar dem också. Har någon annan färre händer ingenting. |
+| `lapis` | `i32` | ja | Lapis lazuli det tar, 1 till 3 i vanilla och minst 0. En spelare i kreativt läge betalar ingen. Finns det färre i bordet händer ingenting. |
+
+## smithing_prepare
+
+Smidesbordet har ett resultat för de aktuella ingredienserna. Hanterare kan ändra resultatet och hur många smidesmallar och tillsatser som används. Det går alltid åt ett grundföremål. Vid avbrott finns inget att hämta. Varje nytt resultat kräver ett nytt beslut även med staplade föremål. Om staplarna inte ryms i händelsen loggar servern en varning och använder resultatet från vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Smidesbordet, utelämnat om det öppnades utan ett block. Valfritt. |
+| `recipe` | `str` | nej | ID för det matchande receptet, om det finns något. Händelsen utlöses för närvarande bara när ett recept matchar. Valfritt. |
+| `template` | `item` | nej | Stapeln med smidesmallar, utelämnad om tom. Valfritt. |
+| `base` | `item` | nej | Stapeln med grundföremål. |
+| `addition` | `item` | nej | Stapeln med tillsatser, utelämnad om tom. Valfritt. |
+| `result` | `item` | ja | Resultatet som spelaren får, utelämnat när inget finns att ta. Ange en tom byteföljd för att ta bort resultatet. Valfritt. |
+| `template_cost` | `i32` | ja | Antalet smidesmallar som används, från noll till antalet på platsen. |
+| `addition_cost` | `i32` | ja | Antalet tillsatser som används, från noll till antalet på platsen. |
+
+## projectile_enter_liquid
+
+En projektil kom in i vatten eller lava. Varje gång projektilen kommer in i vätskan rapporteras det, även i vattenfyllda block. Det räknas inte om den startar eller stannar kvar i vätskan. Servern undersöker högst 256 block per rörelsesegment. Händelsen kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen. Matcha den mot `projectile_fired` för att hitta föremålet som sköt iväg den. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där projektilen finns. |
+| `pos` | `block_pos` | nej | Det första blocket i den här sammanhängande sträckan med vätska. |
+| `fluid` | `str` | nej | `minecraft:water` eller `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som äger projektilen, om den finns tillgänglig i den här världen. Valfritt. |
+
+## jukebox_playlist_advance
+
+En jukebox ska byta skiva med behållaren ovanför. Ett avbrott lämnar båda staplarna på plats. Markören står kvar på den valda platsen. Om den gamla skivan skulle spelas igen gör den det. En tom jukebox kan försöka igen nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Jukeboxen. |
+| `playlist` | `block_pos` | nej | Behållaren ovanför. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nej | En skrivskyddad ögonblicksbild av spellistan, endast giltig i den här hanteraren. För en dubbelkista bara halvan ovanför jukeboxen. |
+| `slot` | `i32` | nej | Den valda platsen i spellistan, räknat från noll. |
+| `next_disc` | `item` | nej | Skivan på den platsen. |
+| `current_disc` | `item` | nej | Skivan i jukeboxen, utelämnad om den är tom. Valfritt. |
+
+## experience_orb_rules
+
+Bestämmer hur erfarenhetsklot slås ihop och plockas upp i alla världar under detta tick. Varje tick börjar med standardvärdena från Vanilla.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | ja | Hur många block utanför varje sida av sin begränsningslåda ett klot letar efter andra att slås ihop med, från 0 till 8. Standard är 0,5. |
+| `combine_values` | `bool` | ja | Om klot med alla värden slås ihop till ett med summan, upp till 32 767 erfarenhetspoäng. Standard är false, och då slås bara samma klot ihop som i Vanilla. |
+| `pickup_limit` | `i32` | ja | Hur många klot en spelare plockar upp på en gång, från 1 till 1 024. Standard är 1. Med väntetid 0 kan de komma från flera staplar, annars bara från den första. |
+| `pickup_delay` | `i32` | ja | Tick till nästa upplockning, från 0 till 20. Standard är 2. |
+
+## player_client_tick_end
+
+Servern behandlar ett `client_tick_end`-paket innan den nollställer spelarens rörelseflaggor. Klienten kan skicka flera sådana paket under ett servertick eller inga alls.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## player_sign_command
+
+Utlöses före varje kommando på den sida som spelaren klickade på, om skylten får köra kommandon. Om du avbryter stoppas kommandot och resten av åtgärderna för klicket. Bara ett plugin med `console` kan ändra kommandot.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klickade på skylten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
+
+## player_natural_spawning
+
+Anropas högst en gång per tick för varje spelare som inte är åskådare, före naturlig spawning och bara när någon sorts mob ligger under sin gräns. En spelare som håller på att koppla från tillfrågas inte och räknas med standardradien. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, även i kreativt läge. |
+| `world` | [`handle:world`](README.md#handles) | nej | Spelarens värld. |
+| `radius` | `i32` | ja | Radien i chunkar, från början 8. Heltal från 0 till 8 godtas. Noll bidrar inte med några chunkar. En grupp kan bara börja i en tillåten chunk där det horisontella avståndet till mitten i block är mindre än 16 gånger radien. |
+
+## fishing_hook_state
+
+En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Inget meddelande skickas när kroken kastas ut eller tas bort.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Det aktuella tillståndet. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Nästa tillstånd. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
+
+## entity_land
+
+En spelare eller levande entitet har fallit på ett block. Avbryt för att hindra blockets reaktion på fallet och skadan.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som landade. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket under entiteten. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |
+| `distance` | `f64` | ja | Fallhöjden i block, ändlig och minst noll. |
+
+## player_teleport_result
+
+Bara den plugininstans som anropade `player_teleport_request` får resultatet. Kräver `world_write`. Målet följer bara med efter en genomförd flytt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Numret som anropet gav. |
+| `reason` | `str` | nej | `moved` vid genomförd flytt, `unavailable` om spelaren har lämnat, är död eller inte har återuppstått, eller om världen saknas, `unloaded` om chunkar saknas eller `denied` vid avslag. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen efter flytten. Valfritt. |
+| `position` | `vec3` | nej | Fötternas position efter omdirigeringar. Valfritt. |
+| `yaw` | `f32` | nej | Den slutliga horisontella vinkeln i grader. Valfritt. |
+| `pitch` | `f32` | nej | Den slutliga vertikala vinkeln i grader. Valfritt. |
+
+## phantom_spawn
+
+Servern har hittat en plats för en grupp fantomer på grund av sömnbrist. Den frågar en gång per medlem innan gruppen skapas. Avbryt för att hoppa över en medlem. Varje fantom som skapas utlöser fortfarande entity_spawn.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren vars sömnbrist gav upphov till gruppen. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Det föreslagna blocket som är gemensamt för hela gruppen. |
+| `index` | `i32` | nej | Medlemmens plats i den ursprungliga gruppen, räknat från noll. |
+| `count` | `i32` | nej | Antalet fantomer som lottades fram före eventuella avbrott. |
+| `abort_group` | `bool` | ja | Sätt till true och avbryt för att hoppa över resten av den här spelarens grupp. Standardvärdet är false. Övriga spelare får fortfarande sin tur. |
+
+## entity_effect_tick
+
+En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången över. Tiden fortsätter att gå.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Spelaren, varelsen eller rustningsstället som påverkas. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Den aktiva statuseffekten. |
+| `duration` | `i32` | nej | Återstående tick före den här verkan, eller -1 för en effekt utan tidsgräns. |
+| `amplifier` | `i32` | nej | Effektens nivå minus ett. |
+| `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## fishing_hook_progress
+
+En fisk har börjat närma sig, nappat eller släppt taget. Meddelandet kan inte avbrytas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nej | Det som just hände vid kroken. |
+| `ticks` | `i32` | nej | Den nya räknaren för närmandet eller nappet, noll om fisken släppte taget. Regn och tak påverkar hur fort fisken närmar sig. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
+
+## player_block_contact
+
+En spelare vidrör ett av de inbyggda block som står i händelseguiden, till exempel eld eller spindelväv. Senare versioner kan lägga till fler. Avbryt för att hoppa över just det blockets reaktion på den kontakten. Samma block kan fråga igen vid nästa tick.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som spelaren vidrörde. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning. |
+
+## player_spin_contact
+
+Innan en snurrande spelare träffar en annan spelare, en varelse eller ett rustningsställ. Avbryt för att hoppa över det målet. Snurren kan träffa nästa mål under samma tick. En tillåten träff avslutar snurren och vänder rörelsen som vanligt. Klienten kan fortfarande förutse en studs.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+
+## thrown_egg_hatch
+
+Ett kastat ägg har träffat något. Om du avbryter kläcks inget ur ägget. Ägg som kläcks som block, till exempel sköldpaddsägg, ingår inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nej | Ägget vid träffen. Du kan läsa dess ögonblicksbild under anropet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där ägget träffade något. |
+| `item` | `item` | nej | Föremålsstapeln som ägget bar med sig. |
+| `shooter` | [`handle:entity`](README.md#handles) | nej | Den levande entitet som kastade ägget, om den fortfarande finns tillgänglig i den här världen. Valfritt. |
+| `rolled` | `i32` | nej | Hur många kycklingar ägget drog, från 0 till 4. Påverkas inte när `count` ändras. |
+| `count` | `i32` | ja | Antalet mobbar som servern försöker kläcka, från 0 till 4. Ändringar kräver `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Mobtypen som kan framkallas, från början `minecraft:chicken`. Ändringar kräver `world_write`. |
+
+## entity_construct
+
+Ett färdigt mönster håller på att bli en golem eller en wither. Avbryt för att lämna mönstret orört.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den föreslagna entiteten. Läs ögonblicksbilden under anropet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen som innehåller mönstret. |
+| `blocks` | `list:block_pos` | nej | Positionerna i mönstret i den ordning de rensas, inklusive platser som måste vara luft. |
+| `states` | `nbt` | nej | En heltalsvektor med körtids-ID:n för blocktillstånden i samma ordning som `blocks`. |
+
+## sulfur_cube_swallow
+
+En svavelkub har tagit emot ett block från en spelares hand. Avbryt för att låta båda staplarna ligga kvar. Att ändra det föreslagna föremålet kräver `world_write` och lämnar spelarens stapel orörd.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Svavelkuben. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
+| `old` | `item` | nej | Blocket som kuben skulle spotta ut, om den har ett. Valfritt. |
+| `item` | `item` | ja | Ett block att svälja. Det slutliga blocket måste gå att svälja och ha en annan typ än det förra. |
+
+## sulfur_launch
+
+En gejser från kraftfullt svavel har gett en entitet fart uppåt. Varje tillämpad impuls rapporteras, även för spelare. Filtret väljer entiteten som sköts upp. Anropet hoppas över om plugins inte har någon tid kvar i den ticken.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket av kraftfullt svavel. |
+| `source` | `block_pos` | nej | Platsen där gejsern bryter fram ovanför vattnet. |
+| `velocity` | `vec3` | nej | Hastigheten som impulsen tillförde, i block per tick. |
+| `motion` | `vec3` | nej | Hastigheten direkt efter impulsen, i block per tick. |
+
+## dragon_cloud
+
+Drakens andedräkt eller ett av drakens eldklot är på väg att bilda ett moln. Ett avbrott hindrar molnet och, för eldklot, partikeleffekten vid träffen. Även efteråt kan `entity_spawn` hindra molnet från att bildas.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Molnet innan det bildas. Läs av mittpunkten med `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nej | Draken eller eldklotet. Jämför eldklotet med `projectile` i `projectile_hit` även om det redan har försvunnit. |
+| `cause` | `str` | nej | `breath` för en sittande drakes andedräkt, `fireball` för ett eldklot som träffar något. |
+| `radius` | `f32` | nej | Ursprunglig radie i block. |
+| `wait_ticks` | `i32` | nej | Antal tick innan molnet börjar ge effekter. |
+| `duration` | `i32` | nej | Antal aktiva tick efter väntetiden om molnet inte tas bort tidigare. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nej | För ett eldklot, upp till 1024 kandidater till mittpunkten i sökordning. Listan kan vara tom. Alla kandidater behöver inte träffas. Valfritt. |
+| `more` | `bool` | nej | För ett eldklot, sant om någon kandidat utelämnades. Valfritt. |
+
+## player_change_server
+
+En spelare ska just skickas till en annan server i nätverket med `player_change_server`. Att avbryta behåller spelaren här. Händelsen utlöses inte när nätverket skickar tillbaka en spelare till ingångsservern, till exempel efter en utkastning.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `server` | `str` | ja | Den andra serverns ID. Är det inte en annan server i nätverket behålls det tidigare. |
+
+## mob_block_contact
+
+En mobb rörde vid ett block som kan påverka den. Avbryt för att hoppa över effekten av just det blocket den här gången. Andra block och vätskor verkar fortfarande. Filtret väljer mobben.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som mobben rörde vid. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning vid kontakten. |
+
+## structure_placed
+
+Ett `/place structure`-kommando slutförde placeringen i alla chunkar utan fel. Händelsen utlöses en gång i regionen för den angivna positionen. Naturlig generering och andra placeringskommandon ingår inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kommandot kördes. |
+| `structure` | `str` | nej | Strukturens id med namnrymd. |
+| `pos` | `block_pos` | nej | Den angivna blockpositionen. |
+| `min` | `block_pos` | nej | Delarnas lägsta koordinater efter placeringen, inklusive gränserna. |
+| `max` | `block_pos` | nej | Delarnas högsta koordinater efter placeringen, inklusive gränserna. |
+| `piece_count` | `i32` | nej | Antalet delar i den slutliga strukturstarten. |
+
+## plugin_broadcast
+
+Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filter`. Om händelsen avbryts skickas meddelandet varken till spelarna eller konsolen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | ID för insticksprogrammet som skickade meddelandet. Ett insticksprogram tar även emot sina egna meddelanden. |
+| `message` | `text` | ja | Textkomponenten som ska skickas. |
+| `permission` | `str` | nej | Den ursprungliga behörighetsnoden eller en tom sträng för alla. |
+| `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hoppa över dessa spelare. Den nya listan ersätter tidigare undantag. Okända eller upprepade handtag har ingen effekt. Valfritt. |
+| `console` | `bool` | ja | Om konsolen ska få en kopia. Startvärdet är sant. |
+
+## service_change
+
+Ett annat plugin började eller slutade exportera en tjänst. Kräver `events` och `messaging`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nej | `services` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | Id för det plugin som exporterar tjänsten. |
+| `name` | `str` | nej | Tjänstens publika namn utan prefixet `live:`. |
+| `version` | `str` | nej | Den exporterade versionen utan metadata om bygget. |
+| `reason` | `str` | nej | `export` lägger till en registrering. Aviseringarna `reload`, `unload`, `faults` och `budget` tar bort en registrering. |
+
+## terrain_result
+
+Skickar resultaten till den plugininstans som begärde dem. Varje rad beskriver en tidigare kontroll. Kontrollera chunken igen innan du använder den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som `terrain_request_batch` returnerar. |
+| `world` | [`handle:world`](README.md#handles) | nej | Den begärda världen. Handtaget kan ha blivit ogiltigt. |
+| `chunks` | `nbt` | nej | I begärans ordning, inklusive dubbletter. Varje sammansatt tagg innehåller chunkkoordinaterna `x` och `z`, serverns `tick` och en `status` som är `ready`, `expired` eller `closed`. `tick` är tidpunkten för kontrollen så som `server_tick` anger den. Senare versioner kan lägga till fler statusar. |
+
+## player_profile_result
+
+Resultatet skickas till den instans av pluginen som frågade. Kräver `net_http`. Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som uppslaget gav tillbaka. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade. |
+| `cached` | `bool` | nej | Träff i den delade profilcachen med begränsat utrymme. Även sparade negativa svar räknas. |
+| `status` | `i32` | nej | `ok` för en profil, `not_found` om inget konto stämmer eller ett uppslag enbart i cachen inte hittar något, `io_error` om kontotjänsterna misslyckades eller har paus efter fel, `budget_exceeded` om profilen är för stor. |
+| `profile` | `nbt` | nej | UUID, namn och egenskaper med eventuella signaturer. Servern kan gruppera egenskaperna efter namn när händelsen skapas. Valfritt. |
+
+## portal_exit
+
+Utlöses en gång för entiteten som går genom portalen när landningsplatsen och hastigheten är kända, efter `portal_use` och eventuella ändringar i `player_teleport`. Filtret väljer den entiteten. Resan kan fortfarande misslyckas. Det krävs `world_write` för att ange eller ta bort `velocity`. Händelsen kan inte avbrytas. Avbryt `portal_use` för att stoppa en resa.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som reser, i världen den ger sig av från. Allt utom spelare läser du med `entity_snapshot`. Dess NBT kan inte läsas här, och på väg till en annan värld ger de andra anropen `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
+| `to` | [`handle:world`](README.md#handles) | nej | Målvärlden efter eventuella ändringar. |
+| `portal` | `str` | nej | Den ursprungliga vägen, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nej | De slutliga koordinaterna för landningen i `to`. |
+| `before` | `vec3` | nej | Rörelsen som används i beräkningen. För en spelare är det den senaste rörelse som servern känner till. Ett fordon kan använda förarens rörelse. Den kan skilja sig från den lagrade hastigheten. |
+| `proposed` | `vec3` | nej | Den vanliga absoluta hastigheten efter en eventuell vridning eller nollställning, i block per tick. Den kan ligga utanför det `velocity` godtar. |
+| `velocity` | `vec3` | ja | Absolut hastighet för den här resan. Fältet saknas från början. Varje komponent måste vara ett ändligt tal från och med -10 till och med 10 block per tick. Även värdet i `proposed` ger absolut hastighet när du anger det. Ta bort fältet för att behålla de vanliga relativa flaggorna. Valfritt. |
+
+## player_drop_result
+
+Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans som begärde kastet får resultatet, och bara medan både den och spelarens session är aktiva. Om kommandot misslyckas förkastas begäran.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som körde kommandot. |
+| `request` | `i64` | nej | Talet som skickades med anropet. |
+| `slot` | `i32` | nej | Platsen föremålen kom från eller -1 om pluginen angav stapeln. |
+| `removed` | `i32` | nej | Antalet som togs ur inventariet. Noll om kastet nekades eller om pluginen angav stapeln. |
+| `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
+| `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. |

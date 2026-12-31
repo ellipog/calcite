@@ -1,0 +1,271 @@
+module test.cal_2860
+
+// CAL-2860 and CAL-2884: what a decoration beside a chunk puts in it after the server has saved it
+// is in what's loaded of it later. The End's chunk (2, 0) is decorated after (2, -1) is, and its
+// pillar reaches into (2, -1): however the two come to be held, let go of, saved and read again, by
+// players, a pregeneration, a stop, a hot restart or `save-all flush`, both have their part of the
+// pillar after.
+
+import server.link.{Link}
+import std.fs.{copy_dir_all, is_dir, remove_dir_all}
+import std.net.{Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
+
+const END: usize = 2
+const IN_END: str = "execute in minecraft:the_end run"
+const X: i32 = 2
+const Z: i32 = -1
+// Three chunks from (2, -1) and four from (2, 0), so the first is decorated and the second isn't;
+// two from the first and three from the second; three from the second and four from the first; and
+// where both are full.
+const FIRST: str = "32 -64"
+const NEAR: str = "32 -48"
+const SECOND: str = "32 48"
+const BOTH: str = "32 0"
+
+fn told(rig: mut Rig, command: String, want: str) {
+    rig.server.rcon(command.copy())
+    let said = rig.server.rcon_reply()
+    assert(said.contains(want), "{command}: {said}")
+}
+
+fn opened(v: Vanilla, folder: String, wipe: bool, name: str) -> Rig {
+    let net = Net.new()!
+    let server = open_server_on(v, Link.live(net), folder, wipe)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String(name))
+    return rig
+}
+
+// Waits till the generator has handed over all it was asked for, with none of it taken in where
+// it's `kept` waiting.
+fn handed_over(rig: mut Rig, kept: bool) {
+    if not kept {
+        rig.settle()
+        return
+    }
+    let start = unsafe { Instant.now() }
+    while rig.server.hold_chunk_reads_for_test(END) > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the generator handed nothing over")
+        unsafe { sleep(1000000) }
+    }
+}
+
+fn let_go(rig: mut Rig, kept: bool) {
+    for _ in 0..200 {
+        if not rig.server.chunk_lifecycle_for_test(END, X, Z).2 { return }
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+        if not kept { rig.settle() }
+    }
+    panic("the chunk is still held")
+}
+
+// Which of the two chunks is decorated, as the server holds them, is `want`.
+fn decorated(rig: Rig, way: str, want: (bool, bool)) {
+    let found = (rig.server.chunk_decorated_for_test(END, X, Z), rig.server.chunk_decorated_for_test(END, X, 0))
+    assert(found == want, "{way}: decorated {found.0} and {found.1}, expected {want.0} and {want.1}")
+}
+
+// Both chunks are read, and have their part of the pillar.
+fn whole(v: Vanilla, folder: String, way: str) {
+    var rig = opened(v, folder, false, "Bob")
+    told(mut rig, "{IN_END} forceload add {BOTH}", "force loaded")
+    for _ in 0..40 {
+        if rig.server.chunk_full_for_test(END, X, Z) and rig.server.chunk_full_for_test(END, X, 0) { break }
+        rig.tick()
+    }
+    for (z, what) in [(1, "its own chunk's part"), (-2, "the part in the chunk beside it")] {
+        let said = answer(mut rig, "{IN_END} execute if block 42 60 {z} minecraft:obsidian")
+        assert(said == "Test passed", "{way}: {what} of the pillar is missing: {said}")
+    }
+    stopped(mut rig)
+    println("ok {way}")
+}
+
+// (2, -1) is held decorated and no further, comes to be full, and is let go and held decorated
+// again before the level takes in what the generator made of it, or as it takes in each step where
+// it isn't `kept`, and (2, 0) is decorated meanwhile (CAL-2860).
+fn unfinished(v: Vanilla, kept: bool) {
+    let way = if kept { "unfinished, kept waiting" } else { "unfinished, taken in" }
+    let folder = "{WORLDS}/cal2860"
+    var rig = opened(v, folder.copy(), true, "Alice")
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    handed_over(mut rig, kept)
+    told(mut rig, "{IN_END} forceload add {NEAR}", "force loaded")
+    handed_over(mut rig, kept)
+    told(mut rig, "{IN_END} forceload remove all", "")
+    let_go(mut rig, kept)
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    rig.settle()
+    for _ in 0..5 { rig.tick() }
+    told(mut rig, "{IN_END} forceload remove all", "")
+    let_go(mut rig, false)
+    stopped(mut rig)
+    whole(v, folder, way)
+}
+
+// (2, -1) is decorated, let go of and saved, or `saved` before it's let go of, and (2, 0) decorated
+// only then, with no rest between for the generator, or with one where it's to `wait` (CAL-2884).
+fn later(v: Vanilla, folder: String, wait: bool, saved: bool, way: str) -> Rig {
+    var rig = opened(v, folder, true, "Alice")
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    rig.settle()
+    decorated(rig, way, (true, false))
+    if saved { told(mut rig, String("save-all flush"), "Saved the game") }
+    told(mut rig, "{IN_END} forceload remove all", "")
+    let_go(mut rig, false)
+    if wait {
+        for _ in 0..40 {
+            unsafe { sleep(100000000) }
+            rig.tick()
+        }
+    }
+    told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
+    rig.settle()
+    for _ in 0..5 { rig.tick() }
+    decorated(rig, way, (false, true))
+    return rig
+}
+
+fn stops(v: Vanilla) {
+    for (wait, saved, way) in [(false, false, "stop"), (true, false, "stop, after a rest"), (false, true, "stop, saved before it's let go of")] {
+        let folder = "{WORLDS}/cal2860"
+        var rig = later(v, folder.copy(), wait, saved, way)
+        stopped(mut rig)
+        whole(v, folder, way)
+    }
+}
+
+// The server stops with (2, -1) held decorated, and what (2, 0)'s decoration put in it handed over
+// and not taken in.
+fn stops_holding(v: Vanilla) {
+    let way = "stop, handed over last"
+    let folder = "{WORLDS}/cal2860"
+    var rig = opened(v, folder.copy(), true, "Alice")
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    rig.settle()
+    decorated(rig, way, (true, false))
+    told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
+    handed_over(mut rig, true)
+    decorated(rig, way, (true, false))
+    stopped(mut rig)
+    whole(v, folder, way)
+}
+
+// Two areas pregenerated beside each other, chunk (2, -2) and then (2, 1): (2, -1) is at the edge of
+// the first, and (2, 0) of the second.
+fn pregenerated(v: Vanilla) {
+    let folder = "{WORLDS}/cal2860"
+    var rig = opened(v, folder.copy(), true, "Alice")
+    told(mut rig, String("pregen dimension minecraft:the_end"), "the_end")
+    told(mut rig, String("pregen radius 8"), "8")
+    for z in [-24, 24] {
+        told(mut rig, "pregen center 40 {z}", "40")
+        told(mut rig, String("pregen start"), "Pregenerating 1 chunks")
+        for _ in 0..400 {
+            if answer(mut rig, String("pregen progress")).contains("No pregen is running") { break }
+            rig.tick()
+        }
+        told(mut rig, String("pregen progress"), "No pregen is running")
+        let_go(mut rig, false)
+    }
+    stopped(mut rig)
+    whole(v, folder, "pregeneration")
+}
+
+// A crash after `save-all flush`: what was on the disk then is all that's left, with the generator
+// at work on other chunks.
+fn flushed(v: Vanilla) {
+    let folder = "{WORLDS}/cal2860"
+    let left = "{WORLDS}/cal2860-left"
+    if is_dir(left.copy()) { remove_dir_all(left.copy())! }
+    var rig = later(v, folder.copy(), false, false, "save-all flush")
+    told(mut rig, "{IN_END} forceload add 1600 1600 1632 1632", "force loaded")
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    told(mut rig, String("save-all flush"), "Saved the game")
+    var stall = rig.server.stall_chunk_io_for_test(END) ?? panic("the End's chunks have no thread to be written on")
+    copy_dir_all(folder, left.copy())!
+    stall.send(true)
+    rig.settle()
+    stopped(mut rig)
+    whole(v, left, "save-all flush")
+}
+
+// (2, -1) is let go of and saved, and as (2, 0) is decorated it's asked for again and let go of at
+// once, over and over, so what the server last had of it may be from before (CAL-2884). Then both
+// are let go of.
+fn asked_again(v: Vanilla, folder: String, way: str) -> Rig {
+    var rig = opened(v, folder, true, "Alice")
+    told(mut rig, "{IN_END} forceload add {FIRST}", "force loaded")
+    rig.settle()
+    decorated(rig, way, (true, false))
+    told(mut rig, "{IN_END} forceload remove all", "")
+    let_go(mut rig, false)
+    told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
+    for _ in 0..8 {
+        for what in ["add", "remove"] {
+            told(mut rig, "{IN_END} forceload {what} {FIRST}", "")
+            rig.now += 50000000
+            rig.server.tick(rig.now)
+        }
+        unsafe { sleep(20000000) }
+    }
+    rig.settle()
+    assert(rig.server.chunk_decorated_for_test(END, X, 0), "{way}: the second chunk isn't decorated")
+    told(mut rig, "{IN_END} forceload remove all", "")
+    let_go(mut rig, false)
+    decorated(rig, way, (false, false))
+    return rig
+}
+
+// A hot restart takes over with (2, 0) decorated and (2, -1) saved and then let go of before, asked
+// for `again` since or not, or with (2, -1) having its terrain and no more, which only the generator
+// has.
+fn restarted(v: Vanilla, saved: bool, again: bool) {
+    let folder = "{WORLDS}/cal2860"
+    let way = if again { "hot restart, asked for again" } else if saved { "hot restart" } else { "hot restart, terrain only" }
+    var rig = if again { asked_again(v, folder.copy(), way) } else if saved { later(v, folder.copy(), false, true, way) } else { opened(v, folder.copy(), true, "Alice") }
+    if not saved {
+        told(mut rig, "{IN_END} forceload add {SECOND}", "force loaded")
+        rig.settle()
+        decorated(rig, way, (false, true))
+    }
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{way}: the restart's saves didn't settle")
+        rig.wait_step()
+    }
+    assert(not rig.server.restart_failed(), "{way}: the restart's saves failed")
+    assert(rig.server.seal_world().is_empty(), "{way}: the world wasn't sealed")
+    whole(v, folder, way)
+    // The restart comes to nothing, and the server goes on making chunks.
+    rig.server.unseal_world()
+    rig.server.set_restarting(false)
+    told(mut rig, "{IN_END} forceload add 480 480", "force loaded")
+    for _ in 0..200 {
+        if rig.server.chunk_full_for_test(END, 30, 30) { break }
+        rig.tick()
+    }
+    assert(rig.server.chunk_full_for_test(END, 30, 30), "{way}: no chunk is made after a restart that came to nothing")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    unfinished(v, false)
+    unfinished(v, true)
+    stops(v)
+    stops_holding(v)
+    pregenerated(v)
+    flushed(v)
+    restarted(v, false, false)
+    restarted(v, true, false)
+    restarted(v, true, true)
+    println("ok")
+}

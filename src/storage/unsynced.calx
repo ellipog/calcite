@@ -1,0 +1,458 @@
+/// What was written to a store's files and may not be on the disk yet (CAL-2951).
+///
+/// A system that takes a write may still fail to put it on the disk, and says so as the file is synced
+/// or closed. It says so once: Linux counts what it couldn't write as written, so the next sync works
+/// though the disk never got it. So what's written to a file is kept till a sync of it works, and
+/// written again where one doesn't.
+module storage.unsynced
+
+/// The most bytes kept. Past it, files are synced before more is written.
+pub const UNSYNCED_LIMIT: usize = 67108864
+
+/// The most writes kept, as each takes room of its own however short it is.
+pub const UNSYNCED_WRITES: usize = 262144
+
+/// A write: its place among those of every file, the file, where in it, and the bytes.
+pub struct FileWrite {
+    pub order: u64
+    pub name: String
+    pub offset: u64
+    pub bytes: List<u8>
+}
+
+// A file's writes, in their order, and how many bytes they have. `owed`: a flush doesn't count till a
+// sync of the file works, whatever the plugin says of it. `closed`: its writes must be written again
+// before a sync of it counts, as nobody may say that the disk failed once it's closed. `lost`: why they
+// must be before anything else is done, as the disk did fail and the file may read as it was before.
+struct Written {
+    writes: List<FileWrite> = List<FileWrite>()
+    bytes: usize = 0
+    owed: bool = false
+    closed: bool = false
+    lost: String? = none
+}
+
+/// The writes kept of each file.
+pub struct Unsynced {
+    files: LinkedMap<String, Written> = LinkedMap<String, Written>()
+    // The names kept that differ in nothing but the case of their letters, by those in lower case, and how
+    // many aren't `plain`.
+    same: Map<String, List<String>> = Map<String, List<String>>()
+    odd: usize = 0
+    held: usize = 0
+    writes: usize = 0
+    // How many files have something lost. It's asked before each call to the store.
+    losing: usize = 0
+    next: u64 = 0
+    // Why nobody can say any more what the disk has.
+    unsure: String? = none
+}
+
+// Whether nothing but the case of its letters can differ in another name of the file `name`: an
+// accented letter can be spelled in two ways, and Windows gives a long name a short one, such as
+// `LONGNA~1`.
+fn plain(name: String) -> bool {
+    for b in name.to_bytes() {
+        if b >= 128 or b == 126 { return false }
+    }
+    return true
+}
+
+/// Whether two names may lead to one file.
+pub fn may_be_one(a: String, b: String) -> bool {
+    return not plain(a) or not plain(b) or a.to_lower_root() == b.to_lower_root()
+}
+
+/// Whether what a folder lists as `entry` may be its file `name`. A folder lists long names, so a short
+/// one may be any of them.
+pub fn may_be_listed_as(name: String, entry: String) -> bool {
+    return name.to_lower_root() == entry.to_lower_root() or (not plain(name) and (not plain(entry) or name.contains("~")))
+}
+
+impl Unsynced {
+    /// Whether nothing is kept.
+    pub fn is_empty(self) -> bool {
+        return self.files.is_empty()
+    }
+
+    /// How many bytes are kept.
+    pub fn bytes(self) -> usize {
+        return self.held
+    }
+
+    /// Whether another write of `more` bytes can be kept.
+    pub fn has_room(self, more: usize) -> bool {
+        return self.is_empty() or (self.held + more <= UNSYNCED_LIMIT and self.writes < UNSYNCED_WRITES)
+    }
+
+    // The file `name` is kept from now on.
+    fn add(mut self, name: String, file: own Written) {
+        if not plain(name) { self.odd += 1 }
+        let lower = name.to_lower_root()
+        if let names = mut self.same.find(lower) {
+            names.push(name.copy())
+        } else {
+            let one: List<String> = [name.copy()]
+            self.same.insert(lower, one)
+        }
+        self.held += file.bytes
+        self.writes += file.writes.len()
+        if file.lost != none { self.losing += 1 }
+        self.files.insert(name.copy(), file)
+    }
+
+    /// `bytes` were written to the file `name` at `offset`.
+    pub fn put(mut self, name: String, offset: u64, bytes: own List<u8>) {
+        let n = bytes.len()
+        if not self.files.contains(name) { self.add(name, Written()) }
+        let write = FileWrite { order: self.next, name: name.copy(), offset: offset, bytes: bytes }
+        if let file = mut self.files.find(name) {
+            file.bytes += n
+            file.writes.push(write)
+        }
+        self.held += n
+        self.writes += 1
+        self.next += 1
+    }
+
+    /// All that's kept, for the session after this one, which leaves nothing here. That one owes a sync
+    /// of each file: the plugin that wrote them won't ask for it any more.
+    pub fn take(mut self) -> Unsynced {
+        var all = Unsynced { next: self.next, unsure: self.unsure.take() }
+        loop {
+            let entry = self.files.pop_first() else break
+            let (name, own_file) = entry
+            var file = own_file
+            file.owed = true
+            file.closed = true
+            all.add(name, file)
+        }
+        self.same.clear()
+        self.odd = 0
+        self.held = 0
+        self.writes = 0
+        self.losing = 0
+        return all
+    }
+
+    /// Whether writes of the file `name` are kept.
+    pub fn has(self, name: String) -> bool {
+        return self.files.contains(name)
+    }
+
+    /// The files writes are kept of, the one first written to first.
+    pub fn names(self) -> List<String> {
+        var out = List<String>()
+        for (name, _) in self.files { out.push(name.copy()) }
+        return out
+    }
+
+    /// The file first written to, none where nothing is kept.
+    pub fn first(self) -> String? {
+        for (name, _) in self.files { return some(name.copy()) }
+        return none
+    }
+
+    /// The names kept that may lead to the file `name`, with its own where it's one of them. A name that
+    /// isn't `plain` may lead to any file, so with one of those they're all of them.
+    pub fn group(self, name: String) -> List<String> {
+        if self.odd > 0 or not plain(name) { return self.names() }
+        let names = self.same.find(name.to_lower_root()) else return List<String>()
+        return names.copy()
+    }
+
+    /// Takes the writes kept of the files `names`, in their order, to write them again. The files stay
+    /// kept, and `put_back` gives the writes back. Two of the names may lead to one file, where a later
+    /// write goes over an earlier one.
+    pub fn take_writes(mut self, names: List<String>) -> List<FileWrite> {
+        var out = List<FileWrite>()
+        for name in names {
+            if let file = mut self.files.find(name) {
+                while let w = file.writes.pop() { out.push(w) }
+            }
+        }
+        out.sort_by(|a, b| a.order.cmp(b.order))
+        return out
+    }
+
+    /// The writes `take_writes` gave.
+    pub fn put_back(mut self, writes: own List<FileWrite>) {
+        var rest = writes
+        rest.reverse()
+        while let w = rest.pop() {
+            let name = w.name.copy()
+            if let file = mut self.files.find(name) { file.writes.push(w) }
+        }
+    }
+
+    /// A sync or a close of the file `name` failed: what was written to it may never reach the disk,
+    /// though a sync works from now on. Nothing is lost of a file no write is kept of.
+    pub fn lose(mut self, name: String, why: String) {
+        if let file = mut self.files.find(name) {
+            if file.lost == none { self.losing += 1 }
+            file.lost = some(why.copy())
+            file.owed = true
+        }
+    }
+
+    /// A flush doesn't count till a sync of the file `name` works.
+    pub fn owe(mut self, name: String) {
+        if let file = mut self.files.find(name) { file.owed = true }
+    }
+
+    /// The file `name` was closed, or never open to write: a sync of it doesn't count till what's kept of
+    /// it is written again.
+    pub fn close(mut self, name: String) {
+        if let file = mut self.files.find(name) { file.closed = true }
+    }
+
+    /// Whether a sync of the file `name` doesn't count till what's kept of it is written again.
+    pub fn was_closed(self, name: String) -> bool {
+        let file = self.files.find(name) else return false
+        return file.closed
+    }
+
+    /// The files with something lost.
+    pub fn lost_names(self) -> List<String> {
+        var out = List<String>()
+        if self.losing == 0 { return out }
+        for (name, file) in self.files {
+            if file.lost != none { out.push(name.copy()) }
+        }
+        return out
+    }
+
+    /// Why something of the file `name` is lost, none where nothing is.
+    pub fn why_lost(self, name: String) -> String? {
+        let file = self.files.find(name) else return none
+        return file.lost.copy()
+    }
+
+    /// Why something is lost, none where nothing is.
+    pub fn why_any_lost(self) -> String? {
+        if self.losing == 0 { return none }
+        for (_, file) in self.files {
+            if file.lost != none { return file.lost.copy() }
+        }
+        return none
+    }
+
+    /// What's kept of the file `name` is being written again. One that lost something still owes a sync
+    /// that works.
+    pub fn mending(mut self, name: String) {
+        if let file = mut self.files.find(name) {
+            if file.lost != none { self.losing -= 1 }
+            file.lost = none
+            file.closed = false
+        }
+    }
+
+    /// Whether a flush doesn't count till a sync of the file `name` works.
+    pub fn owes(self, name: String) -> bool {
+        let file = self.files.find(name) else return false
+        return file.owed
+    }
+
+    /// The first file that owes a sync, none where there's none.
+    pub fn first_owed(self) -> String? {
+        for (name, file) in self.files {
+            if file.owed { return some(name.copy()) }
+        }
+        return none
+    }
+
+    /// The file `name` is on the disk as it is: nothing of it is kept.
+    pub fn forget(mut self, name: String) {
+        let file = self.files.remove(name) else return
+        self.held -= file.bytes
+        self.writes -= file.writes.len()
+        if file.lost != none { self.losing -= 1 }
+        if not plain(name) { self.odd -= 1 }
+        let lower = name.to_lower_root()
+        var last = false
+        if let names = mut self.same.find(lower) {
+            names.retain(|n| n != name)
+            last = names.is_empty()
+        }
+        if last { _ = self.same.remove(lower) }
+    }
+
+    /// The file `name` isn't there any more, though the store didn't remove it. What's kept of it must
+    /// never be written over what takes its place. Where a sync of it had failed, nobody can say what of
+    /// it the disk had.
+    pub fn gone(mut self, name: String) {
+        if self.owes(name) { self.doubt("the file {name} went missing before all of it was on the disk, so nothing counts as saved until the server restarts") }
+        self.forget(name)
+    }
+
+    /// Nobody can say any more whether the disk has all that was written, so no flush counts till the
+    /// next start.
+    pub fn doubt(mut self, why: String) {
+        if self.unsure == none { self.unsure = some(why.copy()) }
+    }
+
+    /// Why nobody can say, `doubt`, none where the files say.
+    pub fn in_doubt(self) -> String? {
+        return self.unsure.copy()
+    }
+}
+
+fn test_bytes(b: u8, n: usize) -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..n { out.push(b) }
+    return out
+}
+
+// What `take_writes` gives of `names`, put back after.
+fn test_writes(kept: mut Unsynced, names: List<String>) -> List<(String, u64, u8, usize)> {
+    let writes = kept.take_writes(names)
+    let out = writes.map(|w| (w.name.copy(), w.offset, w.bytes[0], w.bytes.len()))
+    kept.put_back(writes)
+    return out
+}
+
+@test
+fn writes_are_kept_in_order_till_their_file_is_on_the_disk() {
+    var kept = Unsynced()
+    assert(kept.is_empty() and kept.first() == none and kept.lost_names().is_empty())
+    kept.put("a", 0, test_bytes(1, 10))
+    kept.put("b", 5, test_bytes(2, 20))
+    kept.put("a", 4, test_bytes(3, 30))
+    assert(kept.bytes() == 60 and kept.names() == [String("a"), String("b")] and kept.first() == some(String("a")))
+    let want: List<(String, u64, u8, usize)> = [(String("a"), 0, 1, 10), (String("b"), 5, 2, 20), (String("a"), 4, 3, 30)]
+    for _ in 0..2 {
+        let both = test_writes(mut kept, [String("b"), String("a")])
+        assert(both == want, "the writes of two names aren't in the order they came: {both}")
+    }
+    kept.forget("a")
+    assert(kept.bytes() == 20 and not kept.has("a") and kept.has("b") and not kept.owes("b"))
+    var taken = kept.take()
+    assert(kept.is_empty() and kept.bytes() == 0 and kept.group("b").is_empty())
+    assert(taken.names() == [String("b")] and taken.bytes() == 20 and taken.group("B") == [String("b")])
+    assert(taken.owes("b") and taken.was_closed("b") and taken.why_lost("b") == none, "the next session doesn't owe a sync of what it's handed, written again")
+    taken.put("c", 0, test_bytes(4, 5))
+    let names = taken.names()
+    assert(test_writes(mut taken, names).len() == 2)
+    taken.forget("b")
+    taken.forget("c")
+    assert(taken.is_empty() and taken.bytes() == 0)
+}
+
+@test
+fn a_file_with_something_lost_stays_so_till_it_is_on_the_disk() {
+    var kept = Unsynced()
+    kept.lose("a", "nothing was kept of it")
+    assert(kept.why_any_lost() == none, "a file nothing is kept of has nothing to lose")
+    kept.put("a", 0, test_bytes(1, 10))
+    kept.lose("a", "the first reason")
+    assert(kept.lost_names() == [String("a")] and kept.why_lost("a") == some(String("the first reason")))
+    kept.put("b", 0, test_bytes(2, 10))
+    assert(kept.why_lost("b") == none and not kept.owes("b"))
+    kept.forget("b")
+    assert(kept.why_lost("a") != none and kept.first_owed() == some(String("a")))
+    kept.mending("a")
+    assert(kept.why_lost("a") == none and kept.why_any_lost() == none and kept.bytes() == 10)
+    assert(kept.first_owed() == some(String("a")), "a file written again still owes a sync that works")
+    kept.lose("a", "a later one")
+    assert(kept.why_any_lost() == some(String("a later one")))
+    kept.forget("a")
+    assert(kept.why_any_lost() == none and kept.first_owed() == none and kept.in_doubt() == none)
+}
+
+@test
+fn what_is_lost_is_found_till_no_file_has_any() {
+    var kept = Unsynced()
+    for name in ["a", "b", "c"] { kept.put(name, 0, test_bytes(1, 10)) }
+    assert(kept.lost_names().is_empty() and kept.why_any_lost() == none)
+    // "a" is lost twice and "c" once, and all but "c" is written again.
+    kept.lose("a", "a sync failed")
+    kept.lose("a", "then a close")
+    kept.lose("c", "its own")
+    kept.mending("a")
+    kept.mending("a")
+    kept.mending("b")
+    assert(kept.lost_names() == [String("c")] and kept.why_any_lost() == some(String("its own")) and kept.losing == 1)
+    // One that's on the disk, or went missing, takes only its own with it.
+    kept.lose("a", "again")
+    kept.lose("b", "a sync failed")
+    kept.forget("a")
+    kept.gone("b")
+    assert(kept.lost_names() == [String("c")] and kept.why_any_lost() == some(String("its own")) and kept.losing == 1)
+    var taken = kept.take()
+    assert(kept.lost_names().is_empty() and kept.why_any_lost() == none and kept.losing == 0)
+    assert(taken.lost_names() == [String("c")] and taken.why_any_lost() == some(String("its own")) and taken.losing == 1, "the next session doesn't know what's lost")
+    kept.put("a", 0, test_bytes(1, 10))
+    kept.lose("a", "after it was taken")
+    assert(kept.lost_names() == [String("a")])
+    taken.mending("c")
+    assert(taken.lost_names().is_empty() and taken.why_any_lost() == none and taken.losing == 0 and taken.has("c"))
+}
+
+@test
+fn a_closed_file_is_written_again_and_owes_nothing_for_it() {
+    var kept = Unsynced()
+    kept.close("a")
+    kept.put("a", 0, test_bytes(1, 10))
+    assert(not kept.was_closed("a") and not kept.was_closed("b"))
+    kept.close("a")
+    kept.put("a", 10, test_bytes(2, 10))
+    assert(kept.was_closed("a") and not kept.owes("a") and kept.why_lost("a") == none, "a write after it was closed makes up for those before")
+    kept.mending("a")
+    assert(not kept.was_closed("a") and not kept.owes("a") and kept.bytes() == 20)
+    kept.close("a")
+    kept.gone("a")
+    assert(kept.in_doubt() == none, "a file nothing failed for leaves a doubt")
+}
+
+@test
+fn names_that_may_lead_to_one_file_go_together() {
+    var kept = Unsynced()
+    for name in ["r.0.0", "Record", "record", "other"] { kept.put(name, 0, test_bytes(1, 1)) }
+    assert(kept.group("RECORD") == [String("Record"), String("record")])
+    assert(kept.group("r.0.0") == [String("r.0.0")] and kept.group("missing").is_empty())
+    assert(kept.group("caf\u{e9}").len() == 4, "a name with an accent may lead to any file")
+    kept.put("LONGNA~1", 0, test_bytes(1, 1))
+    assert(kept.group("other").len() == 5 and kept.group("missing").len() == 5, "a short name may lead to any file")
+    kept.forget("LONGNA~1")
+    kept.forget("Record")
+    assert(kept.group("RECORD") == [String("record")] and kept.group("other") == [String("other")])
+}
+
+@test
+fn a_folder_that_lists_no_such_name_does_not_have_the_file() {
+    for (name, entry) in [("record", "RECORD"), ("caf\u{e9}", "cafe\u{301}"), ("LONGNA~1", "longname.txt")] {
+        assert(may_be_listed_as(name, entry), "{entry} can't be {name}")
+    }
+    for (name, entry) in [("record", "records"), ("record", "caf\u{e9}"), ("caf\u{e9}", "record")] {
+        assert(not may_be_listed_as(name, entry), "{entry} may be {name}")
+    }
+}
+
+@test
+fn a_file_that_went_missing_leaves_a_doubt_only_where_a_sync_failed() {
+    var kept = Unsynced()
+    kept.put("a", 0, test_bytes(1, 1))
+    kept.gone("a")
+    kept.gone("never written")
+    assert(kept.is_empty() and kept.in_doubt() == none)
+    kept.put("b", 0, test_bytes(1, 1))
+    kept.owe("b")
+    kept.gone("b")
+    kept.doubt("a later reason")
+    let why = kept.in_doubt() ?? String()
+    assert(kept.is_empty() and why.contains("the file b went missing"), "{why}")
+    let taken = kept.take()
+    assert(taken.in_doubt() == some(why) and kept.in_doubt() == none, "the next session doesn't know")
+}
+
+@test
+fn short_writes_have_a_limit_too() {
+    var kept = Unsynced()
+    assert(kept.has_room(UNSYNCED_LIMIT + 1), "one write always fits where nothing is kept")
+    for _ in 0..UNSYNCED_WRITES { kept.put("a", 0, test_bytes(1, 1)) }
+    assert(not kept.has_room(0))
+    kept.forget("a")
+    assert(kept.has_room(UNSYNCED_LIMIT))
+    kept.put("b", 0, test_bytes(1, 1))
+    assert(kept.has_room(UNSYNCED_LIMIT - 1) and not kept.has_room(UNSYNCED_LIMIT))
+}

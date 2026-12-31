@@ -3,7 +3,6 @@ import { getServerDict } from '@/lib/i18n/server';
 import { card, CARD } from '@/lib/og-card';
 import { guideIndex } from '@/lib/repo';
 
-export const alt = "Calcite's docs: running a Calcite server";
 export const size = CARD;
 export const contentType = 'image/png';
 export const dynamicParams = false;

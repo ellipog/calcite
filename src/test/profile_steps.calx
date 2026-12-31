@@ -1,0 +1,241 @@
+/// The steps of a tick in a profile of a running server (CAL-2866): with a player on, a profile of 60
+/// ticks names nearly all the time no phase covers, each step is part of the phase it says and takes no
+/// more than it, and, on Linux, the tick thread's time on a CPU is counted. The server is recorded as
+/// the profile runs, and the recording replays the same without a profile and with one, so nothing the
+/// timers read gets into the game or the recording. On a server nobody's on, the save as it pauses is
+/// counted as saving, `persistence`, not as `other` (CAL-2935). A profile also says what the pools did
+/// and what the tick thread waited for, and nothing of either is timed without one (CAL-2870).
+module test.profile_steps
+
+import protocol.play.{ServerboundClientTickEnd}
+import protocol.state.{State}
+import server.link.{Link}
+import server.play.{WorldState}
+import server.profiler.{FLAG_AUTOSAVE, FLAG_PAUSED, PHASE_PERSISTENCE, STEP_COUNT, phase_id, step_id, step_phase}
+import std.env.{os}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.net.{Net}
+import std.thread
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
+import world.clocks.{Clocks}
+import world.weather.{Weather}
+
+// A tick, timed and given to the profiler as the server's loop does, `tick_took`.
+fn tick(rig: mut Rig, a: usize) {
+    rig.send(a, chunks_received())
+    rig.send(a, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.now += 50000000
+    let start = unsafe { Instant.now() }
+    rig.server.open_tick(rig.now)
+    // What the loop handles before the tick it opened.
+    unsafe { thread.sleep(100000) }
+    rig.server.tick(rig.now)
+    rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+}
+
+// `n` ticks, with the chunks asked for in each there before the next.
+fn ticks(rig: mut Rig, a: usize, n: i32) {
+    for _ in 0..n {
+        tick(mut rig, a)
+        rig.settle()
+    }
+}
+
+fn number(j: Json, key: str) -> u64 {
+    return (j.get(String(key)) ?? panic("profile_steps: no {key} in {j}")).as_u64() ?? panic("profile_steps: {key} isn't a whole number in {j}")
+}
+
+fn word(j: Json, key: str) -> String {
+    return (j.get(String(key)) ?? panic("profile_steps: no {key} in {j}")).as_str() ?? panic("profile_steps: {key} isn't a string in {j}")
+}
+
+fn rows(j: Json, key: str) -> List<Json> {
+    let Json.Array(found) = j.get(String(key)) ?? Json.Null else panic("profile_steps: no list {key} in the profile")
+    return found.copy()
+}
+
+// The recording `log` replayed, profiled or not, which must send and log as it did.
+fn replays_the_same(v: Vanilla, log: List<u8>, profiled: bool) {
+    let name = if profiled { "profiled" } else { "plain" }
+    var replay = open_server_on(v, Link.replay(log.copy())!, "{WORLDS}/profile_steps_{name}", true, false)
+    if profiled {
+        replay.start_cli_profile("{WORLDS}/profile_steps_{name}.json")
+    }
+    let report = replay.replay_all()
+    assert(report.same(), "profile_steps: the {name} replay differs: {report.to_string()}")
+    if profiled {
+        let saved = replay.finish_cli_profile() else panic("profile_steps: the replay's profile wasn't saved")
+        assert(rows(parse(read_text(saved)!!)!, "steps").len() > 0, "profile_steps: the replay's profile has no steps")
+    }
+}
+
+fn check_profile(profile: Json) {
+    assert(number(profile, "version") == 1 and number(profile, "revision") == 4, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
+    var phases = Map<String, u64>()
+    for p in rows(profile, "phases") {
+        phases.insert(word(p, "id"), number(p, "total_ns"))
+    }
+    var named = Map<String, u64>()
+    var seen = Set<String>()
+    for s in rows(profile, "steps") {
+        let phase = word(s, "phase")
+        let total = number(s, "total_ns")
+        named.insert(phase.copy(), (named.get(phase.copy()) ?? 0) + total)
+        seen.insert(word(s, "id"))
+        assert(number(s, "ticks") <= 60 and number(s, "max_ns") <= total, "profile_steps: {s} doesn't add up")
+        println("{word(s, "id")} in {phase}: {total / 1000} us in {number(s, "ticks")} ticks, {number(s, "max_ns") / 1000} us at most")
+    }
+    for i in 0..STEP_COUNT {
+        assert(phases.contains(String(phase_id(step_phase(i)))), "profile_steps: {step_id(i)} is part of no phase")
+    }
+    for (phase, total) in named {
+        assert(total <= phases[phase], "profile_steps: the steps of {phase} came to {total} ns, more than its {phases[phase]}")
+    }
+    // The clock's read a little apart at each end, so a few microseconds a tick stay unnamed.
+    let other = phases[String("other")]
+    let left = other - (named.get(String("other")) ?? 0)
+    println("other {other / 1000} us, {left / 1000} us of it unnamed")
+    assert(left <= other / 10 or left < 60 * 20000, "profile_steps: {left} ns of other's {other} is no step's")
+    for id in ["loop_start", "level_setup", "level_events", "services", "settle", "connections", "plugin_barrier", "send_chunks", "player_ticks", "entity_start", "journal"] {
+        assert(seen.contains(String(id)), "profile_steps: no step {id}")
+    }
+
+    let ticked = rows(profile, "ticks")
+    assert(ticked.len() == 60, "profile_steps: {ticked.len()} ticks, not 60")
+    if os() == "linux" {
+        let cpu = profile.get(String("cpu")) ?? panic("profile_steps: no cpu in the profile")
+        var run: u64 = 0
+        for t in ticked {
+            run += number(t, "run_ns")
+        }
+        assert(number(cpu, "ticks") == 60 and number(cpu, "tick_run_ns") == run and run > 0, "profile_steps: the ticks ran {run} ns, and the profile says {cpu}")
+        assert(number(cpu, "process_ns") >= run, "profile_steps: the process ran less than its tick thread: {cpu}")
+        println("cpu {cpu}")
+    } else {
+        assert(profile.get(String("cpu")) == none and ticked[0].get(String("run_ns")) == none, "profile_steps: CPU readings on a system that has none")
+    }
+}
+
+// What the pools did in the 60 ticks and what the tick thread waited for: a chunk far off, whether there's
+// a lodestone there, and a save (CAL-2870).
+fn check_pools(profile: Json) {
+    var waited = Set<String>()
+    for w in rows(profile, "waits") {
+        println("waited for {w}")
+        waited.insert(word(w, "id"))
+        assert(number(w, "times") > 0 and number(w, "max_ns") <= number(w, "total_ns"), "profile_steps: {w} doesn't add up")
+    }
+    for id in ["chunk", "region_read", "region_sync", "save_writers"] {
+        assert(waited.contains(String(id)), "profile_steps: no wait for {id} in {profile.get(String("waits")) ?? Json.Null}")
+    }
+    // The commands came between ticks, so no tick has their waits.
+    for s in rows(profile, "spikes") {
+        if s.get(String("waits")) == none { continue }
+        for w in rows(s, "waits") {
+            assert(number(w, "ns") <= number(s, "ns"), "profile_steps: a tick waited longer than it took: {s}")
+        }
+    }
+    // The forced chunks weren't there as the tick that asked for them ended.
+    let chunks = profile.get(String("chunks_away")) ?? panic("profile_steps: nothing says how many chunks were asked for")
+    println("chunks asked for {chunks}")
+    assert(number(chunks, "max") > 0, "profile_steps: no chunk was asked for: {chunks}")
+
+    var run: u64 = 0
+    var seen = Set<String>()
+    for p in rows(profile, "pools") {
+        println("pool {p}")
+        seen.insert(word(p, "id"))
+        if os() == "linux" and p.get(String("run_ns")) != none {
+            run += number(p, "run_ns")
+            assert(number(p, "threads") > 0, "profile_steps: a pool ran without threads: {p}")
+        }
+    }
+    if os() == "linux" {
+        for id in ["region_files", "chunk_readers", "light"] {
+            assert(seen.contains(String(id)), "profile_steps: the threads of {id} are missing")
+        }
+        let cpu = profile.get(String("cpu")) ?? panic("profile_steps: no cpu in the profile")
+        // The process's own count is read a little apart from the threads'.
+        assert(run <= number(cpu, "process_ns") + number(cpu, "process_ns") / 10, "profile_steps: the pools ran {run} ns, more than the process: {cpu}")
+    }
+}
+
+// With nobody on for a second, the 20th tick saves and pauses (CAL-105).
+fn check_pause(v: Vanilla) {
+    let folder = "{WORLDS}/profile_steps_pause"
+    var server = open_server_on(v, Link.live(Net.new()!), folder.copy(), true)
+    server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
+    server.start_cli_profile("{folder}/steps.json")
+    var now: u64 = 0
+    for _ in 0..30 {
+        now += 50000000
+        let start = unsafe { Instant.now() }
+        server.open_tick(now)
+        server.tick(now)
+        server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+    }
+    let saved = server.finish_cli_profile() else panic("profile_steps: no profile was saved of the server nobody's on")
+    let profile = parse(read_text(saved)!!)!
+    var paused = 0
+    var saves = 0
+    for t in rows(profile, "ticks") {
+        let flags = u8.wrap(number(t, "flags"))
+        if (flags & FLAG_PAUSED) == 0 { continue }
+        paused += 1
+        if (flags & FLAG_AUTOSAVE) == 0 { continue }
+        saves += 1
+        let took = rows(t, "p")[PHASE_PERSISTENCE].as_u64() ?? panic("profile_steps: no time saving in {t}")
+        println("the save as it paused: {took / 1000} us of the tick's {number(t, "ns") / 1000}")
+        assert(paused == 1 and took > 0, "profile_steps: the save as the server paused isn't counted as saving: {t}")
+    }
+    assert(paused > 5 and saves == 1, "profile_steps: {paused} paused ticks, and {saves} of them saved, not 1")
+    var saving: u64 = 0
+    var named: u64 = 0
+    for p in rows(profile, "phases") {
+        if word(p, "id") == phase_id(PHASE_PERSISTENCE) { saving = number(p, "total_ns") }
+    }
+    for s in rows(profile, "steps") {
+        if word(s, "phase") == phase_id(PHASE_PERSISTENCE) { named += number(s, "total_ns") }
+    }
+    assert(named > 0 and named <= saving, "profile_steps: the steps of saving came to {named} ns, and it took {saving}")
+    server.halt()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    check_pause(v)
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), "{WORLDS}/profile_steps", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let a = rig.join("Bot")
+    ticks(mut rig, a, 20)
+    rig.server.start_cli_profile("{WORLDS}/profile_steps/steps.json")
+    ticks(mut rig, a, 30)
+    rig.server.command("spreadplayers 3000 3000 1 40 false Bot")
+    ticks(mut rig, a, 1)
+    // The tick thread waits for the one that reads chunks to look for the lodestone.
+    rig.server.command("give Bot compass[lodestone_tracker=\{target:\{pos:[I;90000,-60,90000],dimension:\"overworld\"\},tracked:true\}]")
+    ticks(mut rig, a, 8)
+    // The thread that reads chunks stands still for a tick that asks for some and doesn't wait for them.
+    rig.server.command("forceload add 6000 6000 6063 6063")
+    var held = rig.server.stall_chunk_io_for_test(0) else panic("profile_steps: no thread reads chunks")
+    tick(mut rig, a)
+    held.send(true)
+    rig.settle()
+    rig.server.command("save-all flush")
+    ticks(mut rig, a, 20)
+    let saved = rig.server.finish_cli_profile() else panic("profile_steps: no profile was saved")
+    ticks(mut rig, a, 20)
+    let profile = parse(read_text(saved)!!)!
+    check_profile(profile)
+    check_pools(profile)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    replays_the_same(v, log, false)
+    replays_the_same(v, log, true)
+    println("ok")
+}

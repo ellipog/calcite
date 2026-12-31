@@ -49,7 +49,7 @@ Where Calcite differs:
 - **`test`** runs function tests and block-based tests, vanilla's two kinds. A test of any other kind fails as one Calcite doesn't run yet.
 - **`version`** ends with a line for Calcite's build: its release or that it's a development build, its commit and its platform.
 
-Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `pregen`, `restart`, `update`, `upgrade`, `quarantine` and `plugin` level 4:
+Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents`, `moment` and `plugin` level 4:
 
 | Command | What it does |
 | --- | --- |
@@ -57,16 +57,33 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `tps` | Live TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT, CPU, and RAM |
 | `mspt` | Tick time percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases |
 | `health` | Server health snapshot: TPS, MSPT, CPU, RAM, per-dimension counts, worker queues, and spikes |
-| `profile ...` | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
-| `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
+| `profile ...` | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling server lag](profiling.md)) |
+| `diag [full]` | Writes one file with what it takes to look into a problem: the version, the machine, the settings, the ticks, the last crash reports, the end of the log and a profile ([A file to hand over](profiling.md#a-file-to-hand-over)) |
+| `pregen ...` | Generates an area ahead of time ([How to pregenerate chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Restarts the server, with the players kept connected where it can. Only the console can use `restart into`, and RCON with `restart-into-from-rcon=true` ([Hot restarts](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installs the newest build for the same Minecraft version, says whether there is one, or goes back to the build before ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Says whether the server follows nightlies or stable releases, or switches it |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Moves to a newer Minecraft version, or lists the newer ones ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lists what crashed the server and is kept out of the world, or lets one thing back ([Quarantine](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lists the AI agents that can use the server, gives one a key, or takes it away ([AI agents](configuration.md#ai-agents)) |
+| `moment [list]`, `moment save <name>`, `moment back <name> [run]`, `moment delete <name>` | Lists the saved moments of the server, saves one, goes back to one, or deletes one ([Moments](configuration.md#moments)) |
 | `plugin ...` | Finds, installs, updates, removes and reloads plugins ([Installing plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
 | `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
+
+## In chat
+
+A player who runs one of Calcite's commands reads the answer beside a colored edge, so it's clear where it starts and ends. The color says how it went:
+
+| Edge | Meaning | Example |
+| --- | --- | --- |
+| Blue | An answer, a setting you changed, or something that has begun | `tps`, `flyspeed` or a page of the plugin store |
+| Green | It's done, or there was nothing left to do | A backup is saved, or you already have the newest build |
+| Yellow | It waits for you, or went another way than you asked for | A new build or a plugin that waits for a restart |
+| Red | It wasn't done, and why | A download that failed |
+
+While the server checks or downloads something, it says so above the hotbar. When it starts to download a new build or make a backup, it says so in chat too. Point at a plugin's name or a shortened text for the rest of it, and click the words in brackets, such as `[Install]`, to go on. The console, RCON and command blocks get the same answers as plain text.
 
 ## Logs
 

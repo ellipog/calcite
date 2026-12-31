@@ -1,0 +1,129 @@
+/// Where a tick's work shared out by region went, for `CALCITE_WEATHER_LOAN_AUDIT`: how long the
+/// workers' turns took and waited (CAL-2533), and what each region cost (CAL-1605). Nothing here is
+/// kept or read while the audit is off.
+module server.wave_audit
+
+/// One turn of a wave, in nanoseconds: when it started and ended, from when the wave was handed out,
+/// and the CPU time it used.
+pub struct WaveTiming {
+    pub start: u64
+    pub end: u64
+    pub cpu: u64
+}
+
+/// One kind of wave over a tick, each number the sum over its waves, in nanoseconds.
+pub struct WaveAudit {
+    pub waves: usize = 0
+    pub turns: usize = 0
+    pub dispatch: u64 = 0
+    pub start: u64 = 0
+    pub latest_start: u64 = 0
+    pub wall: u64 = 0
+    pub cpu: u64 = 0
+    pub join: u64 = 0
+    /// The soonest each wave could have ended in any order: its longest turn, or its turns shared out
+    /// evenly.
+    pub least: u64 = 0
+}
+
+impl WaveAudit {
+    /// Adds a wave of the turns `wave` that took `dispatch` in all on `workers` threads.
+    pub fn note(mut self, wave: List<WaveTiming>, dispatch: u64, workers: usize) {
+        self.waves += 1
+        self.turns += wave.len()
+        self.dispatch += dispatch
+        var latest_start = 0u64
+        var last = 0u64
+        var longest = 0u64
+        var used = 0u64
+        for timing in wave {
+            self.start += timing.start
+            used += timing.cpu
+            self.wall += timing.end - timing.start
+            latest_start = latest_start.max(timing.start)
+            last = last.max(timing.end)
+            longest = longest.max(timing.cpu)
+        }
+        self.cpu += used
+        self.latest_start += latest_start
+        self.join += dispatch - last
+        self.least += longest.max(used / u64(workers.max(1)))
+    }
+
+    /// The audit's line of the tick `tick` for the waves of the kind `kind`.
+    pub fn line(self, tick: i32, kind: str, workers: usize) -> String {
+        return "audit-wave tick={tick} kind={kind} waves={self.waves} turns={self.turns} dispatch={self.dispatch} ready={self.start} latest={self.latest_start} cpu={self.cpu} wall={self.wall} join={self.join} least={self.least} workers={workers}"
+    }
+}
+
+/// What a region's work was: its mobs' turns on the workers, what the tick thread ran of those mobs
+/// after each round, its mobs no worker can run, its mobs once no other region had any left, its
+/// random ticks and precipitation, its spawning, and its block and fluid ticks.
+pub const WORK: [str; 7] = ["mobs", "after", "tick-thread", "alone", "random", "spawning", "scheduled"]
+pub const WORK_MOBS: usize = 0
+pub const WORK_AFTER: usize = 1
+pub const WORK_TICK_THREAD: usize = 2
+pub const WORK_ALONE: usize = 3
+pub const WORK_RANDOM: usize = 4
+pub const WORK_SPAWNING: usize = 5
+pub const WORK_SCHEDULED: usize = 6
+
+/// What each region's work cost in a tick, in nanoseconds, by its kind and then by region, in the
+/// order they came.
+pub struct RegionAudit {
+    costs: List<List<(u32, u64)>> = []
+}
+
+impl RegionAudit {
+    pub fn note(mut self, kind: usize, region: u32, ns: u64) {
+        while self.costs.len() <= kind { self.costs.push([]) }
+        for i in 0..self.costs[kind].len() {
+            if self.costs[kind][i].0 == region {
+                self.costs[kind][i].1 += ns
+                return
+            }
+        }
+        self.costs[kind].push((region, ns))
+    }
+
+    /// Shares `ns` out between regions by how much each had of what took it, `had`.
+    pub fn share(mut self, kind: usize, had: List<(u32, u64)>, ns: u64) {
+        var all = 0u64
+        for (_, n) in had { all += n }
+        for (region, n) in had { self.note(kind, region, ns * n / all.max(1)) }
+    }
+
+    /// The audit's lines of the tick `tick`, one a kind of work there was any of.
+    pub fn lines(self, tick: i32) -> List<String> {
+        var out = List<String>()
+        for (kind, regions) in self.costs.enumerate() {
+            if regions.is_empty() { continue }
+            var costs = List<String>()
+            for (region, ns) in regions { costs.push("{region}:{ns}") }
+            out.push("audit-regions tick={tick} kind={WORK[kind]} costs={costs.join(",")}")
+        }
+        return out
+    }
+}
+
+@test
+fn a_wave_cannot_end_before_its_longest_turn_or_an_even_share() {
+    var audit = WaveAudit {}
+    // 9 of work on one of 4 threads, 12 in all: the long turn decides.
+    audit.note([WaveTiming { start: 1, end: 10, cpu: 9 }, WaveTiming { start: 2, end: 5, cpu: 3 }], 12, 4)
+    assert(audit.least == 9 and audit.join == 2 and audit.latest_start == 2)
+    // 4 turns of 6 on 2 threads: the even share decides.
+    audit.note([WaveTiming { start: 0, end: 6, cpu: 6 }; 4], 13, 2)
+    assert(audit.least == 21 and audit.waves == 2 and audit.turns == 6 and audit.cpu == 36)
+}
+
+@test
+fn a_regions_costs_add_up_by_kind() {
+    var audit = RegionAudit {}
+    audit.note(WORK_MOBS, 7, 10)
+    audit.note(WORK_MOBS, 3, 5)
+    audit.note(WORK_MOBS, 7, 1)
+    audit.share(WORK_SCHEDULED, [(3, 1), (7, 3)], 40)
+    audit.share(WORK_SCHEDULED, [], 5)
+    assert(audit.lines(9) == ["audit-regions tick=9 kind=mobs costs=7:11,3:5", "audit-regions tick=9 kind=scheduled costs=3:10,7:30"])
+}

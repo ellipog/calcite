@@ -16,6 +16,10 @@ module test.cal_2628
 // leash, which shows it as holding one the next tick, as a single-owner run shows it. Each split
 // run gives the same with 1 and 4 workers, skipping cut copies as CAL-2305 does or keeping every
 // one; as the crossing rows are beside the other owner's, no owner is sealed, so both keep them.
+// Outside a turn, a block's change looks only at the mobs `nav_watch` has a bit for: one that
+// neither navigates nor rides loses its bit as it's looked at and has it again as its row changes,
+// wherever its row or its place among the mobs moves to; and CALCITE_CHECK_ENTITIES stops the
+// server where one that navigates or rides has lost its own.
 
 import protocol.play.{ClientboundSetEntityData}
 import protocol.state.{State}
@@ -25,7 +29,9 @@ import registry.registry.{Registry, Tag as RegistryTag}
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import std.crypto.{RsaKey}
+import std.env.{variable}
 import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
 import test.cal_1580.{before_delivery, split_players, tagged}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
 import world.attributes.{Wearing}
@@ -387,6 +393,102 @@ fn skipped(u: Units) {
     list.end_owner()
 }
 
+// The pigs `ids` that a block's change looks at.
+fn watched(list: Entities, ids: List<i32>) -> List<i32> {
+    return ids.filter(|id| list.watches_nav_for_test(id))
+}
+
+// More pigs than a word of bits, the last alone with a path: a change that isn't near it takes
+// every other's bit and leaves its own, with the entities checked throughout. Pigs then go, so the
+// rest move to other rows and places, among them from one word of bits to another, owners split and
+// join again, and the pig with the path is told of a stone on it all the same. One given a path
+// after its bit went is told of a stone too, and one that rides keeps its bit.
+fn watching(u: Units) {
+    let last = 70
+    var w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = Entities.new()
+    list.set_check_entities(true)
+    for id in 1..=last {
+        list.add_mob(pig(u, id, 0.5, f64(id) * 4.0 + 0.5))
+    }
+    var ids = list.mob_ids_for_test()
+    check(watched(list, ids) == ids, "a pig new to the level isn't watched")
+    let z = last * 4
+    check(list.setup_mob_nav_for_test(last, u.lf, u.f, u.m, w, -64, 8.5, 1.0, f64(z) + 0.5, 0, false), "the last pig found no path")
+    let far = entry(navigations(list), last)
+    place(mut w, 100, 100)
+    check(not list.renavigate_changed(u.lf, u.f, u.m, w, -64), "a far stone told a pig")
+    check(watched(list, ids) == [last], "after a change, {watched(list, ids)} are watched, not only the pig with a path")
+    check(entry(navigations(list), last) == far, "a far stone changed the last pig's path")
+
+    // The first change looked at pig 2 and passed it over; it's watched again once it has a path.
+    check(list.setup_mob_nav_for_test(2, u.lf, u.f, u.m, w, -64, 8.5, 1.0, 8.5, 0, false), "pig 2 found no path")
+    check(watched(list, ids) == [2, last], "pig 2, given a path, isn't watched")
+
+    // Riding, pig 4 is watched though it has no path.
+    check(list.start_riding(4, 5, true), "pig 4 didn't ride pig 5")
+    place(mut w, 100, 104)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    check(watched(list, ids) == [2, 4, last], "with pig 4 riding, {watched(list, ids)} are watched")
+
+    // Ten go, so the last pig's place goes from 69 to 59, and its row moves too.
+    for id in 10..20 {
+        list.remove(id)
+    }
+    for owners in [1usize, 2usize, 1usize] {
+        var homes = Map<i32, usize>()
+        for id in list.mob_ids_for_test() {
+            homes.insert(id, usize.wrap(i64(id)) % owners)
+        }
+        list.migrate(homes, owners)
+        list.begin_tick()
+        list.end_tick()
+    }
+    ids = list.mob_ids_for_test()
+    check(ids.len() == 60 and ids[59] == last, "the last pig isn't the 60th: {ids}")
+    place(mut w, 100, 108)
+    _ = list.renavigate_changed(u.lf, u.f, u.m, w, -64)
+    check(watched(list, ids) == [2, 4, last], "once moved, {watched(list, ids)} are watched")
+    check(not entry(navigations(list), last).contains("last=100"), "the last pig was told early")
+    place(mut w, 4, z)
+    place(mut w, 4, 8)
+    check(list.renavigate_needs_mobs(w), "no pig is to be told of the stones on two paths")
+    check(list.renavigate_changed(u.lf, u.f, u.m, w, -64), "no pig was told of the stones on two paths")
+    let after = navigations(list)
+    check(entry(after, last).contains("last=100") and entry(after, 2).contains("last=100"), "the pigs weren't told of the stones on their paths: {after}")
+    list.begin_tick()
+    list.end_tick()
+    println("ok watching")
+}
+
+// The tick begun with the entities checked, pig 1 with a path, and the bit of the pig `mode` names
+// taken by hand: a server with one gone that's needed stops there.
+fn unwatched(u: Units, mode: String) {
+    let w = World { set: List<(i32, i32, i32, u32)>(), stone: u.stone }
+    var list = pigs(u, w, false, (true, false))
+    list.add_mob(pig(u, 3, 0.5, 12.5))
+    check(list.start_riding(3, 2, true), "pig 3 didn't ride pig 2")
+    list.set_check_entities(true)
+    let one = match mode {
+        "navigates" => 1,
+        "rides" => 3,
+        _ => 2,
+    }
+    list.unwatch_nav_for_test(one)
+    list.begin_tick()
+    list.end_tick()
+}
+
+// `unwatched` in a server of its own, which is to stop, or not, for the pig `mode` names.
+fn stops(mode: str, caught: bool) {
+    let child = Command.new(current_exe()).arg("cal_2628").env("CALCITE_CAL2628_UNWATCH", String(mode)).output()!
+    let said = "{child.text()}\n{child.error_text()}"
+    check(child.status.success() != caught, "the bit of a pig that {mode} taken, stopped should be {caught}:\n{said}")
+    if caught {
+        check(said.contains("CALCITE_CHECK_ENTITIES (begin_tick)") and said.contains("nav_watch bit clear"), "the bit of a pig that {mode} taken, the server stopped for something else:\n{said}")
+    }
+}
+
 fn block_state(name: str) -> u32 {
     let entries = builtin_entries(5)
     for i in 0..entries.len() {
@@ -523,6 +625,15 @@ pub fn main() {
     let stone_at = f.block_named(String("minecraft:stone")) else panic("no stone")
     let stone = f.default_state(stone_at)
     let u = Units { f: f, m: m, lf: lf, kinds: builtin_entries(7), stone: stone }
+    if let mode = variable("CALCITE_CAL2628_UNWATCH") {
+        unwatched(u, mode)
+        println("ok")
+        return
+    }
+    watching(u)
+    stops("navigates", true)
+    stops("rides", true)
+    stops("stands", false)
     own_turn(u)
     coordinator(u)
     command(u)

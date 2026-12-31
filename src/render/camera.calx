@@ -1,0 +1,216 @@
+/// Where a 3D picture is seen from (CAL-2498), and where each of its rays goes. Angles are the game's,
+/// as F3 shows them: a yaw of 0 looks south, 90 west, 180 north and -90 east, and a pitch of 90 looks
+/// straight down.
+module render.camera
+
+import std.math.{PI, cos, sin, tan}
+
+/// How much of the picture's width or height what's fitted into it takes.
+const FILLED: f64 = 0.96
+
+/// The least of the way through what's fitted into a picture in perspective that the camera is in
+/// front of it. With a wide view it would stand right at a corner.
+const APART: f64 = 0.1
+
+/// The nearest to the camera that a line in perspective is drawn, in blocks.
+const NEAR: f64 = 0.05
+
+/// A place, or the way from one to another, in blocks.
+pub struct Point {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+impl Point {
+    pub fn plus(self, o: Point) -> Point {
+        return Point { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+    }
+
+    pub fn minus(self, o: Point) -> Point {
+        return Point { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+
+    pub fn times(self, n: f64) -> Point {
+        return Point { x: self.x * n, y: self.y * n, z: self.z * n }
+    }
+
+    // How far it goes the way of `o`, one block long.
+    fn along(self, o: Point) -> f64 {
+        return self.x * o.x + self.y * o.y + self.z * o.z
+    }
+}
+
+/// How a picture is looked at.
+pub struct Camera {
+    pub yaw: f64
+    pub pitch: f64
+    /// In perspective, how many degrees it takes in from top to bottom. None for an isometric
+    /// picture, where what's far away is as large as what's near.
+    pub fov: f64?
+    /// Where it stands, or none for where everything fits.
+    pub from: Point?
+}
+
+/// A ray: where it starts, and which way it goes. In a picture's rays the way is as long as takes it
+/// one block farther from the camera, straight ahead.
+pub struct Ray {
+    pub from: Point
+    pub way: Point
+}
+
+/// A camera that's been placed, for pictures of one shape.
+pub struct Lens {
+    /// Where it stands. An isometric one has only a way it looks, so it's a place in front of
+    /// everything.
+    pub from: Point
+    ahead: Point
+    right: Point
+    up: Point
+    // How far the picture reaches to each side of its middle, and up and down: in blocks, or in
+    // perspective in blocks for each block away.
+    across: f64
+    high: f64
+    spreads: bool
+}
+
+/// Where in a picture a place is, both parts from -1 to 1, from the left and from the bottom, and how
+/// far ahead of the camera.
+pub struct Seen {
+    pub right: f64
+    pub up: f64
+    pub away: f64
+}
+
+impl Lens {
+    /// `camera` for pictures `shape` times as wide as they're high. Where it doesn't say where it
+    /// stands, the box from `low` to `high` fits.
+    pub fn new(camera: Camera, shape: f64, low: Point, high: Point) -> Lens {
+        let (sin_yaw, cos_yaw) = turned(camera.yaw)
+        let (sin_pitch, cos_pitch) = turned(camera.pitch)
+        let ahead = Point { x: -sin_yaw * cos_pitch, y: -sin_pitch, z: cos_yaw * cos_pitch }
+        let right = Point { x: -cos_yaw, y: 0.0, z: -sin_yaw }
+        let up = Point { x: -sin_yaw * sin_pitch, y: cos_pitch, z: cos_yaw * sin_pitch }
+        var out = Lens { from: low.plus(high).times(0.5), ahead: ahead, right: right, up: up, across: 1.0, high: 1.0, spreads: camera.fov != none }
+        // The box's corners, from its middle.
+        let half = high.minus(low).times(0.5)
+        var corners = List<Point>()
+        for x in [-1.0, 1.0] {
+            for y in [-1.0, 1.0] {
+                for z in [-1.0, 1.0] {
+                    corners.push(Point { x: half.x * x, y: half.y * y, z: half.z * z })
+                }
+            }
+        }
+        if let fov = camera.fov {
+            out.high = tan(fov * PI / 360.0)
+            out.across = out.high * shape
+            if let place = camera.from {
+                out.from = place
+                return out
+            }
+            // Each corner says how far back the camera has to be for it to be inside each side of
+            // the picture, and of the two sides across from each other it's halfway that's nearest.
+            let (aside, back) = fitted(corners, right, ahead, out.across * FILLED)
+            let (above, back_too) = fitted(corners, up, ahead, out.high * FILLED)
+            var deep = 0.0
+            for c in corners {
+                deep = deep.max(c.along(ahead))
+            }
+            let least = deep + deep * 2.0 * APART
+            out.from = out.from.plus(right.times(aside)).plus(up.times(above)).minus(ahead.times(back.max(back_too).max(least)))
+            return out
+        }
+        var wide = 0.0
+        var tall = 0.0
+        var deep = 0.0
+        for c in corners {
+            wide = wide.max(c.along(right))
+            tall = tall.max(c.along(up))
+            deep = deep.max(c.along(ahead))
+        }
+        out.high = tall.max(wide / shape) / FILLED
+        out.across = out.high * shape
+        out.from = out.from.minus(ahead.times(deep + 1.0))
+        return out
+    }
+
+    /// The ray of a place in the picture, both parts from -1 to 1, from the left and from the bottom.
+    pub fn ray(self, right: f64, up: f64) -> Ray {
+        let aside = self.right.times(right * self.across).plus(self.up.times(up * self.high))
+        if self.spreads {
+            return Ray { from: self.from, way: self.ahead.plus(aside) }
+        }
+        return Ray { from: self.from.plus(aside), way: self.ahead }
+    }
+
+    /// Where the ends of a line are seen, or none where all of it is behind the camera. What's behind
+    /// it of a line that goes past it is left out.
+    pub fn line(self, a: Point, b: Point) -> (Seen, Seen)? {
+        var from = a.minus(self.from)
+        var to = b.minus(self.from)
+        if self.spreads {
+            let near = from.along(self.ahead)
+            let far = to.along(self.ahead)
+            if near < NEAR and far < NEAR {
+                return none
+            }
+            let way = to.minus(from)
+            if near < NEAR {
+                from = from.plus(way.times((NEAR - near) / (far - near)))
+            } else if far < NEAR {
+                to = from.plus(way.times((NEAR - near) / (far - near)))
+            }
+        }
+        return some((self.seen(from), self.seen(to)))
+    }
+
+    /// How far away a line is `part` of the way along it in the picture, whose ends are `a` and `b`
+    /// away.
+    pub fn between(self, a: f64, b: f64, part: f64) -> f64 {
+        if self.spreads {
+            return 1.0 / (1.0 / a + (1.0 / b - 1.0 / a) * part)
+        }
+        return a + (b - a) * part
+    }
+
+    /// How many blocks there are from the middle of the picture to its top, `away` blocks away.
+    pub fn reach(self, away: f64) -> f64 {
+        return if self.spreads { self.high * away } else { self.high }
+    }
+
+    // Where the place `p` from the camera is seen.
+    fn seen(self, p: Point) -> Seen {
+        let away = p.along(self.ahead)
+        let part = if self.spreads { away } else { 1.0 }
+        return Seen { right: p.along(self.right) / (self.across * part), up: p.along(self.up) / (self.high * part), away: away }
+    }
+}
+
+// The sine and the cosine of `degrees`. A quarter turn's are whole, as a ray that goes along the
+// blocks' sides would otherwise go across one, now and then.
+fn turned(degrees: f64) -> (f64, f64) {
+    let quarters = (degrees / 90.0).rint()
+    if quarters * 90.0 == degrees {
+        return match i32.saturate(quarters) & 3 {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        }
+    }
+    let angle = degrees * PI / 180.0
+    return (sin(angle), cos(angle))
+}
+
+// How far the camera is moved to the side `side` goes, and how far back, for `corners` to be inside a
+// picture that reaches `reach` blocks to both sides for each block away.
+fn fitted(corners: List<Point>, side: Point, ahead: Point, reach: f64) -> (f64, f64) {
+    var one = f64.NEG_INFINITY
+    var other = f64.NEG_INFINITY
+    for c in corners {
+        one = one.max(c.along(side) / reach - c.along(ahead))
+        other = other.max(-c.along(side) / reach - c.along(ahead))
+    }
+    return (reach * (one - other) / 2.0, (one + other) / 2.0)
+}

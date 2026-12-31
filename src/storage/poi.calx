@@ -43,6 +43,15 @@ pub struct PoiRecord {
     pub free_tickets: i32
 }
 
+/// A record's identity and position in the written list. These rows, kept only
+/// for evicted sections that changed order, are in the original insertion order.
+pub struct PoiOrderRow {
+    key: i16
+    slot: u16
+    kind: u32
+    tickets: i32
+}
+
 /// A section's points of interest, vanilla's `PoiSection`, by their place in the section, as
 /// its `Short2ObjectOpenHashMap` keeps them, so they're saved in vanilla's order; and by their
 /// types, as its `byType` keeps them, which a search goes over (CAL-160).
@@ -74,8 +83,8 @@ impl PoiSection {
     /// with vanilla's error added to `lines`. Whether it's added.
     pub fn add(mut self, record: PoiRecord, lines: mut List<Entry>) -> bool {
         let key = relative(record.pos)
-        if self.table.contains(key) {
-            if self.kept[self.table[key]].kind == record.kind {
+        if let prev = self.table.get(key) {
+            if self.kept[prev].kind == record.kind {
                 return false
             }
             lines.push(Entry.error("POI data mismatch: already registered at BlockPos\{x={record.pos.x}, y={record.pos.y}, z={record.pos.z}\}"))
@@ -108,11 +117,11 @@ impl PoiSection {
         }
         let kind = i32.wrap(self.kept[i].kind)
         let place = pos
-        if self.by_type.contains(kind) and self.by_type[kind].contains(place) {
-            let held = self.by_type[kind][place]
-            _ = self.by_type[kind].remove(place)
-            if held == i {
-                self.free.push(i)
+        if self.by_type.contains(kind) {
+            if let held = self.by_type[kind].remove(place) {
+                if held == i {
+                    self.free.push(i)
+                }
             }
         }
         return true
@@ -120,11 +129,8 @@ impl PoiSection {
 
     /// The record at `pos`, `getPoiRecord`, if there's one.
     pub fn record_at(self, pos: BlockPos) -> PoiRecord? {
-        let key = relative(pos)
-        if not self.table.contains(key) {
-            return none
-        }
-        return some(self.kept[self.table[key]])
+        let i = self.table.get(relative(pos)) else return none
+        return some(self.kept[i])
     }
 
     /// `acquireTicket` of `found`, a record a search found, `getRecords`: one of its tickets
@@ -132,10 +138,10 @@ impl PoiSection {
     /// the place of. Whether it had.
     pub fn acquire(mut self, found: PoiRecord) -> bool {
         let kind = i32.wrap(found.kind)
-        if not self.by_type.contains(kind) or not self.by_type[kind].contains(found.pos) {
+        if not self.by_type.contains(kind) {
             return false
         }
-        let i = self.by_type[kind][found.pos]
+        let i = self.by_type[kind].get(found.pos) else return false
         if self.kept[i].free_tickets <= 0 {
             return false
         }
@@ -147,11 +153,7 @@ impl PoiSection {
     /// of its tickets given back where it's short of its most. Whether it was, or `none` where
     /// there's no record, which vanilla throws for.
     pub fn release(mut self, pos: BlockPos, most: i32) -> bool? {
-        let key = relative(pos)
-        if not self.table.contains(key) {
-            return none
-        }
-        let i = self.table[key]
+        let i = self.table.get(relative(pos)) else return none
         if self.kept[i].free_tickets >= most {
             return some(false)
         }
@@ -171,13 +173,14 @@ impl PoiSection {
         self.by_type.clear()
         self.kept = List<PoiRecord>()
         self.free = List<usize>()
+        var ignored = List<Entry>()
         for p in points {
             let key = relative(p.pos)
             var record = p
-            if old_table.contains(key) {
-                record = old_kept[old_table[key]]
+            if let prev = old_table.get(key) {
+                record = old_kept[prev]
             }
-            var ignored = List<Entry>()
+            ignored.clear()
             _ = self.add(record, mut ignored)
         }
         self.valid = true
@@ -197,27 +200,99 @@ impl PoiSection {
         return out
     }
 
+    /// Appends records whose type is enabled in `wanted` into `out` in `by_type` / set order
+    /// without allocating an intermediate `List<PoiRecord>`.
+    pub fn push_records_of(self, wanted: List<bool>, out: mut List<PoiRecord>) {
+        for (kind, set) in self.by_type {
+            if usize.wrap(kind) < wanted.len() and wanted[usize.wrap(kind)] {
+                for (_, i) in set {
+                    out.push(self.kept[i])
+                }
+            }
+        }
+    }
+
     /// How many records there are.
     pub fn len(self) -> usize {
         return self.table.len()
+    }
+
+    // On a clean decode kept is the file's insertion order. Only accept
+    // records in their own section so a relative position identifies a block.
+    pub fn changes_order(self, cx: i32, sy: i32, cz: i32) -> bool {
+        var end = self.kept.len()
+        if end < 2 or end != self.table.len() { return false }
+        var changed = false
+        for (key, i) in self.table {
+            let p = self.kept[i].pos
+            if (p.x >> 4) != cx or (p.y >> 4) != sy or (p.z >> 4) != cz { return false }
+            if key != 0 { end -= 1 }
+            if i != (if key == 0 { 0usize } else { end }) { changed = true }
+        }
+        return changed
+    }
+
+    /// The inverse of records(): the zero key comes first and the other slots
+    /// run backwards. Only called on clean eviction, after any ticket edits.
+    pub fn saved_order(self) -> List<PoiOrderRow> {
+        var end = self.kept.len()
+        var slots = List<u16>()
+        slots.reserve(end)
+        for _ in 0..end { slots.push(0) }
+        for (key, i) in self.table {
+            if key != 0 {
+                end -= 1
+                slots[i] = u16.wrap(end)
+            }
+        }
+        var rows = List<PoiOrderRow>()
+        rows.reserve(self.kept.len())
+        for i in 0..self.kept.len() {
+            let r = self.kept[i]
+            rows.push(PoiOrderRow { key: relative(r.pos), slot: slots[i], kind: r.kind, tickets: r.free_tickets })
+        }
+        return rows
+    }
+
+    /// Rebuild both tables in their original order only for the very records
+    /// written by this session. Always take the record itself from disk.
+    pub fn restore_order(self, rows: List<PoiOrderRow>, cx: i32, sy: i32, cz: i32) -> PoiSection? {
+        if not self.valid or rows.len() < 2 or rows.len() != self.kept.len() or rows.len() != self.table.len() { return none }
+        var restored = PoiSection.new(true)
+        var lines = List<Entry>()
+        for row in rows {
+            if usize(row.slot) >= rows.len() { return none }
+            let r = self.kept[usize(row.slot)]
+            let p = r.pos
+            if (p.x >> 4) != cx or (p.y >> 4) != sy or (p.z >> 4) != cz { return none }
+            if relative(p) != row.key or r.kind != row.kind or r.free_tickets != row.tickets { return none }
+            _ = restored.add(r, mut lines)
+        }
+        return some(restored)
     }
 
     /// The records in the order vanilla saves them, its table's `values().stream()`: the one
     /// at the section's first block, which the table keeps apart, then the rest from its first
     /// slot up, the other way to how a loop over the table goes.
     pub fn records(self) -> List<PoiRecord> {
+        let n = self.table.len()
         var out = List<PoiRecord>()
-        var rest = List<PoiRecord>()
+        if n == 0usize {
+            return out
+        }
+        out.reserve(n)
+        var zero_rec: PoiRecord? = none
         for (k, i) in self.table {
             if k == 0 {
-                out.push(self.kept[i])
+                zero_rec = some(self.kept[i])
             } else {
-                rest.push(self.kept[i])
+                out.push(self.kept[i])
             }
         }
-        while let r = rest.pop() {
-            out.push(r)
+        if let z = zero_rec {
+            out.push(z)
         }
+        out.reverse()
         return out
     }
 }
@@ -227,9 +302,10 @@ pub struct PoiChunk {
     pub min_section: i32
     /// Each section, or `none` for one with no data, which isn't saved.
     pub sections: List<PoiSection?>
-    /// Whether reading upgraded an older data version or repaired corrupt/clashing entries, so
-    /// the chunk should be written back on save (CAL-593).
+    /// Whether a version upgrade or repair needs to be saved (CAL-593).
     pub upgraded: bool = false
+    /// A clean read of this game's format, eligible for an order-only write.
+    pub current_file: bool = false
 }
 
 impl PoiChunk {
@@ -269,43 +345,54 @@ impl PoiChunk {
         let lines_before = lines.len()
         let version = data_version_or(root, 1945)
         var tags = fix_poi_chunk(root, version)
-        var packed = List<Packed?>()
+        let sec_n = if sections > 0 { usize.wrap(sections) } else { 0usize }
+        var upgraded = version < DATA_VERSION
         match tags.remove("Sections") {
-            some(Tag.Compound(fields)) => {
+            some(Tag.Compound(raw_fields)) => {
+                var fields = raw_fields
+                if fields.is_empty() {
+                    var empty_list = List<PoiSection?>()
+                    empty_list.reserve(sec_n)
+                    for _ in 0usize..sec_n { empty_list.push(none) }
+                    let rewrite = version <= DATA_VERSION and (upgraded or lines.len() > lines_before)
+                    return PoiChunk { min_section: min_section, sections: empty_list, upgraded: rewrite, current_file: version == DATA_VERSION and not rewrite }
+                }
+                var packed = List<Packed?>()
+                packed.reserve(sec_n)
                 for i in 0..sections {
-                    let name = "{min_section + i}"
-                    if fields.contains(name) {
-                        packed.push(read_section(format, fields[name], mut lines))
+                    if let sec_tag = fields.remove("{min_section + i}") {
+                        packed.push(read_section(format, sec_tag, mut lines))
                     } else {
                         packed.push(none)
                     }
                 }
+                packed.reverse()
+                var list = List<PoiSection?>()
+                list.reserve(sec_n)
+                while let p = packed.pop() {
+                    match p {
+                        some(section) => {
+                            var unpacked = PoiSection.new(section.valid)
+                            for r in section.records {
+                                _ = unpacked.add(r, mut lines)
+                            }
+                            if unpacked.len() != section.records.len() { upgraded = true }
+                            list.push(some(unpacked))
+                        },
+                        none => list.push(none),
+                    }
+                }
+                let rewrite = version <= DATA_VERSION and (upgraded or lines.len() > lines_before)
+                return PoiChunk { min_section: min_section, sections: list, upgraded: rewrite, current_file: version == DATA_VERSION and not rewrite }
             },
             _ => {
-                for _ in 0..sections {
-                    packed.push(none)
-                }
+                var empty_list = List<PoiSection?>()
+                empty_list.reserve(sec_n)
+                for _ in 0usize..sec_n { empty_list.push(none) }
+                let rewrite = version <= DATA_VERSION and (upgraded or lines.len() > lines_before)
+                return PoiChunk { min_section: min_section, sections: empty_list, upgraded: rewrite, current_file: version == DATA_VERSION and not rewrite }
             },
         }
-        var list = List<PoiSection?>()
-        var rest = List<Packed?>()
-        while let p = packed.pop() {
-            rest.push(p)
-        }
-        while let p = rest.pop() {
-            match p {
-                some(section) => {
-                    var unpacked = PoiSection.new(section.valid)
-                    for r in section.records {
-                        _ = unpacked.add(r, mut lines)
-                    }
-                    list.push(some(unpacked))
-                },
-                none => list.push(none),
-            }
-        }
-        let upgraded = version < DATA_VERSION or lines.len() > lines_before
-        return PoiChunk { min_section: min_section, sections: list, upgraded: upgraded }
     }
 }
 
@@ -335,17 +422,18 @@ fn read_section(format: PoiFormat, tag: Tag, lines: mut List<Entry>) -> Packed? 
 fn section_fields(format: PoiFormat, tag: Tag, fields: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> Packed? {
     // `Valid` is read leniently: what isn't a number is false.
     var valid = false
-    if fields.contains("Valid") {
-        valid = fields["Valid"].number_bool() ?? false
+    if let vt = fields.find("Valid") {
+        valid = vt.number_bool() ?? false
     }
-    if not fields.contains("Records") {
+    let rec_tag = fields.find("Records") else {
         lines.push(Entry.error(no_key("Records", tag)))
         return none
     }
     var records = List<PoiRecord>()
     var errors = List<String>()
-    match fields["Records"] {
+    match rec_tag {
         Tag.List(items) => {
+            records.reserve(items.len())
             for item in items {
                 add_record(format, item, mut records, mut errors)
             }
@@ -398,9 +486,9 @@ fn add_record(format: PoiFormat, tag: Tag, records: mut List<PoiRecord>, errors:
 // aren't a number are 0, but a record without its place or its type isn't read.
 fn record_fields(format: PoiFormat, tag: Tag, fields: JavaHashMap<String, Tag>, problems: mut List<String>) -> PoiRecord? {
     var pos: BlockPos? = none
-    if fields.contains("pos") {
+    if let pt = fields.find("pos") {
         var error: String? = none
-        if let xyz = fields["pos"].fixed_ints(3, mut error) {
+        if let xyz = pt.fixed_ints(3, mut error) {
             pos = some(BlockPos { x: xyz[0], y: xyz[1], z: xyz[2] })
         }
         if let message = error {
@@ -410,8 +498,8 @@ fn record_fields(format: PoiFormat, tag: Tag, fields: JavaHashMap<String, Tag>, 
         problems.push(no_key("pos", tag))
     }
     var kind: u32? = none
-    if fields.contains("type") {
-        match format.types.decode_fixed(fields["type"]) {
+    if let kt = fields.find("type") {
+        match format.types.decode_fixed(kt) {
             ok(k) => kind = some(k),
             err(message) => problems.push(message),
         }
@@ -419,8 +507,8 @@ fn record_fields(format: PoiFormat, tag: Tag, fields: JavaHashMap<String, Tag>, 
         problems.push(no_key("type", tag))
     }
     var free_tickets: i32 = 0
-    if fields.contains("free_tickets") {
-        match fields["free_tickets"].number_int() {
+    if let ft = fields.find("free_tickets") {
+        match ft.number_int() {
             some(n) => free_tickets = n,
             none => problems.push(String("Not a number")),
         }
@@ -437,8 +525,10 @@ fn section_tag(format: PoiFormat, section: PoiSection) -> Tag {
     if section.valid {
         fields.insert("Valid", Tag.Byte(1))
     }
+    let recs = section.records()
     var records = List<Tag>()
-    for r in section.records() {
+    records.reserve(recs.len())
+    for r in recs {
         var record = JavaHashMap<String, Tag>()
         record.insert("pos", Tag.IntArray([r.pos.x, r.pos.y, r.pos.z]))
         record.insert("type", format.types.encode(r.kind))

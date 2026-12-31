@@ -178,6 +178,26 @@ Ett anrop till en exporterad tjänst kommer som ett `service`-anrop: dess mål �
 
 ## Anropa {#calling}
 
+Slå upp tjänsten när ditt plugin laddas. Följ senare ändringar med `@on("service_change")` tillsammans med `GlobalCtx`, `events` och `messaging`. Kontrollera både `plugin` och `name`. Aviseringen beskriver en registrering och ger inget handtag. Anropa `service_lookup` med ditt versionskrav för att hitta den aktuella tjänsten.
+
+Använd `ServiceChange.read(e)` från `calcite.services` för att få leverantör, namn, version och orsak. Kontrollera med `matches` före anropet till `lookup`. Vid omladdning söker `lookup` i den nya registreringen även när du får besked om att den gamla har tagits bort. Om leverantören inte längre erbjuder samma namn eller versionen inte uppfyller kravet får du `not_found`. Hantera det fallet så att servern inte räknar det som ett fel.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` hittar tjänsten och `service_call` anropar en av dess funktioner, som ett typat anrop gör under ytan. Den här butiken sätter in 5 mynt i banken ovan när en spelare kör `/sell`:
 
 ```calx
@@ -211,7 +231,7 @@ Att ångra ett anrop når det som det bad värden göra, inte själva tjänstepl
 
 Lista exporterade namn i `service_undo = ["bank"]` i `plugin.toml` för att få `CALL_KIND_SERVICE_UNDO` en gång per ångrat anrop. När det yttersta anropet har slutat skickar värden det i samma omfång med det ursprungliga handtaget och indata. Notifieringen kan inte dirigera andra tjänster.
 
-En tjänst som misslyckas eller kraschar ångrar sitt eget arbete och det som den anropade, och dess anropare får statusen och fortsätter. En krasch räknas mot tjänsten som hade den, aldrig dess anropare, och tillräckligt många av dem inaktiverar tjänstens plugin som de skulle göra med vilken plugin som helst. En WebAssembly-tjänst som fångas (trap) förblir trasig: varje senare anrop till den får `service_failed` och räknar ytterligare en krasch, tills tillräckligt många av dem inaktiverar dess plugin och anrop får `stale_handle`.
+En tjänst som misslyckas eller kraschar ångrar sitt eget arbete och det som den anropade, och dess anropare får statusen och fortsätter. En krasch räknas mot tjänsten som hade den, aldrig dess anropare, och tillräckligt många av dem inaktiverar tjänstens plugin som de skulle göra med vilken plugin som helst. En WebAssembly-tjänst som fångas (trap) får en [ny instans](capabilities-and-budgets.md#faults) för nästa anrop, om inte dess plugin begär `hold_tick`. När dess plugin har inaktiverats får anrop `stale_handle`.
 
 En ändring som en tjänst gör av en spelare, som ett prefix, tillhör tjänstens plugin, inte dess anropare: den pluginen kan ångra den, och den försvinner när den pluginen inaktiveras.
 
@@ -282,6 +302,7 @@ En panik, ett budgetstopp, ett överhoppat anrop eller ett resultat som inte är
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `service_export(name, version)` | Exporterar en tjänst och returnerar dess handtag. Global instans, medan pluginen laddas. | `bad_argument` för ett namn eller en version som inte är giltig, `conflict` när pluginen redan exporterar det namnet. `denied` för en live-export under inspelning eller uppspelning. `budget_exceeded` vid gränsen för tjänster eller handtag. |
+| `plugin_services(plugin)` | Visar en aktiv plugins tjänster i exportordning. Läsningen hämtar inget handtag och registrerar inga versionskrav. Vid omladdning visas de gamla tjänsterna tills den nya versionen tar över. Ett par `name version` per rad, utan byggmetadata. Tomt om pluginen inte exporterar några tjänster. `ServiceList` i `calcite.plugins` läser den. Region, global instans och nätverkstråd. | `bad_argument` vid ogiltigt ID, `not_found` om pluginen inte är aktiv. |
 | `service_lookup(plugin, name, version)` | Hittar en annan plugins tjänst vars version uppfyller ett krav, som `^1.2`, och returnerar dess handtag. Region, global instans och nätverkstråd. | `not_found` när pluginen inte är laddad eller inte exporterar någon sådan tjänst, `bad_argument` för ett felformat id, namn eller krav. |
 | `service_call(service, function, input)` | Anropar en funktion i en tjänst, via dess index, i anroparens omfång, och returnerar dess resultat. Tjänsten definierar vad `input` och resultatet håller. Region, global instans och nätverkstråd. | Statusarna nedan. |
 | `rpc_register(name, description)` | Registrerar en RPC-metod för hantering, `plugin:<id>/<name>`, och returnerar dess handtag. Global instans, medan pluginen laddas. | `bad_argument` för ett namn som inte är 1 till 64 av `a-z`, `0-9`, `_`, `-`, `.` och `/`, eller börjar eller slutar med `/`, eller en beskrivning över 256 byte; `conflict` när pluginen redan registrerat det namnet; `missing_capability` utan `management_rpc`. |

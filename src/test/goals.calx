@@ -29,6 +29,9 @@
 module test.goals
 
 import nbt.tag.{Tag}
+import nbt.snbt.{parse as parse_snbt}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import plugin.equipment.{EquipmentChange}
 import random.source.{RandomSource}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry, Tag as RegistryTag}
@@ -38,16 +41,16 @@ import world.body.{BodyFacts, EntitySound}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{Damage, DamageTypes}
-import world.entity_data.{Value}
+import world.entity_data.{SILENT, Value}
 import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.experience_orb.{Follower, Mask}
-import world.goals.{FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_enemy, nearest_player, sees}
+import world.goals.{Breed, PlayerOrder, player_choices, nearest_player_in, nearest_avoided_in, FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
 import world.inside.{Rain, GatewayExit, Gateways}
-import world.entities.{Entities, Stabber}
+import world.entities.{Entities, EquipmentEffects, Stabber}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue, Ward, after_absorb, Warding}
 import world.loot.{LootParams}
 import math.mth.{RAD_TO_DEG, table_atan2}
-import world.mob.{COW, CREEPER, DOLPHIN, ENDERMAN, GOAT, HORSE, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, OWN, PIG, PIGLIN, SHEEP, SILVERFISH, SKELETON, SLIME, SPIDER, TURTLE, VILLAGER, WITCH, WOLF, ZOGLIN, ZOMBIE}
+import world.mob.{WakeCtx, COW, CREEPER, DOLPHIN, ENDERMAN, GOAT, HORSE, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, MONSTER_OWN, Mob, MobLight, OWN, PIG, PIGLIN, SHEEP, SILVERFISH, SKELETON, SLIME, SPIDER, TURTLE, VILLAGER, WITCH, WOLF, ZOGLIN, ZOMBIE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_TEMPTING_PLAYER, Memo, Near, PLAYER}
 import world.movement.{Mover, MovementStates}
 import world.navigation.{NavLevel, SentBlock}
@@ -267,13 +270,20 @@ impl NavLevel for World {
     }
 }
 
-// Nothing worn has components.
-struct Items {}
+// Only the equipment test gives a helmet its slot and sound.
+struct Items {
+    helmet: bool = false
+}
 
 impl Wearing for Items {
     fn worn_component(self, stack: Tag, name: String) -> Tag? {
-        _ = stack
-        _ = name
+        if self.helmet and name == "minecraft:equippable" {
+            let Tag.Compound(fields) = stack else return none
+            let Tag.Str(id) = fields.find("id") else return none
+            if id == "minecraft:iron_helmet" {
+                return some(parse_snbt(#"{slot:head,equip_sound:'minecraft:item.armor.equip_iron'}"#)!)
+            }
+        }
         return none
     }
 
@@ -324,6 +334,44 @@ fn tick(s: Setup, a: mut Mob, w: mut World, cache: mut PathTypeCache, players: L
     a.living.shown_after.clear()
 }
 
+// Check both passes against the original walk from every possible resume point.
+fn check_running(g: GoalSelector) {
+    for full_turn in [false, true] {
+        for from in 0usize..=(g.len() + 1) {
+            var next: usize? = none
+            for i in from..g.len() {
+                if g.running(i) and (full_turn or g.every_tick(i)) {
+                    next = some(i)
+                    break
+                }
+            }
+            check(g.next_running(from, full_turn) == next, "wrong running goal after resume")
+        }
+    }
+}
+
+fn running_order() {
+    var g = GoalSelector.new()
+    check_running(g)
+    for i in 0usize..70usize {
+        g.add(3, FLAG_MOVE, i % 3 == 1, Goal.Float(0))
+    }
+    check_running(g)
+    for i in [0usize, 1usize, 62usize, 63usize, 64usize, 65usize, 69usize] {
+        g.set_running(i, true)
+    }
+    check_running(g)
+    // A trap removes itself, leaving the next goal in the same place, now inside the mask.
+    g.remove_at(63)
+    check(g.next_running(63, false) == some(63usize), "skipped the goal after a removed trap")
+    check_running(g)
+    g.set_running(63, false)
+    g.set_running(67, true)
+    check_running(g)
+    g.remove_at(0)
+    check_running(g)
+}
+
 // The selector's holds: B of priority 3 may take MOVE from A of 5, which stops it; C of 6 is kept
 // out of LOOK by A's hold, though A's stopped, until the holds are cleaned up.
 fn holds() {
@@ -342,6 +390,20 @@ fn holds() {
     check(not g.replaceable(2), "a stopped goal's hold let go before the cleanup")
     g.unlock_stopped()
     check(g.replaceable(2) and g.holder(0) == 1 and g.holder(1) == -1, "the cleanup let go of the wrong holds")
+    for k in 0..4 {
+        var one = GoalSelector.new()
+        let flag = 1u32 << u32.wrap(k)
+        one.add(2, flag, false, Goal.Float(0))
+        one.add(2, flag, false, Goal.Float(0))
+        check(one.replaceable(1), "a free control held out a goal")
+        one.set_running(0, true)
+        one.lock(k, 0)
+        check(not one.replaceable(1), "a goal took the only held control at equal priority")
+        one.set_running(0, false)
+        check(not one.replaceable(1), "a stopped goal lost the only held control before cleanup")
+        one.unlock_stopped()
+        check(one.replaceable(1), "the only held control stayed locked after cleanup")
+    }
     println("holds: a stopped goal's hold kept till the cleanup")
 }
 
@@ -378,6 +440,137 @@ fn nearest(s: Setup) {
     println("nearest: the nearest player in sight, {found}")
 }
 
+// The right-hand player wins a tie even though the left-hand one comes first in X order.
+fn ordered_players(s: Setup) {
+    let stone = default_of(s.f, "minecraft:stone")
+    let who = Looker { id: 99, kind: ZOMBIE, x: 0.5, y: 1.0, z: 0.5, eye_y: 2.3, mover: Mover { y: 1.0, fall: 0.0 } }
+    let area = Aabb { min_x: -8.0, min_y: 0.0, min_z: -8.0, max_x: 8.0, max_y: 4.0, max_z: 8.0 }
+    var players = List<Follower>()
+    for (i, x) in [5.5, -4.5, 0.5, 1.5, 9.5, 500.0, -500.0, 100.0, -200.0, 201.0, 300.0, -400.0, 420.0, 310.0].enumerate() {
+        var p = enemy(i32.wrap(i) + 1, x, 0.5, false)
+        p.spectator = i == 2
+        p.dead = i == 3
+        if i == 4 {
+            p.masks = [Mask { types: [ZOMBIE], visibility: 2.0 }]
+            p.tempts = TEMPT_COW
+        }
+        players.push(p)
+    }
+    var nearby = players.copy()
+    nearby[4].masks = []
+    nearby[3].y = who.y + 6.0
+    nearby[4].x = who.x + 3.0
+    nearby[4].z = who.z + 4.0
+    nearby[5].x = who.x
+    nearby[5].z = who.z - 5.01
+    let choices = player_choices(some(Shared(PlayerOrder.build(nearby))), nearby.len(), who, 5.0)
+    assert(choices.count == 3 and choices.at(0) == 0 and choices.at(1) == 1 and choices.at(2) == 4)
+    let order = some(Shared(PlayerOrder.build(players)))
+    for wall in [false, true] {
+        let w = World { set: if wall { [(3, 2, 0, stone)] } else { [] }, ground: stone }
+        for bit in [0u64, TEMPT_COW, TEMPT_PIG] {
+            var plain = Sensing()
+            var indexed = Sensing()
+            let want = nearest_player(s.m, s.f, w, mut plain, who, players, 5.0, who.y, true, bit)
+            let got = nearest_player_in(s.m, s.f, w, mut indexed, who, players, 5.0, who.y, true, bit, order)
+            assert(want == got, "wall={wall}, temptation={bit}: {got} instead of {want}")
+            if not wall and bit == 0 { assert(got == some(1)) }
+            if not wall and bit == TEMPT_COW { assert(got == some(5)) }
+            for p in players { assert(plain.known(p.id) == indexed.known(p.id)) }
+        }
+        var plain = Sensing()
+        var indexed = Sensing()
+        let want = nearest_avoided(s.m, s.f, w, mut plain, who, players, 5.0, area, false)
+        let got = nearest_avoided_in(s.m, s.f, w, mut indexed, who, players, 5.0, area, false, none, order)
+        assert(want == got)
+        for p in players { assert(plain.known(p.id) == indexed.known(p.id)) }
+    }
+}
+
+// `Mob.tick` with the players' order given, as the mobs' list gives it.
+fn tick_ordered(s: Setup, a: mut Mob, w: mut World, cache: mut PathTypeCache, players: List<Follower>) {
+    w.time += 1
+    var sounds = List<EntitySound>()
+    var rows = false
+    var ctx = WakeCtx<World, bool> { cache: cache.copy(), destroy_on_leave: false, leave_bed: none, player_order: some(Shared(PlayerOrder.build(players))) }
+    _ = a.tick_start(s.lf, s.f, s.m, w, -64, mut sounds)
+    _ = a.tick_using_to_air(s.lf, s.f, s.m, s.t, mut w, Items {}, players, -64, false, mut sounds, mut rows, mut ctx)
+    a.tick_using_on(s.lf, s.f, s.m, mut w, Items {}, players, -64, mut sounds, mut rows, mut ctx)
+    let entered = a.tick_thinking_on(s.lf, s.f, s.m, mut w, Items {}, players, -64, mut sounds, mut rows, mut ctx)
+    while a.tick_rest(entered, s.lf, s.f, s.m, s.t, mut w, Items {}, players, -64, false, mut sounds, mut rows, mut ctx) {}
+    a.tick_end(sounds.len())
+    cache = ctx.cache
+}
+
+// A mob among 14 players, near ones and far ones, does the same with the players' order as without
+// it: whom it's after, where it goes and looks, and each random it draws.
+fn ordered_ticks(s: Setup) {
+    let stone = default_of(s.f, "minecraft:stone")
+    var players = List<Follower>()
+    for (i, x) in [500.0, 9.5, -7.5, 40.0, -300.0, 8.5, 30.0, -36.0, 200.0, 12.5, -45.0, 60.0, -12.5, 310.0].enumerate() {
+        var p = enemy(i32.wrap(i) + 1, x, f64(i32.wrap(i % 5)) * 2.0 - 3.5, i == 6)
+        p.tempts = if i % 4 == 1 { TEMPT_COW } else { 0u64 }
+        players.push(p)
+    }
+    for (species, name) in [(ZOMBIE, "zombie"), (SPIDER, "spider"), (COW, "cow")] {
+        var plain = mob(s, species, name, 0.5, 0.5, 159)
+        var ordered = mob(s, species, name, 0.5, 0.5, 159)
+        // A wall hides the player who's nearest.
+        var w = World { set: [(-3, 1, 0, stone), (-3, 2, 0, stone), (-3, 1, 1, stone), (-3, 2, 1, stone)], ground: default_of(s.f, "minecraft:grass_block"), dark: true }
+        var v = w.copy()
+        var cache = PathTypeCache()
+        var other = PathTypeCache()
+        var shown = List<Shown>()
+        var after = 0
+        for t in 0..300 {
+            // They walk about, so the order changes.
+            for i in 0..players.len() {
+                let by = if (t / 40 + i32.wrap(i)) % 2 == 0 { 0.1 } else { -0.1 }
+                players[i].x += by
+                if let b = mut players[i].bounds {
+                    b.min_x += by
+                    b.max_x += by
+                }
+            }
+            plain.game_time = w.time + 1
+            ordered.game_time = v.time + 1
+            tick(s, mut plain, mut w, mut cache, players, mut shown)
+            tick_ordered(s, mut ordered, mut v, mut other, players)
+            ordered.living.shown.clear()
+            ordered.living.shown_after.clear()
+            if plain.target != none or plain.navigating() { after += 1 }
+            assert(plain.target == ordered.target, "{name}, tick {t}: after {ordered.target}, not {plain.target}")
+            assert(plain.living.body.random.raw_seed() == ordered.living.body.random.raw_seed(), "{name}, tick {t}: other randoms")
+            assert(plain.living.body.x == ordered.living.body.x and plain.living.body.y == ordered.living.body.y and plain.living.body.z == ordered.living.body.z and plain.living.y_head_rot == ordered.living.y_head_rot, "{name}, tick {t}: at {ordered.living.body.x}, {ordered.living.body.z}, not {plain.living.body.x}, {plain.living.body.z}")
+        }
+        assert(after > 0, "{name} went after no one")
+    }
+}
+
+fn avoiding_players(s: Setup) {
+    let w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:stone") }
+    let who = Looker { id: 7, x: 0.5, y: 1.0, z: 0.5, eye_y: 2.3, mover: Mover { y: 1.0, fall: 0.0 } }
+    let area = Aabb { min_x: -8.0, min_y: 0.0, min_z: -8.0, max_x: 8.0, max_y: 4.0, max_z: 8.0 }
+    var crouching = enemy(1, 1.5, 0.5, false)
+    crouching.discrete = true
+    crouching.uuid = none
+    let one = enemy(2, 2.5, 0.5, false)
+    var two = enemy(3, 3.5, 0.5, false)
+    two.uuid = some((3i64, 4i64))
+    let trusted = some((one.uuid, two.uuid))
+    var other = enemy(4, 4.5, 0.5, false)
+    other.uuid = none
+    var tied = enemy(5, -3.5, 0.5, false)
+    tied.uuid = none
+    let players: List<Follower> = [crouching, one, two, other, tied]
+    var sensing = Sensing()
+    check(nearest_avoided(s.m, s.f, w, mut sensing, who, players, 8.0, area, false, trusted) == some(4), "a fox should avoid the first untrusted player in a tie")
+    check(sensing.known(1) == none and sensing.known(2) == none and sensing.known(3) == none, "a fox checked sight of a crouching or trusted player")
+    check(sensing.known(4) == some(true) and sensing.known(5) == some(true), "both equally near players should be seen")
+    check(nearest_avoided(s.m, s.f, w, mut sensing, who, players, 8.0, area, false) == some(1), "other mobs can avoid a crouching player")
+    check(nearest_avoided(s.m, s.f, w, mut sensing, who, players, 8.0, area, true, trusted) == none, "a fox avoided a player in peaceful")
+}
+
 // Players in what hides them from mobs of the type 100 to half as far, `MOB_VISIBILITY` (CAL-159):
 // one 20 blocks off seen by a mob of that type within 35 only within 17.5, so not, and by one of
 // the type 101 it doesn't hide them from; one 15 off seen, but not crouching, within 14.
@@ -409,6 +602,31 @@ fn cow(s: Setup) {
     var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
     var cache = PathTypeCache()
     var a = mob(s, COW, "cow", 0.5, 0.5, 155)
+    // A cow has float, panic, breed, tempt and follow-parent in its first five slots.
+    var g = a.live_goals()
+    check(g.start_possible(0, 0, 0, 0) and g.start_possible(3, 0, 0, 0), "a float or tempt goal was ruled out")
+    check(not g.start_possible(1, 0, 0, 0) and g.start_possible(1, 0, 0, 8), "a panic goal ignored its damage tags")
+    check(not g.start_possible(2, 0, 0, 0) and g.start_possible(2, 0, 1, 0), "a breed goal ignored love")
+    check(not g.start_possible(4, 0, 0, 0) and g.start_possible(4, -1, 0, 0), "a follow goal ignored age")
+    let parent = g.take_box(4) else panic("missing follow goal")
+    let temptation = g.take_box(3) else panic("missing tempt goal")
+    g.put_box(3, parent)
+    g.put_box(4, temptation)
+    check(not g.start_possible(3, 0, 0, 0) and g.start_possible(4, 0, 0, 0), "a moved goal retained its old start check")
+    let parent_goal = g.take(3) else panic("missing moved follow goal")
+    let breeding_goal = g.take(2) else panic("missing cow breed goal")
+    check(g.start_possible(2, 0, 0, 0) and g.start_possible(3, 0, 0, 0), "a loan left a start check behind")
+    g.put(2, parent_goal)
+    g.put(3, breeding_goal)
+    g.set_running(2, true)
+    g.remove_at(0)
+    g.shrink()
+    check(not g.start_possible(0, -1, 1, 0) and g.start_possible(0, 0, 0, 8), "the panic check did not move")
+    check(g.start_possible(1, -1, 0, 0) and not g.start_possible(1, 0, 1, 0), "the follow check did not move")
+    check(not g.start_possible(2, -1, 0, 0) and g.start_possible(2, 0, 1, 0), "the breed check did not move")
+    check(not g.breeding(), "a running parent goal counted as the replaced breed goal")
+    g.set_running(2, true)
+    check(g.breeding(), "a moved running breed goal was missed")
     let players: List<Follower> = [player(1, 4.5, 0.5, false, false)]
     var shown = List<Shown>()
     var looked = -1
@@ -419,6 +637,11 @@ fn cow(s: Setup) {
         let head = a.living.y_head_rot
         if looked < 0 and ((head - 270.0f32).abs() < 20.0f32 or (head + 90.0f32).abs() < 20.0f32) and a.living.body.x_rot != 0.0f32 {
             looked = t
+        }
+        if t == 0 or (strolled < 0 and a.navigating()) {
+            var snap = a.copy()
+            snap.mark_frozen_in_place()
+            check(snap.navigating() == a.navigating(), "a frozen cow lost its navigation state")
         }
         if strolled < 0 and a.navigating() {
             strolled = t
@@ -433,42 +656,49 @@ fn cow(s: Setup) {
 
 // A sheep on grass, shorn: within 8000 ticks it eats, entity event 10, then the grass block below
 // it turned to dirt 34 ticks on (its 20 goal ticks, every other tick, the first as it starts),
-// and its wool's back.
+// and its wool's back; a silent one's grazing carries its silence, for particles without its sound.
 fn sheep(s: Setup) {
-    var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
-    var cache = PathTypeCache()
-    var a = mob(s, SHEEP, "sheep", 0.5, 0.5, 156)
-    a.living.data.set(OWN, Value.Byte(16))
-    var shown = List<Shown>()
-    var began = -1
-    var grazed = -1
-    var whole = true
-    for t in 0..8000 {
-        tick(s, mut a, mut w, mut cache, List<Follower>(), mut shown)
-        for e in shown {
-            match e {
-                Shown.Event(n) => {
-                    if n == 10 and began < 0 {
-                        began = t
-                    }
-                },
-                Shown.Grazed(g) => {
-                    if grazed < 0 {
-                        grazed = t
-                        whole = g.whole
-                    }
-                },
-                _ => {},
+    for was_silent in [false, true] {
+        var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
+        var cache = PathTypeCache()
+        var a = mob(s, SHEEP, "sheep", 0.5, 0.5, 156)
+        a.living.data.set(OWN, Value.Byte(16))
+        if was_silent {
+            a.living.data.set(SILENT, Value.Bool(true))
+        }
+        var shown = List<Shown>()
+        var began = -1
+        var grazed = -1
+        var whole = true
+        var silent = not was_silent
+        for t in 0..8000 {
+            tick(s, mut a, mut w, mut cache, List<Follower>(), mut shown)
+            for e in shown {
+                match e {
+                    Shown.Event(n) => {
+                        if n == 10 and began < 0 {
+                            began = t
+                        }
+                    },
+                    Shown.Grazed(g) => {
+                        if grazed < 0 {
+                            grazed = t
+                            whole = g.whole
+                            silent = g.silent
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            shown.clear()
+            if grazed >= 0 {
+                break
             }
         }
-        shown.clear()
-        if grazed >= 0 {
-            break
-        }
+        check(began >= 0 and grazed - began == 34 and not whole and silent == was_silent, "a sheep didn't graze its grass block as it should, silent or loud")
+        check(not a.sheared(), "a sheep's wool didn't come back as it ate")
     }
-    println("sheep: began eating at tick {began}, grazed at tick {grazed}")
-    check(began >= 0 and grazed - began == 34 and not whole, "a sheep didn't graze its grass block as it should")
-    check(not a.sheared(), "a sheep's wool didn't come back as it ate")
+    println("sheep: grazed 34 ticks after eating, told silent or not")
 }
 
 // Vanilla's tempting items: wheat a cow's and a sheep's, and a horse's and a llama's food (CAL-179,
@@ -537,7 +767,7 @@ fn follow(s: Setup) {
     var cache = PathTypeCache()
     var a = mob(s, COW, "cow", 0.5, 0.5, 159)
     a.set_age(-24000)
-    let parent = Kin { id: 9, species: COW, x: 8.5, y: 1.0, z: 0.5, eyes: 1.3f32, bounds: Aabb { min_x: 8.05, min_y: 1.0, min_z: 0.05, max_x: 8.95, max_y: 2.4, max_z: 0.95 }, age: 0, in_love: false, alive: true, variant: 0 }
+    let parent = Kin { id: 9, species: COW, key: COW, x: 8.5, y: 1.0, z: 0.5, eyes: 1.3f32, bounds: Aabb { min_x: 8.05, min_y: 1.0, min_z: 0.05, max_x: 8.95, max_y: 2.4, max_z: 0.95 }, age: 0, in_love: false, alive: true, variant: 0 }
     a.kin.push(parent)
     var shown = List<Shown>()
     var followed = -1
@@ -650,9 +880,37 @@ fn ingot(n: i32) -> Tag {
 // tick's ageing, out of love; without mob drops no orb; a cow in love beside only a pig in love
 // doesn't breed.
 fn breed(s: Setup) {
+    var selector = GoalSelector.new()
+    for _ in 0..64 {
+        selector.add(3, 0, false, Goal.Float(0))
+    }
+    selector.add(2, FLAG_MOVE | FLAG_LOOK, false, Goal.Breed(Breed { speed: 1.0 }))
+    selector.set_running(64, true)
+    check(selector.breeding(), "missing a running breed goal beyond the mask")
+    let lent = selector.take_box(64) else panic("missing breed goal")
+    check(not selector.breeding(), "a lent breed goal was still seen")
+    selector.put_box(64, lent)
+    selector.remove_at(0)
+    check(selector.breeding(), "missing the breed goal shifted into the mask")
+    let breed_goal = selector.take(63) else panic("missing shifted breed goal")
+    let other = selector.take(0) else panic("missing float goal")
+    selector.put(63, other)
+    selector.put(0, breed_goal)
+    check(not selector.breeding(), "the old slot still breeds after a replacement")
+    selector.set_running(0, true)
+    check(selector.breeding(), "a replaced goal's new slot didn't breed")
+    let moved = selector.take_box(0) else panic("missing new breed goal")
+    let swap = selector.take_box(1) else panic("missing goal to swap")
+    selector.put_box(0, swap)
+    selector.put_box(1, moved)
+    check(not selector.breeding(), "an old breed bit still counted its replacement")
+    selector.set_running(1, true)
+    check(selector.breeding(), "a breed goal put in a different box slot was missed")
+    selector.remove_at(0)
+    check(selector.breeding(), "removal lost the running breed goal")
     var w = World { set: List<(i32, i32, i32, u32)>(), ground: default_of(s.f, "minecraft:grass_block") }
     var cache = PathTypeCache()
-    let partner = Kin { id: 9, species: COW, x: 2.5, y: 1.0, z: 0.5, eyes: 1.3f32, bounds: Aabb { min_x: 2.05, min_y: 1.0, min_z: 0.05, max_x: 2.95, max_y: 2.4, max_z: 0.95 }, age: 0, in_love: true, alive: true, variant: 1 }
+    let partner = Kin { id: 9, species: COW, key: COW, x: 2.5, y: 1.0, z: 0.5, eyes: 1.3f32, bounds: Aabb { min_x: 2.05, min_y: 1.0, min_z: 0.05, max_x: 2.95, max_y: 2.4, max_z: 0.95 }, age: 0, in_love: true, alive: true, variant: 1 }
     for drops in [true, false] {
         var a = mob(s, COW, "cow", 0.5, 0.5, 165)
         a.in_love = 600
@@ -962,16 +1220,16 @@ fn villagers(s: Setup) {
     var unseen = Sensing()
     check(nearest_enemy(s.m, s.f, walled, mut unseen, who, [v.copy()], 35.0) == none, "a villager behind stone was found")
     var a = mob(s, ZOMBIE, "zombie", 0.5, 0.5, 159)
-    a.prey = [v.copy()]
+    a.prey = [Shared(v.copy())]
     let (_, _, _, behind) = hunt(s, mut a, mut walled, mut cache, List<Follower>(), 40)
     ensure(behind < 0, "a zombie took up a villager behind stone at tick {behind}")
     var open = World { set: List<(i32, i32, i32, u32)>(), ground: grass }
     var b = mob(s, ZOMBIE, "zombie", 0.5, 0.5, 159)
-    b.prey = [v.copy()]
+    b.prey = [Shared(v.copy())]
     let (attacks, _, _, targeted) = hunt(s, mut b, mut open, mut cache, List<Follower>(), 200)
     ensure(targeted >= 0 and attacks.len() >= 3, "a zombie took up a villager at tick {targeted}, attacked it {attacks.len()} times")
     var c = mob(s, ZOMBIE, "zombie", 0.5, 0.5, 159)
-    c.prey = [villager(1, 6.5, 0.5, COW)]
+    c.prey = [Shared(villager(1, 6.5, 0.5, COW))]
     let (_, _, _, never) = hunt(s, mut c, mut open, mut cache, List<Follower>(), 40)
     ensure(never < 0, "a zombie took up a cow at tick {never}")
     println("villagers: a zombie took up none behind stone, one in the open at tick {targeted}, attacked it {attacks.len()} times, not a cow")
@@ -995,6 +1253,76 @@ fn weapons() {
     check(ml.speed == 1.2 and not ml.zombie, "the melee goal's state")
     check(g.take_weapon_goal() == none, "a second weapon goal")
     println("weapons: the melee goal taken out, its hold let go")
+}
+
+// A late rejection and a no-op must leave the drawn bow alone. On
+// success, only the new events go back to the caller, in sound order.
+fn equipment_while_drawing(s: Setup) {
+    let grass = default_of(s.f, "minecraft:grass_block")
+    var w = World { set: List<(i32, i32, i32, u32)>(), ground: grass }
+    var cache = PathTypeCache()
+    var a = mob(s, SKELETON, "skeleton", 0.5, 0.5, 159)
+    let bow = parse_snbt(#"{id:'minecraft:bow',count:1}"#)!
+    a.living.equipment[0] = some(bow.copy())
+    a.reassess_weapon(false, 0)
+    let players: List<Follower> = [enemy(1, 10.5, 0.5, false)]
+    for _ in 0..100 {
+        a.game_time = w.time + 1
+        var shown = List<Shown>()
+        tick(s, mut a, mut w, mut cache, players, mut shown)
+        if a.living.using_item() { break }
+    }
+    assert(a.living.using_item())
+    a.living.body.first_tick = false
+    a.living.post(String("minecraft:step"), none, 9)
+    let epoch = a.hand_epoch
+    var expected = a.living.body.random
+    let seed = expected.next_long()
+    let old = ingot(100)
+    a.living.equipment[1] = some(old.copy())
+
+    var list = Entities.new()
+    list.add_mob(a)
+    let items = Items { helmet: true }
+    let hand = EquipmentChange { slot: 0, before: some(bow.copy()), after: none }
+    let off = EquipmentChange { slot: 1, before: some(old.copy()), after: none }
+    let head = EquipmentChange { slot: 5, before: none, after: some(parse_snbt(#"{id:'minecraft:iron_helmet'}"#)!) }
+    let wrong = EquipmentChange { slot: 7, before: none, after: some(ingot(1)) }
+    var effects = EquipmentEffects {}
+    list.read_cut(2)
+    let err(cut) = list.apply_equipment(7, items, false, [hand.copy()], mut effects) else panic("edited a cut")
+    list.close_cut()
+    assert(cut == STATUS_CONFLICT)
+    let err(fit) = list.apply_equipment(7, items, false, [hand.copy(), head.copy(), wrong], mut effects) else panic("wore an ingot")
+    assert(fit == STATUS_BAD_ARGUMENT)
+    var stale = off.copy()
+    stale.before = some(ingot(99))
+    let err(conflict) = list.apply_equipment(7, items, false, [hand.copy(), stale], mut effects) else panic("missed a stale stack")
+    assert(conflict == STATUS_CONFLICT)
+    let same = EquipmentChange { slot: 0, before: some(bow.copy()), after: some(bow) }
+    let err(repeated) = list.apply_equipment(7, items, false, [hand.copy(), same.copy()], mut effects) else panic("wrote the same hand twice")
+    assert(repeated == STATUS_BAD_ARGUMENT)
+    assert(not list.apply_equipment(7, items, false, [same], mut effects)!)
+    let kept = list.mob(7)
+    assert(kept.hand_epoch == epoch and kept.living.using_item())
+    assert(kept.living.shown_after == [9usize] and effects.posted.is_empty() and effects.sounds.is_empty())
+
+    assert(list.apply_equipment(7, items, false, [hand, off, head], mut effects)!)
+    var changed = list.mob(7)
+    assert(changed.hand_epoch == epoch + 1 and not changed.living.using_item())
+    assert(changed.living.equipment[0] == none and changed.living.equipment[1] == none)
+    assert(changed.living.shown_after == [9usize])
+    assert(changed.living.take_game_events()[0].0 == "minecraft:step")
+    assert(effects.sounds.len() == 1 and effects.sounds[0].seed == some(seed))
+    assert(changed.living.body.random.next_long() == expected.next_long())
+    assert(effects.posted.len() == 4)
+    assert(effects.posted[0].1.0 == "minecraft:unequip")
+    assert(effects.posted[1].1.0 == "minecraft:item_interact_finish")
+    assert(effects.posted[2].1.0 == "minecraft:unequip")
+    assert(effects.posted[3].1.0 == "minecraft:equip")
+    for (i, event) in effects.posted.enumerate() {
+        assert(event.0 == if i == 3 { 1usize } else { 0usize })
+    }
 }
 
 // A skeleton with a bow in its main hand (CAL-159): its weapon goal its bow goal once it's
@@ -1603,8 +1931,12 @@ pub fn main() {
     let kinds = builtin_entries(7)
     let s = Setup { f: f, m: m, t: t, lf: lf, kinds: kinds.copy() }
     holds()
+    running_order()
     sight(s)
     nearest(s)
+    ordered_players(s)
+    ordered_ticks(s)
+    avoiding_players(s)
     mob_visibility(s)
     cow(s)
     sheep(s)
@@ -1620,6 +1952,7 @@ pub fn main() {
     villagers(s)
     weapons()
     skeleton(s)
+    equipment_while_drawing(s)
     spider(s)
     creeper(s)
     enderman(s)
@@ -1695,7 +2028,7 @@ fn universal_hurt(s: Setup) {
     ensure(by_player < 0, "a zombie under universal anger took up a player who hurt it at tick {by_player}")
     var b = mob(s, ZOMBIE, "zombie", 0.5, 0.5, 159)
     b.universal_anger = true
-    b.prey = [villager(1, 6.5, 0.5, VILLAGER)]
+    b.prey = [Shared(villager(1, 6.5, 0.5, VILLAGER))]
     let (_, _, _, unseen) = hunt(s, mut b, mut walled, mut cache, List<Follower>(), 20)
     ensure(unseen < 0, "a zombie took up a villager behind stone at tick {unseen}")
     b.living.hurt_by_mob = some((5i64, 6i64))
@@ -1718,7 +2051,7 @@ fn turtles_in_water(s: Setup) {
     var shown = List<Shown>()
     var taken = -1
     for t in 0..200 {
-        a.prey = [turtle.copy()]
+        a.prey = [Shared(turtle.copy())]
         tick(s, mut a, mut w, mut cache, List<Follower>(), mut shown)
         if a.target == some(2) {
             taken = t
@@ -1729,7 +2062,7 @@ fn turtles_in_water(s: Setup) {
     turtle.in_water = true
     var let_go = -1
     for t in 0..4 {
-        a.prey = [turtle.copy()]
+        a.prey = [Shared(turtle.copy())]
         tick(s, mut a, mut w, mut cache, List<Follower>(), mut shown)
         if a.target == none {
             let_go = t
@@ -1753,7 +2086,7 @@ fn defending(s: Setup) {
     var shown = List<Shown>()
     var taken = -1
     for t in 0..40 {
-        a.prey = [hating.copy()]
+        a.prey = [Shared(hating.copy())]
         tick(s, mut a, mut w, mut cache, [enemy(1, 4.5, 0.5, false)], mut shown)
         if a.target == some(1) {
             taken = t
@@ -1761,7 +2094,7 @@ fn defending(s: Setup) {
         }
     }
     ensure(taken >= 0, "an iron golem never took up a player its villager hates")
-    a.prey = List<Follower>()
+    a.prey = List<Shared<Follower>>()
     for _ in 0..10 {
         tick(s, mut a, mut w, mut cache, [enemy(1, 4.5, 0.5, false)], mut shown)
     }
@@ -1825,7 +2158,7 @@ fn brain_sensors(s: Setup) {
                 brain.set(MEMORY_ATTACK_TARGET, Memo.Entity(1))
                 a.put_live_brain(some(brain))
             }
-            a.near = [near]
+            a.near = [Shared(near)]
             // Kept where it is, as it would go for its target and see them close.
             a.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
             tick(s, mut a, mut w, mut cache, [p.copy()], mut shown)

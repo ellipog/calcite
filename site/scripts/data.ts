@@ -14,6 +14,8 @@ const clientFile = existsSync('../bench/results/client-linux.json') ? 'client-li
 const client = read(clientFile), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json'), genPumpkin = read('pumpkin-worldgen-linux.json');
 const packs = read('terralith-linux.json'), others = read('others-linux.json');
 
+const disk = read('pregen-disk-linux.json');
+
 const readme = readFileSync('../bench/README.md', 'utf8');
 const lightAt = readme.indexOf('## Light');
 const lightWindows = /Windows/.test(readme.slice(lightAt));
@@ -87,6 +89,7 @@ const data = {
 		paper: javaRuns(genOthers.servers.paper.runs),
 		vanilla: javaRuns(genOthers.servers.vanilla.runs),
 	},
+	pregenDisk: { version: disk.version, overworld: diskSpace('overworld'), nether: diskSpace('the_nether'), end: diskSpace('the_end') },
 	packs: {
 		commit: short(packs.commit),
 		othersCommit: short(others.commit),
@@ -116,6 +119,17 @@ const data = {
 // is regenerated where only site/ is deployed, so it can't read src/ itself.
 function calciteProperties() {
 	return defaultCalciteProperties(readFileSync('../src/server/config.calx', 'utf8'));
+}
+
+// The bytes a pregenerated chunk takes in a dimension, and those of the chunks made in part around
+// the area, for each chunk along its edge.
+function diskSpace(dimension: string) {
+	const d = disk.dimensions[dimension];
+	const edge = disk.squares.reduce((n: number, s: { chunks: number }) => n + 4 * Math.sqrt(s.chunks), 0);
+	return {
+		chunk: Math.round((d.inside_bytes + d.entities_bytes + d.poi_bytes) / d.chunks),
+		edge: Math.round((d.region_bytes - d.inside_bytes) / edge),
+	};
 }
 
 writeFileSync(

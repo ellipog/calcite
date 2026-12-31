@@ -1,6 +1,6 @@
 ---
 title: ID-er med navnerom
-description: Funksjonene i gruppen id i calcite_v1.
+description: Slå opp blokker, items og annet etter navn, for eksempel minecraft:stone, så en plugin fortsatt virker når tall-ID-ene i Minecraft endres.
 ---
 
 # ID-er med navnerom
@@ -15,7 +15,7 @@ Slår opp en ID med navnerom i et register fra vanilla eller en plugin.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ ID-en med navnerom for en registeroppføring.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultat: `str`. ID-en.
 
 ## id_in_tag
 
-Om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den. Finnes ikke i hosten ennå, så kallet gir `unsupported`.
+Sjekker om en registeroppføring er med i en tagg slik gjeldende datapacks definerer den. Registre uten taggtabell her (loot-tabeller og dimensjoner) gir `unsupported`; en tagg som registeret ikke har gir `not_found`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Slår opp en blokktilstand skrevet slik den angis i kommandoer.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ En blokktilstand skrevet ut med blokk og alle egenskaper.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versjonsuavhengig |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -100,3 +100,96 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Blokktilstandens kjøretids-ID. |
 
 Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Leser rekkevidde og vibrasjonsfrekvens. En registrert hendelse uten varslingsinnstillinger gir `unsupported`. En ukjent oppføring eller en oppføring fra et annet register gir `bad_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | En oppføring i registeret for spillhendelser. |
+
+Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Hendelsens rekkevidde og frekvens.
+
+## synced_entry_name
+
+Slår opp ett navn i et synkronisert datapakkeregister. Mangler navnerommet eller er det tomt, brukes `minecraft`. Gir `wrong_phase` mens programtillegget lastes eller før registrene er bundet, `bad_argument` ved ugyldig eller for lang ID og `not_found` ved en ukjent oppføring eller et register utenfor denne gruppen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Det synkroniserte registeret, for eksempel `minecraft:cat_variant`. |
+| `name` | `str` | Oppføringen som skal slås opp, for eksempel `black`. |
+
+Resultat: `str`. Hele ID-en, for eksempel `minecraft:black`.
+
+## effect_info
+
+Les definisjonen av effekten og hvordan den endrer attributter ved angitt styrke. En ukjent oppføring gir `bad_handle`. En forsterker utenfor området 0 til 255 gir `bad_argument`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | En innebygd `mob_effect`-oppføring eller en som en plugin har registrert. |
+| `amplifier` | `i32` | Forsterker fra 0 til 255, der 0 er første nivå. |
+
+Resultat: `bytes`. En sammensatt NBT-verdi med `id` og `category` (strenger), `color` (int), `instant` (byte) og listen `modifiers`. Hver endring er en sammensatt verdi med `id`, `attribute` og `operation` (strenger) og `amount` (double). Listen er tom hvis ingen attributter endres. En effekt kan også ha `particle` (streng) med `tinted` (byte) og `sound` (streng). Senere versjoner kan legge til nøkler.
+
+## potion_effects
+
+Les effektene til en grunndrikk i rekkefølge. En ukjent oppføring gir `bad_handle`. Et registrert navn uten en innebygd definisjon gir `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | En `potion`-oppføring. |
+| `scale` | `f32` | Faktor for varigheten. Bruk 1 for å beholde den opprinnelige varigheten. En negativ verdi, NaN eller uendelig gir `bad_argument`. Med 0 blir alle positive varigheter til ett tick. |
+
+Resultat: `bytes`. En sammensatt NBT-verdi med listen `effects`, som er tom for vann. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Senere versjoner kan legge til nøkler.
+
+## id_translation_key
+
+Oversettelsesnøkkelen for navnet på en blokk, et item eller en entitetstype, for eksempel `block.minecraft.stone`. En fakkel, et skilt, et hode eller et banner på en vegg har nøkkelen til den som står. Nøkkelen til et item kommer fra standardverdien av `item_name`. Oppføringen til en plugin har en i pluginens navnerom, som en ressurspakke kan oversette. Returnerer `not_found` for et item der navnet er skrevet ut, `unsupported` for et annet register, `bad_handle` for et handle som ikke viser til noe, og `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Blokken, itemet eller entitetstypen. |
+
+Resultat: `str`. Nøkkelen.

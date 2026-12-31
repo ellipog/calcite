@@ -1,0 +1,361 @@
+/// Small differences from vanilla in the world, each expected here as 26.4.1's own server code has it:
+///
+/// - A mob drops nothing where `mob_drops` is off as it dies, even one summoned in that tick, or one
+///   whose last turn had the rule on (CAL-2872): `LivingEntity.shouldDropLoot` and `dropExperience`
+///   read the rule then.
+/// - Whether a player leaving a chest counts them out goes by their game mode as they close it, and
+///   a menu of a chest that's been replaced leaves the new one's count alone (CAL-2787):
+///   `ChestBlockEntity.stopOpen`.
+/// - A warden doesn't hear a sculk sensor clicking for an armor stand that's gone by then (CAL-2811):
+///   `VibrationInfo.getEntity` keeps the entity itself, and `Warden.canTargetEntity` refuses it.
+/// - A creaking whose heart a player's TNT blows up is killed by the player, by an explosion, by the
+///   TNT (CAL-2644): `CreakingHeartBlock.onExplosionHit` passes the explosion's damage source on.
+/// - A creaking that's tearing down goes at once as a second heart of its own is taken away, and
+///   twitches again as one is blown up (CAL-2645): `CreakingHeartBlockEntity.removeProtector`.
+/// - An item or a minecart that drops into shallow water and lands in that same tick hasn't fallen
+///   (CAL-2727): `Entity.applyEffectsFromBlocks` goes through the fluids first, and water touched on
+///   the way makes `getFallDistanceMultiplier` 0.
+module test.world_parity
+
+import protocol.play.{ClientboundBlockEvent, ServerboundAttack, ServerboundContainerClose}
+import protocol.wire.{Reader}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import test.cal_1580.{player_owner, with_criteria}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, packet, stopped, use_on}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    // Every case runs, so one run shows all that's wrong.
+    var wrong = List<String>()
+    drops(v, rsa, mut wrong)
+    chests(v, rsa, mut wrong)
+    sensor(v, rsa, mut wrong)
+    blamed(v, rsa, mut wrong)
+    two_hearts(v, rsa, mut wrong)
+    shallow(v, rsa, mut wrong)
+    if not wrong.is_empty() {
+        panic("{wrong.len()} wrong:\n{wrong.join("\n")}")
+    }
+    println("ok")
+}
+
+fn expect(wrong: mut List<String>, good: bool, what: own String) {
+    if not good { wrong.push(what) }
+}
+
+fn passes(rig: mut Rig, test: String) -> bool {
+    return answer(mut rig, "execute if {test}").contains("Test passed")
+}
+
+// The ID of the entity of the Overworld tagged `tag`, if it's there.
+fn tagged(rig: Rig, tag: str) -> i32? {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) { return some(p.id) }
+    }
+    return none
+}
+
+fn moved(rig: mut Rig, name: str, at: usize, place: str) {
+    rig.console("tp {name} {place}")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
+}
+
+// ---- mob_drops ----
+
+// What a dead cow left, and gone after.
+fn left(rig: mut Rig) -> (bool, bool) {
+    let items = passes(mut rig, "entity @e[type=item]")
+    let orbs = passes(mut rig, "entity @e[type=experience_orb]")
+    rig.console("kill @e[type=item]")
+    rig.console("kill @e[type=experience_orb]")
+    return (items, orbs)
+}
+
+fn drops(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let (made, c) = one_player(v, rsa, "world-parity-drops", "Hunter", true)
+    var rig = made
+    moved(mut rig, "Hunter", c, "5.5 -60 3.5")
+    let cow = #"summon cow 5.5 -60 5.5 {Tags:["cow"],NoAI:1b,Health:1f}"#
+
+    // Summoned and killed between two ticks.
+    for on in [false, true] {
+        rig.console("gamerule mob_drops {on}")
+        rig.tick()
+        rig.console(cow)
+        rig.console("kill @e[tag=cow]")
+        rig.tick()
+        let (items, _) = left(mut rig)
+        expect(mut wrong, items == on, "a cow killed before its first tick with mob_drops {on} left items: {items}")
+        rig.tick_n(25)
+    }
+
+    // The rule changed after its last turn, then dead by a command, by damage and by a player.
+    for on in [false, true] {
+        for way in ["kill", "damage", "attack"] {
+            rig.console("gamerule mob_drops {not on}")
+            rig.console(cow)
+            rig.tick_n(3)
+            rig.console("gamerule mob_drops {on}")
+            if way == "kill" {
+                rig.console("kill @e[tag=cow]")
+            } else if way == "damage" {
+                rig.console("damage @e[tag=cow,limit=1] 10 minecraft:arrow by Hunter")
+            } else {
+                let id = tagged(rig, "cow") ?? panic("no cow")
+                rig.send(c, packet(ServerboundAttack { entity_id: id }, State.Play))
+            }
+            rig.tick()
+            let (items, orbs) = left(mut rig)
+            expect(mut wrong, items == on, "a cow dead by {way} as mob_drops turned {on} left items: {items}")
+            if way != "kill" {
+                expect(mut wrong, orbs == on, "a cow dead by {way} as mob_drops turned {on} left experience: {orbs}")
+            }
+            rig.tick_n(25)
+        }
+    }
+    stopped(mut rig)
+}
+
+// ---- Chests ----
+
+const CHEST: BlockPos = BlockPos { x: 4, y: -60, z: 3 }
+
+// How many have the chest open, each time the client at `at` was told since the last look.
+fn told(rig: mut Rig, at: usize) -> List<u8> {
+    var counts = List<u8>()
+    if let packets = rig.clients[at].play_bytes.take() {
+        for (id, body) in packets {
+            if id != ClientboundBlockEvent.id(State.Play) { continue }
+            var r = Reader.new(body.copy())
+            counts.push(ClientboundBlockEvent.read(mut r)!.b1)
+        }
+    }
+    rig.clients[at].play_bytes = some([])
+    return counts
+}
+
+fn close(rig: mut Rig, at: usize) {
+    let menu = rig.clients[at].container
+    rig.send(at, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+}
+
+fn chests(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let (made, alex) = one_player(v, rsa, "world-parity-chests", "Alex", true)
+    var rig = made
+    let steve = rig.join("Steve")
+    rig.console("setblock 4 -60 3 minecraft:chest")
+    moved(mut rig, "Alex", alex, "3.5 -60 0.5")
+    moved(mut rig, "Steve", steve, "5.5 -60 0.5")
+    var sequence = 0
+    // Each game mode Steve opens it in, then closes it in, with how many the close leaves told in
+    // its tick: nothing where they aren't counted out, till the next look at who has it open.
+    for (opens, closes, wanted) in [("survival", "spectator", ""), ("survival", "survival", "1"), ("spectator", "survival", "0"), ("spectator", "spectator", "")] {
+        rig.console("gamemode {opens} Steve")
+        rig.tick()
+        sequence += 1
+        rig.send(alex, use_on(CHEST, sequence))
+        rig.tick()
+        rig.send(steve, use_on(CHEST, sequence))
+        rig.tick()
+        rig.console("gamemode {closes} Steve")
+        _ = told(mut rig, alex)
+        close(mut rig, steve)
+        rig.tick()
+        let got = told(mut rig, alex)
+        let line = got.map(|n| "{n}").join(" ")
+        expect(mut wrong, line == wanted, "a chest opened in {opens} and closed in {closes} told [{line}], not [{wanted}]")
+        close(mut rig, alex)
+        rig.tick_n(10)
+    }
+    rig.console("gamemode survival Steve")
+    rig.tick()
+
+    // Replaced while Alex has it open, and opened by Steve before Alex's menu closes.
+    sequence += 1
+    rig.send(alex, use_on(CHEST, sequence))
+    rig.tick()
+    rig.console("setblock 4 -60 3 minecraft:air")
+    rig.console("setblock 4 -60 3 minecraft:chest")
+    _ = told(mut rig, steve)
+    rig.send(steve, use_on(CHEST, sequence))
+    rig.tick()
+    rig.tick()
+    let line = told(mut rig, steve).map(|n| "{n}").join(" ")
+    expect(mut wrong, line == "1", "a replaced chest told [{line}], not [1]")
+    stopped(mut rig)
+}
+
+// ---- A sculk sensor's click ----
+
+fn sensor(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let (made, c) = one_player(v, rsa, "world-parity-sensor", "Quiet", true)
+    var rig = made
+    moved(mut rig, "Quiet", c, "12.5 -50 15.5")
+    rig.console("gamemode spectator Quiet")
+    // What dies is 18 blocks from the warden, past what it hears, and 6 from the sensor, which is 12
+    // from the warden.
+    for (z, kind) in [(0, "armor_stand"), (30, "oak_boat")] {
+        rig.console("setblock 16 -60 {z} minecraft:sculk_sensor")
+        rig.console("summon warden 4.5 -60 {z}.5 \{Tags:[\"warden{z}\"],Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:1200L\}\}\}\}")
+        rig.console("summon {kind} 22.5 -60 {z}.5 \{Tags:[\"gone{z}\"]\}")
+        rig.tick_n(5)
+        rig.console("kill @e[tag=gone{z}]")
+        var clicked = false
+        var heard = false
+        for _ in 0..12 {
+            rig.tick()
+            clicked = clicked or passes(mut rig, "block 16 -60 {z} minecraft:sculk_sensor[sculk_sensor_phase=active]")
+            heard = heard or answer(mut rig, "data get entity @e[tag=warden{z},limit=1] listener").contains("minecraft:sculk_sensor_tendrils_clicking")
+        }
+        expect(mut wrong, clicked, "no sensor clicked for a dead {kind}")
+        expect(mut wrong, heard == (kind == "oak_boat"), "a warden heard a sensor's click for a dead {kind}: {heard}")
+    }
+    stopped(mut rig)
+}
+
+// ---- Creaking hearts ----
+
+// A creaking heart at 8, -59, z between two pale oak logs, its creaking the one tagged `creaking`.
+fn heart(rig: mut Rig, z: i32) {
+    rig.console("setblock 8 -60 {z} minecraft:pale_oak_log[axis=y]")
+    rig.console("setblock 8 -59 {z} minecraft:creaking_heart[axis=y,creaking_heart_state=awake,natural=true]")
+    rig.console("setblock 8 -58 {z} minecraft:pale_oak_log[axis=y]")
+    rig.console("data modify block 8 -59 {z} creaking set from entity @e[tag=creaking,limit=1] UUID")
+}
+
+fn blow(rig: mut Rig, z: i32) {
+    rig.console("summon tnt 9.5 -59 {z}.5 \{fuse:1s,explosion_power:3f,NoGravity:1b,owner:{player_owner("West")}\}")
+    rig.tick_n(2)
+}
+
+fn creaking(rig: mut Rig, home: i32) -> i32 {
+    rig.console("summon creaking 4.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,home_pos:[I;8,-59,{home}],Tags:[\"creaking\"]\}")
+    return tagged(rig, "creaking") ?? panic("no creaking")
+}
+
+fn blamed(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let checks: List<(str, str)> = [
+        ("killed", #"{criteria:{k:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{}}}},requirements:[["k"]]}"#),
+        ("explosion", "\{criteria:\{k:\{trigger:\"minecraft:player_killed_entity\",conditions:\{killing_blow:\{tags:[\{id:\"#minecraft:is_explosion\",expected:true\}]\}\}\}\},requirements:[[\"k\"]]\}"),
+        ("tnt", #"{criteria:{k:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{direct_entity:{"minecraft:entity_type":"minecraft:tnt"}}}}},requirements:[["k"]]}"#),
+        ("player", #"{criteria:{k:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{source_entity:{"minecraft:entity_type":"minecraft:player"}}}}},requirements:[["k"]]}"#),
+        ("indirect", #"{criteria:{k:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{is_direct:false}}}},requirements:[["k"]]}"#),
+        ("direct", #"{criteria:{k:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{is_direct:true}}}},requirements:[["k"]]}"#),
+    ]
+    let (made, _) = one_player(with_criteria(v, checks), rsa, "world-parity-blamed", "West", true)
+    var rig = made
+    rig.console("gamemode creative West")
+    _ = creaking(mut rig, 30)
+    heart(mut rig, 30)
+    rig.tick_n(2)
+    blow(mut rig, 30)
+    expect(mut wrong, not passes(mut rig, "block 8 -59 30 minecraft:creaking_heart"), "the heart wasn't blown up")
+    for (name, _) in checks {
+        let has = passes(mut rig, "entity @a[name=West,advancements=\{test:{name}=true\}]")
+        expect(mut wrong, has == (name != "direct"), "the killing blow of a creaking whose heart a player's TNT blew up, as {name}: {has}")
+    }
+    stopped(mut rig)
+}
+
+fn two_hearts(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let si = v.registries.value.find_builtin(String("sound_event")) ?? panic("no sound_event registry")
+    let twitch = v.registries.value.builtin[si].id(Identifier { namespace: "minecraft", path: "entity.creaking.twitch" }) ?? panic("no twitch")
+    for second in ["blown", "taken"] {
+        let (made, w) = one_player(v, rsa, "world-parity-hearts-{second}", "West", true)
+        var rig = made
+        rig.console("gamemode creative West")
+        let id = creaking(mut rig, 30)
+        heart(mut rig, 30)
+        heart(mut rig, -30)
+        rig.tick_n(2)
+        rig.clients[w].listening = true
+        blow(mut rig, 30)
+        expect(mut wrong, tagged(rig, "creaking") == some(id), "{second}: the creaking went with its first heart")
+        if second == "blown" {
+            blow(mut rig, -30)
+        } else {
+            // Not a plain `setblock`, whose `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` leaves the creaking.
+            rig.console("setblock 8 -59 -30 minecraft:air destroy")
+            rig.tick()
+        }
+        expect(mut wrong, not passes(mut rig, "block 8 -59 -30 minecraft:creaking_heart"), "{second}: the second heart is still there")
+        var twitches = 0
+        for sound in rig.clients[w].sound_ids {
+            if sound == twitch { twitches += 1 }
+        }
+        var deaths = 0
+        for (of, event) in rig.clients[w].entity_events {
+            if of == id and event == some(3i8) { deaths += 1 }
+        }
+        let gone = tagged(rig, "creaking") == none
+        let wanted = if second == "blown" { "2 twitches, 1 death, gone false" } else { "1 twitches, 1 death, gone true" }
+        let got = "{twitches} twitches, {deaths} death, gone {gone}"
+        expect(mut wrong, got == wanted, "a tearing creaking whose second heart was {second}: {got}, not {wanted}")
+        stopped(mut rig)
+    }
+}
+
+// ---- Shallow water ----
+
+// What lands at 15.5 from `y`, tagged `fell`: whether the sensor beside felt it hit the ground, and
+// whether its landing on honey was told.
+fn lands(rig: mut Rig, c: usize, summon: str) -> (bool, bool) {
+    rig.clients[c].entity_events = []
+    rig.clients[c].listening = true
+    rig.console(summon)
+    let id = tagged(rig, "fell") ?? panic("nothing fell")
+    var hit = false
+    var splashed = false
+    for _ in 0..12 {
+        rig.tick()
+        let kept = answer(mut rig, "data get block 15 -60 23 listener")
+        hit = hit or kept.contains("minecraft:hit_ground")
+        splashed = splashed or kept.contains("minecraft:splash")
+    }
+    assert(hit or splashed, "the sensor felt nothing of {summon}")
+    var honey = false
+    for (of, event) in rig.clients[c].entity_events {
+        if of == id and event == some(54i8) { honey = true }
+    }
+    rig.clients[c].listening = false
+    rig.console("kill @e[tag=fell]")
+    // Till the sensor's done with it.
+    rig.tick_n(60)
+    return (hit, honey)
+}
+
+fn shallow(v: Vanilla, rsa: RsaKey, wrong: mut List<String>) {
+    let (made, c) = one_player(v, rsa, "world-parity-shallow", "Diver", true)
+    var rig = made
+    rig.console("gamemode spectator Diver")
+    moved(mut rig, "Diver", c, "15.5 -57 27.5")
+    // A trench whose far end, over honey, the water gets to a ninth of a block deep.
+    rig.console("fill 8 -61 20 15 -61 20 minecraft:air")
+    rig.console("setblock 15 -62 20 minecraft:honey_block")
+    rig.console("setblock 15 -60 23 minecraft:sculk_sensor")
+    rig.tick()
+    // Each from where one tick takes it from above the water, whose top is at -60.89, to the honey,
+    // whose top is at -61.0625.
+    let falls = [
+        ("item", #"summon item 15.5 -60.285 20.5 {Tags:["fell"],Item:{id:"minecraft:stone",count:1}}"#),
+        ("minecart", #"summon minecart 15.5 -60.08 20.5 {Tags:["fell"]}"#),
+    ]
+    for wet in [false, true] {
+        if wet {
+            rig.console("setblock 8 -61 20 minecraft:water")
+            rig.tick_n(60)
+            assert(passes(mut rig, "block 15 -61 20 minecraft:water[level=7]"), "the water isn't shallow")
+        }
+        for (kind, summon) in falls {
+            let (hit, honey) = lands(mut rig, c, summon)
+            expect(mut wrong, hit == not wet and honey == not wet, "a {kind} landing with water {wet}: hit the ground {hit}, on honey {honey}")
+        }
+    }
+    stopped(mut rig)
+}

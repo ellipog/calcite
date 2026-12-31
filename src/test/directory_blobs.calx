@@ -4,14 +4,22 @@ module test.directory_blobs
 // disk backend, and the size-bounded cache in front of an origin. Every read is checked against
 // the digest; a mismatch is never served and never cached; nothing replaces a stored blob; a
 // write that stops partway leaves nothing under a blob's name; and eviction only drops copies
-// the origin still holds. The remote backend and the store over it are in directory_remote_blobs.
+// the origin still holds. A fill that fails is noted, and the operator's log says so once an hour
+// at most (CAL-1960). An image evicted or taken down while it's being sent is gone at once, and
+// still reaches its reader whole (CAL-2114). The remote backend and the store over it are in
+// directory_remote_blobs.
 
-import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{BlobBackend, BlobError, DiskBlobs, MediaCopy, MediaOrigin, MediaType, blob_path, canonical_digest, write_whole}
+import directory.blob_cache.{CachedBlobs, MediaFetcher}
+import directory.blob_log.{BlobLog}
+import directory.blobs.{BlobBackend, BlobError, BlobNote, DiskBlobs, MediaCopy, MediaOrigin, MediaType, blob_path, canonical_digest, write_whole}
 import std.bytes.{hex}
 import std.fs.{exists, kind, Kind, list, make_dir, make_dir_all, make_link, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
+import server.i18n.{Locale}
+import std.http.server.{Server, ServerEvent}
+import std.net.{Conn, Event, Net}
 import std.sqlite.{Database, Value}
+import test.support.cached_media.{media_copy, noted}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -42,7 +50,22 @@ fn got<B: BlobBackend>(b: B, d: String, limit: u64) -> String {
 
 fn took<B: BlobBackend>(b: B, d: String, from: String) -> String {
     return match b.take(d, from) {
-        ok => String("ok"),
+        ok(clean) => String(if clean { "ok" } else { "a part left" }),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn is_there<B: BlobBackend>(b: B, d: String, size: u64) -> String {
+    return match b.is_stored(d, size) {
+        ok(there) => "{there}",
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn has_file<B: BlobBackend>(b: B, d: String) -> String {
+    return match b.has_file(d) {
+        ok(some(there)) => "{there}",
+        ok(none) => String("read it"),
         err(e) => "error {e.describe()}",
     }
 }
@@ -91,6 +114,13 @@ fn disk_backend() {
     let first = source(dir, "a.part", a)
     check(took(disk, d, first.copy()) == "ok" and not exists(first) and read(stored.copy())! == a, "take moves it in")
     check(got(disk, d, 300) == bytes_of(a), "read back")
+    check(is_there(disk, d, 300) == "true" and is_there(disk, sha_of([1]), 1) == "false", "stored, and not")
+    check(is_there(disk, d, 299) == mismatch() and is_there(disk, "../{d}", 300) == "error {BlobError.BadDigest.describe()}", "another length, and no blob's name")
+    check(has_file(disk, d) == "true" and has_file(disk, sha_of([1])) == "false" and has_file(disk, "../{d}") == "error {BlobError.BadDigest.describe()}", "a file for it, and not")
+    check(disk.blob_file(d)! == some(stored.copy()) and disk.blob_file(sha_of([1]))! == none, "the file to send it from")
+    if let ok(_) = disk.blob_file("../{d}") {
+        panic("a file that isn't a blob's")
+    }
     check(got(disk, d, 299) == too_large(), "limit")
     let again = source(dir, "again.part", a)
     check(took(disk, d, again.copy()) == "ok" and not exists(again), "the same bytes again count as stored")
@@ -98,20 +128,20 @@ fn disk_backend() {
     // Other bytes under the blob's name are never served and never replaced.
     let other = blob(300, 3)
     write(stored.copy(), other.copy())!
-    check(got(disk, d, 1000) == mismatch(), "tampered blob")
+    check(got(disk, d, 1000) == mismatch() and is_there(disk, d, 300) == mismatch() and has_file(disk, d) == "true", "tampered blob")
     let retry = source(dir, "retry.part", a)
     check(took(disk, d, retry.copy()) == mismatch() and exists(retry) and read(stored.copy())! == other, "never replace a stored blob")
     write(stored.copy(), a[..299].copy())!
     check(got(disk, d, 1000) == mismatch(), "cut-off blob")
     remove_file(stored.copy())!
     make_dir(stored.copy())!
-    check(got(disk, d, 1000) == mismatch(), "a folder under the blob's name")
+    check(got(disk, d, 1000) == mismatch() and is_there(disk, d, 300) == mismatch() and has_file(disk, d) == "false", "a folder under the blob's name")
     remove_dir_all(stored.copy())!
     if let ok = make_link("{dir}/a.part", stored.copy()) {
         check(got(disk, d, 1000) == mismatch(), "a link under the blob's name")
         remove_file(stored.copy())!
     }
-    check(got(disk, d, 1000) == "none", "gone")
+    check(got(disk, d, 1000) == "none" and is_there(disk, d, 300) == "false", "gone")
     remove_dir_all(dir)!
 }
 
@@ -159,18 +189,30 @@ fn cache() {
         panic("a cache over the origin's own blobs")
     }
     let cache_dir = "{dir}/cache"
-    let cached = CachedBlobs.open(cache_dir.copy(), 250, origin)!
+    var notes = Receiver<BlobNote>()
+    var cached = CachedBlobs.open(cache_dir.copy(), 250, origin)!
+    cached.notes = some(notes.sender())
     if let ok(second) = CachedBlobs.open(cache_dir.copy(), 250, DiskBlobs.open(origin_dir.copy())!) {
         second.close()!
         panic("two processes in one cache")
     }
 
+    check(cached.blob_file(da)! == none, "no file to send from yet")
+    if let ok(_) = cached.blob_file("../{da}") {
+        panic("a file that isn't a blob's")
+    }
     check(got(cached, da, 1000) == bytes_of(a) and cached.holds(da)!, "a miss fills")
+    check(cached.blob_file(da)! == some(entry(cache_dir, da)) and read(entry(cache_dir, da))! == a, "and is sent from the cache's file")
     check(got(cached, db, 1000) == bytes_of(b) and cached.usage()!.bytes == 200, "two entries")
     // A hit comes from the cache, checked there, without asking the origin.
     write("{held}/{da}.calcite", c.copy())!
     check(got(cached, da, 1000) == bytes_of(a), "hit")
+    check(is_there(cached, da, 100) == "true" and has_file(cached, da) == "true", "an entry is stored, by the index alone")
+    remove_file("{held}/{da}.calcite")!
+    check(has_file(cached, da) == "true", "and served though the origin lost it")
     write("{held}/{da}.calcite", a.copy())!
+    check(is_there(cached, dc, 100) == "true" and is_there(cached, sha_of([1]), 1) == "false" and not cached.holds(dc)!, "the origin says of the rest, and nothing's filled")
+    check(has_file(cached, dc) == "true" and has_file(cached, sha_of([1])) == "false" and not cached.holds(dc)!, "for a file alone too")
     check(got(cached, da, 99) == too_large() and cached.holds(da)!, "a hit over the limit keeps the entry")
 
     // b was used least recently, so it goes to make room for c.
@@ -181,6 +223,8 @@ fn cache() {
     check(not cached.holds(da)! and cached.holds(dc)! and cached.holds(db)!, "then a goes")
 
     check(got(cached, dbig, 1000) == bytes_of(big) and not cached.holds(dbig)! and not exists(entry(cache_dir, dbig)), "over the bound is served, not cached")
+    check(cached.blob_file(dbig)! == none, "with no file to send it from")
+    check(noted(mut notes) == "", "nothing to note")
 
     // Bytes from the origin that don't match are never served or cached.
     write("{held}/{da}.calcite", b.copy())!
@@ -205,6 +249,8 @@ fn cache() {
     // the checked bytes are still served.
     make_dir_all("{entry(cache_dir, dc)}/inside")!
     check(got(cached, dc, 1000) == bytes_of(c) and not cached.holds(dc)!, "failed fill")
+    let failure = noted(mut notes)
+    check(failure.starts_with("unkept blobs/{dc}.calcite: files: "), "a failed fill is noted, with why: {failure}")
     check(list("{cache_dir}/incoming")!.is_empty(), "failed fill leaves nothing")
     remove_dir_all(entry(cache_dir, dc))!
 
@@ -257,10 +303,19 @@ impl BlobBackend for Liar {
         return some(blob(10, self.seed))
     }
 
-    fn take(self, digest: String, from: String) ! BlobError {
+    fn is_stored(self, digest: String, size: u64) -> bool ! BlobError {
+        return not digest.is_empty() and size > 0
+    }
+
+    fn has_file(self, digest: String) -> bool? ! BlobError {
+        return if digest.is_empty() { some(false) } else { none }
+    }
+
+    fn take(self, digest: String, from: String) -> bool ! BlobError {
         if digest.is_empty() or from.is_empty() {
             fail BlobError.BadDigest
         }
+        return true
     }
 
     fn remove(self, digest: String) ! BlobError {
@@ -276,9 +331,9 @@ impl MediaOrigin for Liar {
         return try self.get(digest, limit)
     }
 
-    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
+    fn take_media(self, digest: String, ty: MediaType, from: String) -> bool ! BlobError {
         _ = ty
-        try self.take(digest, from)
+        return try self.take(digest, from)
     }
 
     fn remove_media(self, digest: String, ty: MediaType) ! BlobError {
@@ -290,14 +345,15 @@ impl MediaOrigin for Liar {
 fn media_origin_digest() {
     let dir = temp_dir()!
     let cached = CachedBlobs.open(dir.copy(), 1000, Liar { seed: 9 })!
+    let fetcher = MediaFetcher.new(dir, 1000, Liar { seed: 9 })
     let wrong = sha_of(blob(10, 8))
     let good = sha_of(blob(10, 9))
-    check(match cached.media_copy(wrong.copy(), MediaType.Png, 10) {
+    check(match media_copy(cached, fetcher, wrong, MediaType.Png, 10) {
         err(BlobError.Mismatch) => true,
         _ => false,
     }, "the cache refuses same-length media with a different digest")
     check(not exists("{dir}/media/{wrong}.png"), "mismatched media was not cached")
-    let MediaCopy.File(path) = cached.media_copy(good.copy(), MediaType.Png, 10)!! else panic("correct media was not cached")
+    let MediaCopy.File(path) = media_copy(cached, fetcher, good, MediaType.Png, 10)!! else panic("correct media was not cached")
     check(read(path)! == blob(10, 9), "the cache accepted matching media from the same origin")
     cached.close()!
     remove_dir_all(dir)!
@@ -327,12 +383,110 @@ fn removing() {
     remove_dir_all(dir)!
 }
 
+// The file of the image `d`, which the cache in `dir` must be able to keep.
+fn kept(cached: CachedBlobs<DiskBlobs>, fetcher: MediaFetcher<DiskBlobs>, d: String) -> String {
+    return match media_copy(cached, fetcher, d, MediaType.Webm, 1 << 30)! {
+        some(MediaCopy.File(path)) => path,
+        _ => panic("the cache didn't keep {d}"),
+    }
+}
+
+// A client that asked for a file and takes none of it before `all_of`.
+struct Reader {
+    net: Net
+    conn: Conn
+}
+
+// Starts sending the file at `path` to a new client, as the media host does.
+fn sending(server: mut Server, path: String) -> Reader {
+    let net = Net.new()!
+    let conn = net.connect("127.0.0.1", server.port)!
+    net.write(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_bytes())
+    var events: List<Event> = []
+    loop {
+        net.poll(1, mut events)
+        if let ServerEvent.Request(req) = server.next_event(20) {
+            server.respond_file(req, path, [])!
+            return Reader { net: net, conn: conn }
+        }
+    }
+}
+
+// Whether what the server sends `reader`, to the end, is headers and then `bytes`.
+fn all_of(server: mut Server, reader: Reader, bytes: List<u8>) -> bool {
+    var sent = List<u8>()
+    var events: List<Event> = []
+    loop {
+        _ = server.next_event(1)
+        reader.net.poll(1, mut events)
+        for event in events {
+            match event {
+                Event.Received(conn) => _ = reader.net.read(conn, mut sent),
+                Event.Closed(_) => return sent.len() > bytes.len() and sent[sent.len() - bytes.len()..] == bytes,
+                _ => {},
+            }
+        }
+    }
+}
+
+// An image that leaves the cache while the media host is still sending it. On Windows a file that's
+// open can only be removed when everything that opened it lets it.
+fn while_sent() {
+    let dir = temp_dir()!
+    let origin = DiskBlobs.open("{dir}/origin")!
+    let cached = CachedBlobs.open("{dir}/cache", 50 << 20, DiskBlobs.open("{dir}/origin")!)!
+    let fetcher = MediaFetcher.new("{dir}/cache", 50 << 20, DiskBlobs.open("{dir}/origin")!)
+    var server = Server.listen(0)!
+    server.log = false
+    // Longer than a connection holds, so each is still on its way until its reader takes it.
+    let a = blob(32 << 20, 1)
+    let b = blob(32 << 20, 2)
+    let (da, db) = (sha_of(a), sha_of(b))
+    check(origin.take_media(da, MediaType.Webm, source(dir, "a.part", a))! and origin.take_media(db, MediaType.Webm, source(dir, "b.part", b))!, "stored")
+
+    // There's room for one, so the second evicts the first, which can be filled again meanwhile.
+    let first = kept(cached, fetcher, da)
+    let evicted = sending(mut server, first)
+    check(exists(kept(cached, fetcher, db)) and not exists(first) and not cached.holds("{da}.webm")!, "evicted for the next image")
+    check(kept(cached, fetcher, da) == first and read(first)! == a, "filled again")
+    let taken = sending(mut server, first)
+    cached.remove_media(da, MediaType.Webm)!
+    check(not exists(first) and media_copy(cached, fetcher, da, MediaType.Webm, 1 << 30)! == none, "taken down")
+    check(list("{dir}/cache/incoming")!.is_empty(), "nothing left from the fills")
+
+    check(all_of(mut server, evicted, a) and all_of(mut server, taken, a), "each reader has the whole image")
+    server.shutdown(1000)
+    cached.close()!
+    remove_dir_all(dir)!
+}
+
+// The operator's log has each line about a blob once an hour at most.
+fn log_lines() {
+    var log = BlobLog.new(some(String("https://media.example.net/")))
+    let damaged = BlobNote.Occupied("blobs/a.calcite")
+    let line = log.line(Locale.En, damaged, 10000) ?? panic("no line")
+    check(line.contains("blobs/a.calcite"), "names the blob: {line}")
+    check(log.line(Locale.En, damaged, 10000) == none and log.line(Locale.En, damaged, 13599) == none, "not again within the hour")
+    let unkept = log.line(Locale.En, BlobNote.Unkept("media/b.png", "files: a full disk"), 10001) ?? panic("no line")
+    check(unkept.contains("media/b.png") and unkept.contains("files: a full disk"), "another line has its own hour: {unkept}")
+    check(log.line(Locale.En, damaged, 13600) == some(line.copy()) and log.line(Locale.En, damaged, 13601) == none, "again after it")
+    check(log.line(Locale.En, damaged, 5000) == some(line), "and when the clock was set back")
+    let gone = BlobNote.Hidden("media/c.webm")
+    let purge = log.line(Locale.En, gone, 10000) ?? panic("no line")
+    check(purge.contains("https://media.example.net/media/c.webm"), "the whole address to purge: {purge}")
+    check(log.line(Locale.En, gone, 10001) == some(purge), "each time, as it may have been public in between")
+    var hostless = BlobLog.new(none)
+    check(hostless.line(Locale.En, gone, 10000) == none, "nothing to purge without a media host")
+}
+
 pub fn main() {
     names()
+    log_lines()
     disk_backend()
     whole_writes()
     cache()
     media_origin_digest()
     removing()
+    while_sent()
     println("ok")
 }

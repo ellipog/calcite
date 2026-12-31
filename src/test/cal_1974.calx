@@ -12,6 +12,10 @@
 /// - `words`: each reason names the store in all six languages, and the two differ.
 /// - `prewarm`: the prewarm's flush ends at the first store that says it couldn't write, so it
 ///   leaves no chunk to its saves, whatever the rest say.
+/// - `failed_prewarm`: a prewarm whose flush fails leaves the chunk to the freeze. The store is an
+///   instance's, which only a world that a plugin made has in a hot restart (D2645).
+/// - `provider_prewarm`: so does one of a world a storage provider keeps, which gets its chunks
+///   from the journal's batches alone (CAL-2901).
 module test.cal_1974
 
 import auth.services.{Services}
@@ -30,17 +34,19 @@ import server.restart.{Restarter, drain_probes}
 import server.status.{ServerStatus}
 import server.updater.{Updater}
 import std.env.{args, os}
-import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, remove_file, rename, write, write_text}
 import std.net.{Net}
 import std.process.{current_exe, exit}
 import std.thread.{sleep}
 import std.time.{Instant}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
-import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
+import storage.rescue.{JournalSetup, journal_files, spatial_key}
 import storage.store.{InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import test.cal_1975.{journal_chunk_holds}
 import test.disconnect_journal_save.{stop_server}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
+import test.support.journal_reads.{journal_batches}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
 import worldgen.references.{chunk_key as packed_chunk}
@@ -69,18 +75,27 @@ struct Told {
     mode: String
 }
 
+// How often the file is tried, 10 ms apart: Windows doesn't let one be replaced while another thread
+// reads it, nor read as it's replaced (CAL-3157).
+const TRIES: i32 = 1000
+
 // What `told`'s file says.
 fn mode_of(told: Told) -> String {
-    if let ok(got) = read_text(told.mode.copy()) {
-        return got ?? String()
+    for _ in 0..TRIES {
+        if let ok(got) = read_text(told.mode.copy()) { return got ?? String() }
+        unsafe { sleep(10000000) }
     }
-    return String()
+    panic("cal_1974: {told.mode} can't be read")
 }
 
 // `told`'s flush to go as `mode` says from now on.
 fn tell(told: Told, mode: str) {
     write_text("{told.mode}.tmp", String(mode))!
-    rename("{told.mode}.tmp", told.mode.copy())!
+    for _ in 0..TRIES {
+        if let ok = rename("{told.mode}.tmp", told.mode.copy()) { return }
+        unsafe { sleep(10000000) }
+    }
+    if let err(e) = rename("{told.mode}.tmp", told.mode.copy()) { panic("cal_1974: {told.mode} can't be replaced: {e}") }
 }
 
 impl StorageInstance for Told {
@@ -141,14 +156,10 @@ impl StorageInstance for Told {
 // The journal in `rescue` holds a record of `key` that isn't one leaving it to its saves.
 fn journal_holds(rescue: String, key: String) -> bool {
     var newest: List<u8>? = none
-    for (_, file) in journal_files(rescue, String("journal")) {
-        if let ok(bytes) = read(file.copy()) {
-            for b in read_journal(bytes).batches {
-                for rec in b.records {
-                    if rec.key == key {
-                        newest = some(rec.payload.copy())
-                    }
-                }
+    for b in journal_batches(rescue, String("journal")) {
+        for rec in b.records {
+            if rec.key == key {
+                newest = some(rec.payload.copy())
             }
         }
     }
@@ -158,13 +169,9 @@ fn journal_holds(rescue: String, key: String) -> bool {
     return false
 }
 
-// Ticks till the server's handed on everything it saved, at most 2,000 waits.
+// Waits, without a tick, till the server's written everything it handed on to save.
 fn saves_settled(rig: mut Rig) {
-    var waits = 0
-    while rig.server.saves_away() > 0 and waits < 2000 {
-        rig.wait_step()
-        waits += 1
-    }
+    rig.finish_saves()
 }
 
 // A server in case `what`'s folder, on `told`'s instance for the Overworld's stores where it's
@@ -441,17 +448,10 @@ fn prewarm_chunk_dirty(rig: Rig) -> bool {
     return rig.server.preflush_dirty_keys().any(|d| d.0 == 0 and d.1.contains(packed_chunk(0, 0)))
 }
 
-fn failed_prewarm(v: Vanilla) {
-    if os() != "linux" and os() != "macos" { return }
-    let what = "prewarm_failure"
-    let net = Net.new()!
-    var owners = StoreOwners.new()
-    make_dir_all(String(WORLDS))!
-    let told = Told { mode: "{folder_of(what)}/mode" }
-    var rig = served(v, net, mut owners, what, some(told.copy()))
+// Changes the chunk at 0 0, then runs a prewarm to where its freeze would come, no tick between.
+fn prewarmed(rig: mut Rig, net: Net, what: str) {
     rig.console(String("setblock 0 -55 0 minecraft:emerald_block"))
     check(prewarm_chunk_dirty(rig), "{what}: target chunk not dirty before prewarm")
-    tell(told, "prewarm-fails")
     var restart = Restarter.new(current_exe(), [String("cal_1974")], -1)
     restart.port = rig.port
     var log = Log.console()
@@ -469,6 +469,19 @@ fn failed_prewarm(v: Vanilla) {
         rig.wait_step()
     }
     restart.cancel_prewarm()
+}
+
+fn failed_prewarm(v: Vanilla) {
+    if os() != "linux" and os() != "macos" { return }
+    let what = "prewarm_failure"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    make_dir_all(String(WORLDS))!
+    let told = Told { mode: "{folder_of(what)}/mode" }
+    var rig = served(v, net, mut owners, what, some(told.copy()))
+    rig.server.restarts_in_place_for_test()
+    tell(told, "prewarm-fails")
+    prewarmed(mut rig, net, what)
     check(is_file("{told.mode}.prewarm-failed"), "{what}: store did not fail the prewarm flush")
     check(prewarm_chunk_dirty(rig), "{what}: failed prewarm did not restore the dirty chunk")
     check(journal_holds(rescue_of(what), chunk_key()), "{what}: prewarm let go of the journal record")
@@ -483,6 +496,32 @@ fn failed_prewarm(v: Vanilla) {
     println("ok failed prewarm")
 }
 
+// The journal's newest record of the chunk at 0 0 has the block `prewarmed` placed.
+fn journal_has_placed(what: str) -> bool {
+    let rescue = rescue_of(what)
+    return journal_holds(rescue.copy(), chunk_key()) and journal_chunk_holds(rescue, "minecraft:emerald_block")
+}
+
+fn provider_prewarm(v: Vanilla) {
+    if os() != "linux" and os() != "macos" { return }
+    let what = "prewarm_provider"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    make_dir_all(String(WORLDS))!
+    var rig = served(v, net, mut owners, what, none)
+    rig.server.checkpoint_chunks_for_test(0)
+    prewarmed(mut rig, net, what)
+    check(not journal_has_placed(what), "{what}: a batch took the chunk before the freeze")
+    rig.server.freeze_for_restart(rig.now)
+    let (got, _) = settle(mut rig, 30000, what)
+    check(shown(got) == "settled", "{what}: freeze did not settle")
+    check(journal_has_placed(what), "{what}: the freeze's batch lacks the block placed before the prewarm")
+    stop_server(mut rig)
+    rig.server.stop_listening_on(rig.port)
+    remove_dir_all(folder_of(what))!
+    println("ok provider prewarm")
+}
+
 pub fn main() {
     let argv = args()
     if argv.any(|a| a == "--prewarm") { prewarm_child(argv) }
@@ -492,5 +531,6 @@ pub fn main() {
     instance(v)
     anvil(v)
     failed_prewarm(v)
+    provider_prewarm(v)
     println("ok")
 }

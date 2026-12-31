@@ -34,7 +34,7 @@ Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slut
 | Type | Beskrivelse |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blokker](#fake-blocks) som vises i stedet for de virkelige blokkene. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), også visningsentiteter. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | En [entitet](#fake-entities-and-holograms), også visningsentiteter og [falske spillere](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Tekstlinjer](#fake-entities-and-holograms) som svever på en posisjon. |
 | `VIRTUAL_KIND_BOSS_BAR` | En [bosslinje](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | Et [sidepanel, et lag eller poeng](#virtual-hud) i spillerlisten eller under navnene. |
@@ -45,11 +45,28 @@ Endringene trer i kraft når kallet returnerer, og sendes til spillerne på slut
 
 ## Dialoger {#dialogs}
 
-Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper og åtte tekstfelt. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
+Lag en dialog med `calcite.kit.Dialog.notice`, `Dialog.confirmation` eller en `Dialog` med opptil åtte knapper. Send `dialog.spec()` til `virtual_create(VIRTUAL_KIND_DIALOG, ...)` og kall `virtual_show` for én spiller. Bruk `virtual_hide` før du viser samme objekt til en annen spiller. En oppdatering erstatter hele dialogspesifikasjonen.
 
-Tittelen og alle etikettene er ren tekst på 1 til 1 024 byte. `kind` er `notice` (én knapp), `confirmation` (to) eller `multi_action`. `fields` knytter navnet på hvert felt (1 til 32 små bokstaver, sifre og `_`) til etiketten feltet får. Et svar i et felt kan ha høyst 32 tegn.
+Tittelen og alle etikettene er ren tekst på 1 til 1 024 byte. `kind` er `notice` (én knapp), `confirmation` (to) eller `multi_action`.
 
-Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og feltverdier du ikke kan stole på. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
+En dialog kan ha opptil 16 felt, og de vises i den rekkefølgen du legger dem til:
+
+| Metode | Felt | I svaret |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | Et tekstfelt. | Teksten, i `fields`. |
+| `checkbox(name, label, initial: false)` | En avkrysningsboks. | Om den er krysset av, i `flags`. |
+| `choice(name, label, options, initial: "")` | En knapp som bytter mellom opptil 64 valg. `options` knytter ID-en til hvert valg til etiketten det får. Den starter på `initial`, eller på det første valget. | ID-en som er valgt, i `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | En glidebryter fra `start` til `end`. Den starter på `initial`, eller på `start`. Med `step` stopper den bare på hele steg derfra. | Tallet, i `numbers`. |
+
+Navn og ID-er er 1 til 32 små bokstaver, sifre og `_`, og to felt kan ikke ha samme navn. Et tekstfelt har opptil 64 linjer, og tekstfeltene i én dialog har plass til 8 192 tegn til sammen. I et felt med flere linjer teller også linjer som brytes automatisk, med omtrent 32 tegn på hver, og en `initial`-tekst som trenger flere linjer enn feltet har, gjør at det står tomt. `fields` er en kortere måte å legge til opptil åtte tekstfelt på 32 tegn. Den knytter hvert navn til en etikett, og feltene kommer før de andre.
+
+`start` for en glidebryter er mindre enn `end`, `initial` ligger mellom dem, og `step` er ikke større enn avstanden mellom dem. Glidebryteren stopper bare på `end` hvis det er et helt antall steg dit.
+
+`paragraph(text)` og `item(stack, description: "", tooltip: true, decorations: true)` legger til opptil 16 tekster og items under meldingen. `stack` er det `item_make` returnerer, `description` vises ved siden av, og `decorations` er antallet og holdbarhetslinjen.
+
+En plugin som skriver NBT-en til spesifikasjonen selv, bruker `inputs`, en liste med compounds som har `kind` (`text`, `checkbox`, `choice` eller `number`), `name`, `label` og argumentene over med samme navn. Der er `options` en liste med `{id, label}`. `body` er en liste med `{text}` og `{item, description, tooltip, decorations}`. `max_length` og `lines` er int, verdiene til en glidebryter float, og det som er av eller på byte. En server fra før `inputs` og `body` kom, returnerer `bad_argument` for en spesifikasjon som har en av dem. Alle servere der `abi_version` er 1.18 eller nyere, tar imot begge.
+
+Legg til en håndterer med `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` og ta med delen i `@plugin`. Svaret inneholder objektet, spilleren, en knappindeks som starter på null, og verdiene etter navnet på feltet. Verdiene kommer fra klienten, så ikke stol på teksten i dem: Den kan ha tegn ingen kan skrive i feltet, for eksempel `§`. Et svar dialogen ikke kan ha gitt, for eksempel med et valg den ikke har eller en tekst som er for lang, kommer aldri fram til pluginen. En ny dialog erstatter den forrige. Hver visning godtar høyst ett svar. Ny innlasting gjør den gamle visningen ugyldig, og dialoger forsvinner ved hot restart.
 
 `/nick` spør om et kallenavn og viser det foran spillernavnet:
 
@@ -90,6 +107,30 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
 }
 ```
 
+Dette skjemaet spør om en farge og et tall:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
+```
+
+### Dialoger på pauseskjermen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` legger en knapp på Esc-skjermen til spillerne som åpner en dialog fra pluginen din, og `dialog_show(player, dialog)` viser en spiller en dialog med en gang. Begge tar dialogen slik den står i en datapakke, som NBT, og krever `virtual`. Klienten gjør selv det knappene sier, som å kjøre en kommando som spilleren, så ingen `@on_dialog`-håndterer blir kalt.
+
+- `pause_dialog_set` gjelder spillere som blir med fra da av. Kall den i `"server_started"`, før noen kan bli med, og i `@on_reload`, siden en direkte omlasting fjerner dialogen. En tom verdi fjerner den også.
+- Teksten på knappen er dialogens `external_title`. `title` står over dialogen.
+- Begge returnerer `bad_argument` for en dialog vanilla ikke kan lese. `pause_dialog_set` returnerer `wrong_phase` mens serveren starter.
+
+[Eksempelet Servers](../../plugins/samples/README.md#servers) bruker begge.
+
 ## Kamera og grense {#camera-and-border}
 
 Kameraet tar `world`, `pos` (tre double-verdier) og valgfritt `rotation` (horisontal og vertikal vinkel som to float-verdier). Det fungerer i spillerens verden innenfor rekkevidde og i en chunk som allerede er sendt til spilleren. Grensen har de valgfrie feltene `center` (to double-verdier), `size` (double), `warning_blocks` og `warning_time` (ikke-negative heltall, tid i sekunder). Utelatte felt får standardverdiene fra vanilla. Det høyeste handlet har forrang. Når objektet skjules, gjenopprettes neste visning eller spillets egen. Den faktiske grensen endres ikke.
@@ -102,11 +143,68 @@ Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede
 
 - `VIRTUAL_KIND_BOSS_BAR` krever `title`. `progress` er et flyttall fra 0 til 1 (standard 1). Heltallene `color`, `overlay` og `flags` har standardverdi 0 og godtar henholdsvis 0–6, 0–4 og 0–7.
 - `VIRTUAL_KIND_SCOREBOARD` bruker som standard `mode: sidebar` med `title` og opptil 15 tekstlinjer i `lines`. `mode: team` tar `title`, valgfrie `prefix` og `suffix`, heltallet `color` (−1 for ingen eller 0–15) og opptil 64 unike navn på poenginnehavere i `members` (40 byte hver). `mode: list` og `mode: below_name` tar `title` og en sammensatt verdi `scores` som knytter opptil 64 navn på poenginnehavere (høyst 40 byte hver) til NBT-heltall. Høyeste handle har forrang for hver enkelt visningsplass. Når objektet fjernes, gjenopprettes neste visning eller verdenens gjeldende mål.
-- `VIRTUAL_KIND_TAB_LIST` krever `label`. Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
+- For `VIRTUAL_KIND_TAB_LIST` kreves `label` når du oppretter en oppføring (`mode: entry`). Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. Oppføringer med høyere `order` kommer først. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
 
 `mode: sidebar` godtar også opptil 15 oppføringer i `entries` i stedet for `lines`. Hver sammensatte verdi har tekstfeltet `label`, NBT-heltallet `score` (kan være negativt) og valgfritt `number_format`. `{mode:"blank"}` skjuler tallet, `{mode:"styled",style:{bold:1b}}` formaterer det og `{mode:"fixed",text:"Points"}` erstatter det med tekst. Uten formatering vises tallet som et vanlig heltall. En oppdatering som angir `entries`, erstatter `lines` og omvendt.
 
 `mode: team` godtar også `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) og de boolske NBT-byteverdiene `friendly_fire` og `see_friendly_invisibles` (`0b` eller `1b`). Standardverdiene er `always`, `always` og `0b` for begge flaggene. Innstillingene sendes bare til spilleren som ser objektet, og endrer ikke kollisjoner eller kamp på serveren.
+
+Med tillatelsen `virtual` kan du bruke `calcite.boss_bars` til å vise en bosslinje for utvalgte spillere. Angi tittelen med `BossBar.named` eller sett `title` til en tekstkomponent. Som standard er linjen full, rosa og uten inndelinger. Alle effektene er slått av.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Felter du utelater ved en oppdatering, beholder verdiene sine. `progress` må være et endelig tall fra og med 0 til og med 1. Når du angir `flags`, erstatter du `darken_screen`, `play_music` og `create_fog` samtidig. Bruk `some(BarFlags {})` for å slå av alle tre. `virtual_hide` skjuler linjen for én spiller, og `virtual_destroy` fjerner den for alle.
+
+Bygg en resultattavle med `calcite.scoreboards`. Bruk `Sidebar.plain` for enkle linjer eller `SidebarRows.Entries` for å angi poeng og tallformat for hver linje. Bruk `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` for å vise poeng ved spillernavnene.
+
+For å opprette et lag starter du med `var team = TeamView.named("Blue")` og setter `team.members = some(["Alex"])`. Send `VIRTUAL_KIND_SCOREBOARD` og `try team.spec()` til `virtual_create`. Vis laget til en spiller med `virtual_show`. For å skjule navneskiltene definerer du `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` og sender handlet og `try patch.spec()` til `virtual_update`. Hvis du utelater `members`, blir Alex værende på laget. Med `members: some(List<String>())` fjerner du alle medlemmene fra det virtuelle laget.
+
+Med tillatelsen `virtual` kan du bruke `calcite.tab_list` til å tilpasse spillerlisten som én spiller ser. Opprett et eget objekt for hver modus med `VIRTUAL_KIND_TAB_LIST` og `.spec()`. Bruk `TabEntry` for en oppføring, `TabHeader` for topp- og bunnteksten og `HiddenPlayers` for spillerne du vil skjule. Du må beholde modusen når du oppdaterer objektet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Send et handle for et `TabHeader`-objekt til `clear_tab_footer`. Utelater du `header`, beholdes toppteksten. Sett feltet du vil tømme, til `some(Tag.String(""))`. Til `set_hidden_players` sender du et handle for et `HiddenPlayers`-objekt og opptil 64 ulike `calcite.Uuid`-verdier (`most` og `least`). Hver oppdatering erstatter hele listen. En tom liste viser igjen alle spillere som bare dette objektet skjulte. `hidden.spec()` skriver hver UUID som en streng.
 
 `mode: hidden_players` tar `players`, en liste med opptil 64 unike spiller-UUID-er som strenger. Hver UUID holdes utenfor spillerlisten til mottakeren så lenge minst ett synlig objekt skjuler den, også når spilleren kommer tilbake. Å skjule en oppføring fjerner ikke profilen og påvirker verken entiteten eller utseendet. Når det siste slike objektet skjules eller fjernes, eller pluginen lastes inn på nytt, kommer oppføringen tilbake. Ved hot restart beholdes skjulingen for plugins som lastes inn. Oppføringer som bare var skjult av plugins som ikke ble lastet inn, gjenopprettes.
 
@@ -155,7 +253,7 @@ Bare klienten ser den falske blokken. Serveren bruker den virkelige blokken i al
 
 ## Falske entiteter og hologrammer {#fake-entities-and-holograms}
 
-En falsk entitet er én entitet av en type klienten kan motta, med unntak av spillere og enderdrager. Et hologram er en tekstvisning med flere linjer som vender mot den som ser på.
+En falsk entitet er én entitet av en type klienten kan motta, med unntak av enderdrager. Et hologram er en tekstvisning med flere linjer som vender mot den som ser på.
 
 | Felt | Type | Beskrivelse |
 | --- | --- | --- |
@@ -167,12 +265,18 @@ En falsk entitet er én entitet av en type klienten kan motta, med unntak av spi
 | `data` | Heltall | Bare falske entiteter. Data fra spawnpakken, for eksempel tilstands-ID-en til en fallende blokk. Hver klient får ID-en etter sin egen nummerering, som for en virkelig fallende blokk. Standard er 0. |
 | `invisible` | Byte | Bare falske entiteter. 1 for usynlig, ellers 0. |
 | `pose` | Streng | Bare falske entiteter. Navnet på kroppsstillingen med små bokstaver, for eksempel `"crouching"` eller `"sleeping"`. |
+| `name` | Streng | Bare [falske spillere](#fake-players). Navnet, fra 1 til 16 tegn. En falsk spiller må ha et navn. |
+| `skin` | Sammensatt verdi | Bare [falske spillere](#fake-players). Skinnet i samme form som `player_skin` gir. En tom verdi gir standardskinnet, som også brukes hvis feltet utelates. |
+| `equipment` | Sammensatt verdi | Bare falske entiteter av en levende type. Det entiteten holder og har på seg, i samme form som `item_make` gir, per plass: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` og `saddle`. En tom verdi tømmer plassen. Krever API 1.65. |
+| `look_range` | Heltall | Bare falske entiteter av en levende type. Hvor mange blokker unna en spiller kan være for at entiteten skal se på spilleren, fra 0 til 64. Hver spiller ser at den ser på akkurat dem, og spillere lenger unna ser den vendt etter `rotation`. Standard er 0, altså aldri. Krever API 1.65. |
 | `lines` | Liste | Bare hologrammer. Opptil 256 linjer med en streng eller tekstkomponent per linje. |
 | `nbt` | Sammensatt verdi | Verdier i samme format som lagringsdataene til entiteten, fra listen nedenfor. |
 
 `nbt` kan angi `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` og `TicksFrozen` for alle typer. En blokk-, item- eller tekstvisning kan også angi visningsfeltene (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) og egne felt. For blokker er det `block_state`, for items `item` og `item_display` og for tekst `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` og `alignment`. En interaksjon kan angi `width`, `height` og `response`. Verdiene leses som ved innlasting av entiteten. Uleselige verdier beholder standardverdien. Hologramteksten hentes fra `lines` og påvirkes ikke av `nbt`.
 
-En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+En oppdatering kan angi alle disse feltene og beholder resten. Verdier i `nbt` legges til de tidligere verdiene. En ny `type` bruker typens rekkevidde med mindre `range` er angitt, og beholder bare `nbt`-verdiene som er felles for alle typer. `name` og `skin` til en falsk spiller fjernes også, og det gjør `equipment` og `look_range` også. I en oppdatering endrer `equipment` bare plassene som er angitt. Hver spiller kan se opptil 4 096 falske entiteter til sammen fra alle plugins. Feltene til et objekt, med linjene og alle `nbt`-verdiene fra oppdateringene, kan bruke opptil 256 KiB. Hver streng kan være opptil 65 535 byte i Modified UTF-8. Lister og sammensatte verdier kan ha opptil 512 nivåer slik de overføres ved hot restart, der en linje ligger fire nivåer inn og en `nbt`-verdi to. Mot grensen på 1 048 576 falske blokker per kjøring teller objektet som én blokk pluss én per 16 byte. En oppdatering som bare gir `pos`, `rotation` eller begge teller som én blokk, pluss én for hver spiller den vises til, så utelat de andre feltene når du flytter en entitet. En plugins falske entiteter og hologrammer kan bruke høyst 32 MiB til sammen. Opprettelse eller oppdatering utover dette gir `denied`.
+
+En oppdatering kan også gi `animation`, som en falsk entitet av en levende type gjør én gang: `swing_main_hand`, `swing_off_hand` eller `hurt`. Hånden svinger slik gjenstanden i den gjør, og `hurt` lager ingen lyd. Bare spillere som har entiteten innen rekkevidde akkurat da, ser det, og ingenting av det lagres. Gi den alene eller sammen med `pos` og `rotation`, som til sammen ikke teller mer enn en flytting. Krever API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -192,11 +296,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-En spiller får tilsendt en falsk entitet når klienten har chunken og den horisontale avstanden ikke overstiger den korteste av entitetens rekkevidde og spillerens synsavstand, som for en virkelig entitet. Den fjernes når den kommer utenfor rekkevidde og sendes igjen når den kommer tilbake. Flytting og verdiendringer sendes som endringer. Ved bytte av type eller verden fjernes entiteten og sendes på nytt.
+En spiller får tilsendt en falsk entitet når klienten har chunken og den horisontale avstanden ikke overstiger den korteste av entitetens rekkevidde og spillerens synsavstand, som for en virkelig entitet. Den fjernes når den kommer utenfor rekkevidde og sendes igjen når den kommer tilbake. Flytting og verdiendringer sendes som endringer. Ved bytte av type, verden, navn eller skin fjernes entiteten og sendes på nytt.
 
 Bare klienten ser den falske entiteten. Den beveger seg ikke, faller ikke og lager ingen lyd av seg selv. Nettverks-ID-en er negativ, så den tar eller deler aldri ID-en til en virkelig entitet. Hvis en råpakke fra en plugin spawner en virkelig entitet med ID-en til en falsk entitet på en klient, får den falske entiteten en annen ID på den klienten.
 
 Abonner på `virtual_interact` for å motta angrep og bruk på falske entiteter du selv har spawnet. Hendelsen oppgir spilleren, handlet til det virtuelle objektet og handlingen. Ved bruk får du også hånden, treffposisjonen relativt til entiteten og om spilleren holdt inne sniketasten. Disse tre verdiene kommer fra klienten. Ingen vanilla-handling kjøres. Klikk på en falsk entitet som ble fjernet ved ny innlasting av pluginen, ignoreres.
+
+## Falske spillere {#fake-players}
+
+En falsk entitet av typen `player` er en falsk spiller, for eksempel en butikkeier. Dette krever API 1.65. En eldre server svarer med `bad_argument`.
+
+`calcite.kit.FakeEntity` bygger spesifikasjonen. Til en oppdatering starter du med en tom og angir bare det som endres.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+Den virker som andre falske entiteter, også når noen klikker på den. Den står ikke i spillerlisten, og serveren regner den ikke som en spiller. Klienten foreslår likevel navnet når noen skriver i chatten.
+
+Teksten over hodet er `name`, ikke `CustomName`. Vil du farge eller skjule teksten, eller legge til noe foran eller bak, oppretter du et [lag](#virtual-hud) med navnet i `members` og viser det til de samme spillerne. En falsk spiller med samme navn som en ekte deler laget med den, så et prefiks eller en farge på den ene vises også på den andre.
+
+Klienten viser bare skin som Mojang har signert, så ta også med `signature`. Uten den vises standardskinnet.
 
 ## Ny innlasting og omstart {#reloads-and-restarts}
 
@@ -206,6 +349,6 @@ Ved hot restart overføres alle objekter unntatt dialoger, med handlene og infor
 
 Spillere som går ut og kommer tilbake, ser ingen objekter. Vis dem objektene på nytt.
 
-Bruk `inventory_open_virtual` for en beholdermeny uten en tilhørende blokk. Se [Inventarer](inventories.md). `player_set_prefix` under [Spillere](players.md) bruker også rettigheten `virtual`.
+Bruk `inventory_open_virtual` for en beholdermeny uten en tilhørende blokk. Se [Inventarer](inventories.md). `player_set_prefix` og `player_set_suffix` under [Spillere](players.md) bruker også rettigheten `virtual`.
 
-Se [virtuelle objekter](../../../../../docs/plugins/api/virtual.md).
+Se [virtuelle objekter](api/virtual.md).

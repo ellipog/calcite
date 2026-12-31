@@ -1,6 +1,6 @@
 ---
 title: 玩家
-description: calcite_v1 玩家组中的函数。
+description: 查找玩家，读取名称和位置，并向玩家发送消息、传送、治疗玩家或更改其状态。
 ---
 
 # 玩家
@@ -15,7 +15,7 @@ description: calcite_v1 玩家组中的函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 25 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 25 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -33,7 +33,7 @@ int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 26 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -51,7 +51,7 @@ int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 27 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 27 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 28 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 28 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 29 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+| 29 | 1.0 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
@@ -105,7 +105,7 @@ int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 30 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 30 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
@@ -125,7 +125,7 @@ int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* tex
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 31 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 31 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -143,7 +143,7 @@ int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 32 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 32 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
@@ -162,7 +162,7 @@ int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 33 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 33 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -180,7 +180,7 @@ int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 34 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+| 34 | 1.0 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
@@ -195,11 +195,11 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 ## player_kick
 
-断开玩家连接并告知原因。宿主尚未实现：返回 `unsupported`。
+像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 35 | 1.0 | region, net | `player_admin` | `core` | 不绑定协议版本 |
+| 35 | 1.0 | region, net, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
@@ -218,7 +218,7 @@ int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* rea
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 36 | 1.0 | region, net | 无 | `core` | 不绑定协议版本 |
+| 36 | 1.0 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -236,7 +236,7 @@ int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 37 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 37 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -254,7 +254,7 @@ int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 38 | 1.0 | region, net | 无 | `core` | 不绑定协议版本 |
+| 38 | 1.0 | region, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -272,7 +272,7 @@ int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* ou
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+| 39 | 1.0 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
@@ -292,7 +292,7 @@ int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 137 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+| 137 | 1.0 | global, region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -310,7 +310,7 @@ int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 138 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+| 138 | 1.0 | global, region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -328,7 +328,7 @@ int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 139 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+| 139 | 1.0 | global, region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -349,7 +349,7 @@ int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 140 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+| 140 | 1.0 | global, region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
@@ -368,7 +368,7 @@ int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 141 | 1.0 | global, region | `virtual` | `core` | 不绑定协议版本 |
+| 141 | 1.0 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -387,7 +387,7 @@ int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 142 | 1.0 | global, region | `session_op` | `core` | 不绑定协议版本 |
+| 142 | 1.0 | global, region, server, live | `session_op` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
@@ -406,7 +406,7 @@ int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t le
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 143 | 1.0 | global, region | `session_op` | `core` | 不绑定协议版本 |
+| 143 | 1.0 | global, region, server, live | `session_op` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
@@ -420,11 +420,11 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 ## player_entity
 
-返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove` 和 `entity_nbt_merge` 除外，它们对玩家返回 `denied`。
+返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用也接受该句柄，但 `entity_remove`、`entity_nbt_merge` 和 `entity_nbt_remove` 除外，它们对玩家返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 144 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -442,7 +442,7 @@ int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 145 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 145 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -460,7 +460,7 @@ int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 146 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+| 146 | 1.0 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
@@ -479,7 +479,7 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 164 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 164 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
@@ -498,7 +498,7 @@ int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 166 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 166 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -516,11 +516,11 @@ int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sou
 
 ## player_particles
 
-仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。需要选项的粒子类型返回 `unsupported`。
+仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。带选项的粒子类型返回 `unsupported`，请改用 `particle_show` 显示。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 167 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 167 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -543,7 +543,7 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global, region | 无 | `core` | 不绑定协议版本 |
+| 172 | 1.0 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -561,7 +561,7 @@ int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | global, region | `virtual` | `core` | 不绑定协议版本 |
+| 173 | 1.0 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -598,7 +598,7 @@ int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 175 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -616,7 +616,7 @@ int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 176 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 176 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -634,7 +634,7 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 177 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 177 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
@@ -653,7 +653,7 @@ int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 185 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+| 185 | 1.1 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
@@ -676,7 +676,7 @@ int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 186 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+| 186 | 1.1 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
@@ -695,7 +695,7 @@ int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t re
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 187 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+| 187 | 1.1 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -713,7 +713,7 @@ int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 188 | 1.1 | region | `world_write` | `core` | 不绑定协议版本 |
+| 188 | 1.1 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
@@ -733,7 +733,7 @@ int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 189 | 1.1 | region | `virtual` | `core` | 不绑定协议版本 |
+| 189 | 1.1 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
@@ -752,7 +752,7 @@ int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | region | 无 | `core` | 不绑定协议版本 |
+| 198 | 1.1 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -770,7 +770,7 @@ int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+| 202 | 1.1 | global, server, live | `moderation` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
@@ -791,7 +791,7 @@ int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+| 203 | 1.1 | global, server, live | `moderation` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
@@ -809,7 +809,7 @@ int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | global | `moderation` | `core` | 不绑定协议版本 |
+| 204 | 1.1 | global, server, live | `moderation` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
@@ -828,7 +828,7 @@ int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | 无 | `core` | 不绑定协议版本 |
+| 234 | 1.6 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | 不绑定协议版本 |
+| 235 | 1.6 | global, region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | global, region | `virtual` | `virtual` | 不绑定协议版本 |
+| 236 | 1.6 | global, region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
@@ -883,7 +883,7 @@ int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 241 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+| 241 | 1.6 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -901,7 +901,7 @@ int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 242 | 1.6 | region | 无 | `core` | 不绑定协议版本 |
+| 242 | 1.6 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -920,7 +920,7 @@ int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 243 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+| 243 | 1.6 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
@@ -940,7 +940,7 @@ int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 247 | 1.7 | region | `world_write` | `core` | 不绑定协议版本 |
+| 247 | 1.7 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
@@ -960,7 +960,7 @@ int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.9 | region | `mining_observer` | `core` | 不绑定协议版本 |
+| 253 | 1.9 | region, server, live | `mining_observer` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t af
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.9 | global, region | `mining_observer` | `core` | 不绑定协议版本 |
+| 254 | 1.9 | global, region, server, live | `mining_observer` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.9 | global, region | `mining_observer` | `core` | 不绑定协议版本 |
+| 255 | 1.9 | global, region, server, live | `mining_observer` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 256 | 1.9 | region | `visibility_control` | `core` | 不绑定协议版本 |
+| 256 | 1.9 | region, server, live | `visibility_control` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 257 | 1.9 | region | `visibility_control` | `core` | 不绑定协议版本 |
+| 257 | 1.9 | region, server, live | `visibility_control` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
@@ -1046,7 +1046,7 @@ int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 265 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+| 265 | 1.11 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
@@ -1066,7 +1066,7 @@ int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 266 | 1.11 | region | 无 | `core` | 不绑定协议版本 |
+| 266 | 1.11 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
@@ -1078,3 +1078,617 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
 | `weather` | `i32` | 0 晴天，1 下雨，2 雷暴，-1 为世界天气。 |
 
 成功时返回 0。
+
+## player_teleport_cost_points
+
+以经验值点数计价的 `player_teleport_cost`，点数在任何等级价值都相同。玩家可以花费达到当前等级所需的点数和经验条中的点数，而不是已保存的总量。仅在移动成功时扣除。费用为零时使用 `player_teleport`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 目的地。 |
+| `points` | `i32` | 要扣除的点数。负值会返回 `bad_argument`。 |
+
+成功时返回 0。
+
+## player_give_levels
+
+调用成功后为本区域内仍存活的玩家增加整数等级，效果与 `/xp add <玩家> <等级> levels` 相同。经验条的填充比例不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `levels` | `i32` | 要增加的等级数。负数会扣除等级。扣除超过现有等级时，等级变为 0 且经验条清空。 |
+
+成功时返回 0。
+
+## player_set_experience
+
+调用成功后替换存活玩家的等级、经验条和已保存的总量，并发送给客户端。传入先前由 `player_experience` 读取的值即可原样恢复。不会播放升级音效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | 等级为 0 到 238609311，进度不小于 0 且小于 1，总量不小于 0。 |
+
+成功时返回 0。
+
+## player_show_experience
+
+向玩家显示另一个等级和经验条，例如倒计时，而不改变其经验。显示会保留到下次发送真实经验为止，例如经验变化或玩家重生时。显示 `player_experience` 读取的值即可恢复。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `level` | `i32` | 显示的等级，不小于 0。为 0 时不显示数字。 |
+| `progress` | `f32` | 经验条显示的填充比例，从 0 到 1。 |
+
+成功时返回 0。
+
+## player_has_played
+
+玩家以前是否来过此服务器，无论当前是否在线：玩家有已保存的数据，或在加入时已有。离线玩家的 UUID 可通过 `player_by_name` 和 `player_uuid` 获取。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 282 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+
+是则返回 1，否则返回 0。
+
+## player_op_level
+
+玩家的管理员等级，无论是否在线。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 296 | 1.20 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+
+返回数量。 1 到 4，不是管理员的玩家为 0。
+
+## player_sound
+
+向一名玩家播放声音，名称写法与 `/playsound` 相同，因此只存在于资源包中的声音也可以使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 297 | 1.20 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `sound` | `str` | 声音的 ID，例如 `minecraft:entity.enderman.teleport`。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 在玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+
+成功时返回 0。
+
+## player_move_by
+
+让玩家在其所在的世界中移动一段距离，与 `/tp @s ~100 ~ ~` 相同。客户端会把这段距离加到它当时所在的位置上，并照常继续行走和转动视角，而 `player_teleport` 会使其中断。其他方面与 `player_teleport` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `by` | [`layout:Vec3`](types.md#vec3) | 沿每个轴移动的距离。 |
+
+成功时返回 0。
+
+## player_set_suffix
+
+将显示在玩家名字之后的标记文本加入队列，用于聊天发送者姓名和 Tab 列表，位于队伍添加的内容之后。在头顶标签（名字上方独立的一行）中，它紧跟在前缀之后。队伍和已签名的消息保持不变。同一时间只显示一个插件的后缀：设置后会替换其他插件的后缀。它在插件重新加载后仍然保留，在玩家断开连接或插件被禁用时消失。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `suffix` | `str` | 最多 256 字节、不含控制字符的标记文本；为空则清除你的后缀。其他插件的后缀会保留。 |
+
+成功时返回 0。
+
+## player_suffix
+
+从玩家快照读取插件给玩家设置的后缀。不包含队伍加在名字之后的内容，也不读取尚未应用的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+结果： `bytes`. 以 NBT 文本组件表示的后缀；没有后缀时为空文本组件。
+
+## player_merchant_preview
+
+预留村民未来的交易。如果同一村民的交易界面仍然打开，且客户端已声明该频道，则发送预览。没有交易时载荷为 0，否则为 1 后接原版交易编码。预留的交易会随村民保存，在升级时解锁。 `plugin.toml` 缺少 `protocol` 时返回 `unsupported`。交易按预览时村民所在的位置生成，价格不计声望和村庄英雄效果。原版探险家地图在对应等级解锁前可通过重置重新抽取。解锁时，服务器才会在后台从村民当前位置搜索目标。地图生成后才会显示对应的交易。找不到目标时，服务器会尝试同一交易集中的其他未用交易。仅当探险家地图修饰器后紧跟原版丢弃过滤器时才会推迟搜索。其他格式的数据包仍可能在当前游戏刻内搜索。重置时保留包含已生成地图的批次。载荷过大时跳过发送，不报错。每次重置或升级后需重新请求预览。 未打开交易界面或频道未注册时返回 `not_found`，流浪商人返回 `bad_argument`，插件无权使用频道时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 打开交易界面的玩家。 |
+| `channel` | `str` | 此插件注册的游戏阶段频道。 |
+
+成功时返回 0。
+
+## player_enchantment_seed
+
+读取附魔台为玩家生成选项时使用的种子。玩家每次附魔后它都会改变。不包括尚未提交的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `i32`. 种子。
+
+## player_set_enchantment_seed
+
+调用成功后设置附魔台为玩家生成选项时使用的种子。玩家正打开的附魔台会在下一刻重新生成选项。物品、种子和书架都相同时，选项始终相同。设为玩家已有的种子不会有任何变化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `seed` | `i32` | 种子。以 0 保存的玩家会在下次加入时得到一个随机种子。 |
+
+成功时返回 0。
+
+## player_post_effects
+
+按顺序列出玩家的后处理效果，包括本次调用中暂存的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+
+结果： `bytes`. 一份无名的 NBT 字符串列表，包含完整的效果 ID。
+
+## player_set_post_effects
+
+调用成功后替换列表。每个 ID 只保留第一次出现的位置。空列表会清除全部效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+| `effects` | `bytes` | 一份无名的 NBT 列表，最多包含 1,024 个字符串。输入及补全 ID 后的列表均不得超过 1 MiB。 |
+
+结果： `bool`. 列表是否发生变化。
+
+## player_change_post_effect
+
+将尚未应用的后处理效果追加到末尾，或移除第一个匹配项。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+| `effect` | `str` | 效果 ID。省略命名空间时使用 `minecraft`。 |
+| `add` | `bool` | true 表示添加，false 表示移除。 |
+
+结果： `bool`. 列表是否发生变化。
+
+## player_resend_post_effects
+
+调用成功时重新发送当前列表，即使列表没有变化。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域中的玩家。 |
+
+成功时返回 0。
+
+## player_chunk_sent
+
+查询玩家所在世界内一个区块的发送状态，不加载区块。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
+| `chunk_x` | `i32` | 区块 X。 |
+| `chunk_z` | `i32` | 区块 Z。 |
+
+结果： `bool`. 服务器发送该区块后，只要它仍被视为已发送，就返回真。不表示客户端已收到。
+
+## player_sent_chunks
+
+复制服务器已发送给玩家且仍视为已发送的区块。调用时须能访问玩家。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域内的玩家。 |
+
+结果： `bytes`. 所有值均为小端序：头部大小为 `u32`（目前为 32），视距为 `i32`，世界句柄为 `u64`，随后中心 X、中心 Z 和宽度各为 `i32`，再加 4 个零字节。头部之后每个区块占一位，从每个字节的最低位开始，并补齐到 8 字节：按 X 分行，行内按 Z 排列，均从中心减去宽度的一半（向下取整）开始。置位表示区块已发送。宽度为 0 表示还没有视图。以后的版本可能加长头部，因此请跳过头部所写的字节数。可用 `SentChunks.read` 读取。
+
+## player_spin_attack
+
+调用成功后让玩家开始或结束旋转攻击。三叉戟的推进、抬升和音效由其他操作处理。玩家是旁观者或正在骑乘时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内存活的玩家。 |
+| `ticks` | `i32` | 持续的游戏刻数，1 到 1200，或用 0 结束当前的旋转。 |
+| `damage` | `f32` | 应用冷却与其他修正前的基础伤害，须为非负有限数。 |
+| `item` | `bytes` | 作为独立武器的 NBT 物品堆。空手旋转时传入空字节序列。 |
+
+成功时返回 0。
+
+## player_teleport_request
+
+请求在目标区块就绪后传送玩家。需要订阅 `player_teleport_result`。即使目标在同一区域，也要等到同步点。未订阅或不在自己的调用中时返回 `wrong_phase`，该玩家已有 8 个请求或整个服务器（所有插件合计）已有 256 个请求待处理时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 绝对目标位置。 |
+
+结果： `i64`. 正数请求编号。此时尚未确认到达。
+
+## player_reconfigure
+
+请求让一名正在游戏中的玩家重新进入配置阶段。还需要 `modded_clients`。在下一个服务器刻的同步点，每名玩家只处理第一个请求。注册表同步后，仅执行本插件选定的任务。在该任务的网络回调中调用 `config_task_finish` 以恢复游戏或拒绝客户端。成功仅表示请求已排队。玩家忙碌时返回 `conflict`；客户端经过协议转换或网关以及录制期间返回 `unsupported`；任务属于其他插件时返回 `denied`；玩家已死亡或已在配置中时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `task` | [`handle:config_task`](README.md#handles) | 由本插件注册的配置任务。 |
+
+成功时返回 0。
+
+## player_ally_rules
+
+读取本插件为该玩家设置的临时盟友规则，包括本次调用内的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. 网络格式的 NBT 复合标签。每条规则的键对应一个包含 `team` 的复合标签。以后的版本可能会增加字段。
+
+## player_set_ally_rule
+
+为玩家添加或替换一条规则。指定的队伍存在时，盟友判定会包含该队伍的生物和盔甲架。队伍归属和 PvP 不变。所有插件合计添加第五个键时会返回 `budget_exceeded`。以后的版本可能会放宽。玩家断开连接、插件禁用或重载、服务器重启时规则失效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+| `team` | `str` | 队伍名称，最长 128 字节。与 `/team add` 相同，可用 ASCII 字母、数字、点、下划线、连字符和加号。 |
+
+成功时返回 0。
+
+## player_remove_ally_rule
+
+移除本插件为该玩家设置的一条规则。键不存在时无效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+
+成功时返回 0。
+
+## player_change_server
+
+通过玩家现有的连接，将其送往群组服中的另一台服务器。请求会进入队列：发出调用的处理程序或回调返回后，触发 `player_change_server`，取消则放弃此次传送。在另一台服务器有位置之前，玩家继续在此处游戏。若没有位置，玩家会留下，并在聊天中得知原因。若服务器不在群组服中，返回 `not_found`；若为此服务器，返回 `bad_argument`；在 `player_transfer` 或 `player_change_server` 的处理程序中返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `server` | `str` | 服务器在 `network.toml` 中的 ID。 |
+
+成功时返回 0。
+
+## player_menu_view
+
+在可访问物品栏的区域或服务器调用中读取已提交的菜单。在生物回合中、处理点击或配方而暂时移出菜单时、所需实体不可用时，以及从服务、提供程序或 `mob_ai` 调用中读取已跟踪的界面时，返回 `wrong_phase`。未跟踪或属于其他插件的界面返回 `denied`，容器失效或被新增 `LootTable` 时返回 `conflict`，实时实例的界面返回 `unsupported`，超过 1 MiB 返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. 无名 NBT 复合标签。除可选的光标物品 `carried` 外，还包含 `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int)。稀疏复合标签 `contents` 使用十进制索引。其他字段取决于菜单类型。用 `MenuView.read` 解码。 可选字段按以下方式分组 (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` 为菜单 ID，坐骑的物品栏用 `mount`，玩家自己的合成栏用 `inventory`。合成器只包含九个输入槽，不含输出槽。后续版本可能会添加字段。
+
+## player_sound_with
+
+在 `player_sound` 的基础上指定播放选项。固定范围随数据包发送。无论距离多远，服务器都会将数据包发送给目标玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `sound` | `str` | 声音的 ID，例如 `minecraft:entity.enderman.teleport`。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 在玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | 可选的声音变体、编码和可听距离设置。未使用的字段设为零。 |
+
+成功时返回 0。
+
+## player_sky
+
+读取单个玩家的时间和天气设置，包括本次调用中尚未提交的更改。玩家的个人时间仅影响默认时钟。玩家在其他区域时返回 `out_of_region`。以后的版本可能为 `mode` 和 `weather` 增加新的值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. NBT 复合标签，包含 `player_set_time` 的 `mode` 和 `ticks`、`player_set_weather` 的 `weather`（整数）以及 `has_weather`（字节）。如果存在默认时钟，`clock` 包含服务器准备发送的 `name`、`ticks`、`fraction` 和 `rate`。
+
+## player_profile_by_name
+
+按账号名将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 1 到 16 个 ASCII 字母、数字或下划线。按名称查询时，可以读取尚未过期的名称与 UUID 映射。查询不会创建离线身份，也不会更改已保存的用户或其最近使用顺序。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。
+
+## player_profile_by_uuid
+
+按 UUID 将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 账号的 UUID。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。
+
+## player_advancement
+
+读取玩家在一项进度上的当前完成情况。在实时调用中，也包含该调用刚刚授予或撤销的内容。ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`，超过 1 MiB 时返回 `budget_exceeded`，在无法访问玩家连接的调用中返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个未命名的 NBT 复合标签，包含字符串 `id`、字节标志 `done` 和列表 `criteria`。每项条件是一个复合标签，包含字符串 `name`；如果玩家已满足该条件，还包含长整型 `obtained`，即自 1970 年 UTC 起的毫秒数。游戏只保存整秒，因此完成情况重新加载后毫秒部分会丢失。后续版本可能增加字段。

@@ -1,0 +1,247 @@
+/// Checks what a chunk of an older version with more in it than the game ever saved comes to
+/// (CAL-3071): it isn't upgraded, and the server says why it couldn't load it; one with as much as
+/// there can be still is; a furnace that says it has more recipes than it has is upgraded in
+/// the time those it has take; and what's in an old container without a slot is in its first
+/// (CAL-3228). Each is just past its limit, so where a limit's gone the test fails
+/// and doesn't take the machine's memory. A furnace whose numbers are all gone through again keeps
+/// the test busy for many minutes, and takes no memory either.
+
+module test.datafix_damaged
+
+import datafix.chunk.{ChunkContext as FixContext, fix_chunk_to, upgrade_chunk, upgrade_chunk_to}
+import datafix.fixes.{Upgrade}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, prepare}
+import server.log.{Entry}
+import storage.chunk.{ChunkFormat}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{ChunkRead, encode_tag}
+import world.chunk.{BlockStates}
+import world.light.{LightStates}
+import world.pos.{ChunkPos}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}:\n got {got}\nwant {want}")
+    }
+}
+
+fn context() -> FixContext {
+    return FixContext { dimension: "minecraft:overworld", generator: some(String("minecraft:noise")) }
+}
+
+fn block(name: own String) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert("Name", Tag.Str(name))
+    return Tag.Compound(m)
+}
+
+// A section at `y` of `longs` longs of blocks, its palette of `kinds` of them.
+fn section(y: i32, kinds: i32, longs: usize) -> Tag {
+    var palette = List<Tag>()
+    for i in 0..kinds {
+        palette.push(block("minecraft:made_{i}"))
+    }
+    var m = JavaHashMap<String, Tag>()
+    m.insert("Y", Tag.Byte(i8.wrap(y)))
+    m.insert("Palette", Tag.List(palette))
+    m.insert("BlockStates", Tag.LongArray([0; longs]))
+    return Tag.Compound(m)
+}
+
+// 1.16.2's chunk 2, 1 of `count` such sections, from the bottom, and `masks` carving masks.
+fn chunk(count: i32, kinds: i32, longs: usize, masks: i32 = 0) -> JavaHashMap<String, Tag> {
+    var sections = List<Tag>()
+    for y in 0..count {
+        sections.push(section(y, kinds, longs))
+    }
+    var level = JavaHashMap<String, Tag>()
+    level.insert("xPos", Tag.Int(2))
+    level.insert("zPos", Tag.Int(1))
+    level.insert("Status", Tag.Str("full"))
+    level.insert("Sections", Tag.List(sections))
+    if masks > 0 {
+        var m = JavaHashMap<String, Tag>()
+        for i in 0..masks {
+            m.insert("MASK_{i}", Tag.ByteArray([1]))
+        }
+        level.insert("CarvingMasks", Tag.Compound(m))
+    }
+    var root = JavaHashMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(2578))
+    root.insert("Level", Tag.Compound(level))
+    return root
+}
+
+// A chunk of 1.11 with `beds` beds, all in one section, and `count` more sections with nothing in them.
+fn numbered(beds: usize, count: i32) -> JavaHashMap<String, Tag> {
+    var part = JavaHashMap<String, Tag>()
+    part.insert("Y", Tag.Byte(0))
+    part.insert("Blocks", Tag.ByteArray([26; beds]))
+    part.insert("Data", Tag.ByteArray([0; 2048]))
+    var sections = List<Tag>()
+    sections.push(Tag.Compound(part))
+    for _ in 0..count {
+        sections.push(Tag.Compound(JavaHashMap<String, Tag>()))
+    }
+    var level = JavaHashMap<String, Tag>()
+    level.insert("xPos", Tag.Int(2))
+    level.insert("zPos", Tag.Int(1))
+    level.insert("Sections", Tag.List(sections))
+    var root = JavaHashMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(921))
+    root.insert("Level", Tag.Compound(level))
+    return root
+}
+
+// How many block entities such a chunk has as 1.12 made it, or why it isn't upgraded.
+fn placed(given: own JavaHashMap<String, Tag>) -> String {
+    var warned = List<String>()
+    let upgraded = match upgrade_chunk_to(given, 921, context(), 1125, mut warned) {
+        ok(u) => u,
+        err(why) => return why,
+    }
+    let Upgrade.Fixed(root) = upgraded else return String("the fixes threw")
+    let found = root.find("Level") else return String("no level")
+    let Tag.Compound(level) = found else return String("no level")
+    let entities = level.find("TileEntities") else return String("none")
+    let Tag.List(all) = entities else return String("no list")
+    return "{all.len()}"
+}
+
+// How many entries the palettes of a chunk's upgraded sections have, those with more than one block,
+// or why it isn't upgraded.
+fn named(given: own JavaHashMap<String, Tag>) -> String {
+    var warned = List<String>()
+    let upgraded = match upgrade_chunk(given, 2578, context(), mut warned) {
+        ok(u) => u,
+        err(why) => return why,
+    }
+    let Upgrade.Fixed(root) = upgraded else return String("the fixes threw")
+    let found = root.find("sections") else return String("no sections")
+    let Tag.List(sections) = found else return String("no list of sections")
+    var out = List<String>()
+    for s in sections {
+        let Tag.Compound(m) = s else continue
+        let states = m.find("block_states") else continue
+        let Tag.Compound(held) = states else continue
+        let palette = held.find("palette") else continue
+        let Tag.List(entries) = palette else continue
+        if entries.len() > 1 or held.contains("data") {
+            out.push("{entries.len()}")
+        }
+    }
+    return out.join(" ")
+}
+
+fn limits() {
+    // As many longs as a section of 4,096 blocks, no two alike, takes with the air none of them is.
+    check(named(chunk(1, 4097, 1024)), "32769", "a section of as many blocks as there can be")
+    check(named(chunk(1, 2, 1025)), "The chunk's section at height 0 has 1025 longs of blocks, more than the 1024 there can be", "a section of one long more than there can be")
+    // A section all of one block takes nothing from its longs.
+    check(named(chunk(1, 1, 1025)), "", "a section of one block and too many longs")
+
+    // With 4 bits for a block, the least there are, one of 2 is padded to 9.
+    var sections = List<String>()
+    for _ in 0..256 {
+        sections.push("9")
+    }
+    check(named(chunk(256, 2, 256)), sections.join(" "), "a chunk of as many sections as there can be")
+    check(named(chunk(257, 2, 256)), "The chunk has 257 sections, more than the 256 there can be", "a chunk of a section more than there can be")
+
+    check(named(chunk(1, 2, 256, masks: 16)), "9", "a chunk of 16 carving masks")
+    check(named(chunk(1, 2, 256, masks: 17)), "The chunk has 17 carving masks, more than the 16 there can be", "a chunk of 17 carving masks")
+
+    // Each of these is padded by 32,767.
+    check(named(chunk(17, 2, 1024)), "The chunk's sections have room for 557039 more blocks than they name, more than the 524288 there can be", "a chunk of 17 sections padded as far as one can be")
+
+    // A chunk from before 1.13 has 16 sections of 4,096 blocks, and each of them can be a bed.
+    check(placed(numbered(65536, 255)), "65536", "a chunk of as many beds as there can be")
+    check(placed(numbered(65537, 0)), "The chunk has 65537 beds, more than the 65536 there can be", "a chunk of a bed more than there can be")
+    check(placed(numbered(1, 256)), "The chunk has 257 sections, more than the 256 there can be", "an old chunk of a section more than there can be")
+    println("ok limits")
+}
+
+// What the server makes of such a chunk as it loads it: nothing, as of one that doesn't read, and
+// its log says which it was and why.
+fn loaded() {
+    let builtin = builtin_registries()
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    let table = BlockStates.new([1], [1], 1)
+    let light = LightStates.with_table(some(table.copy()))
+    let server = ChunkContext { format: format, table: table, min_section: -4, sections: 24, sky_light: true }
+    let stored = Stored { sectors: encode_tag(Tag.Compound(chunk(1, 2, 1025)), Compression.Deflate), length: 4096, external: External.None }
+    var lines = List<Entry>()
+    let Loaded.Generate = prepare(ChunkPos { x: 2, z: 1 }, ChunkRead.Stored(stored), server, light, mut lines) else panic("a chunk with more in it than there can be loaded")
+    var said = List<String>()
+    for e in lines {
+        said.push("{e.message}: {e.thrown.copy() ?? String("nothing")}")
+    }
+    check(said.join(" | "), "Failed to load chunk 2,1: The chunk's section at height 0 has 1025 longs of blocks, more than the 1024 there can be", "what the server says of it")
+    println("ok loaded")
+}
+
+// A furnace's upgrade by `FurnaceRecipeFix`: vanilla's loop goes through each number below
+// `RecipesUsedSize`, however many there are.
+fn furnaces() {
+    let cases: List<(str, str, str)> = [
+        // As the game saved one.
+        ("RecipesUsedSize:2s,RecipeLocation0:\"minecraft:glass\",RecipeAmount0:3,RecipeLocation1:\"stone\",RecipeAmount1:9", "RecipesUsed:\{\"minecraft:glass\":3,\"minecraft:stone\":9\}", "a furnace"),
+        // Far more than it has, the last there can be among them. None used, or none by that name,
+        // isn't one, and a number written another way isn't one of them.
+        ("RecipesUsedSize:2147483647,RecipeLocation2147483646:\"b\",RecipeAmount2147483646:4,RecipeLocation7:\"a\",RecipeAmount7:1,RecipeLocation8:\"c\",RecipeAmount8:0,RecipeLocation9:5,RecipeAmount9:5,RecipeLocation10:\"d\",RecipeLocation011:\"e\",RecipeAmount011:1", "RecipeAmount011:1,RecipeLocation011:\"e\",RecipesUsed:\{\"minecraft:a\":1,\"minecraft:b\":4\}", "a damaged furnace"),
+        // Of two of one recipe the later number's is the one kept, and those past the size stay.
+        ("RecipesUsedSize:11,RecipeLocation10:\"a\",RecipeAmount10:2,RecipeLocation9:\"a\",RecipeAmount9:1,RecipeLocation11:\"b\",RecipeAmount11:1,\"RecipeLocation-1\":\"c\",\"RecipeAmount-1\":1", "\"RecipeAmount-1\":1,RecipeAmount11:1,\"RecipeLocation-1\":\"c\",RecipeLocation11:\"b\",RecipesUsed:\{\"minecraft:a\":2\}", "a furnace with more past its size"),
+        ("RecipesUsedSize:-3,RecipeLocation0:\"a\",RecipeAmount0:1", "RecipeAmount0:1,RecipeLocation0:\"a\",RecipesUsed:\{\}", "a furnace of less than none"),
+    ]
+    for (given, want, what) in cases {
+        var warned = List<String>()
+        let root = match parse_compound("\{DataVersion:2500,Level:\{TileEntities:[\{id:\"minecraft:furnace\",{given}\}]\}\}")! {
+            Tag.Compound(m) => m,
+            _ => panic("not a compound"),
+        }
+        let fixed = fix_chunk_to(root, 2500, context(), 2501, mut warned) else panic("{what}: the fixes threw")
+        let wanted = match parse_compound("\{DataVersion:2501,Level:\{TileEntities:[\{id:\"minecraft:furnace\",{want}\}]\}\}")! {
+            Tag.Compound(m) => m,
+            _ => panic("not a compound"),
+        }
+        check(Tag.Compound(fixed).to_snbt(), Tag.Compound(wanted).to_snbt(), String(what))
+    }
+    println("ok furnaces")
+}
+
+// A container that lies in another as an item, from before items had components, and what's in it says no slot:
+// it's in the first, as one whose slot isn't a number is (CAL-3228).
+fn slotless() {
+    let inside = "\{id:\"minecraft:stone\",Count:3b\},\{Slot:4b,id:\"minecraft:dirt\",Count:1b\},\{Slot:\"x\",id:\"minecraft:sand\",Count:2b\}"
+    let box = "\{Slot:0b,id:\"minecraft:shulker_box\",Count:1b,tag:\{BlockEntityTag:\{id:\"minecraft:shulker_box\",Items:[{inside}]\}\}\}"
+    let root = match parse_compound("\{DataVersion:3700,Status:\"minecraft:full\",block_entities:[\{id:\"minecraft:chest\",x:0,y:0,z:0,Items:[{box}]\}]\}")! {
+        Tag.Compound(m) => m,
+        _ => panic("not a compound"),
+    }
+    var warned = List<String>()
+    let fixed = fix_chunk_to(root, 3700, context(), 3839, mut warned) else panic("a box with no slot in it: the fixes threw")
+    let Tag.List(chests) = fixed["block_entities"] else panic("no block entities")
+    let Tag.Compound(chest) = chests[0] else panic("no chest")
+    let Tag.List(items) = chest["Items"] else panic("no items")
+    let Tag.Compound(its) = items[0] else panic("no box")
+    let Tag.Compound(components) = its["components"] else panic("the box has no components: {items[0].to_snbt()}")
+    let Tag.List(slots) = components["minecraft:container"] else panic("the box has nothing in it: {items[0].to_snbt()}")
+    let got = slots.map(|s| if let Tag.Compound(m) = s { if let Tag.Compound(item) = m["item"] { "{m["slot"].number_int() ?? -1} {item["id"].to_snbt()} {item["count"].number_int() ?? -1}" } else { String("no item") } } else { String("no slot") })
+    check(got.join(", "), String("0 \"minecraft:stone\" 3, 4 \"minecraft:dirt\" 1, 0 \"minecraft:sand\" 2"), String("a box with no slot in it"))
+    println("ok containers")
+}
+
+pub fn main() {
+    limits()
+    loaded()
+    furnaces()
+    slotless()
+    println("ok")
+}

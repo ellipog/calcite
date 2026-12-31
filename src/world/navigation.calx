@@ -29,7 +29,7 @@ import world.loot.{LootEntity, LootParams}
 import random.source.{RandomSource}
 import world.body.{clamp_pitch}
 import world.brain.{BrainEdit}
-import world.clip.{clip_collider, clip_collider_fluids}
+import world.clip.{clip_collider_fluids, clip_collider_misses}
 import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.entity_facts.{PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER}
 import world.living.{Living, LivingFacts}
@@ -86,10 +86,17 @@ pub interface NavLevel {
 
     /// The height of the column at x, z on the heightmap `kind`, one above the highest block it
     /// counts, `getHeight`, where its chunk's loaded, which an ender dragon's nodes are set above
-    /// (D613); none where it isn't, or where the level can't tell.
+    /// (D613), its chunk asked for first (CAL-3051); none where it isn't, or where the level can't tell.
     fn column_height(self, kind: i32, x: i32, z: i32) -> i32? {
         _ = kind + x + z
         return none
+    }
+
+    /// Whether the chunk at `cx`, `cz` is full, `hasChunk`, which asks the chunk cache for nothing; not
+    /// where the level can't tell.
+    fn full_chunk_at(self, cx: i32, cz: i32) -> bool {
+        _ = cx + cz
+        return false
     }
 
     /// Its world border's west, north, east and south edges this tick, `getMinX` and the rest,
@@ -203,6 +210,8 @@ pub struct Walker {
     pub free_water: bool = false
     /// Whether it walks on powder snow, `PowderSnowBlock.canEntityWalkOnPowderSnow` (CAL-1481).
     pub walks_on_snow: bool = false
+    /// Whether a command turned it this tick, so its move control leaves its yaw.
+    pub keeps_turn: bool = false
 }
 
 /// What navigation and the controls read of the level besides its blocks and their facts,
@@ -432,10 +441,10 @@ impl Navigation {
         self.put_path(none)
     }
 
-    // `canUpdatePath`, `GroundPathNavigation`'s: on the ground, in a liquid, or riding something
+    /// Whether it can look for a path now. `canUpdatePath`, `GroundPathNavigation`'s: on the ground, in a liquid, or riding something
     // (D709); an amphibious one's always (CAL-175); a flying one's where it floats in a liquid or
     // rides nothing (CAL-177).
-    fn can_update(self, w: Walker) -> bool {
+    pub fn can_update(self, w: Walker) -> bool {
         if self.swimming {
             // `WaterBoundPathNavigation.canUpdatePath`: only in a liquid, as no fish breaches
             // (CAL-178); anywhere for a dolphin, which does (CAL-201).
@@ -563,6 +572,36 @@ impl Navigation {
     /// long jump looks for one (CAL-207).
     pub fn create_path_within<B: CollisionBlocks, R: RandomSource>(mut self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, x: i32, y: i32, z: i32, reach: i32, length: f32) -> Path? {
         return self.create_paths(lf, f, nf, m, blocks, mut cache, mut random, w, [(x, y, z)], reach, length)
+    }
+
+    /// Whether the searches it makes one after another for the mob as `w` has it, `create_path_within`'s,
+    /// may keep what they find for the next, `PathTypeCache.keep_searches` (CAL-2756): one's that walks,
+    /// where none was found ahead of its turn, no plugin has a say and nothing asks what a search left.
+    /// Each node's cost must follow from the blocks alone, so not a frog wider than a block, whose
+    /// diagonals mind the steps deep water adds. Nor does a mob many blocks big, scaled up, keep each of
+    /// the reads its box takes.
+    pub fn may_keep_searches<B: CollisionBlocks>(self, nf: NavFacts, blocks: B, w: Walker) -> bool {
+        if not self.ahead.is_empty() or blocks.has_path_calls() or nf.capture or self.home != none {
+            return false
+        }
+        if self.flying or self.swimming or not (self.can_float or self.amphibious) {
+            return false
+        }
+        return w.max_fall < 128 and w.width <= (if self.frog { 1.0f32 } else { 2.0f32 }) and w.height <= 3.0f32
+    }
+
+    /// The search `create_path_within` makes, for what it finds alone: its path isn't numbered, the
+    /// navigation keeps nothing of it, and it asks the server's chunk cache nothing (CAL-2756).
+    pub fn search_within<B: CollisionBlocks, R: RandomSource>(self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, x: i32, y: i32, z: i32, reach: i32, length: f32) -> Path? {
+        let was = blocks.asks_aside(true)
+        let found = find_path(lf.paths, m, f, blocks, mut cache, mut random, self.seeker_of(nf, w), nf.min_y, [(x, y, z)], length, reach, self.max_visited, self.multiplier)
+        _ = blocks.asks_aside(was)
+        return found
+    }
+
+    /// How many paths it has numbered, one for each search that found any.
+    pub fn paths_made(self) -> i64 {
+        return self.made
     }
 
     /// `createPath(Set<BlockPos>, reachRange)` (CAL-160): a path to the nearest of `targets` it
@@ -922,7 +961,7 @@ impl Navigation {
         let close = xd < f64(self.waypoint) and zd < f64(self.waypoint) and yd < up_down
         // A frog's cuts none by a water's border, `FrogPathNavigation.canCutCorner` (CAL-207).
         let cuts = can_cut_corner(n.kind) and not (self.frog and n.kind == PATH_WATER_BORDER)
-        if close or (cuts and self.toward_next(f, m, blocks, w, at)) {
+        if close or (cuts and self.toward_next(f, m, blocks, w, at, n)) {
             self.advance(at)
         }
         self.stuck_check(nf, at, w)
@@ -930,12 +969,11 @@ impl Navigation {
 
     // `shouldTargetNextNodeInDirection`: whether the mob, within 2 of its next node, is closer to
     // the one after or within its block, and heading past it.
-    fn toward_next<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, w: Walker, at: Spot) -> bool {
+    fn toward_next<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, w: Walker, at: Spot, n: Node) -> bool {
         let p = self.path else return false
         if self.next + 1 >= p.nodes.len() {
             return false
         }
-        let n = p.nodes[self.next]
         let current = bottom_center(n.x, n.y, n.z)
         if not (spot_distance_sqr(at, current) < 2.0 * 2.0) {
             return false
@@ -945,23 +983,21 @@ impl Navigation {
             // between it and its next node's place half its height up, fluids let through,
             // `isClearForMovementBetween` (CAL-175); and a swimming one's anywhere,
             // `WaterBoundPathNavigation.canMoveDirectly` (CAL-178).
-            if let next = self.next_spot(w.width) {
-                let to = (next.x, next.y + f64(w.height) * 0.5, next.z)
-                if clip_collider(f, m, blocks, Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }, (at.x, at.y, at.z), to).missed {
-                    return true
-                }
+            let across = f64(i32.saturate(f64(w.width + 1.0f32))) * 0.5
+            let to = (f64(n.x) + across, f64(n.y) + f64(w.height) * 0.5, f64(n.z) + across)
+            if clip_collider_misses(f, m, blocks, Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }, (at.x, at.y, at.z), to) {
+                return true
             }
         }
         if self.flying {
             // `FlyingPathNavigation.canMoveDirectly`: as the amphibious one's, anywhere, a fluid
             // stopping it too (CAL-177).
-            if let next = self.next_spot(w.width) {
-                let to = (next.x, next.y + f64(w.height) * 0.5, next.z)
-                let mover = Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }
-                let clear = if self.fluids_pass { clip_collider(f, m, blocks, mover, (at.x, at.y, at.z), to).missed } else { clip_collider_fluids(f, m, blocks, mover, (at.x, at.y, at.z), to).missed }
-                if clear {
-                    return true
-                }
+            let across = f64(i32.saturate(f64(w.width + 1.0f32))) * 0.5
+            let to = (f64(n.x) + across, f64(n.y) + f64(w.height) * 0.5, f64(n.z) + across)
+            let mover = Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }
+            let clear = if self.fluids_pass { clip_collider_misses(f, m, blocks, mover, (at.x, at.y, at.z), to) } else { clip_collider_fluids(f, m, blocks, mover, (at.x, at.y, at.z), to).missed }
+            if clear {
+                return true
             }
         }
         let a = p.nodes[self.next + 1]
@@ -972,6 +1008,16 @@ impl Navigation {
         let next_sqr = to_next.x * to_next.x + to_next.y * to_next.y + to_next.z * to_next.z
         if not (next_sqr < current_sqr) and not (current_sqr < 0.5) {
             return false
+        }
+        let eps2 = 1.1e-10
+        if current_sqr >= eps2 and next_sqr >= eps2 {
+            let scale = current_sqr * next_sqr
+            if scale.is_finite() {
+                let dot = to_next.x * to_current.x + to_next.y * to_current.y + to_next.z * to_current.z
+                if dot * dot > 1.0e-24 * scale {
+                    return dot < 0.0
+                }
+            }
         }
         let md = normalize(to_current)
         let pd = normalize(to_next)
@@ -1196,7 +1242,7 @@ fn ground_y<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, target: 
     let y = i32.saturate(target.y.floor())
     let z = i32.saturate(target.z.floor())
     let below = state_at(blocks, x, y - 1, z)
-    if f.is_air(below) {
+    if below == 0u32 or f.is_air(below) {
         return target.y
     }
     return f64(y - 1) + (m.shape_top_at(f, blocks, below, x, y - 1, z) ?? 0.0)
@@ -1206,7 +1252,8 @@ fn ground_y<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, target: 
 // that isn't air where there's nothing below it; then up out of what's solid.
 fn surface_of<B: CollisionBlocks>(f: Facts, nf: NavFacts, blocks: B, x: i32, y: i32, z: i32) -> i32 {
     var at = y
-    if f.is_air(state_at(blocks, x, y, z)) {
+    var state = state_at(blocks, x, y, z)
+    if f.is_air(state) {
         var down = y - 1
         while down >= nf.min_y and f.is_air(state_at(blocks, x, down, z)) {
             down -= 1
@@ -1215,12 +1262,18 @@ fn surface_of<B: CollisionBlocks>(f: Facts, nf: NavFacts, blocks: B, x: i32, y: 
             return down + 1
         }
         var up = y + 1
-        while up <= nf.top_y and f.is_air(state_at(blocks, x, up, z)) {
+        var up_state = 0u32
+        while up <= nf.top_y {
+            up_state = state_at(blocks, x, up, z)
+            if not f.is_air(up_state) {
+                break
+            }
             up += 1
         }
         at = up
+        state = if up <= nf.top_y { up_state } else { state_at(blocks, x, up, z) }
     }
-    if not f.is_solid(state_at(blocks, x, at, z)) {
+    if not f.is_solid(state) {
         return at
     }
     var up = at + 1
@@ -1422,7 +1475,9 @@ impl MoveControl {
             }
             let angle = table_atan2(zd, xd) ?? 0.0
             let wanted_rot = f32.nearest(angle * RAD_TO_DEG) - 90.0f32
-            living.body.y_rot = rotlerp(living.body.y_rot, wanted_rot, 90.0f32)
+            if not w.keeps_turn {
+                living.body.y_rot = rotlerp(living.body.y_rot, wanted_rot, 90.0f32)
+            }
             let speed = f32.nearest(self.speed_modifier * w.movement_speed)
             living.speed = speed
             living.zza = speed
@@ -1432,7 +1487,7 @@ impl MoveControl {
             let state = state_at(blocks, px, py, pz)
             let wide = if w.width > 1.0f32 { w.width } else { 1.0f32 }
             var jumps = yd > f64(w.step) and xd * xd + zd * zd < f64(wide)
-            if not jumps {
+            if not jumps and state != 0u32 and not (f.is_air(state) and f.collision_empty(state)) {
                 if let top = m.shape_top_at(f, blocks, state, px, py, pz) {
                     jumps = w.y < top + f64(py) and not f.in_set(state, lf.doors) and not f.in_set(state, lf.fences)
                 }

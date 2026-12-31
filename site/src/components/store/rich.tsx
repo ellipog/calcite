@@ -3,7 +3,7 @@
 // Links go to https addresses only, in a new tab, with no referrer and no ranking credit; anything
 // else stays plain text. Headings start a level under the page's sections and carry no IDs.
 
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { parse, type Block, type Inline } from '@/lib/markdown';
 import { DESCRIPTION_MAX } from '@/lib/store/listing';
 import { httpsUrl } from '@/lib/store/safe';
@@ -33,60 +33,67 @@ function inlines(list: Inline[]): ReactNode[] {
 	});
 }
 
-function blocks(list: Block[]): ReactNode[] {
-	return list.map((b, n) => {
-		switch (b.t) {
-			case 'h': {
-				const H = b.level <= 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
-				return <H key={n}>{inlines(b.c)}</H>;
-			}
-			case 'p':
-				return <p key={n}>{inlines(b.c)}</p>;
-			case 'list': {
-				const L = b.ordered ? 'ol' : 'ul';
-				return (
-					<L key={n}>
-						{b.items.map((item, k) => (
-							<li key={k}>{blocks(item)}</li>
-						))}
-					</L>
-				);
-			}
-			case 'table':
-				return (
-					<table key={n}>
-						<thead>
-							<tr>
-								{b.head.map((cell, k) => (
-									<th key={k}>{inlines(cell)}</th>
+function block(b: Block): ReactNode {
+	switch (b.t) {
+		case 'h': {
+			const H = b.level <= 2 ? 'h3' : b.level === 3 ? 'h4' : 'h5';
+			return <H>{inlines(b.c)}</H>;
+		}
+		case 'p':
+			return <p>{inlines(b.c)}</p>;
+		case 'list': {
+			const L = b.ordered ? 'ol' : 'ul';
+			return (
+				<L>
+					{b.items.map((item, k) => (
+						<li key={k}>{blocks(item)}</li>
+					))}
+				</L>
+			);
+		}
+		case 'table':
+			return (
+				<table>
+					<thead>
+						<tr>
+							{b.head.map((cell, k) => (
+								<th key={k}>{inlines(cell)} </th>
+							))}
+						</tr>
+					</thead>
+					<tbody>
+						{b.rows.map((row, r) => (
+							<tr key={r}>
+								{row.map((cell, k) => (
+									<td key={k}>{inlines(cell)} </td>
 								))}
 							</tr>
-						</thead>
-						<tbody>
-							{b.rows.map((row, r) => (
-								<tr key={r}>
-									{row.map((cell, k) => (
-										<td key={k}>{inlines(cell)}</td>
-									))}
-								</tr>
-							))}
-						</tbody>
-					</table>
-				);
-			case 'code':
-				return (
-					<pre key={n}>
-						<code>{b.v}</code>
-					</pre>
-				);
-			case 'quote':
-				return <blockquote key={n}>{blocks(b.c)}</blockquote>;
-			case 'directive':
-				return null;
-		}
-	});
+						))}
+					</tbody>
+				</table>
+			);
+		case 'code':
+			return (
+				<pre>
+					<code>{b.v}</code>
+				</pre>
+			);
+		case 'quote':
+			return <blockquote>{blocks(b.c)}</blockquote>;
+		case 'directive':
+			return null;
+	}
+}
+
+/** The blocks with a space after each, so their texts stay apart without the tags. */
+const blocks = (list: Block[]): ReactNode[] => list.map((b, n) => <Fragment key={n}>{block(b)} </Fragment>);
+
+export const richBlocks = (markdown: string): Block[] => parse(markdown.slice(0, DESCRIPTION_MAX));
+
+export function RichBlocks({ list }: { list: Block[] }) {
+	return <div className="rich">{blocks(list)}</div>;
 }
 
 export function Rich({ markdown }: { markdown: string }) {
-	return <div className="rich">{blocks(parse(markdown.slice(0, DESCRIPTION_MAX)))}</div>;
+	return <RichBlocks list={richBlocks(markdown)} />;
 }

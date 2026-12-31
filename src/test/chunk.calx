@@ -7,11 +7,12 @@ module test.chunk
 import registry.builtin.{builtin_entries}
 import server.play.{World}
 import std.hash.{sha256}
-import std.palette.{PalettedContainer}
+import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SOLID_RENDER}
+import world.block_palette.{BlockContainer}
 import world.blocks.{STATE_COUNT, default_offsets, first_states}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, StripHit, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.state_shapes.{StateRow}
 
 fn block_id(name: str) -> usize {
@@ -254,6 +255,19 @@ fn biomes_per_block() {
     check(i64(filtered), 1, "filtered biome fill count")
     check(i64(c.biome_at(1, 0, 1)), 42, "filtered block replaced")
     check(i64(c.biome_at(2, 0, 1)), 19, "non-matching block kept")
+    assert(c.biome_ids_fit(0) and c.biome_ids_fit(-64) and c.biome_ids_fit(319))
+    assert(not c.biome_ids_fit(-65) and not c.biome_ids_fit(320))
+    c.share()
+    assert(c.biome_ids_fit(0) and c.biome_at(17, 0, -15) == 42u32)
+    assert(c.biome_at(18, 0, 1) == 19u32)
+    let low = Section.from(table, PalettedContainer.new(AIR_STATE, table.block_strategy()), BiomeContainer.new(0x7fffffffu32, 0x80000000u32))
+    let high = Section.from(table, PalettedContainer.new(AIR_STATE, table.block_strategy()), BiomeContainer.new(0x80000000u32, 0x80000001u32))
+    var wide = Chunk.of(-16, [low, high])
+    assert(wide.biome_ids_fit(-1) and not wide.biome_ids_fit(0))
+    wide.share()
+    assert(wide.biome_ids_fit(-16) and not wide.biome_ids_fit(15))
+    assert(wide.biome_at(2, -17, 8) == 0x7fffffffu32)
+    assert(wide.biome_at(2, 16, 8) == 0x80000000u32)
 }
 
 fn appended_block_in_loaded_section() {
@@ -270,7 +284,242 @@ fn appended_block_in_loaded_section() {
     assert(chunk.section_blocks(1).pack() == untouched)
 }
 
+// A number below `n` from the generator at `seed`.
+fn drawn(seed: mut u64, n: usize) -> i32 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return i32.wrap(seed % u64(n))
+}
+
+fn same_heights(a: Chunk, b: Chunk) {
+    for kind in 0..HEIGHTMAP_KINDS {
+        for col in 0..256 {
+            assert(a.height(kind, col & 15, col >> 4) == b.height(kind, col & 15, col >> 4), "heightmap {kind} at {col & 15}, {col >> 4}")
+        }
+    }
+}
+
+// What a chunk of 6 sections from -32 up knows of each block's redstone.
+fn known(chunk: Chunk) -> List<bool?> {
+    var out = List<bool?>()
+    for y in -32..64 {
+        for cell in 0..256 {
+            out.push(chunk.known_conductor(cell & 15, y, cell >> 4))
+        }
+    }
+    return out
+}
+
+// A chunk that knows its `CellGroups` and one of the same blocks that doesn't: their random ticks
+// come to the same blocks with the generator left the same, and a block one knows to conduct
+// redstone does, as blocks are set one after another, custom ones too.
+fn groups_agree() {
+    let vanilla = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let grass_block = default_state("grass_block")
+    let added = vanilla.len()
+    // One that conducts and one that ticks, as far as their templates go.
+    let table = vanilla.with_states([added, added + 1], [vanilla.flags(stone), vanilla.flags(grass_block)], [true, true], [StateRow { template: stone, collision: none, outline: none }, StateRow { template: grass_block, collision: none, outline: none }])
+    for unknown in [added, added + 1, default_state("shulker_box")] {
+        assert(table.always_conducts(unknown) == none)
+    }
+    for solid in [stone, grass_block] {
+        assert(table.always_conducts(solid) == some(true))
+    }
+    for open in [AIR_STATE, default_state("glass"), default_state("water")] {
+        assert(table.always_conducts(open) == some(false))
+    }
+    // Both halves of a mixed group, then an unknown block at the end of the next.
+    var mixed: List<u32> = [stone; 4096]
+    for cell in [0, 3, 31, 32, 63] {
+        mixed[usize.wrap(cell)] = AIR_STATE
+    }
+    // Fluid columns must survive folding the two rows in each vector, including the last one.
+    let water = default_state("water")
+    mixed[3] = water
+    mixed[4094] = water
+    var wet: List<u8> = [0u8; usize(table.len())]
+    wet[usize(water)] = 1u8
+    // And a plugin's block that holds water, in a column with none of vanilla's.
+    var plugin_wet: List<u8> = [0u8; usize(table.len())]
+    plugin_wet[usize(added)] = 1u8
+    mixed[127] = added
+    let section = Section.from(table, PalettedContainer.from_values(AIR_STATE, table.block_strategy(), mixed), BiomeContainer.new(0, 1))
+    // The wider section also survives a return to the vanilla registry.
+    for registry in [table.copy(), vanilla.copy()] {
+        let chunk = Chunk.of_with_empty(0, [some(section.copy())], [0u32], registry)
+        for cell in 0..64 {
+            assert(chunk.known_conductor(cell & 15, 0, cell >> 4) == some(mixed[usize.wrap(cell)] == stone))
+        }
+        assert(chunk.known_conductor(15, 0, 7) == none)
+        assert(chunk.fluid_in_strip(3, 3, 0, 0, 0, wet, 1u8) == StripHit.FirstRow)
+        assert(chunk.fluid_in_strip(14, 14, 14, 15, 15, wet, 1u8) == StripHit.Later)
+        assert(chunk.fluid_in_strip(15, 15, 0, 7, 7, plugin_wet, 1u8) == StripHit.FirstRow)
+    }
+    let common: List<u32> = [AIR_STATE, stone, stone, stone, default_state("deepslate"), default_state("cave_air"), default_state("water"), default_state("lava"), grass_block, default_state("oak_leaves"), default_state("shulker_box"), default_state("furnace"), added, added + 1]
+    var seed = 0x9E3779B97F4A7C15u64
+    var hits = 0
+    var solid = 0
+    var clear = 0
+    var unknown = 0
+    for _ in 0..12 {
+        var with = List<Section?>()
+        var plain = List<Section>()
+        var empty = List<u32>()
+        for i in 0..6 {
+            empty.push(0)
+            let filler = common[usize.wrap(drawn(mut seed, common.len()))]
+            var states = List<u32>()
+            for cell in 0..4096 {
+                // Uniform, in layers, a few others among one, or anything at all.
+                let state = if i == 0 or i == 5 { filler } else if i == 1 { common[usize.wrap(cell >> 8) % common.len()] } else if i == 2 { if drawn(mut seed, 40) == 0 { common[usize.wrap(drawn(mut seed, common.len()))] } else { filler } } else if i == 3 { u32.wrap(drawn(mut seed, usize(table.len()))) } else { common[usize.wrap(drawn(mut seed, common.len()))] }
+                states.push(state)
+            }
+            let s = Section.from(table, PalettedContainer.from_values(states[0], table.block_strategy(), states), BiomeContainer.new(0, 1))
+            plain.push(s.copy())
+            with.push(if s.only_uniform_air() { none } else { some(s) })
+        }
+        var a = Chunk.of_with_empty(-32, with, empty, table)
+        var b = Chunk.of(-32, plain)
+        for turn in 0..160 {
+            if turn % 40 == 39 {
+                a.share_own()
+            } else if turn % 10 == 5 {
+                // Its heightmaps too.
+                a.share()
+                same_heights(a, b)
+                // A copy knows what's set in it from then on, and the chunk still what it knew.
+                let knew = known(a)
+                assert(known(a.without_packed()) == knew, "a chunk without its packed sections doesn't know what it did")
+                var copied = a.copy()
+                for _ in 0..12 {
+                    let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 96) - 32, drawn(mut seed, 16))
+                    _ = copied.set_block(table, x, y, z, common[usize.wrap(drawn(mut seed, common.len()))])
+                    if let conducts = copied.known_conductor(x, y, z) {
+                        assert(table.always_conducts(copied.block(x, y, z)) == some(conducts), "a copy doesn't know the block set in it at {x}, {y}, {z}")
+                    }
+                }
+                assert(known(a) == knew, "a block set in a copy changed what the chunk knows")
+            }
+            for _ in 0..12 {
+                let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 96) - 32, drawn(mut seed, 16))
+                let state = common[usize.wrap(drawn(mut seed, common.len()))]
+                assert(a.set_block(table, x, y, z, state) == b.set_block(table, x, y, z, state))
+            }
+            same_heights(a, b)
+            var rolls = drawn(mut seed, 1usize << 32)
+            var sec = 0usize
+            var roll = 0
+            loop {
+                let found = a.scan_random_ticks(table, sec, roll, 3, rolls)
+                assert(found == b.scan_random_ticks(table, sec, roll, 3, rolls))
+                rolls = found.0
+                if found.2 < 0 {
+                    break
+                }
+                hits += 1
+                sec = found.1
+                roll = found.2 + 1
+                // What ticked sets another block of its section before the next roll, as grass
+                // spreading does, which may be the first there that ticks.
+                let (x, y, z) = (drawn(mut seed, 16), i32.wrap(sec) * 16 - 32 + drawn(mut seed, 16), drawn(mut seed, 16))
+                let state = common[usize.wrap(drawn(mut seed, common.len()))]
+                assert(a.set_block(table, x, y, z, state) == b.set_block(table, x, y, z, state))
+            }
+            for _ in 0..64 {
+                let (x, y, z) = (drawn(mut seed, 16), drawn(mut seed, 128) - 48, drawn(mut seed, 16))
+                assert(b.known_conductor(x, y, z) == none)
+                if let conducts = a.known_conductor(x, y, z) {
+                    if conducts {
+                        solid += 1
+                    } else {
+                        clear += 1
+                    }
+                    assert(table.always_conducts(b.block(x, y, z)) == some(conducts))
+                } else {
+                    unknown += 1
+                }
+            }
+        }
+    }
+    // Each way was taken.
+    assert(hits > 1000 and solid > 1000 and clear > 1000 and unknown > 1000)
+}
+
+// Directly packed and loaded sections must widen exactly as PalettedContainer does,
+// even when the unused bits in each long and after the last block are set.
+fn aligned_blocks() {
+    var seed = 0x798a6e9bu64
+    let strategy = Strategy.block_states(65536)
+    for count in 2usize..=65usize {
+        let bits = if count <= 16 { 4 } else if count <= 32 { 5 } else if count <= 64 { 6 } else { 7 }
+        let per = usize.wrap(64 / bits)
+        var storage = BitStorage.from_longs(bits, 4096, [-1i64; (4096usize + per - 1) / per])!
+        for i in 0usize..4096usize {
+            storage.set(i, if i < count { u32.wrap(i) } else { u32.wrap(drawn(mut seed, count)) })
+        }
+        var palette = List<u32>()
+        for i in 0usize..count {
+            palette.push(u32.wrap(i * 997usize))
+        }
+        let p = PalettedContainer.unpack(strategy, Packed { palette: palette.copy(), data: some(storage.longs()) })!
+        let loaded = BlockContainer.from_paletted(p.copy(), strategy)
+        assert(loaded.to_paletted() == p)
+        let direct = BlockContainer.from_packed_direct(palette, storage)
+        for capacity in [0usize, 4096, 8192] {
+            var want: List<u8> = [13, 75, 12]
+            want.reserve(capacity)
+            p.write_aligned(mut want)
+            for section in [loaded.copy(), direct.copy()] {
+                var got: List<u8> = [13, 75, 12]
+                got.reserve(capacity)
+                section.write_aligned(mut got)
+                assert(got == want and got.capacity() <= want.capacity(), "aligned section of {count} states with {capacity} bytes reserved")
+            }
+        }
+    }
+
+    // A large disk palette can contain duplicates from a small registry. Its global
+    // five- or six-bit IDs have no palette on the wire and must stay at that width.
+    for n in [32u32, 64u32] {
+        let packed = Packed { palette: [3u32; 257], data: some(BitStorage.new(9, 4096).longs()) }
+        let p = PalettedContainer.unpack(Strategy.block_states(n), packed)!
+        var want = List<u8>()
+        p.write_aligned(mut want)
+        var got = List<u8>()
+        got.reserve(8192)
+        BlockContainer.full(p).write_aligned(mut got)
+        assert(got == want)
+    }
+}
+
+fn world_coordinates_match_local_reads() {
+    let table = BlockStates.new([1], [1], 1)
+    let stone = first_states()[1]
+    var chunk = Chunk.new(table, -64, 65, 0)
+    for y in [-64, -49, -48, -1, 0, 959, 960, 975] {
+        _ = chunk.set_block(table, 15, y, 6, stone)
+    }
+    for shared in [false, true] {
+        if shared { chunk.share_own() }
+        for y in [-65, -64, -49, -48, -33, -1, 0, 14, 512, 959, 960, 975, 976] {
+            for x in [i32.MIN, -17, -1, 0, 15, 32, i32.MAX] {
+                for z in [-26, 0, 6, 22] {
+                    assert(chunk.world_block(x, y, z) == chunk.block(x & 15, y, z & 15))
+                }
+            }
+        }
+    }
+    let kept = chunk.copy()
+    _ = chunk.set_block(table, 15, 959, 6, AIR_STATE)
+    assert(kept.world_block(-1, 959, -26) == stone)
+    assert(chunk.world_block(-1, 959, -26) == AIR_STATE)
+}
+
 pub fn main() {
+    world_coordinates_match_local_reads()
+    aligned_blocks()
     flags()
     flat()
     setting()
@@ -279,5 +528,6 @@ pub fn main() {
     held()
     biomes_per_block()
     appended_block_in_loaded_section()
+    groups_agree()
     println("ok")
 }

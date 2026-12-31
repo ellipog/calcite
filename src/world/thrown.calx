@@ -30,8 +30,9 @@ module world.thrown
 import math.mth.{RAD_TO_DEG, table_atan2, table_cos, table_sin}
 import nbt.tag.{Tag}
 import server.log.{Entry}
+import world.callbacks.{BLOCK_PROJECTILE}
 import world.arrow.{BlockStruck, OwnerView, Target, block_reacts_to, kept_can_break}
-import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_or, int_or}
+import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_AIR_DRAG, PROJECTILE_PORTAL_DELAY, bool_or, int_or}
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
 import world.collision.{Aabb, CollisionBlocks}
@@ -39,13 +40,13 @@ import random.legacy.{LegacyRandom}
 import world.currents.{height as fluid_height}
 import world.damage.{ShotAim}
 import world.entity_data.{AIR_SUPPLY, BITING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, HOOKED_ENTITY, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, hook_data, thrown_data}
-import world.flowing.{Liquid, is_source, liquid_of}
-import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_told, touch_block}
+import world.flowing.{is_source, liquid_of}
+import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource, Landing}
 import world.loot.{LootEntity, nonliving_snapshot}
 import world.movement.{MovementStates}
-import worldgen.facts.{Facts, WATER_FLUID}
+import worldgen.facts.{EMPTY_FLUID, Facts}
 
 /// `SoundSource.AMBIENT`'s ID, a firework rocket's launch's (CAL-214).
 const AMBIENT_SOURCE: i32 = 8
@@ -288,7 +289,12 @@ pub struct ThrownItem {
     /// `luck`, and lure, `lureSpeed`, in ticks; and the particles of its tick, for its level to
     /// send.
     pub bobber: bool = false
+    /// How far this line reaches from its owner, in blocks.
+    pub fishing_max_distance: f32 = 32.0f32
     pub hook_state: i32 = 0
+    /// Whether its last move with a plugin listening left it under a liquid's surface, or an
+    /// earlier one while it has bobbed since: it has told of its entry then.
+    pub went_under: bool = false
     /// What a fishing hook's hooked in, by its ID, `hookedIn` (CAL-214).
     pub hooked: i32? = none
     pub biting: bool = false
@@ -310,6 +316,9 @@ pub struct ThrownItem {
     pub owner: (i64, i64)? = none
     pub left_owner: bool = false
     pub shot: bool = false
+    /// What plugins had it fly past, by ID, which it doesn't meet again, `projectile_hit`
+    /// (CAL-2763).
+    pub passed: List<i32>? = none
     /// The block its way meets this tick, `clipIncludingBorder`'s.
     pub way: BlockHit
     /// A llama spit's motion as its hits found it, which it moves by after them whatever they did
@@ -322,11 +331,31 @@ pub struct ThrownItem {
     kept: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
 }
 
+// The longest line a plugin can give a hook, in blocks: the farthest view vanilla has. Reeling pulls
+// what's hooked by a tenth of its distance within a tick.
+const MOST_FISHING_DISTANCE: f64 = 512.0
+
+/// Both launch edits and live changes store a positive float up to `MOST_FISHING_DISTANCE`.
+/// The squared comparison is in double precision, including at the limit.
+pub fn fishing_limit(blocks: f64) -> f32? {
+    if not (blocks <= MOST_FISHING_DISTANCE) { return none }
+    let limit = f32.nearest(blocks)
+    return if limit > 0.0f32 { some(limit) } else { none }
+}
+
 impl ThrownItem {
+    /// The hook's own tick and a player reeling it in check the same line.
+    pub fn in_fishing_range(self, x: f64, y: f64, z: f64) -> bool {
+        let (dx, dy, dz) = (self.body.x - x, self.body.y - y, self.body.z - z)
+        let limit = f64(self.fishing_max_distance)
+        return dx * dx + dy * dy + dz * dz <= limit * limit
+    }
+
     // `Entity`'s fields, its random first, then its UUID, at x, y, z, the stack `item`, falling
     // `gravity` a tick, a potion's 0.05.
     fn made(id: i32, seed: i64, x: f64, y: f64, z: f64, item: own Tag, gravity: f64) -> ThrownItem {
-        let body = Body.made(id, seed, x, y, z, 0.25f32, 0.25f32, 0.2125f32, gravity)
+        var body = Body.made(id, seed, x, y, z, 0.25f32, 0.25f32, 0.2125f32, gravity)
+        body.air_drag = PROJECTILE_AIR_DRAG
         let way = BlockHit { x: x, y: y, z: z, face: 0, bx: 0, by: 0, bz: 0, missed: true }
         return ThrownItem { body: body, data: thrown_data(), item: item, way: way }
     }
@@ -553,6 +582,7 @@ impl ThrownItem {
     pub fn rocket_made(id: i32, seed: i64, x: f64, y: f64, z: f64, owner: (i64, i64)?, item: Tag, flight: i32, explosions: i32) -> ThrownItem {
         var p = ThrownItem.made(id, seed, x, y, z, item.copy(), 0.0)
         p.rocket = true
+        p.body.air_drag = 0.98f32
         // Its moves heard and felt, `MovementEmission.ALL`, as it doesn't say otherwise (CAL-1106).
         p.body.emits_events = true
         p.body.emits_sounds = true
@@ -584,6 +614,7 @@ impl ThrownItem {
     pub fn loaded_rocket(id: i32, seed: i64, tag: JavaHashMap<String, Tag>, item: Tag?, explosions: i32, lines: mut List<Entry>) -> ThrownItem? {
         var p = ThrownItem.made(id, seed, 0.0, 0.0, 0.0, rocket_item(), 0.0)
         p.rocket = true
+        p.body.air_drag = 0.98f32
         p.body.emits_events = true
         p.body.emits_sounds = true
         let loaded = p.load_rest(tag, none, mut lines) else return none
@@ -699,6 +730,7 @@ impl ThrownItem {
         let x_sin = table_sin(f64(-x_rot * 0.017453292f32))
         var p = ThrownItem.made(id, seed, x - f64(y_sin) * 0.3, eye_y, z - f64(y_cos) * 0.3, Tag.End, f64(0.03f32))
         p.bobber = true
+        p.body.air_drag = 0.98f32
         p.data = hook_data()
         p.item_dirty = false
         p.owner = some(owner)
@@ -743,7 +775,6 @@ impl ThrownItem {
     /// -1 where its tick's over, 1 where it's to look for what it hits, `way`, before `hook_end`,
     /// else 0.
     pub fn hook_start<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, owner: OwnerView?, keeps: bool, sky: bool, time: i64, border: (f64, f64, f64, f64), hooked: Hooked?, sounds: mut List<EntitySound>) -> i32 {
-        var synced = LegacyRandom.new(self.body.uuid.1 ^ time)
         self.body.xo = self.body.x
         self.body.yo = self.body.y
         self.body.zo = self.body.z
@@ -764,9 +795,13 @@ impl ThrownItem {
             self.life = 0
         }
         let (bx, by, bz) = (i32.saturate(self.body.x.floor()), i32.saturate(self.body.y.floor()), i32.saturate(self.body.z.floor()))
-        let l = liquid_of(f, blocks.collision_state(bx, by, bz) ?? 0)
-        let water = is_water(l)
-        let height = if water { fluid_height(f, blocks, l, bx, by, bz) } else { 0.0f32 }
+        let state = blocks.collision_state(bx, by, bz) ?? 0
+        let height = if f.fluid(state) != EMPTY_FLUID {
+            let l = liquid_of(f, state)
+            if f.fluid_in_water_tag(l.fluid) { fluid_height(f, blocks, l, bx, by, bz) } else { 0.0f32 }
+        } else {
+            0.0f32
+        }
         let in_water = height > 0.0f32
         if self.hook_state == HOOK_FLYING {
             if self.hooked != none {
@@ -827,6 +862,7 @@ impl ThrownItem {
             }
             if in_water {
                 self.out_of_water = if self.out_of_water > 1 { self.out_of_water - 1 } else { 0 }
+                var synced = LegacyRandom.new(self.body.uuid.1 ^ time)
                 if self.biting {
                     let a = f64(synced.next_float())
                     let b = f64(synced.next_float())
@@ -891,9 +927,10 @@ impl ThrownItem {
             return none
         }
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
+        let kind = self.type_name()
         let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-        let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), none)
-        return some(BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: kept_can_break(self.kept), kind: String(self.type_name()), by: by, speed: (vx * vx + vy * vy + vz * vz).sqrt(), name: self.body.custom_name_tag(), loot: some(snap) })
+        let snap = nonliving_snapshot(String(kind), self.body, self.saved(), none)
+        return some(BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: kept_can_break(self.kept), kind: String(kind), thrown: if f.any_callbacks(BLOCK_PROJECTILE) { some(self.item.copy()) } else { none }, by: by, speed: (vx * vx + vy * vy + vz * vz).sqrt(), name: self.body.custom_name_tag(), loot: some(snap) })
     }
 
     /// `FireworkRocketEntity.onHitBlock`'s `entityInside` of the block of the state `state` its
@@ -909,16 +946,16 @@ impl ThrownItem {
     pub fn rocket_inside(mut self, f: Facts, state: u32, heard: usize) {
         let (x, y, z) = (self.way.bx, self.way.by, self.way.bz)
         let block = f.block(state)
-        if f.is_a(block, String("CactusBlock")) {
+        if f.is_a_str(block, "CactusBlock") {
             mark_hurt(mut self.body)
-        } else if f.is_a(block, String("HoneyBlock")) {
+        } else if f.is_a_str(block, "HoneyBlock") {
             _ = self.body.honey_slide(x, y, z)
-        } else if f.is_a(block, String("BigDripleafBlock")) {
+        } else if f.is_a_str(block, "BigDripleafBlock") {
             let flat = (f.get_name(state, String("tilt")) ?? String()) == "none"
             if flat and self.body.on_ground and self.body.y > f64(y) + f64(0.6875f32) {
                 self.act(Acted.Dripleaf((x, y, z)), heard)
             }
-        } else if f.is_a(block, String("PowderSnowBlock")) {
+        } else if f.is_a_str(block, "PowderSnowBlock") {
             if self.body.powder_snow() {
                 let at = (self.body.x, f64(y + 1), self.body.z)
                 self.act(Acted.Snow(at), heard)
@@ -933,7 +970,7 @@ impl ThrownItem {
     /// slowed to 0.92.
     pub fn hook_end<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
         let (bx, by, bz) = (i32.saturate(self.body.x.floor()), i32.saturate(self.body.y.floor()), i32.saturate(self.body.z.floor()))
-        let water = is_water(liquid_of(f, blocks.collision_state(bx, by, bz) ?? 0))
+        let water = f.in_water_tag(blocks.collision_state(bx, by, bz) ?? 0)
         if not water and not self.body.on_ground and self.hooked == none {
             self.body.vy = self.body.vy + -f64(0.03f32)
         }
@@ -1089,6 +1126,7 @@ impl ThrownItem {
     pub fn loaded_hook(id: i32, seed: i64, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> ThrownItem? {
         var p = ThrownItem.made(id, seed, 0.0, 0.0, 0.0, Tag.End, f64(0.03f32))
         p.bobber = true
+        p.body.air_drag = 0.98f32
         p.data = hook_data()
         let loaded = p.load_rest(tag, none, mut lines) else return none
         var out = loaded
@@ -1125,12 +1163,10 @@ impl ThrownItem {
         let across = (nx * nx + nz * nz).sqrt()
         self.body.x_rot = lerp_rotation(self.body.x_rot, f32.nearest((table_atan2(ny, across) ?? 0.0) * RAD_TO_DEG))
         self.body.y_rot = lerp_rotation(self.body.y_rot, f32.nearest((table_atan2(nx, nz) ?? 0.0) * RAD_TO_DEG))
-        if not self.box_has_air(f, blocks) {
-            self.body.removed = true
-        } else if self.body.in_water {
+        if not self.box_has_air(f, blocks) or self.body.in_water {
             self.body.removed = true
         } else {
-            let drag = f64(0.99f32)
+            let drag = f64(PROJECTILE_AIR_DRAG)
             self.body.vx = vx * drag
             self.body.vy = vy * drag
             self.body.vz = vz * drag
@@ -1275,7 +1311,7 @@ impl ThrownItem {
         if g != 0.0 {
             self.body.vy = self.body.vy - g
         }
-        let inertia = f64(if self.body.in_water { 0.8f32 } else { 0.99f32 })
+        let inertia = f64(if self.body.in_water { 0.8f32 } else { PROJECTILE_AIR_DRAG })
         self.body.vx = self.body.vx * inertia
         self.body.vy = self.body.vy * inertia
         self.body.vz = self.body.vz * inertia
@@ -1301,7 +1337,7 @@ impl ThrownItem {
                         for z in (sz << 4).max(z0)..((sz << 4) + 15).min(z1) + 1 {
                             for x in (sx << 4).max(x0)..((sx << 4) + 15).min(x1) + 1 {
                                 let state = blocks.collision_state(x, y, z) ?? 0
-                                if f.codec.blocks.name(f.block(state)) != "minecraft:bubble_column" {
+                                if state == 0u32 or f.is_air(state) or f.codec.blocks.name(f.block(state)) != "minecraft:bubble_column" {
                                     continue
                                 }
                                 let drag = f.get_bool(state, String("drag"))
@@ -1338,7 +1374,7 @@ impl ThrownItem {
     /// box, grown by its margin, its way goes into from where it is up to the block it meets, or
     /// to the end of its motion, the nearest, by where its way goes in, the first where they tie.
     pub fn nearest(self, targets: List<Target>) -> ThrownHit? {
-        return nearest_of(self.body, self.way, targets)
+        return nearest_of(self.body, self.way, targets, self.passed)
     }
 
     /// From the start of its tick to its hits, `hit` the entity its way met: it goes there, else
@@ -1374,7 +1410,8 @@ impl ThrownItem {
             // it's lent out of its level's entities.
             let at = (self.body.x, self.body.y, self.body.z)
             let by = EventSource { uuid: self.owner }
-            self.act(Acted.GameEventBy((String("minecraft:projectile_shoot"), at, none, by)), sounds.len())
+            self.body.ask_event(blocks, "minecraft:projectile_shoot")
+            self.act(Acted.GameEventBy((String("minecraft:projectile_shoot"), at, none, by, true)), sounds.len())
         }
         self.shot = true
         if not self.left_owner {
@@ -1403,7 +1440,7 @@ impl ThrownItem {
         // Its splash's `SPLASH`, made by it (CAL-275).
         for (event, at) in self.body.take_posted() {
             let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-            self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+            self.act(Acted.GameEventBy((event.copy(), at, none, made_by, true)), sounds.len())
         }
         if self.body.fire_tick(false) {
             self.hurt_marked()
@@ -1423,24 +1460,30 @@ impl ThrownItem {
         return not o.meets(self.reach())
     }
 
+    // Classify hit without allocating NBT or snapshots.
+    fn hit_target(self, f: Facts, hit: ThrownHit?, state: u32) -> (bool, (i32, i32, i32, i32)?, i32?, (f64, f64, f64)?) {
+        if let h = hit {
+            return (true, none, some(h.target), h.target_at)
+        }
+        if self.way.missed {
+            return (false, none, none, none)
+        }
+        if self.way.border {
+            return (true, some((self.way.bx, self.way.by, self.way.bz, self.way.face)), none, none)
+        }
+        if f.is_air(state) {
+            return (false, none, none, none)
+        }
+        return (true, some((self.way.bx, self.way.by, self.way.bz, self.way.face)), none, none)
+    }
+
     /// What it hit as `hitTargetOrDeflectSelf` has it, `hit` the entity its way met, with
     /// `state` the block its way met as it is now, `Splash`: the entity; else the world border,
     /// which it doesn't bounce off; else a block that isn't air; else nothing.
     pub fn hit(self, f: Facts, hit: ThrownHit?, state: u32) -> Splash? {
-        var block: (i32, i32, i32, i32)? = none
-        var entity: i32? = none
-        var target_at: (f64, f64, f64)? = none
-        if let h = hit {
-            entity = some(h.target)
-            target_at = h.target_at
-        } else if self.way.missed {
+        let (did_hit, block, entity, target_at) = self.hit_target(f, hit, state)
+        if not did_hit {
             return none
-        } else if self.way.border {
-            block = some((self.way.bx, self.way.by, self.way.bz, self.way.face))
-        } else if f.is_air(state) {
-            return none
-        } else {
-            block = some((self.way.bx, self.way.by, self.way.bz, self.way.face))
         }
         var name: Tag? = none
         if self.body.extras.contains("CustomName") {
@@ -1454,7 +1497,10 @@ impl ThrownItem {
     /// draws, which the server draws but doesn't show, then its draw for an endermite, its
     /// random's last, as it's gone at once.
     pub fn pearl_hit(mut self, f: Facts, hit: ThrownHit?, state: u32) -> PearlHit? {
-        let what = self.hit(f, hit, state) else return none
+        let (did_hit, _, entity, _) = self.hit_target(f, hit, state)
+        if not did_hit {
+            return none
+        }
         for _ in 0..32 {
             _ = self.body.random.next_double()
             _ = self.body.random.next_gaussian()
@@ -1466,17 +1512,24 @@ impl ThrownItem {
             name = some(self.body.extras["CustomName"].copy())
         }
         let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), none)
-        return some(PearlHit { id: self.body.id, owner: self.owner, at: (self.body.xo, self.body.yo, self.body.zo), entity: what.entity, cooled: self.body.portal_cooldown > 0, mite: mite, uuid: self.body.uuid, name: name, hit_at: (self.body.x, self.body.y, self.body.z), motion: (self.body.vx, self.body.vz), burning: self.body.burning(false), loot: some(snap) })
+        return some(PearlHit { id: self.body.id, owner: self.owner, at: (self.body.xo, self.body.yo, self.body.zo), entity: entity, cooled: self.body.portal_cooldown > 0, mite: mite, uuid: self.body.uuid, name: name, hit_at: (self.body.x, self.body.y, self.body.z), motion: (self.body.vx, self.body.vz), burning: self.body.burning(false), loot: some(snap) })
     }
 
     /// What a snowball hit, as `hit` finds it (CAL-201), as a pearl's, `PearlHit`, without its
     /// draws, which a snowball hasn't: what it hit, `onHitEntity`'s, its level's to hurt, then its
     /// event 3, its particles, and it's gone, `Snowball.onHit`.
     pub fn snowball_hit(self, f: Facts, hit: ThrownHit?, state: u32) -> PearlHit? {
-        let what = self.hit(f, hit, state) else return none
+        let (did_hit, _, entity, _) = self.hit_target(f, hit, state)
+        if not did_hit {
+            return none
+        }
+        var name: Tag? = none
+        if self.body.extras.contains("CustomName") {
+            name = some(self.body.extras["CustomName"].copy())
+        }
         let speed = f32.nearest((self.body.vx * self.body.vx + self.body.vy * self.body.vy + self.body.vz * self.body.vz).sqrt())
         let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), none)
-        return some(PearlHit { id: self.body.id, owner: self.owner, at: (self.body.xo, self.body.yo, self.body.zo), entity: what.entity, cooled: false, mite: 1.0f32, uuid: self.body.uuid, name: what.name, hit_at: (self.body.x, self.body.y, self.body.z), motion: (self.body.vx, self.body.vz), burning: self.body.burning(false), speed: speed, silent: self.data.flag(SILENT), item: some(self.item.copy()), ice_ball: self.ice_ball, loot: some(snap) })
+        return some(PearlHit { id: self.body.id, owner: self.owner, at: (self.body.xo, self.body.yo, self.body.zo), entity: entity, cooled: false, mite: 1.0f32, uuid: self.body.uuid, name: name, hit_at: (self.body.x, self.body.y, self.body.z), motion: (self.body.vx, self.body.vz), burning: self.body.burning(false), speed: speed, silent: self.data.flag(SILENT), item: some(self.item.copy()), ice_ball: self.ice_ball, loot: some(snap) })
     }
 
     // `Projectile.hurtServer`'s look: its motion to be sent, `markHurt`, unless it's invulnerable.
@@ -1505,7 +1558,7 @@ impl ThrownItem {
         }
         let freezes = t.can_freeze(self.type_name())
         let can_portal = not self.bobber and (not (self.rocket or self.spit) or (not self.body.removed and self.body.vehicle == none))
-        projectile_blocks_act_delayed(mut self.body, mut self.data, mut self.acted, mut self.acted_after, true, self.pearl, none, self.owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, blocks, moves, mut sounds)
+        projectile_blocks_act_delayed(mut self.body, mut self.data, mut self.acted, mut self.acted_after, true, self.pearl, none, self.owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, t, blocks, moves, mut sounds)
     }
 
     // What a block did that its level's to do, after `heard` of its tick's sounds.
@@ -1593,8 +1646,8 @@ pub fn margin_of(body: Body) -> f32 {
 /// `getEntityHitResult` of the projectile `body` among `targets`, in the order its level found
 /// them, `way` the block its way meets: of those whose box, grown by its margin, its way goes into
 /// from where it is up to that block, or to the end of its motion, the nearest, by where its way
-/// goes in, the first where they tie.
-pub fn nearest_of(body: Body, way: BlockHit, targets: List<Target>) -> ThrownHit? {
+/// goes in, the first where they tie; but none of those it's `passed` (CAL-2763).
+pub fn nearest_of(body: Body, way: BlockHit, targets: List<Target>, passed: List<i32>?) -> ThrownHit? {
     let from = (body.x, body.y, body.z)
     let to = (way.x, way.y, way.z)
     let margin = f64(margin_of(body))
@@ -1602,6 +1655,11 @@ pub fn nearest_of(body: Body, way: BlockHit, targets: List<Target>) -> ThrownHit
     var best: ThrownHit? = none
     var nearest = 1.7976931348623157e308
     for t in targets {
+        if let ids = passed {
+            if ids.contains(t.id) {
+                continue
+            }
+        }
         let b = t.bounds
         let at = box_clip(b.min_x - margin, b.min_y - margin, b.min_z - margin, b.max_x + margin, b.max_y + margin, b.max_z + margin, from, to) else continue
         let (hx, hy, hz) = at
@@ -1612,6 +1670,13 @@ pub fn nearest_of(body: Body, way: BlockHit, targets: List<Target>) -> ThrownHit
         }
     }
     return best
+}
+
+/// The entities `more` put among those a projectile's `passed` (CAL-2763).
+pub fn pass_by(passed: mut List<i32>?, more: List<i32>) {
+    var ids = passed.take() ?? List<i32>()
+    ids.extend(more)
+    passed = some(ids)
 }
 
 /// `markHurt` of `body`, its motion to be sent, unless it's gone or invulnerable.
@@ -1639,210 +1704,214 @@ fn tell_met(met: own List<(BlockPos, i32)>, acted: mut List<Acted>, acted_after:
 /// made known as `bullet`, has them though it goes through blocks, `ShulkerBullet.isAffectedByBlocks`,
 /// and what would hurt it destroys it, `bullet_hurt` (CAL-707). Powder snow freezes it only where it
 /// `freezes`, its type not in `#freeze_immune_entity_types` (CAL-1354).
-pub fn projectile_blocks_act<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, freezes: bool, f: Facts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
+pub fn projectile_blocks_act<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, freezes: bool, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
     let can_portal = not body.removed and body.vehicle == none
-    projectile_blocks_act_delayed(mut body, mut data, mut acted, mut acted_after, marks, pearl, bullet, owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, blocks, moves, mut sounds)
+    projectile_blocks_act_delayed(mut body, mut data, mut acted, mut acted_after, marks, pearl, bullet, owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, t, blocks, moves, mut sounds)
 }
 
 /// `projectile_blocks_act` of what waits `portal_delay` after a portal takes it, an eye of ender's
 /// 300, as any entity's, `getDimensionChangingDelay` (CAL-1115). `can_portal` is
 /// `Entity.canUsePortal(false)`, false for `FishingHook` (CAL-1452).
-pub fn projectile_blocks_act_delayed<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, portal_delay: i32, can_portal: bool, freezes: bool, f: Facts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
+pub fn projectile_blocks_act_delayed<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, portal_delay: i32, can_portal: bool, freezes: bool, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
     if body.removed or (body.no_physics and bullet == none) {
         return
     }
     let silent = data.flag(SILENT)
     let froze = data.number(TICKS_FROZEN) > 0
     let was = (body.burning(false), froze, body.fire)
-    var c = Collector()
     // A wind charge's box 0.15 below it, `AbstractWindCharge.makeBoundingBox`, which
     // `checkInsideBlocks` makes at each move's end, so its moves are walked that much lower
     // (CAL-885).
-    var walked = moves.copy()
-    if body.sunk != 0.0 {
-        var lowered = List<Movement>()
-        for mv in walked {
+    let debug = blocks.intersections_asked()
+    let (inside, said) = if body.sunk == 0.0 {
+        inside_check_cached(f, t.inside, blocks, moves, body.width, body.height, none, body.fall, debug, mut body.plain_env)
+    } else {
+        var lowered: List<Movement> = []
+        lowered.reserve(moves.len())
+        for mv in moves {
             let (fx, fy, fz) = mv.from
             let (tx, ty, tz) = mv.to
             lowered.push(Movement { from: (fx, fy - body.sunk, fz), to: (tx, ty - body.sunk, tz), asked: mv.asked })
         }
-        walked = lowered
+        inside_check_cached(f, t.inside, blocks, lowered, body.width, body.height, none, body.fall, debug, mut body.plain_env)
     }
-    // What it meets told as it meets it, `Told` (CAL-613).
-    let (inside, said) = inside_told(f, blocks, walked, body.width, body.height, body.fall, blocks.intersections_asked())
-    var told = said
-    for i in inside {
-        tell_met(told.done(), mut acted, mut acted_after, sounds.len())
-        if body.removed {
-            break
+    if not inside.is_empty() or not said.met.is_empty() {
+        var c = Collector()
+        var told = said
+        for i in inside {
+            tell_met(told.done(), mut acted, mut acted_after, sounds.len())
+            if body.removed {
+                break
+            }
+            tell_met(told.before(i), mut acted, mut acted_after, sounds.len())
+            if i.block {
+                c.advance(i.step)
+                match touch_block_with(f, t.inside, i, mut c, false, false, body.on_ground, body.y) {
+                    Touched.Cactus => {
+                        if let by = bullet {
+                            bullet_hurt(mut body, silent, by, mut acted, mut acted_after, mut sounds)
+                        } else if marks {
+                            mark_hurt(mut body)
+                        }
+                    },
+                    Touched.Missing(what) => {
+                        acted.push(Acted.Missing(what))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Plate(at) => {
+                        acted.push(Acted.Plate((at, body.event_source(owner))))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Button(at) => {
+                        acted.push(Acted.Pressed(at))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Tripwire(at) => {
+                        acted.push(Acted.Tripwire(at))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Dripleaf(at) => {
+                        acted.push(Acted.Dripleaf(at))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Rail(at) => {
+                        acted.push(Acted.Rail(at))
+                        acted_after.push(sounds.len())
+                    },
+                    Touched.Portal((px, py, pz)) => {
+                        if can_portal {
+                            body.inside_portal(px, py, pz, portal_delay, false)
+                        }
+                    },
+                    Touched.EndPortal((px, py, pz)) => {
+                        if can_portal {
+                            body.inside_portal(px, py, pz, portal_delay, true)
+                        }
+                    },
+                    Touched.Gateway(g) => {
+                        // Gone into where it may go through it, `canUsePortal`, and the gateway's
+                        // open, its cooldown then begun by its level (D594).
+                        let (at, cursor) = g
+                        let (gx, gy, gz) = at
+                        if can_portal and blocks.gateway_open(gx, gy, gz) {
+                            body.inside_gateway(gx, gy, gz, portal_delay)
+                            acted.push(Acted.Gateway((at, cursor)))
+                            acted_after.push(sounds.len())
+                        }
+                        // A pearl's owner's `enter_block`, open or not, `onInsideBlock` after
+                        // `entityInside` (CAL-953).
+                        if pearl {
+                            if let o = owner {
+                                acted.push(Acted.OwnerInside((at, o)))
+                                acted_after.push(sounds.len())
+                            }
+                        }
+                    },
+                    Touched.Web => body.web(),
+                    Touched.Honey((hx, hy, hz)) => _ = body.honey_slide(hx, hy, hz),
+                    Touched.Bubble((drag, (bx, by, bz))) => {
+                        // A thrown ender pearl's as any entity's, `ThrownEnderpearl`; the rest's as a
+                        // projectile's, `Projectile`'s (D700).
+                        let above = bubble_open_above(f, blocks, bx, by, bz)
+                        if pearl {
+                            body.bubble_column(drag, above)
+                        } else {
+                            body.projectile_bubble_column(drag, above)
+                        }
+                        if above {
+                            acted.push(Acted.Bubbles((bx, by, bz)))
+                            acted_after.push(sounds.len())
+                        }
+                    },
+                    Touched.PowderSnow((_, sy, _)) => {
+                        if body.powder_snow() {
+                            acted.push(Acted.Snow((body.x, f64(sy + 1), body.z)))
+                            acted_after.push(sounds.len())
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if i.fluid {
+                c.advance(i.step)
+                fluid_effects(f, i, mut c)
+            }
         }
-        tell_met(told.before(i), mut acted, mut acted_after, sounds.len())
-        if i.block {
-            c.advance(i.step)
-            match touch_block(f, i, mut c, false, false, body.on_ground, body.y) {
-                Touched.Cactus => {
+        tell_met(told.done(), mut acted, mut acted_after, sounds.len())
+        if not body.removed {
+            tell_met(told.rest(), mut acted, mut acted_after, sounds.len())
+        }
+        body.ask_inside(f, mut c)
+        for e in c.finish() {
+            if body.removed {
+                break
+            }
+            match e {
+                BlockEffect.Apply(kind) => {
+                    if kind == FIRE_IGNITE {
+                        if body.fire_ignite(false, 0) {
+                            _ = body.set_frozen(0)
+                            data.set(TICKS_FROZEN, Value.Number(0))
+                        }
+                    } else if kind == LAVA_IGNITE {
+                        body.ignite_for(300)
+                        _ = body.set_frozen(0)
+                        data.set(TICKS_FROZEN, Value.Number(0))
+                    } else if kind == EXTINGUISH {
+                        body.put_out()
+                    } else if kind == FREEZE {
+                        // `InsideBlockEffectType.FREEZE` (D698): a tick more frozen, up to 140, where
+                        // it `freezes`, its type not freeze immune, and it isn't on fire, `canFreeze`
+                        // (CAL-1354). Below 0, as a save can have it, is counted up too, and not saved.
+                        body.in_powder_snow = true
+                        if freezes and not body.burning(false) {
+                            let frozen = (data.number(TICKS_FROZEN) + 1).min(140)
+                            _ = body.set_frozen(frozen)
+                            data.set(TICKS_FROZEN, Value.Number(frozen))
+                        }
+                    } else {
+                        _ = body.set_frozen(0)
+                        data.set(TICKS_FROZEN, Value.Number(0))
+                    }
+                },
+                BlockEffect.InFire(_) => {
                     if let by = bullet {
                         bullet_hurt(mut body, silent, by, mut acted, mut acted_after, mut sounds)
                     } else if marks {
                         mark_hurt(mut body)
                     }
                 },
-                Touched.Missing(what) => {
-                    acted.push(Acted.Missing(what))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Plate(at) => {
-                    acted.push(Acted.Plate((at, body.event_source(owner))))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Button(at) => {
-                    acted.push(Acted.Pressed(at))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Tripwire(at) => {
-                    acted.push(Acted.Tripwire(at))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Dripleaf(at) => {
-                    acted.push(Acted.Dripleaf(at))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Rail(at) => {
-                    acted.push(Acted.Rail(at))
-                    acted_after.push(sounds.len())
-                },
-                Touched.Portal((px, py, pz)) => {
-                    if can_portal {
-                        body.inside_portal(px, py, pz, portal_delay, false)
-                    }
-                },
-                Touched.EndPortal((px, py, pz)) => {
-                    if can_portal {
-                        body.inside_portal(px, py, pz, portal_delay, true)
-                    }
-                },
-                Touched.Gateway(g) => {
-                    // Gone into where it may go through it, `canUsePortal`, and the gateway's
-                    // open, its cooldown then begun by its level (D594).
-                    let (at, cursor) = g
-                    let (gx, gy, gz) = at
-                    if can_portal and blocks.gateway_open(gx, gy, gz) {
-                        body.inside_gateway(gx, gy, gz, portal_delay)
-                        acted.push(Acted.Gateway((at, cursor)))
-                        acted_after.push(sounds.len())
-                    }
-                    // A pearl's owner's `enter_block`, open or not, `onInsideBlock` after
-                    // `entityInside` (CAL-953).
-                    if pearl {
-                        if let o = owner {
-                            acted.push(Acted.OwnerInside((at, o)))
-                            acted_after.push(sounds.len())
+                BlockEffect.LavaHurt => {
+                    if let by = bullet {
+                        // `lavaHurt`: hurt, so heard burning, unless it's silent, its pitch from its
+                        // own random.
+                        bullet_hurt(mut body, silent, by, mut acted, mut acted_after, mut sounds)
+                        if not silent {
+                            let pitch = 2.0f32 + body.random.next_float() * 0.4f32
+                            sounds.push(EntitySound { sound: String("entity.generic.burn"), x: body.x, y: body.y, z: body.z, volume: 0.4f32, pitch: pitch, source: body.sound_source })
                         }
+                    } else if marks {
+                        mark_hurt(mut body)
                     }
                 },
-                Touched.Web => body.web(),
-                Touched.Honey((hx, hy, hz)) => _ = body.honey_slide(hx, hy, hz),
-                Touched.Bubble((drag, (bx, by, bz))) => {
-                    // A thrown ender pearl's as any entity's, `ThrownEnderpearl`; the rest's as a
-                    // projectile's, `Projectile`'s (D700).
-                    let above = bubble_open_above(f, blocks, bx, by, bz)
-                    if pearl {
-                        body.bubble_column(drag, above)
-                    } else {
-                        body.projectile_bubble_column(drag, above)
-                    }
-                    if above {
-                        acted.push(Acted.Bubbles((bx, by, bz)))
+                BlockEffect.Doused(at) => {
+                    if body.burning(false) {
+                        acted.push(Acted.Doused(at))
                         acted_after.push(sounds.len())
                     }
                 },
-                Touched.PowderSnow((_, sy, _)) => {
-                    if body.powder_snow() {
-                        acted.push(Acted.Snow((body.x, f64(sy + 1), body.z)))
+                BlockEffect.Melted(at) => {
+                    if body.burning(false) {
+                        acted.push(Acted.Melted(at))
                         acted_after.push(sounds.len())
                     }
                 },
-                _ => {},
             }
         }
-        if i.fluid {
-            c.advance(i.step)
-            fluid_effects(f, i, mut c)
-        }
     }
-    tell_met(told.done(), mut acted, mut acted_after, sounds.len())
-    if not body.removed {
-        tell_met(told.rest(), mut acted, mut acted_after, sounds.len())
-    }
-    for e in c.finish() {
-        if body.removed {
-            break
-        }
-        match e {
-            BlockEffect.Apply(kind) => {
-                if kind == FIRE_IGNITE {
-                    if body.fire_ignite(false, 0) {
-                        data.set(TICKS_FROZEN, Value.Number(0))
-                    }
-                } else if kind == LAVA_IGNITE {
-                    body.ignite_for(300)
-                    data.set(TICKS_FROZEN, Value.Number(0))
-                } else if kind == EXTINGUISH {
-                    body.put_out()
-                } else if kind == FREEZE {
-                    // `InsideBlockEffectType.FREEZE` (D698): a tick more frozen, up to 140, where
-                    // it `freezes`, its type not freeze immune, `canFreeze` (CAL-1354).
-                    body.in_powder_snow = true
-                    if freezes {
-                        let frozen = (data.number(TICKS_FROZEN) + 1).min(140)
-                        data.set(TICKS_FROZEN, Value.Number(frozen))
-                    }
-                } else {
-                    data.set(TICKS_FROZEN, Value.Number(0))
-                }
-            },
-            BlockEffect.InFire(_) => {
-                if let by = bullet {
-                    bullet_hurt(mut body, silent, by, mut acted, mut acted_after, mut sounds)
-                } else if marks {
-                    mark_hurt(mut body)
-                }
-            },
-            BlockEffect.LavaHurt => {
-                if let by = bullet {
-                    // `lavaHurt`: hurt, so heard burning, unless it's silent, its pitch from its
-                    // own random.
-                    bullet_hurt(mut body, silent, by, mut acted, mut acted_after, mut sounds)
-                    if not silent {
-                        let pitch = 2.0f32 + body.random.next_float() * 0.4f32
-                        sounds.push(EntitySound { sound: String("entity.generic.burn"), x: body.x, y: body.y, z: body.z, volume: 0.4f32, pitch: pitch, source: body.sound_source })
-                    }
-                } else if marks {
-                    mark_hurt(mut body)
-                }
-            },
-            BlockEffect.Doused(at) => {
-                if body.burning(false) {
-                    acted.push(Acted.Doused(at))
-                    acted_after.push(sounds.len())
-                }
-            },
-            BlockEffect.Melted(at) => {
-                if body.burning(false) {
-                    acted.push(Acted.Melted(at))
-                    acted_after.push(sounds.len())
-                }
-            },
-        }
-    }
-    // `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, 26.4): accumulate fallDistance
-    // along `moves` before rain/extinguish checks.
-    if body.owned {
-        var move_dy = 0.0
-        for mv in moves {
-            move_dy = move_dy + (mv.to.1 - mv.from.1)
-        }
-        _ = body.fall_check(move_dy)
+    for (a, heard) in body.land(f, t, blocks, risen(moves), owner, mut sounds) {
+        acted.push(a.copy())
+        acted_after.push(heard)
     }
     let rained = body.in_rain(blocks)
     let freezing = data.number(TICKS_FROZEN) > 0
@@ -1859,15 +1928,8 @@ fn bullet_hurt(body: mut Body, silent: bool, by: EventSource, acted: mut List<Ac
     acted.push(Acted.Crits((body.x, body.y, body.z)))
     acted_after.push(sounds.len())
     body.removed = true
-    acted.push(Acted.GameEventBy((String("minecraft:entity_damage"), (body.x, body.y, body.z), none, by)))
+    acted.push(Acted.GameEventBy((String("minecraft:entity_damage"), (body.x, body.y, body.z), none, by, false)))
     acted_after.push(sounds.len())
-}
-
-// `Entity.calculateViewVector` of the pitch `x_rot` and the yaw `y_rot`, through the sine table,
-// each product a float, as `world.living`'s `view_vector` (CAL-214).
-// Whether the liquid `l` is water, `FluidTags.WATER`.
-fn is_water(l: Liquid) -> bool {
-    return l.fluid == WATER_FLUID
 }
 
 // Whether the block at x, y, z, `BlockPos.containing`, is water, `Blocks.WATER`, of any level.
@@ -1885,11 +1947,16 @@ fn open_water_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32
         var layer = -1
         for dx in -2..3 {
             for dz in -2..3 {
-                let kind = water_kind(f, blocks, x + dx, y + dy, z + dz)
-                if layer == -1 {
-                    layer = kind
-                } else if layer != kind {
-                    layer = INVALID_WATER
+                if layer == INVALID_WATER {
+                    // Keep chunk-cache reads identical to vanilla's non-short-circuiting Stream.reduce.
+                    _ = blocks.collision_state(x + dx, y + dy, z + dz)
+                } else {
+                    let kind = water_kind(f, blocks, x + dx, y + dy, z + dz)
+                    if layer == -1 {
+                        layer = kind
+                    } else if layer != kind {
+                        layer = INVALID_WATER
+                    }
                 }
             }
         }
@@ -1913,11 +1980,14 @@ fn open_water_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32
 // collision shape is inside it; anything else won't do.
 fn water_kind<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> i32 {
     let state = blocks.collision_state(x, y, z) ?? 0
-    if f.is_air(state) or f.block(state) == f.ids.lily_pad {
+    if state == 0u32 or f.is_air(state) or f.block(state) == f.ids.lily_pad {
         return ABOVE_WATER
     }
+    if f.fluid(state) == EMPTY_FLUID {
+        return INVALID_WATER
+    }
     let l = liquid_of(f, state)
-    if is_water(l) and is_source(l) and f.collision_empty(state) {
+    if f.fluid_in_water_tag(l.fluid) and is_source(l) and f.collision_empty(state) {
         return INSIDE_WATER
     }
     return INVALID_WATER

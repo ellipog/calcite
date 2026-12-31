@@ -57,20 +57,14 @@ export function bitsToPNG(bits: ArrayLike<number>, cols: number, rows: number, k
 	]);
 }
 
-/**
- * An RGBA picture drawn only in ink on paper, as ImageResponse makes it, as a palette PNG of 16
- * steps from paper to ink: the same to look at, and about a fifth of the size.
- */
-export function inkPNG(png: Buffer, ink: string, paper: string): Buffer {
+/** The rows of an RGBA picture, 4 bytes a pixel, as ImageResponse makes it. */
+export function rowsOf(png: Buffer): Buffer[] {
 	const W = png.readUInt32BE(16), H = png.readUInt32BE(20);
-	if (png[24] !== 8 || png[25] !== 6 || png[28] !== 0) throw new Error('inkPNG reads 8-bit RGBA PNGs without interlacing');
+	if (png[24] !== 8 || png[25] !== 6 || png[28] !== 0) throw new Error('rowsOf reads 8-bit RGBA PNGs without interlacing');
 	const parts: Buffer[] = [];
 	for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at))
 		if (png.toString('ascii', at + 4, at + 8) === 'IDAT') parts.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
-	const raw = inflateSync(Buffer.concat(parts)), n = W * 4, a = rgb(paper), b = rgb(ink);
-	// the channel that tells ink from paper best says how far a pixel is between them
-	const c = [0, 1, 2].reduce((m, i) => (Math.abs(b[i] - a[i]) > Math.abs(b[m] - a[m]) ? i : m), 0);
-	const wide = Math.ceil(W / 2), out = Buffer.alloc((wide + 1) * H);
+	const raw = inflateSync(Buffer.concat(parts)), n = W * 4, rows: Buffer[] = [];
 	let last = Buffer.alloc(n);
 	for (let y = 0; y < H; y++) {
 		const from = y * (n + 1), filter = raw[from], row = Buffer.from(raw.subarray(from + 1, from + 1 + n));
@@ -79,11 +73,26 @@ export function inkPNG(png: Buffer, ink: string, paper: string): Buffer {
 			const dl = Math.abs(p - left), du = Math.abs(p - up), dc = Math.abs(p - corner);
 			row[i] += filter === 1 ? left : filter === 2 ? up : filter === 3 ? (left + up) >> 1 : filter === 4 ? (dl <= du && dl <= dc ? left : du <= dc ? up : corner) : 0;
 		}
+		rows.push(row);
+		last = row;
+	}
+	return rows;
+}
+
+/**
+ * An RGBA picture drawn only in ink on paper, as ImageResponse makes it, as a palette PNG of 16
+ * steps from paper to ink: the same to look at, and about a fifth of the size.
+ */
+export function inkPNG(png: Buffer, ink: string, paper: string): Buffer {
+	const W = png.readUInt32BE(16), H = png.readUInt32BE(20), a = rgb(paper), b = rgb(ink);
+	// the channel that tells ink from paper best says how far a pixel is between them
+	const c = [0, 1, 2].reduce((m, i) => (Math.abs(b[i] - a[i]) > Math.abs(b[m] - a[m]) ? i : m), 0);
+	const wide = Math.ceil(W / 2), out = Buffer.alloc((wide + 1) * H);
+	for (const [y, row] of rowsOf(png).entries()) {
 		for (let x = 0; x < W; x++) {
 			const step = Math.max(0, Math.min(15, Math.round((15 * (row[x * 4 + c] - a[c])) / (b[c] - a[c]))));
 			out[y * (wide + 1) + 1 + (x >> 1)] |= x & 1 ? step : step << 4;
 		}
-		last = row;
 	}
 	const head = Buffer.from(png.subarray(16, 29));
 	head[8] = 4; // bit depth

@@ -1,0 +1,204 @@
+/// Checks what's kept of an old chunk's upgrade while the server holds it decorated and no further, at the
+/// edge of what's loaded (CAL-3251), on the overworld's own generator, read from the server jar at
+/// oracle/jars/, so it's run from the repository's root.
+///
+/// - What a level saves of it, held or handed back after its holder went, says it's made again below zero,
+///   as vanilla's `ProtoChunk` keeps its `RetroGen` till it's at its target, so a server started again
+///   finishes it with none of a new chunk's mobs. One at its target already no longer says so.
+/// - As the generator starts again with it held, or reads it back past its target or not decorated yet,
+///   the biomes it has for the chunks about it stay the ones it kept.
+module test.cal_3251
+
+import json.tree.{parse}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, decorated_saved, pending_read, saved_of}
+import server.level.{Level}
+import server.log.{Entry}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkData}
+import storage.region.{Compression, Stored, encode}
+import storage.regions.{ChunkRead, RegionStorage}
+import test.support.old_chunk.{Till, answer, old_chunk, work, written_and_read}
+import test.support.refs_saved.{OverworldEnv, load_overworld}
+import world.light.{LightStates}
+import world.pos.{ChunkPos}
+import worldgen.blending.{old_chunk_of}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{Parked, Worker, parked_data}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+
+const ORIGIN: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+fn check(got: bool, what: String) {
+    if not got { panic(what) }
+}
+
+// The origin's chunk as the generator hands it to the server, `decorated` and no further, or puts it away
+// before that, with what's put away of the chunks about it.
+fn handed(s: mut Scheduler, w: Worker, env: OverworldEnv, decorated: bool) -> (Parked, Map<i64, ChunkData>) {
+    var disk = Map<i64, ChunkData>()
+    var found: Parked? = none
+    _ = s.parked_starts()
+    for p in s.parked() {
+        if p.x == 0 and p.z == 0 {
+            check(p.decorated == decorated, "the old chunk is decorated: {p.decorated}")
+            found = some(p.copy())
+        } else {
+            disk.insert(chunk_key(p.x, p.z), written_and_read(env.format, parked_data(env.format, w.table(), p)))
+        }
+    }
+    return (found ?? panic("the generator doesn't have the old chunk"), disk)
+}
+
+// What a level told of the holder's going before the chunk came back saves of `saved`, off the disk.
+fn let_go(root: String, env: OverworldEnv, context: ChunkContext, saved: SavedChunk) -> Stored {
+    let dir = join(root, "let_go")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir.copy(), context.copy(), none, net.waker()!, 1, false)
+    jobs.close_permanently_on_stop()
+    _ = jobs.gate()
+    var level = Level.new(4, 4)
+    // A flat generator, so nothing of the chunk is made here.
+    var setup = env.setup.copy()
+    setup.data = some(Shared(env.zip.copy()))
+    setup.source = some(parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!)
+    setup.flat = some(FlatGen { layers: [1] })
+    setup.structures = false
+    level.open(some(jobs), context.copy(), some(setup))
+    level.add_player(ORIGIN, 1)
+    level.pump()
+    level.remove_player(ORIGIN, 1)
+    level.pump()
+    for _ in 0..400 { level.tick() }
+    check(level.read_chunk(ORIGIN, [], Loaded.Saved(saved.copy()), []), "the chunk wasn't being read")
+    level.close_chunks(false)
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var closed = false
+    while not closed {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "timed out as the level's chunks closed")
+        var pending = level.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => level.drained(),
+                Done.Closed(_, durable) => {
+                    check(durable, "the last flush failed")
+                    closed = true
+                },
+                Done.NotSaved(_) => panic("a chunk wasn't saved"),
+                _ => {},
+            }
+        }
+        if not closed { net.poll(50, mut events) }
+    }
+    var regions = RegionStorage.new(dir, false)
+    var lines = List<Entry>()
+    let ChunkRead.Stored(stored) = regions.read_chunk(ORIGIN, mut lines) else panic("the chunk let go wasn't saved")
+    return stored
+}
+
+// What a level saves of `saved` as it holds it.
+fn held(context: ChunkContext, saved: SavedChunk) -> Stored {
+    var level = Level.new(4, 4)
+    level.open(none, context.copy(), none)
+    level.hold_decorated_for_test(ORIGIN, saved.copy())
+    let bytes = level.plugin_chunk_nbt(ORIGIN, unloading: true) else panic("the level has no save of the chunk it holds")
+    return pending_read(encode(bytes, Compression.Stored))
+}
+
+// `stored` as a server reads it to go on from.
+fn read(context: ChunkContext, stored: Stored) -> ChunkData {
+    let (saved, _, _, _) = saved_of(context, ORIGIN, stored)
+    let Saved.Decorated(data) = saved else panic("the old chunk isn't read back as decorated and no further")
+    return data
+}
+
+// Works till the chunks at the origin and four east of it are made, and checks the biomes the origin's
+// chunk has for those about it stay `want`.
+fn check_biomes(s: mut Scheduler, w: mut Worker, env: OverworldEnv, old: ChunkData, disk: Map<i64, ChunkData>, want: List<i32>, how: String) {
+    s.want(0, 0)
+    s.want(4, 0)
+    while not (s.is_finished(0, 0) and s.is_finished(4, 0)) {
+        if let (x, z) = s.next_peek() {
+            answer(mut s, w, env, old, disk, x, z)
+            continue
+        }
+        let job = s.next() else panic("nothing to do, with the chunks not finished")
+        s.take(w.run(job))
+        if let p = s.snapshot_of(0, 0) { check(p.biomes == want, "the old chunk {how} has other biomes for the chunks about it") }
+    }
+}
+
+pub fn main() {
+    let env = load_overworld()
+    let context = ChunkContext { format: env.format.copy(), table: env.setup.table.copy(), min_section: -4, sections: 24, sky_light: true }
+    let light = LightStates.with_table(some(env.setup.table.copy()))
+    var w = Worker.new(env.zip.copy(), env.setup.copy())!
+    // Biomes the generator puts nowhere near the origin, in turn, so what's read of them has to be exact.
+    let biomes = ["minecraft:mushroom_fields", "minecraft:badlands"].to_list().map(|n| u32.wrap(env.setup.biomes.id_named(String(n)) ?? panic("no {n}")))
+    let nothing = Map<i64, ChunkData>()
+    let root = join(temp_dir()!, "calcite-test-cal-3251")
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+
+    let old = old_chunk(env, w, biomes, "minecraft:spawn")
+    var s = scheduler_for(env.zip.copy(), env.setup.copy())!
+    s.want(0, 0)
+    _ = work(mut s, mut w, env, old, nothing, Till.Decorated)
+    let (kept, disk) = handed(mut s, w, env, true)
+    let saved = decorated_saved(context, light, kept.copy())
+    for (how, stored) in [("held", held(context, saved)), ("let go", let_go(root.copy(), env, context, saved))] {
+        let data = read(context, stored)
+        let r = data.retrogen.copy() ?? panic("what's saved of the old chunk {how} doesn't say it's made again below zero")
+        check(r.has_below_zero_retrogen and r.past_features and r.past_spawn and r.statuses_to_rerun.len() == 3, "the retrogen of the old chunk {how} isn't as it was")
+        var found = disk.copy()
+        found.insert(chunk_key(0, 0), data)
+        var next = scheduler_for(env.zip.copy(), env.setup.copy())!
+        next.want(0, 0)
+        _ = work(mut next, mut w, env, old, found, Till.Finished)
+        var finished = false
+        while let (x, z, _, rest) = next.take_finished() {
+            if x == 0 and z == 0 {
+                finished = true
+                check(rest.upgrading, "the old chunk {how} gets a new chunk's mobs once it's finished")
+            }
+        }
+        check(finished, "the old chunk {how} wasn't handed over")
+    }
+    remove_dir_all(root)!
+
+    let first = kept.biomes.copy()
+    var again = s.renewed()
+    again.restore_held(kept)
+    check_biomes(mut again, mut w, env, old, disk, first, "held as the generator started again")
+
+    // One at its target as it's decorated is a chunk like any other from there on.
+    let early = old_chunk(env, w, biomes, "minecraft:features")
+    var e = scheduler_for(env.zip.copy(), env.setup.copy())!
+    e.want(0, 0)
+    _ = work(mut e, mut w, env, early, nothing, Till.Decorated)
+    let (past, about) = handed(mut e, w, env, true)
+    let data = read(context, held(context, decorated_saved(context, light, past.copy())))
+    check(data.retrogen == none, "an old chunk at its target still says it's made again below zero")
+    // Decorated, it's saved with its blocks' biomes alone, which its others are read from after.
+    let kept_after = (old_chunk_of(env.format, w.table(), data, -4, 24) ?? panic("the save past its target has no blending data")).biomes.copy()
+    var with_it = about.copy()
+    with_it.insert(chunk_key(0, 0), data)
+    var after = e.renewed()
+    check_biomes(mut after, mut w, env, early, with_it, kept_after, "past its target")
+
+    // Put away before it's decorated, its save has its blocks' biomes alone, which aren't quite the ones
+    // the chunks about it are made beside.
+    var b = scheduler_for(env.zip.copy(), env.setup.copy())!
+    b.want(0, 0)
+    _ = work(mut b, mut w, env, old, nothing, Till.Terrain)
+    let (terrain, near) = handed(mut b, w, env, false)
+    var with_terrain = near.copy()
+    with_terrain.insert(chunk_key(0, 0), written_and_read(env.format, parked_data(env.format, w.table(), terrain)))
+    var later = b.renewed()
+    check_biomes(mut later, mut w, env, old, with_terrain, terrain.biomes, "put away before it's decorated")
+    println("ok")
+}

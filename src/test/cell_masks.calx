@@ -1,0 +1,157 @@
+module test.cell_masks
+
+import registry.builtin.{builtin_entries}
+import std.palette.{PalettedContainer}
+import world.biome_palette.{BiomeContainer}
+import world.block_flags.{FLUID}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
+
+fn block_id(name: str) -> usize {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return i
+        }
+    }
+    panic("no block {name}")
+}
+
+fn default_state(name: str) -> u32 {
+    let b = block_id(name)
+    return first_states()[b] + default_offsets()[b]
+}
+
+// Invalidating a mixed group must leave the offsets of the later words intact.
+fn mixed_words() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let grass = default_state("grass_block")
+    let glass = default_state("glass")
+    let lid = default_state("shulker_box")
+    var section = Section.new(table, 0)
+    _ = section.set_block(table, 0, 0, 0, stone)
+    _ = section.set_block(table, 1, 0, 4, stone)
+    _ = section.set_block(table, 15, 15, 15, stone)
+    var chunk = Chunk.of_with_empty(-64, [some(section), none], [0u32; 2], table)
+    chunk.share()
+    let before = chunk.without_packed()
+    assert(chunk.set_block(table, 0, -64, 0, grass) == some(stone))
+    assert(chunk.set_block(table, 2, -64, 0, glass) == some(AIR_STATE))
+    assert(chunk.known_conductor(0, -64, 0) == some(true))
+    assert(chunk.known_conductor(2, -64, 0) == some(false))
+    assert(chunk.set_block(table, 0, -64, 0, AIR_STATE) == some(grass))
+    assert(chunk.known_conductor(2, -64, 0) == none)
+    assert(chunk.known_conductor(1, -64, 4) == some(true))
+    assert(chunk.set_block(table, 0, -64, 5, lid) == some(AIR_STATE))
+    assert(chunk.known_conductor(1, -64, 4) == none)
+    assert(chunk.set_block(table, 3, -64, 8, glass) == some(AIR_STATE))
+    assert(chunk.known_conductor(3, -64, 8) == some(false))
+    assert(chunk.set_block(table, 3, -64, 8, stone) == some(glass))
+    assert(chunk.known_conductor(3, -64, 8) == none)
+    assert(chunk.set_block(table, 3, -48, 8, grass) == some(AIR_STATE))
+    chunk.share_own()
+    assert(chunk.known_conductor(3, -48, 8) == none)
+    assert(chunk.known_conductor(3, -48, 4) == some(false))
+    assert(chunk.known_conductor(15, -49, 15) == some(true))
+    assert(chunk.known_conductor(0, -49, 15) == some(false))
+    assert(before.known_conductor(0, -64, 0) == some(true))
+    assert(before.known_conductor(1, -64, 4) == some(true))
+    assert(before.known_conductor(3, -64, 8) == some(false))
+    assert(before.known_conductor(3, -48, 8) == some(false))
+}
+
+// Four rows at a time can be uniform, mixed, or contain an unknown state.
+// Compare every answer with the underlying blocks, including a wet slab.
+fn wet_groups() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let water = default_state("water")
+    let sponge = default_state("wet_sponge")
+    let lid = default_state("shulker_box")
+    let slab = block_id("stone_slab")
+    let starts = first_states()
+    var wet = starts[slab]
+    while wet < starts[slab + 1] and table.flags(wet) & FLUID == 0 { wet += 1u32 }
+    assert(wet < starts[slab + 1])
+    var row = Section.new(table, 0)
+    for i in 0..4096 {
+        let x = i & 15
+        let y = i >> 8
+        let z = (i >> 4) & 15
+        let state = if z < 4 { stone } else if z < 8 { water } else if z < 12 {
+            if x & 1 == 0 { stone } else { water }
+        } else if x == 0 and y & 1 == 0 { lid } else if x & 1 == 0 { sponge } else { wet }
+        _ = row.set_block(table, x, y, z, state)
+    }
+    var c = Chunk.of_with_empty(-64, [some(row.copy()), some(row), none], [0u32; 3], table)
+    c.share()
+    let before = c.without_packed()
+    for y in -64..-32 {
+        for start in [0, 4, 8, 12] {
+            var all_known = true
+            for i in 0..64 {
+                if table.always_conducts(c.block(i & 15, y, start + (i >> 4))) == none { all_known = false }
+            }
+            for i in 0..64 {
+                let x = i & 15
+                let z = start + (i >> 4)
+                let expected = if all_known { table.always_conducts(c.block(x, y, z)) } else { none }
+                assert(c.known_conductor(x - 16, y, z + 16) == expected)
+            }
+        }
+    }
+    assert(c.set_block(table, 0, -64, 8, water) == some(stone))
+    assert(c.known_conductor(0, -64, 8) == none and before.known_conductor(0, -64, 8) == some(true))
+    assert(c.known_conductor(0, -48, 8) == some(true) and c.known_conductor(1, -48, 8) == some(false))
+    assert(c.known_conductor(0, -32, 0) == some(false) and c.known_conductor(0, -16, 0) == none)
+}
+
+// Exercise both halves of the solid pairs and both ends of the summary.
+fn conducting_layers() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = default_state("stone")
+    let lid = default_state("shulker_box")
+    let rock = Section.from(table, PalettedContainer.new(stone, table.block_strategy()), BiomeContainer.new(0, table.biome_count()))
+    for bottom in [-2032, -64, 0, 32] {
+        var sections = List<Section?>()
+        for _ in 0..9 { sections.push(some(rock.copy())) }
+        sections.push(none)
+        var chunk = Chunk.of_with_empty(bottom, sections, [0u32; 10], table)
+        chunk.share()
+        let before = chunk.without_packed()
+        for y in [i32.MIN, bottom - 1, bottom + 160, i32.MAX] {
+            assert(chunk.known_conductor(0, y, 0) == none and chunk.block(0, y, 0) == AIR_STATE)
+        }
+        for k in 0..128 {
+            let i = if k & 2 == 0 { k } else { k ^ 1 }
+            let y = bottom + i
+            let x = i & 15
+            let z = (i >> 1) & 15
+            let state = if (i & 1) == 0 { lid } else { AIR_STATE }
+            assert(chunk.known_conductor(x, y, z) == some(true))
+            assert(chunk.set_block(table, x, y, z, state) == some(stone))
+            assert(chunk.known_conductor(x, y, z) == none)
+            assert(before.known_conductor(x, y, z) == some(true))
+            if k % 16 == 15 { chunk.share_own() }
+        }
+        for dy in 0..160 {
+            let y = bottom + dy
+            for z in 0..16 {
+                let x = (dy + z) & 15
+                if let answer = chunk.known_conductor(x, y, z) {
+                    assert(table.always_conducts(chunk.block(x, y, z)) == some(answer))
+                }
+            }
+        }
+        assert(chunk.known_conductor(0, bottom + 128, 0) == some(true))
+        assert(chunk.known_conductor(0, bottom + 144, 0) == some(false))
+    }
+}
+
+pub fn main() {
+    mixed_words()
+    wet_groups()
+    conducting_layers()
+    println("ok")
+}

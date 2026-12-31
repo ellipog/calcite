@@ -1,14 +1,16 @@
 // Writes src/styles/tiles.css, the dither tiles every component draws with, and the icons in
-// src/app: icon.svg, favicon.ico (16 and 32 px) and apple-icon.png (180 px, the master at 2 px a
+// src/app: icon.svg, favicon.ico (32 and 64 px) and apple-icon.png (180 px, the master at 2 px a
 // cell on paper). Run from site/: bun run tiles
 
 import { writeFileSync } from 'node:fs';
 import { houseTiles } from '../src/lib/dither/tiles';
 import { markBits, markSVG } from '../src/lib/dither/mark';
-import { INK, PAPER } from '../src/lib/dither/math';
+import { DARK_INK, DARK_PAPER, INK, PAPER } from '../src/lib/dither/math';
 import { bitsToPNG, ico } from '../src/lib/png';
 
 const tiles = houseTiles();
+const code = (hex: string) => hex.replace('#', '%23');
+const dark = (url: string) => url.replaceAll(code(INK), code(DARK_INK)).replaceAll(code(PAPER), code(DARK_PAPER));
 const lines = [
 	'/* Calcite dither tiles. Made by scripts/tiles.ts from src/lib/dither/tiles.ts; edit those, not this.',
 	'   Each is an SVG drawn 2 px a cell, so give it its natural size:',
@@ -21,11 +23,16 @@ const lines = [
 	"     --check2 a 50% bar (4px), --tail a tooltip's point (10px 6px), --chevron (10px 8px),",
 	'     --plus and --minus (10px); --solid is plain ink, for layering with the rest.',
 	'   The tint utilities: tint-{6..88} and tint-100, tint-paper-{6,12,25,50}, tint4-{6..75}, and',
-	'   tile-ring. Each also sets --tile, its tile, which march-8 and march-16 draw moving. */',
+	'   tile-ring. Each also sets --tile, its tile, which march-8 and march-16 draw moving.',
+	'   The dark theme has the same tiles in its own ink and paper. Inside .light they stay the light ones. */',
 	'',
-	':root {',
+	':root,',
+	'.light {',
 	'\t--solid: linear-gradient(var(--color-ink), var(--color-ink));',
 	...tiles.map(([n, u]) => `\t--${n}: ${u};`),
+	'}',
+	":root[data-theme='dark'] {",
+	...tiles.map(([n, u]) => `\t--${n}: ${dark(u)};`),
 	'}',
 	'',
 ];
@@ -38,9 +45,10 @@ for (const [n] of tiles) {
 }
 lines.push(tint('tile-ring', 'ring', 8), '@utility tint-100 {\n\tbackground-color: var(--color-ink);\n}', '');
 writeFileSync('src/styles/tiles.css', lines.join('\n'));
-writeFileSync('src/app/icon.svg', markSVG(16, { paper: PAPER, size: 32 }) + '\n');
-const m16 = markBits(16);
-writeFileSync('src/app/favicon.ico', ico([16, 32].map((size) => ({ size, png: bitsToPNG(m16, 16, 16, size / 16, INK, PAPER, true) }))));
+writeFileSync('src/app/icon.svg', markSVG(32, { paper: PAPER }) + '\n');
+// the same 32 cells as the header and the footer, so the site has one small mark
+const m32 = markBits(32);
+writeFileSync('src/app/favicon.ico', ico([32, 64].map((size) => ({ size, png: bitsToPNG(m32, 32, 32, size / 32, INK, PAPER, true) }))));
 // the master, 64 cells at 2 px, in the middle of 90 cells of paper
 const apple = new Uint8Array(90 * 90), m64 = markBits(64);
 for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) apple[(y + 13) * 90 + x + 13] = m64[y * 64 + x];

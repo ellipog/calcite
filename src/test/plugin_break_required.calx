@@ -1,0 +1,261 @@
+/// What a disabled plugin's `player_break_check` handlers leave behind (CAL-3444). Breaks go on
+/// without one that's `required: false`, and stop for one that isn't, also where a plugin has both,
+/// at two priorities or at the same one. Another plugin's veto holds all the while, and a call that
+/// fails still denies its break. On native and wasm guests.
+module test.plugin_break_required
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const NAME: str = "plugin_break_required"
+const IDS: [str; 6] = ["guard", "extra", "mixed", "shared", "manual", "lone"]
+
+// Vetoes the block at x 5 and fails for the one at x 4. It asks for what the host refuses, too.
+const GUARD: str = #"
+import calcite.{AbiError, EVENT_BLOCK_BREAK, EVENT_PLAYER_BREAK_CHECK, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part}
+import std.nbt.{Tag}
+
+@plugin(id: "guard", api: "1.47")
+pub struct Guard {
+    veto: Veto
+    asks: Asks
+}
+
+@on("player_break_check")
+pub fn veto(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[0] == 5 { try ctx.event_cancel(true) }
+    if pos[0] == 4 { fail AbiError { code: -1 } }
+}
+
+pub struct Asks {}
+
+impl Part for Asks {
+    fn part_subscribed(ctx: GlobalCtx, events: Map<u32, u32>) ! AbiError {
+        _ = events
+        var codes = List<i32>()
+        for (event, priority) in [(EVENT_BLOCK_BREAK, PRIORITY_NORMAL), (EVENT_PLAYER_BREAK_CHECK, PRIORITY_OBSERVE), (EVENT_PLAYER_BREAK_CHECK, PRIORITY_EARLY)] {
+            if let err(e) = ctx.event_set_required(event, priority, false) { codes.push(e.code) }
+        }
+        // Given up and taken back, it's required.
+        try ctx.event_set_required(EVENT_PLAYER_BREAK_CHECK, PRIORITY_NORMAL, false)
+        try ctx.event_set_required(EVENT_PLAYER_BREAK_CHECK, PRIORITY_NORMAL, true)
+        try ctx.log(LOG_LEVEL_INFO, "refused {codes}")
+    }
+}
+"#
+
+// Fails for the block at x X.
+const FAILS: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "NAME", api: "1.47")
+pub struct Main {
+    PARTS
+}
+
+fn judge(e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[0] == X { fail AbiError { code: -1 } }
+}
+
+@on("player_break_check", required: false)
+pub fn spared(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = ctx
+    try judge(e)
+}
+"#
+
+const NEEDED: str = #"
+
+@on("player_break_check"PRIORITY)
+pub fn needed(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = ctx
+    _ = e
+}
+"#
+
+const WATCHES: str = #"
+
+@on("player_break_check", priority: Priority.Observe)
+pub fn watches(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = ctx
+    _ = e
+}
+"#
+
+// A part written by hand subscribes at the same priority, and knows nothing of the mark.
+const MANUAL: str = #"
+
+pub struct Checks {}
+
+impl Part for Checks {
+    fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+        let had = events.get(EVENT_PLAYER_BREAK_CHECK) ?? 0
+        let bit = 1u32 << PRIORITY_NORMAL
+        if had & bit != 0 { return }
+        _ = try ctx.event_subscribe(EVENT_PLAYER_BREAK_CHECK, PRIORITY_NORMAL)
+        events.insert(EVENT_PLAYER_BREAK_CHECK, had | bit)
+    }
+}
+"#
+
+// A plugin with one priority gets the event itself as the target, with no priority in it.
+const TELLS: str = #"
+
+pub struct Tells {}
+
+impl Part for Tells {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = (token, data.len())
+        return if kind == CALL_KIND_EVENT and target != u64(EVENT_PLAYER_BREAK_CHECK) { some(-7) } else { none }
+    }
+}
+"#
+
+fn source(id: str) -> String {
+    let fails = String(FAILS).replace("NAME", id)
+    return match id {
+        "guard" => String(GUARD),
+        "extra" => "{fails.replace("X \{", "1 \{").replace("PARTS", "spared: Spared\n    watches: Watches")}{WATCHES}",
+        "mixed" => "{fails.replace("X \{", "2 \{").replace("PARTS", "spared: Spared\n    needed: Needed")}{String(NEEDED).replace("PRIORITY", ", priority: Priority.Late")}",
+        // The one that's needed comes last, and finds the priority taken.
+        "shared" => "{fails.replace("X \{", "3 \{").replace("import calcite.attrs.\{Priority, ", "import calcite.attrs.\{").replace("PARTS", "spared: Spared\n    needed: Needed")}{String(NEEDED).replace("PRIORITY", "")}",
+        "manual" => "{fails.replace("X \{", "6 \{").replace("AbiError, RegionCtx", "AbiError, EVENT_PLAYER_BREAK_CHECK, GlobalCtx, PRIORITY_NORMAL, RegionCtx").replace("calcite.attrs.\{Priority, ", "calcite.attrs.\{").replace("kit.\{Event\}", "kit.\{Event, Part\}").replace("PARTS", "checks: Checks\n    spared: Spared")}{MANUAL}",
+        "lone" => "{fails.replace("X \{", "-1 \{").replace("AbiError, RegionCtx", "AbiError, CALL_KIND_EVENT, EVENT_PLAYER_BREAK_CHECK, RegionCtx").replace("calcite.attrs.\{Priority, ", "calcite.attrs.\{").replace("kit.\{Event\}", "kit.\{Event, Part\}").replace("PARTS", "tells: Tells\n    spared: Spared")}{TELLS}",
+        _ => panic(id),
+    }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    let vanilla = load_vanilla_data()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: IDS[..].copy().map(|id| String(id)), fault_limit: 2 }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    var asked = false
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+        // unsupported, bad_argument and not_found.
+        if let Notice.Log(_, _, text) = n { if text == "refused [-4, -1, -9]" { asked = true } else { panic(text) } }
+    }
+    assert(asked and host.plugins.len() == IDS.len())
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Has Steve break a new block at x, and says whether it went and what the plugins did.
+fn breaks(rig: mut Rig, x: i32) -> (bool, List<String>) {
+    rig.console("setblock {x} -60 2 minecraft:dirt")
+    rig.tick_n(6)
+    let pos = BlockPos { x: x, y: -60, z: 2 }
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: pos, direction: 2u8, sequence: x + 8 }, State.Play))
+    rig.tick_n(2)
+    var said = List<String>()
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Faulted(f) = n { said.push("fault {f.plugin} {f.disabled}") }
+            if let Notice.MiningBlocked(id) = n { said.push("blocked {id}") }
+            if let Notice.Log(_, _, text) = n { said.push(text.copy()) }
+        }
+    }
+    return (answer(mut rig, "execute if block {x} -60 2 minecraft:air").contains("Test passed"), said)
+}
+
+fn exercise(dir: String, wasm: bool, stops: String) {
+    var rig = started(dir, wasm)
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 2.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+
+    assert(breaks(mut rig, 0) == (true, []), "a break nobody minds")
+    assert(breaks(mut rig, 5) == (false, []), "a veto")
+
+    // While it runs, a failed call denies its own break and no other.
+    let x = match stops {
+        "extra" => 1,
+        "mixed" => 2,
+        "shared" => 3,
+        "guard" => 4,
+        "manual" => 6,
+        "lone" => -1,
+        _ => panic(stops),
+    }
+    let first = breaks(mut rig, x)
+    assert(first == (false, ["fault {stops} false"]), "{stops}: the first failure: {first}")
+    assert(breaks(mut rig, 0) == (true, []), "{stops}: a break after a failure")
+
+    let second = breaks(mut rig, x)
+    if stops == "extra" or stops == "lone" {
+        assert(second == (false, ["fault {stops} true"]), "{stops}: the last failure: {second}")
+        assert(breaks(mut rig, 0) == (true, []), "{stops}: breaks go on without it")
+        assert(breaks(mut rig, x) == (true, []), "{stops}: where it failed, too")
+        assert(breaks(mut rig, 5) == (false, []), "{stops}: the other plugin's veto holds")
+    } else {
+        assert(not second.0 and second.1.len() == 2 and second.1.contains("fault {stops} true") and second.1.contains("blocked {stops}"), "{stops}: the last failure: {second}")
+        assert(breaks(mut rig, 0) == (false, []), "{stops}: breaks stop without it")
+        assert(breaks(mut rig, x) == (false, []), "{stops}: where it failed, too")
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BREAK_REQUIRED_DIR") {
+        exercise(dir, variable("CALCITE_BREAK_REQUIRED_RUNTIME")! == "wasm", variable("CALCITE_BREAK_REQUIRED_STOPS")!)
+        return
+    }
+    let prebuilt = variable("CALCITE_BREAK_REQUIRED_FIXTURES")
+    let publish = "CALCITE_BUILD_BREAK_REQUIRED_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, IDS[..].copy()) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            for id in IDS {
+                assert(build_plugin(dir.copy(), id, source(id), "\"events\", \"protect_mining\"", runtime == "wasm", "1.47"), "building {id} needs calx")
+            }
+            write_text(join(plugins.copy(), "capabilities.toml"), IDS[..].copy().map(|id| "[plugins.{id}]\ngrant = [\"protect_mining\"]\n").join(""))!
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // A native plugin binds once in a process, so each server needs one of its own.
+            for stops in IDS {
+                let child = Command.new(current_exe()).arg(NAME).env("CALCITE_BREAK_REQUIRED_DIR", dir.copy()).env("CALCITE_BREAK_REQUIRED_RUNTIME", String(runtime)).env("CALCITE_BREAK_REQUIRED_STOPS", String(stops)).output()!
+                assert(child.status.success(), "{runtime} {stops}: {child.text()}{child.error_text()}")
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

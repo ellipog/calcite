@@ -1,0 +1,595 @@
+/// Checks what a plugin's definitions say of a block, state by state, and of an entity type, as
+/// Java's methods of the same meaning do (CAL-2676): a conductor that passes no power on,
+/// `shouldCheckWeakPower`; the sides redstone wire connects to a block from; whether mobs path
+/// through it, `isPathfindable`; its friction and explosion resistance; the item it's picked as,
+/// `getCloneItemStack`, from its definition or its plugin; states without the block's block
+/// entity; and an entity type whose motion isn't sent, `trackDeltas`, that has no gravity, and
+/// that what it rides holds above its feet, `getVehicleAttachmentPoint`. And how copper of a
+/// plugin's weathers and waxes, `WeatheringCopper` and `HoneycombItem`. And what each state is
+/// turned and mirrored, `rotate` and `mirror`, in a placed structure too.
+module test.plugin_definitions
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import plugin.registries.{Def, PluginRegistries}
+import protocol.play.{ClientboundSetEntityMotion, ServerboundPickItemFromBlock}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import server.i18n.{Locale}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, leave_heard, packet, stopped, use_on}
+import test.support.live_probe.{probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.block_flags.{RANDOMLY_TICKING}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.copper.{age, first, next, previous, waxed, waxed_state, weathers}
+import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATH_BLOCKED, PATH_OPEN}
+import world.explosion.{Calculator, resistance}
+import world.movement.{MovementStates}
+import world.paths.{PathStates}
+import world.pos.{BlockPos}
+import world.random_ticks.{RandomTicks}
+import worldgen.facts.{CENTER, FULL, Facts, RIGID}
+
+const ID: str = "defs"
+
+const DEFS: str = #"
+import calcite.{AbiError, BLOCK_CALLBACK_PICK, BlockEntityCall, CALL_KIND_CALLBACK, ENTITY_CALLBACK_TICK, Entity, EntityTickCall, GlobalCtx, LiveCtx, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, Vec3}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "casing", nbt("\{template:'minecraft:stone',passes_power:0b\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "stone", nbt("\{template:'minecraft:stone'\}"))
+    // From the west alone, where the wire's block is to its east.
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "contact", nbt("\{template:'minecraft:stone',wire:32\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "pipe", nbt("\{template:'minecraft:stone',picked:'minecraft:stick',callbacks:[]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "wheel", nbt("\{template:'minecraft:stone',callbacks:['pick']\}"))
+    for (name, more) in [("tiles", "weathers:'defs:exposed_tiles',waxed:'defs:waxed_tiles'"), ("exposed_tiles", "age:1,weathers:'defs:weathered_tiles'"), ("weathered_tiles", "age:2"), ("new_tiles", "age:0"), ("waxed_tiles", "")] {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, name, nbt("\{template:'minecraft:stone',properties:\{half:['top','bottom']\},default:\{half:'bottom'\},{more}\}"))
+    }
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "motor", nbt("\{template:'minecraft:stone',properties:\{facing:['north','east','south','west']\},turned:[I;1,2,3,0],left_right:[I;2,1,0,3],front_back:[I;0,3,2,1]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "tank", nbt("\{blocks:['defs:tank']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "tank", nbt("\{template:'minecraft:stone',block_entity:'defs:tank',properties:\{full:['false','true']\},default:\{full:'false'\},states:[\{when:\{full:'false'\},has_block_entity:0b\}]\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "glue", nbt("\{width:0.5f,height:0.5f,update_interval:1,callbacks:['tick'],sync_velocity:0b,no_gravity:1b,no_physics:1b,held:[0.0d,0.19d,0.0d]\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{width:0.5f,height:0.5f,update_interval:1,callbacks:['tick']\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "train", nbt("\{width:0.5f,height:0.5f,no_gravity:1b,saved:0b\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "cage", nbt("\{width:0.5f,height:0.5f,no_gravity:1b,solo_rider:0b\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Defs {}
+}
+
+struct Defs {}
+
+impl abi.LiveInstance for Defs {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        _ = target
+        if kind != CALL_KIND_CALLBACK { return 0 }
+        var input = List<u8>()
+        let n = abi.invocation_input(ctx, mut input)
+        if n < 0 { return n }
+        assert(usize(input_len) == input.len())
+        if u32_le(input, 0) == ENTITY_CALLBACK_TICK {
+            // Another motion each tick, which it doesn't say needs sending.
+            let c = EntityTickCall.read(input, 4)
+            return match (LiveCtx { token: ctx }).live_entity_motion(Entity { raw: c.entity }, Vec3 { x: f64(c.ticks % 5 + 1) * 0.01, y: 0.0, z: 0.0 }, false) {
+                ok => 0,
+                err(e) => e.code,
+            }
+        }
+        assert(u32_le(input, 0) == BLOCK_CALLBACK_PICK)
+        return match picked(LiveCtx { token: ctx }, BlockEntityCall.read(input, 4)) {
+            ok(out) => {
+                if not out.is_empty() { _ = abi.invocation_output(ctx, out) }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+// Three diamonds, or two with its data, by whoever's there, and nothing for the one at x 12.
+fn picked(ctx: LiveCtx, c: BlockEntityCall) -> List<u8> ! AbiError {
+    let who = try ctx.live_player(Player { raw: c.by })
+    let there = try ctx.live_entity(Entity { raw: c.entity })
+    var out = List<u8>()
+    if c.x == 12 or who.player != c.by or who.entity != c.entity or there.entity != c.entity { return out }
+    put_u32_le(mut out, 8)
+    put_u32_le(mut out, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond")).raw))
+    put_u32_le(mut out, if c.amount == 1.0 { 2 } else { 3 })
+    return out
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn builtin(r: Registries, name: str) -> Registry {
+    let at = r.find_builtin(String(name)) else panic("no {name} registry")
+    return r.builtin[at].copy()
+}
+
+fn def(snbt: str) -> List<u8> {
+    return nbt_of(String(snbt))
+}
+
+fn nbt_of(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+fn states_say_what_they_are() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    for (name, snbt) in [
+        ("link", "\{template: \"minecraft:stone\", resistance: 6.0f, properties: \{open: [\"false\", \"true\"]\}, states: [\{when: \{open: \"true\"\}, friction: 0.98f, resistance: 1200.0f, pathfindable: 1b, wire: 65, picked: \"minecraft:stick\", passes_power: 0b, has_block_entity: 0b\}]\}"),
+        ("lamp", "\{template: \"minecraft:torch\", pathfindable: 0b\}"),
+        ("pipe", "\{template: \"minecraft:stone\", friction: 0.8f, pathfindable: 1b, fluid: \"minecraft:water\", block_entity: \"t:pipe\", properties: \{end: [\"false\", \"true\"]\}, states: [\{when: \{end: \"true\"\}, has_block_entity: 0b, friction: 0.6f\}]\}"),
+        ("girder", "\{template: \"minecraft:stone\", collision: [[0, 4, 4, 16, 12, 12]], ignite: 100, burn: 20, properties: \{pole: [\"false\", \"true\"]\}, states: [\{when: \{pole: \"true\"\}, support: [[4, 0, 4, 12, 16, 12]]\}]\}"),
+        ("sill", "\{template: \"minecraft:stone\", collision: [[0, 0, 7, 16, 10, 9]]\}"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String(name), def(snbt))
+        check(status == STATUS_OK, "{name}: {status} {r.last_error}")
+    }
+    for (snbt, said) in [("\{wire: 128\}", "wire 128"), ("\{friction: 2.0f\}", "friction 2"), ("\{states: [\{wire: -1\}]\}", "wire -1"), ("\{ignite: 256\}", "ignite 256")] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), def(snbt))
+        check(status == STATUS_BAD_ARGUMENT and r.last_error.contains(said), "{snbt}: {status} {r.last_error}")
+    }
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let table = r.states_table(base, codec)
+    let f = r.world_facts(vanilla, codec, table)
+    let m = MovementStates.new(f)
+    let paths = PathStates.new(f)
+    let (shut, open, lamp, pipe, end) = (STATE_COUNT, STATE_COUNT + 1, STATE_COUNT + 2, STATE_COUNT + 3, STATE_COUNT + 4)
+
+    check(m.friction_of(f, shut) == 0.6f32 and m.friction_of(f, open) == 0.98f32, "friction by state: {m.friction_of(f, shut)} {m.friction_of(f, open)}")
+    check(m.friction_of(f, pipe) == 0.8f32 and m.friction_of(f, end) == 0.6f32, String("friction of a block and of a state of it"))
+    let ice = f.default_state(f.block_named("minecraft:ice")!)
+    check(m.friction_of(f, ice) == m.friction(f.block(ice)) and m.friction_of(f, ice) == 0.98f32, String("ice's friction"))
+    check(resistance(f, Calculator.Plain, 0, 0, 0, shut) == some(6.0f32) and resistance(f, Calculator.Plain, 0, 0, 0, open) == some(1200.0f32), String("resistance by state"))
+
+    check(f.passes_power(shut) and not f.passes_power(open) and f.redstone_conductor(open) and f.passes_power(1), String("power passed on"))
+    check(f.wire_sides(shut) == none and f.wire_sides(open) == some(65) and f.wire_sides(1) == none, String("wire's sides"))
+    check(f.picked_item(shut) == none and f.picked_item(open) == some(String("minecraft:stick")) and f.picked_item(1) == none, String("picked items"))
+    check(f.has_block_entity(pipe) and not f.has_block_entity(end), String("a state without its block entity"))
+
+    // A girder's pole holds up what's on its middle, whatever it collides with, and it burns. A
+    // torch on a side needs it from the bottom up to 10 sixteenths, so a beam's end holds none.
+    let (flat, pole, sill) = (STATE_COUNT + 5, STATE_COUNT + 6, STATE_COUNT + 7)
+    for d in 0..6 {
+        check(not f.sturdy(flat, d, CENTER) and f.sturdy(pole, d, CENTER) == (d < 2), "a girder's face {d}: {f.sturdy(flat, d, CENTER)} {f.sturdy(pole, d, CENTER)}")
+        check(f.sturdy(sill, d, CENTER) == (d == 0 or d >= 4), "a sill's face {d}: {f.sturdy(sill, d, CENTER)}")
+        check(not f.sturdy(flat, d, FULL) and not f.sturdy(pole, d, FULL) and not f.sturdy(pole, d, RIGID), "a girder's whole face {d}")
+        check(f.sturdy(shut, d, FULL) and f.sturdy(shut, d, CENTER) and f.sturdy(shut, d, RIGID), "stone's face {d}")
+    }
+    check(f.can_burn(pole) and not f.can_burn(shut), String("whether fire burns a girder"))
+    check(f.ignite_odds(pole) == 100 and f.burn_odds(pole) == 20 and f.ignite_odds(shut) == 0 and f.burn_odds(shut) == 0, String("how a girder burns"))
+
+    // Stone's a whole block, so no mob paths through it; one that says so is open, in water where
+    // it holds that; and one that says it isn't is blocked, as a full block.
+    for c in [COMPUTATION_LAND, COMPUTATION_WATER, COMPUTATION_AIR] {
+        check(not paths.pathfindable(shut, c) and not paths.pathfindable(lamp, c), "pathfindable {c}")
+        check(paths.pathfindable(open, c) == (c != COMPUTATION_WATER) and paths.pathfindable(pipe, c), "one that says it's pathfindable, {c}")
+    }
+    check(paths.of(shut) == PATH_BLOCKED and paths.of(open) == PATH_OPEN and paths.of(lamp) == PATH_BLOCKED, "path types {paths.of(shut)} {paths.of(open)} {paths.of(lamp)}")
+    let (types, computations) = paths.tables_for_test()
+    let (own_types, own_computations) = PathStates.new(vanilla).tables_for_test()
+    check(types[..usize(STATE_COUNT)] == own_types and computations[..usize(STATE_COUNT)] == own_computations, String("a vanilla state's path type changed"))
+}
+
+// `facing` over north, east, south and west, then `lit`: what each state is a quarter turn on, and
+// mirrored.
+const TURNS: str = "turned: [I; 2, 3, 4, 5, 6, 7, 0, 1], left_right: [I; 4, 5, 2, 3, 0, 1, 6, 7], front_back: [I; 0, 1, 6, 7, 4, 5, 2, 3]"
+const FACES: str = "properties: \{facing: [\"north\", \"east\", \"south\", \"west\"], lit: [\"false\", \"true\"]\}"
+
+// `BlockState.rotate` and `mirror` of a plugin's blocks, by what their definitions say.
+fn states_turn() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    let motor = nbt_of("\{{FACES}, {TURNS}\}")
+    let late = nbt_of("\{{TURNS}\}")
+    let (fixed, _) = r.register(7, "t", REGISTRY_BLOCK, String("fixed"), nbt_of("\{{FACES}\}"))
+    let (half, _) = r.register(7, "t", REGISTRY_BLOCK, String("half"), nbt_of("\{{FACES}, turned: [2, 3, 4, 5, 6, 7, 0, 1]\}"))
+    let (whole, _) = r.register(7, "t", REGISTRY_BLOCK, String("motor"), motor.copy())
+    check(fixed == STATUS_OK and half == STATUS_OK and whole == STATUS_OK, "{fixed} {half} {whole} {r.last_error}")
+    for (snbt, said) in [
+        ("\{{FACES}, turned: [I; 1, 0]\}", "turned has 2 numbers"),
+        ("\{{FACES}, left_right: [I; 4, 5, 2, 3, 0, 1, 6, 8]\}", "left_right has 8,"),
+        ("\{{FACES}, front_back: [I; 0, -1, 6, 7, 4, 5, 2, 3]\}", "front_back has -1,"),
+        ("\{{FACES}, turned: 'north'\}", "turned isn't a list"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), nbt_of(snbt))
+        check(status == STATUS_BAD_ARGUMENT and r.last_error.contains(said), "{snbt}: {status} {r.last_error}")
+    }
+    // Checked once its states are given.
+    let (early, block) = r.register(7, "t", REGISTRY_BLOCK, String("late"), late.copy())
+    check(early == STATUS_OK, "states given later: {early} {r.last_error}")
+    let (short, _) = r.block_states(block, nbt_of("\{properties: \{lit: [\"false\", \"true\"]\}\}"))
+    check(short == STATUS_BAD_ARGUMENT and r.last_error.contains("turned has 8 numbers, not one for each of the 2 states"), "{short} {r.last_error}")
+    let (given, late_first) = r.block_states(block, nbt_of("\{{FACES}\}"))
+    check(given == STATUS_OK and late_first == STATE_COUNT + 24, "{given} {late_first} {r.last_error}")
+    // One that never gets them has one state, which stays as it is.
+    let (never, _) = r.register(7, "t", REGISTRY_BLOCK, String("never"), late.copy())
+    check(never == STATUS_OK, "no states: {never}")
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    turned_as_said(r, vanilla, base)
+
+    // The same after a reload, which refuses another table.
+    var reloaded = r.copy()
+    reloaded.check_reload()
+    let (other, _) = reloaded.register(7, "t", REGISTRY_BLOCK, String("motor"), nbt_of("\{{FACES}, turned: [I; 0, 1, 2, 3, 4, 5, 6, 7]\}"))
+    check(other != STATUS_OK, String("a reload took another table"))
+    let (again, _) = reloaded.register(7, "t", REGISTRY_BLOCK, String("motor"), motor)
+    check(again == STATUS_OK, "again: {again} {reloaded.last_error}")
+    turned_as_said(reloaded, vanilla, base)
+}
+
+fn turned_as_said(r: PluginRegistries, vanilla: Facts, base: BlockStates) {
+    let codec = r.states_codec(vanilla.codec)
+    let f = r.world_facts(vanilla, codec, r.states_table(base, codec))
+    let (fixed, half, motor, late, never) = (STATE_COUNT, STATE_COUNT + 8, STATE_COUNT + 16, STATE_COUNT + 24, STATE_COUNT + 32)
+    for i in 0..8u32 {
+        let (face, lit) = (i / 2, i % 2)
+        for turn in 0..4 {
+            let to = (face + u32.wrap(turn)) % 4 * 2 + lit
+            check(f.rotate(motor + i, turn) == motor + to and f.rotate(late + i, turn) == late + to and f.rotate(half + i, turn) == half + to, "{i} turned {turn}: {f.rotate(motor + i, turn) - motor}")
+            check(f.rotate(fixed + i, turn) == fixed + i and f.rotate(never, turn) == never, "{i} without a table turned {turn}")
+        }
+        // North and south change places, or east and west.
+        let across = if face % 2 == 0 { (face + 2) % 4 * 2 + lit } else { i }
+        let along = if face % 2 == 1 { (face + 2) % 4 * 2 + lit } else { i }
+        check(f.mirror(motor + i, 0) == motor + i and f.mirror(motor + i, 1) == motor + across and f.mirror(motor + i, 2) == motor + along, "{i} mirrored")
+        check(f.mirror(late + i, 1) == late + across and f.mirror(late + i, 2) == late + along, "{i} mirrored, its states given later")
+        check(f.mirror(half + i, 1) == half + i and f.mirror(fixed + i, 2) == fixed + i, "{i} mirrored without a table")
+    }
+    // Vanilla's as they were.
+    let furnace = f.default_state(f.block_named("minecraft:furnace")!)
+    check(f.rotate(furnace, 1) == vanilla.rotate(furnace, 1) and f.rotate(furnace, 1) != furnace and f.rotate(furnace, 4) == furnace and f.mirror(furnace, 1) == vanilla.mirror(furnace, 1) and f.mirror(furnace, 1) != furnace, String("a furnace"))
+}
+
+fn copper_weathers() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    // Each block's four states: `half` first, and in the third block with its values the other way.
+    for (name, snbt) in [
+        ("slab", "\{weathers: \"t:exposed\", waxed: \"t:waxed\", properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("exposed", "\{age: 1, weathers: \"t:oxidized\", properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("oxidized", "\{age: 3, properties: \{half: [\"bottom\", \"top\"], wet: [\"true\", \"false\"]\}\}"),
+        ("waxed", "\{properties: \{half: [\"top\", \"bottom\"], wet: [\"true\", \"false\"]\}\}"),
+        ("lost", "\{weathers: \"t:nowhere\"\}"),
+        ("plain", "\{\}"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String(name), def(snbt))
+        check(status == STATUS_OK, "{name}: {status} {r.last_error}")
+    }
+    let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), def("\{age: 4\}"))
+    check(status == STATUS_BAD_ARGUMENT and r.last_error.contains("age 4"), "an age of 4: {status} {r.last_error}")
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let f = r.world_facts(vanilla, codec, r.states_table(base, codec))
+    let (slab, exposed, oxidized, wax, lost, plain) = (STATE_COUNT, STATE_COUNT + 4, STATE_COUNT + 8, STATE_COUNT + 12, STATE_COUNT + 16, STATE_COUNT + 17)
+    for s in [slab, exposed, oxidized, lost] { check(weathers(f, f.block(s)), "{s} isn't copper that weathers") }
+    for s in [wax, plain] { check(not weathers(f, f.block(s)), "{s} weathers") }
+    check(age(f, slab) == 0 and age(f, exposed) == 1 and age(f, oxidized) == 3, String("ages"))
+    for i in 0..4u32 {
+        // The oxidized one has its halves the other way round.
+        let last = oxidized + (i + 2) % 4
+        check(next(f, slab + i) == some(exposed + i) and next(f, exposed + i) == some(last), "after {i}: {next(f, slab + i)} {next(f, exposed + i)}")
+        check(previous(f, last) == some(exposed + i) and previous(f, exposed + i) == some(slab + i) and first(f, last) == slab + i, "before {i}")
+        check(waxed_state(f, slab + i) == some(wax + i), "waxed {i}: {waxed_state(f, slab + i)}")
+    }
+    check(next(f, oxidized) == none and next(f, lost) == none and previous(f, slab) == none and first(f, slab) == slab, String("the ends"))
+    check(waxed_state(f, exposed) == none and waxed(f, f.block(wax)) and not waxed(f, f.block(slab)) and not waxed(f, f.block(plain)), String("which are waxed"))
+    for (s, ticks) in [(slab, true), (exposed, true), (oxidized, false), (wax, false)] {
+        check((f.flags(s) & RANDOMLY_TICKING != 0) == ticks, "whether {s} ticks at random")
+    }
+    // Vanilla's as they were.
+    let cut = f.default_state(f.block_named("minecraft:cut_copper")!)
+    let further = f.default_state(f.block_named("minecraft:exposed_cut_copper")!)
+    let covered = f.default_state(f.block_named("minecraft:waxed_cut_copper")!)
+    check(next(f, cut) == some(further) and previous(f, further) == some(cut) and waxed_state(f, cut) == some(covered) and waxed(f, f.block(covered)), String("vanilla's copper"))
+    _ = RandomTicks.new(f)!
+}
+
+// Places the pair of motors, east and north and one east of the other, turned and mirrored.
+fn turned_templates(rig: mut Rig, z: i32) {
+    for (how, x, face, x2, z2, other) in [
+        ("none", 46, "east", 47, z, "north"),
+        ("clockwise_90", 50, "south", 50, z + 1, "east"),
+        ("180", 54, "west", 53, z, "south"),
+        ("counterclockwise_90", 58, "north", 58, z - 1, "west"),
+        ("none left_right", 62, "east", 63, z, "south"),
+        ("none front_back", 66, "west", 65, z, "north"),
+        ("clockwise_90 left_right", 70, "south", 70, z + 1, "west"),
+    ] {
+        let said = answer(mut rig, "place template defs:pair {x} -60 {z} {how}")
+        let one = answer(mut rig, "execute if block {x} -60 {z} defs:motor[facing={face}]").contains("passed")
+        let two = answer(mut rig, "execute if block {x2} -60 {z2} defs:motor[facing={other}]").contains("passed")
+        check(one and two, "a pair placed {how} at {x} {z}: {one} {two} {said}")
+    }
+}
+
+// Reloads the plugin, and waits for its new version to be in place.
+fn reloads(rig: mut Rig) {
+    rig.console("plugin reload {ID}")
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick_n(1)
+        let d = mut rig.server.driver.value else panic("no plugins")
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Reloaded(_, _, _, _, _) => return,
+                Notice.NotReloaded(_, _, problem) => panic("not reloaded: {why(problem, Locale.En)}"),
+                _ => {},
+            }
+        }
+        check(unsafe { Instant.now() }.secs_since(began) < 120.0, String("the reload took too long"))
+    }
+}
+
+fn state_of(rig: Rig, name: str) -> u32 {
+    let d = rig.server.driver.value else panic("no plugins")
+    let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    return b.first_state + b.default_offset
+}
+
+fn put(rig: mut Rig, x: i32, name: str, y: i32 = -60, further: u32 = 0) {
+    let state = state_of(rig, name) + further
+    check(rig.server.set_block_for_test(0, x, y, 0, state), "{name} wasn't set at {x}")
+}
+
+fn is(rig: mut Rig, x: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} -60 0 {block}").contains("passed")
+}
+
+// What Steve holds once they've picked the block at x, 0.
+fn pick(rig: mut Rig, steve: usize, x: i32, data: bool) -> String {
+    rig.console(String("clear Steve"))
+    rig.console("tp Steve {x}.5 -60 -1.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: x, y: -60, z: 0 }, include_data: data }, State.Play))
+    rig.tick_n(2)
+    return answer(mut rig, String("data get entity Steve SelectedItem"))
+}
+
+fn number(rig: mut Rig, of: str) -> f64 {
+    let told = answer(mut rig, "data get entity @e[type={of},limit=1] Pos[1]")
+    let at = told.find_last(": ") else panic(told)
+    return f64.parse(told[at + 2..].replace("d", "")) ?? panic(told)
+}
+
+fn there(rig: mut Rig, which: String) -> bool {
+    return answer(mut rig, "execute if entity @e[{which}]").contains("passed")
+}
+
+// Has clients know the plugin's entity types `kinds`, which a client without its mod isn't shown.
+fn known(rig: mut Rig, kinds: List<str>) {
+    var mapping = List<u8>()
+    var hooks = rig.server.driver.value!.host.bindings.net_hooks()
+    for i in 0..kinds.len() {
+        let e = rig.server.driver.value!.host.bindings.custom.value.named(REGISTRY_ENTITY_TYPE, String(kinds[i])) else panic("no {kinds[i]}")
+        put_u32_le(mut mapping, e.id)
+        put_u32_le(mut mapping, 500 + u32.wrap(i))
+    }
+    check(hooks.server_remap.set(REGISTRY_ENTITY_TYPE, mapping) == 0, String("the types' numbers"))
+    rig.server.set_net_hooks(hooks)
+}
+
+// How many times the client was sent the motion of the entity whose `Motion` a command set.
+fn motions(rig: mut Rig, steve: usize, kind: str) -> usize {
+    rig.console("summon {kind} 20.5 -60 20.5")
+    rig.tick_n(3)
+    let id = rig.clients[steve].seen[rig.clients[steve].seen.len() - 1]
+    rig.clients[steve].play_bytes = some([])
+    rig.tick_n(4)
+    var n = 0usize
+    for (packet_id, body) in rig.clients[steve].play_bytes.take()! {
+        if packet_id != ClientboundSetEntityMotion.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        if r.varint()! == id { n += 1 }
+    }
+    rig.console("kill @e[type={kind}]")
+    rig.tick_n(2)
+    return n
+}
+
+fn a_world_goes_by_them() {
+    if variable("CALCITE_DEFINITIONS") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, DEFS, "\"live\", \"registries\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_definitions", "CALCITE_DEFINITIONS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_DEFINITIONS")!
+    var rig = probe_server(dir, ID)
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode creative Steve"))
+    rig.console(String("tp Steve 20.5 -60 24.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    // A torch below powers what's over it, which lights a lamp beside it, but not through a casing.
+    for (x, name) in [(30, "defs:stone"), (34, "defs:casing")] {
+        rig.console("setblock {x} -61 0 minecraft:stone")
+        rig.console("setblock {x} -60 0 minecraft:redstone_torch")
+        // The lamp first: `/setblock` tells what's beside the block it sets, not that block.
+        rig.console("setblock {x + 1} -59 0 minecraft:redstone_lamp")
+        rig.console("setblock {x} -59 0 {name}")
+        rig.tick_n(4)
+        let lit = answer(mut rig, "execute if block {x + 1} -59 0 minecraft:redstone_lamp[lit=true]").contains("passed")
+        check(lit == (name == "defs:stone"), "a lamp beside {name}: {lit}")
+    }
+
+    // Wire to the west of a contact turns to it; wire to its east doesn't.
+    put(mut rig, 40, "defs:contact")
+    rig.console(String("setblock 39 -60 0 minecraft:redstone_wire"))
+    rig.console(String("setblock 41 -60 0 minecraft:redstone_wire"))
+    check(is(mut rig, 39, "minecraft:redstone_wire[east=side,north=none]"), String("wire to the west"))
+    check(is(mut rig, 41, "minecraft:redstone_wire[west=none,east=none]"), String("wire to the east"))
+
+    // A structure's blocks turn and mirror with it, after a reload of the plugin too.
+    rig.console(String("setblock 45 -60 0 structure_block[mode=save]\{mode:'SAVE',name:'defs:pair',posX:1,posY:0,posZ:0,sizeX:2,sizeY:1,sizeZ:1\}"))
+    rig.console(String("setblock 46 -60 0 defs:motor[facing=east]"))
+    rig.console(String("setblock 47 -60 0 defs:motor[facing=north]"))
+    rig.console(String("setblock 45 -61 0 redstone_block"))
+    rig.tick_n(2)
+    turned_templates(mut rig, 6)
+    reloads(mut rig)
+    turned_templates(mut rig, 14)
+
+    // What each is picked as.
+    put(mut rig, 0, "defs:pipe")
+    let stick = pick(mut rig, steve, 0, false)
+    check(stick.contains("minecraft:stick"), "the pipe is picked as {stick}")
+    for x in [10, 12] { put(mut rig, x, "defs:wheel") }
+    let three = pick(mut rig, steve, 10, false)
+    check(three.contains("minecraft:diamond") and three.contains("count: 3"), "the wheel is picked as {three}")
+    let two = pick(mut rig, steve, 10, true)
+    check(two.contains("minecraft:diamond") and two.contains("count: 2"), "the wheel is picked with its data as {two}")
+    let nothing = pick(mut rig, steve, 12, false)
+    check(not nothing.contains("minecraft:"), "a wheel picked as nothing is {nothing}")
+
+    // A tank's block entity comes and goes with its state.
+    let entity = "data get block 50 -60 0"
+    put(mut rig, 50, "defs:tank")
+    check(not answer(mut rig, String(entity)).contains("defs:tank"), String("an empty tank has a block entity"))
+    put(mut rig, 50, "defs:tank", -60, 1)
+    check(answer(mut rig, String(entity)).contains("defs:tank"), String("a full tank has no block entity"))
+    put(mut rig, 50, "defs:tank")
+    check(not answer(mut rig, String(entity)).contains("defs:tank"), String("an emptied tank has a block entity"))
+
+    // Tiles weather, their half kept, but not beside younger copper, which stays as it is where it
+    // says no block it weathers into.
+    rig.console(String("gamerule random_tick_speed 4096"))
+    rig.console(String("setblock 60 -60 0 defs:tiles[half=top]"))
+    rig.console(String("setblock 70 -60 0 defs:exposed_tiles"))
+    rig.console(String("setblock 71 -60 0 defs:new_tiles"))
+    rig.console(String("tp Steve 66.5 -60 4.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    var waited = 0
+    while not is(mut rig, 60, "defs:weathered_tiles[half=top]") {
+        check(waited < 2000, "tiles don't weather: {answer(mut rig, String("execute if block 60 -60 0 defs:tiles"))}")
+        rig.tick_n(1)
+        waited += 1
+    }
+    check(is(mut rig, 70, "defs:exposed_tiles") and is(mut rig, 71, "defs:new_tiles"), String("tiles by younger copper weathered"))
+    rig.console(String("gamerule random_tick_speed 0"))
+
+    // A honeycomb waxes them.
+    rig.console(String("setblock 60 -60 0 defs:tiles[half=top]"))
+    rig.console(String("tp Steve 60.5 -60 -1.5"))
+    rig.accept_pending(steve)
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:honeycomb"))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    rig.send(steve, use_on(BlockPos { x: 60, y: -60, z: 0 }, 1))
+    rig.tick_n(2)
+    check(is(mut rig, 60, "defs:waxed_tiles[half=top]"), String("tiles weren't waxed"))
+
+    // A crate's motion is sent as it changes, and glue's isn't.
+    known(mut rig, ["defs:crate", "defs:glue"])
+    rig.console(String("tp Steve 20.5 -60 24.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    check(motions(mut rig, steve, "defs:crate") > 0, String("a crate's motion wasn't sent"))
+    check(motions(mut rig, steve, "defs:glue") == 0, String("glue's motion was sent"))
+    rig.console(String("summon defs:glue 20.5 -60 20.5"))
+    check(answer(mut rig, String("data get entity @e[type=defs:glue,limit=1] NoGravity")).contains("1b"), String("glue has gravity"))
+    rig.console(String("summon defs:crate 22.5 -60 20.5"))
+    rig.console(String("summon minecraft:minecart 20.5 -60 20.5"))
+    rig.tick_n(1)
+    for kind in ["defs:crate", "defs:glue"] {
+        rig.console("ride @e[type={kind},limit=1] mount @e[type=minecart,limit=1]")
+        rig.tick_n(3)
+        let up = number(mut rig, kind) - number(mut rig, "minecart")
+        let want = if kind == "defs:glue" { 0.1875 - 0.19 } else { 0.1875 }
+        check((up - want).abs() < 1.0e-6, "{kind} rides {up} over the minecart, not {want}")
+        rig.console("kill @e[type={kind}]")
+        rig.tick_n(1)
+    }
+
+    // A train isn't saved with its chunk, nor what rides it; a crate and a cage are.
+    for c in ["summon defs:crate 20.5 -60 20.5", "summon defs:train 21.5 -60 20.5", "summon defs:cage 22.5 -60 20.5", "summon minecraft:pig 21.5 -60 20.5 \{NoAI:1b,Tags:[on]\}", "ride @e[tag=on,limit=1] mount @e[type=defs:train,limit=1]"] { rig.console(String(c)) }
+    rig.tick_n(2)
+    check(there(mut rig, "type=defs:train") and there(mut rig, "tag=on"), String("no train to go"))
+    rig.console(String("tp Steve 700.5 -60 24.5"))
+    rig.accept_pending(steve)
+    rig.accept_pending(steve)
+    rig.tick_n(80)
+    check(not there(mut rig, "type=defs:crate"), String("its chunk is still there"))
+    rig.console(String("tp Steve 20.5 -60 24.5"))
+    rig.accept_pending(steve)
+    rig.accept_pending(steve)
+    rig.tick_n(40)
+    check(there(mut rig, "type=defs:crate") and there(mut rig, "type=defs:cage"), String("a crate or a cage wasn't saved"))
+    check(not there(mut rig, "type=defs:train") and not there(mut rig, "tag=on"), String("a train or who rode it was saved"))
+
+    // A player who leaves takes a crate they're alone on along, but no cage.
+    for kind in ["defs:cage", "defs:crate"] {
+        let alex = rig.join(String("Alex"))
+        rig.console(String("tp Alex 20.5 -60 22.5"))
+        rig.accept_pending(alex)
+        rig.tick_n(2)
+        rig.console("ride Alex mount @e[type={kind},limit=1]")
+        rig.tick_n(2)
+        _ = leave_heard(mut rig, steve, alex)
+        rig.tick_n(2)
+        check(there(mut rig, "type={kind}") == (kind == "defs:cage"), "{kind} as its rider left")
+    }
+    stopped(mut rig)
+    println("ok")
+}
+
+pub fn main() {
+    if variable("CALCITE_DEFINITIONS") == none {
+        states_say_what_they_are()
+        states_turn()
+        copper_weathers()
+    }
+    a_world_goes_by_them()
+}

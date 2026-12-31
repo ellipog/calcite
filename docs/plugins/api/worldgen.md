@@ -1,6 +1,6 @@
 ---
 title: Worldgen
-description: The calcite_v1 functions in the worldgen group.
+description: Generate terrain by setting blocks, heightmaps, entities and block entities while a chunk is being made.
 ---
 
 # Worldgen
@@ -76,7 +76,7 @@ Returns 0 on success.
 
 ## worldgen_heightmap_write
 
-Replaces one of the chunk's heightmaps, for generators that know their heights.
+Replaces one of the chunk's heightmaps, for generators that know their heights. Returns `wrong_phase` during `complete` and `initial_mobs`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Returns 0 on success.
 
 ## worldgen_claim
 
-Wraps or replaces selected chunk stages for a dimension. Spawn position, structure and biome lookup, and base heights are replace-only; a wrap mask containing any of them returns `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
+Wraps or replaces selected chunk stages for a dimension. Spawn position, structure and biome lookup, and base heights are replace-only; a wrap mask containing any of them returns `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain. `complete` requires the `complete_worldgen` feature (otherwise `unsupported`), replacement mode, a single named dimension and no other bits. It conflicts with claims of other chunk stages on that dimension, including wildcards, and with feature types.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | Dimension identifier, or empty or `*` for every dimension. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
 | `priority` | `i32` | Higher runs first among wraps and wins among replacements. |
-| `stages` | `u32` | One bit per `WorldgenStage`, bit 7 for spawn position, bit 8 for structure lookup, bit 9 for biome lookup, and bit 10 for base heights. Bit 4 is not a separate stage. Zero and unknown bits are invalid. A second claim by this plugin for an already claimed stage or operation on the same target conflicts. |
+| `stages` | `u32` | One bit per `WorldgenStage`, bit 7 for spawn position, bit 8 for structure lookup, bit 10 for base heights, and bit 12 for biome lookup. Bit 4 is not a separate stage. Zero and unknown bits are invalid. A second claim by this plugin for an already claimed stage or operation on the same target conflicts. |
 
 Result: [`handle:provider`](README.md#handles). The claim.
 
@@ -220,16 +220,128 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 Result: `i64`. The signed 64-bit world seed.
 
-## worldgen_generator
+## worldgen_random_next
 
-Claims the selected stages for a whole generator. Vanilla is never made for them, so `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and neither vanilla nor another plugin takes its place. The plugin's ID, `version` and `config` identify the generator in every dimension it makes chunks in.
+The next bits of the random a feature is placed with, `BitRandomSource.next`. What places features after it goes on from where it stops. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a number of bits other than 1 to 32.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.15 | global, load phase only | `providers` | `worldgen` | version-resilient |
+| 414 | 1.22 | worldgen | none | `feature_types` | version-resilient |
 
 ```c
-int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `bits` | `u32` | How many bits, 1 to 32. |
+
+Result: `i32`. The bits, as a number from 0, or with 32 of them any `i32`.
+
+## worldgen_height
+
+`getHeight` where a feature is being placed: one above the highest block a heightmap counts in a column, or the world's lowest Y where it counts none. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a heightmap there isn't, and `out_of_region` past the chunks the feature may write in, 3 by 3 around the one decorated.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 415 | 1.22 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `heightmap` | `u32` | The heightmap's number in `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. The two `_WG` ones are as the terrain left them. |
+| `x` | `i32` | X. |
+| `z` | `i32` | Z. |
+
+Result: `i32`. The height.
+
+## worldgen_blocks_read
+
+The block states of a box where a feature is being placed, what the feature wrote in it too. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a box whose second corner is below its first, or with more than 33 blocks a side.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 416 | 1.22 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `x0` | `i32` | X of its lowest corner. |
+| `y0` | `i32` | Its Y. |
+| `z0` | `i32` | Its Z. |
+| `x1` | `i32` | X of its highest corner, which is in the box. |
+| `y1` | `i32` | Its Y. |
+| `z1` | `i32` | Its Z. |
+
+Result: `bytes`. A little-endian `u32` state a block, by Y, then Z, then X. The largest `u32` where the feature may not write, `ensureCanWrite`, or outside the world.
+
+## worldgen_blocks_write
+
+Puts block states down where a feature is being placed, in their sections as ores are, `BulkSectionAccess`: no heightmap changes, no block next to one takes another shape, and no block entity is made. Only in a call of the `feature` provider: `wrong_phase` in any other. `bad_argument` for a state there isn't, `bad_layout` for a row that isn't whole, and `out_of_region` where the feature may not write or outside the world. Then none of them is put down.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 417 | 1.22 | worldgen | none | `feature_types` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `blocks` | `bytes` | A row a block: X, Y and Z as little-endian `i32`s, then the state as a `u32`. |
+
+Returns 0 on success.
+
+## worldgen_config_offer
+
+Offers this plugin's config for a dimension it generates in. The world keeps the config the plugin first generates part of that dimension with, and goes on with that one whatever is offered later. Call it for each dimension, or with `*` for those you don't name. A second offer for the same dimension replaces the first. An empty config isn't kept.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, load phase only | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `dimension` | `str` | Dimension identifier, or empty or `*` for every dimension that has no offer of its own. |
+| `config` | `bytes` | Up to 64 KiB in any format, the same bytes for the same settings. A larger one returns `bad_argument`. |
+
+Result: `bytes`. The config the world keeps for the dimension, or the one offered if it keeps none. For `*` it's always the one offered, as each dimension may keep another.
+
+## worldgen_config
+
+This plugin's config for the world being generated: the one the world keeps, or the one offered with `worldgen_config_offer` if it keeps none. Read it in each worldgen call instead of keeping it from load, as each dimension can have another.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. The config, empty if there is none.
+
+## worldgen_generator
+
+Claims the selected stages for a whole generator. Vanilla is never made for them, so `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and neither vanilla nor another plugin takes its place. Offer its settings with `worldgen_config_offer`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | global, load phase only | `providers` | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
 ```
 
 | Parameter | Type | Description |
@@ -237,24 +349,8 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `target` | `str` | Dimension identifier, or empty or `*` for every dimension. |
 | `priority` | `i32` | Higher wins among replacements. |
 | `stages` | `u32` | The same mask as `worldgen_claim`, with at least one chunk stage. |
-| `version` | `str` | The version of the generator's output, 1 to 64 bytes. Change it only when the same seed and config would make different chunks. |
-| `config` | `bytes` | The generator's settings for this target in any format, up to 65536 bytes. May be empty. |
 
 Result: [`handle:provider`](README.md#handles). The claim.
-
-## worldgen_config
-
-The generator settings the running claim works with. In a world that already has a generator, these are the ones saved with the world. Returns `unsupported` for a claim made without `worldgen_generator`.
-
-| ID | Since | Scopes | Capability | Feature | API |
-| --- | --- | --- | --- | --- | --- |
-| 271 | 1.15 | worldgen | none | `worldgen` | version-resilient |
-
-```c
-int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-Result: `bytes`. The settings.
 
 ## worldgen_block_get
 
@@ -262,7 +358,7 @@ A block of the chunk being generated, with this call's own section and block wri
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 614 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +376,7 @@ Sets a block in the chunk being decorated or one of the eight chunks around it, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 615 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +396,7 @@ A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 616 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +416,7 @@ Schedules a block or fluid tick, which runs once the chunk is loaded in the worl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 617 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +436,7 @@ Places a placed feature, or a feature if there's no placed feature with that ID,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 618 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +456,7 @@ Places a structure template, in `features` only, after the call returns and in o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 619 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +480,7 @@ Runs parts of vanilla's own work over the result of the call. `structures` and `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 620 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +498,7 @@ Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 621 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +517,7 @@ The biome vanilla's generator for the dimension has at a block, anywhere in the 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 622 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +535,7 @@ The climate vanilla's generator for the dimension has at a block, anywhere in th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 623 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +553,7 @@ The height of vanilla's base terrain in a column, anywhere in the world, before 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 624 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +573,7 @@ The blocks of vanilla's base terrain in a column, anywhere in the world, before 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 625 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +592,7 @@ The sea level of vanilla's generator for the dimension.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 626 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +606,7 @@ Keeps data of this plugin's with the chunk being generated. Later stages read it
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 627 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +625,7 @@ Reads data an earlier stage or this call kept with a chunk. In `features`, the e
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 628 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +645,7 @@ Bytes that any generation worker kept with `worldgen_cache_put` for this claim a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 629 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +663,7 @@ Shares bytes with every generation worker of this claim and world until they're 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.15 | worldgen | none | `worldgen` | version-resilient |
+| 630 | 1.180 | worldgen | none | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

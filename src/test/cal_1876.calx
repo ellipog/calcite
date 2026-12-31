@@ -41,19 +41,23 @@ import std.env.{os, variable}
 import std.hash.{sha256}
 import std.net.{Net}
 import std.path
-import std.fs.{FsError, append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, rename_synced, temp_dir, walk, write}
+import std.fs.{FsError, append_text, is_dir, is_file, list, make_dir_all, metadata as metadata_of, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_modified, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
+import std.thread.{sleep}
+import std.time.{Timestamp}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import storage.pin.{pin_first}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
 import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, LiveProviderJournal, PART, ProviderMutation, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, provider_file_start, provider_record, read_journal, read_provider_journal, read_provider_record, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
+import storage.held.{Contents}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState, read_section_state, wire_section_revision}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
+import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
 import storage.store.{JournalWrite, RevisionRead, RevisionWrite, revision_step}
 import storage.world.{gzipped}
 import test.support.rescue_handles.{check_rescue_handles_closed}
+import test.support.whole_journal.{WholeJournal}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
@@ -61,6 +65,14 @@ const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
 
 // The status a child ends with where it's cut off.
 const KILLED: u8 = 77
+
+// A bound on calls that no machine should be too slow for. A batch gets what fits in a hundredth of
+// it at the pace of the call before, so 16 records go in one call if one took under 3.75 seconds.
+const PATIENT_NS: u64 = 6000000000000
+
+// The bound on a call that's blocked on purpose, so it's given up on soon. All else keeps
+// `PATIENT_NS`: a replacement opens, replays and reads back within one bound (CAL-2925).
+const BLOCKED_NS: u64 = 600000000
 
 // The entity thread's log's prefix, the Overworld's.
 const LOG_PREFIX: str = "entities-minecraft_overworld"
@@ -98,6 +110,13 @@ fn entities(pos: ChunkPos, name: str) -> List<u8> {
     return encode_tag(entities_tag(pos, name), Compression.Deflate)
 }
 
+// The same as an instance is given it: its NBT, uncompressed.
+fn entities_nbt(pos: ChunkPos, name: str) -> List<u8> {
+    var nbt = List<u8>()
+    entities_tag(pos, name).write_unnamed(mut nbt)
+    return nbt
+}
+
 // A chunk at `pos` last updated at `last`, its revision `n`.
 fn chunk(pos: ChunkPos, last: i64, n: i32) -> List<u8> {
     return encode_tag(compound([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("LastUpdate", Tag.Long(last)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))]), Compression.Deflate)
@@ -113,17 +132,27 @@ fn pos_at(x: i32) -> ChunkPos {
 // the process before it's done, as a crash there would, the `fail_at`th save or delete fails,
 // and the `flush_fail_at`th flush. With `refuses`, it can't open; with `drops`, it says it's
 // saved what it's handed and keeps none of it. The first load of the entity chunk at `x` =
-// `corrupt_x` says it doesn't read.
+// `corrupt_x` says it doesn't read. A provider's save takes `slow_ns` nanoseconds, and fails at the
+// `refuse_at`th, and the instance faults at the `fault_at`th or as the record at `x` = `fault_x` is
+// loaded.
 struct FileInstance {
     dir: String
     log: String
     batch: bool
     sections: bool = false
     conflict_delta: bool = false
+    empty_presence: bool = false
+    log_reads: bool = false
     hold_read: Shared<Receiver<bool>>? = none
     die_at: u32 = 0
     fail_at: u32 = 0
     flush_fail_at: u32 = 0
+    slow_ns: u64 = 0
+    refuse_at: u32 = 0
+    fault_at: u32 = 0
+    fault_x: i32 = -1
+    fault: String? = none
+    revisions: u32 = 0
     refuses: bool = false
     drops: bool = false
     corrupt_x: i32 = -1
@@ -153,12 +182,12 @@ impl FileInstance {
         self.writes += 1
         return self.writes == self.fail_at
     }
-}
-
-impl StorageInstance for FileInstance {
-    fn takes_sections(self) -> bool { return self.sections }
-
-    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+    fn read_file_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        check(self.fault == none, "a faulted instance was asked for {pos.x}")
+        if pos.x == self.fault_x {
+            self.fault = some("trapped at {pos.x}")
+            return RevisionRead.Failed(true, String("trapped"))
+        }
         if pos.x == 99 {
             if let hold = self.hold_read.copy() {
                 self.call("blocked revision")
@@ -177,6 +206,19 @@ impl StorageInstance for FileInstance {
         for i in 0..revision.len() { revision[i] = bytes[i] }
         return RevisionRead.Found(revision, if bytes.len() == 16 { none } else { some(bytes[16..].copy()) })
     }
+}
+
+impl StorageInstance for FileInstance {
+    fn takes_sections(self) -> bool { return self.sections }
+
+    fn instance_fault(self) -> String? { return self.fault.copy() }
+
+    fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
+        if self.log_reads {
+            self.call("load_revision {kind.folder()} {pos.x},{pos.z}")
+        }
+        return self.read_file_revision(kind, pos)
+    }
 
     fn write_revision(mut self, mutation: JournalWrite) -> String? {
         if mutation.sections != none { return self.write_revision_checked(mutation).problem() }
@@ -184,12 +226,19 @@ impl StorageInstance for FileInstance {
             if let nbt = mutation.nbt { return self.save(mutation.kind, [(mutation.pos, nbt.copy())])[0].copy() }
             return self.delete(mutation.kind, mutation.pos)
         }
-        match revision_step(self.load_revision(mutation.kind, mutation.pos), mutation) {
+        match revision_step(self.read_file_revision(mutation.kind, mutation.pos), mutation) {
             ok(false) => return none,
             err(e) => return some(e),
             ok(true) => {},
         }
         self.call("revision {mutation.pos.x}")
+        if self.slow_ns > 0 { unsafe { sleep(self.slow_ns) } }
+        self.revisions += 1
+        if self.revisions == self.refuse_at { return some(String("no room left")) }
+        if self.revisions == self.fault_at {
+            self.fault = some(String("trapped"))
+            return self.fault.copy()
+        }
         make_dir_all("{self.dir}/{mutation.kind.folder()}")!
         var bytes = List<u8>()
         for b in revision.next { bytes.push(b) }
@@ -200,7 +249,7 @@ impl StorageInstance for FileInstance {
 
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         let entry = mutation.sections else return RevisionWrite.Failed(String("expected sections"))
-        let current = self.load_revision(mutation.kind, mutation.pos)
+        let current = self.read_file_revision(mutation.kind, mutation.pos)
         var state = match current {
             RevisionRead.Absent => SectionState(),
             RevisionRead.Sections(_, held) => held.copy(),
@@ -283,6 +332,10 @@ impl StorageInstance for FileInstance {
 
     // Not asked here: every chunk may be there, as a store that can't say answers.
     fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        if self.empty_presence {
+            self.call("presence {kind.folder()} {region.x},{region.z}")
+            return [0u64; 16]
+        }
         return [0xFFFFFFFFFFFFFFFFu64; 16]
     }
 
@@ -404,6 +457,8 @@ impl RecoveryStores for InstanceStores {
         let store = self.opened[found].take(given) else fail "the {given.folder()} store of {folder} was taken already"
         return StoreFor.Pinned(store)
     }
+
+    fn patience(self, held: bool) -> u64 { return 3000000000 }
 
     // The line before recovery's first store call isn't checked here (CAL-1886).
     fn tell(mut self, line: Entry) {}
@@ -795,7 +850,7 @@ fn release_held_file(handle: usize) {
 fn retry_renames(dir: String, want: Recovered) {
     let stamp = "2026-12-14_10-00-00"
     for final_move in [false, true] {
-        for failures in [2u32, 9u32] {
+        for failures in [2u32, 99u32] {
             let case = "{dir}/retry-renames-{final_move}-{failures}"
             cut_world(case.copy())
             let journals = tree("{case}/rescue")
@@ -811,7 +866,9 @@ fn retry_renames(dir: String, want: Recovered) {
                 check(stores.rename_attempts == 3, "transient rename took {stores.rename_attempts} attempts")
             } else {
                 let Recovery.Retry(why) = result else panic("cal_1876: recovery did not stop after persistent rename failures: {lines}")
-                check(why.replace("\\", "/").contains(stores.rename_suffix.copy()) and stores.rename_attempts == 5, "persistent rename: {stores.rename_attempts} attempts: {why}")
+                // The last move is tried for as long as the start waits, four times a second.
+                let tries = stores.rename_attempts
+                check(why.replace("\\", "/").contains(stores.rename_suffix.copy()) and (if final_move { tries > 5 and tries < 14 } else { tries == 5 }), "persistent rename: {tries} attempts: {why}")
                 let kept = if final_move { attempt_dir(case.copy(), String("persistent rename")) } else { "{case}/rescue" }
                 for (name, bytes) in journals {
                     check(read("{kept}/{name}")! == bytes, "persistent rename did not keep {name} intact")
@@ -1009,10 +1066,10 @@ fn unopened_stores(dir: String, want: Recovered) {
 }
 
 // `cut_world` in `case` recovered through `stores`, which fail once it's changed things: a retry
-// whose why holds each of `says`, a line saying the server doesn't start, and the journals kept;
+// whose why holds each of `says`, `line` in the last line logged, and the journals kept;
 // then the next start, with the stores well and what's in `block` gone, reaches the same bytes as
 // `want`.
-fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str) {
+fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str, line: str = "couldn't be applied in full") {
     var given = stores
     var lines = List<Entry>()
     let r = recover_case(case.copy(), mut given, "2026-12-14_13-00-00", mut lines)
@@ -1021,7 +1078,7 @@ fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, w
     for s in says {
         check(why.contains(s), "{what}: why: {why}")
     }
-    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "{what}: the line: {lines}")
+    check(lines.len() > 0 and lines[lines.len() - 1].message.contains(line), "{what}: the line: {lines}")
     let rescue = "{case}/rescue"
     check(journal_files(rescue.copy(), String("journal")).len() == 1 and journal_files(rescue.copy(), String(LOG_PREFIX)).len() == 1, "{what}: the journals kept")
     check(is_file("{attempt_dir(case.copy(), String(what))}/{CHANGING}"), "{what}: the attempt kept")
@@ -1067,7 +1124,7 @@ fn failing_late(dir: String, want: Recovered) {
             stores.block.push(path.file_name(file.copy()) ?? String(prefix))
         }
     }
-    retried_part_way(case, stores, ["can't be moved to"], want, "a journal that can't be moved")
+    retried_part_way(case, stores, ["can't be moved to"], want, "a journal that can't be moved", "is in the world, but the last step failed")
 }
 
 // A start that began applying the journal and didn't finish, as a store failed its 2nd write;
@@ -1103,7 +1160,7 @@ fn refused_part_way(dir: String, want: Recovered) {
         again.let_go()
         let Recovery.Retry(why) = r else panic("cal_1876: {what}: not retried: {lines}")
         check(why.contains(if unreadable { "can't be read" } else { "not elsewhere's" }), "{what}: why: {why}")
-        let told = if unreadable { "didn't finish" } else { "holds a recovery begun for the world world" }
+        let told = if unreadable { "couldn't be applied in full" } else { "holds a recovery begun for the world world" }
         check(lines.len() > 0 and lines[lines.len() - 1].message.contains(told), "{what}: the line: {lines}")
         same_tree(tree("{case}/world"), world, "{what}: the world")
         same_tree(tree("{case}/store"), store, "{what}: the store")
@@ -1159,7 +1216,7 @@ fn recover_plainly(case: String, through_store: bool, stamp: str, lines: mut Lis
         stores.let_go()
         return r
     }
-    return recover_in("{case}/rescue", "{case}/world", String("world"), String(stamp), none, Locale.En, mut lines)
+    return recover_in("{case}/rescue", "{case}/world", String("world"), String(stamp), none, Locale.En, mut lines, none)
 }
 
 // A world stopped cleanly, its journal gone, whose rescue folder holds what's named like an
@@ -1821,6 +1878,9 @@ fn matched_unclosed(dir: String, want: Recovered) {
         let world = tree("{case}/world")
         let store = tree("{case}/store")
         let rescue = tree("{case}/rescue")
+        let long_ago = Timestamp { unix_ms: 1000000000000 }
+        let files: List<String> = ["{case}/world/level.dat", "{case}/world/players/data/{UUID}.dat"]
+        for file in files { set_modified(file, long_ago)! }
         var stores = stores_for(case.copy(), true)
         stores.lone = true
         if failing {
@@ -1831,6 +1891,8 @@ fn matched_unclosed(dir: String, want: Recovered) {
         stores.let_go()
         if not failing {
             check(r == Recovery.Matched, "{what}: not matched: {lines}")
+            // Written again all the same, as the disk may not have what the system shows (CAL-2953).
+            for file in files { check(metadata_of(file)!.modified != long_ago, "{what}: {file} isn't written again") }
             for c in calls_in("{case}/recovery-calls") {
                 if c == "flush" {
                     flushes += 1
@@ -1958,7 +2020,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: die_at, fails: fails, block_flush: block_flush }
     var stores = if let world = pinned {
         owners.open_pinned(folder.copy(), world.copy(), id.dimension.copy(), factory, source.copy())!
@@ -1992,6 +2054,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     }
     let world_before = tree("{case}/world")
     let committed = tree("{case}/rescue")
+    chunk_store.set_call_bound_for_test(BLOCKED_NS)
     if block_flush {
         check(chunk_store.sync() != none, String("the blocked provider flush did not time out"))
         for line in chunk_store.untold() { lines.push(line.copy()) }
@@ -2001,6 +2064,7 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
             _ => panic("the blocked provider read did not time out"),
         }
     }
+    chunk_store.set_call_bound_for_test(PATIENT_NS)
     let opened = "open {id.world} {id.dimension}"
     check(calls_in("{case}/old") == [opened.copy(), String("blocked")], String("old call must still be running at its timeout"))
     check(calls_in("{case}/replacement").is_empty(), String("replacement opened beside the old call"))
@@ -2036,7 +2100,9 @@ fn live_case(case: String, die_at: u32, fails: bool, block_flush: bool) -> List<
     check(calls_in("{case}/old") == [opened.copy(), String("blocked"), String("returned"), String("close")], String("old instance did not close without further calls"))
     let replacement = calls_in("{case}/replacement")
     check(replacement.len() >= 3 and replacement[..3] == [opened, String("save region 1,0"), String("save entities 2,0")], "replacement didn't replay in order: {replacement}")
-    check(lines.len() == 1 and lines[0].message.contains("didn't answer"), "live fault lines: {lines}")
+    // One that can't be replaced has ended, and the log says that too.
+    check(lines.len() == (if fails { 2 } else { 1 }) and lines[0].message.contains("didn't answer"), "live fault lines: {lines}")
+    check(not fails or lines[1].message.contains("stopped working: no room left"), "the end isn't told of: {lines}")
     same_tree(tree("{case}/rescue"), committed, String("live replay changed the journals"))
     same_tree(tree("{case}/world"), world_before, String("live replay changed unrelated world data"))
     wal.close()
@@ -2089,17 +2155,19 @@ fn poi_journal(dir: String) {
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: 0, fails: false }
     var stores = owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source.copy())!
     var store = stores.take(RecordKind.Poi) else panic("no pinned POI store")
     let first = source.snapshot(id.copy())!
     check(first.len() == 1 and first[0].kind == RecordKind.Poi, String("the synced POI was not published"))
     check(store.write_journaled(first[0].copy(), mut lines) == none, String("the buffered POI save failed"))
+    store.set_call_bound_for_test(BLOCKED_NS)
     match store.read_chunk(pos_at(99), mut lines) {
         ChunkRead.Failed(e) => check(e.from_provider(), String("the POI fault did not come from the provider")),
         _ => panic("the blocked POI read did not time out"),
     }
+    store.set_call_bound_for_test(PATIENT_NS)
     let synced = tree("{case}/rescue")
     release.send(true)
     check(store.read(a, mut lines)! == some(tag.copy()), String("worker replacement lost the synced POI"))
@@ -2114,7 +2182,7 @@ fn poi_journal(dir: String) {
     let paths = journal_files(setup.folder.copy(), setup.prefix.copy())
     check(paths.len() == 1 and paths[0].0 > old[0].0, String("the POI journal was not compacted"))
     let before = tree("{case}/rescue")
-    match recover_in(setup.folder.copy(), folder, String("world"), String("2026-12-16_01-00-00"), none, Locale.En, mut lines) {
+    match recover_in(setup.folder.copy(), folder, String("world"), String("2026-12-16_01-00-00"), none, Locale.En, mut lines, none) {
         Recovery.Retry(_) => {},
         _ => panic("Anvil did not refuse a POI journal"),
     }
@@ -2138,6 +2206,8 @@ fn child(mode: String) {
         split_child(case, die_at, batch, variable("CAL_1876_CLEAR") == some(String("1")))
     } else if mode == "live" {
         _ = live_case(case, die_at, false, false)
+    } else if mode == "provider-batch" {
+        provider_batch_child(case, die_at)
     } else {
         recover_child(case, die_at)
     }
@@ -2284,15 +2354,17 @@ fn provider_recovery(dir: String) {
     let resume = Receiver<bool>()
     var release = resume.sender()
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let factory = StoredFactory { case: case.copy(), resume: Shared(resume), die_at: 0, fails: false }
     var stores = owners.open_pinned(folder.copy(), pin.world.copy(), id.dimension.copy(), factory, source)!
     var store = stores.take(RecordKind.Entities)!
     check(store.write_journaled(snapshot[0].copy(), mut lines) == none, "buffered provider save failed")
+    store.set_call_bound_for_test(BLOCKED_NS)
     match store.read_chunk(pos_at(99), mut lines) {
         ChunkRead.Failed(e) => check(e.from_provider(), "not a provider timeout"),
         _ => panic("blocked provider read did not time out"),
     }
+    store.set_call_bound_for_test(PATIENT_NS)
     let before = tree("{case}/rescue")
     check(calls_in("{case}/replacement").is_empty(), "replacement broke the writer fence")
     release.send(true)
@@ -2318,7 +2390,16 @@ struct LiveMutationFactory {
     case: String
     sections: bool = false
     conflict_delta: bool = true
+    empty_presence: bool = false
+    log_reads: bool = false
+    slow_ns: u64 = 0
     hold_first: Shared<Receiver<bool>>? = none
+    // The first instance's only.
+    die_at: u32 = 0
+    refuse_at: u32 = 0
+    fault_at: u32 = 0
+    // Each instance's.
+    fault_x: i32 = -1
     made: bool = false
 }
 
@@ -2326,8 +2407,9 @@ impl InstanceFactory for LiveMutationFactory {
     fn make(mut self) -> dyn StorageInstance {
         let hold = self.hold_first.take()
         let conflict = not self.made and self.sections and self.conflict_delta
+        let first = not self.made
         self.made = true
-        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, hold_read: hold }
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false, sections: self.sections, conflict_delta: conflict, empty_presence: self.empty_presence, log_reads: self.log_reads, slow_ns: self.slow_ns, hold_read: hold, die_at: if first { self.die_at } else { 0u32 }, refuse_at: if first { self.refuse_at } else { 0u32 }, fault_at: if first { self.fault_at } else { 0u32 }, fault_x: self.fault_x }
     }
 }
 
@@ -2344,19 +2426,29 @@ fn live_provider_mutations(dir: String, fail_sync: bool) {
     setup.provider_records = true
     var lines = List<Entry>()
     let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), source.copy(), mut lines)!
-    if fail_sync { journal.fail_next_sync() }
+    if fail_sync { journal.fail_syncs(1000000) }
     var owners = StoreOwners.new()
     let factory = LiveMutationFactory { case: case.copy() }
-    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory, journal)!
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory, WholeJournal { of: journal.copy() })!
     var store = stores.take(RecordKind.Entities)!
     let pos = pos_at(9)
     let writes: List<(ChunkPos, List<u8>?)> = [(pos, some(entities(pos, "live")))]
     let result = store.write(writes, 1, mut lines)
     if fail_sync {
-        check(not result.all_written(), "failed sync reported a successful write")
-        check(not store.write(writes, 2, mut lines).all_written(), "write continued after an uncertain sync")
+        // In memory till the journal has them (CAL-2891).
+        check(result.all_written(), "a save the journal can't have yet failed: {result.failed}")
+        check(store.write([(pos, some(entities(pos, "later")))], 2, mut lines).all_written(), "a second save the journal can't have yet failed")
         check(source.snapshot(id.copy())!.is_empty(), "failed sync published a mutation")
         check(store.read_revision(pos, mut lines) == RevisionRead.Absent, "provider was mutated before sync")
+        journal.fail_syncs(0)
+        var checkpoint = stores.checkpoint()!
+        checkpoint.retry(PATIENT_NS, mut lines)
+        let snapshot = source.snapshot(id.copy())!
+        check(snapshot.len() == 1, "the journal has {snapshot.len()} mutations once it can be written, not the last")
+        // The pass that puts it in the journal leaves it to the next to give.
+        checkpoint.retry(PATIENT_NS, mut lines)
+        check(source.snapshot(id.copy())!.len() == 1, "giving the provider what the journal has put it there again")
+        check(store.read_revision(pos, mut lines) == RevisionRead.Found(snapshot[0].provider!.next, some(entities_nbt(pos, "later"))), "the provider doesn't have the last save once the journal can be written")
     } else {
         check(result.all_written(), "live provider save failed: {result.failed}, {lines}")
         check(store.write([(pos, none)], 2, mut lines).all_written(), "live provider delete failed")
@@ -2384,7 +2476,7 @@ fn section_provider_recovery(dir: String) {
     var lines = List<Entry>()
     let journal = LiveProviderJournal.open(setup, folder, id.dimension, source.copy(), mut lines)!
     var owners = StoreOwners.new()
-    owners.set_call_bound_for_test(600000000)
+    owners.set_call_bound_for_test(PATIENT_NS)
     let resume = Receiver<bool>()
     var release = resume.sender()
     var stores = owners.open_pinned(folder, pin.world, id.dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, hold_first: some(Shared(resume)) }, journal)!
@@ -2395,11 +2487,11 @@ fn section_provider_recovery(dir: String) {
     var state = SectionState()
     state.sections.insert(0, [0u8; 64])
     state.sections.insert(1, [1u8; 4096])
-    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "initial section snapshot")
+    check(checkpoint.write(RecordKind.Chunk, pos, Contents.Sections(state.copy()), mut lines) == Checkpointed.Saved, "initial section snapshot")
     let record_file = "{case}/store/0/region/9.0.nbt"
     let prior = read(record_file.copy())!
     state.sections[0][0] = 2
-    check(checkpoint.write_sections(pos, state.copy(), mut lines) == none, "delta conflict did not retry with a snapshot")
+    check(checkpoint.write(RecordKind.Chunk, pos, Contents.Sections(state.copy()), mut lines) == Checkpointed.Saved, "delta conflict did not retry with a snapshot")
     state.metadata.insert("clock", [3u8])
     var chunk_store = stores.take(RecordKind.Chunk)!
     check(chunk_store.write([(pos, some(state.encode_snapshot()!))], 0, mut lines).all_written(), "held section write failed")
@@ -2410,10 +2502,12 @@ fn section_provider_recovery(dir: String) {
     write(record_file.copy(), prior)!
     let journal_tree = tree("{case}/rescue")
     let calls_before = calls_in("{case}/live-calls").len()
+    chunk_store.set_call_bound_for_test(BLOCKED_NS)
     match chunk_store.read_revision(pos_at(99), mut lines) {
         RevisionRead.Failed(true, _) => {},
         got => panic("expected a provider read timeout: {got}"),
     }
+    chunk_store.set_call_bound_for_test(PATIENT_NS)
     check(calls_in("{case}/live-calls").len() == calls_before + 1, "replacement opened before the timed-out call returned")
     release.send(true)
     let applied = read_section_state(expected.copy())!
@@ -2426,7 +2520,9 @@ fn section_provider_recovery(dir: String) {
         check(store.close() == none, "section provider didn't release {kind}")
     }
     check_rescue_handles_closed("{case}/rescue")
+    // As a crash before the last flush leaves them.
     write(record_file.copy(), prior)!
+    put_tree("{case}/rescue", journal_tree)
     var recovery = stores_for(case.copy(), false)
     recovery.named = id.world.copy()
     recovery.sections = true
@@ -2467,7 +2563,7 @@ fn section_save_gate(dir: String) {
     var lines = List<Entry>()
     let journal = LiveProviderJournal.open(setup, folder, dimension, source.copy(), mut lines)!
     var owners = StoreOwners.new()
-    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, conflict_delta: false }, journal)!
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, conflict_delta: false }, WholeJournal { of: journal })!
     check(stores.open_provider(mut lines) == none, "section save provider did not open")
     let net = Net.new()!
     let context = section_checkpoint_context()
@@ -2531,9 +2627,9 @@ fn provider_checkpoint(dir: String, fail_sync: bool) {
     setup.provider_records = true
     var lines = List<Entry>()
     let journal = LiveProviderJournal.open(setup, folder, dimension, source.copy(), mut lines)!
-    if fail_sync { journal.fail_next_sync() }
+    if fail_sync { journal.fail_syncs(1000000) }
     var owners = StoreOwners.new()
-    var stores = owners.open_pinned(folder, pin.world, dimension, LiveMutationFactory { case: case.copy() }, journal)!
+    var stores = owners.open_pinned(folder, pin.world, dimension, LiveMutationFactory { case: case.copy() }, WholeJournal { of: journal.copy() })!
     let net = Net.new()!
     var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
     saving.open_journal(saver(case))
@@ -2544,10 +2640,11 @@ fn provider_checkpoint(dir: String, fail_sync: bool) {
         Save.Poi(String("dimensions/minecraft/overworld/poi"), pos, compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])),
     ], batch_seq: 1)
     saving.wait()
-    let snapshot = source.snapshot(id)!
+    let snapshot = source.snapshot(id.copy())!
     let seq = saving.take_journal_durable()
     if fail_sync {
-        check(seq == 0 and snapshot.is_empty(), "failed format-5 sync released the saver checkpoint")
+        // The store has them in memory, and the saver goes on (CAL-2891).
+        check(seq == 1 and snapshot.is_empty(), "a store's own journal that can't be written stopped the saver, or has records: {seq}")
     } else {
         check(seq == 1 and snapshot.len() == 2, "checkpoint acknowledged without synced provider records")
         check(snapshot[0].kind == RecordKind.Entities and snapshot[1].kind == RecordKind.Poi, "wrong kinds in provider checkpoint")
@@ -2556,8 +2653,492 @@ fn provider_checkpoint(dir: String, fail_sync: bool) {
         }
     }
     var entities_store = stores.take(RecordKind.Entities)!
-    if fail_sync { check(entities_store.read_revision(pos, mut lines) == RevisionRead.Absent, "failed checkpoint changed provider data") }
+    if fail_sync {
+        check(entities_store.read_revision(pos, mut lines) == RevisionRead.Absent, "failed checkpoint changed provider data")
+        journal.fail_syncs(0)
+        var checkpoint = stores.checkpoint()!
+        // Once to put them in the journal, and once to give them.
+        checkpoint.retry(PATIENT_NS, mut lines)
+        checkpoint.retry(PATIENT_NS, mut lines)
+        let later = source.snapshot(id)!
+        check(later.len() == 2 and entities_store.read_revision(pos, mut lines) != RevisionRead.Absent, "the checkpoint never reached the provider once its journal could be written: {later.len()}")
+    }
     check(entities_store.close() == none and stores.drain_rest().is_empty(), "checkpoint stores did not close")
+}
+
+fn live_provider_batched_mutations(dir: String) {
+    let case = "{dir}/live-provider-batch"
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(PATIENT_NS)
+    let factory = LiveMutationFactory { case: case.copy() }
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory, journal.copy())!
+    var store = stores.take(RecordKind.Entities)!
+    check(store.write([(pos_at(40), some(entities(pos_at(40), "first")))], 0, mut lines).all_written(), "the first provider save failed: {lines}")
+    let syncs_before = journal.syncs()
+
+    // 1. Sixteen distinct entity saves sync the provider rescue journal once.
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..16i32 {
+        let pos = pos_at(i)
+        writes.push((pos, some(entities(pos, "batch"))))
+    }
+    let result = store.write(writes, 1, mut lines)
+    check(result.all_written(), "batched provider saves failed: {result.failed}, {lines}")
+    check(journal.syncs() == syncs_before + 1, "expected 1 sync for 16 entity writes, got {journal.syncs() - syncs_before}")
+    let paths = journal_files("{case}/rescue", "entities-provider-minecraft_overworld")
+    check(paths.len() == 1, "expected 1 provider journal file")
+    let parsed = read_provider_journal(read(paths[0].1.copy())!)
+    check(parsed.batches.len() == 2 and parsed.batches[1].records.len() == 16, "expected 1 journal batch with 16 records after the first save, got {parsed.batches.len()} batches")
+
+    // 2. Duplicate keys in a single write split across consecutive batches so revisions chain.
+    let dup = pos_at(0)
+    let other = pos_at(1)
+    let mixed: List<(ChunkPos, List<u8>?)> = [
+        (dup, some(entities(dup, "updated-0"))),
+        (dup, none),
+        (other, some(entities(other, "updated-1"))),
+    ]
+    let mixed_res = store.write(mixed, 2, mut lines)
+    check(mixed_res.all_written(), "duplicate-key mixed batch failed: {mixed_res.failed}, {lines}")
+    check(journal.syncs() == syncs_before + 3, "a key named twice wasn't split in two batches: {journal.syncs() - syncs_before} syncs")
+    match store.read_revision(dup, mut lines) {
+        RevisionRead.Found(_, none) => {},
+        got => panic("duplicate save+delete did not leave a tombstone: {got}"),
+    }
+    match store.read_revision(other, mut lines) {
+        RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(other, "updated-1"), "the record beside the repeated key holds something else"),
+        got => panic("the record beside the repeated key wasn't saved: {got}"),
+    }
+    let snap = source.snapshot(id.copy())!
+    check(snap.len() == 20, "expected 20 journaled provider mutations, got {snap.len()}")
+
+    // 3. More records than one call holds go in two.
+    var many = List<(ChunkPos, List<u8>?)>()
+    for i in 200..720i32 {
+        many.push((pos_at(i), some(entities(pos_at(i), "many"))))
+    }
+    check(store.write(many, 3, mut lines).all_written(), "520 provider saves failed: {lines}")
+    check(journal.syncs() == syncs_before + 5, "expected 2 syncs for 520 saves, got {journal.syncs() - syncs_before - 3}")
+
+    // 4. The saver's saves are batched too: the first alone, to see how long one takes, then the rest
+    // of them, and those of the next batch, in a call each.
+    var checkpoint = stores.checkpoint()!
+    let cp_syncs = journal.syncs()
+    for (first, syncs) in [(800i32, 2u64), (820i32, 1u64)] {
+        let before = journal.syncs()
+        check(all_saved(checkpoint.write_batch(RecordKind.Poi, checkpoint_items(first, 10), mut lines), 10), "a batch of the saver's failed: {lines}")
+        check(journal.syncs() == before + syncs, "expected {syncs} syncs for 10 saves of the saver's, got {journal.syncs() - before}")
+    }
+    check(journal.syncs() == cp_syncs + 3, String("the saver's batches synced more than they should"))
+
+    // 5. A batch whose sync fails is kept in memory, without mutating the provider, and goes once the
+    // journal can be written (CAL-2891). So is one of the saver's.
+    journal.fail_syncs(1000000)
+    check(all_saved(checkpoint.write_batch(RecordKind.Poi, checkpoint_items(840, 10), mut lines), 10), "a batch of the saver's that the journal can't have yet failed: {lines}")
+    check(checkpoint.waiting().aside == 10, "expected 10 saves in memory, got {checkpoint.waiting()}")
+    let fail_batch: List<(ChunkPos, List<u8>?)> = [
+        (pos_at(30), some(entities(pos_at(30), "fail-30"))),
+        (pos_at(31), some(entities(pos_at(31), "fail-31"))),
+    ]
+    let fail_res = store.write(fail_batch, 4, mut lines)
+    check(fail_res.all_written(), "records of a batch the journal can't have yet failed: {fail_res.failed}")
+    check(store.read_revision(pos_at(30), mut lines) == RevisionRead.Absent, "failed batch mutated first record")
+    check(store.read_revision(pos_at(31), mut lines) == RevisionRead.Absent, "failed batch mutated second record")
+    journal.fail_syncs(0)
+    // Once to put them in the journal, and once to give them.
+    checkpoint.retry(PATIENT_NS, mut lines)
+    checkpoint.retry(PATIENT_NS, mut lines)
+    let left = checkpoint.waiting()
+    check(left.aside == 0 and left.held == 0, "saves still wait once the journal can be written: {left}")
+    var points = stores.take(RecordKind.Poi)!
+    for i in 840..850i32 {
+        match points.read_revision(pos_at(i), mut lines) {
+            RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(pos_at(i), "saver"), "record {i} isn't what the saver's failed batch had"),
+            got => panic("record {i} of the saver's failed batch never reached the provider: {got}"),
+        }
+    }
+    check(points.close() == none, String("the points of interest didn't close"))
+    for (i, name) in [(30i32, "fail-30"), (31i32, "fail-31")] {
+        match store.read_revision(pos_at(i), mut lines) {
+            RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(pos_at(i), name), "record {i} isn't what the failed batch had"),
+            got => panic("record {i} of the failed batch never reached the provider: {got}"),
+        }
+    }
+    check(store.close() == none and stores.drain_rest().is_empty(), "batched provider didn't close")
+}
+
+fn all_saved(came: List<Checkpointed>, count: usize) -> bool {
+    for c in came { if c != Checkpointed.Saved { return false } }
+    return came.len() == count
+}
+
+// Entity chunks from `first`, `count` of them, as the saver has them for a provider.
+fn checkpoint_items(first: i32, count: i32) -> List<(ChunkPos, Contents)> {
+    var items = List<(ChunkPos, Contents)>()
+    for i in first..first + count { items.push((pos_at(i), Contents.Nbt(some(entities_nbt(pos_at(i), "saver"))))) }
+    return items
+}
+
+// What `count` entity chunks saved at once by the saver come to with the provider `factory` makes,
+// after one by itself, where a call to it may take `bound` nanoseconds, what was logged, and how many calls they took,
+// each of which syncs the journal once.
+fn checkpoint_batch(case: String, factory: LiveMutationFactory, count: i32, bound: u64) -> (List<Checkpointed>, List<Entry>, u64) {
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    write("{case}/world-id", id.world.to_bytes())!
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), LiveJournal.new("world", id.world.copy()), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(bound)
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory.copy(), journal.copy())!
+    var checkpoint = stores.checkpoint()!
+    check(all_saved(checkpoint.write_batch(RecordKind.Entities, checkpoint_items(50, 1), mut lines), 1), "{case}: the first save failed: {lines}")
+    let before = journal.syncs()
+    let came = checkpoint.write_batch(RecordKind.Entities, checkpoint_items(100, count), mut lines)
+    let calls = journal.syncs() - before
+    check(came.len() == usize.wrap(count), "{case}: {came.len()} results for {count} saves")
+    var store = stores.take(RecordKind.Entities)!
+    for i in 0..count {
+        if came[usize.wrap(i)] != Checkpointed.Saved { continue }
+        match store.read_revision(pos_at(100 + i), mut lines) {
+            RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(pos_at(100 + i), "saver"), "{case}: record {i} isn't what was saved"),
+            got => panic("{case}: record {i} wasn't saved: {got}, {lines}"),
+        }
+    }
+    check(store.close() == none and stores.drain_rest().is_empty(), "{case}: the provider didn't close")
+    return (came, lines, calls)
+}
+
+// A slow provider gets its saves in calls that each take no more than about a hundredth of what a call may, so it's
+// never held to be stuck. One that faults in the middle of a batch loses nothing, and a record that faults
+// every instance is the only one that isn't saved.
+fn saver_batches(dir: String) {
+    let slow = "{dir}/saver-batch-slow"
+    // At most 20 of 60 ms each fit in a hundredth of the bound, and fewer where the disk or the machine is slow. The
+    // bound itself is far longer than a busy machine holds up a call (CAL-3198).
+    let (kept, said, calls) = checkpoint_batch(slow.copy(), LiveMutationFactory { case: slow, slow_ns: 60000000 }, 100, 120000000000)
+    check(all_saved(kept, 100) and said.is_empty(), "a slow provider's saves: {kept}, {said}")
+    check(calls >= 5, "a slow provider got 100 saves in {calls} calls")
+    let faulted = "{dir}/saver-batch-faulted"
+    let (again, _, _) = checkpoint_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, PATIENT_NS)
+    check(all_saved(again, 6), "a fault in a batch of the saver's lost records: {again}")
+    let unread = "{dir}/saver-batch-unread"
+    let (rest, _, _) = checkpoint_batch(unread.copy(), LiveMutationFactory { case: unread, fault_x: 103 }, 6, PATIENT_NS)
+    for i in 0..rest.len() {
+        let as_it_should = if i == 3 { if let Checkpointed.Unheard(_) = rest[i] { true } else { false } } else { rest[i] == Checkpointed.Saved }
+        check(as_it_should, "a record that faults the instance, with others: {rest}")
+    }
+}
+
+// Two saves of one record in a batch, of which the newer can't be made, as its folder has no chunk
+// context: the older is saved, but the record isn't, so a barrier says so. The older is one of
+// points of interest, which needs no context. With `shared` the provider's records are in the saver's
+// journal, which can't be written at first, so the older waits in memory till it can, and with `apart`
+// it does so since the batch before.
+fn outdated_checkpoint(dir: String, shared: bool, apart: bool) {
+    let case = "{dir}/checkpoint-outdated-{shared}-{apart}"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    var owners = StoreOwners.new()
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/players/data" }, folder.copy(), net.waker()!)
+    let factory = LiveMutationFactory { case: case.copy() }
+    var stores = if shared {
+        let source = LiveJournal.new("world", folder)
+        let playback = source.for_provider(id.world.copy())
+        saving.open_journal_with(saver(case), some(source))
+        owners.open_pinned(folder, pin.world, dimension, factory, playback)!
+    } else {
+        var setup = entity_log(case)
+        setup.prefix = String("entities-provider-minecraft_overworld")
+        setup.provider_records = true
+        var lines = List<Entry>()
+        let journal = LiveProviderJournal.open(setup, folder, dimension, LiveJournal.new("world", id.world), mut lines)!
+        saving.open_journal(saver(case))
+        owners.open_pinned(folder, pin.world, dimension, factory, journal)!
+    }
+    saving.provider(dimension.copy(), if shared { stores.shared_checkpoint()! } else { stores.checkpoint()! })
+    if shared { saving.fail_journal_syncs(1000000) }
+    // Both are saves of one record, the newer a chunk's with no context to make its bytes with.
+    let points = String("dimensions/minecraft/overworld/poi")
+    let context = section_checkpoint_context()
+    let whole = Whole { chunk: Shared(Chunk.new(context.table, -64, 24, context.format.plains)), rest: PackedRest.of(ChunkRest.empty(24)), light_on: false }
+    let older = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])
+    var flusher = saving.flusher()
+    for (tick, newer_fails) in [(2u64, true), (3u64, false)] {
+        var saves = [Save.Poi(points.copy(), pos_at(9), older.copy())].to_list()
+        if apart and newer_fails {
+            saving.snapshot(1, saves, batch_seq: 1)
+            saving.wait()
+            saves = []
+        }
+        if newer_fails { saves.push(Save.Chunk(points.copy(), pos_at(9), some(whole.copy()))) }
+        saving.snapshot(tick, saves, batch_seq: tick)
+        saving.wait()
+        if shared and newer_fails {
+            check(not is_file("{case}/store/0/poi/9.0.nbt"), "the older save went ahead of the journal")
+            saving.fail_journal_syncs(0)
+        }
+        for _ in 0..2 {
+            var barrier = flusher.ask()
+            check(barrier.wait() == some(not newer_fails), "a barrier after a save whose newer one fails: {newer_fails}, {shared}, {apart}")
+        }
+        check(is_file("{case}/store/0/poi/9.0.nbt"), "the older save isn't in the store: {newer_fails}, {shared}, {apart}")
+    }
+    check(stores.drain_rest().is_empty(), "the outdated checkpoint's stores did not close")
+}
+
+// Writes the entity chunk at 50 by itself, then those from 0 to `count` in one batch, to the
+// provider `factory` makes, and hands back what failed of the batch. The first `kept` of them, but
+// for `lost`, then hold what was written.
+fn provider_batch(case: String, factory: LiveMutationFactory, count: i32, kept: i32, lost: i32) -> List<(ChunkPos, String)> {
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    write("{case}/world-id", id.world.to_bytes())!
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), LiveJournal.new("world", id.world.copy()), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(PATIENT_NS)
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory.copy(), journal.copy())!
+    var store = stores.take(RecordKind.Entities)!
+    check(store.write([(pos_at(50), some(entities(pos_at(50), "first")))], 0, mut lines).all_written(), "{case}: the first save failed: {lines}")
+    let syncs = journal.syncs()
+    var records = List<(ChunkPos, List<u8>?)>()
+    for i in 0..count { records.push((pos_at(i), some(entities(pos_at(i), "batch")))) }
+    let result = store.write(records, 1, mut lines)
+    if factory.fault_at == 0 and factory.fault_x < 0 {
+        check(journal.syncs() == syncs + 1, "{case}: the batch wasn't one sync")
+    }
+    for i in 0..kept {
+        if i == lost { continue }
+        match store.read_revision(pos_at(i), mut lines) {
+            RevisionRead.Found(_, some(nbt)) => check(nbt == entities_nbt(pos_at(i), "batch"), "{case}: record {i} isn't what was saved"),
+            got => panic("{case}: record {i} wasn't saved: {got}, {lines}"),
+        }
+    }
+    check(store.close() == none and stores.drain_rest().is_empty(), "{case}: the provider didn't close")
+    return result.failed.copy()
+}
+
+// A batch whose fourth record the provider refuses once, which it has by the close (CAL-2828), one
+// the instance faults at, and one with a record whose load faults every instance: only that one
+// fails.
+fn provider_batch_failures(dir: String) {
+    let refused = "{dir}/provider-batch-refused"
+    let after = provider_batch(refused.copy(), LiveMutationFactory { case: refused.copy(), refuse_at: 5 }, 6, 6, 3)
+    check(after.is_empty(), "a refused record of a batch isn't kept: {after}")
+    check(read("{refused}/store/0/entities/3.0.nbt")![16..].copy() == entities_nbt(pos_at(3), "batch"), "a refused record of a batch isn't saved by the close")
+    let faulted = "{dir}/provider-batch-faulted"
+    let none_lost = provider_batch(faulted.copy(), LiveMutationFactory { case: faulted, fault_at: 5 }, 6, 6, -1)
+    check(none_lost.is_empty(), "a fault in a batch lost records: {none_lost}")
+    let unread = "{dir}/provider-batch-unread"
+    let one_lost = provider_batch(unread.copy(), LiveMutationFactory { case: unread, fault_x: 3 }, 6, 6, 3)
+    check(one_lost.len() == 1 and one_lost[0].0 == pos_at(3), "a record that faults the instance took others with it: {one_lost}")
+}
+
+fn provider_batch_child(case: String, die_at: u32) {
+    _ = provider_batch(case.copy(), LiveMutationFactory { case: case.copy(), die_at: die_at }, 4, 4, -1)
+}
+
+// The server gone at each write of a batch to a provider: recovery has all of its records, as they
+// were synced before the first was written.
+fn provider_batch_cut_off(dir: String) {
+    // The instance's open is the first call and the lone save the second.
+    for cut in 3u32..7u32 {
+        let case = "{dir}/provider-batch-cut-{cut}"
+        run_child("provider-batch", case.copy(), cut, false, false, "a provider batch cut at {cut}")
+        let world = String.from_utf8(read("{case}/world-id")!)!
+        var stores = stores_for(case.copy(), false)
+        stores.named = world.copy()
+        var lines = List<Entry>()
+        match recover_as(case.copy(), mut stores, world, "2026-12-22_02-00-00", mut lines) {
+            Recovery.Done(_) => {},
+            _ => panic("a provider batch cut at {cut}: not recovered: {lines}"),
+        }
+        stores.let_go()
+        for i in 0..4i32 {
+            let held = read("{case}/store/0/entities/{i}.0.nbt")!
+            check(held[16..].copy() == entities_nbt(pos_at(i), "batch"), "a provider batch cut at {cut}: record {i} isn't what was saved")
+        }
+    }
+}
+
+fn live_section_batched_mutations(dir: String) {
+    let case = "{dir}/live-section-batch"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension.copy(), source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(PATIENT_NS)
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), LiveMutationFactory { case: case.copy(), sections: true, conflict_delta: true }, journal.copy())!
+    check(stores.open_provider(mut lines) == none, "batched section provider open")
+    var chunk_store = stores.take(RecordKind.Chunk)!
+    var first = SectionState()
+    first.sections.insert(0, [200u8; 64])
+    check(chunk_store.write_owned([(pos_at(40), some(first.encode_snapshot()!))], 0, mut lines).all_written(), "the first section save failed: {lines}")
+
+    // 1. Sixteen distinct section snapshots sync in one rescue-journal batch.
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..16i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 1); 64])
+        writes.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    let res1 = chunk_store.write_owned(writes, 1, mut lines)
+    check(res1.all_written(), "batched section snapshots failed: {res1.failed}, {lines}")
+    let prefix = "entities-sections-{hex(dimension.to_bytes())}"
+    let paths = journal_files("{case}/rescue", prefix)
+    check(paths.len() == 1, "missing batched section journal")
+    let parsed1 = read_section_journal(read(paths[0].1.copy())!)
+    check(parsed1.batches.len() == 2 and parsed1.batches[1].records.len() == 16, "expected 1 section journal batch with 16 records after the first save, got {parsed1.batches.len()} batches")
+    let syncs_before = journal.syncs()
+
+    // 2. Mixed follow-up batch: 1 unchanged no-op, 1 delta-conflict retry (first delta), and 2 normal deltas.
+    var updates = List<(ChunkPos, List<u8>?)>()
+    var unchanged = SectionState()
+    unchanged.sections.insert(0, [1u8; 64])
+    updates.push((pos_at(0), some(unchanged.encode_snapshot()!)))
+    for i in 1..4i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 100); 64])
+        updates.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    let res2 = chunk_store.write_owned(updates, 2, mut lines)
+    check(res2.all_written(), "batched section delta updates failed: {res2.failed}, {lines}")
+    check(journal.syncs() == syncs_before + 2, "expected a sync for the deltas and one for the retried snapshot, got {journal.syncs() - syncs_before}")
+    // pos_at(0) was unchanged (revision 1), pos_at(1..3) advanced to revision 2 (pos_at(1) via conflict snapshot retry).
+    match chunk_store.read_revision(pos_at(0), mut lines) {
+        RevisionRead.Sections(_, st) => check(st.revision == 1, "unchanged chunk advanced revision"),
+        got => panic("unexpected read for unchanged chunk: {got}"),
+    }
+    for i in 1..4i32 {
+        match chunk_store.read_revision(pos_at(i), mut lines) {
+            RevisionRead.Sections(_, st) => check(st.revision == 2 and st.sections[0][0] == u8.wrap(i + 100), "updated chunk {i} mismatch"),
+            got => panic("unexpected read for updated chunk {i}: {got}"),
+        }
+    }
+    let snap = source.snapshot(id)!
+    check(snap.len() == 20, "expected 17 initial + 3 updated section records (with conflict folded), got {snap.len()}")
+    check(chunk_store.close() == none and stores.drain_rest().is_empty(), "batched section provider didn't close")
+}
+
+fn count_call(calls: List<String>, needle: String) -> usize {
+    var n = 0usize
+    for c in calls {
+        if c == needle { n += 1 }
+    }
+    return n
+}
+
+fn live_provider_caches_presence_and_revisions(dir: String) {
+    let case = "{dir}/live-provider-cache"
+    begun_world(case)
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), "test-store", 1)!
+    let dimension = String("minecraft:overworld")
+    let id = StoreId { world: pin.world.to_string(), dimension: dimension.copy() }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case)
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder, dimension.copy(), source.copy(), mut lines)!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(PATIENT_NS)
+    let factory = LiveMutationFactory {
+        case: case.copy(),
+        sections: true,
+        conflict_delta: false,
+        empty_presence: true,
+        log_reads: true,
+    }
+    var stores = owners.open_pinned(folder, pin.world, dimension.copy(), factory, journal)!
+    check(stores.open_provider(mut lines) == none, "cached provider open")
+    var chunk_store = stores.take(RecordKind.Chunk)!
+    var entity_store = stores.take(RecordKind.Entities)!
+    var poi_store = stores.take(RecordKind.Poi)!
+
+    // 1. Presence on an empty region caches absent bits so fresh section writes skip load_revision.
+    let bits = chunk_store.presence(ChunkPos { x: 0, z: 0 }, mut lines)
+    check(bits.len() == 16 and bits[0] == 0u64, "expected empty region presence bitmap")
+    var writes = List<(ChunkPos, List<u8>?)>()
+    for i in 0..8i32 {
+        var state = SectionState()
+        state.sections.insert(0, [u8.wrap(i + 1); 64])
+        writes.push((pos_at(i), some(state.encode_snapshot()!)))
+    }
+    check(chunk_store.write_owned(writes, 1, mut lines).all_written(), "cached fresh section saves failed: {lines}")
+    let calls1 = calls_in("{case}/live-calls")
+    check(count_call(calls1, String("presence region 0,0")) == 1, "expected 1 presence call: {calls1}")
+    for i in 0..8i32 {
+        check(count_call(calls1, "load_revision region {i},0") == 0, "fresh section save {i} redundantly called load_revision: {calls1}")
+    }
+
+    // 2. After an Entities write, subsequent updates and deletes reuse the cached revision.
+    let epos = pos_at(10)
+    check(entity_store.write([(epos, some(entities(epos, "v1")))], 2, mut lines).all_written(), "first entity save failed: {lines}")
+    let calls2 = calls_in("{case}/live-calls")
+    let after_first = count_call(calls2, String("load_revision entities 10,0"))
+    check(after_first == 1, "expected 1 initial load_revision for entities 10,0, got {after_first}: {calls2}")
+    check(entity_store.write([(epos, some(entities(epos, "v2")))], 3, mut lines).all_written(), "second entity save failed: {lines}")
+    check(entity_store.write([(epos, none)], 4, mut lines).all_written(), "entity delete failed: {lines}")
+    let calls3 = calls_in("{case}/live-calls")
+    check(count_call(calls3, String("load_revision entities 10,0")) == after_first, "cached entity update/delete redundantly called load_revision: {calls3}")
+    match entity_store.read_revision(epos, mut lines) {
+        RevisionRead.Found(_, none) => {},
+        got => panic("expected entity tombstone after cached delete, got {got}"),
+    }
+
+    // 3. An absent POI load caches absence so the subsequent first POI write skips load_revision.
+    let ppos = pos_at(5)
+    check(poi_store.read_revision(ppos, mut lines) == RevisionRead.Absent, "expected absent POI")
+    let calls4 = calls_in("{case}/live-calls")
+    let poi_reads_before = count_call(calls4, String("load_revision poi 5,0"))
+    check(poi_reads_before == 1, "expected 1 explicit POI read_revision, got {poi_reads_before}")
+    let poi_tag = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Sections", compound([]))])
+    let poi_bytes = encode_tag(poi_tag, Compression.Deflate)
+    check(poi_store.write([(ppos, some(poi_bytes))], 5, mut lines).all_written(), "first POI save failed: {lines}")
+    let calls5 = calls_in("{case}/live-calls")
+    check(count_call(calls5, String("load_revision poi 5,0")) == poi_reads_before, "first POI save after absent load redundantly called load_revision: {calls5}")
+
+    check(chunk_store.close() == none, "chunk store close failed")
+    check(entity_store.close() == none, "entity store close failed")
+    check(poi_store.close() == none, "poi store close failed")
+    check(stores.drain_rest().is_empty(), "leftover stores after close")
 }
 
 pub fn main() {
@@ -2571,6 +3152,15 @@ pub fn main() {
     provider_recovery(dir.copy())
     live_provider_mutations(dir.copy(), false)
     live_provider_mutations(dir.copy(), true)
+    live_provider_batched_mutations(dir.copy())
+    live_section_batched_mutations(dir.copy())
+    live_provider_caches_presence_and_revisions(dir.copy())
+    provider_batch_failures(dir.copy())
+    saver_batches(dir.copy())
+    outdated_checkpoint(dir.copy(), false, false)
+    outdated_checkpoint(dir.copy(), true, false)
+    outdated_checkpoint(dir.copy(), true, true)
+    provider_batch_cut_off(dir.copy())
     section_provider_recovery(dir.copy())
     section_save_gate(dir.copy())
     provider_checkpoint(dir.copy(), false)

@@ -1,0 +1,102 @@
+module test.cal_2838
+
+// CAL-2838: a chunk is let go, and wanted again, while what the generator made of it is on its way
+// to the level. However far it was wanted before and is wanted now, for its starts only, decorated
+// or finished, it's finished once its holder is to be full. A recording of it replays the same.
+
+import server.link.{Link}
+import std.net.{Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on, stopped}
+
+const END: usize = 2
+const IN_END: str = "execute in minecraft:the_end run"
+// The chunks looked at, and a chunk to force load for each way they're wanted: eight chunks from
+// them, three and two.
+const X: i32 = 2
+const ROWS: [i32; 3] = [-1, 0, 1]
+const WAYS: [(str, str); 3] = [("starts", "160 0"), ("decorated", "80 0"), ("finished", "64 0")]
+
+// Runs `command`, with nothing the chunk threads did taken in.
+fn told(rig: mut Rig, command: String, want: str) {
+    rig.server.rcon(command.copy())
+    let said = rig.server.rcon_reply()
+    assert(said.contains(want), "{command}: {said}")
+}
+
+fn held(rig: Rig) -> usize {
+    return ROWS.count(|z| rig.server.chunk_lifecycle_for_test(END, X, z).2)
+}
+
+fn decorated(rig: Rig) -> usize {
+    return ROWS.count(|z| rig.server.chunk_decorated_for_test(END, X, z))
+}
+
+fn full(rig: Rig) -> usize {
+    return ROWS.count(|z| rig.server.chunk_full_for_test(END, X, z))
+}
+
+// The chunks wanted as `first`, let go once the generator has handed over all that was asked for,
+// wanted as `again` before the level takes that in, and then finished. Where it `records`, its log.
+fn ran(v: Vanilla, first: (str, str), again: (str, str), records: bool) -> List<u8> {
+    let way = "{first.0} then {again.0}, {if records { "recorded" } else { "live" }}"
+    let net = Net.new()!
+    let link = if records { Link.record(net) } else { Link.live(net) }
+    let server = open_server_on(v, link, "{WORLDS}/cal2838", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Alice"))
+    told(mut rig, "{IN_END} forceload add {first.1}", "force loaded")
+    let start = unsafe { Instant.now() }
+    while rig.server.hold_chunk_reads_for_test(END) > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{way}: the generator handed nothing over")
+        unsafe { sleep(1000000) }
+    }
+    assert(held(rig) == 3 and decorated(rig) == 0 and full(rig) == 0, "{way}: {held(rig)} chunks held, {decorated(rig)} decorated, {full(rig)} full")
+    told(mut rig, "{IN_END} forceload remove {first.1}", "Unmarked")
+    for _ in 0..20 {
+        if held(rig) == 0 { break }
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+    }
+    assert(held(rig) == 0, "{way}: {held(rig)} chunks still held")
+    told(mut rig, "{IN_END} forceload add {again.1}", "force loaded")
+    // Held again, with what was made of them still to be taken in.
+    let out = ROWS.count(|z| rig.server.chunk_asked_for_test(END, X, z))
+    assert(held(rig) == 3 and decorated(rig) == 0 and full(rig) == 0, "{way}: {held(rig)} chunks held again, {decorated(rig)} decorated, {full(rig)} full")
+    assert(out == 3 or (first.0 == "starts" and again.0 == "starts"), "{way}: {out} of 3 chunks still on their way")
+    rig.settle()
+    if first.0 == "decorated" and again.0 != "finished" {
+        assert(decorated(rig) == 3, "{way}: {decorated(rig)} of 3 chunks came decorated")
+    }
+    rig.server.rcon("{IN_END} forceload add {WAYS[2].1}")
+    for _ in 0..20 {
+        if full(rig) == 3 { break }
+        rig.tick()
+    }
+    assert(full(rig) == 3 and decorated(rig) == 0, "{way}: {full(rig)} of 3 chunks finished, {decorated(rig)} left decorated")
+    _ = rig.server.take_logs()
+    let log = if records { rig.server.take_log() } else { List<u8>() }
+    stopped(mut rig)
+    return log
+}
+
+fn replayed(v: Vanilla, log: own List<u8>, way: str) {
+    var server = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal2838-replay", true, false)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, "{way}: {report.to_string()}")
+    let finished = ROWS.count(|z| server.chunk_full_for_test(END, X, z))
+    assert(finished == 3, "{way}: {finished} of 3 chunks finished in the replay")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for first in WAYS {
+        for again in WAYS {
+            _ = ran(v, first, again, false)
+            if first.0 == "decorated" { replayed(v, ran(v, first, again, true), again.0) }
+        }
+    }
+    println("ok")
+}

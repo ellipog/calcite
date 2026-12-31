@@ -1,0 +1,1047 @@
+/// Plugins read world state, game rules and clocks, including their own pending changes.
+/// The server reports changes from commands, weather, sleep, client screens, management
+/// and plugins. It skips ordinary time passing, unchanged values and cancelled changes.
+/// Region, global and whole-server calls on native and Wasm guests. The global and region
+/// scene replays on one and four workers.
+module test.plugin_world_state
+
+import plugin.abi_v1.{AbiHandle, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, WorldState, WorldVoid}
+import plugin.bundle.{native_ext}
+import plugin.host.{HostBox}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSetTime, ClientboundSystemChat, RuleEntry, ServerboundChangeDifficulty, ServerboundSetGameRule}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.rpc.{Setting, Value as SettingValue}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.modes.{Difficulty}
+import world.pos.{BlockPos}
+
+const ID: str = "almanac"
+const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\", \"dynamic_worlds\""
+
+const ALMANAC: str = #"
+import calcite.{AbiError, GlobalCtx, HANDLE_REGISTRY_ENTRY, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_PENDING, WORLD_STATE_FIELD_DIFFICULTY, World, WorldState}
+import calcite.attrs.{command, on, plugin}
+import calcite.clocks.{Timeline, WorldClock, default_clock}
+import calcite.kit.{Event, Source, Text}
+import calcite.world_tools.{world_like}
+import calcite.worlds.{game_features, has_day_cycle, is_night, is_raining, is_thundering, rule_number, rule_on, time_of_day, void_damage_at}
+import std.nbt.{Tag}
+
+@plugin(id: "almanac", api: "1.154")
+pub struct Almanac {
+    look: Look
+    here: Here
+    raw: Raw
+    rule: Rule
+    names: Names
+    experiments: Experiments
+    put: Put
+    depth: Depth
+    broken: Broken
+    spare: Spare
+    world_changed: WorldChanged
+    settled: Settled
+    rule_changed: RuleChanged
+}
+
+const WORLDS: [str; 4] = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end", "almanac:spare"]
+
+fn shown(s: WorldState) -> String {
+    let at = if let t = time_of_day(s) { "{t}" } else { "none" }
+    let sky = if is_thundering(s) { "thunder" } else if is_raining(s) { "rain" } else { "clear" }
+    return "time {s.time} day {s.day} at {at} of {s.day_length} moon {s.moon_phase} difficulty {s.difficulty} flags {s.flags} cycle {has_day_cycle(s)} night {is_night(s)} {sky}."
+}
+
+fn named(ctx: GlobalCtx, w: i32) -> World ! AbiError {
+    return try ctx.world_by_name(String(WORLDS[usize.wrap(w)]))
+}
+
+fn looked(ctx: GlobalCtx, w: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    assert(not (try ctx.region_owns_chunks(world, -1, -1, 0, 0)))
+    let s = try ctx.world_state(world)
+    assert(s.dimension_type >> 56 == u64(HANDLE_REGISTRY_ENTRY), "no dimension type")
+    let day = Timeline { clock: String("minecraft:overworld") }
+    let sun = try day.sample(ctx, world)
+    let primary = try default_clock(ctx, world)
+    if w == 1 {
+        // A timeline can still sample its named clock here.
+        assert(primary == none and not sun.is_default, "a default clock in the Nether")
+        let missing = WorldClock { id: String("almanac:missing") }
+        let err(absent) = missing.state(ctx, world) else panic("found a missing clock")
+        assert(absent.code == STATUS_NOT_FOUND)
+        let err(bad) = ctx.world_clock(world, String("minecraft:")) else panic("accepted an empty path")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    } else {
+        let c = primary else panic("missing default clock")
+        assert(c.is_default and c.ticks == s.time)
+        if w == 2 {
+            assert(c.name == "minecraft:the_end" and not sun.is_default)
+        } else {
+            assert(sun.is_default and c.name == sun.name and c.fraction == sun.fraction and c.ticks == sun.ticks)
+        }
+    }
+    let reading = "{sun.name} {sun.ticks} fraction {sun.fraction} own {sun.own_clocks}"
+    return "{shown(s)} {reading} paused {sun.paused} advance {sun.advance_time} rate {sun.rate} shown {sun.shown_rate()}."
+}
+
+@command("look")
+pub fn look(ctx: GlobalCtx, w: i32) -> Text { return Text.plain(match looked(ctx, w) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn looked_here(ctx: RegionCtx) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert((try ctx.world_void_damage(world)).enabled == 1)
+    assert((try game_features(ctx, world)) == ["minecraft:vanilla"])
+    let nights = if try rule_on(ctx, world, String("advance_time")) { "runs" } else { "stands" }
+    let state = try ctx.world_state(world)
+    let c = (try default_clock(ctx, world)) else panic("no local clock")
+    assert(c.is_default and c.name == "minecraft:overworld" and c.ticks == state.time)
+    return "{shown(state)} {nights} {try rule_number(ctx, world, String("random_tick_speed"))}"
+}
+
+@command("here")
+pub fn here(ctx: RegionCtx, src: Source) -> Text {
+    _ = src
+    return Text.plain(match looked_here(ctx) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+// A handle kept from an earlier call, by its halves.
+fn looked_raw(ctx: GlobalCtx, high: i32, low: i32) -> String ! AbiError {
+    let world = World { raw: u64(u32.wrap(high)) << 32 | u64(u32.wrap(low)) }
+    let a = match ctx.world_state(world) { ok(_) => 0, err(e) => e.code }
+    let b = match ctx.world_game_rule(world, String("pvp")) { ok(_) => 0, err(e) => e.code }
+    let d = match ctx.world_void_damage(world) { ok(_) => 0, err(e) => e.code }
+    assert(d == a)
+    let f = match game_features(ctx, world) { ok(_) => 0, err(e) => e.code }
+    assert(f == a and f == b, "state {a} rule {b} features {f}")
+    let c = match default_clock(ctx, world) { ok(_) => 0, err(e) => e.code }
+    let o = match ctx.region_owns_chunks(world, 0, 0, 0, 0) { ok(_) => 0, err(e) => e.code }
+    assert(o == a)
+    return "state {a} rule {b} clock {c}."
+}
+
+@command("raw")
+pub fn raw(ctx: GlobalCtx, high: i32, low: i32) -> Text { return Text.plain(match looked_raw(ctx, high, low) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn ruled(ctx: GlobalCtx, w: i32, name: String) -> String ! AbiError {
+    return "is {try ctx.world_game_rule(try named(ctx, w), name)}."
+}
+
+@command("rule")
+pub fn rule(ctx: GlobalCtx, w: i32, name: String) -> Text { return Text.plain(match ruled(ctx, w, name) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn enabled(ctx: GlobalCtx, w: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    let ids = try game_features(ctx, world)
+    var found = List<String>()
+    for key in ["vanilla", "trade_rebalance", "redstone_experiments", "minecart_improvements"] {
+        if ids.contains("minecraft:{key}") { found.push(String(key)) }
+    }
+    assert(found.len() == ids.len(), "unexpected game features {ids}")
+    return "enabled {found}."
+}
+
+@command("experiments")
+pub fn experiments(ctx: GlobalCtx, w: i32) -> Text { return Text.plain(match enabled(ctx, w) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn rule_names(ctx: GlobalCtx) -> String ! AbiError {
+    let world = try named(ctx, 0)
+    assert((try ctx.world_game_rule(world, String("minecraft:keep_inventory"))) == "false")
+    assert((try ctx.world_game_rule(world, String("keep_inventory"))) == "false")
+    for bad in ["keepInventory", "almanac:keep_inventory", "nothing", "", "max_minecart_speed", "minecraft:"] {
+        let err(e) = ctx.world_game_rule(world, String(bad)) else fail AbiError { code: -1000 }
+        if e.code != STATUS_NOT_FOUND { return "{bad} gave {e.code}." }
+    }
+    assert(not try rule_on(ctx, world, String("keep_inventory")))
+    let err(not_flag) = rule_on(ctx, world, String("random_tick_speed")) else fail AbiError { code: -1001 }
+    let err(not_number) = rule_number(ctx, world, String("keep_inventory")) else fail AbiError { code: -1002 }
+    assert(not_flag.code == STATUS_BAD_ARGUMENT and not_number.code == STATUS_BAD_ARGUMENT)
+    return "good."
+}
+
+@command("names")
+pub fn names(ctx: GlobalCtx) -> Text { return Text.plain(match rule_names(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Sets one thing in the world `w` and reads it back in the same call.
+fn placed(ctx: GlobalCtx, w: i32, what: String, n: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    match what {
+        "time" => {
+            let end = WorldClock { id: String("minecraft:the_end") }
+            let before = try end.state(ctx, world)
+            try ctx.world_set_time(world, n)
+            let c = (try default_clock(ctx, world)) else panic("lost the default clock")
+            assert(c.own_clocks and c.is_default and c.ticks == i64(n) and c.fraction == 0.0f32)
+            let day = WorldClock { id: String("minecraft:overworld") }
+            let local = try day.state(ctx, world)
+            assert(local.own_clocks and local.ticks == c.ticks and local.fraction == 0.0f32)
+            let after = try end.state(ctx, world)
+            assert(after.own_clocks and not after.is_default and after.ticks == before.ticks and after.fraction == before.fraction)
+        },
+        "weather" => try ctx.world_set_weather(world, n, 1200),
+        "difficulty" => try ctx.world_set_difficulty(world, n),
+        "pvp" => try ctx.world_set_pvp(world, n != 0),
+        "spawning" => try ctx.world_set_spawning(world, n != 0),
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    return "{shown(try ctx.world_state(world))} pvp {try ctx.world_game_rule(world, String("pvp"))} spawns {try ctx.world_game_rule(world, String("spawn_mobs"))}."
+}
+
+@command("put")
+pub fn put(ctx: GlobalCtx, w: i32, what: String, n: i32) -> Text { return Text.plain(match placed(ctx, w, what, n) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Read again before the barrier. Neither an invalid number nor a failed call can change the rule.
+fn depth_rule(ctx: GlobalCtx, w: i32, mode: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    match mode {
+        0 => {},
+        1 => try ctx.world_set_void_damage(world, false, 2.5f32, 4.5),
+        2 => try ctx.world_set_void_damage(world, true, 2.5f32, 4.5),
+        3 => try ctx.world_set_void_damage(world, true, 0.0f32, 4.5),
+        4 => try ctx.world_set_void_damage(world, true, 4.0f32, -64.0),
+        5 => {
+            for (amount, offset) in [(-1.0f32, 0.0), (f32.NAN, 1.0), (f32.INFINITY, 2.0), (1.0f32, f64.INFINITY), (1.0f32, f64.NAN)] {
+                let err(bad) = ctx.world_set_void_damage(world, true, amount, offset) else panic("accepted an invalid rule")
+                assert(bad.code == STATUS_BAD_ARGUMENT)
+            }
+        },
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    let policy = try ctx.world_void_damage(world)
+    for info in try ctx.server_worlds() {
+        if info.world != world.raw { continue }
+        let at = f64(info.min_y) + policy.offset
+        assert(void_damage_at(policy, info, at) == 0.0f32)
+        assert(void_damage_at(policy, info, at - 0.25) == (if policy.enabled == 1 { policy.amount } else { 0.0f32 }))
+    }
+    if policy.enabled == 1 and policy.amount == 4.0f32 and policy.offset == -64.0 { return "default depth." }
+    if policy.offset != 4.5 { return "wrong threshold." }
+    if policy.amount == 0.0f32 and policy.enabled == 1 { return "zero hit." }
+    if policy.amount != 2.5f32 { return "wrong amount." }
+    return if policy.enabled == 1 { "depth on." } else { "depth off." }
+}
+
+@command("depth")
+pub fn depth(ctx: GlobalCtx, w: i32, mode: i32) -> Text {
+    return Text.plain(match depth_rule(ctx, w, mode) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
+@command("broken")
+pub fn broken(ctx: GlobalCtx) -> Text {
+    let world = ctx.world_by_name(String("minecraft:overworld"))!
+    ctx.world_set_difficulty(world, 1)!
+    ctx.world_set_time(world, 5)!
+    ctx.world_set_weather(world, 2, 1200)!
+    ctx.world_set_void_damage(world, false, 2.5f32, 4.5)!
+    assert(ctx.world_void_damage(world)!.enabled == 0)
+    assert(ctx.world_state(world)!.time == 5)
+    panic("broken on purpose")
+}
+
+// A world of the plugin's own: 0 opens it and says its handle's halves, 1 says whether it's there,
+// 2 deletes it, asked again until it's gone, as the server refuses while the world has work out.
+fn spared(ctx: GlobalCtx, step: i32) -> String ! AbiError {
+    if step == 0 {
+        let made = try world_like(ctx, String("almanac:spare"), String("minecraft:overworld"))
+        let got = match ctx.world_state(made) { ok(_) => 0, err(e) => e.code }
+        let c = match ctx.region_owns_chunks(made, 0, 0, 0, 0) { ok(_) => 0, err(e) => e.code }
+        assert(c == STATUS_PENDING)
+        let err(pending) = ctx.terrain_request_batch(made, [0u8, 0, 0, 0, 0, 0, 0, 0], 0) else fail AbiError { code: -1 }
+        assert(pending.code == STATUS_PENDING)
+        return if got == STATUS_PENDING { "handle {i32.wrap(made.raw >> 32)} {i32.wrap(made.raw)} opening." } else { "pending gave {got}." }
+    }
+    let world = match named(ctx, 3) { ok(w) => w, err(_) => return "none." }
+    if step == 1 { return "handle {i32.wrap(world.raw >> 32)} {i32.wrap(world.raw)} ready." }
+    if let err(e) = ctx.world_delete(world) { if e.code != STATUS_PENDING and e.code != STATUS_CONFLICT { fail e } }
+    return "deleting."
+}
+
+@command("spare")
+pub fn spare(ctx: GlobalCtx, step: i32) -> Text { return Text.plain(match spared(ctx, step) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn number(e: Event, name: str) -> i64 ! AbiError {
+    return match e.fields[String(name)] { Tag.Long(v) => v, Tag.Int(v) => i64(v), _ => fail AbiError { code: -1 } }
+}
+
+fn text(e: Event, name: str) -> String ! AbiError {
+    let Tag.String(s) = e.fields[String(name)] else fail AbiError { code: -1 }
+    return s.copy()
+}
+
+@on("terrain_result")
+pub fn settled(_ctx: GlobalCtx, _e: Event) ! AbiError {
+    panic("a pending world cannot accept a terrain request")
+}
+
+@on("world_state_change")
+pub fn world_changed(ctx: GlobalCtx, e: Event) ! AbiError {
+    let world = World { raw: u64.wrap(try number(e, "world")) }
+    let (what, after) = (try number(e, "what"), try number(e, "after"))
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.world_name(world)} {what} for {try number(e, "cause")}: {try number(e, "before")} to {after}")
+    let s = try ctx.world_state(world)
+    if what == i64(WORLD_STATE_FIELD_DIFFICULTY) {
+        assert(i64(s.difficulty) == after, "read {s.difficulty} as {after} was told")
+        // Keeps the Nether hard.
+        if (try ctx.world_name(world)) == "minecraft:the_nether" and after == 0 { try ctx.world_set_difficulty(world, 3) }
+    }
+}
+
+@on("game_rule_change")
+pub fn rule_changed(ctx: GlobalCtx, e: Event) ! AbiError {
+    let (name, after) = (try text(e, "rule"), try text(e, "after"))
+    assert((try ctx.world_game_rule(try named(ctx, 0), name.copy())) == after)
+    try ctx.log(LOG_LEVEL_INFO, "{name} for {try number(e, "cause")}: {try text(e, "before")} to {after}")
+}
+"#
+
+// Beside it, a plugin whose calls run in the server scope, which can do something about a change in
+// any world at once: it puts a pig in the world that got harder.
+const WARDEN_ID: str = "warden"
+
+const WARDEN: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, ServerCtx, Vec3, WORLD_STATE_FIELD_DIFFICULTY, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.clocks.{WorldClock, default_clock}
+import calcite.kit.{Event, Text}
+import calcite.worlds.{game_features, rule_number}
+import std.nbt.{Tag}
+
+@plugin(id: "warden", api: "1.153")
+pub struct Warden {
+    survey: Survey
+    harder: Harder
+    ruled: Ruled
+}
+
+fn surveyed(ctx: ServerCtx) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:the_nether"))
+    assert((try default_clock(ctx, world)) == none)
+    let day = WorldClock { id: String("minecraft:overworld") }
+    let c = try day.state(ctx, world)
+    assert(not c.is_default and not c.own_clocks and c.advance_time and c.shown_rate() == 1.0f32)
+    assert((try game_features(ctx, world)) == ["minecraft:vanilla"])
+    try ctx.world_set_difficulty(world, 2)
+    return "{(try ctx.world_state(world)).difficulty} at {try rule_number(ctx, world, String("random_tick_speed"))}."
+}
+
+@command("survey")
+pub fn survey(ctx: ServerCtx) -> Text { return Text.plain(match surveyed(ctx) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+@on("world_state_change")
+pub fn harder(ctx: ServerCtx, e: Event) ! AbiError {
+    let (Tag.Long(raw), Tag.Int(what)) = (e.fields[String("world")].copy(), e.fields[String("what")].copy()) else return
+    let world = World { raw: u64.wrap(raw) }
+    let there = (try ctx.server_players()).len()
+    if what == i32.wrap(WORLD_STATE_FIELD_DIFFICULTY) and (try ctx.world_name(world)) == "minecraft:overworld" {
+        let pig = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:pig")), Vec3 { x: 3.5, y: -60.0, z: 3.5 }, [])
+        try ctx.log(LOG_LEVEL_INFO, "pig {(try ctx.entity_world(pig)).raw == world.raw}")
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.world_name(world)} is {(try ctx.world_state(world)).difficulty} with {there}")
+}
+
+@on("game_rule_change")
+pub fn ruled(ctx: ServerCtx, e: Event) ! AbiError {
+    let Tag.String(name) = e.fields[String("rule")].copy() else return
+    let world = try ctx.world_by_name(String("minecraft:the_end"))
+    try ctx.log(LOG_LEVEL_INFO, "{name} is {try ctx.world_game_rule(world, name.copy())} with {(try ctx.server_players()).len()}")
+}
+"#
+
+fn host_in(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String(WARDEN_ID)], wasm: some(WasmConfig { allow_download: true }), replays: replays }
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn budget(rig: mut Rig, ms: i32) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    let at = d.host.find(String(ID))!
+    d.host.plugins[at].guard.budgets.tick_ms = ms
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => if not f.message.contains("broken on purpose") { panic("{f.handler}: {f.message}") },
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What the plugin was told since the last look, once the next tick has told it, in any order: the
+// lines of `want`, and no others.
+fn told(rig: mut Rig, trace: mut List<String>, want: List<str>) {
+    rig.tick()
+    let got = heard(mut rig)
+    trace.extend(got)
+    var left = got.copy()
+    for w in want {
+        let at = left.position(|l| l == w) else panic("no {w} in {got}")
+        _ = left.remove(at)
+    }
+    assert(left.is_empty(), "also told {left}, not only {want}")
+}
+
+// The same, in the order of `want`.
+fn told_in_order(rig: mut Rig, trace: mut List<String>, want: List<str>) {
+    rig.tick()
+    let got = heard(mut rig)
+    trace.extend(got)
+    assert(got.join("; ") == want.join("; "), "told {got}, not {want}")
+}
+
+fn says(rig: mut Rig, command: String, want: String) -> String {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+    return got
+}
+
+// A handle's halves in what `spare` says, between "handle " and `end`.
+fn halves(said: String, end: str) -> String {
+    let (_, rest) = said.split_once("handle ") else panic(said)
+    let (got, _) = rest.split_once(end) else panic(said)
+    return got
+}
+
+// What Steve is told after running `line`.
+fn asked(rig: mut Rig, line: String) -> String {
+    rig.clients[0].command_packets = some([])
+    rig.send(0, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    for _ in 0..400 {
+        if let packets = mut rig.clients[0].command_packets {
+            while let (name, body) = packets.pop() {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body)
+                return ClientboundSystemChat.read(mut r)!.content.to_json()
+            }
+        }
+        rig.wait_step()
+    }
+    panic("{line}: no reply")
+}
+
+// The ticks of the Overworld's clock Steve was last sent since `play_bytes` was emptied.
+fn last_time(rig: mut Rig) -> i64 {
+    for _ in 0..400 {
+        if let packets = rig.clients[0].play_bytes {
+            var last: i64? = none
+            for (id, body) in packets {
+                if packet_names(State.Play, Bound.Clientbound)[usize.wrap(id)] != "set_time" { continue }
+                var r = Reader.new(body.copy())
+                for c in ClientboundSetTime.read(mut r)!.clocks {
+                    if c.clock == 0 { last = some(c.total_ticks) }
+                }
+            }
+            if let ticks = last { return ticks }
+        }
+        rig.wait_step()
+    }
+    panic("no time was sent")
+}
+
+fn started(dir: String, link: own Link, net: Net, hardcore: bool = false) -> Rig {
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), false))
+    var v = vanilla
+    v.world.settings.hardcore = hardcore
+    var server = open_server_on(v, link, join(dir.copy(), "world"), true)
+    server.install_plugins(ready)
+    // Where a plugin's own worlds go.
+    server.open_saving(PlayerFiles { folder: "{dir}/players" }, join(dir.copy(), "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule advance_weather false")
+    rig.console("weather clear")
+    rig.console("difficulty easy")
+    rig.console("time set 1000")
+    rig.tick_n(3)
+    _ = heard(mut rig)
+    return rig
+}
+
+const DAY: i64 = 24000
+
+fn scene(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+
+    // Each kind of world: a clock with days and weather, no clock, and a clock without days.
+    rig.console("gamerule advance_time false")
+    told(mut rig, mut trace, [
+        "minecraft:advance_time for 0: true to false",
+        "minecraft:overworld 5 for 0: 1 to 0", "minecraft:the_end 5 for 0: 1 to 0",
+    ])
+    rig.console_fast("time set 1000")
+    rig.tick()
+    _ = heard(mut rig)
+    _ = says(mut rig, "look 0", "time 1000 day 0 at 1000 of 24000 moon 0 difficulty 1 flags 140 cycle true night false clear.")
+    _ = says(mut rig, "look 1", "time 0 day 0 at none of 0 moon 0 difficulty 1 flags 144 cycle false night false clear.")
+    _ = says(mut rig, "look 2", " day 0 at none of 0 moon 0 difficulty 1 flags 152 cycle false night false clear.")
+    let here = asked(mut rig, "here")
+    assert(here.contains("time 1000 day 0") and here.contains("stands 3"), here)
+    trace.push(says(mut rig, "experiments 0", "enabled [vanilla]."))
+    _ = says(mut rig, "names", "good.")
+    _ = says(mut rig, "rule 0 spawn_mobs", "is false.")
+    _ = says(mut rig, "raw 0 0", "state {STATUS_BAD_HANDLE} rule {STATUS_BAD_HANDLE} clock {STATUS_BAD_HANDLE}.")
+
+    // The moon over nine days, and night's edges.
+    for day in 0..9 {
+        rig.console_fast("time set {i64(day) * DAY + 13000}")
+        rig.tick()
+        _ = says(mut rig, "look 0", "day {day} at 13000 of 24000 moon {day % 8} difficulty 1 flags 140 cycle true night true")
+    }
+    for (at, night) in [(12999, false), (22999, true), (23000, false)] {
+        rig.console_fast("time set {at}")
+        rig.tick()
+        _ = says(mut rig, "look 0", "night {night}")
+    }
+    rig.console_fast("time set 1000")
+    rig.tick()
+    _ = heard(mut rig)
+
+    // Commands. The same value again says nothing, and two changes before a tick are one, or none
+    // where the second undoes the first.
+    rig.console_fast("time set 2000")
+    rig.console_fast("time set 3000")
+    told(mut rig, mut trace, ["minecraft:overworld 0 for 0: 1000 to 3000"])
+    rig.console_fast("time set 3000")
+    rig.console_fast("difficulty hard")
+    rig.console_fast("difficulty easy")
+    rig.console_fast("gamerule keep_inventory true")
+    rig.console_fast("gamerule keep_inventory false")
+    told(mut rig, mut trace, [])
+    rig.console_fast("difficulty hard")
+    told(mut rig, mut trace, ["minecraft:overworld 2 for 0: 1 to 3", "minecraft:the_nether 2 for 0: 1 to 3", "minecraft:the_end 2 for 0: 1 to 3"])
+    rig.console_fast("gamerule minecraft:random_tick_speed 7")
+    told(mut rig, mut trace, ["minecraft:random_tick_speed for 0: 3 to 7"])
+    _ = says(mut rig, "rule 1 random_tick_speed", "is 7.")
+    rig.console_fast("gamerule random_tick_speed 0")
+    told(mut rig, mut trace, ["minecraft:random_tick_speed for 0: 7 to 0"])
+    rig.console_fast("weather thunder")
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 0: 0 to 3"])
+    _ = says(mut rig, "look 0", "flags 143 cycle true night false thunder.")
+    rig.console_fast("weather rain")
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 0: 3 to 1"])
+
+    // The weather's own cycle.
+    rig.console_fast("gamerule advance_weather true")
+    rig.console_fast("weather thunder 5t")
+    told(mut rig, mut trace, ["minecraft:advance_weather for 0: false to true", "minecraft:overworld 1 for 0: 1 to 3"])
+    rig.tick_n(6)
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 2: 3 to 0"])
+
+    // Time that passes is read and not told.
+    rig.console_fast("weather clear 100000t")
+    rig.console_fast("gamerule advance_time true")
+    told(mut rig, mut trace, [
+        "minecraft:advance_time for 0: false to true",
+        "minecraft:overworld 5 for 0: 0 to 1", "minecraft:the_end 5 for 0: 0 to 1",
+    ])
+    let before = answer(mut rig, "look 0")
+    rig.tick_n(200)
+    assert(answer(mut rig, "look 0") != before, "the time stood still: {before}")
+    told(mut rig, mut trace, [])
+    // Nor is it told along with the weather's cycle.
+    rig.console_fast("weather rain 5t")
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 0: 0 to 1"])
+    rig.tick_n(6)
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 2: 1 to 2"])
+    // Thunder without rain, of which nothing shows.
+    _ = says(mut rig, "look 0", " flags 174 cycle true night false clear.")
+    rig.console_fast("weather clear 100000t")
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 0: 2 to 0"])
+
+    // Asleep till morning, the rain gone with the night.
+    rig.console_fast("time set 13000")
+    rig.console_fast("weather rain 100000t")
+    rig.console_fast("setblock 2 -60 0 red_bed[facing=east,part=foot]")
+    rig.console_fast("setblock 3 -60 0 red_bed[facing=east,part=head]")
+    rig.tick_n(3)
+    _ = heard(mut rig)
+    rig.send(0, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    for _ in 0..110 { rig.tick() }
+    let woken = heard(mut rig)
+    trace.extend(woken)
+    assert(woken.len() == 2 and woken[0].starts_with("minecraft:overworld 0 for 1: 13") and woken[0].ends_with(" to 24000"), "asleep: {woken}")
+    assert(woken[1] == "minecraft:overworld 1 for 1: 1 to 0", "asleep: {woken}")
+    // Stop between ticks so that clearing a fraction is observable.
+    rig.console_fast("time set 24000")
+    rig.console_fast("time rate 0.5")
+    rig.tick()
+    rig.console_fast("gamerule advance_time false")
+    rig.tick()
+    trace.extend(heard(mut rig))
+
+    // An operator's screens.
+    rig.send(0, packet(ServerboundChangeDifficulty { difficulty: Difficulty.Normal }, State.Play))
+    rig.send(0, packet(ServerboundSetGameRule { entries: [
+        RuleEntry { rule: Identifier { namespace: "minecraft", path: "keep_inventory" }, value: String("true") },
+        RuleEntry { rule: Identifier { namespace: "minecraft", path: "random_tick_speed" }, value: String("0") },
+    ] }, State.Play))
+    rig.tick()
+    told(mut rig, mut trace, [
+        "minecraft:overworld 2 for 4: 3 to 2", "minecraft:the_nether 2 for 4: 3 to 2", "minecraft:the_end 2 for 4: 3 to 2",
+        "minecraft:keep_inventory for 4: false to true",
+    ])
+
+    // PvP is a rule and each world's state, and one with its own is left out.
+    rig.console_fast("gamerule pvp false")
+    told(mut rig, mut trace, [
+        "minecraft:pvp for 0: true to false",
+        "minecraft:overworld 3 for 0: 1 to 0", "minecraft:the_nether 3 for 0: 1 to 0", "minecraft:the_end 3 for 0: 1 to 0",
+    ])
+    _ = says(mut rig, "put 1 pvp 1", "pvp true spawns false.")
+    told(mut rig, mut trace, ["minecraft:the_nether 3 for 3: 0 to 1"])
+    _ = says(mut rig, "rule 0 pvp", "is false.")
+    _ = says(mut rig, "rule 1 minecraft_pvp", "failed {STATUS_NOT_FOUND}.")
+    _ = says(mut rig, "rule 1 pvp", "is true.")
+    rig.console_fast("gamerule pvp true")
+    told(mut rig, mut trace, [
+        "minecraft:pvp for 0: false to true",
+        "minecraft:overworld 3 for 0: 0 to 1", "minecraft:the_end 3 for 0: 0 to 1",
+    ])
+
+    // What a plugin sets, read back before it's applied.
+    _ = says(mut rig, "put 1 spawning 1", "spawns true.")
+    told(mut rig, mut trace, ["minecraft:the_nether 4 for 3: 0 to 1"])
+    _ = says(mut rig, "put 0 weather 2", "thunder. pvp true spawns false.")
+    told(mut rig, mut trace, ["minecraft:overworld 1 for 3: 0 to 3"])
+    let shared = "minecraft:overworld 24000 fraction {0.5f32} own false paused false advance false rate {0.5f32} shown {0.0f32}."
+    _ = says(mut rig, "look 0", shared.copy())
+    _ = says(mut rig, "put 0 time 30000", "time 30000 day 1 at 6000 of 24000 moon 1 ")
+    told(mut rig, mut trace, ["minecraft:overworld 0 for 3: 24000 to 30000"])
+    _ = says(mut rig, "look 0", "minecraft:overworld 30000 fraction {0.0f32} own true paused false advance false rate {0.5f32} shown {0.0f32}.")
+    _ = says(mut rig, "look 1", shared)
+    rig.console_fast("time rate 1")
+
+    // A listener's own change is told once.
+    rig.console_fast("difficulty peaceful")
+    told(mut rig, mut trace, ["minecraft:overworld 2 for 0: 2 to 0", "minecraft:the_nether 2 for 0: 2 to 0", "minecraft:the_end 2 for 0: 2 to 0"])
+    told(mut rig, mut trace, ["minecraft:the_nether 2 for 3: 0 to 3"])
+    told(mut rig, mut trace, [])
+    _ = says(mut rig, "put 2 difficulty 1", "difficulty 1 ")
+    told(mut rig, mut trace, ["minecraft:the_end 2 for 3: 0 to 1"])
+
+    // With its budget spent it's told once it has time, each change once and joined with later ones.
+    budget(mut rig, 0)
+    rig.console_fast("gamerule drowning_damage false")
+    rig.console_fast("difficulty hard")
+    rig.tick()
+    rig.console_fast("gamerule mob_griefing false")
+    rig.console_fast("difficulty easy")
+    rig.tick()
+    told(mut rig, mut trace, [])
+    budget(mut rig, 5000)
+    told_in_order(mut rig, mut trace, ["minecraft:drowning_damage for 0: true to false", "minecraft:overworld 2 for 0: 0 to 1", "minecraft:mob_griefing for 0: true to false"])
+    told(mut rig, mut trace, [])
+
+    // Rules and states in the order they changed, one changed again where it first did.
+    for command in ["difficulty peaceful", "gamerule pvp false", "gamerule drowning_damage true", "difficulty hard", "gamerule mob_griefing true"] { rig.console_fast(command) }
+    told_in_order(mut rig, mut trace, [
+        "minecraft:overworld 2 for 0: 1 to 3", "minecraft:pvp for 0: true to false", "minecraft:overworld 3 for 0: 1 to 0", "minecraft:the_end 3 for 0: 1 to 0",
+        "minecraft:drowning_damage for 0: false to true", "minecraft:mob_griefing for 0: false to true",
+    ])
+    rig.console_fast("gamerule pvp true")
+    rig.console_fast("difficulty peaceful")
+    rig.tick()
+    trace.extend(heard(mut rig))
+
+    // Changed twice before it's told, by a command and then a plugin: the last one's cause.
+    rig.console_fast("difficulty hard")
+    _ = says(mut rig, "put 0 difficulty 2", "difficulty 2 ")
+    told(mut rig, mut trace, ["minecraft:overworld 2 for 3: 0 to 2"])
+    rig.console_fast("difficulty peaceful")
+    rig.tick()
+    trace.extend(heard(mut rig))
+
+    // A world of the plugin's own comes and goes with nothing told, and a handle to it with it. Its
+    // folder is made on another thread, held here until it's been asked about, then waited for.
+    var release = rig.server.hold_anvil_open_for_test()
+    let made = halves(says(mut rig, "spare 0", "opening."), " opening")
+    rig.tick()
+    _ = says(mut rig, "raw {made}", "state {STATUS_PENDING} rule {STATUS_PENDING} clock {STATUS_PENDING}.")
+    release.send(true)
+    rig.server.await_anvil_opens_for_test(1)
+    rig.tick()
+    let handle = halves(says(mut rig, "spare 1", "ready."), " ready")
+    _ = says(mut rig, "raw {made}", "state 0 rule 0 clock 0.")
+    _ = says(mut rig, "look 3", "time 24000 day 1 at 0 of 24000 moon 1 difficulty 0 flags 140 cycle true")
+    _ = says(mut rig, "raw {handle}", "state 0 rule 0 clock 0.")
+    told(mut rig, mut trace, [])
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    _ = says(mut rig, "depth 3 1", "depth off.")
+    // Another call still sees the old setting until the tick barrier.
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 3 0", "depth off.")
+    _ = says(mut rig, "depth 0 0", "default depth.")
+    _ = says(mut rig, "put 3 difficulty 2", "difficulty 2 ")
+    told(mut rig, mut trace, ["almanac:spare 2 for 3: 0 to 2"])
+    // The Overworld's time was set for it alone, so it has a clock of its own. A command there moves
+    // that one, which its players see, and the one the other world goes by (CAL-3131).
+    rig.clients[0].play_bytes = some([])
+    rig.console_fast("time set 500")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 24000 to 500", "minecraft:overworld 0 for 0: 30000 to 500"])
+    assert(last_time(mut rig) == 500, "Steve doesn't see the time the command set")
+    rig.clients[0].play_bytes = none
+    _ = says(mut rig, "look 0", "time 500 ")
+    rig.console_fast("execute in almanac:spare run time set 700")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 500 to 700"])
+    rig.console_fast("time set day")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 700 to 1000", "minecraft:overworld 0 for 0: 500 to 1000"])
+    _ = says(mut rig, "put 0 time 30000", "time 30000 ")
+    told(mut rig, mut trace, ["minecraft:overworld 0 for 3: 1000 to 30000"])
+    rig.console_fast("time add 5")
+    told(mut rig, mut trace, ["almanac:spare 0 for 0: 1000 to 1005", "minecraft:overworld 0 for 0: 30000 to 30005"])
+    let asked_day = asked(mut rig, "time query day")
+    assert(asked_day.contains("6005"), "the day's time where the Overworld has its own: {asked_day}")
+    // Where only one of the two has what's asked already, the other is changed, and it fails where
+    // both have.
+    let spare = "execute in almanac:spare run"
+    for (line, want) in [
+        ("{spare} time set 2000", "commands.time.set.absolute"), ("time set 30005", "commands.time.set.absolute"), ("time set 30005", "commands.time.set.already_at_time"),
+        ("{spare} time set 1000", "commands.time.set.absolute"), ("time set day", "commands.time.set.time_marker"), ("{spare} time set 2000", "commands.time.set.absolute"),
+        ("time set day", "commands.time.set.time_marker"), ("time set day", "commands.time.set.already_at_time_marker"),
+        ("{spare} time pause", "commands.time.pause"), ("time pause", "commands.time.pause"), ("time pause", "commands.time.pause.already_paused"),
+        ("{spare} time resume", "commands.time.resume"), ("time resume", "commands.time.resume"), ("time resume", "commands.time.pause.already_running"),
+        ("{spare} time rate 2", "commands.time.rate"), ("time rate 2", "commands.time.rate"), ("time rate 2", "commands.time.rate.already_same"), ("time rate 1", "commands.time.rate"),
+    ] {
+        let reply = asked(mut rig, line)
+        assert(reply.contains("\"{want}\""), "{line}: {reply}, not {want}")
+    }
+    rig.tick()
+    trace.extend(heard(mut rig))
+    // Paused it stands still, and sleep moves it to the morning. Steve is where waking put them.
+    _ = says(mut rig, "put 0 time 13000", "time 13000 ")
+    rig.console_fast("{spare} time pause")
+    rig.console_fast("gamerule advance_time true")
+    rig.tick_n(3)
+    trace.extend(heard(mut rig))
+    let ran = says(mut rig, "look 0", "own true paused false advance true rate {1.0f32} shown {1.0f32}.")
+    assert(not ran.contains("time 13000 "), "the Overworld's own clock stood still: {ran}")
+    rig.console_fast("time pause")
+    let still = says(mut rig, "look 0", "own true paused true advance true rate {1.0f32} shown {0.0f32}.")
+    rig.tick_n(20)
+    assert(answer(mut rig, "look 0") == still, "the Overworld's own clock runs while paused: {still}")
+    rig.console_fast("time resume")
+    rig.accept_pending(0)
+    rig.tick()
+    trace.extend(heard(mut rig))
+    rig.send(0, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    for _ in 0..110 { rig.tick() }
+    let up = heard(mut rig)
+    trace.extend(up)
+    assert(up.any(|l| l.starts_with("minecraft:overworld 0 for 1: 13") and l.ends_with(" to 24000")), "asleep on a clock of its own: {up}")
+    rig.console_fast("gamerule advance_time false")
+    rig.tick()
+    trace.extend(heard(mut rig))
+    var gone = false
+    for _ in 0..200 {
+        rig.tick()
+        if answer(mut rig, "spare 2").contains("none.") {
+            gone = true
+            break
+        }
+        rig.wait_step()
+    }
+    assert(gone, "the world never went")
+    for old in [made, handle] {
+        _ = says(mut rig, "raw {old}", "state {STATUS_STALE_HANDLE} rule {STATUS_STALE_HANDLE} clock {STATUS_STALE_HANDLE}.")
+    }
+    told(mut rig, mut trace, [])
+    void_scene(mut rig)
+    return trace
+}
+
+// The floor here is -64. A threshold 4.5 blocks above it puts the player, a cow and a
+// stand below the line. A second cow exactly on the line must stay unharmed.
+fn void_scene(rig: mut Rig) {
+    _ = says(mut rig, "depth 0 5", "default depth.")
+    _ = says(mut rig, "depth 0 1", "depth off.")
+    rig.tick()
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("fill 6 -61 6 10 -61 6 stone")
+    rig.console("tp Steve 6.5 -60 6.5")
+    rig.accept_pending(0)
+    rig.console("gamemode survival Steve")
+    rig.console(#"summon cow 7.5 -60 6.5 {Tags:["lower"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon cow 8.5 -59.5 6.5 {Tags:["edge"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon armor_stand 9.5 -60 6.5 {Tags:["stand"],NoGravity:1b}"#)
+    rig.tick_n(3)
+    let cow = "data get entity @e[tag=lower,limit=1] Health"
+    let edge = "data get entity @e[tag=edge,limit=1] Health"
+    let stand = "data get entity @e[tag=stand,limit=1] Health"
+    for (mode, reply) in [(0, "depth off."), (3, "zero hit.")] {
+        _ = says(mut rig, "depth 0 {mode}", String(reply))
+        rig.tick_n(2)
+        _ = says(mut rig, "data get entity Steve Health", ": 20.0f")
+        _ = says(mut rig, String(cow), ": 10.0f")
+        _ = says(mut rig, String(edge), ": 10.0f")
+        _ = says(mut rig, String(stand), ": 20.0f")
+    }
+    _ = says(mut rig, "depth 0 2", "depth on.")
+    rig.tick_n(2)
+    _ = says(mut rig, "depth 0 4", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 0 0", "default depth.")
+    _ = says(mut rig, "data get entity Steve Health", ": 17.5f")
+    _ = says(mut rig, String(cow), ": 7.5f")
+    _ = says(mut rig, String(edge), ": 10.0f")
+    assert(not answer(mut rig, String(stand)).contains(": 20.0f"), "the stand survived the void")
+}
+
+fn record(dir: String) {
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.record(net), net)
+    let trace = scene(mut rig)
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let (vanilla, host) = load_vanilla_data_for(host_in(dir.copy(), true))
+    var server = open_server_on(vanilla, Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let got = lines(d.host.take_notices())
+    let want = read_text(join(dir, "told"))!!
+    for line in want.lines() {
+        if line.contains(" for ") { assert(got.any(|l| l == line), "{workers} workers never told {line}") }
+    }
+    d.host.shutdown()
+}
+
+// What a recording can't hold: the management server's changes, a hardcore world, a world in
+// regions, a reload, and a host that has these listeners still sealing its entities' owners.
+fn unrecorded(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.live(net), net, hardcore: true)
+    var trace = List<String>()
+    // Hard in a hardcore world, whatever's asked for, and told as what it became.
+    rig.console_fast("difficulty normal")
+    told(mut rig, mut trace, ["minecraft:overworld 2 for 0: 1 to 3", "minecraft:the_nether 2 for 0: 1 to 3", "minecraft:the_end 2 for 0: 1 to 3"])
+    _ = says(mut rig, "look 0", "difficulty 3 flags 236 ")
+    rig.console_fast("difficulty normal")
+    told(mut rig, mut trace, [])
+    assert(not rig.server.driver.value!.host.blocks_entity_seal(false), "the listeners block entity seals")
+
+    rig.server.rpc_set_rule(String("keep_inventory"), 1)
+    told(mut rig, mut trace, ["minecraft:keep_inventory for 5: false to true"])
+    assert(rig.server.rpc_set(Setting.Difficulty, SettingValue.Level(Difficulty.Easy)))
+    told(mut rig, mut trace, [])
+
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("tp Alex 1024 -60 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    _ = heard(mut rig)
+    rig.console_fast("time set 18000")
+    rig.tick_n(5)
+    assert(asked(mut rig, "here").contains("day 0 at 180"), "a split world's time is old")
+    rig.console_fast("gamerule advance_time false")
+    rig.console_fast("time set 18000")
+    rig.tick()
+    _ = heard(mut rig)
+    assert(asked(mut rig, "here").contains("time 18000 "), "a split world's time is old")
+
+    // A call that fails leaves nothing. A wasm guest that failed runs again once it's reloaded, and
+    // the new version reads what the old one did.
+    let was = says(mut rig, "look 0", "minecraft:overworld 18000 fraction {0.0f32} own false ")
+    _ = answer(mut rig, "broken")
+    rig.tick()
+    let left = heard(mut rig)
+    assert(left.is_empty(), "a failed call's changes were told: {left}")
+    _ = says(mut rig, "plugin reload almanac", "ready to reload")
+    var swapped = false
+    for _ in 0..600 {
+        rig.wait_step()
+        rig.tick()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true }
+            }
+        }
+        if swapped { break }
+    }
+    assert(swapped, "the plugin didn't reload")
+    _ = says(mut rig, "depth 0 0", "default depth.")
+    assert(was.contains("time 18000 "), was.copy())
+    _ = says(mut rig, "look 0", was)
+    rig.console_fast("time set 6000")
+    told(mut rig, mut trace, ["minecraft:overworld 0 for 0: 18000 to 6000"])
+    stopped(mut rig)
+
+    // A server without plugins works none of it out.
+    rig.server.install_plugins(PluginHost.empty())
+    assert(rig.server.driver.value!.host.bindings.world_rows == none, "rows kept for no plugin")
+}
+
+// The difficulty as the management server sets it, which a hardcore world keeps from changing.
+fn managed(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.live(net), net)
+    var trace = List<String>()
+    // A different set in each level catches a read of the server or the first world.
+    rig.server.set_features_for_test(0, 15)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [vanilla, trade_rebalance, redstone_experiments, minecart_improvements].")
+    _ = says(mut rig, "experiments 1", "enabled [vanilla].")
+    rig.server.set_features_for_test(0, 0)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [].")
+    rig.server.set_features_for_test(0, 1)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [vanilla].")
+    assert(rig.server.rpc_set(Setting.Difficulty, SettingValue.Level(Difficulty.Hard)))
+    told(mut rig, mut trace, ["minecraft:overworld 2 for 5: 1 to 3", "minecraft:the_nether 2 for 5: 1 to 3", "minecraft:the_end 2 for 5: 1 to 3"])
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// A plugin that reaches the whole server hears the changes too, there where a region's plugin has no
+// player or entity to ask about, and what it does as it hears one is done.
+fn reaching(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var rig = started(dir.copy(), Link.live(net), net)
+    var trace = List<String>()
+    _ = says(mut rig, "survey", "2 at 3.")
+    told(mut rig, mut trace, ["minecraft:the_nether is 2 with 1"])
+    rig.console_fast("difficulty hard")
+    told(mut rig, mut trace, ["pig true", "minecraft:overworld is 3 with 1", "minecraft:the_end is 3 with 1"])
+    rig.tick()
+    let pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    assert(pigs.contains("1"), "no pig: {pigs}")
+    rig.console_fast("gamerule random_tick_speed 9")
+    told(mut rig, mut trace, ["minecraft:random_tick_speed is 9 with 1"])
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// A load call, a handle of another kind, and a host whose server hasn't any worlds yet.
+fn unit() {
+    var h = HostBox.new(String("almanac"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    var api = h.wasm_host()
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    var state = WorldState()
+    var depth = WorldVoid()
+    var rule = String()
+    var clock = List<u8>()
+    for (scope, load) in [(SCOPE_GLOBAL, true), (SCOPE_GLOBAL, false), (SCOPE_REGION, false)] {
+        let ctx = h.begin(scope, load, [])
+        let (a, b) = (api.world_state(ctx, world, mut state), api.world_game_rule(ctx, world, String("pvp"), mut rule))
+        let c = api.world_clock(ctx, world, String(), mut clock)
+        assert(a == STATUS_WRONG_PHASE and b == STATUS_WRONG_PHASE and c == STATUS_WRONG_PHASE, "scope {scope} gave {a}, {b} and {c}")
+        assert(api.world_void_damage(ctx, world, mut depth) == STATUS_WRONG_PHASE)
+        var out = List<u8>()
+        assert(api.world_game_features(ctx, world, mut out) == STATUS_WRONG_PHASE and out.is_empty())
+        h.end()
+    }
+}
+
+// A server folder with the one plugin `id` of those built in `dir`.
+fn with_plugin(dir: String, id: str) -> String {
+    let home = temp_dir()!
+    let to = join(home.copy(), "plugins")
+    make_dir_all(to.copy())!
+    for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+        let from = join(join(dir.copy(), "plugins"), file.copy())
+        if exists(from.copy()) { copy(from, join(to.copy(), file))! }
+    }
+    write_text(join(to, "capabilities.toml"), "[plugins.{ID}]\ngrant = [\"world_write\", \"dynamic_worlds\"]\n")!
+    return home
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WORLD_STATE_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_STATE_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_STATE_LIVE") {
+        unrecorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_STATE_MANAGED") {
+        managed(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_STATE_REACHING") {
+        reaching(dir)
+        return
+    }
+    unit()
+    let prebuilt = variable("CALCITE_WORLD_STATE_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_STATE_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, WARDEN_ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), ID, String(ALMANAC), CAPABILITIES, wasm, "1.154"), "building almanac needs calx")
+            assert(build_plugin(dir.copy(), WARDEN_ID, String(WARDEN), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.23"), "building warden needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let set = with_plugin(dir.copy(), ID)
+        run_child("plugin_world_state", "CALCITE_WORLD_STATE_RECORD", set.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_world_state", "CALCITE_WORLD_STATE_REPLAY", set.copy(), workers, true)
+        }
+        remove_dir_all(set)!
+        run_child_on("plugin_world_state", "CALCITE_WORLD_STATE_MANAGED", with_plugin(dir.copy(), ID), 4, false)
+        run_child_on("plugin_world_state", "CALCITE_WORLD_STATE_LIVE", with_plugin(dir.copy(), ID), 4, false)
+        run_child_on("plugin_world_state", "CALCITE_WORLD_STATE_REACHING", with_plugin(dir.copy(), WARDEN_ID), 4, false)
+        remove_dir_all(dir)!
+        println("{runtime} world state, 1 and 4 worker replay")
+    }
+    println("ok")
+}

@@ -1,43 +1,59 @@
 module plugin.resource_assets
 
-import pack.repository.{PluginPack, Setup, finish_full_fingerprint_capture}
 import plugin.bundle.{Artifact, BUNDLE_MAX, ExtractError, Kind, names_clash, read_entry, reopen}
 import plugin.pack.{describe, gather, read_within}
+import plugin.packs.{MAX_PACK}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import std.bytes.{hex}
 import std.fs.{Kind as FileKind, kind}
 import std.hash.{sha1}
 import std.path.{join}
+import std.toml
 import std.zip.{Writer}
-import storage.level.{DataPacks}
-import storage.symlinks.{resolve}
 
-const MAX_BYTES: u64 = 67108864
+const MAX_BYTES: u64 = MAX_PACK
 const MAX_FILES: usize = 16384
 
 pub type Assets = Shared<List<(String, List<u8>)>>
 
-pub fn local_data_hash(plugins: String, id: String) -> String? {
-    let root = resolve(plugins, id)
-    if let ok(none) = kind(resolve(root.copy(), "data")) { return some(String()) }
-    let setup = Setup { datapacks: "", make: false, safe: false, init: false, config: DataPacks { enabled: [], disabled: [] }, features: 0, plugins: [PluginPack { plugin: id.copy(), root: root }] }
-    return finish_full_fingerprint_capture(setup, true, String(), false).0
+// Those of `names`, the files in the `assets/` of `a`, a client reads: the ones in a namespace's
+// folder, but for those `[directory]` in the manifest names, which are for the plugin's page. A
+// plugin with no others has nothing to offer a player.
+fn in_pack(a: Artifact, names: List<String>) -> List<String> {
+    var page = List<String>()
+    if let text = a.manifest {
+        if let ok(doc) = toml.parse(text) {
+            if let table = doc.get(String("directory")) {
+                for key in ["description_file", "translations_file"] {
+                    let value = table.get(String(key)) else continue
+                    if let file = value.as_str() { page.push(file) }
+                }
+            }
+        }
+    }
+    var out = List<String>()
+    for name in names {
+        if name.trim_prefix("assets/").contains("/") and not page.contains(name) { out.push(name.copy()) }
+    }
+    return out
 }
 
+/// The files of the plugin `a` that go in the pack players are offered, or none where it has none.
 pub fn snapshot(a: Artifact) -> Assets? ! String {
     var files = List<(String, List<u8>)>()
     var left = MAX_BYTES
     if a.kind == Kind.Bundle {
-        if a.assets.is_empty() { return none }
+        let names = in_pack(a, a.assets)
+        if names.is_empty() { return none }
         let archive = match reopen(a, BUNDLE_MAX) {
             ok(z) => z,
             err(ExtractError.Changed) => fail "bundle changed while reading its assets",
             err(ExtractError.Failed(e)) => fail e,
         }
-        if a.assets.len() > MAX_FILES { fail "too many resource pack entries" }
+        if names.len() > MAX_FILES { fail "too many resource pack entries" }
         let entries = archive.entries()
-        for name in a.assets {
+        for name in names {
             let entry = entries[archive.find(name.copy())!].copy()
             if u64(entry.size) > left { fail "resource pack assets exceed {MAX_BYTES} bytes" }
             let bytes = try read_entry(archive, name.copy())
@@ -56,6 +72,7 @@ pub fn snapshot(a: Artifact) -> Assets? ! String {
         if let err(e) = gather(root, "assets", mut names) { fail describe(Locale.En, e) }
         if names.len() > MAX_FILES { fail "too many resource pack entries" }
         if let clash = names_clash(names) { fail clash }
+        names = in_pack(a, names)
         names.sort()
         for name in names {
             var disk = a.path.copy()

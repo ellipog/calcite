@@ -23,12 +23,13 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Event, Net}
+import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
@@ -38,10 +39,10 @@ import world.clocks.{Clocks}
 import world.environment.{Environment}
 import world.fireball.{Fireball, LARGE_FIREBALL}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
-import world.lent_world.{LentWorld}
+import world.lent_world.{LentBoard, LentWorld}
 import world.loot.{LentEnvironment, Loot, LootEntity, LootLoan, LootParams, condition_holds, enchanted_amount, modify_stack, roll_given}
 import world.pos.{ChunkPos}
-import world.scoreboard.{Scoreboard}
+import world.scoreboard.{Objective, Scoreboard}
 import world.thrown.{ThrownHit, ThrownItem}
 import worldgen.facts.{Facts}
 import worldgen.generator.{GenSetup}
@@ -60,10 +61,10 @@ fn check_msg(cond: bool, what: String) {
     }
 }
 
-fn holds(f: Facts, level: Level, loot: Loot, params: LootParams, text: str) -> bool {
+fn holds(f: Facts, level: Level, loot: Loot, params: LootParams, text: String) -> bool {
     var random = TapedRandom.new(0)
     var missing = List<String>()
-    let got = condition_holds(loot, f, level, mut random, parse(String(text))!, params, mut missing)
+    let got = condition_holds(loot, f, level, mut random, parse(text.copy())!, params, mut missing)
     for m in missing {
         panic("{text}: missing {m}")
     }
@@ -138,7 +139,8 @@ fn test_location_structures_unheld_and_replay(f: Facts, given: Registries) {
     let ctx = ChunkContext { format: fmt, table: states.copy(), min_section: -4, sections: 24, sky_light: true }
 
     let net = Net.new()!
-    let jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    var jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    jobs.close_permanently_on_stop()
     var rec_level = Level.new(4, 4)
     rec_level.ground(flat_chunk(f, states.copy()))
     rec_level.open(some(jobs), ctx.copy(), none)
@@ -188,7 +190,24 @@ fn test_location_structures_unheld_and_replay(f: Facts, given: Registries) {
     expect(f, view, loot, outside, #"{type:"minecraft:location_check",predicate:{structures:"minecraft:fortress"}}"#, false)
     expect(f, view, loot, inside, #"{type:"minecraft:location_check",offsetX:4096,predicate:{block:{blocks:"minecraft:air"}}}"#, false)
     check(not rec_level.mining_reads(mut view, mut keys) and rec_level.take_fetched_starts_read().is_empty(), "mining loaded an absent column or reread starts")
+    // The chunk worker can still be writing the region files when close_chunks returns.
     rec_level.close_chunks(true)
+    let start = unsafe { Instant.now() }
+    while rec_level.chunks_closing() != 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "timed out closing the region files")
+        var pending = rec_level.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => rec_level.drained(),
+                Done.Closed(_, flushed) => check(flushed, "the last flush failed"),
+                _ => {},
+            }
+        }
+        if rec_level.chunks_closing() != 0 {
+            events.clear()
+            net.poll(50, mut events)
+        }
+    }
     remove_dir_all(dir)!
 
     // Replay side: answers come from `give_fetched_starts_answers` with no disk or generator work.
@@ -241,6 +260,17 @@ fn test_location_structures_unheld_and_replay(f: Facts, given: Registries) {
     println("ok location_structures_unheld_and_replay")
 }
 
+// A scoreboard lent to a level's rolls, with Steve on the team `red` and 5 of the objective `lp`.
+fn steves_board() -> Shared<LentBoard> {
+    var board = Scoreboard()
+    board.create(Objective { name: String("lp"), criteria: String("dummy"), display_name: Tag.Str(String("lp")) })
+    _ = board.touch(String("Steve"), String("lp"))
+    _ = board.set_value(String("Steve"), String("lp"), 5, none, false)
+    board.add_team(String("red"))
+    _ = board.join_team(String("Steve"), String("red"))
+    return board.lend(none, 0)
+}
+
 // 2. Enchantment contexts reading scores, storages, environment attributes, and teams via
 //    `Level.loot_loan` (`roll_world` / `roll_attribute`), plus `Scoreboard` team stamp bumps.
 fn test_enchantment_loan_contexts(f: Facts, loot: Loot) {
@@ -259,16 +289,12 @@ fn test_enchantment_loan_contexts(f: Facts, loot: Loot) {
     check(sb.stamp() > s3, "Scoreboard.remove_team must bump stamp")
 
     var level = Level.new(4, 4)
-    var steve_scores = JavaHashMap<String, i32>()
-    steve_scores.insert(String("lp"), 5)
     var enc_path = JavaHashMap<String, Tag>()
     enc_path.insert(String("v"), Tag.Int(9))
     enc_path.insert(String("f"), Tag.Float(2.5f32))
     var cal29_ns = JavaHashMap<String, Tag>()
     cal29_ns.insert(String("enc"), Tag.Compound(enc_path))
-    var lent_world = LentWorld { storages: [(String("cal29"), Shared(cal29_ns))], looked: [String("cal29"), String("empty_ns")] }
-    lent_world.scores.insert(String("Steve"), steve_scores)
-    lent_world.teams.insert(String("Steve"), String("red"))
+    let lent_world = LentWorld { board: steves_board(), storages: [(String("cal29"), Shared(cal29_ns))], looked: [String("cal29"), String("empty_ns")] }
 
     let lent_env = LentEnvironment { env: Shared(Environment.new()), biomes: Shared(List<Tag>()), clocks: Clocks.new(List<Identifier>()) }
     level.loot_loan = some(LootLoan { world: some(Shared(lent_world)), environment: some(Shared(lent_env)) })
@@ -338,6 +364,20 @@ fn test_damage_tags_from_registry(f: Facts, reg: Registries, loot: Loot) {
     expect(f, level, loot, p_fire, "\{type:\"minecraft:damage_source_properties\",predicate:\{tags:[\{id:\"#minecraft:is_player_attack\",expected:false\}]\}\}", true)
     expect(f, level, loot, p_fire, "\{type:\"minecraft:damage_source_properties\",predicate:\{tags:[\{id:\"#minecraft:is_fire\",expected:true\}]\}\}", true)
     expect(f, level, loot, p_attack, "\{type:\"minecraft:damage_source_properties\",predicate:\{tags:[\{id:\"#minecraft:is_fire\",expected:true\}]\}\}", false)
+
+    // Each tag holds just the types the registry has in it, resolved once as the loot data loads
+    // (CAL-2729).
+    var asked = 0
+    for tag in reg.synced[dt].tags {
+        for kind in 0..reg.synced[dt].entries.len() {
+            let id = i32.wrap(kind)
+            let p = LootParams { origin: some((0.0, 64.0, 0.0)), damage_source: true, damage_kind: id, damage_tags: none }
+            let text = "\{type:\"minecraft:damage_source_properties\",predicate:\{tags:[\{id:\"#{tag.name.to_string()}\",expected:true\}]\}\}"
+            assert(holds(f, level, loot, p, text) == tag.values.contains(id), "{text} of the damage type {id}")
+            asked += 1
+        }
+    }
+    assert(asked > 1000, "only {asked} pairs of a tag and a type")
     println("ok damage_tags_from_registry")
 }
 
@@ -366,15 +406,11 @@ fn test_enchantment_requirements_end_to_end(f: Facts, given: Registries) {
     check(loot.enchant_asks.looking, "enchant_asks must detect looking_at in enchantment requirements")
 
     var level = Level.new(4, 4)
-    var steve_scores = JavaHashMap<String, i32>()
-    steve_scores.insert(String("lp"), 5)
     var enc_path = JavaHashMap<String, Tag>()
     enc_path.insert(String("v"), Tag.Int(9))
     var cal29_ns = JavaHashMap<String, Tag>()
     cal29_ns.insert(String("enc"), Tag.Compound(enc_path))
-    var lent_world = LentWorld { storages: [(String("cal29"), Shared(cal29_ns))], looked: [String("cal29")] }
-    lent_world.scores.insert(String("Steve"), steve_scores)
-    lent_world.teams.insert(String("Steve"), String("red"))
+    let lent_world = LentWorld { board: steves_board(), storages: [(String("cal29"), Shared(cal29_ns))], looked: [String("cal29")] }
     let lent_env = LentEnvironment { env: Shared(Environment.new()), biomes: Shared(List<Tag>()), clocks: Clocks.new(List<Identifier>()) }
     level.loot_loan = some(LootLoan { world: some(Shared(lent_world)), environment: some(Shared(lent_env)) })
 

@@ -1,6 +1,6 @@
 ---
 title: RPC de gerenciamento
-description: Funções de calcite_v1 do grupo RPC.
+description: Adicione métodos à API de gerenciamento do servidor para outros programas chamarem.
 ---
 
 # RPC de gerenciamento

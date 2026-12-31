@@ -1,13 +1,13 @@
 ---
 title: Referencia de calcite_v1
-description: La ABI de plugins calcite_v1, generada a partir de su única definición en plugins/api/v1/calcite_v1.toml.
+description: Cómo funciona la API de plugins de Calcite, con la convención de llamada, versiones, capacidades y estados, y una página para cada grupo de funciones.
 ---
 
 # Referencia de calcite_v1
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.15, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.180, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -41,7 +41,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Mundos](world.md) | Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución. |
 | [Bloques y chunks](block.md) | Estados de bloque individuales, por cajas y por secciones de chunk, y NBT de entidades de bloque. |
 | [Inventarios y objetos](inventory.md) | Inventarios accesibles por identificador, contenedores virtuales y pilas de objetos en NBT. |
-| [Eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
+| [Funciones de eventos](event.md) | Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins. |
 | [Comandos](command.md) | Árboles de comandos Brigadier registrados al cargar, respuestas a los emisores y comandos de consola. |
 | [Permisos](permission.md) | Nodos de permiso con valores predeterminados según el nivel de operador y comprobación de permisos. |
 | [Datos persistentes y de sesión](data.md) | Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36). |
@@ -49,14 +49,17 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Tareas](task.md) | Tareas diferidas y recurrentes que siguen a su propietario entre regiones. |
 | [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Servicios](service.md) | Servicios tipados que un plugin exporta y otros llaman, tanto nativos como WASM. |
-| [Registros personalizados](registry.md) | Entradas de registro personalizadas que solo se pueden añadir. Se registran al cargar el plugin, antes de cargar el mundo. |
-| [Proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
+| [Registros personalizados](registry.md) | Los plugins registran sus entradas al cargarse. Los identificadores nuevos se añaden al final de los registros sincronizados. Consulta las reglas de recarga en `registry_register` y `recipe_register`. |
+| [Funciones de proveedores](provider.md) | Reclamar sistemas de juego para envolverlos o reemplazarlos, y llamar al siguiente proveedor o a vanilla. |
 | [Generación de mundos](worldgen.md) | Secciones, mapas de altura, entidades y entidades de bloque de una etapa del chunk en un contexto de generación. |
 | [Objetos virtuales](virtual.md) | Objetos que solo se representan mediante paquetes y se muestran a jugadores seleccionados. |
 | [E/S asíncrona](async.md) | E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, de modo que `--replay` los reproduce sin depender del exterior (D21). |
 | [Protocolo y conexiones](net.md) | Paquetes sin procesar, saludo inicial, canales de cargas personalizadas, tareas de configuración, reasignación de registros y decisiones de inicio de sesión. Las funciones de paquetes sin procesar se fijan a una versión de protocolo. |
 | [RPC de administración](rpc.md) | Métodos que un plugin añade a la API JSON-RPC del servidor de administración para que sus clientes los llamen. |
 | [Paquetes de recursos](resource_pack.md) | Paquetes que un plugin publica con el servidor en marcha y la dirección desde la que un jugador descarga cada uno. |
+| [Instancia live](live.md) | Lo que llama la instancia live de un plugin. Cada función actúa al instante y ve lo que hicieron las anteriores. Las posiciones pueden estar en cualquier chunk cargado de cualquier mundo. Cuando una de ellas recibe o da una pila, es el ID en ejecución de su objeto como `u32` little-endian, su cantidad como `i32` little-endian y después, si tiene alguno, sus cambios de componentes como compuesto NBT binario sin nombre, uno quitado como `!` y su ID; ningún byte es una pila vacía. Un componente que no se puede codificar se omite de una pila que se da, y un objeto que no está registrado la convierte en una vacía. Una posición a más de 30 000 000 bloques en x o z, o 20 000 000 en y, y NBT con más de 496 niveles son `bad_argument`. Lo que otro plugin protege contra plugins con `world_guards_set` da `conflict`, o false si la función indica si algo cambió. Las entidades y los bloques propios del plugin que hay ahí sí se pueden cambiar, pero no se pueden poner nuevos. |
+| [Carpeta de datos](data_folder.md) | Una carpeta de `plugins/` que se lee y se escribe al momento. Las rutas son relativas a ella, con `/` entre los nombres. Una llamada fallida devuelve `not_found` si no existe el archivo o una carpeta del camino, `denied` si la ruta sale de la carpeta o el sistema la rechaza, `budget_exceeded` al superar los límites de llamadas y bytes, e `io_error` en cualquier otro caso. Después, `last_error` explica el motivo. El tiempo de estas llamadas no cuenta para los presupuestos del plugin. |
+| [Páginas web](web.md) | Rutas en el propio puerto del servidor cuyas solicitudes van a un programa de esta máquina, y la dirección en la que las encuentra el navegador de un jugador. |
 | [Eventos](events.md) | Todos los eventos, sus ámbitos y sus campos. |
 | [Proveedores](providers.md) | Todos los sistemas de juego reemplazables y sus operaciones. |
 | [Tipos](types.md) | Enumeraciones y disposiciones de registros en bloque. |
@@ -80,12 +83,12 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | `conflict` | -12 | Otro plugin ya ocupa el nombre, el ID o el objetivo del proveedor exclusivo. |
 | `bad_utf8` | -13 | Un argumento de cadena no es UTF-8 válido. |
 | `bad_layout` | -14 | La longitud del búfer masivo no coincide con su disposición o no se pueden decodificar los bytes NBT. |
-| `budget_exceeded` | -15 | El plugin agotó su presupuesto de tick o de generación de mundos y el host detuvo la invocación. |
+| `budget_exceeded` | -15 | El plugin agotó su presupuesto de tick o de generación de mundos y el host detuvo la invocación. También la da una llamada para el contenedor o el almacenamiento de otro plugin si se agotó el tiempo del tick para eso: no se preguntó al otro plugin y quien llama continúa. |
 | `protocol_mismatch` | -16 | Una llamada ligada al protocolo no coincide con la versión del servidor o con el intervalo de `protocol` declarado por el plugin. |
 | `io_error` | -17 | Una operación asíncrona falló fuera del plugin: en la red, el disco o la base de datos. |
 | `pending` | -18 | Una operación asíncrona aún no ha concluido. |
 | `internal` | -19 | El host falló de una forma que el plugin no puede corregir. El host registra los detalles. |
-| `service_failed` | -20 | El servicio al que llegó `service_call` o el proveedor al que llegó `provider_call_next` sufrió un pánico o una trampa, agotó su propio presupuesto o respondió con más de 1 MiB. Nada de lo que hizo surte efecto. |
+| `service_failed` | -20 | El servicio al que llegó `service_call` o el proveedor al que llegó `provider_call_next` sufrió un pánico o una trampa, agotó su propio presupuesto o respondió con más de 1 MiB. Nada de lo que hizo surte efecto. También si falló el plugin por cuyo contenedor o almacenamiento se preguntó, que puede haber cambiado algo antes. |
 
 ## Ámbitos {#scopes}
 
@@ -96,10 +99,12 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | `worldgen` | 3 | `WorldgenCtx` | Un hilo de chunks: una etapa de generación o una llamada de almacenamiento. No tiene estado y deriva la semilla de la del mundo, el plugin, el chunk y la etapa, así que las llamadas pueden ejecutarse en cualquier orden y en paralelo. |
 | `net` | 4 | `NetCtx` | Procesamiento de red de una conexión: consultas de estado, inicio de sesión, configuración, paquetes sin procesar y cargas personalizadas, antes o fuera del tick de región. |
 | `storage` | 5 | `StorageCtx` | Hilo de almacenamiento de una instancia de proveedor fijada al mundo. Su identificador de almacén no es válido en otras llamadas. |
+| `server` | 6 | `ServerCtx` | Todo el servidor, en un solo hilo mientras no se procesa ninguna región: cada evento, comando, tarea, mensaje y resultado asíncrono de un plugin con `whole_world`, en lugar del ámbito de región o global. Cualquier jugador conectado, bloque y entidad, de cualquier región y mundo, cuenta como si estuviera en esta región. Los cambios de una llamada se ven en sus lecturas posteriores y se aplican cuando vuelve, si termina bien. La carga, la descarga, los proveedores y los servicios conservan sus ámbitos habituales. Desde 1.20. |
+| `live` | 7 | `LiveCtx` | La instancia live del plugin, en el hilo del servidor, entre los pasos del propio servidor: una `LiveCall`, o una función de retorno del plugin. Lo que cambia en el mundo cambia al instante. Necesita la capacidad `live`. |
 
 ## Tokens de contexto {#context-tokens}
 
-El token de contexto es un `u64` que el host emite por invocación: el slot en los bits 0 a 31, su número de serie en los bits 32 a 55, el ámbito (1 región, 2 global, 3 generación de mundos, 4 red, 5 almacenamiento) en los bits 56 a 59 y las marcas en los bits 60 a 63, con el bit 60 para la fase de carga. Toda función lo recibe primero. Un token que no coincide exactamente con el emitido para una invocación activa da `stale_context`.
+El token de contexto es un `u64` que el host emite por invocación: el slot en los bits 0 a 31, su número de serie en los bits 32 a 55, el ámbito (1 región, 2 global, 3 generación de mundos, 4 red, 5 almacenamiento, 6 servidor, 7 live) en los bits 56 a 59 y las marcas en los bits 60 a 63, con el bit 60 para la fase de carga. Toda función lo recibe primero. Un token que no coincide exactamente con el emitido para una invocación activa da `stale_context`.
 
 ## Identificadores {#handles}
 
@@ -124,6 +129,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `provider` | 15 | sí | Una reclamación sobre un sistema de juego. |
 | `command` | 16 | sí | Un comando registrado. |
 | `rpc_method` | 17 | sí | Un método registrado en la API JSON-RPC del servidor de administración. |
+| `filter` | 18 | no | Qué entidades quiere un plugin, creado durante su carga. |
 
 ## Funcionalidades {#features}
 
@@ -142,10 +148,16 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 | `plugin_events` | 10 | 1.0 | Eventos que un plugin define y dispara y a los que se suscriben otros. Están disponibles para plugins nativos y WebAssembly, no para los de otros entornos de ejecución. |
 | `management_rpc` | 11 | 1.0 | Métodos que un plugin añade a la API JSON-RPC del servidor de administración. |
 | `resource_packs` | 12 | 1.8 | Paquetes de recursos que un plugin publica con el servidor en marcha y que los jugadores descargan desde el propio puerto del servidor o desde la dirección del operador. |
+| `live` | 14 | 1.22 | Una instancia live: memoria que dura entre las llamadas del plugin, salvo las de generación de mundos y paquetes sin procesar, y funciones que leen y cambian el mundo al instante. Solo para plugins nativos. |
+| `feature_types` | 15 | 1.22 | Tipos de feature del plugin para que los paquetes de datos los usen en la generación de mundos. Una biblioteca nativa precompilada también la tiene. |
+| `storage_jobs` | 17 | 1.44 | Trabajos para un proveedor de `storage_claim`: el servidor le dice qué registros leerá pronto, ejecuta en otros hilos el trabajo que reparte y le pide mantenimiento mientras no se le pide nada más. La guía de proveedores de almacenamiento describe las operaciones. |
+| `data_folder` | 13 | 1.20 | Una carpeta de `plugins/` que un plugin lee y escribe al momento, como la que tenía cuando era un plugin de Java. |
+| `web` | 16 | 1.28 | Páginas web en el propio puerto del servidor, o en uno que configure el operador, a las que responde un programa de esta máquina. Un servidor con `plugin-web=false` no la tiene. |
+| `complete_worldgen` | 18 | 1.132 | Solo se ofrece en --render-generator y --check-generator con un único plugin. No está disponible en el servidor. |
 
 ## Capacidades {#capabilities}
 
-El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, salvo las que el operador incluya en `deny` en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, el operador debe concederlas allí o, salvo en seis de ellas, confiar en el plugin con `trusted-plugins` (D15, D2514).
+El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings` y `pause_hold`, que siempre requieren una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
 
 | Capacidad | Bit | Concedida al solicitarla | Permite |
 | --- | --- | --- | --- |
@@ -159,7 +171,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `files` | 7 | sí | Lee y escribe archivos en la carpeta del plugin. |
 | `sqlite` | 8 | sí | Usa la base de datos SQLite del propio plugin. |
 | `registries` | 9 | no | Registra contenido personalizado, lo que modifica los mundos guardados y lo que deben conocer los clientes. |
-| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. |
+| `providers` | 10 | no | Envuelve o reemplaza un sistema de juego. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. |
 | `dynamic_worlds` | 11 | no | Crea y descarga mundos. |
 | `console` | 12 | no | Ejecuta comandos como la consola. |
 | `net_http` | 13 | no | Envía solicitudes HTTP y HTTPS a otros hosts. |
@@ -167,16 +179,25 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. En ese caso, un proveedor de permisos también la necesita para que cuente su sí a un comando de Minecraft. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
 | `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `protect_mining` | 22 | no | Veta la extracción antes de retirar el bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `action_audit` | 23 | no | Consultar datos de entidades de bloque e inventarios en los registros de acciones y vetar la minería antes de simularla. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `udp_listen` | 24 | no | Recibir datagramas UDP en vivo y responder a remitentes recientes. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
-| `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original. También requiere `mine_as_player`. Con `require-trusted-plugins=true`, ambas requieren una concesión explícita, incluso para los plugins de confianza. |
+| `mine_from_origin` | 25 | no | Permite que `try_break_as_player` alcance bloques fuera del alcance normal a un máximo de 16 bloques de la extracción original, o hasta la distancia que el operador fije para el plugin. También requiere `mine_as_player`. Con `require-trusted-plugins=true`, ambas requieren una concesión explícita, incluso para los plugins de confianza. |
 | `mining_observer` | 26 | no | Lee observaciones limitadas de extracciones y bloques mostrados cerca del jugador. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 | `visibility_control` | 27 | no | Controla temporalmente una visibilidad más estricta para un jugador de la región. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
+| `whole_world` | 28 | no | Alcanza a todos los jugadores, bloques y entidades del servidor desde cualquier llamada. Los eventos, comandos, tareas, mensajes y resultados asíncronos del plugin se ejecutan en el ámbito `server`, en un solo hilo mientras no se procesa ninguna región. |
+| `live` | 31 | no | Conserva memoria entre llamadas y cambia al instante cualquier mundo, entidad y jugador, en el hilo del servidor y sin presupuesto de tick. Un plugin que la recibe y no es nativo, o está compilado con un SDK anterior a 1.22, no se carga. |
+| `hold_tick` | 30 | no | Tardar hasta 5 segundos en un tick, como puede hacer el código escrito para Paper, donde otro plugin se detendría al agotar su presupuesto de tick. El servidor lo espera, y el registro dice cuándo ocurrió. Con `require-trusted-plugins=true`, necesita la concesión del operador o un plugin de confianza. |
+| `data_folder` | 29 | no | Lee y escribe la carpeta que `data_folder` indica en `plugin.toml`, `plugins/<data_folder>/`, con llamadas que responden al momento. Con `require-trusted-plugins=true` hace falta el permiso del operador o que el plugin sea de confianza. |
+| `web` | 32 | no | Pasar solicitudes web de fuera a un programa de esta máquina al que antes solo se llegaba desde ella. |
+| `reserved_loot` | 33 | no | Reserva cofres y barriles sin abrir según su tabla de botín. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
+| `ore_settings` | 34 | no | Cambia cuatro ajustes de minerales en `calcite.properties` para el próximo inicio. El propietario debe conceder este permiso explícitamente, incluso para plugins de confianza con `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | no | Permite que el servidor siga procesando ticks sin jugadores. El propietario debe conceder esta capacidad de forma explícita incluso a los plugins de confianza. La denegación tiene prioridad. |
+| `broadcast_filter` | 36 | no | Lee y filtra los mensajes del sistema enviados con `server_broadcast`, incluidos el permiso y los destinatarios. En modo estricto se requiere una autorización explícita incluso para los plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -184,24 +205,24 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 
 | Capacidad | Importaciones |
 | --- | --- |
-| `events` | `event_subscribe`, `event_lookup` |
+| `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy` |
-| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read`, `player_merchant_preview`, `player_item_sequence`, `player_item_transaction`, `player_set_enchantment_seed`, `player_set_post_effects`, `player_change_post_effect`, `player_resend_post_effects`, `entity_swing`, `entity_hurt_animation`, `player_spin_attack`, `projectile_hit_entity`, `player_teleport_request`, `entity_nbt_remove`, `player_ally_rules`, `player_set_ally_rule`, `player_remove_ally_rule`, `entity_damage_with`, `world_set_void_damage`, `terrain_request_batch`, `entity_display_update`, `player_drop_slot`, `player_drop_stack`, `world_drop_item` |
+| `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_reconfigure`, `player_change_server` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
-| `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin` |
+| `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call`, `server_plugins`, `plugin_services`, `plugin_description` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix`, `pause_dialog_set`, `dialog_show`, `world_set_biome_remap`, `world_clear_biome_remap` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
-| `registries` | `registry_register`, `block_states_register`, `recipe_register` |
+| `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `loot_table_add` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit`, `worldgen_generator` |
 | `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle` |
 | `console` | `command_run_console` |
-| `net_http` | `async_http` |
+| `net_http` | `async_http`, `player_profile_by_name`, `player_profile_by_uuid` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for`, `connection_translate`, `frame_replace`, `frame_emit`, `connection_protocol_set`, `connection_disconnect`, `connection_set_encryption`, `connection_set_compression`, `connection_login_complete`, `registry_remap_fallback`, `connection_server_steers`, `connection_clicks_by_item`, `connection_use_once`, `connection_resend`, `connection_resend_chunk`, `connection_resend_light` |
 | `auth` | `auth_complete` |
-| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel` |
+| `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `custom_payload_channel`, `pack_registry_send`, `recipe_stream`, `recipe_holders_stream`, `net_payload_kind` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 | `moderation` | `player_ban_create`, `player_ban_read`, `player_ban_pardon` |
@@ -210,6 +231,11 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `udp_listen` | `async_udp_listen` |
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
+| `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded`, `live_chunk_pause`, `live_storage_read`, `live_storage_move`, `live_entity_swing_animation`, `live_entity_get`, `live_entity_hurt_animation`, `live_minecart_explode`, `live_raider`, `live_raider_join`, `live_raider_leave`, `live_player_hook`, `live_hook_pull`, `live_hook_retrieve`, `live_craft_preview`, `live_item_info`, `live_fluid_info`, `live_sign_editor`, `live_sign_editor_set`, `live_explode_with_source`, `live_score_triggerable`, `live_score_set_triggerable`, `live_player_stack_cooldown`, `live_environment`, `live_environment_at`, `live_entity_sounds`, `live_clip_hits`, `live_entity_weapon`, `live_player_stat_edit`, `live_team`, `live_team_of`, `live_team_entry`, `live_team_members`, `live_team_edit`, `live_team_move`, `live_spawner`, `live_cart_spawner`, `live_spawner_edit`, `live_cart_spawner_edit`, `live_spawner_reset`, `live_cart_spawner_reset`, `live_trial_spawner`, `live_entity_active_item`, `live_actor_controls`, `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit`, `live_objective`, `live_objective_edit`, `live_score`, `live_score_edit`, `live_score_reset`, `live_equipment_apply`, `live_conversion_state`, `live_conversion_edit`, `live_mob_timer`, `live_mob_timer_set`, `live_creeper_fuse`, `live_creeper_fuse_edit`, `live_bee_timers`, `live_bee_timers_edit`, `live_explode_at`, `live_storage_slot_move`, `live_player_revoke`, `live_scoreboard_names`, `live_display_slot`, `live_objective_remove`, `live_team_page`, `live_entry_reset`, `live_item_storage_read`, `live_item_storage_move`, `live_mob_link`, `live_mob_link_set`, `live_mob_spot`, `live_mob_spot_set`, `live_raids`, `live_raid_heroes`, `live_raid_set` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
+| `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exportaciones {#exports}
 

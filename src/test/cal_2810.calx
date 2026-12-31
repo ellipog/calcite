@@ -1,0 +1,372 @@
+module test.cal_2810
+
+// A mob's turn that puts a player somewhere else in the level: the mobs whose turns come later in the
+// tick find them there at once, as vanilla's do, in a level split into regions too (CAL-2810).
+//
+// `cart`: two command block minecarts in each region move its player, the second beside a cow, with
+// other cows' pushes making the places mobs keep before each. Those places have to go with each move,
+// also where another region's mobs made theirs in between.
+//
+// `zombie`: the last mob due in a region moves the other region's player, by what its helmet's
+// enchantment does each tick, and leaves the level in the same turn.
+//
+// `itself`: such a zombie moves its own region's player beside itself and stays. It pushes them in the
+// rest of that turn, which comes after its enchantments.
+//
+// `despawn`: such a zombie sends the only player near it away and takes its helmet off. Whether it
+// despawns goes by where they were before its tick, so it's there after that one and gone after the
+// next.
+//
+// `helmet`: such a zombie takes its own helmet off, and is given it back between ticks. What it does
+// runs once each tick.
+//
+// `pearl`: an ender pearl, not a command, takes its owner beside a cow.
+//
+// `idle`: four such zombies run commands that change no player. The places mobs keep stay kept.
+//
+// `riders`: a minecart carries each region's player along a rail. Each region's mobs then have places
+// of their own to keep, which have to stay kept while the regions take turns.
+//
+// `CASE` runs one of them alone: `riders`, `idle`, or another with `-whole` or `-split` after it.
+
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_enchantment_effect}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// Where the far region is along x.
+const FAR: i32 = 6000
+
+// How many pairs of cows push each other in each region, beside the rail.
+const PAIRS: i32 = 10
+
+fn join_at(rig: mut Rig, name: String, at: String) {
+    let slot = rig.join(name.copy())
+    rig.console("tp {name} {at}")
+    rig.accept_pending(slot)
+}
+
+fn first_number(said: String) -> f64 {
+    let from = said.find("[") else panic("no list: {said}")
+    let to = said.find("d,") else panic("no list: {said}")
+    return f64.parse(said[from + 1..to])!
+}
+
+// How fast the mob `tag` goes east after the last tick, pushed away from the player just west of it:
+// 0.071 where both it and the player pushed, and 0.035 where only the player's own tick did.
+fn east(rig: mut Rig, tag: String) -> f64 {
+    return first_number(answer(mut rig, "data get entity @e[tag={tag},limit=1] Motion"))
+}
+
+// A tick with each side's cow standing still where its player is to be. Which sides' players came
+// there in it, whose cows have to have pushed them.
+fn cows_push(rig: mut Rig, name: String, sides: List<(String, i32)>) -> List<bool> {
+    for (who, x) in sides {
+        rig.console("tp @e[tag=beside{who}] {x + 41}.0 -60 0.5")
+        rig.console("execute as @e[tag=beside{who}] run data merge entity @s \{Motion:[0d,0d,0d]\}")
+    }
+    rig.tick()
+    var moved = List<bool>()
+    for (who, x) in sides {
+        let there = (first_number(answer(mut rig, "data get entity {who} Pos")) - f64(x) - 40.5).abs() < 0.01
+        let speed = east(mut rig, "beside{who}")
+        if there {
+            check(speed > 0.05, "{name}: the mob beside where {who} was put didn't push them that tick: {speed}")
+        } else {
+            check(speed == 0.0, "{name}: the mob was pushed with {who} elsewhere: {speed}")
+        }
+        moved.push(there)
+    }
+    return moved
+}
+
+// Where the carts of a side are, and where each puts its player, along x: beside nobody first, and then
+// beside the cow.
+const CARTS: [(i32, i32); 2] = [(28, 34), (30, 40)]
+
+// Two cows that push each other.
+fn pair(rig: mut Rig, x: i32) {
+    for i in 0..2 {
+        rig.console("summon cow {x}.{2 + i * 5} -60 30.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    }
+}
+
+// A side's mobs, in the order of their turns: a cow that pushes the player before they're moved, and the
+// carts, each with a pair of cows after it. A pair make the places anew, which have to go with the next
+// cart's move. The first side has a pair more. They have their turn right before the other side's cow
+// has to push its player, and change nobody, so the places they made are still kept then.
+fn furnish(rig: mut Rig, who: String, x: i32, first: bool) {
+    rig.console("summon cow {x + 20}.7 -60 20.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    for (at, to) in CARTS {
+        rig.console("summon command_block_minecart {x + at}.5 -60 0.5 \{Command:\"tp {who} {x + to}.5 -60 0.5\",TrackOutput:0b,Tags:[\"cart{at}\"]\}")
+        pair(mut rig, x + at)
+    }
+    if first {
+        pair(mut rig, x + 36)
+    }
+    rig.console("summon cow {x + 41}.0 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"beside{who}\"]\}")
+}
+
+fn cart(v: Vanilla, rsa: RsaKey, split: bool) {
+    let name = if split { String("cart-split") } else { String("cart-whole") }
+    let (made, _) = one_player(v, rsa, "cal-2810-{name}", String("West"), true)
+    var rig = made
+    var sides: List<(String, i32)> = [(String("West"), 0)]
+    rig.console(String("tp West 20.5 -60 20.5"))
+    if split {
+        rig.server.enable_live_actors()
+        join_at(mut rig, String("East"), "{FAR + 20}.5 -60 20.5")
+        sides.push((String("East"), FAR))
+    }
+    for (who, x) in sides {
+        furnish(mut rig, who, x, x == 0)
+    }
+    rig.tick_n(10)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == sides.len(), "{name}: {regions} regions")
+    for there in cows_push(mut rig, name, sides) {
+        check(not there, "{name}: a player moved with no cart to move them")
+    }
+    for (at, _) in CARTS {
+        for (_, x) in sides {
+            rig.console("setblock {x + at} -61 0 redstone_block")
+            rig.console("setblock {x + at} -60 0 activator_rail[powered=true]")
+        }
+        rig.console("execute as @e[tag=cart{at}] at @s run tp @s ~ -60 0.5")
+    }
+    var ticks = 0
+    var there: List<bool> = [false]
+    while there.contains(false) {
+        ticks += 1
+        check(ticks < 12, "{name}: the carts moved nobody")
+        there = cows_push(mut rig, name, sides)
+    }
+    stopped(mut rig)
+    println("{name}: ok after {ticks}")
+}
+
+// The data with respiration running `commands` as each tick of the mob wearing it begins.
+fn running(v: Vanilla, commands: String) -> Vanilla {
+    var pack = with_enchantment_effect(v, "minecraft:respiration", "minecraft:tick", #"[{effect:{type:"minecraft:run_function",function:"test:go"}}]"#)
+    pack.world.functions.files.push((Identifier { namespace: "test", path: "go" }, commands.copy()))
+    return pack
+}
+
+// Summons a zombie wearing respiration at `at`, one that never despawns unless it `goes`.
+fn summon_wearer(rig: mut Rig, at: String, tag: String, goes: bool = false) {
+    rig.console("summon zombie {at} \{NoAI:1b,PersistenceRequired:{if goes { 0 } else { 1 }}b,Tags:[\"{tag}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:respiration\":1\}\}\}\}\}")
+}
+
+// West beside a cow that pushes them, and where `split` East in a region of their own, after some ticks.
+// Then `summon` summons a mob of each tag given, which has some turns before the scene goes on. A mob's
+// first turn stops once more, as it finds what it wears, and reads the players again there.
+fn begin(v: Vanilla, rsa: RsaKey, scene: str, split: bool) -> (Rig, String) {
+    let name = if split { "{scene}-split" } else { "{scene}-whole" }
+    let (made, _) = one_player(v, rsa, "cal-2810-{name}", String("West"), true)
+    var rig = made
+    rig.console(String("tp West 20.5 -60 20.5"))
+    if split {
+        rig.server.enable_live_actors()
+        join_at(mut rig, String("East"), "{FAR + 20}.5 -60 20.5")
+    }
+    rig.console(String("summon cow 20.7 -60 20.5 \{NoAI:1b,PersistenceRequired:1b\}"))
+    rig.tick_n(10)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == (if split { 2 } else { 1 }), "{name}: {regions} regions")
+    return (rig, name)
+}
+
+fn itself(v: Vanilla, rsa: RsaKey, split: bool) {
+    let (made, name) = begin(running(v, String("tp @a[tag=called] 40.5 -60 0.5")), rsa, "itself", split)
+    var rig = made
+    summon_wearer(mut rig, String("41.0 -60 0.5"), String("besideWest"))
+    rig.tick_n(5)
+    check(not cows_push(mut rig, name, [(String("West"), 0)])[0], "{name}: the zombie moved West too soon")
+    rig.console(String("tag West add called"))
+    check(cows_push(mut rig, name, [(String("West"), 0)])[0], "{name}: the zombie didn't move West")
+    stopped(mut rig)
+    println("{name}: ok")
+}
+
+fn despawn(v: Vanilla, rsa: RsaKey, split: bool) {
+    let off = "execute if entity @a[tag=called] run item replace entity @s armor.head with minecraft:air"
+    let (made, name) = begin(running(v, "tp @a[tag=called] 20.5 -60 700.5\n{off}"), rsa, "despawn", split)
+    var rig = made
+    summon_wearer(mut rig, String("24.5 -60 20.5"), String("goes"), true)
+    rig.tick_n(5)
+    rig.console(String("tag West add called"))
+    for there in [true, false] {
+        rig.tick()
+        let said = answer(mut rig, String("execute if entity @e[tag=goes]"))
+        check(said.contains("Test passed") == there, "{name}: {said}, not {there}")
+    }
+    let z = answer(mut rig, String("data get entity West Pos[2]"))
+    check(z.contains("700.5d"), "{name}: the zombie didn't move West: {z}")
+    stopped(mut rig)
+    println("{name}: ok")
+}
+
+fn helmet(v: Vanilla, rsa: RsaKey, split: bool) {
+    let (made, name) = begin(running(v, String("scoreboard players add ran ran 1\nitem replace entity @s armor.head with minecraft:air")), rsa, "helmet", split)
+    var rig = made
+    rig.console(String("scoreboard objectives add ran dummy"))
+    summon_wearer(mut rig, String("30.5 -60 20.5"), String("bare"))
+    for i in 1..7 {
+        rig.tick()
+        let said = answer(mut rig, String("scoreboard players get ran ran"))
+        check(said.contains("ran has {i} "), "{name}: {said} after {i} ticks")
+        rig.console(String("item replace entity @e[tag=bare] armor.head with minecraft:iron_helmet[enchantments=\{\"minecraft:respiration\":1\}]"))
+    }
+    stopped(mut rig)
+    println("{name}: ok")
+}
+
+fn pearl(v: Vanilla, rsa: RsaKey, split: bool) {
+    let (made, name) = begin(v, rsa, "pearl", split)
+    var rig = made
+    rig.console(String("summon ender_pearl 40.5 -58 0.5 \{Tags:[\"pearl\"],Motion:[0d,-0.6d,0d]\}"))
+    rig.console(String("data modify entity @e[tag=pearl,limit=1] Owner set from entity West UUID"))
+    rig.console(String("summon cow 41.0 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"besideWest\"]\}"))
+    var ticks = 1
+    while not cows_push(mut rig, name, [(String("West"), 0)])[0] {
+        ticks += 1
+        check(ticks < 12, "{name}: the pearl never landed")
+    }
+    stopped(mut rig)
+    println("{name}: ok after {ticks}")
+}
+
+fn idle(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = begin(running(v, String("scoreboard players add ran ran 1")), rsa, "idle", false)
+    var rig = made
+    rig.console(String("scoreboard objectives add ran dummy"))
+    for i in 0..4 {
+        summon_wearer(mut rig, "{30 + i * 3}.5 -60 20.5", String("idle"))
+        pair(mut rig, 30 + i * 3)
+    }
+    rig.tick_n(5)
+    let before = rig.server.player_indexes_made(0)
+    rig.tick_n(10)
+    let built = rig.server.player_indexes_made(0) - before
+    check(built > 0, "idle: the cows made no places")
+    check(built <= 20, "idle: places made {built} times in 10 ticks")
+    stopped(mut rig)
+    println("idle: ok, places made {built} times in 10 ticks")
+}
+
+fn zombie(v: Vanilla, rsa: RsaKey, split: bool) {
+    let name = if split { String("zombie-split") } else { String("zombie-whole") }
+    let x = if split { FAR } else { 0 }
+    let who = if split { "East" } else { "West" }
+    let pack = running(v, "tp {who} {x + 40}.5 -60 0.5\nexecute in minecraft:the_nether run tp @s 0 100 0")
+    let (made, _) = one_player(pack, rsa, "cal-2810-{name}", String("West"), true)
+    var rig = made
+    rig.console(String("tp West 20.5 -60 20.5"))
+    if split {
+        rig.server.enable_live_actors()
+        join_at(mut rig, String("East"), "{FAR + 20}.5 -60 20.5")
+    }
+    rig.console("summon cow {x + 20}.7 -60 20.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.console("summon cow {x + 41}.0 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"beside{who}\"]\}")
+    rig.tick_n(10)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == (if split { 2 } else { 1 }), "{name}: {regions} regions")
+    let sides: List<(String, i32)> = [(String(who), x)]
+    check(not cows_push(mut rig, name, sides)[0], "{name}: {who} moved with no zombie to move them")
+    summon_wearer(mut rig, String("0.5 -60 0.5"), String("mover"))
+    if not split {
+        // The cow's turn comes after the zombie's.
+        rig.console(String("kill @e[tag=besideWest]"))
+        rig.console(String("summon cow 41.0 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"besideWest\"]\}"))
+    }
+    check(cows_push(mut rig, name, sides)[0], "{name}: the zombie didn't move {who}")
+    // Nothing's loaded in the Nether, so no selector finds it there.
+    check(rig.server.entity_turns(1).any(|turn| turn.0.tags.contains("mover")), "{name}: the zombie is still there")
+    stopped(mut rig)
+    println("{name}: ok")
+}
+
+fn place(rig: mut Rig, who: String) -> f64 {
+    return first_number(answer(mut rig, "data get entity {who} Pos"))
+}
+
+fn riders(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = one_player(v, rsa, "cal-2810-riders", String("West"), true)
+    var rig = made
+    rig.server.enable_live_actors()
+    join_at(mut rig, String("East"), "{FAR + 20}.5 -60 20.5")
+    rig.console(String("tp West 20.5 -60 20.5"))
+    rig.tick_n(10)
+    let sides: List<(String, i32)> = [(String("West"), 0), (String("East"), FAR)]
+    for (who, x) in sides {
+        rig.console("fill {x + 20} -61 10 {x + 60} -61 10 redstone_block")
+        rig.console("fill {x + 20} -60 10 {x + 60} -60 10 powered_rail[shape=east_west,powered=true]")
+        rig.console("summon minecart {x + 22}.5 -60 10.5 \{Tags:[\"cart{who}\"],Motion:[0.3d,0d,0d]\}")
+        for i in 0..PAIRS {
+            for j in 0..2 {
+                rig.console("summon cow {x + 24 + i * 2}.{2 + j * 5} -60 20.5 \{NoAI:1b,PersistenceRequired:1b\}")
+            }
+        }
+        rig.console("ride {who} mount @e[tag=cart{who},limit=1]")
+    }
+    rig.tick_n(4)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == 2, "riders: {regions} regions")
+    for _ in 0..10 {
+        let from = [place(mut rig, "West"), place(mut rig, "East")]
+        let before = rig.server.player_indexes_made(0)
+        rig.tick()
+        let lists = rig.server.player_lists_made(0)
+        let built = rig.server.player_indexes_made(0) - before
+        for (i, (who, _)) in sides.enumerate() {
+            let went = place(mut rig, who) - from[i]
+            check(went > 0.05, "riders: {who} went {went}")
+        }
+        check(built > 1, "riders: the cows made no places")
+        check(built <= lists + 1, "riders: places made {built} times for {lists} lists")
+    }
+    stopped(mut rig)
+    println("riders: ok")
+}
+
+pub fn main() {
+    set_workers(1)
+    let only = variable("CASE") ?? String("all")
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for split in [false, true] {
+        let mode = if split { "split" } else { "whole" }
+        if only == "all" or only == "cart-{mode}" {
+            cart(v, rsa, split)
+        }
+        if only == "all" or only == "zombie-{mode}" {
+            zombie(v, rsa, split)
+        }
+        if only == "all" or only == "itself-{mode}" {
+            itself(v, rsa, split)
+        }
+        if only == "all" or only == "despawn-{mode}" {
+            despawn(v, rsa, split)
+        }
+        if only == "all" or only == "helmet-{mode}" {
+            helmet(v, rsa, split)
+        }
+        if only == "all" or only == "pearl-{mode}" {
+            pearl(v, rsa, split)
+        }
+    }
+    if only == "all" or only == "idle" {
+        idle(v, rsa)
+    }
+    if only == "all" or only == "riders" {
+        riders(v, rsa)
+    }
+    println("ok")
+}

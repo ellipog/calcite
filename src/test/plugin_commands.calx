@@ -10,15 +10,17 @@ import chat.component.{ClickEvent, Component}
 import chat.language.{Language}
 import plugin.bundle.{native_ext, target}
 import plugin.directory_index.{Release, Withdrawn, index_document, official_from_pins}
+import plugin.directory_members.{listed_apart}
 import plugin.directory_sign.{DocType}
 import plugin.loader.{Notice, ReloadAsked}
 import plugin.notices.{why}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
+import server.card.{Tone}
 import server.commands.{PluginAsk}
-import server.i18n.{cmd_plugin_reload_recording, Locale, store_none_installed, store_not_installed, store_removed_mark}
+import server.i18n.{cmd_plugin_reload_recording, download_size, Locale, store_none_installed, store_not_installed, store_removed_mark}
 import server.log.{Level, Log}
 import server.plugin_set.{restore_pending, rollback_plugins_only, rollback_point}
-import server.plugin_store.{HostPlugin, PluginState, STORE_URL, StoreLine, StoreNames, page_of, reload_lines}
+import server.plugin_store.{HostPlugin, PluginState, STORE_URL, StoreLine, StoreNames, page_of, reload_lines, store_card}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, rollback_binary}
 import std.bytes.{hex}
 import std.env.{variable}
@@ -26,6 +28,8 @@ import std.fs.{exists, is_file, list, make_dir_all, read, read_text, remove_dir_
 import std.hash.{sha256}
 import std.json
 import std.json.{Json}
+import std.path.{file_name, join, parent_dir}
+import storage.generators.{GeneratorPin, PinPart, PinnedDimension, save_generators}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 import std.zip.{Writer}
@@ -47,36 +51,42 @@ fn same(got: List<String>, want: List<String>, what: str) {
 }
 
 // A plugin's release, as the store is given it.
-struct Offer {
-    id: String
-    version: str = "1.0.0"
-    name: String = String()
-    summary: String = String()
-    tags: List<str> = List<str>()
-    caps: List<str> = List<str>()
+pub struct Offer {
+    pub id: String
+    pub version: String = "1.0.0"
+    pub name: String = String()
+    pub summary: String = String()
+    pub tags: List<str> = List<str>()
+    pub caps: List<str> = List<str>()
     // The plugins it needs, each with the versions it takes.
-    needs: List<(str, str)> = List<(str, str)>()
+    pub needs: List<(String, String)> = List<(String, String)>()
     // Who a port credits, or none for a plugin that isn't one.
-    authors: List<str> = List<str>()
+    pub authors: List<str> = List<str>()
+    // The entry's creator, as JSON, or empty for an entry signed before entries had one.
+    pub creator: str = ""
     // The Minecraft version it runs on, or the server's where empty.
-    minecraft: str = ""
+    pub minecraft: str = ""
     // Whether it has a native build beside its WASM one.
-    native: bool = false
+    pub native: bool = false
     // The library of a plugin that only has a native build, or empty.
-    library: List<u8> = List<u8>()
+    pub library: List<u8> = List<u8>()
+    // The one system it has a build for, where that isn't this one, or empty.
+    pub system: str = ""
+    // The versions of it whose worlds it goes on with, or empty.
+    pub continues: str = ""
 }
 
-struct Store {
-    host: Host
-    state: String
-    setup: UpdaterSetup
-    sequence: i64 = 1
-    order: i64 = 0
-    releases: List<Release> = List<Release>()
-    withdrawn: List<Withdrawn> = List<Withdrawn>()
+pub struct Store {
+    pub host: Host
+    pub state: String
+    pub setup: UpdaterSetup
+    pub sequence: i64 = 1
+    pub order: i64 = 0
+    pub releases: List<Release> = List<Release>()
+    pub withdrawn: List<Withdrawn> = List<Withdrawn>()
 }
 
-fn store() -> Store {
+pub fn store() -> Store {
     let h = host()
     let state = temp_dir()!
     var setup = updater_setup(state.copy(), Locale.En)
@@ -91,7 +101,7 @@ fn store() -> Store {
     return Store { host: h, state: state, setup: setup }
 }
 
-fn closed(s: own Store) {
+pub fn closed(s: own Store) {
     remove_dir_all(s.state)!
     finish(s.host)
 }
@@ -109,6 +119,7 @@ fn file_of(o: Offer) -> List<u8> {
         toml.push_str("[dependencies]\n")
         for (id, req) in o.needs { toml = "{toml}{id} = '{req}'\n" }
     }
+    if o.continues != "" { toml = "{toml}[worldgen]\ncontinues = '{o.continues}'\n" }
     var zip = Writer.new()
     zip.add(String("plugin.toml"), toml.to_bytes())
     if o.library.is_empty() {
@@ -120,7 +131,7 @@ fn file_of(o: Offer) -> List<u8> {
 }
 
 // Adds `o` to the store, for the next `publish`, and gives its bundle.
-fn offer(s: mut Store, o: Offer) -> List<u8> {
+pub fn offer(s: mut Store, o: Offer) -> List<u8> {
     let bytes = file_of(o)
     let sha = hex(sha256(bytes.copy()))
     s.order += 1
@@ -132,20 +143,31 @@ fn offer(s: mut Store, o: Offer) -> List<u8> {
     var approval = LinkedMap<String, Json>()
     approval.insert("decision", Json.Str(String("manually_approved")))
     approval.insert("id", Json.Str(o.id.copy()))
-    approval.insert("version", Json.Str(String(o.version)))
+    approval.insert("version", Json.Str(o.version.copy()))
     approval.insert("sha256", Json.Str(sha.copy()))
     approval.insert("size", Json.Int(i64.wrap(bytes.len())))
     m.insert("approval", Json.Object(approval))
     m.insert("name", Json.Str(if o.name.is_empty() { o.id.copy() } else { o.name.copy() }))
     if not o.summary.is_empty() { m.insert("summary", Json.Str(o.summary.copy())) }
     if not o.tags.is_empty() { m.insert("tags", quoted(o.tags)) }
-    m.insert("capabilities", quoted(o.caps))
+    if o.creator != "" { m.insert("creator", json.parse(String(o.creator))!) }
+    var first = List<str>()
+    var apart = List<str>()
+    for c in o.caps {
+        if listed_apart(String(c)) { apart.push(c) } else { first.push(c) }
+    }
+    m.insert("capabilities", quoted(first))
+    if not apart.is_empty() { m.insert("owner_granted_capabilities", quoted(apart)) }
     var targets = LinkedMap<String, Json>()
-    if o.library.is_empty() { targets.insert("plugin.wasm", Json.Str(String("WASM Sandboxed"))) }
+    if o.system != "" {
+        targets.insert(String(o.system), Json.Str(String("Trusted Native")))
+    } else if o.library.is_empty() {
+        targets.insert("plugin.wasm", Json.Str(String("WASM Sandboxed")))
+    }
     if o.native or not o.library.is_empty() { targets.insert(target(), Json.Str(String("Trusted Native"))) }
     m.insert("targets", Json.Object(targets))
     var deps = LinkedMap<String, Json>()
-    for (id, req) in o.needs { deps.insert(String(id), Json.Str(String(req))) }
+    for (id, req) in o.needs { deps.insert(id.copy(), Json.Str(req.copy())) }
     var server = LinkedMap<String, Json>()
     server.insert("calcite_version", Json.Str(String("0.1.0")))
     server.insert("dependencies", Json.Object(deps))
@@ -166,12 +188,12 @@ fn offer(s: mut Store, o: Offer) -> List<u8> {
         m.insert("port", Json.Object(port))
     }
     let entry = signed(Json.Object(m), key(2), "online-1", DocType.Entry, "official")
-    s.releases.push(Release { order: s.order, id: o.id.copy(), version: String(o.version), sha256: sha.copy(), size: i64.wrap(bytes.len()), entry: entry })
+    s.releases.push(Release { order: s.order, id: o.id.copy(), version: o.version.copy(), sha256: sha.copy(), size: i64.wrap(bytes.len()), entry: entry })
     put(s.host, "blobs/{sha}.calcite", bytes.copy())
     return bytes
 }
 
-fn publish(s: mut Store) {
+pub fn publish(s: mut Store) {
     let now = unsafe { Timestamp.now() }.unix_ms / 1000
     s.sequence += 1
     let index = signed(index_document(s.sequence, now - DAY, now + DAY, s.releases, s.withdrawn), key(2), "online-1", DocType.Index, "official")
@@ -191,12 +213,19 @@ fn withdraw(s: mut Store, id: str, version: str) {
     s.releases = kept
 }
 
+// Whether any of a line is in red in chat.
+fn in_red(l: StoreLine) -> bool {
+    return l.chat.to_json().contains("\"color\":\"red\"")
+}
+
 // What came of a command.
 struct Answer {
     lines: List<StoreLine> = List<StoreLine>()
     // The lines as the console has them, and as chat does.
     console: List<String> = List<String>()
     chat: List<String> = List<String>()
+    // What it said it downloads, which is in neither of those.
+    downloads: List<String> = List<String>()
     // Whether the console hears them where a player asked.
     logged: bool = false
     updated: List<String> = List<String>()
@@ -220,10 +249,10 @@ const LAST: u64 = 999
 fn ran(up: mut Updater, ask: PluginAsk, now: List<HostPlugin> = [], loc: Locale? = none) -> Answer {
     var out = Answer {}
     let client = if loc == none { 0u64 } else { PLAYER }
-    if client != 0 { up.send(UpdateMsg.ReplyTo(client)) }
+    if client != 0 { up.send(UpdateMsg.ReplyTo(client, Locale.En)) }
     up.send(UpdateMsg.Plugins(ask.copy(), now.copy(), loc ?? Locale.En))
     // An unconfirmed rollback always has an answer, which says the one before it is done.
-    up.send(UpdateMsg.ReplyTo(LAST))
+    up.send(UpdateMsg.ReplyTo(LAST, Locale.En))
     up.send(UpdateMsg.Plugins(PluginAsk.Rollback(false), List<HostPlugin>(), Locale.En))
     let words = Language.empty()
     for _ in 0..3000 {
@@ -235,8 +264,17 @@ fn ran(up: mut Updater, ask: PluginAsk, now: List<HostPlugin> = [], loc: Locale?
                     check(logged == ask.changes(), "{logged}: only a change goes to the console where a player asks")
                     out.logged = logged
                     for l in lines {
-                        out.console.push(l.plain.copy())
-                        out.chat.push(l.chat.get_string(words))
+                        if l.plain.starts_with("Downloading ") {
+                            out.downloads.push(l.plain.copy())
+                            continue
+                        }
+                        // What's for chat alone, as a row of buttons, has nothing for the console.
+                        if not l.plain.is_empty() { out.console.push(l.plain.copy()) }
+                        var row = List<String>()
+                        for part in [l.title.copy(), l.chat.get_string(words), if let r = l.right { r.get_string(words) } else { String() }] {
+                            if not part.is_empty() { row.push(part.copy()) }
+                        }
+                        out.chat.push(row.join(" "))
                         out.lines.push(l.copy())
                     }
                 },
@@ -250,7 +288,7 @@ fn ran(up: mut Updater, ask: PluginAsk, now: List<HostPlugin> = [], loc: Locale?
                     out.cold = true
                 },
                 UpdateEvent.Log(_, text) => panic("logged by itself: {text}"),
-                UpdateEvent.PluginLog(_, text, _) => panic("logged by itself: {text}"),
+                UpdateEvent.PluginLog(_, text, _, _) => panic("logged by itself: {text}"),
                 _ => panic("another event"),
             }
         }
@@ -271,13 +309,15 @@ fn safe(a: Answer) -> (List<String>, List<String>) {
     var links = List<String>()
     for l in a.lines {
         var found = List<ClickEvent>()
+        if let e = l.title_link.click_event { found.push(e.copy()) }
         clicks(l.chat, mut found)
+        if let r = l.right { clicks(r, mut found) }
         for e in found {
             match e {
                 ClickEvent.OpenUrl(url) => {
                     let parts = url.split("/")
                     let id = parts[parts.len() - 1].copy()
-                    check(url == "{STORE_URL}/{id}" or url == "{STORE_URL}/ports/{id}", "a link out of the store: {url}")
+                    check(url == "{STORE_URL}/{id}", "a link out of the store: {url}")
                     for b in id.to_bytes() {
                         check((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'-', "a link to {url}")
                     }
@@ -319,13 +359,15 @@ fn reads() {
         _ = offer(mut s, Offer { id: "plain-{n}", name: "Plain {if n < 10 { "0{n}" } else { "{n}" }}", summary: if n == 2 { "{"word ".repeat(40)}end" } else { String() } })
     }
     _ = offer(mut s, Offer { id: String("atlas"), name: String("Atlas"), summary: String("Maps of every world"), tags: ["Cartography"], caps: ["events", "commands"], needs: [("plain-1", ">=1.0.0")] })
-    _ = offer(mut s, Offer { id: String("atlas"), version: "1.1.0", name: String("Atlas"), summary: String("Maps of every world"), tags: ["Cartography"], caps: ["events", "commands"], needs: [("plain-1", ">=1.0.0")] })
+    // Its creator's login isn't known, so its info names nobody.
+    _ = offer(mut s, Offer { id: String("atlas"), version: "1.1.0", name: String("Atlas"), summary: String("Maps of every world"), tags: ["Cartography"], caps: ["events", "moderation", "commands"], needs: [("plain-1", ">=1.0.0")], creator: #"{"provider":"github","account_id":"3"}"# })
     _ = offer(mut s, Offer { id: String("atlas"), version: "2.0.0", name: String("Atlas"), minecraft: "27.1" })
-    _ = offer(mut s, Offer { id: String("ported"), name: String("Ported"), authors: ["Ada", "Grace"] })
-    _ = offer(mut s, Offer { id: String("other-game"), name: String("Zoo"), minecraft: "27.1" })
+    _ = offer(mut s, Offer { id: String("ported"), name: String("Ported"), authors: ["Ada", "Grace"], creator: #"{"provider":"github","account_id":"1","login":"port-er","name":"Porter (ada)"}"# })
+
+    _ = offer(mut s, Offer { id: String("other-game"), name: String("Zoo"), minecraft: "27.1", creator: #"{"provider":"github","account_id":"2","login":"bob-dev"}"# })
     // What a plugin's author writes can't style a line, end it, or send a click anywhere. The
     // index check refuses a name like the summary here, but not the summary.
-    _ = offer(mut s, Offer { id: String("hostile"), name: String("Bad https://evil.example/"), summary: "§cred\nline §k\u{202E}" })
+    _ = offer(mut s, Offer { id: String("hostile"), name: String("Bad https://evil.example/"), summary: "§cred\nline §k\u{202E}", creator: #"{"provider":"github","account_id":"4","login":"bad-dev","name":"Bad\\u{41} https://evil.example/"}"# })
     publish(mut s)
     var up = Updater.start_with(s.setup.copy())
 
@@ -336,17 +378,18 @@ fn reads() {
     let first = ran(mut up, PluginAsk.Browse(1), loc: some(Locale.En))
     check(first.console.len() == 10 and first.console[0] == "Plugin store, page 1 of 2", "the first page: {first.console}")
     check(first.console[1] == "Atlas (atlas) 1.1.0 Maps of every world, {STORE_URL}/atlas", "the newest version that runs here: {first.console[1]}")
-    check(first.chat[1] == "Atlas (atlas) 1.1.0 Maps of every world [Info] [Install]", "in chat: {first.chat[1]}")
+    check(first.chat[0] == "Plugin store 1 of 2" and first.chat[1] == "Atlas 1.1.0 [Install]", "in chat: {first.chat[1]}")
     check(first.console[2] == "Bad https://evil.example/ (hostile) 1.0.0 {String(#"\u{A7}cred\u{A}line \u{A7}k\u{202E}"#)}, {STORE_URL}/hostile", "a hostile summary: {first.console[2]}")
     check(first.console[9] == "/plugin browse 2" and first.chat[9] == "[Next]", "the next page")
     let (commands, links) = safe(first)
-    check(links.len() == 8 and links[1] == "{STORE_URL}/hostile", "links: {links}")
+    check(links.is_empty() and commands.contains(String("run /plugin info hostile")), "links: {links}, clicks: {commands}")
+    check(first.lines[1].chat.to_json().contains("Maps of every world"), "a summary as the mouse is on the name")
     check(commands[..2] == [String("run /plugin info atlas"), String("/plugin install atlas")], "clicks: {commands}")
     check(commands[commands.len() - 1] == "run /plugin browse 2", "clicks: {commands}")
     let second = ran(mut up, PluginAsk.Browse(2), loc: some(Locale.En))
-    check(second.console.len() == 8 and second.chat[7] == "[Previous]", "the second page: {second.chat}")
+    check(second.console.len() == 7 and second.chat[7] == "[Previous]", "the second page: {second.chat}")
     check(second.console[6] == "Zoo (other-game) 1.0.0, doesn't run on this server, {STORE_URL}/other-game", "one for another version: {second.console[6]}")
-    check(safe(second).1.contains("{STORE_URL}/ports/ported") and not safe(second).0.contains(String("/plugin install other-game")), "a port, and nothing to install")
+    check(safe(second).0.contains(String("run /plugin info ported")) and not safe(second).0.contains(String("/plugin install other-game")), "a port, and nothing to install")
     same(ran(mut up, PluginAsk.Browse(3)).console, [String("The last page is 2")], "past the last page")
 
     for (words, want) in [("ATLAS", "atlas"), ("every world", "atlas"), ("cartogr", "atlas"), ("porTED", "ported")] {
@@ -356,7 +399,7 @@ fn reads() {
     }
     let pages = ran(mut up, PluginAsk.Search(String("plain"), 1))
     check(pages.console.len() == 10 and pages.console[9] == "/plugin search plain --page 2", "a search's pages: {pages.console}")
-    check(ran(mut up, PluginAsk.Search(String("plain"), 2)).console.len() == 4, "a search's second page")
+    check(ran(mut up, PluginAsk.Search(String("plain"), 2)).console.len() == 3, "a search's second page")
     same(ran(mut up, PluginAsk.Search(String("nowhere"), 1)).console, [String("No matching plugins in the store")], "no results")
 
     let info = ran(mut up, PluginAsk.Info(String("atlas")), loc: some(Locale.En))
@@ -365,16 +408,20 @@ fn reads() {
         String("Maps of every world"),
         String("Versions: 2.0.0, 1.1.0, 1.0.0"),
         "Works with: Minecraft {game_version()} (WASM)",
-        String("Asks for: events, commands"),
+        String("Asks for: events, commands, moderation"),
         String("Needs: plain-1 >=1.0.0"),
         "{STORE_URL}/atlas",
     ], "info")
     check(safe(info).0 == [String("/plugin install atlas")], "info's clicks")
     let long = ran(mut up, PluginAsk.Info(String("plain-2")))
-    check(long.console[1] == "{"word ".repeat(40)}end", "a long summary, whole: {long.console}")
+    check(long.console[1] == "{"word ".repeat(40)}end" and long.console[2].starts_with("Versions: "), "a long summary, whole, and no creator: {long.console}")
     check(first.console[4].contains(" wor…, "), "and cut in a page: {first.console[4]}")
     let port = ran(mut up, PluginAsk.Info(String("ported")))
-    check(port.console.contains(String("Authors: Ada, Grace")) and port.console.contains("{STORE_URL}/ports/ported"), "a port's info: {port.console}")
+    check(port.console[1..3] == [String("Creator: Porter (ada) (port-er)"), String("Original authors: Ada, Grace")] and port.console.contains("{STORE_URL}/ported"), "a port's info: {port.console}")
+    check(ran(mut up, PluginAsk.Info(String("other-game"))).console[1] == "Creator: bob-dev", "a creator with no name on their profile")
+    let hostile = ran(mut up, PluginAsk.Info(String("hostile")))
+    check(hostile.console[2] == String(#"Creator: Bad\\u{41} https://evil.example/ (bad-dev)"#), "a hostile creator: {hostile.console}")
+    check(safe(hostile).1 == ["{STORE_URL}/hostile"], "and nothing of it to click")
     same(ran(mut up, PluginAsk.Info(String("nowhere"))).console, [String("Plugin nowhere isn't in the store")], "an unknown plugin")
     same(ran(mut up, PluginAsk.Info(String("../../x"))).console, [String("Plugin ../../x isn't in the store")], "not an ID")
     check(installed(s).is_empty() and rollback_point(s.setup.backups_dir.copy()) == none, "a command that reads changed something")
@@ -386,7 +433,7 @@ fn reads() {
 // for first, and waits for a restart.
 fn installs() {
     var s = store()
-    let base = offer(mut s, Offer { id: String("base"), name: String("Base"), caps: ["events"] })
+    let base = offer(mut s, Offer { id: String("base"), name: String("Base"), caps: ["events", "moderation"] })
     let top = offer(mut s, Offer { id: String("top"), name: String("Top"), needs: [("base", ">=1.0.0")] })
     _ = offer(mut s, Offer { id: String("orphan"), name: String("Orphan"), needs: [("nowhere", ">=1.0.0")] })
     _ = offer(mut s, Offer { id: String("picky"), name: String("Picky"), needs: [("base", ">=2.0.0")] })
@@ -429,11 +476,17 @@ fn installs() {
     let point = rollback_point(s.setup.backups_dir.copy())!
     same(said.console, [
         String("Also installing Base 1.0.0, which Top needs"),
-        String("Base 1.0.0 asks for: events"),
+        String("Base 1.0.0 asks for: events, moderation"),
         "Installed Top 1.0.0, Base 1.0.0. Backup: {point}",
         String("Restart the server to start Top 1.0.0, Base 1.0.0"),
     ], "an install")
+    same(said.downloads, ["Downloading Top 1.0.0, Base 1.0.0 ({download_size(Locale.En, u64(base.len() + top.len()))})"], "what it downloads")
     check(said.chat[3] == "Restart the server to start Top 1.0.0, Base 1.0.0 [Restart]", "in chat: {said.chat[3]}")
+    // It's in, but waits for the reader, so the card is yellow with it and green without.
+    check(store_card([said.lines[2].copy()])!.tone == Tone.Done, "an install alone is done")
+    let card = store_card([said.lines[2].copy(), said.lines[3].copy()])!
+    check(card.tone == Tone.Warn, "an install that waits for a restart asks for one")
+    check(card.rows[1].left.extra[0].style.color == none, "the edge has the color, not the words")
     check(safe(said).0 == [String("/restart")] and not said.cold and said.updated.is_empty(), "nothing restarts by itself")
     check(read("{s.setup.plugins_dir}/base.calcite")! == base and read("{s.setup.plugins_dir}/top.calcite")! == top, "both bundles are in")
     check(said.names.fresh == [String("top"), String("base")], "what completes: {said.names.fresh}")
@@ -486,6 +539,232 @@ fn installs() {
     closed(s)
 }
 
+// Where the newest versions of what a plugin needs don't go together, older ones that do go in
+// (CAL-2698). What was asked for and what's installed stay as they are.
+fn older_versions() {
+    var s = store()
+    // Two of them need `base`, and only 1.x suits both.
+    _ = offer(mut s, Offer { id: String("base"), version: "1.3.0" })
+    let base = offer(mut s, Offer { id: String("base"), version: "1.4.0" })
+    _ = offer(mut s, Offer { id: String("base"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("a"), needs: [("base", ">=1.0.0")] })
+    _ = offer(mut s, Offer { id: String("b"), needs: [("base", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("top"), needs: [("a", "*"), ("b", "*")] })
+    // The newest `c` can't take the `base` that's installed by then.
+    _ = offer(mut s, Offer { id: String("c"), needs: [("base", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("c"), version: "2.0.0", needs: [("base", "^2.0.0")] })
+    _ = offer(mut s, Offer { id: String("over"), needs: [("c", ">=1.0.0")] })
+    // `lib` has to be older, and then `d` has to be too.
+    _ = offer(mut s, Offer { id: String("lib") })
+    _ = offer(mut s, Offer { id: String("lib"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("d"), needs: [("lib", ">=1.0.0")] })
+    _ = offer(mut s, Offer { id: String("d"), version: "1.1.0", needs: [("lib", "^2.0.0")] })
+    _ = offer(mut s, Offer { id: String("e"), needs: [("lib", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("f"), needs: [("d", "*"), ("e", "*")] })
+    // `core` can't be older, as `g` takes no other, so it's `h` that is.
+    _ = offer(mut s, Offer { id: String("core") })
+    _ = offer(mut s, Offer { id: String("core"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("g"), needs: [("core", "^2.0.0")] })
+    _ = offer(mut s, Offer { id: String("h"), needs: [("core", ">=1.0.0")] })
+    _ = offer(mut s, Offer { id: String("h"), version: "1.1.0", needs: [("core", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("i"), needs: [("g", "*"), ("h", "*")] })
+    // Nothing goes with this one.
+    _ = offer(mut s, Offer { id: String("j"), needs: [("g", "*"), ("h", "^1.1.0")] })
+    // `old` is here without the `shared` it needs.
+    _ = offer(mut s, Offer { id: String("shared") })
+    _ = offer(mut s, Offer { id: String("shared"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("wants"), needs: [("shared", ">=1.0.0")] })
+    let old = file_of(Offer { id: String("old"), needs: [("shared", "^1.0.0")] })
+    write("{s.setup.plugins_dir}/old.calcite", old.copy())!
+    publish(mut s)
+    var up = Updater.start_with(s.setup.copy())
+    for (asked, want) in [
+        ("j", String("h needs core ^1.0.0, and core would be 2.0.0")),
+        ("shared", String("old needs shared ^1.0.0, and shared would be 2.0.0")),
+    ] {
+        same(ran(mut up, PluginAsk.Install(String(asked))).console, [want.copy()], asked)
+    }
+    check(installed(s) == [String("old.calcite")] and rollback_point(s.setup.backups_dir.copy()) == none, "a refused install changed something")
+    for (asked, want) in [
+        ("top", String("Also installing a 1.0.0, b 1.0.0, base 1.4.0, which top needs")),
+        ("over", String("Also installing c 1.0.0, which over needs")),
+        ("f", String("Also installing d 1.0.0, e 1.0.0, lib 1.0.0, which f needs")),
+        ("i", String("Also installing g 1.0.0, h 1.0.0, core 2.0.0, which i needs")),
+        ("wants", String("Also installing shared 1.0.0, which wants needs")),
+    ] {
+        let said = ran(mut up, PluginAsk.Install(String(asked)))
+        check(said.console[0] == want and said.has("Installed {asked} 1.0.0"), "{asked}: {said.console}")
+    }
+    // The one that's asked for isn't taken older by itself.
+    remove_file("{s.setup.plugins_dir}/over.calcite")!
+    remove_file("{s.setup.plugins_dir}/c.calcite")!
+    same(ran(mut up, PluginAsk.Install(String("c"))).console, [String("c needs base ^2.0.0, and base would be 1.4.0")], "c")
+    check(read("{s.setup.plugins_dir}/base.calcite")! == base and read("{s.setup.plugins_dir}/old.calcite")! == old, "what was installed changed")
+    up.stop()
+    closed(s)
+}
+
+// Installs `id` 1.0.0 from the store, by hand, and gives it as it runs.
+fn had(s: mut Store, id: str) -> HostPlugin {
+    let old = offer(mut s, Offer { id: String(id) })
+    write("{s.setup.plugins_dir}/{id}.calcite", old.copy())!
+    return runs_as(id, "1.0.0", old)
+}
+
+// An update brings along older versions too, one of them or all, and one that can't go in at all
+// doesn't keep the others from that.
+fn older_updates() {
+    var s = store()
+    _ = offer(mut s, Offer { id: String("base") })
+    _ = offer(mut s, Offer { id: String("base"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("a"), needs: [("base", ">=1.0.0")] })
+    _ = offer(mut s, Offer { id: String("b"), needs: [("base", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("core") })
+    _ = offer(mut s, Offer { id: String("core"), version: "2.0.0" })
+    var now = List<HostPlugin>()
+    for id in ["one", "left", "right", "stuck", "tail", "lone"] { now.push(had(mut s, id)) }
+    _ = offer(mut s, Offer { id: String("left"), version: "2.0.0", needs: [("core", ">=1.0.0")] })
+    _ = offer(mut s, Offer { id: String("right"), version: "2.0.0", needs: [("core", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("stuck"), version: "2.0.0" })
+    // `tail` needs that one, and `lone` one the store doesn't have.
+    _ = offer(mut s, Offer { id: String("tail"), version: "2.0.0", needs: [("stuck", "^2.0.0")] })
+    _ = offer(mut s, Offer { id: String("lone"), version: "2.0.0", needs: [("absent", "*")] })
+    let keeper = file_of(Offer { id: String("keeper"), needs: [("stuck", "^1.0.0")] })
+    write("{s.setup.plugins_dir}/keeper.calcite", keeper.copy())!
+    now.push(runs_as("keeper", "1.0.0", keeper))
+    publish(mut s)
+    var up = Updater.start_with(s.setup.copy())
+    let all = ran(mut up, PluginAsk.Update(none), now)
+    check(all.console[..4] == [
+        String("lone needs absent *, and the store has no such version for this server"),
+        String("keeper needs stuck ^1.0.0, and stuck would be 2.0.0"),
+        String("tail needs stuck ^2.0.0, and stuck would be 1.0.0"),
+        String("Also installing core 1.0.0, which left needs"),
+    ], "all of them: {all.console}")
+    check(all.updated == [String("left"), String("right")] and all.has(String("Updated left 2.0.0, right 2.0.0.")), "the two that share one: {all.console}")
+    _ = offer(mut s, Offer { id: String("one"), version: "2.0.0", needs: [("a", "*"), ("b", "*")] })
+    publish(mut s)
+    let one = ran(mut up, PluginAsk.Update(some(String("one"))), now)
+    check(one.console[0] == "Also installing a 1.0.0, b 1.0.0, base 1.0.0, which one needs" and one.updated == [String("one")], "one of them: {one.console}")
+    up.stop()
+    closed(s)
+}
+
+// The world folder `name` has chunks that each of `made` generated part of.
+fn world_of(s: Store, name: String, made: List<(str, str)>) {
+    let beside = parent_dir(s.setup.world_dir.copy())!
+    var pins = List<GeneratorPin>()
+    for (id, version) in made { pins.push(GeneratorPin { plugin: String(id), version: String(version), target: String("*"), kind: PinPart.Stage(2), wrap: true }) }
+    save_generators(join(beside, name.copy()), [PinnedDimension { dimension: String("minecraft:overworld"), pins: pins }])!
+}
+
+// An update that doesn't go on with a world its plugin made part of is left out, whichever world that
+// is, and so is what needs it (CAL-3448). The others go in.
+fn worlds_made() {
+    var s = store()
+    var now = List<HostPlugin>()
+    for id in ["land", "caves", "free", "user"] { now.push(had(mut s, id)) }
+    let served = file_name(s.setup.world_dir.copy())!
+    world_of(s, served, [("land", "1.0.0")])
+    world_of(s, String("second"), [("land", "1.0.0"), ("caves", "1.0.0")])
+    // `land` goes on with them, `caves` doesn't, and `user` needs that one.
+    _ = offer(mut s, Offer { id: String("land"), version: "2.0.0", continues: "^1.0.0" })
+    _ = offer(mut s, Offer { id: String("caves"), version: "2.0.0", continues: ">=1.5, <2" })
+    _ = offer(mut s, Offer { id: String("free"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("user"), version: "2.0.0", needs: [("caves", "^2.0.0")] })
+    publish(mut s)
+    let before = read("{s.setup.plugins_dir}/caves.calcite")!
+    var up = Updater.start_with(s.setup.copy())
+    let unfit = "caves 2.0.0 doesn't say that it goes on with worlds of version 1.0.0, which generated part of the world second, so it isn't installed"
+    let one = ran(mut up, PluginAsk.Update(some(String("caves"))), now)
+    same(one.console, [String(unfit)], "one that doesn't go on")
+    check(one.updated.is_empty() and read("{s.setup.plugins_dir}/caves.calcite")! == before, "it went in")
+
+    let all = ran(mut up, PluginAsk.Update(none), now)
+    check(all.has(String(unfit)) and all.has(String("user needs caves ^2.0.0, and caves would be 1.0.0")), "what's left out: {all.console}")
+    check(all.updated.len() == 2 and all.has(String("Updated free 2.0.0, land 2.0.0.")), "the others: {all.console}")
+    check(read("{s.setup.plugins_dir}/caves.calcite")! == before, "the one left out isn't as it was")
+    // Nothing's left to update, then, but what can't be.
+    let again = ran(mut up, PluginAsk.Update(none), now)
+    check(again.has(String(unfit)) and again.updated.is_empty(), "again: {again.console}")
+    // A new version that says so goes in, with what needs it.
+    _ = offer(mut s, Offer { id: String("caves"), version: "2.1.0", continues: ">=1, <2" })
+    publish(mut s)
+    let fits = ran(mut up, PluginAsk.Update(none), now)
+    check(fits.updated.len() == 2 and fits.has(String("caves 2.1.0")) and fits.has(String("user 2.0.0")), "one that goes on: {fits.console}")
+    // One that isn't there any more is held to it as it's installed again, till the world's list is to be
+    // cleared.
+    world_of(s, String("second"), [("back", "1.0.0")])
+    _ = offer(mut s, Offer { id: String("back"), version: "2.0.0" })
+    publish(mut s)
+    let back = ran(mut up, PluginAsk.Install(String("back")), now)
+    check(back.has(String("back 2.0.0 doesn't say that it goes on with worlds of version 1.0.0")) and not is_file("{s.setup.plugins_dir}/back.calcite"), "installed again: {back.console}")
+    write(join(join(parent_dir(s.setup.world_dir.copy())!, "second"), "data/calcite/clear-generators"), [])!
+    let cleared = ran(mut up, PluginAsk.Install(String("back")), now)
+    check(is_file("{s.setup.plugins_dir}/back.calcite"), "with the list to be cleared: {cleared.console}")
+    up.stop()
+    closed(s)
+}
+
+// An install tries 100 plans and no more. Every `y` but the oldest needs a `core` the store doesn't
+// have, each another one, so each takes a plan to rule out. With 100 of those it's refused as the
+// newest was, and with 99 the last plan goes in. Many plugins that share one take only a few. An
+// update of everything has 100 for all of it, so after `spends` takes them, `waits` is left out too.
+// One that can't go in either way takes none.
+fn plans_tried() {
+    var s = store()
+    _ = offer(mut s, Offer { id: String("core") })
+    _ = offer(mut s, Offer { id: String("core"), version: "2.0.0" })
+    _ = offer(mut s, Offer { id: String("y"), needs: [("core", ">=1.0.0")] })
+    for n in 1..101 {
+        _ = offer(mut s, Offer { id: String("y"), version: "1.{n}.0", needs: [(String("core"), ">={n + 2}.0.0")] })
+    }
+    _ = offer(mut s, Offer { id: String("x"), needs: [("y", "*")] })
+    // The three newest of each `add` need `core` 2.x, and `z` needs 1.x.
+    var shares: List<(String, String)> = [("z", "*")]
+    for n in 1..13 {
+        for (version, req) in [("1.0.0", "^1.0.0"), ("1.1.0", ">=2.0.0, <3.0.0"), ("1.2.0", ">=2.0.0, <4.0.0"), ("1.3.0", ">=2.0.0, <5.0.0")] {
+            _ = offer(mut s, Offer { id: "add-{n}", version: String(version), needs: [(String("core"), String(req))] })
+        }
+        shares.push(("add-{n}", "*"))
+    }
+    _ = offer(mut s, Offer { id: String("z"), needs: [("core", "^1.0.0")] })
+    _ = offer(mut s, Offer { id: String("many"), needs: shares })
+    _ = offer(mut s, Offer { id: String("wide"), needs: [("core", ">=1.0.0")] })
+    let now: List<HostPlugin> = [had(mut s, "spends"), had(mut s, "waits")]
+    _ = offer(mut s, Offer { id: String("spends"), version: "2.0.0", needs: [("y", "*")] })
+    _ = offer(mut s, Offer { id: String("waits"), version: "2.0.0", needs: [("wide", "*"), ("z", "*")] })
+    publish(mut s)
+    var up = Updater.start_with(s.setup.copy())
+    let started = unsafe { Instant.now() }
+    same(ran(mut up, PluginAsk.Install(String("x"))).console, [String("y needs core >=102.0.0, and the store has no such version for this server")], "past the bound")
+    println("100 plans of {s.releases.len()} releases: {unsafe { Instant.now() }.secs_since(started)} s")
+    same(ran(mut up, PluginAsk.Update(none), now).console, [
+        String("y needs core >=102.0.0, and the store has no such version for this server"),
+        String("z needs core ^1.0.0, and core would be 2.0.0"),
+    ], "past the bound of an update of everything")
+    let waits = ran(mut up, PluginAsk.Update(some(String("waits"))), now)
+    check(waits.console[0] == "Also installing wide 1.0.0, z 1.0.0, core 1.0.0, which waits needs", "by itself: {waits.console}")
+    for id in ["waits", "wide", "z", "core"] { remove_file("{s.setup.plugins_dir}/{id}.calcite")! }
+    withdraw(mut s, "y", "1.100.0")
+    let stuck = had(mut s, "stuck")
+    _ = offer(mut s, Offer { id: String("stuck"), version: "2.0.0", needs: [("absent", "*")] })
+    publish(mut s)
+    let said = ran(mut up, PluginAsk.Install(String("x")))
+    check(said.console[0] == "Also installing y 1.0.0, core 2.0.0, which x needs", "the last plan: {said.console}")
+    for id in ["x", "y", "core"] { remove_file("{s.setup.plugins_dir}/{id}.calcite")! }
+    let spends = ran(mut up, PluginAsk.Update(none), [now[0].copy(), stuck])
+    check(spends.console[..2] == [
+        String("stuck needs absent *, and the store has no such version for this server"),
+        String("Also installing y 1.0.0, core 2.0.0, which spends needs"),
+    ], "the last plan of an update beside one that takes none: {spends.console}")
+    for id in ["spends", "stuck", "y", "core"] { remove_file("{s.setup.plugins_dir}/{id}.calcite")! }
+    let many = ran(mut up, PluginAsk.Install(String("many")))
+    check(many.has("add-1 1.0.0, ") and many.has("add-12 1.0.0, ") and many.has("core 1.0.0"), "many that share one: {many.console}")
+    up.stop()
+    closed(s)
+}
+
 // A plugin's native build runs only once it's trusted, where the server asks for that, and
 // capabilities the policy denies are said before it goes in.
 fn trust() {
@@ -532,16 +811,36 @@ fn updates() {
     check(listed.console[3] == "Mine (mine) 1.0.0, not from the store", "the owner's own has no link: {listed.console}")
     check(listed.console[2].starts_with("Gone (gone) 1.0.0, withdrawn from the store"), "a withdrawn one: {listed.console}")
     check(not safe(listed).1.contains("{STORE_URL}/mine"), "a link to a plugin the store hasn't")
+    // The same, taken out by its creator: said plainly, in no color of its own.
+    s.withdrawn[0].by_creator = true
+    publish(mut s)
+    let plain = ran(mut up, PluginAsk.List, now, some(Locale.En))
+    check(plain.console[2].starts_with("Gone (gone) 1.0.0, no longer in the store"), "one its creator took out: {plain.console}")
+    check(in_red(listed.lines[2]) and not in_red(plain.lines[2]), "only a withdrawal by the store is in red")
+    s.withdrawn[0].by_creator = false
 
-    let new = offer(mut s, Offer { id: String("base"), version: "1.1.0", name: String("Base"), caps: ["events", "commands"] })
+    let new = offer(mut s, Offer { id: String("base"), version: "1.1.0", name: String("Base"), caps: ["events", "commands", "moderation"] })
     _ = offer(mut s, Offer { id: String("base"), version: "2.0.0", name: String("Base"), minecraft: "27.1" })
     publish(mut s)
     let news = ran(mut up, PluginAsk.UpdateCheck, now, some(Locale.En))
     same(news.console, [String("Plugin updates: 1"), "Base (base) 1.0.0, 1.1.0 available, {STORE_URL}/base"], "one update, for this server's Minecraft")
-    check(safe(news).0 == [String("/plugin update base")], "its click")
+    check(safe(news).0 == [String("run /plugin info base"), String("/plugin update base")], "its click")
+    // The version that runs is out of the store too: the store's withdrawal in red, its creator's not.
+    let listed_before = s.releases.copy()
+    withdraw(mut s, "base", "1.0.0")
+    for (by_creator, words) in [(false, "withdrawn from the store"), (true, "no longer in the store")] {
+        s.withdrawn[1].by_creator = by_creator
+        publish(mut s)
+        let marked = ran(mut up, PluginAsk.UpdateCheck, now, some(Locale.En))
+        same(marked.console, [String("Plugin updates: 1"), "Base (base) 1.0.0, 1.1.0 available, {words}, {STORE_URL}/base"], "an update from a version that's gone")
+        check(in_red(marked.lines[1]) == not by_creator, "red for the store's own only")
+    }
+    s.releases = listed_before
+    _ = s.withdrawn.pop()
+    publish(mut s)
     let done = ran(mut up, PluginAsk.Update(some(String("base"))), now, some(Locale.En))
     let point = rollback_point(s.setup.backups_dir.copy())!
-    same(done.console, [String("Base 1.1.0 also asks for: commands"), "Updated Base 1.1.0. Backup: {point}"], "an update")
+    same(done.console, [String("Base 1.1.0 also asks for: commands, moderation"), "Updated Base 1.1.0. Backup: {point}"], "an update")
     check(done.updated == [String("base")] and not done.cold, "it asks for a live reload, not a restart")
     check(read("{plugins}/base.calcite")! == new, "the new bundle is in")
     let waiting = ran(mut up, PluginAsk.List, now)
@@ -572,8 +871,119 @@ fn updates() {
     check(twice.console.len() == 1 and twice.console[0].starts_with("base can't be updated, as it's installed more than once: ") and twice.console[0].contains("base_copy.calcite") and twice.console[0].contains("base.calcite"), "one of two: {twice.console}")
     let copies = ran(mut up, PluginAsk.List, now)
     check(copies.console[2].starts_with("Base (base) 1.0.0, a second copy that doesn't load: ") and copies.console[2].ends_with("base_copy.calcite"), "the list: {copies.console}")
+    check(copies.chat[2].starts_with("Base (base) 1.0.0, a second copy that doesn't load: "), "the list in chat: {copies.chat}")
     let rest = ran(mut up, PluginAsk.Update(none), now)
     check(rest.updated == [String("user")] and rest.console[0] == twice.console[0] and rest.lines[0].level == Level.Warn, "the others beside it: {rest.console}")
+    up.stop()
+    closed(s)
+}
+
+// A release that asks for a capability this version doesn't know (CAL-2981): it's named, never
+// installed without it, and the store, its other releases and their updates work beside it.
+fn needs_newer() {
+    var s = store()
+    let base = offer(mut s, Offer { id: String("base"), name: String("Base"), caps: ["events"] })
+    let ahead = offer(mut s, Offer { id: String("base"), version: "1.1.0", name: String("Base"), caps: ["events", "time_travel"] })
+    let mid = offer(mut s, Offer { id: String("mid"), name: String("Mid") })
+    let mid_new = offer(mut s, Offer { id: String("mid"), version: "1.1.0", name: String("Mid") })
+    _ = offer(mut s, Offer { id: String("mid"), version: "1.2.0", name: String("Mid"), caps: ["time_travel", "teleport_moon"] })
+    _ = offer(mut s, Offer { id: String("only"), name: String("Only"), caps: ["moderation", "time_travel"] })
+    _ = offer(mut s, Offer { id: String("top"), name: String("Top"), needs: [("only", ">=1.0.0")] })
+    // Newer ones that a newer Calcite wouldn't run here either.
+    _ = offer(mut s, Offer { id: String("base"), version: "1.1.1", name: String("Base"), caps: ["time_travel"], minecraft: "1.21" })
+    _ = offer(mut s, Offer { id: String("base"), version: "1.1.2", name: String("Base"), caps: ["time_travel"], system: "plan9-x64" })
+    _ = offer(mut s, Offer { id: String("past"), name: String("Past"), caps: ["time_travel"], minecraft: "1.21" })
+    // Its newest is for another Minecraft version, and the one before for a newer Calcite.
+    _ = offer(mut s, Offer { id: String("turned"), name: String("Turned"), caps: ["time_travel"] })
+    _ = offer(mut s, Offer { id: String("turned"), version: "2.0.0", name: String("Turned"), minecraft: "27.1" })
+    // Named by its name, and asking for something that would style the line, end it or turn it.
+    _ = offer(mut s, Offer { id: String("clock"), name: String("Time Machine"), caps: ["§cred\n\u{1B}[31m\u{202E}"] })
+    let gone = offer(mut s, Offer { id: String("gone"), name: String("Gone") })
+    withdraw(mut s, "gone", "1.0.0")
+    publish(mut s)
+    let plugins = s.setup.plugins_dir.copy()
+    var up = Updater.start_with(s.setup.copy())
+    let base_line = String("base 1.1.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let mid_line = String("mid 1.2.0 needs a newer version of Calcite (it asks for: time_travel, teleport_moon)")
+    let only_line = String("only 1.0.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let turned_line = String("turned 1.0.0 needs a newer version of Calcite (it asks for: time_travel)")
+    let clock_line = "clock 1.0.0 needs a newer version of Calcite (it asks for: {String(#"\u{A7}cred\u{A}\u{1B}[31m\u{202E}"#)})"
+
+    let pages = ran(mut up, PluginAsk.Browse(1), loc: some(Locale.En))
+    same(pages.console, [
+        String("Plugin store, page 1 of 1"),
+        "Base (base) 1.0.0, {STORE_URL}/base",
+        "Mid (mid) 1.1.0, {STORE_URL}/mid",
+        "Top (top) 1.0.0, {STORE_URL}/top",
+        "Turned (turned) 2.0.0, doesn't run on this server, {STORE_URL}/turned",
+        String("Only for a newer version of Calcite: clock, only"),
+    ], "the store with releases this version doesn't know")
+    check(not safe(pages).0.contains(String("/plugin install only")), "nothing to install it by")
+    same(ran(mut up, PluginAsk.Search(String("ONL"), 1)).console, [String("Only for a newer version of Calcite: only")], "searching for it")
+    same(ran(mut up, PluginAsk.Search(String("machine"), 1)).console, [String("Only for a newer version of Calcite: clock")], "searching for one by its name")
+    check(ran(mut up, PluginAsk.Search(String("mid"), 1)).console.len() == 2, "a search it isn't in")
+    same(ran(mut up, PluginAsk.Info(String("past"))).console, ["No compatible release of past for this server (Minecraft {game_version()})"], "the info of one for another Minecraft version")
+    check(ran(mut up, PluginAsk.Info(String("turned"))).console[2] == turned_line, "the info of one whose newest is for another Minecraft version")
+    let odd = ran(mut up, PluginAsk.Info(String("clock")), loc: some(Locale.En))
+    check(odd.console == [clock_line.copy()] and odd.chat == odd.console, "a capability's name can't style a line: {odd.console}")
+    _ = safe(odd)
+    same(ran(mut up, PluginAsk.Info(String("only"))).console, [only_line.copy()], "its info")
+    check(ran(mut up, PluginAsk.Info(String("mid"))).console[1..3] == [String("Versions: 1.1.0, 1.0.0"), mid_line.copy()], "the info of one with an older release")
+
+    // An install by its ID or its version is refused, and so is one that needs it.
+    for (asked, want) in [
+        ("only", only_line.copy()),
+        ("only@1.0.0", only_line.copy()),
+        ("only@9.0.0", String("Plugin version only@9.0.0 isn't in the store")),
+        ("mid@1.2.0", mid_line.copy()),
+        ("clock", clock_line.copy()),
+        ("turned", turned_line.copy()),
+        ("past", "No compatible release of past for this server (Minecraft {game_version()})"),
+        ("past@1.0.0", "No compatible release of past@1.0.0 for this server (Minecraft {game_version()})"),
+        ("past@9.0.0", String("Plugin version past@9.0.0 isn't in the store")),
+        ("top", String("Top needs only >=1.0.0, and the store has no such version for this server")),
+    ] {
+        let said = ran(mut up, PluginAsk.Install(String(asked)))
+        same(said.console, [want.copy()], asked)
+        check(said.lines[0].level == Level.Error and not said.cold, "{asked} is an error")
+    }
+    same(ran(mut up, PluginAsk.Install(String("only")), loc: some(Locale.Nb)).chat, [String("only 1.0.0 trenger en nyere versjon av Calcite (ber om: time_travel)")], "in Norwegian")
+    check(installed(s).is_empty() and rollback_point(s.setup.backups_dir.copy()) == none, "a refused install changed something")
+
+    // Without a version, the newest this version knows goes in, and the newer one is said.
+    let said = ran(mut up, PluginAsk.Install(String("mid")))
+    check(said.console[0] == mid_line and said.lines[0].level == Level.Warn and said.has(String("Installed Mid 1.1.0.")), "an older release: {said.console}")
+    check(read("{plugins}/mid.calcite")! == mid_new, "the release that's in")
+    remove_file("{plugins}/mid.calcite")!
+    let asked_for = ran(mut up, PluginAsk.Install(String("mid@1.0.0")))
+    check(asked_for.console[0].starts_with("Installed Mid 1.0.0.") and read("{plugins}/mid.calcite")! == mid, "an older one by its version: {asked_for.console}")
+
+    // Updates: the one there is goes in, and what's held back is said.
+    write("{plugins}/base.calcite", base.copy())!
+    write("{plugins}/gone.calcite", gone.copy())!
+    let now: List<HostPlugin> = [runs_as("base", "1.0.0", base), runs_as("mid", "1.0.0", mid), runs_as("gone", "1.0.0", gone)]
+    let listed = ran(mut up, PluginAsk.List, now)
+    check(listed.console.contains("Base (base) 1.0.0, 1.1.0 needs a newer version of Calcite, {STORE_URL}/base"), "the list: {listed.console}")
+    check(listed.console[2].starts_with("Gone (gone) 1.0.0, withdrawn from the store"), "a withdrawal beside it: {listed.console}")
+    same(ran(mut up, PluginAsk.UpdateCheck, now).console, [String("Plugin updates: 1"), "Mid (mid) 1.0.0, 1.1.0 available, {STORE_URL}/mid", base_line.copy(), mid_line.copy()], "the updates")
+    let one = ran(mut up, PluginAsk.Update(some(String("base"))), now)
+    same(one.console, [base_line.copy()], "the update of one with only a held-back one")
+    check(one.lines[0].level == Level.Warn and one.updated.is_empty(), "it's no error")
+    let all = ran(mut up, PluginAsk.Update(none), now)
+    check(all.console[..2] == [base_line.copy(), mid_line.copy()] and all.updated == [String("mid")], "all of them: {all.console}")
+    check(read("{plugins}/mid.calcite")! == mid_new and read("{plugins}/base.calcite")! == base, "what an update put in")
+    let mid_now: List<HostPlugin> = [runs_as("base", "1.0.0", base), runs_as("mid", "1.1.0", mid_new), runs_as("gone", "1.0.0", gone)]
+    same(ran(mut up, PluginAsk.UpdateCheck, mid_now).console, [base_line.copy(), mid_line.copy()], "only held-back ones")
+
+    // One that's installed, as after going back to an older Calcite, is the store's all the same,
+    // and is updated from there.
+    write("{plugins}/base.calcite", ahead.copy())!
+    let back: List<HostPlugin> = [HostPlugin { id: String("base"), state: PluginState.Refused }]
+    check(ran(mut up, PluginAsk.List, back).console[1].starts_with("Base (base) 1.1.0, not running, see the log"), "a held-back release that's installed")
+    let newest = offer(mut s, Offer { id: String("base"), version: "1.2.0", name: String("Base"), caps: ["events"] })
+    publish(mut s)
+    let past = ran(mut up, PluginAsk.Update(some(String("base"))), back)
+    check(past.updated == [String("base")] and past.console[0].starts_with("Updated Base 1.2.0.") and read("{plugins}/base.calcite")! == newest, "the update past it: {past.console}")
     up.stop()
     closed(s)
 }
@@ -624,6 +1034,9 @@ fn removals() {
     check(safe(first).0 == [String("/restart")] and not first.cold, "nothing restarts by itself")
     check(not is_file("{plugins}/user.calcite"), "its bundle is gone")
     check(ran(mut up, PluginAsk.List, now).console.contains("user 1.0.0, {store_removed_mark(Locale.En)}"), "it's listed till the restart")
+    var named = runs_as("user", "1.0.0", user)
+    named.name = String("User")
+    check(ran(mut up, PluginAsk.List, [now[0].copy(), named]).chat.contains("User (user) 1.0.0, {store_removed_mark(Locale.En)}"), "its ID isn't in chat")
     same(ran(mut up, PluginAsk.Remove(String("user"), false), now).console, [String("user runs until the next restart")], "removing it again")
 
     // With its data, but it runs, so the data waits.
@@ -865,8 +1278,13 @@ pub fn main() {
     }
     reads()
     installs()
+    older_versions()
+    older_updates()
+    worlds_made()
+    plans_tried()
     trust()
     updates()
+    needs_newer()
     reloads()
     removals()
     rolls_back()

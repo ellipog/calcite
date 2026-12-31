@@ -49,7 +49,7 @@ Onde o Calcite é diferente:
 - **`test`** roda testes de função e testes baseados em blocos, os dois tipos do vanilla. Um teste de qualquer outro tipo falha como um que o Calcite ainda não roda.
 - **`version`** termina com uma linha sobre a build do Calcite: a versão publicada ou que é uma build de desenvolvimento, o commit e a plataforma.
 
-Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `pregen`, `restart`, `update`, `upgrade`, `quarantine` e `plugin` exigem nível 4:
+Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros atalhos de modo de jogo, `flyspeed`, `dimension`, `language`, `tps`, `mspt` e `health` exigem nível de permissão 2, `profile` exige nível 3, e `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents`, `moment` e `plugin` exigem nível 4:
 
 | Comando | O que faz |
 | --- | --- |
@@ -57,16 +57,33 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `tps` | TPS ao vivo (5 s, 10 s, 1 min, 5 min e 15 min), MSPT em 10 s, CPU e RAM |
 | `mspt` | Percentis da duração dos ticks (média, p50, p95, p99 e máximo) em 10 s, 1 min e 5 min, e as fases que mais tomam tempo |
 | `health` | Estado do servidor: TPS, MSPT, CPU, RAM, contagens por dimensão, filas de trabalho e picos |
-| `profile ...` | Profiler embutido: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profiling](profiling.md)) |
-| `pregen ...` | Gera uma área com antecedência ([Pré-geração de chunks](../pregen.md)) |
+| `profile ...` | Profiler embutido: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Analisar o lag do servidor](profiling.md)) |
+| `diag [full]` | Grava um único arquivo com o necessário para investigar um problema: a versão, a máquina, as configurações, os ticks, os últimos crash reports, o fim do log e um perfil ([Um arquivo para entregar](profiling.md#a-file-to-hand-over)) |
+| `pregen ...` | Gera uma área com antecedência ([Como pré-gerar chunks](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Reinicia o servidor, mantendo os jogadores conectados quando dá. Só o console pode usar `restart into`, e o RCON com `restart-into-from-rcon=true` ([Reinícios sem queda](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Instala a build mais nova para a mesma versão do Minecraft, diz se há uma ou volta para a build anterior ([Atualizações e upgrades](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Diz se o servidor acompanha as nightlies ou as versões estáveis, ou troca isso |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Passa para uma versão mais nova do Minecraft ou lista as mais novas ([Atualizações e upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lista o que derrubou o servidor e fica fora do mundo, ou deixa uma coisa voltar ([Quarentena](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lista os agentes de IA que podem usar o servidor, dá uma chave a um deles ou a retira ([Agentes de IA](configuration.md#ai-agents)) |
+| `moment [list]`, `moment save <name>`, `moment back <name> [run]`, `moment delete <name>` | Lista os momentos salvos do servidor, salva um, volta a um ou apaga um ([Momentos](configuration.md#moments)) |
 | `plugin ...` | Encontra, instala, atualiza, remove e recarrega plugins ([Instalar plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
 | `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
+
+## No chat {#in-chat}
+
+Quando um jogador usa um dos comandos do Calcite, a resposta aparece ao lado de uma borda colorida, então fica claro onde ela começa e termina. A cor mostra como foi:
+
+| Borda | Significado | Exemplo |
+| --- | --- | --- |
+| Azul | Uma resposta, uma configuração que você mudou ou algo que começou | `tps`, `flyspeed` ou uma página da loja de plugins |
+| Verde | Está feito, ou não havia mais nada a fazer | Um backup foi salvo, ou você já tem a build mais recente |
+| Amarelo | Está esperando você, ou saiu diferente do que você pediu | Uma build nova ou um plugin que espera uma reinicialização |
+| Vermelho | Não foi feito, e por quê | Um download que falhou |
+
+Enquanto o servidor verifica ou baixa algo, ele avisa acima da hotbar. Quando começa a baixar uma build nova ou a fazer um backup, ele avisa no chat também. Passe o mouse sobre o nome de um plugin ou um texto cortado para ver o resto, e clique nas palavras entre colchetes, como `[Instalar]`, para continuar. O console, o RCON e os blocos de comando recebem as mesmas respostas como texto simples.
 
 ## Logs {#logs}
 

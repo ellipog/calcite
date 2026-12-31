@@ -1,0 +1,271 @@
+/// The client of an AI agent's player (CAL-3710, D2800), without a server: that it reads chunks, block
+/// changes and motions as the server writes them, and that its body falls, walks, swims and gives up as
+/// it should.
+module test.agent_client
+
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import protocol.play.{ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, LightData, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer, write_packet}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
+import registry.registry.{Tag}
+import resources.identifier.{Identifier}
+import registry.registries.{Registries, builtin_registries}
+import server.agent_body.{Body, Going, Walked}
+import server.agent_hands.{Hands}
+import server.agent_player.{check_a_panic}
+import server.agent_view.{Items, Kit, Seen, View, read_motion}
+import server.level.{section_key}
+import test.support.fluids.{with_fluid_tags}
+import world.chunk.{BlockStates, Chunk}
+import world.digging.{RELEASE_USE_ITEM}
+import world.item_tracker.{lp_vec3_bytes}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+// The view a client has around `chunk`, repeated 5 chunks across, with the bytes a server sends, and the
+// tables it's read with.
+fn view_for_test(chunk: Chunk) -> (View, Kit) {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    var fluids = with_fluid_tags(r.builtin[r.find_builtin("fluid")!].copy())
+    // What a body holds itself up in, which paths start on top of.
+    let water = fluids.id_named("minecraft:water") ?? fluids.id_named("water")!
+    fluids.tags.push(Tag { name: Identifier { namespace: String("minecraft"), path: String("entity_floatable") }, values: [water] })
+    let facts = Facts.new(r.builtin[r.find_builtin("block")!], fluids, BlockStates.new([1], [1], 1))!
+    var v = View { min_y: chunk.min_y(), height: i32.wrap(chunk.section_count()) * 16 }
+    let dark = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    for x in -2..=2 {
+        for z in -2..=2 {
+            var w = Writer.new()
+            ClientboundLevelChunkWithLight { x: x, z: z, chunk: chunk.chunk_data(), light: dark.copy() }.write(mut w)
+            var sent = Reader.new(w.into_bytes())
+            v.take("level_chunk_with_light", mut sent, Language.empty())!
+        }
+    }
+    return (v, Kit.new(facts, none))
+}
+
+fn a_chunk_reads_as_it_was_sent() {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = Chunk.new(table, -64, 24, 0)
+    // One section a kind of palette: none, a few blocks, more than 16, and more than 256.
+    for (sy, kinds) in [(0, 1), (1, 2), (2, 5), (3, 30), (4, 200), (5, 1500)] {
+        for i in 0..4096 { _ = chunk.set_block(table, i & 15, -64 + sy * 16 + (i >> 8), i >> 4 & 15, u32.wrap(1 + i * 7 % kinds)) }
+    }
+    var (v, _) = view_for_test(chunk)
+    for y in -64..320 {
+        for i in 0..256 {
+            let (x, z) = (i & 15, i >> 4)
+            assert(v.state(x - 16, y, z + 16) == some(chunk.block(x, y, z)), "{x} {y} {z}: {v.state(x - 16, y, z + 16)} for {chunk.block(x, y, z)}")
+        }
+    }
+    assert(v.state(0, 320, 0) == some(0) and v.state(0, -65, 0) == some(0) and v.state(48, 0, 0) == none)
+
+    var one = Writer.new()
+    ClientboundBlockUpdate { pos: BlockPos { x: -5, y: 3, z: 7 }, state: 77 }.write(mut one)
+    var sent = Reader.new(one.into_bytes())
+    v.take("block_update", mut sent, Language.empty())!
+    assert(v.state(-5, 3, 7) == some(77) and v.state(-5, 3, 8) == some(chunk.block(11, 3, 8)))
+    var many = Writer.new()
+    ClientboundSectionBlocksUpdate { section: section_key(-1, -4, 1), blocks: [88i64 << 12 | 3 << 8 | 4 << 4 | 5, 0i64 << 12 | 15 << 8 | 15 << 4 | 15] }.write(mut many)
+    var both = Reader.new(many.into_bytes())
+    v.take("section_blocks_update", mut both, Language.empty())!
+    assert(v.state(-13, -59, 20) == some(88) and v.state(-1, -49, 31) == some(0))
+}
+
+fn a_motion_reads_as_it_was_sent() {
+    for (x, y, z) in [(0.0, 0.0, 0.0), (0.1, -0.42, 0.003), (3.9, 0.0, -2.5), (-57.0, 12.25, 1000.0)] {
+        var r = Reader.new(lp_vec3_bytes(x, y, z))
+        let (a, b, c) = read_motion(mut r)!
+        let off = (x.abs() + y.abs() + z.abs() + 4.0) / 16000.0
+        assert((a - x).abs() < off and (b - y).abs() < off and (c - z).abs() < off, "{x} {y} {z}: {a} {b} {c}")
+        assert(r.left() == 0)
+    }
+}
+
+// A floor whose top is at y 0, and a pool 3 deep across the way at x 6 to 9.
+fn pool() -> (View, Kit) {
+    let table = BlockStates.new([1], [1], 1)
+    var chunk = Chunk.new(table, -64, 24, 0)
+    let (_, kit) = view_for_test(chunk)
+    let stone = kit.facts.default_state(kit.facts.block_named("minecraft:stone")!)
+    let water = kit.facts.default_state(kit.facts.block_named("minecraft:water")!)
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in -8..0 { _ = chunk.set_block(table, x, y, z, if x >= 6 and x <= 9 and y >= -3 { water } else { stone }) }
+        }
+    }
+    return view_for_test(chunk)
+}
+
+fn test_going(to: (i32, i32, i32), until: u64) -> Going { return Going { number: 1, to: to, within: 0, until: until } }
+
+fn it_falls_stands_and_walks_as_fast_as_a_player() {
+    let (v, kit) = pool()
+    var b = Body.new(kit, 1, 0.5, 2.0, 2.5, 0.0f32, 0.0f32)
+    for t in 0u64..40 { assert(b.tick(kit, v, t) == none) }
+    assert(b.place() == (0.5, 0.0, 2.5) and b.living.body.on_ground, "{b.place()}")
+    b.going = some(test_going((0, 0, 14), 1000))
+    for t in 0u64..20 { assert(b.tick(kit, v, t) == none) }
+    let from = b.place()
+    for t in 0u64..20 { assert(b.tick(kit, v, t) == none) }
+    let far_in_a_second = b.place().2 - from.2
+    assert(far_in_a_second > 4.2 and far_in_a_second < 4.4, "{far_in_a_second} blocks a second")
+    // Pushed up, it comes down again.
+    b.going = none
+    b.push((0.0, 0.5, 0.0))
+    for t in 0u64..5 { assert(b.tick(kit, v, t) == none) }
+    assert(b.place().1 > 1.0)
+    for t in 0u64..30 { assert(b.tick(kit, v, t) == none) }
+    assert(b.place().1 == 0.0)
+}
+
+fn it_swims_and_gives_up() {
+    let (v, kit) = pool()
+    var b = Body.new(kit, 1, 2.5, 0.0, 2.5, 0.0f32, 0.0f32)
+    b.going = some(test_going((12, 0, 2), 400))
+    var end: Walked? = none
+    var t: u64 = 0
+    while end == none and t < 500 {
+        end = b.tick(kit, v, t)
+        t += 1
+    }
+    assert(end == some(Walked.Arrived) and (b.place().0 - 12.5).abs() < 0.6, "{end} after {t} ticks at {b.place()}")
+    b.going = some(test_going((2, 0, 2), 10))
+    assert(b.tick(kit, v, 10) == some(Walked.TooLong) and b.going == none)
+    // It holds itself up in the water with nowhere to go.
+    b.put(7.5, 0.0, 2.5, 0.0f32, 0.0f32, (0.0, 0.0, 0.0))
+    for n in 0u64..200 { assert(b.tick(kit, v, n) == none) }
+    assert(b.eyes().1 > 0.0, "it's under water at {b.place()}")
+    // From in there it gets out.
+    b.going = some(test_going((12, 0, 2), 1000))
+    end = none
+    for n in 0u64..200 { if end == none { end = b.tick(kit, v, n) } }
+    assert(end == some(Walked.Arrived), "{end} at {b.place()}")
+    // Nothing leads into the ground.
+    b.put(2.5, 0.0, 2.5, 0.0f32, 0.0f32, (0.0, 0.0, 0.0))
+    b.going = some(test_going((2, -6, 2), 1000))
+    end = none
+    for n in 0u64..200 { if end == none { end = b.tick(kit, v, n) } }
+    assert(end == some(Walked.NoWay), "{end}")
+}
+
+fn puts(v: mut View, at: (i32, i32, i32), state: u32) {
+    var w = Writer.new()
+    ClientboundBlockUpdate { pos: BlockPos { x: at.0, y: at.1, z: at.2 }, state: i32.wrap(state) }.write(mut w)
+    var sent = Reader.new(w.into_bytes())
+    v.take("block_update", mut sent, Language.empty())!
+}
+
+// A block that takes longer than a call may is dug on at, and the next call goes on with it.
+fn it_digs_on_after_its_time() {
+    let (made, kit) = pool()
+    var v = made
+    let lang = Language.empty()
+    var b = Body.new(kit, 1, 2.5, 0.0, 2.5, 0.0f32, 0.0f32)
+    for t in 0u64..5 { assert(b.tick(kit, v, t) == none) }
+    var h = Hands.new(some(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    let at = (3, -1, 2)
+    assert(h.breaks(kit, v, mut b, 1, 50, at, false)! == none)
+    var now: u64 = 0
+    var came: (u64, String)? = none
+    while came == none and now < 100 {
+        now += 1
+        came = h.tick(kit, v, mut b, now, lang)
+    }
+    assert(now == 50 and came == some((1u64, #""broken":false,"why":"It's still digging after 30 seconds. Ask again to go on","holding":null"#)), "{now} {came}")
+    assert(h.tick(kit, v, mut b, 51, lang) == none and h.job != none)
+    // Stone by hand is 150 ticks of digging, counted from the first call.
+    assert(h.breaks(kit, v, mut b, 2, 1000, at, false)! == none)
+    now = 51
+    while now < 1000 {
+        now += 1
+        assert(h.tick(kit, v, mut b, now, lang) == none)
+        if let j = h.job { if j.dug_through { break } }
+    }
+    assert(now >= 149 and now <= 151, "{now}")
+    let stone = v.state(3, -2, 2)!
+    puts(mut v, at, 0)
+    assert(h.tick(kit, v, mut b, now + 1, lang) == some((2u64, #""broken":true,"holding":null"#)))
+
+    // Gone before it's asked about again, the next call says so, once.
+    puts(mut v, at, stone)
+    assert(h.breaks(kit, v, mut b, 3, 2000, at, false)! == none)
+    let (third, _) = h.tick(kit, v, mut b, 2000, lang)!
+    assert(third == 3)
+    puts(mut v, at, 0)
+    assert(h.tick(kit, v, mut b, 2001, lang) == none and h.job == none)
+    assert(h.breaks(kit, v, mut b, 4, 3000, at, false)! == some(#""broken":true"#))
+    if let ok(_) = h.breaks(kit, v, mut b, 5, 3000, at, false) { panic("it dug what's gone") }
+    // Not of a block that was put there since.
+    puts(mut v, at, stone)
+    assert(h.breaks(kit, v, mut b, 6, 3000, at, false)! == none)
+    let (sixth, _) = h.tick(kit, v, mut b, 3000, lang)!
+    assert(sixth == 6)
+    puts(mut v, at, 0)
+    assert(h.tick(kit, v, mut b, 3001, lang) == none and h.job == none)
+    puts(mut v, at, stone)
+    assert(h.breaks(kit, v, mut b, 7, 4000, at, false)! == none and h.job != none)
+}
+
+// A shield is let down again, though nobody said for how long to hold it: with it up it could fight on
+// behind it, which no player can.
+fn it_lets_go_of_what_it_uses() {
+    let (v, plain) = pool()
+    let codecs = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    let kit = Kit.new(plain.facts.copy(), some(Items { codecs: codecs.copy(), streams: Streams.new() }))
+    let lang = Language.empty()
+    var b = Body.new(kit, 1, 2.5, 0.0, 2.5, 0.0f32, 0.0f32)
+    var h = Hands.new(some(codecs))
+    var w = Writer.new()
+    // One shield in the first slot of the hotbar, with nothing changed about it.
+    for n in [0, 1, i32.wrap(kit.item_names.position(|k| k == "shield")!), 0, 0] { w.varint(n) }
+    var sent = Reader.new(w.into_bytes())
+    h.take("set_player_inventory", mut sent, kit, lang)!
+    assert(h.holding(lang) == #"{"item":"minecraft:shield","count":1}"#, "{h.holding(lang)}")
+    var release = Writer.new()
+    write_packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play, mut release)
+    let lets_go = release.into_bytes()
+    h.uses_item(b, 1, 1000, 0, none)!
+    var came: (u64, String)? = none
+    for t in 0u64..60 { if came == none { came = h.tick(kit, v, mut b, t, lang) } }
+    assert(came != none and h.out.len() == 2 and h.out[1] == lets_go, "{came}, {h.out.len()} sent")
+    // Also where something else ends it.
+    h.out.clear()
+    h.uses_item(b, 2, 1000, 0, some(100))!
+    assert(h.tick(kit, v, mut b, 61, lang) == none and h.stops(String("Another go_to came"), lang) != none)
+    assert(h.out.len() == 2 and h.out[1] == lets_go)
+}
+
+// What has died lies there a second, and isn't hit again.
+fn it_leaves_the_dead_alone() {
+    let (made, kit) = pool()
+    var v = made
+    let lang = Language.empty()
+    var b = Body.new(kit, 1, 2.5, 0.0, 2.5, 0.0f32, 0.0f32)
+    var h = Hands.new(none)
+    let pig = kit.kinds.position(|k| k == "pig")!
+    v.entities.insert(7, Seen { id: 7, uuid: Uuid { most: 0, least: 7 }, kind: pig, x: 2.5, y: 0.0, z: 4.0 })
+    h.attacks(kit, v, b, 1, 1000, 7, 20)!
+    assert(h.tick(kit, v, mut b, 1, lang) == none)
+    var w = Writer.new()
+    ClientboundEntityEvent { entity_id: 7, event: 3 }.write(mut w)
+    var sent = Reader.new(w.into_bytes())
+    v.take("entity_event", mut sent, lang)!
+    assert(h.tick(kit, v, mut b, 2, lang) == some((1u64, #""hits":1,"holding":null,"gone":true"#)))
+    if let ok = h.attacks(kit, v, b, 2, 1000, 7, 1) { panic("it may hit the dead") }
+}
+
+pub fn main() {
+    a_chunk_reads_as_it_was_sent()
+    a_motion_reads_as_it_was_sent()
+    it_falls_stands_and_walks_as_fast_as_a_player()
+    it_swims_and_gives_up()
+    it_digs_on_after_its_time()
+    it_lets_go_of_what_it_uses()
+    it_leaves_the_dead_alone()
+    check_a_panic()
+    println("ok")
+}

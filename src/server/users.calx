@@ -2,7 +2,8 @@
 /// usercache.json (CAL-361): read as the server starts, each player who joins added, and a name a
 /// command gives found there, else looked up, `findProfileByName`, else, where the server doesn't
 /// authenticate, given its offline UUID. Each is kept for a month from when it was added, and the
-/// 1000 used most recently are written back, compact, each time one is added.
+/// 1000 used most recently are written back, compact, each time one is added: once the server runs, by
+/// the saver, so its thread doesn't wait for the disk (D2706).
 module server.users
 
 import auth.profile.{GameProfile}
@@ -36,6 +37,36 @@ pub struct Profiles {
     pub ids: Map<String, u32> = Map<String, u32>()
 }
 
+/// The players to write to usercache.json, the one used most recently first, each with when they're
+/// forgotten, and the file. What goes in it is made where it's written.
+pub struct KnownUsers {
+    file: String
+    users: List<(Named, i64)>
+}
+
+impl KnownUsers {
+    /// What `save` writes: each player's UUID, name and `expiresOn`, compact.
+    pub fn text(self) -> String {
+        var items = List<Json>()
+        for (named, expires) in self.users {
+            items.push(Json.Object([
+                Member { key: String("uuid"), value: Json.Str(named.id.to_string()) },
+                Member { key: String("name"), value: Json.Str(named.name.copy()) },
+                Member { key: String("expiresOn"), value: Json.Str(list_date(expires)) },
+            ]))
+        }
+        return compact(Json.Array(items))
+    }
+
+    /// Writes `bytes` to the file. One that can't be written is let be, as vanilla lets it.
+    pub fn write(self, bytes: own List<u8>) {
+        match write(self.file, bytes) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+}
+
 /// The players known, by name and by UUID, and whether a name no one has is given an offline
 /// profile, `resolveOfflineUsers`.
 pub struct UserCache {
@@ -51,6 +82,9 @@ pub struct UserCache {
     // The file, and whether it's written.
     file: String
     saves: bool
+    // Whether it's left to who asks `take_unsaved`, and whether there's something to write.
+    handed: bool = false
+    unsaved: bool = false
     // Whether a player was forgotten as their month was over, for `resolved` to write the file.
     stale: bool
 }
@@ -82,6 +116,13 @@ impl UserCache {
     /// The file the cache is read from and written to.
     pub fn file_path(self) -> String {
         return self.file.copy()
+    }
+
+    /// The names of everyone it knows.
+    pub fn names(self) -> List<String> {
+        var out = List<String>()
+        for (_, k) in self.known { out.push(k.named.name.copy()) }
+        return out
     }
 
     /// How many entries the cache keeps in memory.
@@ -154,6 +195,18 @@ impl UserCache {
         self.saves = true
     }
 
+    /// From now on, `save` writes nothing itself: `take_unsaved` gives what there is to write.
+    pub fn hands_over(mut self) {
+        self.handed = true
+    }
+
+    /// What's to be written since this was last asked, where there's something.
+    pub fn take_unsaved(mut self) -> KnownUsers? {
+        if not self.unsaved { return none }
+        self.unsaved = false
+        return some(self.recent())
+    }
+
     /// `add`: the player, kept for a month from `now`, `Calendar.add(MONTH, 1)` in the system's
     /// time zone, and the file written.
     pub fn add(mut self, named: Named, now: i64) {
@@ -177,6 +230,25 @@ impl UserCache {
         self.operations += 1
         self.known[i].last = self.operations
         return some(Named { id: self.known[i].named.id, name: self.known[i].named.name.copy() })
+    }
+
+    /// Read the live name mapping without updating its use order or dropping an
+    /// expired entry. A plugin looking up a profile never edits usercache.json.
+    pub fn peek_id(self, name: String, now: i64) -> Uuid? {
+        let i = self.by_name.get(name.to_lower_root()) else return none
+        if not self.known.contains(i) or now >= self.known[i].expires { return none }
+        let id = self.known[i].named.id
+        if self.by_id.get(id.to_string()) != some(i) { return none }
+        return some(id)
+    }
+
+    /// Disregard an alias left behind when a name changes hands.
+    pub fn peek_name(self, id: Uuid, now: i64) -> String? {
+        let i = self.by_id.get(id.to_string()) else return none
+        if not self.known.contains(i) or now >= self.known[i].expires { return none }
+        let name = self.known[i].named.name.copy()
+        if self.by_name.get(name.to_lower_root()) != some(i) { return none }
+        return some(name)
     }
 
     /// `get(String)`'s first part: the player named `name`, in any case, where they're known and
@@ -251,11 +323,21 @@ impl UserCache {
 
     /// `save`: the 1000 players known by UUID used most recently, the most recent first, each
     /// with their UUID, name and `expiresOn`, compact, where the file's written. A file that
-    /// can't be written is let be, as vanilla lets it.
-    pub fn save(self) {
+    /// can't be written is let be, as vanilla lets it. After `hands_over`, it's only noted.
+    pub fn save(mut self) {
         if not self.saves {
             return
         }
+        if self.handed {
+            self.unsaved = true
+            return
+        }
+        let known = self.recent()
+        known.write(known.text().to_bytes())
+    }
+
+    // The players `save` writes, in its order.
+    fn recent(self) -> KnownUsers {
         var uses = List<i64>()
         var of_use = Map<i64, usize>()
         for (_, i) in self.by_id {
@@ -264,23 +346,15 @@ impl UserCache {
             of_use.insert(-self.known[i].last, i)
         }
         uses.sort()
-        var items = List<Json>()
+        var users = List<(Named, i64)>()
         for u in uses {
-            if items.len() >= KEPT {
+            if users.len() >= KEPT {
                 break
             }
             if not self.known.contains(of_use[u]) { continue }
-            let k = self.known[of_use[u]].copy()
-            items.push(Json.Object([
-                Member { key: String("uuid"), value: Json.Str(k.named.id.to_string()) },
-                Member { key: String("name"), value: Json.Str(k.named.name.copy()) },
-                Member { key: String("expiresOn"), value: Json.Str(list_date(k.expires)) },
-            ]))
+            users.push((self.known[of_use[u]].named.copy(), self.known[of_use[u]].expires))
         }
-        match write(self.file, compact(Json.Array(items)).to_bytes()) {
-            ok => {},
-            err(_) => {},
-        }
+        return KnownUsers { file: self.file.copy(), users: users }
     }
 }
 

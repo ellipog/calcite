@@ -1,0 +1,372 @@
+/// A plugin starts a spin on dry land, with a weapon copy or empty handed. No real
+/// trident is released. Even an item one hit from breaking leaves both hands intact.
+module test.plugin_spin_attack
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{
+    AbiHandle, BlockBox, CAP_WORLD_WRITE, CtxToken, EntitySnapshot, FEATURES_ALL, FN_ENTITY_WEAPON, FN_LIVE_ENTITY_WEAPON,
+    FN_PLAYER_SPIN_ATTACK, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, Invocation, PlayerInfo, SCOPE_LIVE, SCOPE_REGION,
+    SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE,
+    STATUS_WRONG_SCOPE, check_call,
+}
+import plugin.host.{
+    Bindings, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, OnlinePlayer, PlayerChange, collect_effects, mob_handle,
+}
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundSetCarriedItem, ServerboundUseItem}
+import protocol.state.{State}
+import server.regions.{Owners}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+struct Actors {
+    home: u64
+    away: u64
+}
+
+impl LentRegionEntities for Actors {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
+        return self.anywhere(raw)
+    }
+
+    fn anywhere(self, raw: u64) -> EventEntity? {
+        if raw != mob_handle(1) and raw != mob_handle(2) and raw != mob_handle(3) { return none }
+        let world = if raw == mob_handle(2) { self.away } else { self.home }
+        let region = if raw == mob_handle(3) { 5u32 } else { 4u32 }
+        return some(EventEntity { world: world, region: region, snapshot: EntitySnapshot { entity: raw } })
+    }
+
+    fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        assert(world == self.anywhere(raw)!.world)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("source"), Tag.Str(String("main_hand")))
+        Tag.Compound(fields).write_any(mut out)!
+        return STATUS_OK
+    }
+
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead { return EntityNbtRead.Missing }
+
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {}
+}
+
+fn weapon_scope(scope: u32) {
+    let token = CtxToken.make(scope, false, 1, 1)
+    let call = Invocation { token: token, granted: 0, features: FEATURES_ALL }
+    assert(check_call(FN_ENTITY_WEAPON, token, call) == STATUS_OK)
+    assert(check_call(FN_LIVE_ENTITY_WEAPON, token, call) == STATUS_WRONG_SCOPE)
+    let live = CtxToken.make(SCOPE_LIVE, false, 1, 1)
+    let ungranted = Invocation { token: live, granted: 0, features: FEATURES_ALL }
+    assert(check_call(FN_LIVE_ENTITY_WEAPON, live, ungranted) == STATUS_MISSING_CAPABILITY)
+    let home = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let away = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var b = Bindings.empty(none)
+    b.whole = scope == SCOPE_SERVER
+    b.region_world = home
+    b.region = 4
+    b.region_entities = some(Actors { home: home, away: away })
+    var host = HostBox.new(String("weapons"), 0, FEATURES_ALL)
+    let state = host.attach(b)
+    let ctx = host.begin(scope, false, [])
+    var calls = host.wasm_host()
+    // The second actor has the same region number in a different world.
+    for id in [1, 2, 3, 4] {
+        var out = List<u8>()
+        let status = calls.entity_weapon(ctx, AbiHandle { raw: mob_handle(id) }, mut out)
+        let expected = if id == 4 { STATUS_STALE_HANDLE } else if id == 1 or scope == SCOPE_SERVER { STATUS_OK } else { STATUS_OUT_OF_REGION }
+        assert(status == expected and out.is_empty() == (status != STATUS_OK))
+    }
+    _ = collect_effects(state, false)
+    host.end()
+}
+
+fn scope_check(scope: u32, keep: bool, dead: bool) {
+    let token = CtxToken.make(scope, false, 1, 1)
+    let grant = 1u64 << u64(CAP_WORLD_WRITE)
+    assert(check_call(FN_PLAYER_SPIN_ATTACK, token, Invocation { token: token, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+    assert(check_call(FN_PLAYER_SPIN_ATTACK, token, Invocation { token: token, granted: grant, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 5)
+    let entity = AbiHandle.make(HANDLE_ENTITY, 1, 4).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = PlayerInfo { player: player.raw, world: world }
+    let person = OnlinePlayer { info: info, name: "Alex", region: 3, entity: entity, waiting_for_respawn: dead }
+    var b = Bindings.empty(none)
+    b.online = some(Shared([person]))
+    b.owners = some(Shared(Owners()))
+    b.whole = scope == SCOPE_SERVER
+    b.region = 2
+    b.region_world = world
+    var host = HostBox.new(String("spin"), grant, FEATURES_ALL)
+    let state = host.attach(b)
+    let ctx = host.begin(scope, false, [])
+    var calls = host.wasm_host()
+    let old = AbiHandle.make(HANDLE_PLAYER, 1, 4)
+    assert(calls.player_spin_attack(ctx, old, 20, 1.0f32, []) == STATUS_STALE_HANDLE)
+    let status = calls.player_spin_attack(ctx, player, 13, 6.5f32, [])
+    let expected = if dead { STATUS_STALE_HANDLE } else if scope == SCOPE_REGION { STATUS_OUT_OF_REGION } else { STATUS_OK }
+    assert(status == expected)
+    let effects = collect_effects(state, keep)
+    host.end()
+    if not keep or expected != STATUS_OK {
+        assert(effects.players.is_empty())
+        return
+    }
+    assert(effects.players.len() == 1)
+    let PlayerChange.Spin(who, body, level, ticks, damage, item) = effects.players[0].copy() else panic("missing spin")
+    assert(who == player.raw and body == entity and level == world and ticks == 13 and damage == 6.5f32 and item == none)
+}
+
+const CODE: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text}
+import calcite.weapons.{AttackWeapon, WeaponSource}
+import std.nbt.{Tag}
+
+@plugin(id: "spin", api: "1.148")
+pub struct Spin {
+    start: Start
+    stabbed: Stabbed
+}
+
+@on("entity_damage")
+pub fn stabbed(ctx: RegionCtx, e: Event) ! AbiError {
+    let damage = RegistryEntry { raw: e.get<u64>("source")! }
+    if (try ctx.id_name(damage)) != "minecraft:spear" { return }
+    let actor = Entity { raw: e.get<u64>("attacker")! }
+    let now = try AttackWeapon.read(ctx, actor)
+    assert(now.source == WeaponSource.OffHand and now.item!.item_id() == "minecraft:wooden_spear")
+    try ctx.log(LOG_LEVEL_INFO, "offhand spear")
+}
+
+@command("start")
+pub fn start(ctx: RegionCtx, src: Source, kind: String) -> Text ! Text {
+    let player = src.player() else fail Text.plain("player required")
+    if kind == "check" {
+        for (ticks, damage) in [(1201, 1.0f32), (-1, 0.0f32), (3, -1.0f32), (3, f32.NAN), (3, f32.INFINITY)] {
+            let err(e) = ctx.player_spin_attack(player, ticks, damage, []) else fail Text.plain("accepted invalid spin")
+            assert(e.code == STATUS_BAD_ARGUMENT)
+        }
+        let err(malformed) = ctx.player_spin_attack(player, 8, 2.0f32, [10, 1]) else fail Text.plain("accepted a broken stack")
+        assert(malformed.code == STATUS_BAD_LAYOUT)
+    } else if kind == "copy" {
+        let item = ctx.inventory_get(ctx.player_inventory(player)!, 0)!
+        assert(not item.is_empty())
+        let actor = try ctx.player_entity(player)
+        let err(wrong) = AttackWeapon.read(ctx, Entity { raw: player.raw }) else fail Text.plain("accepted a player handle")
+        assert(wrong.code == STATUS_BAD_HANDLE)
+        let now = try AttackWeapon.read(ctx, actor)
+        assert(now.source == WeaponSource.MainHand and now.item!.item_id() == "minecraft:trident")
+        assert(now.saved_launcher() == none)
+        try ctx.player_spin_attack(player, 20, 7.0f32, item)
+        // The queued spin starts only after this handler commits.
+        assert((try AttackWeapon.read(ctx, actor)).source == WeaponSource.MainHand)
+    } else if kind == "spinning" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.Spin and now.item!.item_id() == "minecraft:trident")
+        let Tag.Int(wear) = try now.item!.component(ctx, "damage") else fail Text.plain("missing wear")
+        assert(wear == 249)
+    } else if kind == "unarmed" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.Spin and now.item == none)
+    } else if kind == "switched" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.MainHand and now.item!.item_id() == "minecraft:stick")
+    } else if kind == "bare" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.MainHand and now.item == none)
+    } else if kind == "denied" {
+        let err(e) = ctx.player_spin_attack(player, 20, 4.0f32, []) else fail Text.plain("accepted a spin")
+        assert(e.code == STATUS_DENIED)
+        try ctx.player_spin_attack(player, 0, 0.0f32, [])
+    } else if kind == "long" {
+        try ctx.player_spin_attack(player, 1200, 4.0f32, [])
+    } else if kind == "end" {
+        try ctx.player_spin_attack(player, 0, 0.0f32, [])
+    } else if kind == "short" {
+        try ctx.player_spin_attack(player, 1, 7.0f32, [])
+    } else {
+        try ctx.player_spin_attack(player, 20, 4.0f32, [])
+    }
+    return Text.plain("checked {kind}")
+}
+"#
+
+fn run(rig: mut Rig, alex: usize, kind: str) {
+    let result = typed(mut rig, alex, "spin:start {kind}")
+    assert(result.contains("checked {kind}"), "spin {kind}: {result}")
+}
+
+fn move(rig: mut Rig, alex: usize, z: f64) {
+    rig.send(alex, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: z, flags: 1u8 }, State.Play))
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+fn health(rig: mut Rig) -> f64 {
+    let report = answer(mut rig, "data get entity @e[tag=target,limit=1] Health")
+    let at = report.find(": ") else panic(report)
+    var value = report[at + 2..]
+    if value.ends_with("f") { value = value[..value.len() - 1] }
+    return f64.parse(value) ?? panic(report)
+}
+
+// A long spin that's over before the pig is reached: ended by the plugin, or by the player
+// becoming a spectator, who can't start another. A rider can't start one either.
+fn ended(rig: mut Rig, alex: usize) {
+    rig.console("tp Alex 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(alex)
+    rig.console(#"summon pig 0.5 -60 2.2 {NoAI:1b,Health:100.0f,attributes:[{id:"minecraft:max_health",base:100.0d}],Tags:["target"]}"#)
+    rig.tick_n(25)
+    let before = health(mut rig)
+    run(mut rig, alex, "long")
+    rig.tick_n(2)
+    run(mut rig, alex, "end")
+    rig.tick_n(2)
+    move(mut rig, alex, 2.0)
+    rig.tick_n(2)
+    assert(health(mut rig) == before, "hit after the plugin's end")
+    move(mut rig, alex, 0.5)
+    rig.tick()
+    run(mut rig, alex, "long")
+    rig.tick_n(2)
+    rig.console("gamemode spectator Alex")
+    rig.tick()
+    move(mut rig, alex, 2.0)
+    rig.tick_n(2)
+    assert(health(mut rig) == before, "hit by a spectator")
+    run(mut rig, alex, "denied")
+    rig.console("gamemode survival Alex")
+    rig.tick()
+    assert(answer(mut rig, "ride Alex mount @e[tag=target,limit=1]").contains("started riding"))
+    rig.tick_n(2)
+    run(mut rig, alex, "denied")
+    rig.tick_n(2)
+    assert(health(mut rig) == before, "hit by its rider")
+    rig.console("ride Alex dismount")
+    rig.console("kill @e[tag=target]")
+    rig.tick_n(22)
+    rig.accept_pending(alex)
+}
+
+fn trial(rig: mut Rig, alex: usize, kind: str, hit: bool) {
+    rig.console("tp Alex 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(alex)
+    rig.send(alex, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick_n(25)
+    rig.console(#"summon pig 0.5 -60 2.2 {NoAI:1b,Health:100.0f,attributes:[{id:"minecraft:max_health",base:100.0d}],Tags:["target"]}"#)
+    let before = health(mut rig)
+    run(mut rig, alex, kind)
+    if kind == "copy" {
+        rig.send(alex, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    }
+    rig.tick_n(2)
+    if kind == "copy" { run(mut rig, alex, "spinning") }
+    if kind == "empty" { run(mut rig, alex, "unarmed") }
+    move(mut rig, alex, 2.0)
+    rig.tick()
+    let after = health(mut rig)
+    assert((after < before) == hit, "{kind} before {before} after {after}")
+    let trident = answer(mut rig, "data get entity Alex Inventory[\{Slot:0b\}]")
+    assert(trident.contains("minecraft:trident") and trident.contains("249"), trident)
+    let apple = answer(mut rig, "data get entity Alex equipment.offhand")
+    assert(apple.contains("minecraft:apple"), apple)
+    rig.console("kill @e[tag=target]")
+    rig.tick_n(22)
+}
+
+// The off hand only wins during the stab. Read it from inside the hit.
+fn offhand(rig: mut Rig, alex: usize) {
+    rig.console("tp Alex 4.5 -60 3.5 -90 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    let reach = "\{min_reach:0f,max_reach:5f,mob_factor:1f\}"
+    let kinetic = "\{damage_conditions:\{max_duration_ticks:400\},knockback_conditions:\{max_duration_ticks:400\},damage_multiplier:0f\}"
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:stick")
+    rig.console("item replace entity Alex weapon.offhand with minecraft:wooden_spear[minecraft:kinetic_weapon={kinetic},minecraft:attack_range={reach}]")
+    rig.console("summon pig 6.5 -59 3.5 \{NoAI:1b,NoGravity:1b,Silent:1b\}")
+    rig.tick_n(2)
+    rig.send(alex, packet(ServerboundUseItem { hand: 1, sequence: 1, y_rot: -90.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..40 {
+        rig.tick()
+        let driver = mut rig.server.driver.value else panic("missing plugin driver")
+        for notice in driver.host.take_notices() {
+            if let Notice.Faulted(f) = notice { panic("{f.handler}: {f.message}") }
+            if let Notice.Log(_, _, text) = notice {
+                if text == "offhand spear" { return }
+            }
+        }
+    }
+    panic("the offhand spear never hit")
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("item replace entity Alex hotbar.0 with minecraft:trident[minecraft:damage=249]")
+    rig.console("item replace entity Alex hotbar.1 with minecraft:stick")
+    rig.console("item replace entity Alex weapon.offhand with minecraft:apple")
+    trial(mut rig, alex, "check", false)
+    trial(mut rig, alex, "short", false)
+    trial(mut rig, alex, "copy", true)
+    run(mut rig, alex, "switched")
+    trial(mut rig, alex, "empty", true)
+    trial(mut rig, alex, "long", true)
+    ended(mut rig, alex)
+    rig.console("clear Alex")
+    run(mut rig, alex, "bare")
+    offhand(mut rig, alex)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SPIN_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["spin"], join(dir.copy(), "world"), exists("{dir}/plugins/spin.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_SPIN_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["spin"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/spin.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    weapon_scope(SCOPE_REGION)
+    weapon_scope(SCOPE_SERVER)
+    scope_check(SCOPE_REGION, true, false)
+    scope_check(SCOPE_SERVER, true, true)
+    scope_check(SCOPE_SERVER, false, false)
+    scope_check(SCOPE_SERVER, true, false)
+    let prebuilt = variable("CALCITE_SPIN_FIXTURES")
+    let publish = "CALCITE_BUILD_SPIN_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["spin"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "spin", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.148"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_spin_attack", "CALCITE_SPIN_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_spin_attack", "CALCITE_SPIN_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} spin attack and 1 and 4 worker replay")
+    }
+    println("ok")
+}

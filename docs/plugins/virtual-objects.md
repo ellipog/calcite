@@ -34,7 +34,7 @@ A call's changes take effect when it returns, and the players are sent them at t
 | Kind | Is |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Blocks](#fake-blocks) shown in place of the real ones. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | An [entity](#fake-entities-and-holograms), display entities included. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | An [entity](#fake-entities-and-holograms), display entities and [fake players](#fake-players) included. |
 | `VIRTUAL_KIND_HOLOGRAM` | [Lines of text](#fake-entities-and-holograms) floating at a position. |
 | `VIRTUAL_KIND_BOSS_BAR` | A [boss bar](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | A [sidebar, a team, or scores](#virtual-hud) in the tab list or below names. |
@@ -45,11 +45,28 @@ A call's changes take effect when it returns, and the players are sent them at t
 
 ## Dialogs
 
-Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons and eight text fields. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
+Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
 
-The title and every label are 1 to 1024 bytes of plain text. `kind` is `notice` (one button), `confirmation` (two) or `multi_action`. `fields` maps each field's name (1 to 32 lowercase letters, digits and `_`) to its label, and an answer in one is at most 32 characters.
+The title and every label are 1 to 1024 bytes of plain text. `kind` is `notice` (one button), `confirmation` (two) or `multi_action`.
 
-Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index, and untrusted field values. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
+A dialog has up to 16 inputs, shown in the order they're added:
+
+| Method | Input | In the answer |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | A text box. | Its text, in `fields`. |
+| `checkbox(name, label, initial: false)` | A checkbox. | Whether it's ticked, in `flags`. |
+| `choice(name, label, options, initial: "")` | A button that switches between up to 64 options. `options` maps each option's ID to its label. It starts on `initial`, or on the first option. | The chosen ID, in `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | A slider from `start` to `end`. It starts on `initial`, or on `start`, and with a `step` it only stops at whole steps from there. | Its number, in `numbers`. |
+
+Names and option IDs are 1 to 32 lowercase letters, digits and `_`, and two inputs can't have the same name. A text box has up to 64 lines, and the text boxes of one dialog hold up to 8192 characters together. In a box of several lines, wrapped text counts as lines too, about 32 characters each, and an `initial` text that needs more lines than the box has leaves it empty. `fields` is a shorter way to add up to eight text boxes of 32 characters: it maps each name to its label, and they come before the other inputs.
+
+A slider's `start` is below its `end`, `initial` is between them, and `step` is no larger than the distance between them. The slider stops on `end` only if that's a whole number of steps away.
+
+`paragraph(text)` and `item(stack, description: "", tooltip: true, decorations: true)` add up to 16 texts and items under the message. `stack` is what `item_make` returns, `description` is shown beside it, and `decorations` is its count and damage bar.
+
+A plugin that writes the spec's NBT itself gives `inputs`, a list of compounds with `kind` (`text`, `checkbox`, `choice` or `number`), `name`, `label` and the arguments above by the same names, where `options` is a list of `{id, label}`. `body` is a list of `{text}` and `{item, description, tooltip, decorations}`. `max_length` and `lines` are ints, a slider's values floats, and what's on or off bytes. A server from before `inputs` and `body` were added returns `bad_argument` for a spec with either of them. Every server whose `abi_version` is 1.18 or newer takes both.
+
+Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index and the values by input name. The values come from the client, so don't trust the text in them: it can have characters nobody can type in the box, such as `§`. An answer the dialog can't have given, such as one with an option it doesn't have or a text that's too long, never reaches the plugin. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
 
 `/nick` asks for a nickname and shows it before the player's name:
 
@@ -90,6 +107,30 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
 }
 ```
 
+This form asks for a colour and a number:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
+```
+
+### Pause screen dialogs
+
+`pause_dialog_set(dialog)` puts a button on players' Esc screen that opens a dialog of your plugin's, and `dialog_show(player, dialog)` shows a player one at once. Both take the dialog as a data pack has it, in NBT, and need `virtual`. The client does what the buttons say by itself, such as running a command as the player, so no `@on_dialog` handler is called.
+
+- `pause_dialog_set` is for players who join from then on. Call it in `"server_started"`, before anyone can join, and in `@on_reload`, as a live reload takes the dialog away. An empty one takes it away too.
+- The button's text is the dialog's `external_title`. Its `title` goes over the dialog.
+- Both return `bad_argument` for a dialog vanilla can't read. `pause_dialog_set` returns `wrong_phase` while the server starts.
+
+The [Servers sample](../../plugins/samples/README.md#servers) uses both.
+
 ## Camera and border
 
 The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
@@ -102,11 +143,68 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0 to 6, 0 to 4 and 0 to 7 respectively.
 - `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0 to 15), and up to 64 distinct score holder names in `members` (40 bytes each). `mode: list` and `mode: below_name` take `title` and a `scores` compound of up to 64 score holder names (up to 40 bytes each) mapped to NBT ints. The highest handle wins independently per display slot. Removing it restores the next overlay or the current world objective.
-- `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
+- For `VIRTUAL_KIND_TAB_LIST`, creating an entry (`mode: entry`) requires `label`. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0. Entries with a higher `order` come first. `mode: header_footer` takes `header` and `footer`. The highest handle wins. Removing it restores the next overlay or clears both fields.
 
 `mode: sidebar` also accepts up to 15 `entries` instead of `lines`. Each compound has a text `label`, an NBT int `score` (negative values allowed), and an optional `number_format`: `{mode:"blank"}` hides the number, `{mode:"styled",style:{bold:1b}}` styles it, and `{mode:"fixed",text:"Points"}` replaces it with text. Without a format the number is shown as a plain integer. An update that sets `entries` replaces `lines`, and vice versa.
 
 `mode: team` also accepts `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), and the NBT byte booleans `friendly_fire` and `see_friendly_invisibles` (`0b` or `1b`). The defaults are `always`, `always`, and `0b` for both flags. These settings are sent to the viewer only and do not change server-side collisions or combat.
+
+With the `virtual` grant, use `calcite.boss_bars` to show a boss bar to selected players. Supply a title with `BossBar.named` or set `title` to a text component. The default bar is full, pink and unsegmented, with all flags off.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+An update keeps omitted fields. `progress` must be finite and between 0 and 1 inclusive. Supplying `flags` replaces `darken_screen`, `play_music` and `create_fog` together. Use `some(BarFlags {})` to clear all three. Use `virtual_hide` to hide the bar from one player and `virtual_destroy` to remove it for everyone.
+
+Use `calcite.scoreboards` to build a scoreboard. Start with `Sidebar.plain` for simple lines or `SidebarRows.Entries` for individual scores and number formats. Use `ScoreView` with `ScoreSlot.PlayerList` or `ScoreSlot.BelowName` for scores next to player names.
+
+For a team, start with `var team = TeamView.named("Blue")` and set `team.members = some(["Alex"])`. Pass `VIRTUAL_KIND_SCOREBOARD` and `try team.spec()` to `virtual_create`. Show the team to a player with `virtual_show`. To hide the name tags, set `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` and pass the handle and `try patch.spec()` to `virtual_update`. Omitting `members` keeps Alex on the team. Setting `members: some(List<String>())` clears the overlay’s membership.
+
+With the `virtual` grant, use `calcite.tab_list` to build a tab list for one viewer. Create a separate object for each mode with `VIRTUAL_KIND_TAB_LIST` and `.spec()`. Use `TabEntry` for an entry, `TabHeader` for the header and footer, and `HiddenPlayers` for the players to hide. Updates must keep the same mode.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Pass the handle of a `TabHeader` object to `clear_tab_footer`. Omitting `header` keeps it unchanged. Set either field to `some(Tag.String(""))` to clear it. For `set_hidden_players`, pass the handle of a `HiddenPlayers` object and up to 64 distinct `calcite.Uuid` values (`most` and `least`). Each update replaces the list. An empty list reveals anyone this object alone hid. `hidden.spec()` encodes each UUID as a string.
 
 `mode: hidden_players` takes `players`, a list of up to 64 distinct player UUID strings. Each UUID stays unlisted for this viewer while any shown object hides it, including when that player rejoins. Hiding a tab entry does not remove the profile or affect the entity or its skin. Hiding or destroying the last such object, or reloading its plugin, restores the entry. A hot restart keeps the hides of loaded plugins and restores entries hidden only by plugins that did not load.
 
@@ -155,7 +253,7 @@ Only the client sees a fake block. The server goes on using the real one for eve
 
 ## Fake entities and holograms
 
-A fake entity object is one entity of any type a client can be sent, except a player or an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
+A fake entity object is one entity of any type a client can be sent, except an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
 
 | Field | Type | Is |
 | --- | --- | --- |
@@ -167,12 +265,18 @@ A fake entity object is one entity of any type a client can be sent, except a pl
 | `data` | Int | Fake entity only. The spawn packet's data, such as a falling block's state ID, which each client is sent as it numbers that state, as for a real falling block. 0 if not given. |
 | `invisible` | Byte | Fake entity only. 1 for invisible, 0 if not. |
 | `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
+| `name` | String | [Fake player](#fake-players) only. Its name, 1 to 16 characters. A fake player must have one. |
+| `skin` | Compound | [Fake player](#fake-players) only. Its skin, as `player_skin` gives it. An empty one is the default skin, as is none given. |
+| `equipment` | Compound | Fake entity only, of a living type. The stacks it holds and wears, as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound empties its slot. Needs API 1.65. |
+| `look_range` | Int | Fake entity only, of a living type. How many blocks off a player may be for it to look at them, 0 to 64. Each player sees it look at themselves, and players further off see it face its `rotation`. 0 if not given, which is never. Needs API 1.65. |
 | `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
 | `nbt` | Compound | Values as the entity's save data has them, from the list below. |
 
 `nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
 
-An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have, so a fake player's `name` and `skin` go too, and so do `equipment` and `look_range`. An update's `equipment` changes only the slots it gives. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. An update that gives only `pos`, `rotation` or both counts as one, and one more for each player it's shown to, so leave the other fields out when you move an entity. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+
+An update may also give `animation`, which a fake entity of a living type does once: `swing_main_hand`, `swing_off_hand` or `hurt`. A hand swings as the item in it does, and `hurt` makes no sound. Only players who have the entity in range at that moment see it, and nothing of it is kept. Give it alone or with `pos` and `rotation`, which together count no more than a move. Needs API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -192,11 +296,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type or world removes it and sends it again.
+A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type, world, name or skin removes it and sends it again.
 
 Only the client sees a fake entity. It doesn't move, fall or make sounds by itself. Its network ID is negative, so it never takes or shares one with a real entity. If a plugin's raw packet spawns a real entity with a fake entity's ID on a client, the fake one is moved to another ID on that client.
 
 Subscribe to `virtual_interact` to receive attacks and uses on your own spawned fake entities. The event gives the player, the virtual object handle, and the action. A use also includes the hand, the hit position relative to the entity, and whether the player held sneak. These three values come from the client. No vanilla action runs, and clicks on a fake entity removed by a plugin reload are ignored.
+
+## Fake players
+
+A fake entity of type `player` is a fake player, such as a shopkeeper. It needs API 1.65: an older server fails with `bad_argument`.
+
+`calcite.kit.FakeEntity` builds the spec. For an update, start with an empty one and give it only what changes.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+It works like any other fake entity, clicks included. It isn't in the tab list, and the server doesn't count it as a player. The client still suggests its name while typing in chat.
+
+The text above its head is its `name`, not `CustomName`. To color or hide that text, or add to it, create a [team](#virtual-hud) with the name in `members` and show it to the same players. A fake player with the same name as a real one shares their team, so a prefix or color given to one shows on both.
+
+Clients only show a skin that Mojang has signed, so give its `signature` too. Without it they show the default skin.
 
 ## Reloads and restarts
 
@@ -206,6 +349,6 @@ A hot restart carries every object except dialogs, with its handle and who sees 
 
 A player who leaves sees nothing on rejoining. Show them the objects again.
 
-A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix`, on [Players](players.md), also uses the `virtual` capability.
+A container screen with no block behind it is `inventory_open_virtual`, on [Inventories](inventories.md). `player_set_prefix` and `player_set_suffix`, on [Players](players.md), also use the `virtual` capability.
 
 Reference: [virtual](api/virtual.md).

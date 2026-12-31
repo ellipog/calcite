@@ -1,0 +1,310 @@
+/// Test for CAL-2820: mobs whose goals look for others of their kin, a parent, a partner, others on
+/// patrol, a cub or a cat in their place, find them only as a goal looks, and do what they do where all
+/// near them are found as each tick begins.
+///
+/// Two servers take the same commands and tick the same animals, grown, young and in love, with some
+/// killed, moved and put in love as they go. One finds them early; the other waits, with every check on,
+/// which panics where a goal finds others than there were as the tick began. Their entity traces are
+/// the same, line by line, also where the level splits its tick and turns are lent to workers.
+///
+/// Tame cats do the same about their owner's bed, where one that relaxes keeps the others off, on the
+/// server's thread and lent to a worker.
+///
+/// A foal doesn't follow a horse so big that it reaches into the box searched from a section the search
+/// doesn't go through, and does once it's in one, however its kin are found (CAL-2889).
+module test.cal_2820
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, use_on}
+import world.goals.{Goal}
+import world.pos.{BlockPos}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2820: {what}")
+    }
+}
+
+// Animals of each kind that breeds, those in love by twos, their young, and raiders on patrol; the pets
+// of the player of the UUID `who`.
+fn animals(who: String) -> List<(str, String, i32)> {
+    var all = List<(str, String, i32)>()
+    let kinds: List<(str, i32)> = [
+        ("cow", 4),
+        ("mooshroom", 2),
+        ("sheep", 2),
+        ("pig", 2),
+        ("chicken", 2),
+        ("fox", 2),
+        ("panda", 2),
+        ("strider", 2),
+        ("bee", 2),
+        ("rabbit", 2),
+        ("turtle", 2),
+        ("ocelot", 2),
+        ("polar_bear", 2),
+        ("trader_llama", 1),
+        ("camel", 1),
+    ]
+    for (kind, count) in kinds {
+        all.push((kind, String(""), count))
+        all.push((kind, String("Age:-20000"), count))
+        all.push((kind, String("InLove:600"), 2))
+    }
+    for kind in ["horse", "donkey", "llama"] {
+        all.push((kind, String("Tame:1b,Bred:1b"), 2))
+        all.push((kind, String("Bred:1b,Age:-20000,Tags:[\"foal\"]"), 2))
+        all.push((kind, String("Tame:1b,InLove:600"), 2))
+    }
+    for kind in ["wolf", "cat"] {
+        all.push((kind, "Owner:{who},InLove:600", 2))
+        all.push((kind, "Owner:{who}", 1))
+    }
+    // Short-sighted, so they patrol on by Alice.
+    let sight = "attributes:[\{id:\"minecraft:follow_range\",base:1.0d\}]"
+    all.push(("pillager", "PersistenceRequired:1b,Patrolling:1b,PatrolLeader:1b,patrol_target:[I;40,-60,40],{sight}", 1))
+    all.push(("pillager", "PersistenceRequired:1b,Patrolling:1b,patrol_target:[I;40,-60,40],{sight}", 3))
+    return all
+}
+
+// How many goals that look among kin ran: those that follow a parent, breed, patrol, relax, and go for a
+// player who's near a polar bear's cub.
+struct Ran {
+    follow: i32 = 0
+    breed: i32 = 0
+    patrol: i32 = 0
+    relax: i32 = 0
+    guard: i32 = 0
+}
+
+fn note_goals(rig: mut Rig, ran: mut Ran) {
+    for id in rig.server.mob_ids_for_test(0) {
+        let (goals, targets, _) = rig.server.mob_goals_for_test(0, id)
+        let seeks = targets.entries_for_test()
+        for i in 0..seeks.len() {
+            let g = seeks[i].2 else continue
+            if let Goal.Nearest(n) = g {
+                if n.polar and targets.running(i) {
+                    ran.guard += 1
+                }
+            }
+        }
+        let entries = goals.entries_for_test()
+        for i in 0..entries.len() {
+            if not goals.running(i) {
+                continue
+            }
+            let g = entries[i].2 else continue
+            match g {
+                Goal.FollowParent(_) => ran.follow += 1,
+                Goal.Breed(_) => ran.breed += 1,
+                Goal.Patrol(_) => ran.patrol += 1,
+                Goal.CatRelax(_) => ran.relax += 1,
+                _ => {},
+            }
+        }
+    }
+}
+
+// A server with Alice in it, whose mobs find their kin early or not, and her UUID; Bob far off where
+// `split`.
+fn yard(v: Vanilla, folder: String, early: bool, split: bool) -> (Rig, String, usize) {
+    let (made, alice) = one_player(v, RsaKey.generate(1024), folder, String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false", "players_sleeping_percentage 101"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 6000"))
+    rig.console(String("tp Alice 0 -60 0"))
+    if split {
+        rig.server.split_entities_for_test()
+        let bob = rig.join("Bob")
+        rig.console(String("gamemode creative Bob"))
+        rig.console(String("tp Bob 720 -60 0"))
+        rig.accept_pending(bob)
+    }
+    let named = answer(mut rig, String("data get entity Alice UUID"))
+    let who = named[(named.find("[I;") ?? panic("Alice's UUID is {named}"))..].copy()
+    rig.server.find_prey_early(early)
+    rig.server.check_entities(not early)
+    return (rig, who, alice)
+}
+
+// The animals' entity trace, how many of their goals ran and how many were born.
+fn farm(v: Vanilla, early: bool, split: bool) -> (List<String>, Ran, i32) {
+    let (made, who, _) = yard(v, "cal2820-farm-{early}-{split}", early, split)
+    var rig = made
+    // Hurt, but not killed, by the polar bears.
+    rig.console(String("gamemode survival Alice"))
+    rig.console(String("effect give Alice minecraft:resistance infinite 3"))
+    rig.console(String("effect give Alice minecraft:regeneration infinite 9"))
+    let places: List<i32> = if split { [0, 720] } else { [0] }
+    for x in places {
+        for z in [-5, 1, 7] {
+            // For the pandas.
+            rig.console_fast("setblock {x + 1} -60 {z} minecraft:bamboo")
+        }
+    }
+    var n = 0
+    for (kind, data, most) in animals(who) {
+        for _ in 0..if split { (most + 1) / 2 } else { most } {
+            // Two blocks apart, in rows of twelve, the kinds in a few near groups.
+            let at = n * 5 % 144
+            for x in places {
+                rig.console_fast("summon minecraft:{kind} {x + at % 12 * 2 - 11} -60 {at / 12 * 2 - 11} \{{data}\}")
+            }
+            n += 1
+        }
+    }
+    if split {
+        // Too few bears and too short a time for one to go for Alice by its cub without these.
+        for k in 0..5 {
+            for x in places {
+                rig.console_fast("summon minecraft:polar_bear {x + k * 2 - 4} -60 -3 \{Age:{if k == 2 { -20000 } else { 0 }}\}")
+            }
+        }
+    }
+    var last = 0
+    for id in rig.server.mob_ids_for_test(0) {
+        last = last.max(id)
+    }
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var lines = List<String>()
+    var ran = Ran()
+    var width = 0usize
+    for round in 0..if split { 5 } else { 6 } {
+        for t in 0..if split { 20 } else { 25 } {
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+            if t % 5 == 0 {
+                note_goals(mut rig, mut ran)
+            }
+        }
+        for line in rig.server.take_trace().split("\n") {
+            lines.push(line.copy())
+        }
+        for kind in ["cow", "sheep", "chicken", "horse", "llama", "fox"] {
+            let near = "@e[type=minecraft:{kind},limit=1,sort=nearest,x=0,y=-60,z=0]"
+            if round % 3 == 0 {
+                rig.console_fast("tp @e[type=minecraft:{kind},limit=2,sort=furthest,x=0,y=-60,z=0] {round * 2 - 9} -60 4")
+            } else if round % 3 == 1 {
+                rig.console_fast("execute as @e[type=minecraft:{kind},limit=4,sort=nearest,x=0,y=-60,z=0] run data merge entity @s \{Age:0,InLove:600\}")
+            } else {
+                rig.console_fast("kill {near}")
+            }
+        }
+    }
+    check(width == if split { 2usize } else { 0usize }, "farm: {width} regions' mobs took their turns")
+    // Those that weren't put in love are still young, and look for their mothers each tick.
+    let foals = answer(mut rig, String("execute if entity @e[type=!minecraft:llama,tag=foal,nbt=\{InLove:0\}]"))
+    check(foals.contains("passed"), "no foal is left: {foals}")
+    var born = 0
+    for id in rig.server.mob_ids_for_test(0) {
+        if id > last {
+            born += 1
+        }
+    }
+    stopped(mut rig)
+    return (lines, ran, born)
+}
+
+// Six cats of Alice's about her bed, where she sleeps, wakes and sleeps again; and a cow by Bob where
+// `split`, so both regions have mobs to lend.
+fn bedside(v: Vanilla, early: bool, split: bool) -> (List<String>, Ran) {
+    let (made, who, alice) = yard(v, "cal2820-bed-{early}-{split}", early, split)
+    var rig = made
+    if split {
+        rig.console_fast(String("summon minecraft:cow 724 -60 0"))
+    }
+    var width = 0usize
+    rig.console(String("time set 18000"))
+    rig.console_fast(String("setblock 0 -60 3 minecraft:red_bed[facing=south,part=head]"))
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[facing=south,part=foot]"))
+    rig.accept_pending(alice)
+    for k in 0..6 {
+        rig.console_fast("summon minecraft:cat {k * 2 - 5} -60 6 \{Owner:{who}\}")
+    }
+    // The sky darkens with the first tick after the time is set, and nobody lies down by day.
+    rig.tick_n(2)
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    var lines = List<String>()
+    var ran = Ran()
+    for _ in 0..if split { 1 } else { 2 } {
+        rig.send(alice, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+        rig.tick()
+        rig.accept_pending(alice)
+        rig.tick()
+        let asleep = answer(mut rig, String("data get entity Alice sleeping_pos"))
+        check(asleep.contains("has the following entity data"), "Alice didn't lie down: {asleep}")
+        for t in 0..240 {
+            rig.tick()
+            width = width.max(rig.server.mob_turn_width(0))
+            if t % 10 == 0 {
+                note_goals(mut rig, mut ran)
+            }
+        }
+        rig.console(String("tp Alice 0 -60 0"))
+        rig.accept_pending(alice)
+        rig.tick_n(40)
+        for line in rig.server.take_trace().split("\n") {
+            lines.push(line.copy())
+        }
+    }
+    check(width == if split { 2usize } else { 0usize }, "bed: {width} regions' mobs took their turns")
+    stopped(mut rig)
+    return (lines, ran)
+}
+
+fn same(scene: str, early: List<String>, late: List<String>) {
+    check(early.len() > 1000, "{scene}: only {early.len()} lines traced")
+    for i in 0..early.len().min(late.len()) {
+        check(early[i] == late[i], "{scene}: line {i} is\n{late[i]}\nand with all found early\n{early[i]}")
+    }
+    check(early.len() == late.len(), "{scene}: {late.len()} lines, not {early.len()}")
+}
+
+// In how many of 60 ticks a foal follows a horse 22 blocks wide that stands at `x`, 17 blocks or less from
+// it.
+fn follows_huge(v: Vanilla, early: bool, split: bool, x: f64) -> i32 {
+    var (rig, _, _) = yard(v, "cal2820-huge-{early}-{split}-{x}", early, split)
+    let known = rig.server.mob_ids_for_test(0)
+    rig.console("summon minecraft:horse {x} -60 30.5 \{NoAI:1b,attributes:[\{id:\"minecraft:scale\",base:16.0d\}]\}")
+    rig.console(String("summon minecraft:horse 0.5 -60 30.5 \{Age:-20000,attributes:[\{id:\"minecraft:movement_speed\",base:0.0d\}]\}"))
+    let made = rig.server.mob_ids_for_test(0).filter(|id| not known.contains(id))
+    check(made.len() == 2, "{made.len()} horses")
+    var ran = Ran()
+    for _ in 0..60 {
+        rig.tick()
+        note_goals(mut rig, mut ran)
+    }
+    stopped(mut rig)
+    return ran.follow
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let halves: List<bool> = [false, true]
+    for split in halves {
+        let (early, ran, born) = farm(v, true, split)
+        let (late, _, born_late) = farm(v, false, split)
+        same(if split { "split farm" } else { "farm" }, early, late)
+        check(ran.follow > 20 and ran.breed > 20 and ran.patrol > 1, "split {split}: only {ran.follow} followed a parent, {ran.breed} bred and {ran.patrol} patrolled")
+        check(born > 5 and born == born_late, "split {split}: {born_late} were born, and with all found early {born}")
+        check(ran.guard > 0, "split {split}: no polar bear went for Alice by its cub")
+        println("ok farm: the same with kin found late, split {split} ({early.len()} lines, {born} born, {ran.follow} times one followed a parent, {ran.breed} bred, {ran.patrol} patrolled and {ran.guard} a bear by its cub)")
+        let (bed, slept) = bedside(v, true, split)
+        let (bed_late, _) = bedside(v, false, split)
+        same(if split { "split bed" } else { "bed" }, bed, bed_late)
+        check(slept.relax > 10, "split {split}: only {slept.relax} times did a cat relax by its owner")
+        println("ok bed: cats relax the same with kin found late, split {split} ({bed.len()} lines)")
+        for early_kin in halves {
+            let (out, within) = (follows_huge(v, early_kin, split, 17.0), follows_huge(v, early_kin, split, 15.5))
+            check(out == 0 and within > 10, "split {split}, early {early_kin}: a foal followed a huge horse a section too far off {out} times, and one nearer {within} times")
+        }
+        println("ok huge: a foal follows a huge horse only from a section the search goes through, split {split}")
+    }
+    println("ok")
+}

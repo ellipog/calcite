@@ -1,0 +1,105 @@
+module test.cal_2837
+
+// CAL-2837: the End's chunks (2, -2), (2, 0) and (2, 1), an end crystal in each, are held decorated
+// and no further, let go, which saves them so, and then finished, by the same server or by one
+// started again on the world. Each crystal keeps the UUID it was saved with. Both replay the same.
+
+import server.link.{Link}
+import std.net.{Net}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
+
+const END: usize = 2
+const IN_END: str = "execute in minecraft:the_end run"
+// Three chunks from the crystals' chunks, so they're decorated only, and two from them.
+const FAR: str = "80 0"
+const NEAR: str = "64 0"
+const CRYSTAL_CHUNKS: [i32; 3] = [-2, 0, 1]
+
+fn told(rig: mut Rig, command: String, want: str) -> String {
+    let said = answer(mut rig, command.copy())
+    assert(said.contains(want), "{command}: {said}")
+    return said
+}
+
+fn opened(v: Vanilla, folder: String, wipe: bool, records: bool, name: str) -> Rig {
+    let net = Net.new()!
+    let link = if records { Link.record(net) } else { Link.live(net) }
+    let server = open_server_on(v, link, folder, wipe)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String(name))
+    return rig
+}
+
+// The UUIDs of the crystals in the chunks held decorated and no further.
+fn held(rig: Rig) -> List<String> {
+    var out = List<String>()
+    for z in CRYSTAL_CHUNKS { out.extend(rig.server.decorated_uuids_for_test(END, 2, z)) }
+    out.sort()
+    return out
+}
+
+// The UUIDs of the crystals in the world.
+fn alive(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for at in ["33 80 -24", "42 80 0", "33 80 24"] {
+        let said = told(mut rig, "{IN_END} execute positioned {at} run data get entity @e[type=end_crystal,sort=nearest,limit=1] UUID", "entity data")
+        let from = said.find("[I;") else panic("no UUID: {said}")
+        out.push(said[from..].replace(" ", ""))
+    }
+    out.sort()
+    return out
+}
+
+fn finished(rig: Rig) -> usize {
+    return CRYSTAL_CHUNKS.count(|z| rig.server.chunk_full_for_test(END, 2, z))
+}
+
+fn ran(v: Vanilla, restarts: bool, records: bool) -> List<u8> {
+    let way = "{if restarts { "restarted" } else { "same server" }}, {if records { "recorded" } else { "live" }}"
+    let folder = "{WORLDS}/cal2837"
+    var rig = opened(v, folder.copy(), true, records, "Alice")
+    _ = told(mut rig, "{IN_END} forceload add {FAR}", "force loaded")
+    for _ in 0..20 {
+        if held(rig).len() == 3 { break }
+        rig.tick()
+    }
+    let given = held(rig)
+    assert(given.len() == 3 and given[0] != given[1] and given[1] != given[2], "{way}: held decorated with {given}")
+    _ = told(mut rig, "{IN_END} forceload remove {FAR}", "Unmarked")
+    for _ in 0..200 {
+        if held(rig).is_empty() { break }
+        rig.tick()
+    }
+    assert(held(rig).is_empty() and finished(rig) == 0, "{way}: the chunks are still held")
+    if restarts {
+        stopped(mut rig)
+        rig = opened(v, folder, false, records, "Bob")
+    }
+    _ = told(mut rig, "{IN_END} forceload add {NEAR} {FAR}", "force loaded")
+    for _ in 0..40 {
+        if finished(rig) == 3 { break }
+        rig.tick()
+    }
+    assert(finished(rig) == 3, "{way}: {finished(rig)} of 3 chunks finished")
+    // The crystals come into the world as the chunks start to tick.
+    for _ in 0..5 { rig.tick() }
+    let kept = alive(mut rig)
+    assert(kept == given, "{way}: saved with {given}, finished with {kept}")
+    _ = rig.server.take_logs()
+    let log = if records { rig.server.take_log() } else { List<u8>() }
+    stopped(mut rig)
+    return log
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for restarts in [false, true] {
+        _ = ran(v, restarts, false)
+        let log = ran(v, restarts, true)
+        var server = open_server_on(v, Link.replay(log)!, "{WORLDS}/cal2837-replay", true, false)
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, "restarted {restarts}: {report.to_string()}")
+    }
+    println("ok")
+}

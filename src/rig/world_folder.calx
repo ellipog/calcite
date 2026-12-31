@@ -1,7 +1,7 @@
 /// The `world_folder` probe (rig/PROTOCOL.md): `storage.world`'s world folder, `world` in a new
 /// folder of its own, run by a list of operations, opening and locking it, reading `level.dat`
 /// with its fallback, checking its version as a server starting does, saving it, reading a
-/// player's data as they join, reading and writing saved data and players' advancements and
+/// player's data as they join, saving it, reading and writing saved data and players' advancements and
 /// statistics, finding a player's statistics, and the files left, each result written to one
 /// blob after what was logged, which the rig compares with what vanilla's `LevelStorageSource`,
 /// `PlayerDataStorage`, `SavedDataStorage`, `PlayerAdvancements`, `ServerStatsCounter` and
@@ -22,7 +22,7 @@ import storage.level.{Openable, data_version, openable}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles, version_of}
 import storage.saved.{SavedFiles}
-import storage.world.{WorldFolder, join}
+import storage.world.{WorldFolder, gzipped, join}
 
 // The time a corrupt `level.dat` is kept with, written as `<time>` in what's compared.
 const YEAR: i32 = 2000
@@ -169,9 +169,7 @@ fn world_folder(universe: String, ops: List<Json>, blobs: List<List<u8>>, out: m
         } else if name == "player_load" {
             try expect(items, k, 2)
             let w = folder.take() else fail Problem.Case("operation {k}: the folder isn't open")
-            let text = as_string(items[1]) else fail Problem.Case("operation {k}'s UUID must be a string")
-            let id = Uuid.parse(text) else fail Problem.Case("operation {k}: the UUID isn't one")
-            let player = as_string(items[2]) else fail Problem.Case("operation {k}'s name must be a string")
+            let (id, player) = try player_of(items, k)
             if players == none {
                 // As the server makes it as it starts, which makes `players/data`.
                 players = some(PlayerFiles.open(w))
@@ -204,6 +202,22 @@ fn world_folder(universe: String, ops: List<Json>, blobs: List<List<u8>>, out: m
                 none => out.push(0),
             }
             continue
+        } else if name == "player_save" {
+            try expect(items, k, 3)
+            let w = folder.take() else fail Problem.Case("operation {k}: the folder isn't open")
+            let (id, player) = try player_of(items, k)
+            let tag = try tag_of(blobs, items, k)
+            match tag {
+                Tag.Compound(_) => {},
+                _ => fail Problem.Case("operation {k}: its blob isn't a compound"),
+            }
+            if players == none {
+                players = some(PlayerFiles.open(w))
+            }
+            folder = some(w)
+            let files = players.copy() else fail Problem.Case("operation {k}: no players")
+            // As the server's writers save it.
+            _ = files.save_bytes_checked(id, player, gzipped(tag), mut lines)
         } else if name == "saved_load" {
             try expect(items, k, 2)
             let w = folder.take() else fail Problem.Case("operation {k}: the folder isn't open")
@@ -250,13 +264,7 @@ fn world_folder(universe: String, ops: List<Json>, blobs: List<List<u8>>, out: m
             }
             folder = some(w)
             let id = try saved_id(items, k)
-            let bytes = try blob(blobs, items, k, 3)
-            var at: usize = 0
-            var accounter = Accounter.unlimited()
-            let tag = match read_any(bytes, mut at, mut accounter) {
-                ok(t) => t,
-                err(_) => fail Problem.Case("operation {k}: its blob isn't a tag"),
-            }
+            let tag = try tag_of(blobs, items, k)
             match saved_files.save(id, tag, mut lines) {
                 ok => {
                     put_lines(mut out, lines, normal)
@@ -308,9 +316,7 @@ fn world_folder(universe: String, ops: List<Json>, blobs: List<List<u8>>, out: m
             files.save(path, members, mut lines)
         } else if name == "stats_locate" {
             try expect(items, k, 2)
-            let text = as_string(items[1]) else fail Problem.Case("operation {k}'s UUID must be a string")
-            let id = Uuid.parse(text) else fail Problem.Case("operation {k}: the UUID isn't one")
-            let player = as_string(items[2]) else fail Problem.Case("operation {k}'s name must be a string")
+            let (id, player) = try player_of(items, k)
             let w = folder.take() else fail Problem.Case("operation {k}: the folder isn't open")
             let files = ProgressFiles.stats(w)
             folder = some(w)
@@ -364,6 +370,27 @@ fn world_folder(universe: String, ops: List<Json>, blobs: List<List<u8>>, out: m
     if let w = folder.take() {
         var ignored: List<Entry> = []
         w.close(mut ignored)
+    }
+}
+
+// The UUID and the name of the player the operation is on.
+fn player_of(items: List<Json>, k: usize) -> (Uuid, String) ! String {
+    let text = as_string(items[1]) else fail "operation {k}'s UUID must be a string"
+    let id = Uuid.parse(text) else fail "operation {k}: the UUID isn't one"
+    let player = as_string(items[2]) else fail "operation {k}'s name must be a string"
+    return (id, player)
+}
+
+// The tag in the blob that's the operation's third argument.
+fn tag_of(blobs: List<List<u8>>, items: List<Json>, k: usize) -> Tag ! String {
+    let bytes = try blob(blobs, items, k, 3)
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    return match read_any(bytes, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => {
+            fail "operation {k}: its blob isn't a tag"
+        },
     }
 }
 
@@ -476,7 +503,7 @@ pub fn inside(items: List<Json>, k: usize) -> String ! String {
 }
 
 // What vanilla's probe changes in what's logged, as it does: the folder each run's world is in
-// taken out, `/` between names, and the time and the random number in names written as `<time>`
+// taken out, `/` between names, and the time and the random numbers in names written as `<time>`
 // and `<n>`.
 struct Normal {
     folder: String
@@ -493,8 +520,8 @@ impl Normal {
     }
 }
 
-// `_corrupted_` and a time, and `level`, digits and `.dat`, written as `_corrupted_<time>` and
-// `level<n>.dat`.
+// `_corrupted_` and a time, `level`, digits and `.dat`, and a UUID's last part, `-`, digits and
+// `.dat`, written as `_corrupted_<time>`, `level<n>.dat` and that part and `-<n>.dat`.
 fn normal_names(text: String) -> String {
     var out = String()
     var i: usize = 0
@@ -516,10 +543,35 @@ fn normal_names(text: String) -> String {
                 continue
             }
         }
+        if text.byte_at(i) == 45 and ends_uuid(text, i) {
+            var j = i + 1
+            while j < text.len() and is_digit(text.byte_at(j)) {
+                j += 1
+            }
+            if j > i + 1 and text[j..].starts_with(".dat") {
+                out.push_str("-<n>.dat")
+                i = j + 4
+                continue
+            }
+        }
         out.push(rune(text.byte_at(i)))
         i += 1
     }
     return out
+}
+
+// Whether the 12 bytes before `at` are hex digits, as a UUID's last part is.
+fn ends_uuid(text: String, at: usize) -> bool {
+    if at < 12 {
+        return false
+    }
+    for i in at - 12..at {
+        let c = text.byte_at(i)
+        if not is_digit(c) and (c < 97 or c > 102) {
+            return false
+        }
+    }
+    return true
 }
 
 // Whether `yyyy-MM-dd_HH-mm-ss` is at `at`.

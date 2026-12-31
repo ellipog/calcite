@@ -2,6 +2,7 @@
 module test.plugin_boot
 
 import auth.services.{Services}
+import calcite.{main as server_main}
 import chat.chat_type.{Decoration, load_chat_types}
 import chat.component.{Component}
 import chat.language.{Language}
@@ -9,7 +10,7 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
-import pack.vanilla.{data_path, vanilla_jar, vanilla_only}
+import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{Abilities, AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, FEATURE_DYNAMIC_WORLDS, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_MESSAGE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, SCOPE_NET}
 import plugin.host.{OnlinePlayer, PlayerChange, PlayerItems}
@@ -21,6 +22,7 @@ import plugin.notices.{why}
 import plugin.storage.{DiskFiles, FORMAT as PLUGIN_DATA_FORMAT}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION}
 import registry.components.{ItemCodecs}
@@ -42,24 +44,34 @@ import server.play.{Dimension, World}
 import server.properties.{ServerProperties}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, Save, Saving}
 import std.bytes.{hex, u64_le}
-import std.env.{variable}
-import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, walk, write as write_bytes, write_text}
+import std.env.{os, variable}
+import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write as write_bytes, write_text}
 import std.path.{join}
-import std.process.{Command, Stdio, current_exe, which}
+import std.process.{Command, Stdio, current_exe, exit, which}
+import std.sqlite.{Database}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
+import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
+import storage.held.{Contents}
 import storage.players.{PlayerFiles}
 import storage.pin.{pin_first, pin_read}
-import storage.section_delta.{SectionState, read_section_state}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.section_delta.{SectionState, decode_section_entry, read_section_state}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
-import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
+import test.support.kept_world.{build_keeper, flushed_through_a_hang, kept_world_restarts}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.enchantment.{plain_enchantment}
 import test.support.rescue_handles.{check_rescue_handles_closed}
+import test.support.server_console.{clear_folder, give_vanilla}
+import test.support.whole_journal.{WholeJournal}
 import test.login.{auth_provider, bridge_services}
 import test.plugin_net_hooks.{loaded_tcp}
 import test.support.local_identity_claims.{port_fixture, run as test_identity_claims}
@@ -70,7 +82,10 @@ import world.pos.{ChunkPos}
 fn plugin_source(storage_format: u32) -> String {
     let code = String(#"
 import calcite.abi
-import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import calcite.{Abilities, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.{AbiError, REGISTRY_BLOCK, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+import calcite.handshake.{server_hostname, set_server_hostname}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import calcite.{CALL_KIND_ASYNC, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, PROVIDER_AUTH, STATUS_DENIED}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
@@ -90,6 +105,17 @@ extern "C" {
 }
 
 const CURRENT: u64 = 0x0900000000000000
+
+// Takes far more than 5 ms of CPU time, and far less than what a recovery's call has.
+fn busy() -> u64 {
+    var x: u64 = 88172645463325252
+    for _ in 0..50000000 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+    }
+    return x
+}
 
 fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
     if input.len() < 8 { return -80 }
@@ -120,7 +146,13 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         var handle_bytes = List<u8>()
         put_u64_le(mut handle_bytes, handle)
         if abi.storage_file_replace(ctx, handle, "handle", handle_bytes) != 0 { return -92 }
-        if u32_le(input, input.len() - 12) == 10 { put_u32_le(mut out, 1) }
+        var opens = List<u8>()
+        _ = abi.storage_file_read(ctx, handle, "opens", mut opens)
+        opens.push(1)
+        if abi.storage_file_replace(ctx, handle, "opens", opens) != 0 { return -89 }
+        // Its format says what the test has it ask for: chunks by section, and patches with 11.
+        let format = u32_le(input, input.len() - 12)
+        if format == 10 { put_u32_le(mut out, 1) } else if format == 11 { put_u32_le(mut out, 17) }
     } else if op == 8 {
         let handle = current
         var bytes = List<u8>()
@@ -189,6 +221,7 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         if key == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
         if key == 3 { return -93 }
         let handle = if key == 9 { current } else { key }
+        if abi.storage_file_remove(ctx, handle, "slow-once") == 0 and busy() == 0 { return -94 }
         let file = if input[8] == 2 { "poi" } else { "record" }
         var bytes = List<u8>()
         var size = 0u64
@@ -240,8 +273,17 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         }
     } else if op == 5 {
         let handle = current
+        var size = 0u64
+        if abi.storage_file_remove(ctx, handle, "hang-once") == 0 {
+            while abi.storage_file_sync(ctx, handle, "handle") == 0 {}
+        }
         for file in ["section", "record", "poi"] {
+            if file == "record" and abi.storage_file_size(ctx, handle, "never-sync", mut size) == 0 { continue }
             let synced = abi.storage_file_sync(ctx, handle, file)
+            if synced == STATUS_IO_ERROR {
+                if abi.storage_file_size(ctx, handle, "refuse", mut size) == 0 { return abi.invocation_output(ctx, [3, 1, 4, 0, 0, 0, 100, 105, 115, 107]) }
+                if abi.storage_file_size(ctx, handle, "careless", mut size) == 0 { continue }
+            }
             if synced != 0 and synced != STATUS_NOT_FOUND { panic("storage_file_sync({file}): status {synced}") }
         }
         let synced = abi.storage_file_sync(ctx, handle, "")
@@ -252,7 +294,8 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
     } else if op == 7 {
         out.extend([0, 0, 0, 0])
     } else if op == 1 {
-        if (target >> 32) & 1 != 0 { out = [3, 1, 4, 0, 0, 0, 110, 111, 112, 101] }
+        // The second of the claims.
+        if (target >> 32) & 3 == 1 { out = [3, 1, 4, 0, 0, 0, 110, 111, 112, 101] }
     } else {
         return -89
     }
@@ -286,6 +329,103 @@ impl Sessions for FixtureSessions {
         self.active = false
         unsafe { fixture_set_open_handle(0) }
         return some(8589934591i64)
+    }
+}
+
+fn registry_sets(ctx: GlobalCtx, loading: bool) ! AbiError {
+    let stone = try ctx.id_resolve(REGISTRY_BLOCK, "stone")
+    let item = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")
+    var blocks = RegistrySet.empty(REGISTRY_BLOCK)
+    assert(blocks.registry() == REGISTRY_BLOCK and blocks.names()!.is_empty())
+    assert(blocks.to_nbt() == Tag.List([]))
+    assert(try blocks.add(ctx, "stone"))
+    assert(not (try blocks.add(ctx, "minecraft:stone")))
+    assert(not (try blocks.add_entry(ctx, stone)))
+    assert(blocks.to_nbt() == Tag.String("minecraft:stone"))
+    let err(mixed) = blocks.add_entry(ctx, item) else panic("added a different registry")
+    assert(mixed.code == STATUS_BAD_ARGUMENT)
+    let err(wrong) = blocks.contains(ctx, item) else panic("matched a different registry")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    let err(unknown) = blocks.add(ctx, "testmod:missing") else panic("added a missing block")
+    assert(unknown.code == STATUS_NOT_FOUND)
+    let names = blocks.names()!
+    let first = try blocks.explicit_snapshot(ctx)
+    assert(try blocks.add(ctx, "oak_log"))
+    assert(first.registry() == REGISTRY_BLOCK and first.len() == 1 and first.names() == names)
+    assert(try first.contains(ctx, stone) and try first.contains_name("stone"))
+    assert(not (try first.contains_name("oak_log")))
+    let err(foreign) = first.contains(ctx, item) else panic("matched an item in a block snapshot")
+    assert(foreign.code == STATUS_BAD_ARGUMENT)
+    let err(bad_key) = first.contains_name("bad name") else panic("accepted a bad name")
+    assert(bad_key.code == STATUS_BAD_ARGUMENT)
+    let err(bad_kind) = RegistrySet.empty(u32.MAX).explicit_snapshot(ctx) else panic("unknown registry")
+    assert(bad_kind.code == STATUS_BAD_ARGUMENT)
+    let empty = try RegistrySet.empty(REGISTRY_BLOCK).explicit_snapshot(ctx)
+    assert(empty.is_empty() and (try empty.entries(ctx)).is_empty())
+    assert(names.len() == 1 and names[0] == "minecraft:stone")
+    let logs = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.String("\u{23}logs"))
+    assert(logs.tag_name() == some(String("minecraft:logs")) and logs.names() == none)
+    assert(logs.to_nbt() == Tag.String("\u{23}minecraft:logs"))
+    let err(needs_live) = logs.explicit_snapshot(ctx) else panic("read a tag as an explicit list")
+    assert(needs_live.code == STATUS_UNSUPPORTED)
+    if loading {
+        let err(early) = logs.contains(ctx, stone) else panic("tag resolved during load")
+        assert(early.code == STATUS_WRONG_PHASE)
+        return
+    }
+    let log = try ctx.id_resolve(REGISTRY_BLOCK, "oak_log")
+    assert(try logs.contains(ctx, log))
+    assert(not (try logs.contains(ctx, stone)))
+    let err(unnamed) = logs.entries(ctx) else panic("enumerated a tag as an empty list")
+    assert(unnamed.code == STATUS_UNSUPPORTED)
+    var editing = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let err(modify) = editing.add(ctx, "stone") else panic("edited a tag")
+    assert(modify.code == STATUS_BAD_ARGUMENT)
+    let missing = try RegistrySet.tag(REGISTRY_BLOCK, "testmod:no_such_tag")
+    let err(absent) = missing.contains(ctx, log) else panic("unknown tag")
+    assert(absent.code == STATUS_NOT_FOUND)
+    let lamp = try ctx.id_resolve(REGISTRY_BLOCK, "testmod:lamp")
+    assert(try blocks.add_entry(ctx, lamp))
+    let saved = blocks.to_nbt()
+    assert(saved == Tag.List([Tag.String("minecraft:stone"), Tag.String("minecraft:oak_log"), Tag.String("testmod:lamp")]))
+    let round = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, saved)
+    let values = try round.entries(ctx)
+    assert(values.len() == 3 and values[0].raw == stone.raw and values[1].raw == log.raw and values[2].raw == lamp.raw)
+    assert(try round.contains(ctx, lamp))
+    let all = try round.explicit_snapshot(ctx)
+    let right = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.List([Tag.String("testmod:lamp"), Tag.String("stone"), Tag.String("dirt")]))
+    let right_now = try right.explicit_snapshot(ctx)
+    let both = try all.intersection(right_now)
+    assert(both.names() == ["minecraft:stone", "testmod:lamp"])
+    assert((try all.union(right_now)).names() == ["minecraft:stone", "minecraft:oak_log", "testmod:lamp", "minecraft:dirt"])
+    assert((try all.difference(right_now)).names() == ["minecraft:oak_log"])
+    assert((try right_now.difference(all)).names() == ["minecraft:dirt"])
+    assert((try all.difference(all)).is_empty() and (try all.union(empty)).names() == all.names())
+    let handles = try both.entries(ctx)
+    assert(handles.len() == 2 and handles[0].raw == stone.raw and handles[1].raw == lamp.raw)
+    let items = try RegistrySet.empty(REGISTRY_ITEM).explicit_snapshot(ctx)
+    let err(a) = all.union(items) else panic("mixed registries in union")
+    let err(b) = all.intersection(items) else panic("mixed registries in intersection")
+    let err(c) = all.difference(items) else panic("mixed registries in difference")
+    assert(a.code == STATUS_BAD_ARGUMENT and b.code == STATUS_BAD_ARGUMENT and c.code == STATUS_BAD_ARGUMENT)
+    let err(part) = RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.List([Tag.String("stone"), Tag.String("testmod:missing")])) else panic("read a partial set")
+    assert(part.code == STATUS_NOT_FOUND)
+    // The handle an enchantment of the plugin's own had while it loaded is still good.
+    let glow = try ctx.id_resolve(REGISTRY_ENCHANTMENT, "testmod:glow")
+    let kept = RegistryEntry { raw: (glow.raw & 0xffffffff00000000) | 0x80000000 }
+    var charms = RegistrySet.empty(REGISTRY_ENCHANTMENT)
+    assert(kept.raw != glow.raw and try charms.add_entry(ctx, kept))
+    assert(try charms.contains(ctx, kept) and try charms.contains(ctx, glow) and not (try charms.add_entry(ctx, glow)))
+    assert(charms.to_nbt() == Tag.String("testmod:glow"))
+    let named = try charms.explicit_snapshot(ctx)
+    assert(try named.contains(ctx, kept) and (try named.entries(ctx))[0].raw == glow.raw)
+    let one = try RegistrySet.from_nbt(ctx, REGISTRY_ITEM, Tag.String("stone"))
+    assert(try one.contains(ctx, item))
+    let many = try RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, Tag.List([Tag.String("stone"), Tag.String("minecraft:stone")]))
+    assert(many.to_nbt() == Tag.String("minecraft:stone"))
+    for bad in [Tag.Int(3), Tag.List([Tag.Byte(1)]), Tag.List([Tag.String("oak_log"), Tag.String("\u{23}logs")]), Tag.String("\u{23}"), Tag.String("\u{23}bad name"), Tag.String("\u{23}ns:"), Tag.String("\u{23}a:b:c"), Tag.String("\u{23}..:logs")] {
+        let err(e) = RegistrySet.from_nbt(ctx, REGISTRY_BLOCK, bad) else panic("accepted an invalid set")
+        assert(e.code == STATUS_BAD_ARGUMENT)
     }
 }
 
@@ -386,6 +526,7 @@ fn on_load(ctx: u64) -> i32 {
         }
         if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
         if abi.storage_claim(ctx, "testmod:sections", 10, mut claim) != 0 { return -79 }
+        if abi.storage_claim(ctx, "testmod:patches", 11, mut claim) != 0 { return -76 }
         var recovered = List<u8>()
         let read = abi.data_read(ctx, 0, 0, 0, "Startup", mut recovered)
         if read > 0 {
@@ -403,6 +544,10 @@ fn on_load(ctx: u64) -> i32 {
     if abi.id_resolve(ctx, 0, "stone", mut stone) != 0 or abi.id_name(ctx, stone, mut name) != 15 or name != String("minecraft:stone").to_bytes() {
         return -1
     }
+    // Tags aren't answered while loading: pack selection can still move synced and world
+    // entries and their tags.
+    registry_sets(GlobalCtx { token: ctx }, true)!
+    if abi.id_in_tag(ctx, stone, "minecraft:logs") != STATUS_WRONG_PHASE { return -40 }
     if abi.registry_register(ctx, 0, "lamp", [10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0], mut block) != 0 {
         return -2
     }
@@ -446,7 +591,7 @@ fn on_load(ctx: u64) -> i32 {
         return -6
     }
     var effect = 0u64
-    if abi.registry_register(ctx, 10, "glow", [], mut effect) != 0 or effect & 0x80000000 == 0 {
+    if abi.registry_register(ctx, 10, "glow", @GLOW@, mut effect) != 0 or effect & 0x80000000 == 0 {
         return -7
     }
     if abi.id_resolve(ctx, 10, "testmod:glow", mut resolved) != 0 or resolved != effect {
@@ -782,6 +927,16 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             if region.entity_snapshot(region.player_entity(player)!)!.flags & 16 == 0 { return -27 }
             return 0
         }
+        if name == "Walker" {
+            // Near, and from there far, which is theirs too as nobody else is on.
+            let at = region.player_location(player)!
+            if at.x != 0.5 { return 0 }
+            region.player_move_by(player, Vec3 { x: 3.0, y: 150.0, z: -5.0 })!
+            let near = Location { world: at.world, x: 3.5, y: at.y + 150.0, z: at.z - 5.0, yaw: at.yaw, pitch: at.pitch }
+            if region.player_location(player)! != near { return -36 }
+            region.player_move_by(player, Vec3 { x: 1600.0 })!
+            return 0
+        }
         if name == "Traveler" or name == "Glider" or name == "FailedMove" {
             let before = region.player_entity(player)!
             let local = Location { world: online[0].world, x: 3.5, y: 90.0, z: -4.5, yaw: 45.0f32, pitch: 90.0f32 }
@@ -882,6 +1037,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             global.log(1, "pinned world pending")!
             return 0
         }
+        registry_sets(global, false)!
         global.team_create("first_tick")!
         for info in global.server_players()! {
             let player = Player { raw: info.player }
@@ -914,10 +1070,26 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if abi.id_resolve(ctx, 0, "testmod:lamp", mut block) != 0 or abi.id_name(ctx, block, mut name) != 12 or name != String("testmod:lamp").to_bytes() {
         return -1
     }
+    // `id_in_tag` over the resolved tag tables, as data packs define them now.
+    var oak_log = 0u64
+    var stone = 0u64
+    var plains = 0u64
+    if abi.id_resolve(ctx, 0, "minecraft:oak_log", mut oak_log) != 0 { return -41 }
+    if abi.id_in_tag(ctx, oak_log, "minecraft:logs") != 1 { return -42 }
+    if abi.id_resolve(ctx, 0, "minecraft:stone", mut stone) != 0 { return -43 }
+    if abi.id_in_tag(ctx, stone, "minecraft:logs") != 0 { return -44 }
+    if abi.id_in_tag(ctx, block, "minecraft:logs") != 0 { return -45 }
+    if abi.id_in_tag(ctx, stone, "minecraft:calcite_no_such_tag") != STATUS_NOT_FOUND { return -46 }
+    if abi.id_in_tag(ctx, (oak_log & 0xffffffff00000000) | 0x7fffffff, "minecraft:logs") != STATUS_BAD_HANDLE { return -47 }
+    if abi.id_in_tag(ctx, (oak_log & 0xff00000000000000u64) | (23u64 << 32), "minecraft:logs") != STATUS_UNSUPPORTED { return -48 }
+    if abi.id_in_tag(ctx, oak_log, "bad tag") != STATUS_BAD_ARGUMENT { return -49 }
+    if abi.id_resolve(ctx, 5, "minecraft:plains", mut plains) != 0 or abi.id_in_tag(ctx, plains, "minecraft:is_overworld") != 1 { return -50 }
     if kind == 7 {
         var body = List<u8>()
         let read = abi.handshake_read(ctx, mut body)
         if read == STATUS_WRONG_PHASE {
+            let err(phase) = server_hostname(NetCtx { token: ctx }) else return -25
+            if phase.code != STATUS_WRONG_PHASE { return -26 }
             // A chat command: `cancel` is dropped, and `rewrite` sends a payload and becomes `list`.
             // The system chat the server answers `list` with becomes plain `listed`.
             if abi.packet_read(ctx, mut body) <= 0 { return -29 }
@@ -938,6 +1110,16 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         var found = 0u64
         if abi.player_by_name(ctx, "Nobody", mut found) != STATUS_NOT_FOUND { return -19 }
         if read <= 0 { return -2 }
+        let net = NetCtx { token: ctx }
+        let ok(host) = server_hostname(net) else return -22
+        if host == "lobby.example" {
+            let err(invalid) = set_server_hostname(net, "bad?x") else return -23
+            if invalid.code != STATUS_BAD_ARGUMENT { return -24 }
+            return match set_server_hostname(net, "events.example") {
+                ok => 0,
+                err(e) => e.code,
+            }
+        }
         if body[body.len() - 1] == 1 {
             if abi.player_by_name(ctx, "Sam", mut found) != 0 or abi.player_online(ctx, found) != 0 { return -20 }
             if abi.player_by_name(ctx, "Old", mut found) != STATUS_NOT_FOUND { return -21 }
@@ -974,7 +1156,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     return abi.config_task_finish(ctx, CURRENT, target, true, [])
 }
 "#)
-    return "{code}\nconst STORAGE_FORMAT: u32 = {storage_format}\n"
+    return "{code.replace("@GLOW@", "{plain_enchantment("Glow")}")}\nconst STORAGE_FORMAT: u32 = {storage_format}\n"
 }
 
 fn check(okay: bool, detail: String) {
@@ -1162,6 +1344,7 @@ fn local_identity_route() {
     write_text(join(src.copy(), "{id}.calx"), plugin_source(storage_format))!
     make_dir_all(join(src.copy(), "storage"))!
     copy("src/storage/section_delta.calx", join(src.copy(), "storage/section_delta.calx"))!
+    copy("src/storage/byte_patch.calx", join(src.copy(), "storage/byte_patch.calx"))!
     let ext = if wasm { "wasm" } else { native_ext() }
     let dest = join(dir.copy(), "plugins/{id}.{ext}")
     var args: List<String> = [String("build")]
@@ -1367,26 +1550,51 @@ fn pinned_world_replay(dir: String, settings: Settings, regs: Shared<Registries>
     check(forbidden_calls.next() == none, "replay sent no world opens to the factory")
 }
 
+/// The longest a real server may take to its next log line, or to stop. It only has to catch a hang:
+/// a busy CI runner can be slow.
+const SERVER_MS: u64 = 120000
+
+/// A real server that runs in `startup`: this program in its server role, unless
+/// `CALCITE_TEST_SERVER` names another.
+fn real_server(startup: String) -> Command {
+    let server = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(startup).env("CALCITE_CI_ROLE", "server")
+    let piped = server.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
+    if not is_file(join(startup, "plugins/testmod.wasm")) { return piped }
+    var notes = List<String>()
+    return match locate(none, true, absolute("cache")!, mut notes) {
+        ok(library) => piped.env("CALCITE_WASMTIME", absolute(library)!),
+        err(e) => panic("the storage tests' server needs Wasmtime: {e}"),
+    }
+}
+
+/// How many milliseconds a storage provider's call has, which is over after four times as many on the
+/// wall clock. By default that's two seconds, and a busy CI runner has held a call that took 20 ms of
+/// its processor up for three (CAL-3069). Only the crash cut `slow` is about that limit, and sets it.
+const PROVIDER_MS: i32 = 10000
+
+/// The `calcite.properties` of each real server here.
+fn calcite_properties() -> String {
+    return "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\nplugin-worldgen-budget-ms={PROVIDER_MS}\n"
+}
+
 fn startup_fixture(dir: String, name: String) -> String {
-    let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
     let startup = join(dir, name)
-    make_dir_all(join(startup.copy(), "cache"))!
-    copy(vanilla, join(startup.copy(), data_path()))!
+    give_vanilla(startup)
     copy_dir_all(join(dir.copy(), "startup-world"), join(startup.copy(), "world"))!
     copy_dir_all(join(dir.copy(), "startup-rescue"), join(startup.copy(), "rescue/world"))!
     copy_dir_all(join(dir.copy(), "plugins-data"), join(startup.copy(), "plugins-data"))!
     copy_dir_all(join(dir.copy(), "plugins"), join(startup.copy(), "plugins"))!
     write_text(join(startup.copy(), "eula.txt"), "eula=true\n")!
     write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
-    write_text(join(startup.copy(), "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    write_text(join(startup.copy(), "calcite.properties"), calcite_properties())!
     return startup
 }
 
-fn run_startup(binary: String, startup: String) -> (bool, bool, String) {
-    var child = Command.new(absolute(binary)!).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+fn run_startup(startup: String) -> (bool, bool, String) {
+    var child = real_server(startup).spawn()!
     var logs = List<String>()
     var ready = false
-    while let line = child.read_line(30000) {
+    while let line = child.read_line(SERVER_MS) {
         logs.push(line.copy())
         if line.contains("Done (") {
             ready = true
@@ -1396,14 +1604,69 @@ fn run_startup(binary: String, startup: String) -> (bool, bool, String) {
     if ready {
         if let err(_) = child.write_text("stop\n") { child.kill() }
     }
-    if child.wait_timeout(30000) == none { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
     let result = child.wait()
     let output = "{result.status}:\n{logs.join(String("\n"))}\n{result.text()}"
     return (ready, result.status.success(), output)
 }
 
+// `/plugin remove` on a real server backs up plugins/ first. The updater's thread waits for the server's
+// loop to have each plugin's database copied (CAL-3019). Another program has this one open, with a row in
+// its log that isn't in the database itself yet. Where the server has a plugin, SQLite makes the copy, so
+// it's one file. Without any, it's a copy of the files, and the loop sleeps up to 30 seconds at a time, so it
+// has to be woken for each.
+fn backed_up_while_running(dir: String, loads: bool) {
+    let startup = join(dir, "production-backup-{loads}")
+    give_vanilla(startup)
+    if loads { copy_dir_all(join(dir, "plugins"), join(startup, "plugins"))! }
+    make_dir_all(join(startup, "plugins/homes"))!
+    let database = Database.open(join(startup, "plugins/homes/plugin.sqlite"))!
+    _ = database.query("PRAGMA journal_mode = wal")!
+    database.execute_script("CREATE TABLE homes (name TEXT); INSERT INTO homes VALUES ('spawn')")!
+    write_text(join(startup, "plugins/other.calcite"), "not a plugin")!
+    write_text(join(startup, "eula.txt"), "eula=true\n")!
+    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\npause-when-empty-seconds=1\n")!
+    write_text(join(startup, "calcite.properties"), calcite_properties())!
+    var child = real_server(startup).spawn()!
+    var logs = List<String>()
+    var removed = false
+    var asked = unsafe { Instant.now() }
+    var took = 0.0
+    while let line = child.read_line(SERVER_MS) {
+        logs.push(line.copy())
+        // How soon it says so hangs on the machine, as its first tick can take seconds (CAL-3348).
+        if line.contains("Server empty for 1 seconds, pausing") {
+            asked = unsafe { Instant.now() }
+            if let err(_) = child.write_text("plugin remove other\n") { break }
+        }
+        if line.contains("Removed other") {
+            removed = true
+            took = unsafe { Instant.now() }.secs_since(asked)
+            break
+        }
+    }
+    if removed {
+        if let err(_) = child.write_text("stop\n") { child.kill() }
+    } else { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
+    let result = child.wait()
+    let log = logs.join(String("\n"))
+    check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{log}\n{result.text()}")
+    check(took < 20.0, "it took {took} s to remove a plugin:\n{log}")
+    check(log.contains("Server empty for 1 seconds, pausing"), "it didn't pause:\n{log}")
+    var copies = List<String>()
+    for entry in walk(startup.copy())! {
+        if entry.path.contains("backups") and entry.path.contains("plugin.sqlite") { copies.push(entry.path.copy()) }
+    }
+    copies.sort()
+    check(copies[0].ends_with("plugin.sqlite") and copies.len() == if loads { 1 } else { 2 }, "with a plugin: {loads}, the backup has these of the database: {copies}\n{log}")
+    let copied = Database.open(copies[0].copy())!
+    check(copied.query("SELECT name FROM homes")!.len() == 1, "the backup's database is without its row")
+    copied.close()!
+    database.close()!
+}
+
 fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {
-    let binary = variable("CALCITE_BOOT_SERVER") else return
     let startup = startup_fixture(dir, "production-{opens}-{prior.len()}")
     let record = join(startup, "world/dimensions/minecraft/overworld/storage/testmod/record")
     write_bytes(record.copy(), prior.copy())!
@@ -1411,7 +1674,7 @@ fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>,
     let journals = journal_files(rescue, "entities-provider-startup")
     check(not journals.is_empty(), "missing pinned startup journal")
     let saved = read(journals[0].1.copy())!
-    let (ready, exited, output) = run_startup(binary, startup)
+    let (ready, exited, output) = run_startup(startup)
     if opens {
         check(ready and exited, "pinned production startup:\n{output}")
         check(read(record)! == expected, "production startup did not apply the provider mutation")
@@ -1431,7 +1694,6 @@ fn startup_tree(dir: String) -> List<(String, Kind, List<u8>)> {
 }
 
 fn pinned_claim_refusals(dir: String, wasm: bool, expected: List<u8>) {
-    let binary = variable("CALCITE_BOOT_SERVER") else return
     let ext = if wasm { "wasm" } else { native_ext() }
     for mismatch in [false, true] {
         let startup = startup_fixture(dir, "production-refused-{mismatch}")
@@ -1445,17 +1707,17 @@ fn pinned_claim_refusals(dir: String, wasm: bool, expected: List<u8>) {
         let original = join(startup, "original.{ext}")
         rename(plugin.copy(), original.copy())!
         if mismatch {
-            copy(join(dir, "plugins/.format-mismatch/testmod.{ext}"), plugin.copy())!
+            copy(join(dir, "format-mismatch/plugins/testmod.{ext}"), plugin.copy())!
         }
         let before_world = startup_tree(world)
         let before_rescue = startup_tree(rescue)
-        let (ready, _, output) = run_startup(binary, startup)
+        let (ready, _, output) = run_startup(startup)
         let reason = if mismatch { "testmod does not offer pinned format 7" } else { "the pinned storage plugin testmod is not enabled" }
         check(not ready and output.contains(reason), "pinned claim was not refused ({reason}):\n{output}")
         check(startup_tree(world) == before_world, "pin refusal changed the world, pin or region tree ({reason})")
         check(startup_tree(rescue) == before_rescue, "pin refusal changed the rescue tree ({reason})")
         copy(original, plugin)!
-        let (retry_ready, retry_exited, retry_output) = run_startup(binary, startup)
+        let (retry_ready, retry_exited, retry_output) = run_startup(startup)
         check(retry_ready and retry_exited, "pinned claim did not open after restoration ({reason}):\n{retry_output}")
         check(read(join(world, "dimensions/minecraft/overworld/storage/testmod/record"))! == expected, "retry did not recover the provider record ({reason})")
     }
@@ -1529,17 +1791,18 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
                 Save.Chunk(region.copy(), pos, some(whole)),
                 Save.Entities("{PARITY_ROOT}/entities", pos, some(entity)),
                 Save.Poi("{PARITY_ROOT}/poi", pos, poi),
-            ], live: [Save.Player(uuid, String("CrashProbe"), player)], batch_seq: tick)
+            ], live: [Save.Player(uuid, String("CrashProbe"), Shared(player))], batch_seq: tick)
             saver.wait()
             var failed = false
             for batch in saver.take_done() {
                 for line in batch {
-                    check(line.message.contains("Failed to save player data for CrashProbe"), "unexpected crash fixture save failure: {line}")
+                    check(line.message.contains("Failed to save player data for CrashProbe") or line.message.contains("Couldn't write to the world folder"), "unexpected crash fixture save failure: {line}")
                     failed = true
                 }
             }
             check(failed == (fail_player and tick == 2), "crash fixture did not reach its intended player-write outcome (fault enabled: {fail_player}, tick: {tick}, failed: {failed})")
-            check(saver.take_journal_durable() == (if failed { 0 } else { tick }), "crash fixture reported the wrong saver fence")
+            // The journal has the player's file, which is written later (CAL-2891).
+            check(saver.take_journal_durable() == tick, "crash fixture reported the wrong saver fence")
             if tick == 1 {
                 for file in provider_files { old.push(read("{root}/{file}")!) }
                 old_player = read("{players}/{player_file}")!
@@ -1567,7 +1830,7 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
         } else {
             let flushed = parity_records(root, "{players}-old/{player_file}")
             check(flushed[..3] == expected[..3] and flushed[3] != expected[3], "provider-flushed/player-failed cut was not reached")
-            for cut in ["flushed", "rewind", "torn"] {
+            for cut in ["flushed", "rewind", "torn", "slow"] {
                 let restart = "{dir}/crash-restart-{cut}"
                 let copied = "{restart}/world"
                 copy_dir_all(world, copied)!
@@ -1584,13 +1847,21 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
                 if cut == "torn" {
                     write_bytes("{copied}/{PARITY_ROOT}/storage/testmod/record", old[1][..18].copy())!
                 }
-                var recovery = PinnedRecovery.new(factory.copy(), copied, pin.world.copy())
+                // One read that takes far longer than the provider's calls have in play (CAL-2855).
+                let slow_once = "{copied}/{PARITY_ROOT}/storage/testmod/slow-once"
+                var given = factory.copy()
+                if cut == "slow" {
+                    given.budgets.worldgen_ms = 5
+                    write_bytes(slow_once.copy(), [1u8])!
+                }
+                var recovery = PinnedRecovery.new(given, copied, pin.world.copy())
                 var recovered = List<Entry>()
                 let result = recover_through("{restart}/rescue", copied, "world", id, "2026-12-16_05-00-02", none, Locale.En, mut recovery, mut recovered)
                 if let Recovery.Done(_) = result {} else {
                     let backend = if wasm { "WASM" } else { "native" }
                     panic("{backend} provider crash cut {cut} did not recover: {result}, {recovered}")
                 }
+                check(not is_file(slow_once), "the provider had no slow read in crash cut {cut}")
                 check(parity_records("{copied}/{PARITY_ROOT}/storage/testmod", "{blocked}/{player_file}") == expected, "crash cut {cut} differs from synced chunk, entity, POI or player state")
             }
         }
@@ -1614,7 +1885,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
     saving.open_journal_with(setup, some(source))
     saving.provider(dimension.copy(), stores.shared_checkpoint()!)
-    if fail_sync { saving.fail_next_journal_sync() }
+    if fail_sync { saving.fail_journal_syncs(1000000) }
     let pos = ChunkPos { x: 9, z: 0 }
     let entity_folder = String("dimensions/testmod/world/entities")
     let player = Uuid.parse("e39e5865-8988-44cc-a9d5-9c3fbc8f802a")!
@@ -1622,17 +1893,22 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     player_data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
     player_data.insert(String("UUID"), Tag.IntArray(player.ints()))
     saving.snapshot(1, [
-        Save.Player(player, String("Gate"), Tag.Compound(player_data)),
+        Save.Player(player, String("Gate"), Shared(Tag.Compound(player_data))),
         Save.Entities(entity_folder.copy(), pos, none),
     ], batch_seq: 1, entity_tick: some(2))
     saving.wait()
     let durable = saving.take_journal_durable()
-    let synced = playback.snapshot(id)!
+    let synced = playback.snapshot(id.copy())!
     var lines = List<Entry>()
     var entities = stores.take(RecordKind.Entities)!
     let got = entities.read_revision(pos, mut lines)
     if fail_sync {
         check(durable == 0 and synced.is_empty() and got == RevisionRead.Absent, "provider mutation escaped a failed shared batch: {got}")
+        saving.fail_journal_syncs(0)
+        saving.begin_flush()
+        check(saving.flush_status() == (true, true) and saving.take_journal_durable() == 1, "the shared batch isn't saved once the journal can be written")
+        let later = playback.snapshot(id)!
+        check(later.len() == 1 and entities.read_revision(pos, mut lines) == RevisionRead.Found(later[0].provider!.next, none), "the shared batch's provider record was never dispatched")
     } else {
         check(durable == 1 and synced.len() == 1 and got == RevisionRead.Found(synced[0].provider!.next, none), "the synced shared provider record was not dispatched")
         let files = journal_files(rescue.copy(), "journal")
@@ -1645,22 +1921,18 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
 }
 
 fn dynamic_startup(dir: String, wasm: bool) {
-    let binary = variable("CALCITE_BOOT_SERVER") else return
-    let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
     let startup = join(dir.copy(), "production-dynamic")
-    make_dir_all("{startup}/cache")!
-    copy(vanilla, join(startup.copy(), data_path()))!
+    give_vanilla(startup)
     copy_dir_all("{dir}/plugins", "{startup}/plugins")!
     write_text("{startup}/plugins/capabilities.toml", "[plugins.testmod]\ngrant = [\"session_op\", \"providers\", \"dynamic_worlds\", \"persistence\"]\n")!
     make_dir_all("{startup}/plugins-data/testmod")!
     write_text("{startup}/eula.txt", "eula=true\n")!
     write_text("{startup}/server.properties", "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
-    write_text("{startup}/calcite.properties", "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    write_text("{startup}/calcite.properties", calcite_properties())!
     let world = "{startup}/world/dimensions/testmod/provider"
     let pin = "{world}/storage/pin.txt"
     let handle = "{world}/storage/testmod/handle"
-    let server = absolute(binary)!
-    _ = run_dynamic_startup(server, startup, "DynamicStorage", "provider world reopened")
+    _ = run_dynamic_startup(startup, "DynamicStorage", "provider world reopened")
     let pinned = read(pin)!
     let opened = read(handle)!
     check(not pinned.is_empty() and opened.len() == 8, "dynamic world did not open its pinned provider")
@@ -1668,16 +1940,16 @@ fn dynamic_startup(dir: String, wasm: bool) {
     let plugin = "{startup}/plugins/testmod.{ext}"
     let original = "{startup}/original.{ext}"
     rename(plugin.copy(), original.copy())!
-    copy(join(dir, "plugins/.format-mismatch/testmod.{ext}"), plugin.copy())!
+    copy(join(dir, "format-mismatch/plugins/testmod.{ext}"), plugin.copy())!
     let before = startup_tree(world)
-    let refused = run_dynamic_startup(server, startup, "DynamicReopen", "provider world refused")
+    let refused = run_dynamic_startup(startup, "DynamicReopen", "provider world refused")
     check(refused.contains("testmod does not offer pinned format 7 for testmod:store"), "dynamic reopen did not report the pinned format mismatch: {refused}")
     check(startup_tree(world) == before, "dynamic format refusal changed the pinned world")
     copy(original, plugin)!
     let identity = pin_read(world)!!.world.to_string()
     for missing in [false, true] {
         for mixed in [false, true] {
-            shared_startup_policy(server, startup, wasm, missing, mixed, identity.copy())
+            shared_startup_policy(startup, wasm, missing, mixed, identity.copy())
         }
     }
     let rescue = "{startup}/rescue/world"
@@ -1697,7 +1969,7 @@ fn dynamic_startup(dir: String, wasm: bool) {
     journal.add_shared(1, [(player_key.copy(), 1u64, player_bytes.copy())], [record], mut lines, mut orders)
     check(journal.active() and orders.len() == 1, "dynamic restart fixture did not sync its shared frame")
     journal.close()
-    _ = run_dynamic_startup(server, startup, "DynamicReopen", "provider world reopened")
+    _ = run_dynamic_startup(startup, "DynamicReopen", "provider world reopened")
     check(read(pin)! == pinned and read(handle)! != opened, "restart did not reopen the same pin with a fresh provider handle")
     var expected = List<u8>()
     expected.extend(next)
@@ -1706,22 +1978,18 @@ fn dynamic_startup(dir: String, wasm: bool) {
 }
 
 fn dynamic_sections_startup(dir: String) {
-    let binary = variable("CALCITE_BOOT_SERVER") else return
-    let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
     let startup = join(dir.copy(), "production-dynamic-sections")
-    make_dir_all("{startup}/cache")!
-    copy(vanilla, join(startup.copy(), data_path()))!
+    give_vanilla(startup)
     copy_dir_all("{dir}/plugins", "{startup}/plugins")!
     write_text("{startup}/plugins/capabilities.toml", "[plugins.testmod]\ngrant = [\"session_op\", \"providers\", \"dynamic_worlds\", \"persistence\"]\n")!
     make_dir_all("{startup}/plugins-data/testmod")!
     write_text("{startup}/eula.txt", "eula=true\n")!
     write_text("{startup}/server.properties", "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
-    write_text("{startup}/calcite.properties", "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    write_text("{startup}/calcite.properties", calcite_properties())!
     let world = "{startup}/world/dimensions/testmod/provider"
     let pin = "{world}/storage/pin.txt"
     let store = "{world}/storage/testmod"
-    let server = absolute(binary)!
-    _ = run_dynamic_startup(server, startup, "DynamicSections", "provider world reopened")
+    _ = run_dynamic_startup(startup, "DynamicSections", "provider world reopened")
     let pinned = read(pin)!
     let opened = read("{store}/handle")!
     let identity = pin_read(world)!!.world.to_string()
@@ -1741,7 +2009,7 @@ fn dynamic_sections_startup(dir: String) {
     journal.add_shared(2, [], [shared_section_record(key, 2, identity, delta)!], mut lines, mut orders)
     check(journal.active() and orders.len() == 2, "dynamic section fixture did not sync both frames")
     journal.close()
-    _ = run_dynamic_startup(server, startup, "DynamicSectionReopen", "provider world reopened")
+    _ = run_dynamic_startup(startup, "DynamicSectionReopen", "provider world reopened")
     check(read(pin)! == pinned and read("{store}/handle")! != opened, "dynamic section restart did not reopen the original pin")
     let saved = read("{store}/section")!
     let recovered = read_section_state(saved[20..].copy())!
@@ -1762,12 +2030,12 @@ fn dynamic_mode(startup: String, mode: String, mismatch: bool = false) {
     write_bytes("{startup}/plugins-data/testmod/global.dat", NbtFile.new(DataTag.Compound(data)).encode())!
 }
 
-fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: String) -> String {
+fn run_dynamic_startup(startup: String, mode: String, marker: String) -> String {
     dynamic_mode(startup, mode)
-    var child = Command.new(binary).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var child = real_server(startup).spawn()!
     var logs = List<String>()
     var reopened = false
-    while let line = child.read_line(30000) {
+    while let line = child.read_line(SERVER_MS) {
         logs.push(line.copy())
         if line.contains(marker) {
             reopened = true
@@ -1777,13 +2045,13 @@ fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: St
     if reopened {
         if let err(_) = child.write_text("stop\n") { child.kill() }
     }
-    if child.wait_timeout(30000) == none { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
     let result = child.wait()
     check(reopened and result.status.success(), "dynamic provider lifecycle:\n{logs.join(String("\n"))}\n{result.text()}")
     return "{logs.join(String("\n"))}\n{result.text()}"
 }
 
-fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bool, mixed: bool, identity: String) {
+fn shared_startup_policy(source: String, wasm: bool, missing: bool, mixed: bool, identity: String) {
     let startup = "{source}-policy-{missing}-{mixed}"
     copy_dir_all(source, startup.copy())!
     let world = "{startup}/world"
@@ -1818,11 +2086,11 @@ fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bo
     if missing { rename(plugin.copy(), disabled.copy())! }
     dynamic_mode(startup, "DynamicRefused", mismatch: not missing)
     let marker = if missing { "Done (" } else { "provider world refused" }
-    var child = Command.new(server.copy()).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var child = real_server(startup).spawn()!
     var logs = List<String>()
     var ready = false
     var refused = false
-    while let line = child.read_line(30000) {
+    while let line = child.read_line(SERVER_MS) {
         ready = ready or line.contains("Done (")
         refused = refused or line.contains(marker)
         logs.push(line.copy())
@@ -1831,7 +2099,7 @@ fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bo
     if ready {
         if let err(_) = child.write_text("stop\n") { child.kill() }
     }
-    if child.wait_timeout(30000) == none { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
     let result = child.wait()
     let output = "{logs.join(String("\n"))}\n{result.text()}"
     let reason = if missing { "the pinned storage plugin testmod is not enabled" } else { "testmod does not offer pinned format 7" }
@@ -1843,7 +2111,7 @@ fn shared_startup_policy(server: String, source: String, wasm: bool, missing: bo
         check(ready and refused and result.status.success() and read("{world}/{player_key}")! == player_bytes, "unrelated player recovery or world refusal failed:\n{output}")
     }
     if missing { rename(disabled, plugin)! }
-    _ = run_dynamic_startup(server, startup, "DynamicReopen", "provider world reopened")
+    _ = run_dynamic_startup(startup, "DynamicReopen", "provider world reopened")
     var expected = List<u8>()
     expected.extend(next)
     expected.extend([0u8; 4])
@@ -1856,6 +2124,199 @@ fn await_saver_exit(saving: own Saving, exited: mut Receiver<bool>) {
         finishing.wait()
     }
     check(unsafe { exited.wait_for(5000000000) } == some(true), "wire section saver did not exit")
+}
+
+// A world whose records `testmod` keeps in the folder `store` of `case`, on a disk that fails or waits as
+// the files in its folder `faults` say.
+fn disk_world(case: String, host: mut PluginHost) -> (WorldId, StorageFactory) {
+    let folder = "{case}/world"
+    let faults = "{case}/faults"
+    for made in [folder.copy(), faults.copy()] { make_dir_all(made.copy())! }
+    write_bytes("{folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:1L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
+    let pin = pin_first(folder, "testmod", 7)!
+    var factory = host.storage_factory("testmod:store", 7, "{case}/store")!
+    factory.faults = some(faults)
+    return (pin.world.copy(), factory)
+}
+
+// The stores of the world in `case`, with what gives its journal's records. Where it's `journaled`, it
+// has a journal of its own.
+fn disk_stores(case: String, id: StoreId, world: WorldId, factory: own StorageFactory, owners: mut StoreOwners, journaled: bool) -> (DimensionStores, LiveJournal) {
+    let folder = "{case}/world"
+    let source = LiveJournal.new("world", id.world.copy())
+    if not journaled { return (owners.open_pinned(folder, world, id.dimension.copy(), factory, source.copy())!, source) }
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-disk") }
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!
+    return (owners.open_pinned(folder, world, id.dimension.copy(), factory, journal)!, source)
+}
+
+// The entity chunk at 9, 0 as a test saves it the `step`th time.
+fn disk_record(step: usize) -> Tag {
+    return parse_compound("\{Position:[I;9,0],DataVersion:{DATA_VERSION},Entities:[],step:{step}\}")!
+}
+
+// A record that `testmod` keeps on a disk that a test has wait.
+struct WaitingDisk {
+    case: String
+    stores: DimensionStores
+    store: RecordStore
+}
+
+impl WaitingDisk {
+    fn open(case: String, world: WorldId, factory: own StorageFactory, owners: mut StoreOwners) -> WaitingDisk {
+        let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+        var (stores, _) = disk_stores(case, id, world, factory, mut owners, true)
+        let store = stores.take(RecordKind.Entities)!
+        var disk = WaitingDisk { case: case.copy(), stores: stores, store: store }
+        disk.save(1)
+        return disk
+    }
+
+    fn save(mut self, step: usize) {
+        var lines = List<Entry>()
+        let saved = self.store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(disk_record(step), Compression.Deflate)))], 1, mut lines)
+        check(saved.all_written(), "save {step} in {self.case}: {saved.failed}")
+    }
+
+    // Whether the instance that had the record is still the one that does after a sync of it that takes
+    // `ms`, with the record on the disk.
+    fn keeps_its_instance(mut self, ms: u32) -> bool {
+        write_text("{self.case}/faults/slow-record", "{ms}")!
+        return self.syncs("slow-record")
+    }
+
+    // Whether the instance is still the same once the record is on the disk, for which the disk or the
+    // plugin finds the file `how`.
+    fn syncs(mut self, how: str) -> bool {
+        let instance = read("{self.case}/store/handle")!
+        let refused = self.store.sync()
+        let again: String? = if refused == none { none } else { self.store.sync() }
+        check(again == none, "{self.case}: the record isn't on the disk after {how}: {refused}, {again}")
+        for at in ["faults", "store"] { check(not is_file("{self.case}/{at}/{how}"), "{self.case}: nothing found {how}") }
+        return read("{self.case}/store/handle")! == instance
+    }
+
+    fn close(own self) {
+        var disk = self
+        check(disk.store.close() == none and disk.stores.drain_rest().is_empty(), "{disk.case}: close")
+    }
+}
+
+// A folder of its own in memory on Linux, elsewhere in `dir`. A busy disk can hold a sync up for seconds,
+// longer than a call has soon after a fault (CAL-3812).
+fn memory_folder(dir: String) -> String {
+    let folder = if os() == "linux" and is_dir("/dev/shm") { "/dev/shm/calx-boot-{WorldId.mint()}" } else { "{dir}/waiting" }
+    make_dir_all(folder.copy())!
+    return folder
+}
+
+// A disk that takes its time is no fault of the plugin, whose storage calls have longer on the clock than
+// four times their budget. One that hangs is stopped all the same, and its instance replaced. For a while
+// after that fault, a call has no longer than others (CAL-3188).
+fn waiting_disk(dir: String, settings: Settings, wasm: bool) {
+    var config = isolated_settings(settings.copy(), "{dir}/waiting-plugins")
+    config.fault_limit = 5
+    var host = PluginHost.before_packs(config)
+    let folder = memory_folder(dir)
+    var owners = StoreOwners.new()
+    let (slow_world, made) = disk_world("{folder}/disk-slow", mut host)
+    var quick = made
+    quick.budgets.worldgen_ms = 100
+    var slow = WaitingDisk.open("{folder}/disk-slow", slow_world, quick, mut owners)
+    check(slow.keeps_its_instance(800), "a slow disk is the plugin's fault")
+    slow.close()
+
+    let case = "{folder}/disk-hangs"
+    let (world, given) = disk_world(case, mut host)
+    var factory = given
+    factory.budgets.worldgen_ms = 500
+    factory.clock_ns = 3000000000
+    let account = factory.account.copy()
+    var hangs = WaitingDisk.open(case, world, factory, mut owners)
+    write_text("{case}/faults/slow-handle", "50")!
+    write_bytes("{case}/faults/stays", [])!
+    write_bytes("{case}/store/hang-once", [])!
+    let began = unsafe { Instant.now() }
+    check(not hangs.syncs("hang-once"), "the instance that hung is still there")
+    let took = unsafe { Instant.now() }.secs_since(began)
+    check(took >= 3.0 and took < 20.0, "a call that hangs was stopped after {took} seconds")
+    for file in ["slow-handle", "stays"] { remove_file("{case}/faults/{file}")! }
+    if not wasm {
+        hangs.save(2)
+        check(not hangs.keeps_its_instance(2100), "a call soon after a fault has as long as one before it")
+        account.set_fault_time_for_test(3600000000000)
+        hangs.save(3)
+        check(hangs.keeps_its_instance(2100), "a call an hour after a fault has no longer than one right after it")
+    }
+    hangs.close()
+    host.shutdown()
+    remove_dir_all(folder)!
+}
+
+// A disk that fails as a record is synced, whose file it leaves as it was: the store isn't flushed till
+// the record is on the disk, whether its plugin faults, says so, or takes no notice (CAL-2951). Where
+// it's `journaled`, an instance that faulted is replaced at once, by one that looks for the journal's
+// records in the file.
+fn failing_disk(dir: String, host: mut PluginHost, owners: mut StoreOwners, journaled: bool) {
+    let case = "{dir}/disk-{if journaled { "journaled" } else { "alone" }}"
+    let faults = "{case}/faults"
+    let root = "{case}/store"
+    let (world, factory) = disk_world(case, mut host)
+    let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+    let (opened_stores, source) = disk_stores(case, id, world, factory, mut owners, journaled)
+    var stores = opened_stores
+    var lines = List<Entry>()
+    var store = stores.take(RecordKind.Entities)!
+    let opened = store.open_provider(mut lines)
+    check(opened == none, "open on a failing disk: {opened}")
+    var base: [u8; 16]? = none
+    var on_disk = List<u8>()
+    for (i, how) in ["fault", "refuse", "careless"].enumerate() {
+        write_bytes("{root}/{how}", [])!
+        let next: [u8; 16] = [u8.wrap(i + 1); 16]
+        let pos = ChunkPos { x: 9, z: 0 }
+        let tag = disk_record(i)
+        var nbt = List<u8>()
+        tag.write_unnamed(mut nbt)
+        if journaled {
+            let saved = store.write([(pos, some(encode_tag(tag, Compression.Deflate)))], 1, mut lines)
+            check(saved.all_written(), "{how}: save: {saved.failed}")
+        } else {
+            let revision = JournalRevision { tick: u64(i + 1), saver: false, prefix: String("disk"), file: 1, batch: u64(i + 1), index: 0 }
+            let write = JournalWrite { id: id.copy(), kind: RecordKind.Entities, pos: pos, nbt: some(nbt.copy()), revision: revision, provider: some(ProviderRevision { base: base, next: next }) }
+            let saved = store.write_journaled(write, mut lines)
+            check(saved == none, "{how}: save: {saved}")
+        }
+        write_bytes("{faults}/sync-record", on_disk.copy())!
+        let refused = store.sync()
+        check(refused != none or (journaled and how == "fault"), "{how}: a flush the disk failed counts")
+        check(how != "refuse" or refused == some(String("disk")), "{how}: {refused}")
+        let again: String? = if refused == none { none } else { store.sync() }
+        check(again == none and not is_file("{faults}/sync-record"), "{how}: the flush after: {again}")
+        on_disk = read("{root}/record")!
+        check(on_disk.len() > 20 and on_disk[20..] == nbt and (journaled or on_disk[..16] == next.to_list()), "{how}: the record the disk failed to take isn't there: {on_disk}")
+        base = some(next)
+        remove_file("{root}/{how}")!
+    }
+    if not journaled {
+        check(store.close() == none and stores.drain_rest().is_empty(), "close on a disk that works again")
+        return
+    }
+    // A call that ends halfway through one of the server's own file operations takes the files with it.
+    // Nobody knows then what they lack, so no other instance goes on from there and no flush counts.
+    write_bytes("{faults}/sync-record", on_disk)!
+    set_mode(faults, 0o500)!
+    // Windows and an administrator still write there.
+    if let err(_) = write_bytes("{faults}/probe", []) {
+        let saved = store.write([(ChunkPos { x: 9, z: 0 }, some(encode_tag(disk_record(9), Compression.Deflate)))], 1, mut lines)
+        check(saved.all_written(), "save before the files are lost: {saved.failed}")
+        for i in 0..2usize { check(store.sync() != none, "time {i}: a flush counts though nobody knows what the disk has") }
+        check(not source.snapshot(id)!.is_empty(), "the journal let go of a save nobody knows the disk has")
+    }
+    set_mode(faults, 0o700)!
+    _ = store.close()
+    _ = stores.drain_rest()
 }
 
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity: String, wasm: bool) {
@@ -1919,6 +2380,8 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     check(store.open_provider(mut lines) == none, "wire replacement must reject the faulted handle")
     check(u64_le(read(handle_file)!, 0) != reopened, "wire replacement reused the faulted handle")
     check(store.close() == none and stores.drain_rest().is_empty(), "wire close")
+    for journaled in [false, true] { failing_disk(dir, mut host, mut owners, journaled) }
+    waiting_disk(dir, settings, wasm)
     let refused = host.storage_factory("testmod:close-fails", 8, "{dir}/wire-close-fails")!
     let other = WorldId.mint()
     var bad = owners.open_pinned("{dir}/wire-close-case", other, id.dimension.copy(), refused, LiveJournal.new("world", other.to_string()))!
@@ -1942,7 +2405,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     let section_journal = LiveProviderJournal.open(section_setup, section_folder, id.dimension, source.copy(), mut lines)!
     let section_dimension_factory = section_factory.in_dimension(section_folder, id.dimension)!
     let root = section_dimension_factory.root.copy()
-    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, section_journal)!
+    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, WholeJournal { of: section_journal })!
     check(section_stores.open_provider(mut lines) == none, "wire section open")
     var section_checkpoint = section_stores.checkpoint()!
     let saver_checkpoint = section_stores.checkpoint()!
@@ -2007,7 +2470,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     let frame_size = u64(journal_bytes.len() - before_journal)
     let journal_io = source.section_io(id.dimension)
     check(entry.payload == delta.encode()! and frame_size == 43 + u64(entry.key.len()) + encoded, "wire gate format-3 byte count")
-    check(journal_io.encoded - before_io.encoded == encoded and journal_io.copied - before_io.copied == 2 * encoded + 2 * frame_size - 8 and journal_io.written - before_io.written == frame_size, "wire gate journal encoded/copied/written byte counts")
+    check(journal_io.encoded - before_io.encoded == encoded and journal_io.copied - before_io.copied == frame_size - 8 and journal_io.written - before_io.written == frame_size, "wire gate journal encoded/copied/written byte counts")
     let sent = read("{root}/section-delta")!
     check(sent.len() == 63 + delta.encoded_size() and sent[63..] == delta.encode()!, "wire delta byte count")
     let saved = read("{root}/section")!
@@ -2016,10 +2479,10 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     var changed = read_section_state(saved[20..].copy())!
     check(changed.revision == 2 and delta.matches(changed), "wire delta readback")
     changed.metadata.insert("clock", [1u8])
-    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire metadata-only write")
+    check(section_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(changed.copy()), mut lines) == Checkpointed.Saved, "wire metadata-only write")
     write_bytes("{root}/conflict-once", [])!
     _ = changed.metadata.remove("clock")
-    check(section_checkpoint.write_sections(section_pos, changed.copy(), mut lines) == none, "wire conflict snapshot retry")
+    check(section_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(changed.copy()), mut lines) == Checkpointed.Saved, "wire conflict snapshot retry")
     let section_chain = source.snapshot(section_id)!
     check(section_chain.len() == 4 and section_chain[2].sections!.sections.is_empty() and section_chain[3].sections!.snapshot, "wire journal did not keep metadata-only edit and fenced snapshot retry")
     let final_sections = read("{root}/section")!
@@ -2048,6 +2511,62 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
         result => panic("wire section journal did not replay: {result}, {lines}"),
     }
     check(read("{root}/section")! == final_sections, "wire restart lost an unapplied section revision")
+    // A plugin that takes patches: a small change of a big section is sent and journaled as one, and a start gives
+    // it again, but not to a store that has something else.
+    let patch_folder = "{dir}/wire-patches"
+    make_dir_all(patch_folder.copy())!
+    write_bytes("{patch_folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
+    let patch_pin = pin_first(patch_folder.copy(), "testmod", 11)!
+    let patch_factory = host.pinned_storage_factory(patch_pin.provider, patch_pin.format)!
+    let patch_id = StoreId { world: patch_pin.world.to_string(), dimension: id.dimension.copy() }
+    let patch_rescue = "{dir}/wire-patch-rescue"
+    let patch_setup = JournalSetup { folder: patch_rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-patches") }
+    let patch_source = LiveJournal.new("world", patch_id.world)
+    let patch_journal = LiveProviderJournal.open(patch_setup, patch_folder, id.dimension, patch_source.copy(), mut lines)!
+    let patch_dimension = patch_factory.in_dimension(patch_folder, id.dimension)!
+    let patch_root = patch_dimension.root.copy()
+    var patch_stores = owners.open_pinned(patch_folder, patch_pin.world.copy(), id.dimension.copy(), patch_dimension, patch_journal)!
+    check(patch_stores.open_provider(mut lines) == none, "wire patch open")
+    var patch_checkpoint = patch_stores.checkpoint()!
+    var patch_state = SectionState()
+    var big = List<u8>()
+    for i in 0..4000usize { big.push(u8.wrap((i * i / 7) ^ (i >> 3))) }
+    patch_state.sections.insert(0, [1u8, 2, 3])
+    patch_state.sections.insert(1, big)
+    check(patch_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(patch_state.copy()), mut lines) == Checkpointed.Saved, "wire save before a patch: {lines}")
+    // The journal lets go of that one, so it has the patch alone.
+    check(patch_checkpoint.sync(mut lines) == none, "wire flush before a patch: {lines}")
+    let before_patch = read("{patch_root}/section")!
+    patch_state.sections[1][2000] = patch_state.sections[1][2000] ^ 5
+    check(patch_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(patch_state.copy()), mut lines) == Checkpointed.Saved, "wire patched save: {lines}")
+    let patch_sent = read("{patch_root}/section-delta")!
+    check(patch_sent.len() < 200 and decode_section_entry(patch_sent[63..].copy(), false)!.has_patches(), "a changed byte took {patch_sent.len()} on the wire")
+    let after_patch = read("{patch_root}/section")!
+    let patch_made = read_section_state(after_patch[20..].copy())!
+    check(patch_made.revision == 2 and patch_made.sections == patch_state.sections, "the plugin made something else of a patch")
+    // What a crash here leaves, as closing flushes the store and the journal lets go of it.
+    let crashed = "{dir}/wire-patch-crashed"
+    copy_dir_all(patch_rescue, crashed.copy())!
+    check(patch_stores.drain_rest().is_empty(), "wire patch provider close")
+    for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+        var remaining = patch_stores.take(kind)!
+        check(remaining.close() == none, "wire patch provider didn't release {kind}")
+    }
+    for misfit in [false, true] {
+        var had = before_patch.copy()
+        // In the big section's bytes, which end four before the record does.
+        if misfit { had[before_patch.len() - 100] = had[before_patch.len() - 100] ^ 1 }
+        write_bytes("{patch_root}/section", had.copy())!
+        let left = "{dir}/wire-patch-rescue-{misfit}"
+        copy_dir_all(crashed.copy(), left.copy())!
+        var patch_recovery = PinnedRecovery.new(patch_factory.copy(), patch_folder, patch_pin.world.copy())
+        match recover_through(left, patch_folder, "world", patch_pin.world.to_string(), "2026-12-30_05-00-01", none, Locale.En, mut patch_recovery, mut lines) {
+            Recovery.Done(_) => check(not misfit, "a start gave a patch to a store with something else"),
+            Recovery.Retry(reason) => check(misfit, "a patch in the journal did not replay: {reason}, {lines}"),
+            result => panic("wire patch journal: {result}, {lines}"),
+        }
+        check(read("{patch_root}/section")! == (if misfit { had.copy() } else { after_patch.copy() }), "a start with a patch left another section (misfit: {misfit})")
+    }
     let folder = "{dir}/startup-world"
     make_dir_all(folder.copy())!
     let pin = pin_first(folder.copy(), "testmod", 7)!
@@ -2099,7 +2618,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     var stale: List<u8> = [40u8; 16]
     stale.push(255)
     pinned_startup(dir, key, stale, expected, false)
-    let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines)!
+    let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines, none)!
     check(preview.level == some(recovered.copy()) and read("{folder}/level.dat")! == initial, "preview did not expose the recovered level without applying it")
     let view = DiskFiles { root: dir.copy(), recovered: some(Shared(preview.plugin_data.copy())) }
     check(view.read_file(put.copy())! == some(plugin_bytes) and view.read_file(gone.copy())! == none and view.read_file(kept.copy())! == some([1u8]), "preview plugin data view")
@@ -2115,7 +2634,25 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     if let err(e) = recovering_host.pinned_storage_factory("testmod", 9) {
         panic("recovered plugin data was not visible on load: {e}, {recovering_host.take_notices()}")
     }
-    let pinned = recovering_host.pinned_storage_factory(pin.provider.copy(), pin.format)!
+    var pinned = recovering_host.pinned_storage_factory(pin.provider.copy(), pin.format)!
+    // The plugin says all is on the disk with no sync of the record, which the disk then fails. The
+    // journal stays, for the next start.
+    let disk = "{dir}/recovery-faults"
+    make_dir_all(disk.copy())!
+    write_bytes("{disk}/sync-record", prior.copy())!
+    pinned.faults = some(disk)
+    write_bytes("{provider_dir}/never-sync", [])!
+    let opens = if let ok(bytes) = read("{provider_dir}/opens") { bytes.len() } else { 0usize }
+    var unsure = PinnedRecovery.new(pinned.copy(), folder.copy(), pin.world.copy())
+    match recover_through(rescue, folder.copy(), "world", pin.world.to_string(), "2026-12-16_04-59-59", none, Locale.En, mut unsure, mut lines) {
+        Recovery.Retry(reason) => check(reason.contains("the disk failed"), "a recovery on a failing disk: {reason}"),
+        result => panic("a recovery on a failing disk counts: {result}"),
+    }
+    check(read("{provider_dir}/record")! == prior, "the disk took what it failed to")
+    // A second instance would be at the files the next recovery's opens.
+    unsafe { sleep(300000000) }
+    check(read("{provider_dir}/opens")!.len() == opens + 1, "a recovery that failed opened its store again")
+    remove_file("{provider_dir}/never-sync")!
     var recovery = PinnedRecovery.new(pinned, folder.copy(), pin.world.copy())
     match recover_through(rescue, folder.copy(), "world", pin.world.to_string(), "2026-12-16_05-00-00", none, Locale.En, mut recovery, mut lines) {
         Recovery.Done(_) => {},
@@ -2196,6 +2733,7 @@ fn check_port_events(server: mut Network, label: String, port: u16, expose: bool
 fn boot_settings(dir: String) -> Settings {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
+    settings.budgets.worldgen_ms = PROVIDER_MS
     settings.universe = dir.copy()
     settings.fault_limit = 2
     return settings
@@ -2254,6 +2792,7 @@ fn exercise(dir: String, wasm: bool, parity: String) {
     var settings = boot_settings(dir.copy())
     settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
     pinned_wire(dir.copy(), settings, regs, parity, wasm)
+    if not wasm { flushed_through_a_hang(join(dir.copy(), "flush-hangs"), join(dir.copy(), "keeper/plugins")) }
     if variable("CALCITE_BOOT_STORAGE_ONLY") == some(String("1")) { return }
     pinned_world_replay(dir.copy(), settings, regs)
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
@@ -2338,6 +2877,13 @@ fn exercise(dir: String, wasm: bool, parity: String) {
     var con = ConnHooks { handle: connection_handle(5, 6).raw }
     let client = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     check(hooks.handshake_with(mut driver, mut con, client).host_name == "x", "handshake replaced")
+    for intent in [ClientIntent.Status, ClientIntent.Login, ClientIntent.Transfer] {
+        var route = ConnHooks { handle: connection_handle(6, 7).raw }
+        let suffix = "?group=blue\u{0}m\u{0}\u{0}"
+        let request = ClientIntention { protocol_version: 778, host_name: "lobby.example{suffix}", port: 24512, intention: intent }
+        let after = hooks.handshake_with(mut driver, mut route, request)
+        check(after.host_name == "events.example{suffix}" and after.protocol_version == 778 and after.port == 24512 and after.intention == intent, "only the virtual host changes")
+    }
     hooks.begin_configuration(mut con)
     _ = hooks.next_task_with(mut driver, mut con, 0)
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
@@ -2434,6 +2980,14 @@ fn payload_channels(dir: String, backend: String) {
 }
 
 pub fn main() {
+    // As in the suite, for a run of this file alone.
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
     if let dir = variable("CALCITE_BOOT_PAYLOAD_DIR") {
         let backend = variable("CALCITE_BOOT_BACKEND")!
         check(backend == "native" or backend == "wasm", "unknown payload backend")
@@ -2461,32 +3015,42 @@ pub fn main() {
         let kind = if wasm { String("wasm") } else { String("native") }
         if let root = prebuilt {
             if wasm and not is_dir(join(root.copy(), kind.copy())) { continue }
-        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+        } else if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or not has_wasm_ld()) {
             continue
         }
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
             copy_dir_all(join(root.copy(), kind.copy()), plugins.copy())!
+            let other = join(root, "{kind}-format-mismatch")
+            check(is_dir(other.copy()), "the prebuilt plugins have no {other}")
+            copy_dir_all(other, join(dir.copy(), "format-mismatch/plugins"))!
+            if not wasm { copy_dir_all(join(root.copy(), "keeper"), join(dir.copy(), "keeper/plugins"))! }
         } else {
-            let calx = variable("CALX") ?? which("calx")!
+            let calx = variable("CALX") ?? which("calx") else panic("the boot fixtures need calx")
             make_dir_all(plugins.copy())!
             write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.testmod]\ngrant = [\"session_op\", \"providers\", \"dynamic_worlds\"]\n")!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
             build(dir, calx, "broken", wasm)
             build(dir, calx, "testmod", wasm)
-            if publish != none or variable("CALCITE_BOOT_SERVER") != none {
-                let other = join(dir, "format-mismatch")
-                make_dir_all(join(other, "plugins"))!
-                copy_dir_all(join(dir, "sdk"), join(other, "sdk"))!
-                build(other, calx, "testmod", wasm, 11)
-                copy_dir_all(join(other, "plugins"), join(plugins, ".format-mismatch"))!
-            }
+            let other = join(dir, "format-mismatch")
+            make_dir_all(join(other, "plugins"))!
+            copy_dir_all(join(dir, "sdk"), join(other, "sdk"))!
+            build(other, calx, "testmod", wasm, 11)
+            if not wasm { build_keeper(join(dir.copy(), "keeper")) }
         }
         if let root = publish {
+            // Beside the plugins folder, as a server would load it from there. Not hidden, as an
+            // uploaded artifact leaves hidden files out.
+            copy_dir_all(join(dir.copy(), "format-mismatch/plugins"), join(root.copy(), "{kind}-format-mismatch"))!
+            if not wasm { copy_dir_all(join(dir.copy(), "keeper/plugins"), join(root.copy(), "keeper"))! }
             copy_dir_all(plugins, join(root.copy(), kind))!
             remove_dir_all(dir)!
             continue
+        }
+        if not wasm {
+            backed_up_while_running(dir, false)
+            backed_up_while_running(dir, true)
         }
         let channels = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_PAYLOAD_DIR", dir.copy()).env("CALCITE_BOOT_BACKEND", kind.copy()).output()!
         check(channels.status.success() and channels.text().contains("passed {kind} payload channels"), "{kind} payloads:\n{channels.text()}{channels.error_text()}")
@@ -2505,7 +3069,13 @@ pub fn main() {
             let child = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_NATIVE_DIR", dir.copy()).env("CALCITE_BOOT_PARITY", parity.copy()).output()!
             check(child.status.success(), "native boot:\n{child.text()}{child.error_text()}")
         }
-        remove_dir_all(dir)!
+        for guarded in [true, false] {
+            if wasm { break }
+            // One process on Windows, which `restart` only stops: `cal_3089` has it.
+            if os() == "windows" and not guarded { continue }
+            kept_world_restarts(join(dir.copy(), "kept-{guarded}"), join(dir.copy(), "keeper/plugins"), guarded, variable("CALCITE_TEST_SERVER") ?? current_exe())
+        }
+        clear_folder(dir)
     }
     remove_dir_all(parity)!
     println("ok")

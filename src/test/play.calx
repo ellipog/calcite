@@ -49,6 +49,7 @@ import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
+import server.card.{ChatCard, Tone}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
@@ -86,6 +87,7 @@ import storage.saved.{SavedFiles}
 import storage.world.{read_compressed, write_compressed}
 import test.support.loopback
 import test.support.loopback.{Peer}
+import test.support.server_console.{free_port}
 import world.border.{BorderSettings, saved_id as border_id}
 import world.pos.{BlockPos, ChunkPos}
 
@@ -1162,6 +1164,11 @@ fn system(content: own Component) -> List<u8> {
     return fields(ClientboundSystemChat { content: content, overlay: false })
 }
 
+// `system`, as one of Calcite's own commands says it.
+fn carded(said: own Component) -> List<u8> {
+    return system(ChatCard.saying(Tone.Info, said).shown(Language.empty()))
+}
+
 fn expect_bytes(rig: mut Rig, client: usize, name: String, want: List<u8>) {
     let got = rig.next(client)
     check(got.name, name)
@@ -1408,9 +1415,9 @@ fn game_modes(ctx: PlayCtx) {
     fast.flying = true
     fast.flying_speed = 0.5f32
     expect_bytes(mut rig, steve, "player_abilities", fields(ClientboundPlayerAbilities { abilities: fast }))
-    expect_bytes(mut rig, steve, "system_chat", system(Component.literal("Set own flying speed to 10.0 times vanilla's")))
+    expect_bytes(mut rig, steve, "system_chat", carded(Component.literal("Set own flying speed to 10.0 times vanilla's")))
     rig.send(steve, command("flyspeed"))
-    expect_bytes(mut rig, steve, "system_chat", system(Component.literal("Your flying speed is 10.0 times vanilla's")))
+    expect_bytes(mut rig, steve, "system_chat", carded(Component.literal("Your flying speed is 10.0 times vanilla's")))
     rig.send(steve, command("flyspeed 1001"))
     check(rig.next(steve).name, "system_chat")
     check(rig.next(steve).name, "system_chat")
@@ -2168,6 +2175,9 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     var old = new_rig(ctx)
     let steve = old.join("Steve")
     let alex = old.join("Alex")
+    // A player who has joined, here or before a restart, no longer counts against
+    // `pending-connections-per-address` (D2546).
+    assert(old.server.unjoined_for_test() == 0, "a player who joined still counts")
     var handed = old.server.handed(old.net, -1, old.port, none, CLOCK_MS, old.now)
     var rig = new_rig(ctx)
     for p in mut handed.players { p.locale_override = "es" }
@@ -2179,8 +2189,9 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     // The new process's clock is an hour past the old one's.
     rig.now = old.now + u64.wrap(HOUR_MS) * 1000000
     adopt_players(mut rig, handed)
+    assert(rig.server.unjoined_for_test() == 0, "a player a restart carried over counts again")
     let adopted = rig.now
-    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
+    check(chat_sent(mut rig, steve), ChatCard.saying(Tone.Warn, Component.literal(warning.copy())).shown(Language.empty()).to_json())
     check(chat_sent(mut rig, alex), "")
     // Their 30 seconds of silence start as they're adopted (CAL-2741), not as they're read again,
     // which is after 100 ticks at most.
@@ -2303,8 +2314,12 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
     rig.server.install_plugins(host)
+    // Changed to `//edit undo` before any tick has read which commands the plugins have.
+    rig.server.rcon("//edit set original")
     rig.server.command("policy:console")
     rig.tick(50)
+    let at_once = rig.server.rcon_reply()
+    assert(at_once.contains("/edit undo ran with rewritten"), "RCON's first command: {at_once}")
     let before_console = rig.logs()
     assert(not before_console.contains("plugin-console-first"), "plugin command ran recursively")
     rig.tick(50)
@@ -2353,15 +2368,53 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     rig.tick(50)
     for client in [steve, alex] {
         let delivered = chat_sent(mut rig, client)
+        assert(delivered.contains("plugin-broadcast-rewritten") == (client == steve), "wrong audience after rewrite: {delivered}")
+        assert(delivered.contains("plugin-broadcast-quiet") == (client == alex), "wrong exclusions: {delivered}")
+        assert(delivered.contains("plugin-broadcast-after"), "cancellation changed the next message: {delivered}")
+        assert(delivered.contains("plugin-broadcast-restored"), "a later filter could not undo a cancellation")
+        assert(delivered.contains("plugin-broadcast-kept"), "a failed filter lost the earlier rewrite")
+        assert(delivered.contains("plugin-broadcast-large") == (client == steve), "large message missed its permission check or its audience")
+        for word in ["plugin-broadcast-original", "plugin-broadcast-stopped", "plugin-broadcast-both", "plugin-broadcast-failed", "discarded-rewrite", "recursive-announce", "recursive-service"] {
+            assert(not delivered.contains(word), "unexpected broadcast {word}")
+        }
         assert(delivered.contains("plugin-broadcast-all"), "broadcast missing for client {client}: {delivered}")
         assert(delivered.contains("plugin-broadcast-filtered") == (client == steve), "wrong recipients for filtered broadcast: {delivered}")
     }
     let broadcast_log = rig.logs()
+    assert(broadcast_log.contains("System chat: plugin-broadcast-rewritten"), broadcast_log)
+    assert(broadcast_log.contains("System chat: plugin-broadcast-large") and broadcast_log.contains("The announcement from policy does not fit in plugin_broadcast"), broadcast_log)
+    assert(broadcast_log.contains("System chat: plugin-broadcast-kept") and broadcast_log.contains("System chat: plugin-broadcast-restored"), broadcast_log)
+    var observed = List<String>()
+    var changes = List<String>()
+    var failed = 0
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n {
+                if id == "policy" and text.starts_with("observed-") { observed.push(text.copy()) }
+            }
+            if let PluginNotice.BroadcastFiltered(id, keys) = n { changes.push("{id} {keys}") }
+            if let PluginNotice.Faulted(f) = n {
+                assert(f.plugin == "events_only" and f.message == "returned -1 (bad_argument)", "{f.plugin} faulted: {f.message}")
+                failed += 1
+            }
+        }
+    }
+    assert(failed == 1, "the filter must fail after editing the announcement")
+    assert(observed == ["observed-rewrite", "observed-quiet", "observed-both", "observed-kept"], "broadcast observations: {observed}")
+    assert(changes == [
+        "policy message", "policy excluded_recipients, console", "policy cancelled=true",
+        "policy excluded_recipients", "events_only excluded_recipients", "policy cancelled=true",
+        "events_only cancelled=false", "policy message",
+    ], "only committed changes and no message text: {changes}")
+    for word in ["plugin-broadcast-original", "plugin-broadcast-stopped", "plugin-broadcast-quiet", "plugin-broadcast-failed", "discarded-rewrite", "recursive-announce", "recursive-service"] {
+        assert(not broadcast_log.contains(word), broadcast_log)
+    }
     assert(broadcast_log.contains("System chat: plugin-broadcast-all") and broadcast_log.contains("System chat: plugin-broadcast-filtered"), "broadcast missing from console: {broadcast_log}")
     rig.send(steve, command("say hook-player-original"))
     rig.send(steve, command("say hook-player-cancel"))
     let filtered_player = rig.logs()
     assert(filtered_player.contains("hook-player-rewritten") and not filtered_player.contains("hook-player-original") and not filtered_player.contains("hook-player-cancel"), "player preprocess: {filtered_player}")
+    slashed(mut rig, steve)
     rig.clients[alex].drain()
     rig.clients[steve].drain()
     rig.send(steve, command("help"))
@@ -2457,6 +2510,35 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     }
 }
 
+// `//edit set` and `//edit undo`, whose name has a slash of its own, from a player, the console and
+// RCON. A handler may change a command to one of them, but not to another written with a slash.
+fn slashed(rig: mut Rig, steve: usize) {
+    rig.clients[steve].drain()
+    for line in ["/edit set plain", "policy:/edit undo named", "/edit set original", "/edit set foreign", "/wand"] { rig.send(steve, command(String(line))) }
+    rig.tick(50)
+    rig.tick(50)
+    let told = chat_sent(mut rig, steve)
+    let want = ["/edit set ran with plain", "/edit undo ran with named", "/edit undo ran with rewritten", "the wand is yours"]
+    for line in want { assert(told.contains(line), "a player's `{line}`: {told}") }
+    assert(not told.contains("original") and not told.contains("foreign") and not told.contains("command.unknown"), "a player's rewritten commands: {told}")
+    rig.send(steve, play(ServerboundCommandSuggestion { request: 9, command: "//edit undo un" }))
+    let got = rig.next(steve)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let options = ClientboundCommandSuggestions.read(mut reader)!
+    assert(options.suggestions.len() == 1 and options.suggestions[0].text == "undo-more" and options.start == 12, "suggestions for `//edit undo un`")
+    _ = rig.logs()
+    for line in ["//edit set console", "//edit set original", "//edit set foreign", "/edit set bare"] { rig.server.command(String(line)) }
+    rig.tick(50)
+    rig.tick(50)
+    let logged = rig.logs()
+    assert(logged.contains("/edit set ran with console") and logged.contains("/edit undo ran with rewritten") and not logged.contains("foreign") and not logged.contains("ran with bare"), "the console's: {logged}")
+    rig.server.rcon("//edit undo remote")
+    rig.tick(50)
+    let remote = rig.server.rcon_reply()
+    assert("{remote}".contains("/edit undo ran with remote"), "RCON's: {remote}")
+}
+
 fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     // Creative is granted only from survival in the overworld. The packet
     // must use the same vote as the command, not the player's operator level.
@@ -2519,6 +2601,37 @@ pub fn plugin_inventory(host: own PluginHost) -> PluginHost {
     return rig.server.driver.value.take()!.host
 }
 
+// `player_move_by` sends the distance with every bit of `Relative`, so a client keeps its own
+// place, turn and motion, however far it is.
+fn move_by_session(host: own PluginHost) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    let client = rig.join("Walker")
+    rig.clients[client].drain()
+    rig.server.install_plugins(host)
+    rig.tick(50)
+    assert(relative_moves(mut rig, client) == [(3.0, 150.0, -5.0, 511), (1600.0, 0.0, 0.0, 511)], "moves by a distance")
+    let driver = rig.server.driver.value.take()!
+    return driver.host
+}
+
+// The moves a client was sent, each with its `relatives`, and that none changed its world or turn.
+fn relative_moves(rig: mut Rig, client: usize) -> List<(f64, f64, f64, i32)> {
+    var moves = List<(f64, f64, f64, i32)>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { return moves }
+        assert(got.name != "closed" and got.name != "respawn", "a move by a distance stays in its world: {got.name}")
+        if got.name == "player_position" {
+            var r = Reader.new(got.body.copy())
+            let p = ClientboundPlayerPosition.read(mut r)!
+            assert(p.y_rot == 0.0f32 and p.x_rot == 0.0f32, "no turn")
+            moves.push((p.x, p.y, p.z, p.relatives))
+        }
+    }
+}
+
 pub fn plugin_teleports(host: own PluginHost, priorities: own PluginHost) {
     let moved = teleport_session(host, "Traveler")
     let without_hooks = teleport_session(moved, "Traveler", false)
@@ -2526,6 +2639,7 @@ pub fn plugin_teleports(host: own PluginHost, priorities: own PluginHost) {
     assert(failed.plugins[failed.find("testmod")!].guard.faults == 1)
     let kept = teleport_session(priorities, "KeptMove")
     assert(not kept.plugins[kept.find("mover")!].enabled, "late fault did not disable the mover")
+    _ = move_by_session(failed)
 }
 
 fn teleport_session(host: own PluginHost, name: String, hooks: bool = true) -> PluginHost {
@@ -2834,6 +2948,7 @@ pub fn plugin_io_lockstep(settings: own PluginSettings, replay: own Command?) {
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
     let saved_db = read(database.copy())!
+    assert(saved_db[18] == 2, "the recorded database has no write-ahead log")
     write(file.copy(), "changed since recording".to_bytes())!
 
     let run = child.output()!
@@ -2949,12 +3064,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     } else {
         none
     }
-    let probe = Net.new()!
-    let port = match probe.listen("127.0.0.1", 0) {
-        ok(p) => p,
-        err(e) => panic("could not reserve a loopback port for CLI replay: {e}"),
-    }
-    probe.free()
+    let port = free_port()
     let net = Net.new()!
     let wasm_only = if wasm { "wasm-plugins=io_lockstep\n" } else { "" }
     write_text("{dir}/eula.txt", "eula=true\n")!
@@ -3017,6 +3127,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
     let saved_db = read(database.copy())!
     assert(not saved_db.is_empty(), "recording produced no SQLite database")
+    assert(saved_db[18] == 2, "the recorded database has no write-ahead log")
     let changed = "{http.url()}changed"
     write_text(file.copy(), changed.copy())!
 
@@ -4183,13 +4294,21 @@ fn stopping(ctx: PlayCtx) {
     rig.settle()
     for client in [steve, alex] {
         // What the tick the stop ran in sent comes first, then the disconnect, as it's done.
+        // Between them who joined before them and so was taken out first, as
+        // `ServerCommonPacketListenerImpl.disconnectForShutdown` does all of one player before the
+        // next: Alex hears of Steve, and Steve, the first, of nobody (CAL-3107).
         var got = rig.next(client)
         var before = 0
+        var left = 0i64
         while got.name != "disconnect" and got.name != "nothing" and before < 16 {
+            if got.name == "system_chat" and got.body == system(Component.translatable("multiplayer.player.left", [display_name(GameProfile.offline("Steve"))]).colored("yellow")) {
+                left += 1
+            }
             got = rig.next(client)
             before += 1
         }
         check(got.name, "disconnect")
+        check_int(left, if client == alex { 1i64 } else { 0i64 })
         if got.body != fields(ClientboundDisconnect { reason: Component.translatable("multiplayer.disconnect.server_shutdown", []) }) {
             panic("the stop's disconnect: got {got.body}")
         }
@@ -4206,6 +4325,18 @@ fn stopping(ctx: PlayCtx) {
     var halted = new_rig(ctx.copy())
     let player = halted.join("Steve")
     halted.clients[player].drain()
+    _ = halted.logs()
+    // A sprint ends before the next tick. Replay must send its final
+    // ticking_state to an actual player before the shutdown disconnect.
+    halted.server.command("tick sprint 1")
+    for running in [false, true, false] {
+        let now = halted.now + 50000000
+        assert(halted.server.sprint_tick(now) == running)
+        halted.tick(50)
+        if running { halted.server.end_tick_work(now + 500000) }
+        let names = halted.clients[player].names()
+        assert(names.contains(" ticking_state") != running, "unexpected sprint packets: {names}")
+    }
     _ = halted.logs()
     halted.server.halt()
     halted.settle()
@@ -4562,7 +4693,11 @@ fn saving(ctx: PlayCtx) {
     broken.settle()
     broken.tick(50)
     broken.saved()
-    check(broken.logs(), "Alex lost connection: multiplayer.disconnect.generic|Alex closed the connection after the server sent it play/minecraft:chunk_batch_finished and it sent configuration/minecraft:finish_configuration|System chat: Alex left the game|Failed to save player data for Alex|")
+    // After the first, a line of Calcite's own says why, in the system's words, and that it's tried again
+    // (CAL-2891).
+    let left = broken.logs()
+    let why = left.find("Couldn't write to the world folder: ") ?? panic("nothing says why a file can't be written: {left}")
+    check(left[..why].copy(), "Alex lost connection: multiplayer.disconnect.generic|Alex closed the connection after the server sent it play/minecraft:chunk_batch_finished and it sent configuration/minecraft:finish_configuration|System chat: Alex left the game|Failed to save player data for Alex|")
     broken.server.halt()
     broken.settle()
     broken.saved()

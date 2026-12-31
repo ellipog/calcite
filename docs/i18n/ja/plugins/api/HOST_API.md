@@ -47,7 +47,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## コンテキストとスコープ {#contexts-and-scopes}
 
-すべての呼び出しは、ホストがその呼び出しのために作成したコンテキストで実行され、すべての関数は最初の引数としてそのコンテキストを受け取ります。SDK はハンドラーにコンテキストを 5 種類の型のいずれかで渡します。各型にはそのスコープで呼び出せるメソッドだけがあるため、誤ったスコープからの呼び出しはコンパイルできません。
+すべての呼び出しは、ホストがその呼び出しのために作成したコンテキストで実行され、すべての関数は最初の引数としてそのコンテキストを受け取ります。SDK はハンドラーにコンテキストを 6 種類の型のいずれかで渡します。各型にはそのスコープで呼び出せるメソッドだけがあるため、誤ったスコープからの呼び出しはコンパイルできません。
 
 | スコープ | コンテキスト | 実行されるもの |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | グローバル | `GlobalCtx` | 読み込みと読み込み解除、`@every` タイマー、グローバルインスタンス宛てのメッセージ、コンソールコマンド。 |
 | ワールド生成 | `WorldgenCtx` | ワールド生成プロバイダーの呼び出し：チャンクワーカースレッドで実行されるチャンクステージ、スポーン位置、構造物の検索。 |
 | ネットワーク | `NetCtx` | 接続のネットワーク処理：ステータス ping、ログイン、コンフィグレーション、生のパケット、カスタムペイロード。 |
+| live | `LiveCtx` | [live インスタンス](../../docs/plugins/live-instance.md)の呼び出し。`live` 権限を持つネイティブプラグイン向けで、サーバースレッドで実行されます。`live_*` 関数による変更は、サーバーのどこでも即座に反映されます。 |
 | ストレージ | `StorageCtx` | ワールドストレージプロバイダーの呼び出し。専用のワーカーで実行されます。[ワールドストレージ](../../../../../docs/plugins/STORAGE.md)（英語）を参照してください。 |
 
 コンテキストはハンドラーが実行されている間だけ有効です。`Player` や `Task` などのハンドルは保存でき、リージョン間で送信できます。プレイヤーが退出した、またはエンティティが消えたハンドルは `stale_handle` を返します。
@@ -84,24 +85,26 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-デフォルトでは、サーバー管理者が `plugins/capabilities.toml` の `deny` に挙げたものを除き、プラグインが要求したすべての権限が付与されます。
+デフォルトでは、`ore_settings` と `plugins/capabilities.toml` の `deny` に指定した権限を除き、プラグインが要求した権限が付与されます。信頼されたプラグインでも `ore_settings` はサーバー所有者が明示的に付与する必要があります。この権限では `grant` より `deny` が優先されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、28 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 19 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、37 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 28 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-このモードでは、`trusted-plugins` にある ID は、常に付与が必要な 6 個を除き、付与なしでそれらを得ます。要求するだけで付与される権限は[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に、規則は[権限と予算](../../docs/plugins/capabilities-and-budgets.md)に載っています。この厳格な設定を使わない場合、サーバーは、17 個のうちプラグインが付与なしで得たものを起動時にログに記録します。
+このモードでは、`trusted-plugins` にある ID は、常に付与が必要なものを除き、付与なしでそれらを得ます。要求するだけで付与される権限は[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に、規則は[権限と予算](../../docs/plugins/capabilities-and-budgets.md)に載っています。この厳格な設定を使わない場合、サーバーは、これらの権限のうちプラグインが付与なしで得たものを起動時にログに記録します。
 
 ## バージョン {#versions}
 
-ABI の現在のバージョンは 1.11 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しないため、どのプラグインでも `"1.0"` で問題ありません。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+ABI の現在のバージョンは 1.178 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しません。ただし、`api_version` より新しい関数を呼び出す WASM プラグインはプラグインストアで受け付けられないため、使用する最も新しい関数が追加されたバージョンを指定します。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+
+Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0 向けに作ったプラグインはどの Calcite 1.x でも引き続き動きます。ただし、`mc_version` で Minecraft のバージョンを、または `protocol` でプロトコル番号を固定しているプラグインには、それに合うサーバーが必要です。
 
 ## 実装状況 {#status}
 
-各ページは ABI 1.11 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
+各ページは ABI 1.178 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
 
 ## ページ {#pages}
 
@@ -121,10 +124,13 @@ ABI の現在のバージョンは 1.11 です。`calcite_v1` 向けにビルド
 14. [プロバイダー](../../docs/plugins/providers.md)
 15. [ワールド生成](../../docs/plugins/worldgen.md)
 16. [生のパケットと Mod 入りクライアント](../../docs/plugins/raw-packets.md)
-17. [非同期 I/O](../../docs/plugins/async-io.md)
-18. [リソースパック](../../docs/plugins/resource-packs.md)
-19. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-20. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
-21. [ライブリロード](../../docs/plugins/reloading.md)
-22. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
-23. [プラグインのテスト](../../docs/plugins/testing.md)
+17. [live インスタンス](../../docs/plugins/live-instance.md)
+18. [非同期 I/O](../../docs/plugins/async-io.md)
+19. [リソースパック](../../docs/plugins/resource-packs.md)
+20. [ウェブページ](../../docs/plugins/web-pages.md)
+21. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
+22. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+23. [ライブリロード](../../docs/plugins/reloading.md)
+24. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
+25. [プラグインのテスト](../../docs/plugins/testing.md)
+26. [プラグインストア API](../../docs/plugins/store-api.md)

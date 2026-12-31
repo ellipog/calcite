@@ -34,7 +34,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 | 種類 | 内容 |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示される[ブロック](#fake-blocks)。 |
-| `VIRTUAL_KIND_FAKE_ENTITY` | [エンティティ](#fake-entities-and-holograms)。ディスプレイエンティティを含みます。 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | [エンティティ](#fake-entities-and-holograms)。ディスプレイエンティティと[偽のプレイヤー](#fake-players)を含みます。 |
 | `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ[数行のテキスト](#fake-entities-and-holograms)。 |
 | `VIRTUAL_KIND_BOSS_BAR` | [ボスバー](#virtual-hud)。 |
 | `VIRTUAL_KIND_SCOREBOARD` | [サイドバー、チーム](#virtual-hud)、またはタブリストか名前の下に表示される[スコア](#virtual-hud)。 |
@@ -45,11 +45,28 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 ## ダイアログ {#dialogs}
 
-`calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンとテキスト入力をそれぞれ最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
+`calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンを最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
 
-タイトルと各ラベルは 1 から 1024 バイトのプレーンテキストです。`kind` は `notice`（ボタン 1 個）、`confirmation`（2 個）、`multi_action` のいずれかです。`fields` は各入力欄の名前（小文字、数字、`_` で 1 から 32 文字）をそのラベルに対応づけます。1 つの入力欄の回答は最大 32 文字です。
+タイトルと各ラベルは 1 から 1024 バイトのプレーンテキストです。`kind` は `notice`（ボタン 1 個）、`confirmation`（2 個）、`multi_action` のいずれかです。
 
-`@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、未信頼の入力値が含まれます。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
+ダイアログには入力欄を最大 16 個置けます。追加した順に表示されます。
+
+| メソッド | 入力欄 | 回答での値 |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | テキスト入力。 | そのテキスト。`fields` に入ります。 |
+| `checkbox(name, label, initial: false)` | チェックボックス。 | チェックされているかどうか。`flags` に入ります。 |
+| `choice(name, label, options, initial: "")` | 最大 64 個の選択肢を切り替えるボタン。`options` は各選択肢の ID をラベルに対応づけます。`initial`、または最初の選択肢から始まります。 | 選ばれた ID。`fields` に入ります。 |
+| `number(name, label, start, end, step: 0.0, initial: none)` | `start` から `end` までのスライダー。`initial`、または `start` から始まり、`step` があるとそこから `step` ごとの位置にだけ止まります。 | その数値。`numbers` に入ります。 |
+
+名前と選択肢の ID は小文字、数字、`_` で 1 から 32 文字です。2 つの入力欄に同じ名前は使えません。テキスト入力は最大 64 行で、1 つのダイアログのテキスト入力は合計 8192 文字までです。複数行の入力欄では、折り返した行も 1 行と数えます (1 行は約 32 文字)。`initial` のテキストが行数に収まらない場合、入力欄は空で表示されます。`fields` を使うと、32 文字のテキスト入力を最大 8 個まで短く書けます。各名前をラベルに対応づけ、ほかの入力欄より前に表示されます。
+
+スライダーの `start` は `end` より小さく、`initial` はその間、`step` はその差以下にします。`end` で止まるのは、`end` までがちょうど整数ステップになる場合だけです。
+
+`paragraph(text)` と `item(stack, description: "", tooltip: true, decorations: true)` は、メッセージの下にテキストとアイテムを合わせて最大 16 個追加します。`stack` は `item_make` が返す値、`description` はその横に表示されるテキスト、`decorations` は個数と耐久値バーです。
+
+仕様の NBT を自分で書くプラグインは `inputs` を使います。これは `kind`（`text`、`checkbox`、`choice`、`number`）、`name`、`label` と、上の引数を同じ名前で持つコンパウンドのリストで、`options` は `{id, label}` のリストです。`body` は `{text}` と `{item, description, tooltip, decorations}` のリストです。`max_length` と `lines` は int、スライダーの値は float、オンかオフかは byte です。`inputs` と `body` が追加される前のサーバーは、どちらかを含む仕様に `bad_argument` を返します。`abi_version` が 1.18 以降のサーバーは、すべて両方に対応しています。
+
+`@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、入力欄の名前ごとの値が含まれます。値はクライアントから届くため、テキストの中身は信頼しないでください。`§` のように、入力欄では打てない文字が含まれることもあります。存在しない選択肢や長すぎるテキストなど、そのダイアログではありえない回答はプラグインに届きません。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
 
 次の `/nick` はニックネームを尋ね、プレイヤーの名前の前に表示します：
 
@@ -90,6 +107,30 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
 }
 ```
 
+次のフォームは色と数を尋ねます：
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
+```
+
+### ポーズ画面のダイアログ {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` は、プラグインのダイアログを開くボタンをプレイヤーの Esc の画面に付けます。`dialog_show(player, dialog)` は、ダイアログをその場でプレイヤーに表示します。どちらもデータパックと同じ形のダイアログを NBT で受け取り、`virtual` が必要です。プレイヤーとしてコマンドを実行するなど、ボタンの動作はクライアントが自分で行うため、`@on_dialog` ハンドラーは呼ばれません。
+
+- `pause_dialog_set` は、それ以降に参加するプレイヤーに効きます。誰も参加できないうちに `"server_started"` で呼び出し、ライブリロードで取り消されるため `@on_reload` でも呼び出してください。空を渡しても取り消されます。
+- ボタンの文字はダイアログの `external_title` です。`title` はダイアログの上に表示されます。
+- バニラが読めないダイアログには、どちらも `bad_argument` を返します。サーバーの起動中は、`pause_dialog_set` は `wrong_phase` を返します。
+
+[Servers サンプル](../../plugins/samples/README.md#servers)は両方を使っています。
+
 ## カメラとボーダー {#camera-and-border}
 
 カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
@@ -102,11 +143,68 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` は必須です。`progress` は 0 から 1 の浮動小数点数（既定値 1）です。整数の `color`、`overlay`、`flags` は既定値 0 で、範囲はそれぞれ 0～6、0～4、0～7 です。
 - `VIRTUAL_KIND_SCOREBOARD`: 既定の `mode: sidebar` は `title` と最大 15 行の `lines` を受け取ります。`mode: team` は `title`、省略可能な `prefix` と `suffix`、整数の `color`（色なしは -1、または 0～15）、および `members` に最大 64 個の重複しない名前（各 40 バイトまで）を受け取ります。 `mode: list` と `mode: below_name` は `title` と、最大 64 個の名前（各 40 バイトまで）を NBT 整数に対応づける複合タグ `scores` を受け取ります。表示枠ごとに最大のハンドルが優先されます。削除すると次のオーバーレイか現在のワールドの目標に戻ります。
-- `VIRTUAL_KIND_TAB_LIST`: `label` は必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。 `mode: header_footer` は `header` と `footer` を受け取ります。最大のハンドルが優先され、削除すると次のオーバーレイに戻るか両方が消えます。
+- `VIRTUAL_KIND_TAB_LIST` で項目（`mode: entry`）を作成するときは `label` が必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。 `order` が大きい項目ほど先に並びます。`mode: header_footer` は `header` と `footer` を受け取ります。最大のハンドルが優先され、削除すると次のオーバーレイに戻るか両方が消えます。
 
 `mode: sidebar` では `lines` の代わりに最大15個の `entries` を指定できます。各コンパウンドにはテキストの `label`、NBT int の `score`（負の値も可）、省略可能な `number_format` を指定します。`{mode:"blank"}` は数値を隠し、`{mode:"styled",style:{bold:1b}}` は数値にスタイルを適用し、`{mode:"fixed",text:"Points"}` は数値をテキストに置き換えます。書式を省略すると整数をそのまま表示します。更新で `entries` を指定すると既存の `lines` が置き換わり、逆も同様です。
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
+
+`virtual` 権限があれば、`calcite.boss_bars` で指定したプレイヤーにボスバーを表示できます。タイトルは `BossBar.named` で指定するか、`title` にテキストコンポーネントを設定します。既定ではピンク色で満タンのバーが表示され、目盛りはなく、すべての効果がオフです。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新時に省略したフィールドは元の値を保ちます。`progress` には 0 以上 1 以下の有限値を指定してください。`flags` を指定すると `darken_screen`、`play_music`、`create_fog` がまとめて置き換わります。3 つともオフにするには `some(BarFlags {})` を使います。`virtual_hide` は特定のプレイヤーに対してバーを非表示にし、`virtual_destroy` は全員のバーを削除します。
+
+`calcite.scoreboards` でスコアボードを作成できます。単純な行には `Sidebar.plain`、行ごとにスコアと数値の書式を指定する場合は `SidebarRows.Entries` を使います。プレイヤー名のそばにスコアを表示するには `ScoreView` で `ScoreSlot.PlayerList` または `ScoreSlot.BelowName` を指定します。
+
+チームを作成するには、`var team = TeamView.named("Blue")` でチームを定義し、`team.members = some(["Alex"])` でメンバーを設定します。`VIRTUAL_KIND_SCOREBOARD` と `try team.spec()` を `virtual_create` に渡します。`virtual_show` でプレイヤーにチームを表示します。ネームタグを非表示にするには、`let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` を定義し、ハンドルと `try patch.spec()` を `virtual_update` に渡します。`members` を省略すると Alex はチームに残ります。`members: some(List<String>())` を指定すると仮想チームのメンバーが全員外れます。
+
+`virtual` 権限があれば、`calcite.tab_list` で閲覧者ごとにプレイヤー一覧を設定できます。`VIRTUAL_KIND_TAB_LIST` と `.spec()` を使い、モードごとに別のオブジェクトを作成します。一覧の項目には `TabEntry`、ヘッダーとフッターには `TabHeader`、非表示にするプレイヤーの指定には `HiddenPlayers` を使います。更新時にモードは変更できません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+`clear_tab_footer` には `TabHeader` オブジェクトのハンドルを渡します。`header` を省略するとヘッダーは変わりません。消したいフィールドには `some(Tag.String(""))` を指定します。`set_hidden_players` には `HiddenPlayers` オブジェクトのハンドルと、重複のない `calcite.Uuid` 値（`most` と `least`）を最大 64 個渡します。更新のたびにリスト全体が置き換わります。空のリストを渡すと、このオブジェクトだけが非表示にしていたプレイヤーが再び表示されます。 `hidden.spec()` は各 UUID を文字列に変換します。
 
 `mode: hidden_players` の `players` は、重複しないプレイヤー UUID 文字列を最大64個含むリストです。表示中のいずれかのオブジェクトが UUID を非表示にしている間は、対象プレイヤーが再接続しても、その閲覧者の一覧には表示されません。プロフィール、エンティティ、スキンには影響しません。最後の該当オブジェクトを非表示または破棄するか、プラグインを再読み込みすると一覧に戻ります。ホットリスタート後も読み込まれたプラグインによる非表示は維持され、読み込まれなかったプラグインだけが隠していた項目は一覧に戻ります。
 
@@ -155,7 +253,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 ## 偽のエンティティとホログラム {#fake-entities-and-holograms}
 
-偽のエンティティのオブジェクトは、クライアントに送れる種類のエンティティ 1 体です。プレイヤーとエンダードラゴンは除きます。ホログラムは、見ている人のほうを向くテキストディスプレイで、そのテキストは行から作られます。
+偽のエンティティのオブジェクトは、クライアントに送れる種類のエンティティ 1 体です。エンダードラゴンは除きます。ホログラムは、見ている人のほうを向くテキストディスプレイで、そのテキストは行から作られます。
 
 | フィールド | 型 | 内容 |
 | --- | --- | --- |
@@ -167,12 +265,18 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `data` | Int | 偽のエンティティのみ。スポーンパケットのデータ。落下するブロックの状態 ID など。本物の落下するブロックと同じく、各クライアントにはそのクライアントでのその状態の番号で送られます。省略時は 0。 |
 | `invisible` | Byte | 偽のエンティティのみ。透明なら 1、そうでなければ 0。 |
 | `pose` | String | 偽のエンティティのみ。姿勢を小文字の名前で。`"crouching"` や `"sleeping"` など。 |
+| `name` | String | [偽のプレイヤー](#fake-players)のみ。名前で、1～16 文字。偽のプレイヤーには必須。 |
+| `skin` | コンパウンド | [偽のプレイヤー](#fake-players)のみ。`player_skin` が返す形のスキン。空のコンパウンドは既定のスキンで、省略時も同じです。 |
+| `equipment` | コンパウンド | 偽のエンティティのうち、生き物の種類のみ。手に持つものと身に着けるもの。`item_make` が返す形のスタックをスロットごとに渡します。スロットは`mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body`、`saddle` です。空のコンパウンドはそのスロットを空にします。API 1.65 が必要です。 |
+| `look_range` | Int | 偽のエンティティのうち、生き物の種類のみ。何ブロック以内のプレイヤーを見るか。0 から 64 までです。どのプレイヤーからも自分を見ているように見え、それより遠いプレイヤーには `rotation` の向きで見えます。渡さなければ 0 で、誰も見ません。API 1.65 が必要です。 |
 | `lines` | リスト | ホログラムのみ。各行は文字列かテキストコンポーネントで、最大 256 行。 |
 | `nbt` | コンパウンド | エンティティのセーブデータにある形の値。下の一覧から。 |
 
 `nbt` では、どの種類でも `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing`、`TicksFrozen` を渡せます。ブロック、アイテム、テキストのディスプレイは、さらにディスプレイのフィールド（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）と、それぞれ自身のもの（`block_state`、`item` と `item_display`、または `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background`、`alignment`）を渡せます。インタラクションは `width`、`height`、`response` を渡せます。値はエンティティ自身の読み込みと同じように読まれるので、読めない値は既定値のままになります。ホログラムのテキストは `nbt` ではなく `lines` から作られます。
 
-更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。偽のプレイヤーの `name` と `skin`、そして `equipment` と `look_range` も消えます。更新の `equipment` は、渡したスロットだけを変えます。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。`pos` と `rotation` の一方または両方だけを渡す更新は 1 個と、表示しているプレイヤー 1 人ごとにさらに 1 個として数えられるので、エンティティを動かすときは他のフィールドを省いてください。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+
+更新では `animation` も渡せます。生き物の種類の偽のエンティティが一度だけ行う動作で、`swing_main_hand`、`swing_off_hand`、`hurt` のいずれかです。手の振り方は持っているアイテムのものになり、`hurt` では音は鳴りません。その時点でエンティティが範囲内にあるプレイヤーだけに見え、何も保存されません。単独か、`pos` と `rotation` と一緒に渡します。一緒に渡しても、移動だけの更新と同じ数として数えられます。API 1.65 が必要です。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -192,11 +296,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-表示されたプレイヤーには、偽のエンティティがそのクライアントの持つチャンクの中にあり、水平距離がその範囲と視界距離の小さいほう以内になったときに送られます。本物のエンティティと同じです。その外に出ると取り除かれ、戻ってくると再び送られます。移動や値の変更はそのまま送られ、種類やワールドが変わると取り除かれてから再び送られます。
+表示されたプレイヤーには、偽のエンティティがそのクライアントの持つチャンクの中にあり、水平距離がその範囲と視界距離の小さいほう以内になったときに送られます。本物のエンティティと同じです。その外に出ると取り除かれ、戻ってくると再び送られます。移動や値の変更はそのまま送られ、種類、ワールド、名前、スキンが変わると取り除かれてから再び送られます。
 
 偽のエンティティを見るのはクライアントだけです。ひとりでに動いたり、落ちたり、音を立てたりはしません。そのネットワーク ID は負の値なので、本物のエンティティの ID を取ったり共有したりすることはありません。プラグインの生のパケットが、あるクライアントで偽のエンティティの ID を持つ本物のエンティティをスポーンさせた場合、そのクライアントでは偽のほうが別の ID に移されます。
 
 `virtual_interact` を購読すると、自分のプラグインがプレイヤーに表示した偽のエンティティへの攻撃や使用を受け取れます。イベントにはプレイヤー、仮想オブジェクトのハンドル、アクションが含まれます。使用の場合は、使った手、エンティティからの相対的なヒット位置、スニークキーを押していたかどうかも含まれます。この3つの値はクライアントから送られます。バニラの処理は行われず、プラグインの再読み込みで取り除かれた偽のエンティティへのクリックは無視されます。
+
+## 偽のプレイヤー {#fake-players}
+
+種類が `player` の偽のエンティティは、店主などに使える偽のプレイヤーです。API 1.65 が必要です。古いサーバーでは `bad_argument` になります。
+
+`calcite.kit.FakeEntity` で指定を組み立てられます。更新では空のものから始め、変えるものだけを渡します。
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+クリックも含めて、ほかの偽のエンティティと同じように動作します。タブリストには表示されず、サーバーはプレイヤーとして数えません。ただし、チャットの入力候補には名前が出ます。
+
+頭の上のテキストは `CustomName` ではなく `name` です。色を付けたり、隠したり、前後に文字を足したりするには、その名前を `members` に入れた[チーム](#virtual-hud)を作成し、同じプレイヤーに表示します。本物のプレイヤーと同じ名前の偽のプレイヤーは同じチームに入るので、一方に付けた接頭辞や色はもう一方にも表示されます。
+
+クライアントは Mojang が署名したスキンしか表示しないので、`signature` も渡してください。ないと既定のスキンが表示されます。
 
 ## リロードと再起動 {#reloads-and-restarts}
 
@@ -206,6 +349,6 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 退出したプレイヤーは、再参加したときに何も見えません。オブジェクトをもう一度表示してください。
 
-背後にブロックのないコンテナ画面は、[インベントリ](inventories.md)の `inventory_open_virtual` です。[プレイヤー](players.md)の `player_set_prefix` も `virtual` 権限を使います。
+背後にブロックのないコンテナ画面は、[インベントリ](inventories.md)の `inventory_open_virtual` です。[プレイヤー](players.md)の `player_set_prefix` と `player_set_suffix` も `virtual` 権限を使います。
 
 リファレンス（英語）：[仮想オブジェクト](../../../../../docs/plugins/api/virtual.md)。

@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Flyover } from '@/components/flyover';
 import { Bitmap } from '@/components/mark';
+import { ActiveServers } from '@/components/site/active-servers';
 import { Compatibility } from '@/components/site/compatibility';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
@@ -18,6 +19,7 @@ import { INTL_LOCALE, isLocale, localePath, type Locale } from '@/lib/i18n/confi
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, softwareLd, STUDIO, websiteLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
+import { newestVersion } from '@/lib/releases';
 import { compatibilityIndex, probeCases, uptime } from '@/lib/repo';
 import { PLUGIN_DOCS } from '@/lib/site';
 
@@ -49,7 +51,7 @@ function Uptime({ locale }: { locale: Locale }) {
 		{ label: d.statCrashLabel, value: sec(panic.back[0]), note: t(d.statCrashNote, { runs: C.runs, worst: sec(panic.back[1]) }) },
 		{ label: d.statLostLabel, value: sec(C.rolled), note: t(d.statLostNote, { offRolled: sec(C.offRolled) }) },
 	];
-	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, { offDuplicated: C.offDuplicated }) });
+	if (C.noneLost) items.push({ label: d.statDupLabel, value: '0', note: t(d.statDupNote, C.offDuplicated) });
 	return (
 		<Band id="more">
 			<SectionHead
@@ -86,7 +88,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 
 	return (
 		<>
-			<JsonLd things={[websiteLd(locale), STUDIO, softwareLd(locale)]} />
+			<JsonLd things={[websiteLd(locale), STUDIO, softwareLd(locale, await newestVersion())]} />
 			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col rule-b">
 				<div className="grid items-center gap-5 px-(--gutter) pt-[clamp(24px,5svh,76px)] md:grid-cols-[1.15fr_1fr] md:gap-10">
 					<h1 className="font-display text-[28vw] leading-[0.84] font-extrabold tracking-display md:text-[min(15.6vw,26svh)]">
@@ -109,6 +111,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 					<a className="hover:underline" key={id} href={`#${id}`}>{label} <span aria-hidden>↓</span></a>
 				))}
 			</nav>
+			<ActiveServers locale={locale} />
 			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease}>
 				<div>
 					{guides.map(({ icon, path, label }) => (

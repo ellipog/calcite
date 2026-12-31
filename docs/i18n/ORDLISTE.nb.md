@@ -111,7 +111,8 @@ MC = ordet som brukes i den norske utgaven av Minecraft (`no_no`).
 | tick / ticks | tick – ticken – tick – tickene | MC har «tikk». Spillere og serveradminer sier «tick». Forkortelsene TPS og MSPT bruker uansett «tick». Sammensetninger får bindestrek: tick-tid, tick-fasene, væske-tick. |
 | TPS, MSPT | TPS, MSPT | Forkortelsene beholdes. |
 | vanilla | vanilla (liten v, også i sammensetninger: vanilla-verden) | Det er etablert sjargong. «Standard-Minecraft» blir tungt og upresist. |
-| seed | seed | MC har «frøtall», men nesten ingen sier det. |
+| seed | seed – seedet – seeder – seedene | MC har «frøtall», men nesten ingen sier det. |
+| deepslate | dypskifer | MC |
 | render distance | render distance | Det spillere sier. MCs «skildringsvidde» brukes ikke. |
 | simulation distance | simulation distance | Følger render distance. |
 | world | verden – verdenen – verdener – verdenene | MC. Bestemt form er alltid «verdenen» (ikke «verda» eller «verden»). |
@@ -208,6 +209,7 @@ MC = ordet som brukes i den norske utgaven av Minecraft (`no_no`).
 | plugin(s) | plugin – pluginen – plugins – pluginene | Språkrådet foreslår «programtillegg», men det bruker ingen i Minecraft-miljøet. |
 | native (plugin) | native | Dette er etablert utviklerord. Første gang står forklaringen i parentes: «kjører direkte på maskinen». |
 | sandbox / sandboxed | sandbox / i sandbox | Endret: teknisk ord. |
+| trusted (plugin) | klarert | Brukes om plugins og native kode som serveren stoler på. Ikke «betrodd». |
 | host API | host-API-et | Endret: teknisk ord. |
 | capability / capabilities | rettighet – rettigheten – rettigheter – rettighetene | Vanlig norsk ord. Nøkler og filer som `capabilities = [...]` og `plugins/capabilities.toml` står uendret. |
 | SDK, API, WASM, Calx | uendret | |
@@ -263,3 +265,5 @@ MC = ordet som brukes i den norske utgaven av Minecraft (`no_no`).
 **Bevisst beholdt på norsk:** hviteliste, omstart, krasj, karantene, oppdatering/oppgradering, verden, blokk, spawn (allerede engelsk) og innstillinger.
 
 **17.12.2026, andre gjennomgang:** advancements, enchante, summone, lag spikes, carvers, features og loot beholdes på engelsk. Capability blir «rettighet», og exception blir «unntak». Sammensetninger med tick skrives med bindestrek (tick-tid). Bestemt form av verden er «verdenen». Eksempler på konsollutskrift i den norske dokumentasjonen viser de norske meldingene.
+
+**23.12.2026:** seed er intetkjønn (seedet), deepslate heter dypskifer som i MC, og trusted er «klarert» overalt.

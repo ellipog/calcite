@@ -14,9 +14,11 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal, text_at}
+import world.boat.{Boat}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
-import world.entities.{Entities, StackSizes}
+import world.entities.{Entities, StackSizes, hopper_reach_of}
+import world.experience_orb.{ExperienceOrb}
 import world.hopper_reach.{ReachedBox, ReachedItem}
 import world.inside.{Movement}
 import world.item_entity.{ItemEntity}
@@ -693,6 +695,75 @@ fn container_comparator_parity(rig: mut Rig) {
     check(mut rig, 12, -60, 56, String("redstone_wire[power=1]"))
 }
 
+fn sparse_hopper_reach() {
+    var es = Entities.new()
+    es.keep_notes(true, false, true)
+    let p = BlockPos { x: 4, y: 64, z: 0 }
+    var field = List<BlockPos>()
+    for i in 0..19 {
+        es.add_orb(ExperienceOrb.new(20 + i, i64(20 + i), 4.5, 64.0, 0.5, 3))
+        field.push(BlockPos { x: 4 + i, y: 64, z: 0 })
+    }
+    let empty = es.hopper_world_near(field)
+    assert(empty.noting and empty.noting_held and empty.items.is_empty() and empty.boxes.is_empty(), "empty loan lost its reporting flag")
+    assert(not es.hopper_bounds(1).0, "orbs cannot supply a hopper")
+
+    es.add_boat(Boat.placed(50, 50, 4.5, 64.0, 0.5, 0.0f32, String("minecraft:oak_chest_boat")))
+    let boat = es.lend_boat(50)!
+    es.begin_tick()
+    assert(es.hopper_world_near([p]).boxes.is_empty(), "borrowed boat was visible")
+    es.give_back_boat(boat)
+    es.end_tick()
+    let restored = es.hopper_world_near([p])
+    assert(restored.boxes.len() == 1 and restored.boxes[0].id == 50, "chest boat lost when returned after begin_tick")
+    assert(same_optional_bounds(es.hopper_bounds(1).1, es.bounds_of(50)), "returned boat omitted from bounds")
+
+    es.add_cart(Minecart.placed(51, 51, 7.25, 64.0, 0.5, String("minecraft:chest_minecart")))
+    let cart = es.lend_cart(51)!
+    es.begin_tick()
+    es.give_back_cart(cart)
+    es.end_tick()
+    es.add(ItemEntity.moving(9001, 52, 12.5, 64.0, 0.5, Tag.Str(String("minecraft:stone")), 0.0, 0.0, 0.0))
+    let row = es.lend(9001)!
+    let pair = es.bounds_of(50)!.minmax(es.bounds_of(51)!)
+    assert(same_optional_bounds(es.hopper_bounds(64).1, some(pair)), "lent item still contributed to bounds")
+    es.give_back(row)
+    let all = pair.minmax(es.bounds_of(9001)!)
+    assert(same_optional_bounds(es.hopper_bounds(64).1, some(all)), "sparse hull missed a returned entity")
+    assert(es.hopper_bounds(1).1 == none, "changed the order of a multi-target broad query")
+    let near = es.hopper_world_near(field)
+    let reference = es.hopper_world_near_reference(field)
+    assert(near.noting and near.noting_held and near.items.len() == 1 and near.boxes.len() == 2 and same_reached_items(near.items, reference.items) and same_reached_boxes(near.boxes, reference.boxes), "mixed sparse loan disagrees with the reference")
+
+    es.remove(50)
+    es.remove(51)
+    es.follow_accessible()
+    assert(es.hopper_world_near(field).items.is_empty(), "hidden drop reached through sparse bounds")
+    let collector = BlockPos { x: 12, y: 64, z: 0 }
+    assert(es.hopper_world_for_item(collector, 9001).items.is_empty(), "hidden drop entered a hopper")
+    es.set_accessible(0, true)
+    let pickup = es.hopper_world_for_item(collector, 9001)
+    assert(pickup.noting and pickup.noting_held and pickup.items.len() == 1, "pickup lost its reporting flags")
+    var homes = Map<i32, usize>()
+    homes.insert(9001, 1usize)
+    es.migrate(homes, 2)
+    assert(es.hopper_world_near(field).items.len() == 1, "migrating an item removed it from the loan")
+    es.begin_tick()
+    es.begin_owner(1)
+    es.read_cut(1)
+    es.remove(9001)
+    es.close_cut()
+    es.end_owner()
+    es.begin_owner(0)
+    es.read_cut(0)
+    let departed = es.hopper_bounds(64)
+    assert(departed.0 and same_optional_bounds(departed.1, es.bounds_of(9001)), "a departed item is still in the other owner's snapshot")
+    es.close_cut()
+    es.end_owner()
+    es.end_tick()
+    assert(not es.hopper_bounds(64).0, "departed item survived its snapshot")
+}
+
 fn hopper_reach_parity() {
     var positions = List<BlockPos>()
     for i in 0..17 {
@@ -714,6 +785,29 @@ fn hopper_reach_parity() {
     assert(swept.items.len() == 3 and swept.boxes.len() == 2, "hopper reach sweep included an out-of-range item or missed a cart")
     assert(same_reached_items(swept.items, reference.items) and same_reached_boxes(swept.boxes, reference.boxes), "hopper reach sweep differs from the per-position reference")
 
+    // One of two drops enters from across the chunk edge. A cart can
+    // still receive the hopper's output before it picks up that drop.
+    let p = positions[0]
+    let both = entities.hopper_world_near_reference([p])
+    let one = entities.hopper_world_for_item(p, 105)
+    assert(both.items.len() == 2 and both.items[1].id == 105, "missing nearby drops")
+    assert(same_reached_items(one.items, [both.items[1].copy()]) and same_reached_boxes(one.boxes, both.boxes), "wrong drop or output cart")
+    assert(entities.hopper_world_for_item(p, 104).items.is_empty(), "distant item reached the hopper")
+    let held = entities.lend(105)!
+    assert(entities.hopper_world_for_item(p, 105).items.is_empty(), "lent item reached the hopper")
+    entities.give_back(held)
+
+    entities.begin_tick()
+    entities.begin_owner(0)
+    entities.read_cut(0)
+    let local = entities.hopper_world_near_reference([p])
+    let contact = entities.hopper_world_for_item(p, 105)
+    assert(local.items.len() == 2 and local.items[1].id == 105 and not local.boxes.is_empty(), "missing hopper targets during a tick")
+    assert(same_reached_items(contact.items, [local.items[1].copy()]) and same_reached_boxes(contact.boxes, local.boxes), "wrong drop or cart during a tick")
+    entities.close_cut()
+    entities.end_owner()
+    entities.end_tick()
+
     let output = BlockPos { x: 16, y: 64, z: 0 }
     assert(swept.may_push_into(output) and not swept.may_pull_at(16, 64, 0), "the cart is in the output block, below the pull box")
     // Keep loose items outside the output block so only the cart can mark it in the index.
@@ -724,6 +818,39 @@ fn hopper_reach_parity() {
     var indexed = entities.hopper_world_near(positions)
     indexed.index_pulls()
     assert(indexed.may_push_into(output) and not indexed.may_push_into(BlockPos { x: 16, y: 65, z: 0 }), "the reach index must cover the cart's block")
+}
+
+// What droppers and crafters are lent, container entities alone, against the reference with its items
+// left out: with one in reach of the first, a middle and the last of many and of one alone, right at
+// the edge, out of reach of all but within the box about them, and out of the box, for a cart, a
+// boat, and one without a container.
+fn container_reach_parity() {
+    var many = List<BlockPos>()
+    for i in 0..40 { many.push(BlockPos { x: i * 3 - 60, y: 64, z: -3 }) }
+    let alone: List<BlockPos> = [BlockPos { x: -60, y: 64, z: -3 }]
+    var held = 0
+    for x in [-59.5, 0.5, 57.5, -57.0, -56.0, 58.6, 59.4, 90.5] {
+        for (y, z) in [(64.0, -2.5), (64.0, 0.4), (64.0, 0.6), (67.0, -2.5), (59.0, -2.5)] {
+            for kind in ["minecraft:chest_minecart", "minecraft:minecart", "minecraft:oak_chest_boat", "minecraft:oak_boat"] {
+                var es = Entities.new()
+                es.keep_notes(true, false, true)
+                es.add(ItemEntity.moving(7, 7, -59.5, 64.0, -2.5, Tag.Str(String("minecraft:stone")), 0.0, 0.0, 0.0))
+                if kind.contains("boat") {
+                    es.add_boat(Boat.placed(50, 50, x, y, z, 0.0f32, String(kind)))
+                } else {
+                    es.add_cart(Minecart.placed(50, 50, x, y, z, String(kind)))
+                }
+                for positions in [many.copy(), alone.copy(), List<BlockPos>()] {
+                    let got = es.container_world_near(positions, hopper_reach_of(positions))
+                    let reference = es.hopper_world_near_reference(positions)
+                    assert(got.items.is_empty() and same_reached_boxes(got.boxes, reference.boxes), "{kind} at {x} {y} {z}, {positions.len()} places: {got.boxes.len()} containers, not {reference.boxes.len()}")
+                    assert(positions.is_empty() or (got.noting and got.noting_held), "what's told of the containers was lost")
+                    held += i32.wrap(got.boxes.len())
+                }
+            }
+        }
+    }
+    assert(held > 20, "only {held} containers reached")
 }
 
 fn hopper_cart_load_parity(rig: mut Rig) {
@@ -916,7 +1043,9 @@ pub fn main() {
     cart_noop_guard()
     println("ok cart_noop_guard")
     cart_tracking_parity()
+    sparse_hopper_reach()
     hopper_reach_parity()
+    container_reach_parity()
     println("ok cart_tracking_and_hopper_reach_parity")
 
     let vanilla = load_vanilla_data()

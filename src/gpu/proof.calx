@@ -1,0 +1,191 @@
+/// Whether a graphics card calculates as the processor does. What its driver says of it isn't taken
+/// on trust: before it's given any terrain it does some thousands of sums of the kinds the terrain
+/// is made of, about the places where rounding, tiny numbers, infinities and NaN tell one way of
+/// doing them from another, and each has to come out as it does here, to the bit (D2619).
+module gpu.proof
+
+/// The sums, a kernel run over `count()` items: `questions` in and `answers` out.
+pub const SOURCE: str = #"
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#pragma OPENCL FP_CONTRACT OFF
+ulong d(double v){ return isnan(v)?0x7FF8000000000000UL:as_ulong(v); }
+ulong f(float v){ return (ulong)(isnan(v)?0x7FC00000u:as_uint(v)); }
+int down(double v){ double w=floor(v); return isnan(w)?0:(w>=2147483647.0?2147483647:(w<=-2147483648.0?(-2147483647-1):(int)w)); }
+kernel void prove(global const ulong*in,global ulong*out){
+  int i=get_global_id(0); global const ulong*q=in+i*3; global ulong*o=out+i*12;
+  double a=as_double(q[0]),b=as_double(q[1]),c=as_double(q[2]);
+  float x=convert_float_rte(a),y=convert_float_rte(b),z=convert_float_rte(c);
+  o[0]=d(a*b+c); o[1]=d(a+b); o[2]=d(a/b); o[3]=d(sqrt(a)); o[4]=d(floor(a));
+  o[5]=f(x)|(f(x*y+z)<<32);
+  o[6]=f(x/y)|(f(x-y)<<32);
+  o[7]=(ulong)(uint)down(a)|((ulong)(uint)down((double)x)<<32);
+  o[8]=(ulong)((a<b)|((a>b)<<1)|((a==b)<<2)|((a<=b)<<3)|((x<y)<<4)|((x>y)<<5)|((x==y)<<6)|((x>=y)<<7)|((isnan(a)!=0)<<8)|((isnan(x)!=0)<<9));
+  int m=(int)(uint)q[0],n=(int)((uint)(q[1]>>40)&1023u)+1; uint w=(uint)(q[2]>>20);
+  o[9]=(ulong)(uint)(m%n)|((ulong)(uint)(m/n)<<32);
+  o[10]=d((double)m)^f(fmod((float)(w&0xFFFFFu)*3439.0f+(float)(w>>20)*147.0f,13.0f));
+  ulong s=q[0]^(q[1]*116129781UL); s=s*s*42317861UL+s*11UL; o[11]=(ulong)((long)s>>16)+rotate(q[2],17UL);
+}
+"#
+
+// The 64-bit words of a question and of an answer.
+const ASKS: usize = 3
+const GIVES: usize = 12
+
+// Numbers sums go wrong about: zeros, the least and greatest of each width, halves, what's just
+// beside a whole number or half way between two floats, infinities and NaN.
+fn edges() -> List<f64> {
+    var out: List<f64> = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 3.0, 0.1, 1.0 / 3.0, -13.0, 0.3660254037844386, 33554432.0, 16777215.999999998, -16777215.999999998, 16777217.0, 4503599627370497.0, 2147483647.0, 2147483648.0, -2147483648.0, -2147483649.0]
+    // Doubles by their bits: the least there is, the greatest below the normal ones, the least
+    // normal, the greatest, and those beside 1.
+    for bits in [1u64, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF, 0x3FF0000000000001, 0x3FEFFFFFFFFFFFFF, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000] {
+        out.push(f64.from_bits(bits))
+    }
+    // The same of floats, and doubles half way between two of them.
+    for bits in [1u32, 0x007FFFFF, 0x00800000, 0x7F7FFFFF, 0x3F800001] {
+        let v = f64(f32.from_bits(bits))
+        out.push(v)
+        out.push(v * 0.5)
+        out.push(v * 1.5)
+    }
+    for bits in [0x3FF0000010000000u64, 0x3FF0000030000000, 0x3FF0000010000001, 0x47EFFFFFF0000000, 0x47EFFFFFEFFFFFFF] {
+        out.push(f64.from_bits(bits))
+    }
+    return out
+}
+
+// The next of a row of numbers spread over all 64 bits, as SplitMix64 has them.
+fn next(at: mut u64) -> u64 {
+    at = at.wrapping_add(0x9E3779B97F4A7C15)
+    var z = (at ^ (at >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+}
+
+/// How many sums there are.
+pub fn count() -> usize {
+    return 6000
+}
+
+/// The numbers the sums are of, as the kernel reads them.
+pub fn questions() -> List<u8> {
+    let near = edges()
+    var words = List<u64>()
+    var at: u64 = 2619
+    for a in near {
+        for b in near {
+            // What the product came to once rounded, taken away again, leaves nothing. A card that
+            // multiplies and adds in one step leaves what the rounding dropped.
+            for v in [a, b, -(a * b)] {
+                words.push(v.to_bits())
+            }
+        }
+    }
+    while words.len() < count() * ASKS {
+        // From about a thousandth to a thousand times one, as the terrain's numbers are, or any.
+        let scale = if words.len() % 2 == 0 { 0x3F60000000000000u64 } else { 0u64 }
+        let mask = if scale == 0 { u64.MAX } else { 0x814FFFFFFFFFFFFFu64 }
+        let a = f64.from_bits((next(mut at) & mask) + scale)
+        let b = f64.from_bits((next(mut at) & mask) + scale)
+        for v in [a, b, -(a * b)] {
+            words.push(v.to_bits())
+        }
+    }
+    words.truncate(count() * ASKS)
+    return bytes_of(words)
+}
+
+/// What the kernel is to answer.
+pub fn answers(asked: List<u8>) -> List<u8> {
+    var out = List<u64>()
+    for i in 0..count() {
+        let q0 = word_of(asked, i * ASKS)
+        let q1 = word_of(asked, i * ASKS + 1)
+        let q2 = word_of(asked, i * ASKS + 2)
+        let a = f64.from_bits(q0)
+        let b = f64.from_bits(q1)
+        let c = f64.from_bits(q2)
+        let x = f32.nearest(a)
+        let y = f32.nearest(b)
+        let z = f32.nearest(c)
+        out.push(wide(a * b + c))
+        out.push(wide(a + b))
+        out.push(wide(a / b))
+        out.push(wide(a.sqrt()))
+        out.push(wide(a.floor()))
+        out.push(narrow(x) | (narrow(x * y + z) << 32))
+        out.push(narrow(x / y) | (narrow(x - y) << 32))
+        out.push(u64(u32.wrap(i32.saturate(a.floor()))) | (u64(u32.wrap(i32.saturate(f64(x).floor()))) << 32))
+        var said: u64 = 0
+        for (k, yes) in [a < b, a > b, a == b, a <= b, x < y, x > y, x == y, x >= y, a.is_nan(), x.is_nan()].enumerate() {
+            if yes {
+                said = said | (1u64 << u64(k))
+            }
+        }
+        out.push(said)
+        let m = i32.wrap(q0)
+        let n = i32.wrap((q1 >> 40) & 1023) + 1
+        let w = u32.wrap(q2 >> 20)
+        out.push(u64(u32.wrap(m % n)) | (u64(u32.wrap(m / n)) << 32))
+        let left = (f32.nearest(w & 0xFFFFF) * 3439.0f32 + f32.nearest(w >> 20) * 147.0f32) % 13.0f32
+        out.push(wide(f64(m)) ^ narrow(left))
+        var s = q0 ^ q1.wrapping_mul(116129781)
+        s = s.wrapping_mul(s).wrapping_mul(42317861).wrapping_add(s.wrapping_mul(11))
+        out.push(u64.wrap(i64.wrap(s) >> 16).wrapping_add(q2.rotate_left(17)))
+    }
+    return bytes_of(out)
+}
+
+// A double's bits, and a float's, every NaN as one.
+fn wide(v: f64) -> u64 {
+    return if v.is_nan() { 0x7FF8000000000000u64 } else { v.to_bits() }
+}
+
+fn narrow(v: f32) -> u64 {
+    return if v.is_nan() { 0x7FC00000u64 } else { u64(v.to_bits()) }
+}
+
+fn word_of(b: List<u8>, at: usize) -> u64 {
+    var v: u64 = 0
+    for i in 0..8usize {
+        v = v | (u64(b[at * 8 + i]) << u64(i * 8))
+    }
+    return v
+}
+
+fn bytes_of(words: List<u64>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(words.len() * 8)
+    for w in words {
+        for i in 0..8u64 {
+            out.push(u8.wrap(w >> (i * 8)))
+        }
+    }
+    return out
+}
+
+@test
+fn a_fused_step_would_show() {
+    let q = questions()
+    let given = answers(q)
+    assert(given.len() == count() * GIVES * 8, "{given.len()} bytes")
+    // 1 and a thirtieth bit, squared, has a bit past what a double keeps. In two steps it's dropped
+    // and nothing is left, where one step would leave it. So wherever a product isn't whole, this
+    // tells them apart, and it has to be most of the sums.
+    var gone = 0
+    var odd = 0
+    for i in 0..count() {
+        let a = f64.from_bits(word_of(q, i * ASKS))
+        let b = f64.from_bits(word_of(q, i * ASKS + 1))
+        if not (a * b).is_finite() or (a * b).abs() < 1.0e-280 {
+            continue
+        }
+        if word_of(given, i * GIVES) == 0 {
+            gone += 1
+        }
+        // The low 26 bits of both set mean the product needs more than 53.
+        if (a.to_bits() & 0x3FFFFFF) != 0 and (b.to_bits() & 0x3FFFFFF) != 0 {
+            odd += 1
+        }
+    }
+    assert(gone > 3000 and odd > 2000, "{gone} products leave nothing, {odd} of which would in one step")
+}

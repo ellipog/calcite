@@ -123,6 +123,8 @@ pub struct Access {
     ops: JavaHashMap<String, Op>
     bans: JavaHashMap<String, Ban>
     ban_revision: u64 = 0
+    /// Goes up as the operators or their levels change, so what's made of `op_levels` is made again.
+    pub op_revision: u64 = 0
     ban_view: Shared<JavaHashMap<String, Ban>>? = none
     ip_bans: JavaHashMap<String, Ban>
     // The folder the lists are in, and whether one a command changes is written back there.
@@ -193,6 +195,11 @@ impl Access {
         self.saves = true
     }
 
+    /// Whether the folder is one to write in, as a server's is, and a test's only where it says so.
+    pub fn may_write(self) -> bool {
+        return self.saves
+    }
+
     /// The lists' changes since they were last taken, in the order they came (CAL-509).
     pub fn take_changes(mut self) -> List<Change> {
         let out = self.changes.copy()
@@ -208,6 +215,7 @@ impl Access {
         let could = self.ops.contains(key) and self.ops[key].bypass
         let op = Op { name: n.name.copy(), level: level ?? self.op_level, bypass: bypass ?? could }
         self.ops.insert(key, op.copy())
+        self.op_revision += 1
         self.changes.push(Change.Opped(n.copy(), op))
         self.save_ops(true)
     }
@@ -251,6 +259,7 @@ impl Access {
             self.changes.push(Change.Deopped(n.copy(), o.copy()))
         }
         self.ops.clear()
+        self.op_revision += 1
         self.save_ops(false)
     }
 
@@ -329,10 +338,20 @@ impl Access {
         return if self.ops.contains(key) { self.ops[key].level } else { 0 }
     }
 
+    /// Every operator with their level.
+    pub fn op_levels(self) -> List<(Uuid, i32)> {
+        var out = List<(Uuid, i32)>()
+        for (key, op) in self.ops {
+            if let id = Uuid.parse(key) { out.push((id, op.level)) }
+        }
+        return out
+    }
+
     /// Makes the player `id` an op at `level`, who doesn't bypass the player limit, as a test's
     /// server has them.
     pub fn op(mut self, id: Uuid, level: i32) {
         self.ops.insert(id.to_string(), Op { name: String(), level: level, bypass: false })
+        self.op_revision += 1
     }
 
     /// Whether there's any op, as `getOps().isEmpty()` asks (D376).
@@ -355,6 +374,7 @@ impl Access {
     /// written (CAL-361).
     pub fn deop(mut self, id: Uuid) -> bool {
         let o = self.ops.remove(id.to_string()) else return false
+        self.op_revision += 1
         self.changes.push(Change.Deopped(Named { id: id, name: o.name.copy() }, o))
         self.save_ops(false)
         return true
@@ -1314,39 +1334,60 @@ pub fn string_of(o: List<Member>, key: str) -> String? {
 /// field's end carries into the next, as the 32nd of a month is the 1st of the next, and what
 /// follows the zone is ignored. The zone is an offset, `+HHMM` or `-HHMM`, or `GMT` with or
 /// without one, as `+H:MM` or `+HH:MM`, or `UTC`, in any case; zones by name, such as `CET`,
-/// aren't read.
+/// aren't read. Spaces and tabs may come before a number or the zone. After more than the one space,
+/// `GMT` is only a name, as `UTC` is, and an offset after it is ignored.
 pub fn parse_date(text: String) -> i64? {
     var at: usize = 0
+    skip_space_tab(text, mut at)
     let year = number(text, mut at) else return none
     if not expect(text, mut at, 45) {
         return none
     }
+    skip_space_tab(text, mut at)
     let month = number(text, mut at) else return none
     if not expect(text, mut at, 45) {
         return none
     }
+    skip_space_tab(text, mut at)
     let day = number(text, mut at) else return none
     if not expect(text, mut at, 32) {
         return none
     }
+    skip_space_tab(text, mut at)
     let hour = number(text, mut at) else return none
     if not expect(text, mut at, 58) {
         return none
     }
+    skip_space_tab(text, mut at)
     let minute = number(text, mut at) else return none
     if not expect(text, mut at, 58) {
         return none
     }
+    skip_space_tab(text, mut at)
     let second = number(text, mut at) else return none
     if not expect(text, mut at, 32) {
         return none
     }
-    let offset = zone_offset(text, mut at) else return none
+    let zone_from = at
+    skip_space_tab(text, mut at)
+    let gap = at > zone_from
+    let offset = zone_offset(text, mut at, gap) else return none
     // The month carries into the year, then the day counts on from the month's first.
     let months = year * 12 + month - 1
     let days = civil_days(months.floor_div(12), months.floor_mod(12) + 1) + day - 1
     let seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset
     return some(seconds * 1000)
+}
+
+// Steps `at` past ASCII spaces and tabs, which `SimpleDateFormat` takes before a number or a zone.
+fn skip_space_tab(text: String, at: mut usize) {
+    while at < text.len() {
+        let b = text.byte_at(at)
+        if b != 32 and b != 9 {
+            break
+        }
+        at += 1
+    }
 }
 
 // Digits at `at`, at least one, as a number.
@@ -1377,8 +1418,10 @@ fn expect(text: String, at: mut usize, b: u8) -> bool {
 }
 
 // A zone's offset from UTC in seconds: `+0100`, `GMT` with an optional `+H:MM` or `+HH:MM`,
-// or `UTC`, which ignores what follows, as `SimpleDateFormat` reads them.
-fn zone_offset(text: String, at: mut usize) -> i64? {
+// or `UTC`, which ignores what follows, as `SimpleDateFormat` reads them. With a `gap` before it,
+// `GMT` ignores what follows too: `subParse` looks for `GMT` and its offset where the gap starts,
+// and only for a zone's name past it.
+fn zone_offset(text: String, at: mut usize, gap: bool) -> i64? {
     if starts_with_ci(text, at, 117, 116, 99) {
         return some(0)
     }
@@ -1407,7 +1450,7 @@ fn zone_offset(text: String, at: mut usize) -> i64? {
         return some(if sign == 45 { -s } else { s })
     }
     at += 3
-    if at >= text.len() {
+    if gap or at >= text.len() {
         return some(0)
     }
     let sign = text.byte_at(at)
@@ -1829,11 +1872,52 @@ fn convert_players<L: NameLookup>(world: String?, lookup: mut L, found: mut List
 // The first of the player files' `names` that's `name` in any case, `equalsIgnoreCase`.
 fn file_named(names: List<String>, name: String) -> String? {
     for n in names {
-        if n.to_lower_root() == name.to_lower_root() {
+        if same_ignoring_case(n, name) {
             return some(n.copy())
         }
     }
     return none
+}
+
+// Java's `String.equalsIgnoreCase`: as many UTF-16 units each, and each letter the same once
+// both are folded as `fold` folds them.
+fn same_ignoring_case(a: String, b: String) -> bool {
+    if a.utf16_len() != b.utf16_len() {
+        return false
+    }
+    return folded(a) == folded(b)
+}
+
+// Each letter of `text` folded.
+fn folded(text: String) -> List<rune> {
+    var out = List<rune>()
+    for r in text.runes() {
+        out.push(fold(r))
+    }
+    return out
+}
+
+// A letter as Java's `equalsIgnoreCase` compares it: the lower case of its upper case, each one
+// letter for one. A letter whose upper case is longer, as `ß`'s is, keeps its own, and `İ`, whose
+// lower case is longer, is an `i`, as `Character.toLowerCase` has it.
+fn fold(r: rune) -> rune {
+    let upper = only_letter("{r}".to_upper_root()) ?? r
+    if upper == 'İ' {
+        return 'i'
+    }
+    return only_letter("{upper}".to_lower_root()) ?? r
+}
+
+// The letter `text` is, or `none` where it isn't one.
+fn only_letter(text: String) -> rune? {
+    var found: rune? = none
+    for r in text.runes() {
+        if found != none {
+            return none
+        }
+        found = some(r)
+    }
+    return found
 }
 
 // `movePlayerFile`: `old`'s `from.dat` moved to `folder`'s `to.dat`, the folder made where it
@@ -1855,6 +1939,9 @@ fn made_dir(path: String) -> bool {
         err(_) => false,
     }
 }
+
+/// Whether the world in `world` has player files from before 1.7.6, which `convert_old_users` moves.
+pub fn has_old_players(world: String) -> bool { return not old_player_names("{world}/players").is_empty() }
 
 // The names of the player files in the old `players` folder, those named `NAME.dat` with `.dat` in
 // any case, in the order it's listed in, but one named only `.dat`.

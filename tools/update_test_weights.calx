@@ -1,0 +1,220 @@
+module tools.update_test_weights
+
+// Fills in tools/test_weights.txt from the times CI printed in main's newest runs (CAL-2809):
+//
+//     calx run --release tools/update_test_weights.calx
+//
+// It needs `gh`, signed in. Pull requests don't add rows for their new tests, as any two that did
+// would clash in the file, so run this once a few new tests have been through main's deep checks.
+// A time that's still about right stays as it is, which keeps the change small.
+
+import std.fs.{glob, read_text, write_text}
+import std.path
+import std.process.{Command}
+import std.stats.{median}
+import tools.repo.{die, under}
+import tools.test_weights.{TestWeight, parse_test_weights}
+
+const REPO: str = "ellipog/calcite"
+/// How many of a test's newest times count, for each kind of job.
+const NEWEST: usize = 3
+/// How many of main's newest runs to look for them in, retries included. Most deep runs are put off
+/// and have none (CAL-3080).
+const RUNS: usize = 75
+
+/// The jobs whose names start with `job` in a workflow's runs, which run the tests in `mode`.
+struct Source {
+    workflow: String
+    job: String
+    mode: String
+}
+
+/// Each test's newest times, in seconds.
+type Times = Map<String, List<f64>>
+
+fn gh(argv: List<String>) -> String ! String {
+    let out = match Command.new("gh").args(argv.copy()).output() {
+        ok(o) => o,
+        err(e) => fail "running gh: {e}",
+    }
+    if not out.status.success() { fail "gh {argv.join(" ")}: {out.error_text().trim()}" }
+    return out.text().copy()
+}
+
+/// The times in a job's log: `ok   src/test/play.calx (release) [3.6s]`.
+fn read_times(log: String, mode: String) -> List<(String, f64)> {
+    var out: List<(String, f64)> = []
+    for line in log.lines() {
+        let (_, rest) = line.split_once("ok   src/test/") else continue
+        let (stem, time) = rest.split_once(".calx ({mode}) [") else continue
+        let (seconds, _) = time.split_once("s]") else continue
+        if let s = f64.parse(seconds) { out.push((stem.copy(), s)) }
+    }
+    return out
+}
+
+/// How slow the runner of a job was, next to the weights: one takes twice as long as another. None
+/// if too few of its tests have a weight to tell by.
+fn slowness(times: List<(String, f64)>, old: Map<String, TestWeight>, release: bool) -> f64? {
+    var ratios: List<f64> = []
+    for (stem, seconds) in times {
+        let row = old.find(stem) else continue
+        let weight = if release { row.release } else { row.debug }
+        // A short test's time says more about what ran beside it.
+        if weight >= 5000 { ratios.push(seconds * 1000.0 / f64.nearest(weight)) }
+    }
+    return if ratios.len() < 5 { none } else { median(ratios) }
+}
+
+/// Adds a job's times to `into`, as an average runner would have taken.
+fn add_times(into: mut Times, times: List<(String, f64)>, slow: f64) {
+    for (stem, seconds) in times {
+        if not into.contains(stem) { into.insert(stem.copy(), []) }
+        if into[stem].len() < NEWEST { into[stem].push(seconds / slow) }
+    }
+}
+
+/// Whether nearly every test has all the times that count. A new test never does.
+fn enough(times: Times) -> bool {
+    var full = 0usize
+    for (_, list) in times {
+        if list.len() == NEWEST { full += 1 }
+    }
+    return full > 0 and full * 10 >= times.len() * 9
+}
+
+/// The newest times of every test in main's runs. A cancelled job's log has those it got to.
+fn collect(source: Source, old: Map<String, TestWeight>) -> Times ! String {
+    var out: Times = Map()
+    let runs = try gh([String("api"), "repos/{REPO}/actions/workflows/{source.workflow}/runs?branch=main&per_page=100", String("--jq"), "[.workflow_runs[] | select(.event != \"pull_request\" and .conclusion != \"skipped\") | .id][:{RUNS}] | .[]"])
+    for run in runs.lines() {
+        if enough(out) { break }
+        let jobs = try gh([String("api"), "repos/{REPO}/actions/runs/{run}/jobs?per_page=100&filter=all", String("--jq"), "[.jobs[] | select((.name | startswith(\"{source.job}\")) and .status == \"completed\" and .conclusion != \"skipped\") | .id] | .[]"])
+        for job in jobs.lines() {
+            // A job that was cancelled before it started has no log.
+            let log = match gh([String("run"), String("view"), String("-R"), String(REPO), String("--job"), job.copy(), String("--log")]) {
+                ok(text) => text,
+                err(_) => continue,
+            }
+            let times = read_times(log, source.mode)
+            let slow = slowness(times, old, source.mode == "release") else continue
+            println("{source.job} {job}: {times.len()} tests, {slow:.2} times the weights")
+            add_times(mut out, times, slow)
+        }
+    }
+    return out
+}
+
+/// `now` in place of `was`, unless that's still about right.
+fn updated(was: u64, now: u64) -> u64 {
+    let apart = if now > was { now - was } else { was - now }
+    return if apart > (was / 4).max(2000) { now } else { was }
+}
+
+/// Seconds as milliseconds, to the tenth of a second a row has. At least one tenth, as tests that
+/// weigh nothing would all go to the same shard.
+fn tenths(seconds: f64) -> u64 {
+    return u64.wrap(i32.saturate(seconds * 10.0 + 0.5)).max(1) * 100
+}
+
+/// The middle of a test's times, or none without any.
+fn middle(times: Times, stem: String) -> f64? {
+    return if let list = times.find(stem) { median(list) } else { none }
+}
+
+/// The rows for the tests in `stems`. A new test gets one once it has a time in all three kinds of
+/// job. Debug is the middle of its Debug and Stack depth times.
+fn new_rows(stems: List<String>, old: Map<String, TestWeight>, release: Times, debug: Times, stack: Times) -> List<(String, TestWeight)> {
+    var out: List<(String, TestWeight)> = []
+    for stem in stems {
+        let r = middle(release, stem)
+        let d = middle(debug, stem)
+        let s = middle(stack, stem)
+        let both = if let a = d { if let b = s { some((a + b) / 2.0) } else { none } } else { none }
+        if let row = old.find(stem) {
+            var next = row
+            if let t = r { next.release = updated(row.release, tenths(t)) }
+            if let t = both { next.debug = updated(row.debug, tenths(t)) }
+            out.push((stem.copy(), next))
+        } else if let a = r {
+            if let b = both { out.push((stem.copy(), TestWeight { release: tenths(a), debug: tenths(b) })) }
+        }
+    }
+    return out
+}
+
+/// The file with these rows under the comment it starts with.
+fn write_rows(text: String, rows: List<(String, TestWeight)>) -> String {
+    var out = String()
+    for line in text.lines() {
+        if line.starts_with("#") { out.push_str("{line}\n") }
+    }
+    for (stem, w) in rows {
+        out.push_str("{stem} {w.release / 1000}.{w.release % 1000 / 100} {w.debug / 1000}.{w.debug % 1000 / 100}\n")
+    }
+    return out
+}
+
+fn update() ! String {
+    let file = under("tools/test_weights.txt")
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        _ => fail "can't read {file}",
+    }
+    let old = try parse_test_weights(text.copy())
+    var stems: List<String> = []
+    let tests = match glob(under("src/test/*.calx")) {
+        ok(f) => f,
+        err(e) => fail "listing the tests: {e}",
+    }
+    for test in tests {
+        stems.push(path.file_stem(test) ?? String())
+    }
+    stems.sort()
+    let release = try collect(Source { workflow: "rig.yml", job: "Release tests (ubuntu-latest", mode: "release" }, old)
+    let debug = try collect(Source { workflow: "rig-deep.yml", job: "Debug (ubuntu-latest", mode: "debug" }, old)
+    let stack = try collect(Source { workflow: "rig-deep.yml", job: "Stack depth (", mode: "debug" }, old)
+    let rows = new_rows(stems, old, release, debug, stack)
+    if let err(e) = write_text(file.copy(), write_rows(text, rows)) { fail "writing {file}: {e}" }
+    println("{rows.len()} rows, {old.len()} before")
+}
+
+pub fn main() {
+    if let err(e) = update() { die("update_test_weights: {e}") }
+}
+
+@test
+fn times_come_from_a_jobs_passing_tests() {
+    let log = "Debug\t2026-12-22T08:59:41Z ok   src/test/play.calx (debug) [197.5s]\nok   src/test/mob.calx (release) [2.0s]\nFAIL src/test/chat.calx (debug) [3.0s]\nok   src/README.md:12 (debug) [1.0s]\n"
+    assert(read_times(log, "debug") == [("play", 197.5)])
+    assert(read_times(log, "release") == [("mob", 2.0)])
+}
+
+@test
+fn a_slow_runner_changes_no_weight() {
+    var old = Map<String, TestWeight>()
+    var times: List<(String, f64)> = [("new", 40.0)]
+    for i in 0..5 {
+        old.insert("t{i}", TestWeight { release: 10000, debug: 50000 })
+        times.push(("t{i}", 100.0))
+    }
+    assert(slowness(times, old, false) == some(2.0))
+    assert(slowness(times[..4].copy(), old, false) == none, "four tests don't tell")
+    var seen: Times = Map()
+    for _ in 0..4 { add_times(mut seen, times, 2.0) }
+    assert(seen["new"] == [20.0, 20.0, 20.0] and enough(seen))
+    let rows = new_rows(["new", "t0", "t9"], old, seen, seen, seen)
+    assert(write_rows("# One.\n# Two.\nt9 1.0 1.0\n", rows) == "# One.\n# Two.\nnew 20.0 20.0\nt0 50.0 50.0\n")
+}
+
+@test
+fn a_time_that_is_about_right_stays() {
+    assert(updated(10000, 12400) == 10000 and updated(10000, 12600) == 12600 and updated(10000, 7400) == 7400)
+    assert(updated(300, 2200) == 300 and updated(300, 2400) == 2400)
+    // One kind of job without a time leaves the row alone, and gives a new test none.
+    let old = parse_test_weights("play 10.0 50.0\n")!
+    var seen: Times = Map()
+    add_times(mut seen, [("play", 20.0), ("new", 1.0)], 1.0)
+    let rows = new_rows(["new", "play"], old, seen, seen, Map())
+    assert(write_rows("", rows) == "play 20.0 50.0\n")
+}

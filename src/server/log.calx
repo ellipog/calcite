@@ -11,7 +11,7 @@ module server.log
 import server.console.{ConsoleInput, StopNote}
 import server.dashboard.{Place, ToConsole, draw_dashboard_in}
 import server.i18n.{plugin_invalid_provider_starts}
-import server.i18n.{Locale, ParkLine, StoreLine, card_accounts_offline, card_accounts_offline_hint, card_accounts_online, card_accounts_velocity, card_label_accounts, card_label_address, card_label_players, card_label_world, card_made_files, card_players_max, card_players_whitelist_count, card_players_whitelist_empty, card_players_whitelist_empty_hint, card_ready_in, card_world_line, console_unsigned, display_width}
+import server.i18n.{CardLine, Locale, ParkLine, StoreLine, card_accounts_offline, card_accounts_offline_hint, card_accounts_online, card_accounts_velocity, card_label_accounts, card_label_address, card_label_players, card_label_world, card_made_files, card_players_max, card_players_whitelist_count, card_players_whitelist_empty, card_players_whitelist_empty_hint, card_ready_in, card_world_line, console_unsigned, display_width}
 import server.crash.{ContainedReport, ContainedTarget}
 import server.log_file.{FileLine, FileWriter, ToFile}
 import server.paint.{Colors, Hue, badge, paint, strong, terminal_colors}
@@ -46,6 +46,8 @@ pub enum Look {
     Store(StoreLine)
     /// A parked partial-save warning line, in the language the console has as it's shown (CAL-1879).
     Park(ParkLine)
+    /// What there's to say of the graphics card that generates chunks, in that language too (D2619).
+    Card(CardLine)
     InvalidProviderStarts(String, i32, i32, String)
     /// Not shown: a step vanilla logs that tells whoever runs the server nothing new, or that
     /// the card shows instead.
@@ -177,6 +179,7 @@ pub fn styled_in(at: Timestamp, offset: i32, level: Level, message: String, look
         },
         Look.Store(s) => words = s.words(loc),
         Look.Park(p) => words = p.words(loc),
+        Look.Card(c) => words = c.words(loc),
         Look.InvalidProviderStarts(id, x, z, reason) => words = plugin_invalid_provider_starts(loc, id, x, z, reason),
         Look.Quiet => return none,
     }
@@ -336,7 +339,7 @@ pub struct Log {
     file_buf: String = String()
     file_buf_at: Timestamp = Timestamp { unix_ms: 0 }
     // What's said in words since `copy_said`, till `take_said`, where it is.
-    said: List<String>? = none
+    said: List<(Level, String)>? = none
 }
 
 // What was logged while the log was held, as it was to be logged.
@@ -549,12 +552,12 @@ impl Log {
     /// player's chat, join or leave, nor a quiet one, as the console's language has it, till
     /// `take_said`: what a restart said, for the player who asked for it (CAL-909).
     pub fn copy_said(mut self) {
-        self.said = some(List<String>())
+        self.said = some(List<(Level, String)>())
     }
 
     /// What was said since `copy_said`, in order, and no more copies kept.
-    pub fn take_said(mut self) -> List<String> {
-        return self.said.take() ?? List<String>()
+    pub fn take_said(mut self) -> List<(Level, String)> {
+        return self.said.take() ?? List<(Level, String)>()
     }
 
     pub fn write(mut self, thread: String, level: Level, message: String, look: Look) {
@@ -564,8 +567,8 @@ impl Log {
         }
         if let kept = mut self.said {
             match look {
-                Look.Plain => kept.push(message.copy()),
-                Look.Words(w) => kept.push(w.copy()),
+                Look.Plain => kept.push((level, message.copy())),
+                Look.Words(w) => kept.push((level, w.copy())),
                 _ => {},
             }
         }
@@ -732,10 +735,10 @@ fn copy_said_keeps_server_lines_in_words() {
     log.hold()
     log.write(String("Server thread"), Level.Info, String("held"), Look.Plain)
     let while_held = log.take_said()
-    assert(while_held == [String("Restart failed"), card_accounts_offline(Locale.Nb)], "kept {while_held}")
+    assert(while_held == [(Level.Warn, String("Restart failed")), (Level.Warn, card_accounts_offline(Locale.Nb))], "kept {while_held}")
     log.copy_said()
     log.release()
-    assert(log.take_said() == [String("held")], "a held line wasn't kept once released")
+    assert(log.take_said() == [(Level.Info, String("held"))], "a held line wasn't kept once released")
     log.write(String("Server thread"), Level.Info, String("after"), Look.Plain)
     assert(log.take_said().is_empty(), "lines were kept after take_said")
 }
@@ -746,6 +749,10 @@ pub struct OverloadWarning {
     pub skipped_ticks: u64
     pub window_s: u64
     pub avg_ms: u64
+    /// How many ticks the server fell behind in: none when most of the delay came between two, as when
+    /// its machine was paused. Then there's no window and no average either, as they'd blame the
+    /// ticks (CAL-2929).
+    pub ticks: u64 = 0
 }
 
 /// Tracks vanilla's overload warning throttle and the backlog window used to report average
@@ -755,12 +762,14 @@ pub struct OverloadTracker {
     last_warning: u64 = 0
     window_start: u64 = 0
     ticks: u64 = 0
+    // When the last tick was done.
+    last_done: u64 = 0
 }
 
 impl OverloadTracker {
     /// Starts tracking with the first tick scheduled at `first_next`.
     pub fn new(first_next: u64) -> OverloadTracker {
-        return OverloadTracker { last_warning: 0, window_start: first_next, ticks: 0 }
+        return OverloadTracker { last_warning: 0, window_start: first_next, ticks: 0, last_done: first_next }
     }
 
     /// Resets both the throttle and the backlog window (on sprints or hot restarts).
@@ -768,6 +777,7 @@ impl OverloadTracker {
         self.last_warning = next
         self.window_start = wall
         self.ticks = 0
+        self.last_done = wall
     }
 
     /// Checks whether the tick loop at `now` is behind `next` by more than vanilla's threshold
@@ -782,13 +792,14 @@ impl OverloadTracker {
         if behind > 1000000000 + 20 * step and (self.last_warning == 0 or (next >= self.last_warning and next - self.last_warning >= 10000000000 + 100 * step)) {
             let skipped = behind / step
             let window_ns = if now > self.window_start { now - self.window_start } else { 0 }
-            let window_s = if self.ticks > 0 { (window_ns + 500000000) / 1000000000 } else { 0 }
-            let avg_ms = if self.ticks > 0 { (window_ns / self.ticks + 500000) / 1000000 } else { 0 }
+            let ticks = if now.saturating_sub(self.last_done) > behind / 2 { 0u64 } else { self.ticks }
+            let window_s = if ticks > 0 { (window_ns + 500000000) / 1000000000 } else { 0 }
+            let avg_ms = if ticks > 0 { (window_ns / ticks + 500000) / 1000000 } else { 0 }
             next += skipped * step
             self.last_warning = next
             self.window_start = now
             self.ticks = 0
-            return some(OverloadWarning { behind_ms: behind / 1000000, skipped_ticks: skipped, window_s: window_s, avg_ms: avg_ms })
+            return some(OverloadWarning { behind_ms: behind / 1000000, skipped_ticks: skipped, window_s: window_s, avg_ms: avg_ms, ticks: ticks })
         }
         return none
     }
@@ -797,6 +808,7 @@ impl OverloadTracker {
     /// When the tick caught up (`done <= next`), resets the backlog window to `next` so idle
     /// wait time before the next tick is excluded.
     pub fn tick_done(mut self, done: u64, next: u64) {
+        self.last_done = done
         if done <= next {
             self.window_start = next
             self.ticks = 0

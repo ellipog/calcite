@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: The calcite_v1 functions in the task group.
+description: Run code later or on a timer, and cancel it.
 ---
 
 # Tasks
@@ -15,7 +15,7 @@ Schedules a task after a delay, once or repeating. Its captures travel with it, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 90 | 1.0 | region, global | none | `core` | version-resilient |
+| 90 | 1.0 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
@@ -38,7 +38,7 @@ Cancels a task.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 91 | 1.0 | region, global | none | `core` | version-resilient |
+| 91 | 1.0 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
@@ -49,3 +49,87 @@ int32_t calcite_v1_task_cancel(uint64_t ctx, uint64_t task);
 | `task` | [`handle:task`](README.md#handles) | The task. |
 
 Returns 0 on success.
+
+## task_current
+
+Returns the task running this callback. Other calls give `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 453 | 1.72 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_current(uint64_t ctx, uint64_t* out);
+```
+
+Result: [`handle:task`](README.md#handles). The running task.
+
+## task_queued
+
+Checks whether this plugin's task is queued in this call's view. A stale or foreign task gives false.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 454 | 1.72 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_queued(uint64_t ctx, uint64_t task, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `task` | [`handle:task`](README.md#handles) | The task to check. |
+
+Result: `bool`. Whether a run is pending.
+
+## task_pending
+
+Lists this plugin's visible tasks, including changes in this call. Captures are private to the callback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 455 | 1.72 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layouts:TaskInfo`](types.md#taskinfo). One `TaskInfo` per pending task.
+
+## task_cancel_all
+
+Cancels this plugin's visible pending runs, whoever they follow, and the timers of `@every` too. The current callback continues. A failed call discards the cancellations.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 456 | 1.72 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+```
+
+Result: `u32`. How many tasks were canceled.
+
+## task_schedule_until_leave
+
+Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is provisional until the barrier. If the owner leaves while the task is pending, the task keeps its handle and is due to run `on_leave` once globally on the next task tick. The usual budget and cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never appears counts as gone after 600 ticks. A one-shot whose chunk isn't fully loaded when it's due stays pending and runs late, where `task_schedule` drops it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 556 | 1.159 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | What it follows. |
+| `key` | `u64` | The owner's handle. A player's entity follows the player. |
+| `delay` | `u32` | Ticks before it first runs. |
+| `period` | `u32` | Ticks between runs, or 0 to run once. |
+| `callback` | `u32` | The callback number the plugin's `on_call` gets. |
+| `on_leave` | `u32` | The callback number passed to `on_call` with the original captures. The callback runs globally without region access. |
+| `captures` | `bytes` | What the task needs when it runs, encoded by the plugin. |
+
+Result: [`handle:task`](README.md#handles). The task.

@@ -1,0 +1,197 @@
+/// Checks that what rides a plugin's entity is there when it's read again (CAL-3408): as its chunk
+/// unloads and loads, as the server starts again with the plugin, and as it starts without it and
+/// without the world's list of plugins' types, where the entity is gone and what rode it stands where
+/// it was. With the list they're kept, which `plugin_missing` checks (D2726). What `/summon` seats on
+/// one stays too, and a marker takes nothing still.
+module test.plugin_ridden_saved
+
+import plugin.loader.{PluginHost}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.env.{variable}
+import std.fs.{make_dir_all}
+import std.path.{join}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{all_loaded, plugin_server, probe, probe_settings, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const CODE: str = #"
+struct Probe { calls: i32 = 0 }
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = (ctx.token, what, input.len())
+        self.calls += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = (ctx.token, n, world.raw, player.raw)
+        self.calls += 1
+    }
+}
+"#
+
+const STILL: str = "NoAI:1b,Silent:1b,PersistenceRequired:1b"
+
+// Each of these and what it rides, or where it is where that's nothing, and how many crates there are.
+fn seats(rig: mut Rig) -> String {
+    var out = List<String>()
+    for who in ["summoned", "above", "low", "high", "beside", "under", "over", "marked", "Steve"] {
+        let one = if who == "Steve" { String("Steve") } else { "@e[tag={who},limit=1]" }
+        if not answer(mut rig, "execute if entity {one}").contains("passed") {
+            out.push("{who} gone")
+            continue
+        }
+        var on: String? = none
+        for seat in ["a", "b", "c", "d", "e", "f", "low", "under"] {
+            if answer(mut rig, "execute as {one} on vehicle if entity @s[tag={seat}]").contains("passed") { on = some(String(seat)) }
+        }
+        if let seat = on {
+            out.push("{who} on {seat}")
+        } else if who == "Steve" {
+            out.push(String("Steve stands"))
+        } else {
+            let at = answer(mut rig, "data get entity {one} Pos")
+            out.push("{who} at {at[(at.find("[") ?? 0)..]}")
+        }
+    }
+    let crates = answer(mut rig, String("execute if entity @e[type=!pig,type=!chicken,type=!player,type=!marker]"))
+    return "{out.join(", ")}; crates: {crates}"
+}
+
+// A server on the world in `dir`, with the plugin or without it, and Steve there.
+fn started(dir: String, fresh: bool, with: bool) -> (Rig, usize) {
+    var settings = probe_settings(dir.copy(), ID, false, [])
+    if not with {
+        settings.dir = join(dir.copy(), "nothing")
+        make_dir_all(settings.dir.copy())!
+    }
+    var host = PluginHost.boot(settings, [], some(load_vanilla_data().registries.copy()))
+    if with { all_loaded(mut host, ID, []) }
+    var rig = plugin_server(host, dir.copy(), fresh, saving: true)
+    let players = join(dir, "world/players/data")
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players }))
+    rig.console("gamerule spawn_mobs false")
+    rig.server.server_started()
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode creative Steve")
+    if fresh { go(mut rig, steve, 2) }
+    rig.tick_n(40)
+    return (rig, steve)
+}
+
+// Sends the player `client` to `x`, gives them the chunks there and has them move.
+fn go(rig: mut Rig, client: usize, x: i32) {
+    rig.console("tp Steve {x} -60 3")
+    rig.accept_pending(client)
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(client, chunks_received())
+    }
+    rig.send(client, packet(ServerboundMovePlayerPos { x: f64(x), y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+}
+
+fn ride(rig: mut Rig, who: str, on: str) {
+    let said = answer(mut rig, "ride {who} mount @e[tag={on},limit=1]")
+    assert(said.contains("started riding"), "{who} on {on}: {said}")
+}
+
+// Makes them all, then has their chunk unload and load again.
+fn make(dir: String) {
+    let (made, steve) = started(dir, true, true)
+    var rig = made
+    var got = List<String>()
+    rig.console("summon probe:crate 3.5 -60 1.5 \{Tags:[a],Passengers:[\{id:pig,{STILL},Tags:[summoned]\}]\}")
+    rig.console("summon marker 3.5 -60 1.5 \{Tags:[a],Passengers:[\{id:pig,{STILL},Tags:[marked]\}]\}")
+    // A mob on a mob on one.
+    rig.console("summon probe:crate 5.5 -60 1.5 \{Tags:[b]\}")
+    rig.console("summon pig 5.5 -60 1.5 \{{STILL},Tags:[low]\}")
+    rig.console("summon chicken 5.5 -60 1.5 \{{STILL},Tags:[above]\}")
+    // One on another.
+    rig.console("summon probe:crate 7.5 -60 1.5 \{Tags:[c]\}")
+    rig.console("summon probe:crate 7.5 -60 1.5 \{Tags:[d]\}")
+    rig.console("summon pig 7.5 -60 1.5 \{{STILL},Tags:[high]\}")
+    // One that's ridden and rides.
+    rig.console("summon pig 9.5 -60 1.5 \{{STILL},Tags:[under]\}")
+    rig.console("summon probe:crate 9.5 -60 1.5 \{Tags:[f]\}")
+    rig.console("summon chicken 9.5 -60 1.5 \{{STILL},Tags:[over]\}")
+    // One that Steve leaves on, with a pig.
+    rig.console("summon probe:crate 3.5 -60 5.5 \{Tags:[e]\}")
+    rig.console("summon pig 3.5 -60 5.5 \{{STILL},Tags:[beside]\}")
+    ride(mut rig, "@e[tag=low,limit=1]", "b")
+    ride(mut rig, "@e[tag=above,limit=1]", "low")
+    ride(mut rig, "@e[tag=d,limit=1]", "c")
+    ride(mut rig, "@e[tag=high,limit=1]", "d")
+    ride(mut rig, "@e[tag=f,limit=1]", "under")
+    ride(mut rig, "@e[tag=over,limit=1]", "f")
+    ride(mut rig, "@e[tag=beside,limit=1]", "e")
+    rig.tick_n(2)
+    got.push(seats(mut rig))
+    go(mut rig, steve, 600)
+    rig.tick_n(40)
+    got.push("away: {answer(mut rig, String("execute if entity @e[type=pig]"))}")
+    go(mut rig, steve, 2)
+    rig.tick_n(20)
+    got.push(seats(mut rig))
+    ride(mut rig, "Steve", "e")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    got.push(seats(mut rig))
+    stopped(mut rig)
+    went(got, ["summoned on a, above on low, low on b, high on d, beside on e, under at [9.5d, -60.0d, 1.5d], over on f, marked gone, Steve stands; crates: Test passed. Count: 6", "away: Test failed", "summoned on a, above on low, low on b, high on d, beside on e, under at [9.5d, -60.0d, 1.5d], over on f, marked gone, Steve stands; crates: Test passed. Count: 6", "summoned on a, above on low, low on b, high on d, beside on e, under at [9.5d, -60.0d, 1.5d], over on f, marked gone, Steve on e; crates: Test passed. Count: 6"])
+}
+
+// The next start with the plugin: all as they were, Steve on theirs.
+fn again(dir: String) {
+    let (made, _) = started(dir, false, true)
+    var rig = made
+    let got = seats(mut rig)
+    stopped(mut rig)
+    went([got], ["summoned on a, above on low, low on b, high on d, beside on e, under at [9.5d, -60.0d, 1.5d], over on f, marked gone, Steve on e; crates: Test passed. Count: 6"])
+}
+
+// And without it: no crate, and each mob where it sat, on what's left of what it rode.
+fn without(dir: String) {
+    let (made, _) = started(dir, false, false)
+    var rig = made
+    let got = seats(mut rig)
+    stopped(mut rig)
+    went([got], ["summoned at [3.5d, -59.0d, 1.5d], above on low, low at [5.5d, -59.0d, 1.5d], high at [7.5d, -58.0d, 1.5d], beside at [3.5d, -59.0d, 5.5d], under at [9.5d, -60.0d, 1.5d], over at [9.5d, -58.13125002384186d, 1.5d], marked gone, Steve stands; crates: Test failed"])
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_RIDDEN_MAKE") {
+        make(dir)
+        println("ok")
+        return
+    }
+    if let dir = variable("CALCITE_RIDDEN_AGAIN") {
+        again(dir)
+        println("ok")
+        return
+    }
+    if let dir = variable("CALCITE_RIDDEN_WITHOUT") {
+        without(dir)
+        println("ok")
+        return
+    }
+    let built = live_fixture("ridden_saved", ID, probe("AbiError, REGISTRY_ENTITY_TYPE", CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+    // A plugin binds once in a process, so each start has its own.
+    run_child("plugin_ridden_saved", "CALCITE_RIDDEN_MAKE", built, keep: true)
+    run_child("plugin_ridden_saved", "CALCITE_RIDDEN_AGAIN", built, keep: true)
+    run_child("plugin_ridden_saved", "CALCITE_RIDDEN_WITHOUT", built)
+    println("ok")
+}

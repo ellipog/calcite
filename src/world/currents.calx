@@ -28,6 +28,8 @@ pub struct Current {
 /// each, `isEyeInFluid`, and their currents.
 pub struct InFluids {
     pub any: bool = false
+    pub scanned: bool = false
+    pub dry_box: bool = false
     pub water: f64 = 0.0
     pub lava: f64 = 0.0
     pub water_eyes: bool = false
@@ -36,6 +38,59 @@ pub struct InFluids {
     pub swimmable_eyes: bool = false
     pub water_current: Current = Current()
     pub lava_current: Current = Current()
+    /// The plugins' fluids it's in that are liquids to it, one of each (CAL-2676).
+    pub others: List<OwnSeen> = List<OwnSeen>()
+}
+
+/// A plugin's fluid an entity is in, `EntityFluidInteraction.Tracker`: how deep, whether its eyes
+/// are in it, and its current.
+pub struct OwnSeen {
+    pub fluid: u32
+    pub depth: f64 = 0.0
+    pub eyes: bool = false
+    pub current: Current = Current()
+}
+
+/// How a plugin's fluids are to what's in them (CAL-2676): how deep it is in any that's a liquid to
+/// it, in those like water, and in those of `#entity_floatable`; whether its eyes are in one like
+/// water; and the share of a fall that's left after a move in them.
+pub struct InOwn {
+    pub depth: f64 = 0.0
+    pub water: f64 = 0.0
+    pub floatable: f64 = 0.0
+    pub water_eyes: bool = false
+    pub fall_left: f64 = 1.0
+}
+
+/// What `seen`, the plugins' fluids found, come to together.
+pub fn in_own(f: Facts, seen: List<OwnSeen>) -> InOwn {
+    var out = InOwn()
+    if seen.is_empty() { return out }
+    let waters = f.own_waters()
+    let floatables = f.fluid_tag_mask(String("minecraft:entity_floatable"))
+    for s in seen {
+        let water = waters >> s.fluid & 1 != 0
+        if water { out.water_eyes = out.water_eyes or s.eyes }
+        if not (s.depth > 0.0) { continue }
+        out.depth = max(s.depth, out.depth)
+        if water { out.water = max(s.depth, out.water) }
+        if floatables >> s.fluid & 1 != 0 { out.floatable = max(s.depth, out.floatable) }
+        out.fall_left = out.fall_left.min(f.own_fluid_fall(s.fluid))
+    }
+    return out
+}
+
+/// The currents of `seen` together, `CurrentAccumulator.getImpulse` of each at
+/// `WaterFluid.getFlowScale`, which a fluid of a plugin has.
+pub fn own_impulse(seen: List<OwnSeen>, player: bool) -> (f64, f64, f64) {
+    var (x, y, z) = (0.0, 0.0, 0.0)
+    for s in seen {
+        let (dx, dy, dz) = current_impulse(s.current, 0.014, player)
+        x += dx
+        y += dy
+        z += dz
+    }
+    return (x, y, z)
 }
 
 /// What `blocks` hold that fluids flow by: the blocks of the tag `blocks_fluid_flow`, which a fluid
@@ -90,16 +145,20 @@ pub fn fluids_seen_in<B: CollisionBlocks>(f: Facts, w: FlowFacts, blocks: B, b: 
             has_fluid = has_fluid or blocks.fluid_sections(cx, cz, y0, y1)
         }
     }
+    // only a complete check of loaded chunks can certify an empty box
+    out.dry_box = true
     if not has_fluid {
         return out
     }
+    out.scanned = true
     let feet = b.min_y
     // Which fluids count as water and which as lava, by the fluid tags as they're bound now, as
     // `updateFluidHeightAndDoFluidPushing` is asked of `FluidTags.WATER` and then of
     // `FluidTags.LAVA`, so a fluid in both counts as both, and one in neither as neither (CAL-880).
-    let waters = f.fluid_tag_mask(String("minecraft:water"))
-    let lavas = f.fluid_tag_mask(String("minecraft:lava"))
-    let swimmables = f.fluid_tag_mask(String("minecraft:swimmable"))
+    let waters = f.water_tag_mask()
+    let lavas = f.lava_tag_mask()
+    let swimmables = f.swimmable_tag_mask()
+    let owned = f.own_liquids() & ~(waters | lavas)
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
@@ -108,6 +167,8 @@ pub fn fluids_seen_in<B: CollisionBlocks>(f: Facts, w: FlowFacts, blocks: B, b: 
                 if l.fluid == EMPTY_FLUID {
                     continue
                 }
+                // feet can cross the surface without changing the block bounds
+                out.dry_box = false
                 let bottom = f64(y)
                 let top = bottom + f64(height(f, blocks, l, x, y, z))
                 if top < inner.min_y {
@@ -118,14 +179,29 @@ pub fn fluids_seen_in<B: CollisionBlocks>(f: Facts, w: FlowFacts, blocks: B, b: 
                 let lava = lavas & bit != 0
                 let water = waters & bit != 0
                 let swimmable = swimmables & bit != 0
+                var eyes_in = false
                 if let (ex, ey, ez) = eyes {
                     if x == ex and z == ez and ey >= bottom and ey <= bottom + f64(camera_height(f, blocks, l, x, y, z)) {
+                        eyes_in = true
                         out.lava_eyes = out.lava_eyes or lava
                         out.water_eyes = out.water_eyes or water
                         out.swimmable_eyes = out.swimmable_eyes or swimmable
                     }
                 }
                 let depth = top - feet
+                if owned & bit != 0 {
+                    let at = out.others.position(|s| s.fluid == l.fluid) ?? out.others.len()
+                    if at == out.others.len() { out.others.push(OwnSeen { fluid: l.fluid }) }
+                    out.others[at].eyes = out.others[at].eyes or eyes_in
+                    out.others[at].depth = max(depth, out.others[at].depth)
+                    if swimmable { out.swimmable = true }
+                    if not still {
+                        let (fx, fy, fz) = flow(f, w, blocks, l, x, y, z)
+                        let so_far = out.others[at].depth
+                        add_flow(mut out.others[at].current, so_far, fx, fy, fz)
+                    }
+                    continue
+                }
                 if lava {
                     out.lava = max(depth, out.lava)
                 }

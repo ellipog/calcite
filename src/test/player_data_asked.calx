@@ -1,0 +1,107 @@
+/// A player's data asked for a field at a time, by a selector's `nbt=`, `/data get` and `/execute if
+/// data`, is what all their data has: Calcite only writes what's asked for.
+module test.player_data_asked
+
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped, use_item}
+
+const SAID: str = "P0 has the following entity data: "
+
+fn data_of(rig: mut Rig, path: String) -> Tag {
+    let reply = answer(mut rig, "data get entity P0{path}")
+    assert(reply.starts_with(SAID), "data get entity P0{path}: {reply}")
+    return match parse_snbt(reply[SAID.len()..]) {
+        ok(tag) => tag,
+        err(_) => panic("data get entity P0{path} isn't SNBT: {reply}"),
+    }
+}
+
+fn check(rig: mut Rig, command: String, want: bool) {
+    let reply = answer(mut rig, command.copy())
+    assert(reply.contains(if want { "Test passed" } else { "Test failed" }), "{command}: {reply}")
+}
+
+// Every field of the player's data asked for alone, and those of `needed` there. How many.
+fn check_fields(rig: mut Rig, needed: List<str>) -> usize {
+    let Tag.Compound(whole) = data_of(mut rig, "") else panic("a player's data isn't a compound")
+    for key in needed {
+        assert(whole.contains(String(key)), "the player has no {key}")
+    }
+    let version = whole["DataVersion"].to_snbt()
+    for (key, value) in whole {
+        assert(data_of(mut rig, " {key}") == value, "{key} asked for alone isn't {value.to_snbt()}")
+        check(mut rig, "execute if data entity P0 {key}", true)
+        let one = "\{{key}:{value.to_snbt()}\}"
+        check(mut rig, "execute if data entity P0 {one}", true)
+        check(mut rig, "execute if entity @a[nbt={one}]", true)
+        check(mut rig, "execute if entity @a[nbt=!{one}]", false)
+        // With another field, that they have or haven't.
+        let beside = value.to_snbt()
+        check(mut rig, "execute if entity @a[nbt=\{{key}:{beside},DataVersion:{version}\}]", true)
+        check(mut rig, "execute if entity @a[nbt=\{{key}:{beside},NotThere:1b\}]", false)
+        check(mut rig, "execute if data entity P0 \{{key}:{beside},NotThere:1b\}", false)
+    }
+    return whole.len()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("player-data-asked"), String("P0"), true)
+    var rig = made
+    for _ in 0..5 { rig.tick() }
+
+    // Nothing held: no `SelectedItem`.
+    check(mut rig, "execute if data entity P0 SelectedItem", false)
+    check(mut rig, "execute if entity @a[nbt=\{SelectedItem:\{\}\}]", false)
+    check(mut rig, "execute if entity @a[nbt=\{\}]", true)
+    check(mut rig, "execute if data entity P0 \{\}", true)
+
+    // A pearl thrown straight up, still in the air as the fields are read.
+    rig.console(String("item replace entity P0 weapon.mainhand with ender_pearl"))
+    rig.tick()
+    rig.send(0, use_item(1, 0.0, -90.0))
+    rig.tick()
+
+    for c in [
+        "item replace entity P0 weapon.mainhand with diamond_sword[enchantments=\{sharpness:5\}]",
+        "item replace entity P0 container.9 with shulker_box[container=[\{slot:0,item:\{id:\"minecraft:stick\",count:3\}\}]]",
+        "item replace entity P0 armor.head with iron_helmet",
+        "item replace entity P0 weapon.offhand with shield",
+        "item replace entity P0 enderchest.4 with emerald 7",
+        "effect give P0 speed 1000 2",
+        "attribute P0 max_health base set 30",
+        "recipe give P0 *",
+        "execute at P0 run summon pig ~ ~ ~ \{NoAI:1b,Tags:[\"mount\"]\}",
+        "ride P0 mount @e[tag=mount,limit=1]",
+    ] {
+        rig.console(String(c))
+    }
+    rig.tick()
+
+    let count = check_fields(mut rig, ["SelectedItem", "Inventory", "equipment", "EnderItems", "active_effects", "attributes", "recipeBook", "RootVehicle", "ender_pearls", "Pos", "OnGround"])
+    assert(count > 30, "only {count} fields")
+
+    // Below a field: what's in it, a field that has to match first, and a root that has to.
+    check(mut rig, "execute if data entity P0 SelectedItem.components", true)
+    check(mut rig, "execute if data entity P0 SelectedItem\{id:\"minecraft:diamond_sword\"\}", true)
+    check(mut rig, "execute if data entity P0 SelectedItem\{id:\"minecraft:stick\"\}", false)
+    check(mut rig, "execute if data entity P0 Inventory[\{Slot:9b\}].components", true)
+    check(mut rig, "execute if data entity P0 \{SelectedItem:\{id:\"minecraft:diamond_sword\"\}\}.Inventory[0]", true)
+    check(mut rig, "execute if data entity P0 \{SelectedItem:\{id:\"minecraft:stick\"\}\}.Inventory[0]", false)
+    check(mut rig, "execute if entity @a[nbt=\{EnderItems:[\{id:\"minecraft:emerald\",count:7\}],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}]", true)
+    let ground = data_of(mut rig, " OnGround").to_snbt()
+    let matched = data_of(mut rig, " \{OnGround:{ground}\}")
+    assert(matched == data_of(mut rig, ""), "a root that matches isn't all the data")
+
+    // Another entity's, a rider's too: what's there, and what isn't.
+    rig.console(String("execute at P0 run summon pig ~3 ~ ~ \{NoAI:1b,Passengers:[\{id:\"villager\",NoAI:1b,NoGravity:1b,Tags:[\"rider\"],data:\{k:7\}\}]\}"))
+    rig.tick()
+    for (path, there) in [("Health", true), ("NoGravity", true), ("Pos[2]", true), ("Pos[3]", false), ("Silent", false), ("data\{k:7\}", true), ("data\{k:8\}", false), ("VillagerData.type", true), ("NotThere", false)] {
+        check(mut rig, "execute if data entity @e[tag=rider,limit=1] {path}", there)
+    }
+
+    stopped(mut rig)
+    println("ok")
+}

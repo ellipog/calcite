@@ -10,11 +10,15 @@
 /// before the header is written.
 module storage.region
 
+import protocol.compression.{deflate_gzip_into_in_scratch, deflate_stored_gzip_into, deflate_stored_zlib_into, deflate_zlib_into_in_scratch, deflate_zlib_into_stateless}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.world.{temp_path}
-import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename, rename_synced, write, write_parts}
+import storage.world.{replace_file, temp_path}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
+import std.path.{parent_dir}
 import std.text.mutf8.{decode as utf_decode}
 import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, decompress_into as zlib_decompress}
 import world.pos.{ChunkPos}
@@ -50,6 +54,10 @@ const EXTERNAL_FLAG: u8 = 128
 // The most a chunk's bytes may inflate to: 32 MiB, far beyond a real chunk and the same limit
 // its rests have, so a small compressed stream can't expand to fill memory.
 const INFLATE_LIMIT: usize = 33554432
+// What the error for more than that says, by which it's known.
+const INFLATES_PAST: str = " inflates past "
+// About how many bytes of chunks `write_chunks_again` holds at once.
+const AGAIN_BYTES: usize = 8388608
 // Maximum capacity kept in `RegionFile.staging` after a batch write so huge batches don't pin RSS.
 const STAGING_KEEP_MAX: usize = 2097152
 
@@ -131,10 +139,22 @@ pub fn configured(name: String, lines: mut List<Entry>) -> Compression {
 /// it. Encoding takes the time, so it can be done on many threads, and the results written
 /// together.
 pub fn encode(payload: List<u8>, compression: Compression) -> List<u8> {
+    if let Compression.Gzip = compression {
+        if payload.len() <= 536870912usize {
+            var tmp = List<u8>()
+            return encode_cached_level(payload, Compression.Gzip, 6u32, mut tmp)
+        }
+    }
     var out: List<u8> = [0, 0, 0, 0, compression.id()]
     match compression {
         Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, 6, mut out),
-        Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut out),
+        Compression.Deflate => {
+            if payload.len() <= 536870912usize {
+                deflate_zlib_into_stateless(payload, mut out)
+            } else {
+                zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut out)
+            }
+        },
         Compression.Stored => {
             let m = payload.len()
             if m > 0 {
@@ -233,9 +253,30 @@ pub fn empty_stream(bytes: List<u8>) -> bool {
     }
 }
 
-/// Encodes `payload` into reusable `scratch` at deflate `level` (0 to 9 for gzip/deflate; ignored
-/// for stored/lz4) and returns a right-sized copy.
+/// Encodes `payload` into reusable `scratch` at deflate `level` (0 emits stored blocks, 1 to 6
+/// use the fast RFC 1951 deflater, 7 to 9 delegate to `std.zlib`; ignored for stored/lz4) and
+/// returns a right-sized copy.
 pub fn encode_cached_level(payload: List<u8>, compression: Compression, level: u32, scratch: mut List<u8>) -> List<u8> {
+    if let Compression.Stored = compression {
+        let m = payload.len()
+        let len = 5usize + m
+        let n = u32.wrap(len - 4usize)
+        var tight = List<u8>()
+        tight.reserve(len)
+        unsafe {
+            let dp = tight.as_mut_ptr()
+            dp.write(u8.wrap(n >> 24u32))
+            dp.add(1usize).write(u8.wrap(n >> 16u32))
+            dp.add(2usize).write(u8.wrap(n >> 8u32))
+            dp.add(3usize).write(u8.wrap(n))
+            dp.add(4usize).write(compression.id())
+            if m > 0usize {
+                _ = memcpy(dp.add(5usize), payload.as_ptr(), m)
+            }
+            tight.set_len(len)
+        }
+        return tight
+    }
     scratch.clear()
     scratch.push(0u8)
     scratch.push(0u8)
@@ -243,18 +284,25 @@ pub fn encode_cached_level(payload: List<u8>, compression: Compression, level: u
     scratch.push(0u8)
     scratch.push(compression.id())
     match compression {
-        Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, level, mut scratch),
-        Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, level, mut scratch),
-        Compression.Stored => {
-            let m = payload.len()
-            if m > 0 {
-                scratch.reserve(m)
-                unsafe {
-                    _ = memcpy(scratch.as_mut_ptr().add(5), payload.as_ptr(), m)
-                    scratch.set_len(5 + m)
-                }
+        Compression.Gzip => {
+            if level == 0u32 {
+                deflate_stored_gzip_into(payload, mut scratch)
+            } else if level <= 6u32 and payload.len() <= 536870912usize {
+                deflate_gzip_into_in_scratch(payload, mut scratch)
+            } else {
+                zlib_compress(payload, 0, payload.len(), Format.Gzip, level, mut scratch)
             }
         },
+        Compression.Deflate => {
+            if level == 0u32 {
+                deflate_stored_zlib_into(payload, mut scratch)
+            } else if level <= 6u32 and payload.len() <= 536870912usize {
+                deflate_zlib_into_in_scratch(payload, mut scratch)
+            } else {
+                zlib_compress(payload, 0, payload.len(), Format.Zlib, level, mut scratch)
+            }
+        },
+        Compression.Stored => {},
         Compression.Lz4 => lz4_compress(payload, 0, payload.len(), mut scratch),
     }
     let len = scratch.len()
@@ -296,6 +344,11 @@ impl ReadError {
 
     pub fn provider_whole(self) -> bool {
         return self.exception == "StorageProviderWholeReadException"
+    }
+
+    /// Whether the chunk isn't damaged, and only holds more than is read of one, `INFLATE_LIMIT` (CAL-2959).
+    pub fn too_large(self) -> bool {
+        return self.exception == "IOException" and self.message.contains(INFLATES_PAST)
     }
 }
 
@@ -585,8 +638,10 @@ pub struct RegionFile {
     path: String
     folder: String
     file: File? = none
-    // Whether it's been written since it was opened, so closing it syncs it.
+    // Whether it's been written since it was opened or a sync of it worked, so closing it syncs it.
     written: bool = false
+    // Whether the last write or clear got as far as the header.
+    pointed: bool = false
     // Each chunk's place, its first sector shifted left by 8 and its sector count, or 0 for
     // none, by `x + z * 32` in the region.
     offsets: List<i32>
@@ -600,6 +655,10 @@ pub struct RegionFile {
     external_files: [u64; 16] = [0u64; 16]
     // Whether `folder` has been scanned for this region's `.mcc` files.
     external_scanned: bool = false
+    // Whether `external_files` changed since `set_external_files` / open.
+    external_changed: bool = false
+    // Whether `external_files` fell back to all-1s after a failed directory scan (never sync back).
+    external_fallback: bool = false
     // Reusable 8 KiB header part so `write_header` allocates once per region file.
     header_parts: List<(u64, List<u8>)>? = none
     // Reusable staging buffer for coalescing contiguous sector-padded chunk writes
@@ -607,6 +666,8 @@ pub struct RegionFile {
     staging: List<u8>? = none
     // Lowest word index in `used` that might contain a free sector bit.
     first_free_word: usize = 0
+    // The chunks whose place in the header couldn't be right as it was opened, by `x + z * 32`, and why.
+    dropped: List<(usize, String)> = List<(usize, String)>()
 }
 
 impl RegionFile {
@@ -618,6 +679,48 @@ impl RegionFile {
     /// Loans a reusable staging buffer to this file for a pending write batch.
     pub fn set_staging(mut self, buf: own List<u8>?) {
         self.staging = buf
+    }
+
+    /// Whether `.mcc` presence for this region has already been populated.
+    pub fn has_external_scanned(self) -> bool {
+        return self.external_scanned
+    }
+
+    /// Seeds `.mcc` presence from a folder-wide scan so reopened regions avoid repeated `readdir`.
+    pub fn set_external_files(mut self, bits: [u64; 16]) {
+        self.external_files = bits
+        self.external_scanned = true
+        self.external_changed = false
+        self.external_fallback = false
+    }
+
+    /// Returns updated `.mcc` presence bits if this file created or removed an external chunk.
+    pub fn take_external_files_if_changed(mut self) -> [u64; 16]? {
+        if not self.external_changed or self.external_fallback {
+            return none
+        }
+        self.external_changed = false
+        return some(self.external_files)
+    }
+
+    /// 1,024-bit presence bitmap matching `offsets[i] != 0` without per-chunk coordinate math.
+    pub fn presence_bits(self) -> List<u64> {
+        var bits: List<u64> = [0u64; 16]
+        unsafe {
+            let op = self.offsets.as_ptr()
+            let bp = bits.as_mut_ptr()
+            for w in 0usize..16usize {
+                var mask = 0u64
+                let base = w << 6usize
+                for b in 0usize..64usize {
+                    if op.add(base + b).read() != 0 {
+                        mask |= 1u64 << u64(b)
+                    }
+                }
+                bp.add(w).write(mask)
+            }
+        }
+        return bits
     }
 
     /// The region file at `path`, in `folder`, where its chunks that have files of their own
@@ -671,18 +774,35 @@ impl RegionFile {
             let count = count_of(offset)
             if sector < 2 {
                 lines.push(Entry.warn("Region file {path} has invalid sector at index: {i}; sector {sector} overlaps with header"))
-                region.offsets[i] = 0
+                region.misplace(i, "sector {sector} overlaps with the header")
             } else if count == 0 {
                 lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; size has to be > 0"))
-                region.offsets[i] = 0
+                region.misplace(i, "it has no sectors")
             } else if i64(sector) * SECTOR > region.size {
                 lines.push(Entry.warn("Region file {path} has an invalid sector at index: {i}; sector {sector} is out of bounds"))
-                region.offsets[i] = 0
+                region.misplace(i, "sector {sector} is past the file's end")
             } else {
                 region.take(sector, count)
             }
         }
         return region
+    }
+
+    fn misplace(mut self, index: usize, why: own String) {
+        self.offsets[index] = 0
+        self.dropped.push((index, "its place in the region file is wrong: {why}"))
+    }
+
+    /// The chunks of this file, that of `region`, whose place in the header couldn't be right, each with
+    /// what was wrong, but for those written since.
+    pub fn misplaced(self, region: ChunkPos) -> List<(ChunkPos, String)> {
+        var out = List<(ChunkPos, String)>()
+        for (index, why) in self.dropped {
+            if self.offsets[index] != 0 { continue }
+            let i = i32.wrap(index)
+            out.push((ChunkPos { x: region.x * 32 + (i & 31), z: region.z * 32 + (i >> 5) }, why.copy()))
+        }
+        return out
     }
 
     /// Whether the header has a place for the chunk, as `hasChunk`.
@@ -719,7 +839,8 @@ impl RegionFile {
         return stream >= 0 and stream <= SECTOR * i64(count_of(offset))
     }
 
-    /// When the chunk was last saved or cleared, in seconds since 1970, or 0 if it never was.
+    /// When the chunk was last saved or cleared, in seconds since 1970, or 0 if it never was. A file's
+    /// `saved_times` are the same.
     pub fn timestamp(self, pos: ChunkPos) -> i32 {
         return self.timestamps[index_of(pos)]
     }
@@ -808,6 +929,31 @@ impl RegionFile {
     }
 
     fn write_pending(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+        // Each large chunk's bytes, in a file of their own until the header has its place, and where it
+        // goes then. A write that fails before that removes them, where vanilla leaves them: on a full
+        // disk they'd take the room that what comes next needs (CAL-2940). From then on they may be the
+        // chunk's only copy. What was written past the file's end goes too, for the same reason.
+        var moved: List<(usize, String, String)> = []
+        self.pointed = false
+        let size = self.size
+        match self.write_moving(mut pending, now, sync, mut moved, mut lines) {
+            ok => {},
+            err(e) => {
+                if not self.pointed {
+                    for (_, temporary, _) in moved {
+                        match remove_file(temporary) {
+                            ok => {},
+                            err(_) => {},
+                        }
+                    }
+                    if self.cut_to(size) { self.size = size }
+                }
+                fail e
+            },
+        }
+    }
+
+    fn write_moving(mut self, pending: mut List<(ChunkPos, List<u8>)>, now: i32, sync: bool, moved: mut List<(usize, String, String)>, lines: mut List<Entry>) ! FsError {
         self.ensure_external_files()
         var raw_off = List<u64>()
         var raw_padded = List<usize>()
@@ -819,9 +965,8 @@ impl RegionFile {
         raw_data.reserve(n_pending)
         order.reserve(n_pending)
         var freed: List<i32> = []
-        var gone: List<(usize, String)> = []
+        var gone: List<(usize, i32, String)> = []
         let old_size = self.size
-        var moved: List<(String, String)> = []
         while let item = pending.pop() {
             let (pos, data) = item
             let i = index_of(pos)
@@ -845,17 +990,26 @@ impl RegionFile {
                     _ = memcpy(outside.as_mut_ptr(), data.as_ptr().add(5), out_len)
                     outside.set_len(out_len)
                 }
-                // With `sync`, the temporary file is synced before the header is written, and the
-                // move is synced before the write returns (D188). Its temporary file
+                // The temporary file is synced before the header is written, and the move is synced
+                // before the write returns (D188). Without `sync` too, as nothing syncs this file later
+                // the way it does the region file (CAL-2864). Its temporary file
                 // `tmp<a random unsigned long>.tmp` beside it,
                 // `Files.createTempFile(externalFileDir, "tmp", null)` (CAL-1128).
-                let temporary = temp_path("{self.folder}/tmp", ".tmp")
-                try write(temporary, outside)
-                if sync {
-                    try write_parts(temporary, [], true)
+                // The header only names the last write. Put its bytes in the first move for
+                // this chunk in case a later move fails before the batch finishes.
+                var move_at = moved.len()
+                for j in 0usize..moved.len() {
+                    if moved[j].2 == external {
+                        move_at = j
+                        break
+                    }
                 }
-                self.set_external(i)
-                moved.push((temporary, external))
+                if move_at == moved.len() {
+                    moved.push((i, temp_path("{self.folder}/tmp", ".tmp"), external))
+                }
+                let temporary = moved[move_at].1.copy()
+                try write(temporary, outside)
+                try write_parts(temporary, [], true)
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
                 let padded_len = usize.wrap(SECTOR)
                 let off = u64.wrap(i64(at) * SECTOR)
@@ -873,8 +1027,8 @@ impl RegionFile {
                 raw_padded.push(padded_len)
                 raw_data.push(some(data))
                 self.grow(i64(at) * SECTOR + i64.wrap(dlen))
-                if self.has_external(i) {
-                    gone.push((i, self.external_path(pos)))
+                if self.has_external(i) or moved.any(|m| m.0 == i) {
+                    gone.push((i, at, self.external_path(pos)))
                 }
             }
             self.offsets[i] = (at << 8) | i32.wrap(count)
@@ -915,7 +1069,20 @@ impl RegionFile {
                 rj += 1usize
             }
             if rj == ri + 1usize {
-                parts.push((run_start, raw_data[first_idx].take()!))
+                var chunk = raw_data[first_idx].take()!
+                let pad_len = raw_padded[first_idx]
+                if rj == total_items and pad_len > chunk.len() {
+                    // Single new chunk strictly past old EOF: pad in place to avoid a separate
+                    // 1-byte `pwrite` syscall from `self.pad`.
+                    let dlen = chunk.len()
+                    chunk.reserve(pad_len - dlen)
+                    unsafe {
+                        _ = memset(chunk.as_mut_ptr().add(dlen), 0, pad_len - dlen)
+                        chunk.set_len(pad_len)
+                    }
+                    self.grow(i64.wrap(run_end))
+                }
+                parts.push((run_start, chunk))
                 ri = rj
                 continue
             }
@@ -974,15 +1141,18 @@ impl RegionFile {
         if let e = write_err {
             fail e
         }
+        self.pointed = true
         try self.write_header(sync)
-        for (temporary, external) in moved {
-            if sync {
-                try rename_synced(temporary, external)
-            } else {
-                try rename(temporary, external)
-            }
+        for (mi, temporary, external) in moved {
+            try rename_synced(temporary, external)
+            self.set_external(mi)
         }
-        for (ei, external) in gone {
+        for (ei, at, external) in gone {
+            // A later write of the same chunk may have put it back outside. No sector is
+            // reused in a batch, so only the last write can still have its place in the header.
+            if sector_of(self.offsets[ei]) != at {
+                continue
+            }
             try remove_if_there(external)
             self.clear_external(ei)
         }
@@ -1002,6 +1172,7 @@ impl RegionFile {
         self.ensure_external_files()
         self.offsets[i] = 0
         self.timestamps[i] = now
+        self.pointed = true
         try self.write_header(sync)
         if self.has_external(i) {
             try remove_if_there(self.external_path(pos))
@@ -1012,15 +1183,28 @@ impl RegionFile {
 
     /// What's written of the file forced to the disk, as `RegionFile.flush` forces it,
     /// `file.force(true)` (CAL-1130).
-    pub fn sync(self) ! FsError {
+    pub fn sync(mut self) ! FsError {
         if let file = self.file {
             try file.sync()
         }
+        self.written = false
+    }
+
+    /// Whether something was written that no sync of the file covers.
+    pub fn is_late(self) -> bool {
+        return self.written
+    }
+
+    /// Whether the last write or clear got as far as the header. One that failed after that can't be told from
+    /// one that worked by reading the file again: what's there may not be on the disk.
+    pub fn is_pointed(self) -> bool {
+        return self.pointed
     }
 
     /// Pads the file to whole sectors, syncs it and closes it, as vanilla does when it closes one.
     /// Each write pads it, so padding only changes a file that was short of a sector when it was
-    /// opened, and a file that wasn't written isn't synced. It's closed even if that fails.
+    /// opened, and a file that wasn't written isn't synced. It's closed even if that fails, and synced
+    /// even if it can't be padded, as what was written before may not be on the disk (CAL-2864).
     pub fn close(mut self) ! FsError {
         var parts: List<(u64, List<u8>)> = []
         self.pad(mut parts)
@@ -1033,10 +1217,10 @@ impl RegionFile {
             }
         }
         if let file = self.file.take() {
-            if self.written and failed == none {
+            if self.written {
                 match file.sync() {
                     ok => {},
-                    err(e) => failed = some(e),
+                    err(e) => if failed == none { failed = some(e) },
                 }
             }
             match file.close() {
@@ -1076,9 +1260,20 @@ impl RegionFile {
         self.written = true
         if let file = self.file {
             try file.write_parts(parts, sync)
-            return
+        } else {
+            try write_parts(self.path, parts, sync)
         }
-        try write_parts(self.path, parts, sync)
+        if sync {
+            self.written = false
+        }
+    }
+
+    // Takes what's past the first `size` bytes off the file, where it's longer, and says whether it did. Where
+    // that fails it stays, as nothing points at it.
+    fn cut_to(self, size: i64) -> bool {
+        let file = self.file else return false
+        let ok(now) = file.size() else return false
+        return i64.wrap(now) > size and set_length(file.raw(), size)
     }
 
     fn file_size(self) -> i64 ! FsError {
@@ -1168,6 +1363,7 @@ impl RegionFile {
         self.external_scanned = true
         let coords = region_coords_of(self.path) else {
             self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+            self.external_fallback = true
             return
         }
         let (rx, rz) = coords
@@ -1175,6 +1371,7 @@ impl RegionFile {
             ok(n) => n,
             err(_) => {
                 self.external_files = [0xFFFFFFFFFFFFFFFFu64; 16]
+                self.external_fallback = true
                 return
             },
         }
@@ -1203,12 +1400,20 @@ impl RegionFile {
 
     fn set_external(mut self, index: usize) {
         let w = index >> 6
-        self.external_files[w] = self.external_files[w] | (1u64 << u64(index & 63usize))
+        let bit = 1u64 << u64(index & 63usize)
+        if (self.external_files[w] & bit) == 0u64 {
+            self.external_files[w] = self.external_files[w] | bit
+            self.external_changed = true
+        }
     }
 
     fn clear_external(mut self, index: usize) {
         let w = index >> 6
-        self.external_files[w] = self.external_files[w] & ~(1u64 << u64(index & 63usize))
+        let bit = 1u64 << u64(index & 63usize)
+        if (self.external_files[w] & bit) != 0u64 {
+            self.external_files[w] = self.external_files[w] & ~bit
+            self.external_changed = true
+        }
     }
 
     fn external_path(self, pos: ChunkPos) -> String {
@@ -1256,26 +1461,51 @@ impl RegionFile {
     }
 
     fn take(mut self, from: i32, count: i32) {
-        for s in from..from + count {
-            let w = usize.wrap(s >> 6)
-            while self.used.len() <= w {
-                self.used.push(0)
-            }
-            self.used[w] = self.used[w] | (1u64 << u64.wrap(s & 63))
+        if count <= 0 {
+            return
+        }
+        var cur = usize.wrap(from)
+        var rem = usize.wrap(count)
+        let last_w = (cur + rem - 1usize) >> 6usize
+        while self.used.len() <= last_w {
+            self.used.push(0u64)
+        }
+        while rem > 0usize {
+            let w = cur >> 6usize
+            let bit = cur & 63usize
+            let avail = 64usize - bit
+            let take_n = if rem < avail { rem } else { avail }
+            let mask = if take_n == 64usize { ~0u64 } else { ((1u64 << u64(take_n)) - 1u64) << u64(bit) }
+            self.used[w] = self.used[w] | mask
+            cur += take_n
+            rem -= take_n
         }
     }
 
     fn free(mut self, from: i32, count: i32) {
-        for s in from..from + count {
-            let w = usize.wrap(s >> 6)
-            if w < self.used.len() {
-                let prev = self.used[w]
-                let next = prev & ~(1u64 << u64.wrap(s & 63))
-                self.used[w] = next
-                if next != prev and w < self.first_free_word {
-                    self.first_free_word = w
-                }
+        if count <= 0 {
+            return
+        }
+        var cur = usize.wrap(from)
+        var rem = usize.wrap(count)
+        let n = self.used.len()
+        while rem > 0usize {
+            let w = cur >> 6usize
+            if w >= n {
+                return
             }
+            let bit = cur & 63usize
+            let avail = 64usize - bit
+            let free_n = if rem < avail { rem } else { avail }
+            let mask = if free_n == 64usize { ~0u64 } else { ((1u64 << u64(free_n)) - 1u64) << u64(bit) }
+            let prev = self.used[w]
+            let next = prev & ~mask
+            self.used[w] = next
+            if next != prev and w < self.first_free_word {
+                self.first_free_word = w
+            }
+            cur += free_n
+            rem -= free_n
         }
     }
 
@@ -1353,26 +1583,30 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
         return (false, none)
     }
     let limit = INFLATE_LIMIT
-    let est = ((to - from) * 4usize).max(4096usize).min(262144usize)
-    out.reserve(est)
     var cut: ReadError? = none
     var stopped = false
     match compression {
         // A stream that wants a dictionary ends where it asks, as `InflaterInputStream` ends it.
         // One that ends early fails where its reader asks for more than it gave, `fill`, as does
         // a gzip stream's trailer, which is read past its data.
-        Compression.Gzip => match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(ZipError.Dictionary) => {},
-            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
-            err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
-            err(e) => fail zip_error(e, true),
+        Compression.Gzip => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match zlib_decompress(bytes, from, to, Format.Gzip, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(ZipError.Dictionary) => {},
+                err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, true)),
+                err(ZipError.Checksum) => cut = some(zip_error(ZipError.Checksum, true)),
+                err(e) => fail zip_error(e, true),
+            }
         },
-        Compression.Deflate => match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(ZipError.Dictionary) => {},
-            err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
-            err(e) => fail zip_error(e, false),
+        Compression.Deflate => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match zlib_decompress(bytes, from, to, Format.Zlib, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(ZipError.Dictionary) => {},
+                err(ZipError.Truncated) => cut = some(zip_error(ZipError.Truncated, false)),
+                err(e) => fail zip_error(e, false),
+            }
         },
         Compression.Stored => {
             let n = to - from
@@ -1384,14 +1618,17 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
                 }
             }
         },
-        Compression.Lz4 => match lz4_decompress(bytes, from, to, limit, mut out) {
-            ok(ended) => stopped = not ended,
-            err(Lz4Error.Truncated) => fail ReadError { exception: String("EOFException"), message: String("Stream ended prematurely") },
-            err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
+        Compression.Lz4 => {
+            out.reserve(((to - from) * 4usize).max(4096usize).min(262144usize))
+            match lz4_decompress(bytes, from, to, limit, mut out) {
+                ok(ended) => stopped = not ended,
+                err(Lz4Error.Truncated) => fail ReadError { exception: String("EOFException"), message: String("Stream ended prematurely") },
+                err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
+            }
         },
     }
     if stopped {
-        fail ReadError { exception: String("IOException"), message: "Chunk {show(pos)} inflates past {limit} bytes" }
+        fail ReadError { exception: String("IOException"), message: "Chunk {show(pos)}{INFLATES_PAST}{limit} bytes" }
     }
     return (true, cut)
 }
@@ -1488,6 +1725,55 @@ fn sectors_for(n: usize) -> i64 {
     return (i64.wrap(n) + SECTOR - 1) / SECTOR
 }
 
+/// When each chunk of the region file at `path` was last saved or cleared, by `index_of` its place, in
+/// seconds since 1970, or 0 if it never was, without opening the file as a region.
+pub fn saved_times(path: String) -> List<i32> ! FsError {
+    let header = try read_part(path, 4096, 4096)
+    var times = List<i32>()
+    for i in 0..1024usize { times.push(int_at(header, i * 4)) }
+    return times
+}
+
+/// Puts the chunks at `positions` on the disk once more as the region file at `path` shows them, if there's one:
+/// their bytes where they are, with the file of its own of one that has it, then the header, by which others are
+/// gone. It reads as it did after, also when each was saved. After a sync that failed, the system goes on
+/// showing what never got to the disk (CAL-2953).
+pub fn write_chunks_again(path: String, positions: List<ChunkPos>) ! FsError {
+    let header = match read_part(path, 0, HEADER) {
+        ok(b) => b,
+        err(FsError.NotFound) => return,
+        err(e) => fail e,
+    }
+    if header.is_empty() { return }
+    let folder = parent_dir(path) ?? String(".")
+    var parts = List<(u64, List<u8>)>()
+    var held: usize = 0
+    for pos in positions {
+        let entry = int_at(header, index_of(pos) * 4)
+        if entry == 0 { continue }
+        let from = u64.wrap(i64(sector_of(entry)) * SECTOR)
+        let bytes = try read_part(path, from, usize.wrap(i64(count_of(entry)) * SECTOR))
+        if bytes.is_empty() { continue }
+        if bytes.len() >= 5 and bytes[4] & EXTERNAL_FLAG != 0 {
+            let beside = "{folder}/c.{pos.x}.{pos.z}.mcc"
+            match read(beside.copy()) {
+                ok(b) => try replace_file(beside, b, anew: true),
+                err(FsError.NotFound) => {},
+                err(e) => fail e,
+            }
+        }
+        held += bytes.len()
+        parts.push((from, bytes))
+        if held >= AGAIN_BYTES {
+            try write_parts(path, parts, true)
+            parts = List<(u64, List<u8>)>()
+            held = 0
+        }
+    }
+    if not parts.is_empty() { try write_parts(path, parts, true) }
+    try write_parts(path, [(0, header)], true)
+}
+
 fn int_at(bytes: List<u8>, at: usize) -> i32 {
     if at + 4 > bytes.len() {
         return 0
@@ -1517,4 +1803,25 @@ fn put_int(out: mut List<u8>, v: i32) {
 // custom one, 127 (CAL-1128).
 fn known_version(id: u8) -> bool {
     return Compression.from_id(id) != none or id == 127
+}
+
+// Makes the open file `handle` `size` bytes long, and says whether that worked: `ftruncate`, and on Windows
+// `SetFileInformationByHandle` with `FileEndOfFileInfo`. std.fs can't yet. The library is left open, as every
+// thread's panic traces are written out to close one (CAL-2578).
+fn set_length(handle: i64, size: i64) -> bool {
+    let name = if os() == "windows" { "kernel32.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    let lib = match unsafe { CLibrary.open(name) } {
+        ok(l) => l,
+        err(_) => return false,
+    }
+    return unsafe {
+        if os() == "windows" {
+            let end: List<i64> = [size]
+            let f = lib.symbol("SetFileInformationByHandle").to_fn<extern "C" fn(usize, i32, *const i64, u32) -> i32>()
+            f(usize.wrap(handle), 6, end.as_ptr(), 8) != 0
+        } else {
+            let f = lib.symbol("ftruncate").to_fn<extern "C" fn(i32, i64) -> i32>()
+            f(i32.wrap(handle), size) == 0
+        }
+    }
 }

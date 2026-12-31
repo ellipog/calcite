@@ -80,34 +80,49 @@ pub struct CiKey {
     pub key: RsaPublicKey
 }
 
+impl CiKey {
+    /// Why no token can be checked with it, or none: its ID isn't 1 to 128 printable ASCII
+    /// characters, its modulus isn't 256 to 512 bytes, or its exponent isn't 65537.
+    pub fn problem(self) -> String? {
+        if not key_id_ok(self.kid) {
+            return some("a key's ID isn't 1 to {ID_BYTES_MAX} printable ASCII characters")
+        }
+        if self.key.size() < 256 or self.key.size() > 512 {
+            return some("key `{self.kid}` doesn't have a modulus of 256 to 512 bytes")
+        }
+        if not exponent_ok(self.key) {
+            return some("key `{self.kid}` doesn't have 65537 as its exponent")
+        }
+        return none
+    }
+}
+
+/// Whether `kid` can be a key's ID: 1 to 128 printable ASCII characters.
+pub fn key_id_ok(kid: String) -> bool {
+    return printable(kid, ID_BYTES_MAX)
+}
+
 /// The keys a token may be signed with.
 pub struct CiKeys {
     keys: List<CiKey>
 }
 
 impl CiKeys {
-    /// `keys` as a key set, or why not: none at all, an ID that isn't 1 to 128 printable ASCII
-    /// characters or is given twice, or a key whose modulus isn't 256 to 512 bytes or whose
-    /// exponent isn't 65537.
+    /// `keys` as a key set, or why not: none at all, an ID given twice, or a key with a
+    /// `problem`.
     pub fn of(keys: own List<CiKey>) -> CiKeys ! String {
         if keys.is_empty() {
             fail "the key set holds no key"
         }
         var seen = Set<String>()
         for k in keys {
-            if not printable(k.kid.copy(), ID_BYTES_MAX) {
-                fail "a key's ID isn't 1 to {ID_BYTES_MAX} printable ASCII characters"
+            if let why = k.problem() {
+                fail why
             }
             if seen.contains(k.kid.copy()) {
                 fail "the key set holds `{k.kid}` twice"
             }
             seen.insert(k.kid.copy())
-            if k.key.size() < 256 or k.key.size() > 512 {
-                fail "key `{k.kid}` doesn't have a modulus of 256 to 512 bytes"
-            }
-            if not exponent_ok(k.key) {
-                fail "key `{k.kid}` doesn't have 65537 as its exponent"
-            }
         }
         return CiKeys { keys: keys }
     }
@@ -208,6 +223,36 @@ pub fn official(t: CiToken, w: OfficialWorkflow) -> bool {
 /// push or a release, never from a pull request, and matches it on `repository_owner_id` or
 /// `repository_id`, never on a name.
 pub fn verify_ci_token(token: String, keys: CiKeys, audience: String, now: i64) -> CiToken ! CiTokenProblem {
+    let t = try opened(token)
+    let holds = keys.verify(t.kid.copy(), t.signed, t.signature) else fail CiTokenProblem.UnknownKey(t.kid)
+    if not holds {
+        fail CiTokenProblem.Untrusted(String("the token's signature doesn't match its contents"))
+    }
+    return try claimed(t.payload, audience, now)
+}
+
+/// Why `verify_ci_token` wouldn't take `token` whatever the keys, or none. It doesn't look at the
+/// signature, so none says nothing about who made the token.
+pub fn ci_token_problem(token: String, audience: String, now: i64) -> CiTokenProblem? {
+    return match opened(token) {
+        ok(t) => match claimed(t.payload, audience, now) {
+            ok(_) => none,
+            err(p) => some(p),
+        },
+        err(p) => some(p),
+    }
+}
+
+// A token taken apart, its header checked and nothing else.
+struct Opened {
+    kid: String
+    // What the signature is over.
+    signed: List<u8>
+    signature: List<u8>
+    payload: List<u8>
+}
+
+fn opened(token: String) -> Opened ! CiTokenProblem {
     if token.len() > TOKEN_BYTES_MAX {
         fail malformed("the token is over {TOKEN_BYTES_MAX} bytes")
     }
@@ -232,13 +277,12 @@ pub fn verify_ci_token(token: String, keys: CiKeys, audience: String, now: i64) 
         fail malformed(String("the token's header has a `typ` other than JWT"))
     }
     let kid = printable_member(header, "kid", ID_BYTES_MAX) else fail malformed("the token's header has no key ID of 1 to {ID_BYTES_MAX} printable ASCII characters")
-    let signed = "{parts[0]}.{parts[1]}".to_bytes()
-    let holds = keys.verify(kid.copy(), signed, signature) else fail CiTokenProblem.UnknownKey(kid)
-    if not holds {
-        fail CiTokenProblem.Untrusted(String("the token's signature doesn't match its contents"))
-    }
+    return Opened { kid: kid, signed: "{parts[0]}.{parts[1]}".to_bytes(), signature: signature, payload: payload_bytes }
+}
 
-    let claims = try flat_object(payload_bytes, "payload")
+// What `payload` says, once its claims are GitHub Actions', for `audience`, at Unix time `now`.
+fn claimed(payload: own List<u8>, audience: String, now: i64) -> CiToken ! CiTokenProblem {
+    let claims = try flat_object(payload, "payload")
     if text(claims, "iss") != some(String(ISSUER)) {
         fail CiTokenProblem.Refused(String("the token isn't from GitHub Actions"))
     }

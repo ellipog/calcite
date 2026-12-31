@@ -8,11 +8,13 @@ import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
-import { profileNumbers, profileText } from '@/lib/i18n/profile';
+import { profileNoun, profileNumbers, profileText, profileTickTotal, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
-import { spacesUnits } from '@/lib/i18n/config';
+import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
+
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -21,7 +23,8 @@ function usePanel() {
 	const { locale, intl } = useLocale();
 	const labels = profilePhases(locale);
 	const phaseLabel = (id: string, fallback = id) => Object.hasOwn(labels, id) ? labels[id as PhaseId].label : fallback;
-	return { locale, intl, ui: profileText(locale), phaseLabel, ...profileNumbers(locale) };
+	const { milli, microSymbol } = unitsOf(locale);
+	return { locale, intl, ui: profileText(locale), milli, microSymbol, phaseLabel, ...profileNumbers(locale) };
 }
 
 function useCopy() {
@@ -51,7 +54,7 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 		<div className="wrap pt-14 pb-20 md:pt-20 md:pb-28">
 			<div className="grid gap-x-16 gap-y-14 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
 				<div className="grid content-start gap-8 md:gap-10">
-					<h1 className="font-display text-[clamp(52px,7vw,120px)] leading-[0.88] font-extrabold tracking-display">{dict.nav.profiler}</h1>
+					<h1 className="font-display text-[clamp(52px,7vw,120px)] leading-[0.88] font-extrabold tracking-display [overflow-wrap:anywhere] [html:lang(ru)_&]:text-[clamp(28px,8vw,76px)] [html:lang(ru)_&]:leading-none">{dict.nav.profiler}</h1>
 					<div
 						onDragOver={(e) => {
 							e.preventDefault();
@@ -130,13 +133,13 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 /* ---- the header ------------------------------------------------------------------------------- */
 
 export function ProfileHeader({ profile, actions }: { profile: CalciteProfile; actions: ReactNode }) {
-	const { dict, intl } = useLocale();
+	const { dict, intl, locale } = useLocale();
 	const sv = profile.server;
 	const when = profile.created_at > 1e12 ? new Date(profile.created_at).toLocaleString(intl, { dateStyle: 'medium', timeStyle: 'short' }) : null;
 	const meta = [
 		`Minecraft ${sv.mc_version}`,
 		`${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`,
-		`${(profile.duration_ms / 1000).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} s`,
+		`${(profile.duration_ms / 1000).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ${unitsOf(locale).second.trim()}`,
 		tpl(dict.profileLanding.ticks, { n: profile.tick_count.toLocaleString(intl) }),
 		when,
 	].filter(Boolean);
@@ -228,24 +231,26 @@ export function Lifecycle({
 /* ---- the summary ------------------------------------------------------------------------------ */
 
 export function Overview({ profile }: { profile: CalciteProfile }) {
-	const { ui, locale, intl, fixed, percent } = usePanel();
+	const { ui, locale, intl, fixed, percent, milli } = usePanel();
 	const s = profile.summary, sv = profile.server;
 	const rate = Math.max(1, sv.tick_rate || 20);
 	const rateLabel = rate.toLocaleString(intl);
-	const minute = spacesUnits(locale) ? 'min' : 'm';
+	const { second, minute } = unitsOf(locale);
 	const budget = 1000 / rate;
 	const [ramNum, ramUnit] = fmtRam(sv.rss_bytes, locale).split(' ');
 	const over = profile.ticks.filter((t) => t.ns / 1e6 > budget).length;
+	const chunks = sum(profile.dimensions.map((d) => d.loaded_chunks));
+	const entities = sum(profile.dimensions.map((d) => d.entities));
 	const kpis: { label: string; value: string; unit?: string; note: string }[] = [
-		{ label: 'TPS', value: fixed(s.tps_avg, 1), unit: `/ ${rateLabel}`, note: `5 s ${fixed(s.tps_5s, 1)} · 1 ${minute} ${fixed(s.tps_1m, 1)} · 5 ${minute} ${fixed(s.tps_5m, 1)}` },
-		{ label: ui.avgMspt, value: fixed(s.mspt_mean, 2), unit: 'ms', note: `p50 ${fixed(s.mspt_p50, 2)} · p95 ${fixed(s.mspt_p95, 2)}` },
-		{ label: ui.slowTick, value: fixed(s.mspt_max, 1), unit: 'ms', note: `p99 ${fixed(s.mspt_p99, 2)} · ${s.spike_count} ${s.spike_count === 1 ? ui.spike : ui.spikes}` },
-		{ label: ui.memory, value: ramNum, unit: ramUnit, note: `${fixed(sv.cpu_pct, 1)}${percent} CPU · ${sv.cpus} ${ui.cores}` },
+		{ label: 'TPS', value: fixed(s.tps_avg, 1), unit: `/ ${rateLabel}`, note: `5${second} ${fixed(s.tps_5s, 1)} · 1${minute} ${fixed(s.tps_1m, 1)} · 5${minute} ${fixed(s.tps_5m, 1)}` },
+		{ label: ui.avgMspt, value: fixed(s.mspt_mean, 2), unit: milli, note: `p50 ${fixed(s.mspt_p50, 2)} · p95 ${fixed(s.mspt_p95, 2)}` },
+		{ label: ui.slowTick, value: fixed(s.mspt_max, 1), unit: milli, note: `p99 ${fixed(s.mspt_p99, 2)} · ${fixed(s.spike_count)} ${profileNoun(locale, s.spike_count, 'spike', s.spike_count === 1 ? ui.spike : ui.spikes)}` },
+		{ label: ui.memory, value: ramNum, unit: ramUnit, note: `${fixed(sv.cpu_pct, 1)}${percent} CPU · ${sv.cpus} ${profileNoun(locale, sv.cpus, 'core', ui.cores)}` },
 		{
 			label: ui.players,
 			value: `${sv.players}`,
 			unit: `/ ${sv.max_players}`,
-			note: `${fixed(sum(profile.dimensions.map((d) => d.loaded_chunks)))} ${ui.chunks} · ${fixed(sum(profile.dimensions.map((d) => d.entities)))} ${ui.entitiesLower}`,
+			note: `${fixed(chunks)} ${profileNoun(locale, chunks, 'chunk', ui.chunks)} · ${fixed(entities)} ${profileNoun(locale, entities, 'entity', ui.entitiesLower)}`,
 		},
 	];
 
@@ -289,7 +294,7 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 					<i className="absolute inset-y-0 left-0 animate-line-in bg-ink" style={{ width: at(s.mspt_mean), minWidth: 2 }} />
 					<i className="absolute -top-2.5 -bottom-1.5 w-0.5 -translate-x-1/2 bg-ink" style={{ left: at(budget) }} />
 					<span className="absolute -top-8 -translate-x-1/2 bg-ink px-1.5 py-[3px] font-mono text-[10px] leading-none whitespace-nowrap text-paper tabular-nums" style={{ left: at(budget) }}>
-						{fixed(budget, 0)} ms
+						{fixed(budget, 0)} {milli}
 					</span>
 					<i className={cn('absolute -top-1.5 -bottom-1.5 w-0.5 bg-ink', maxOff ? 'right-0' : '-translate-x-1/2')} style={maxOff ? undefined : { left: at(s.mspt_max) }} />
 					{!maxNear && (
@@ -312,17 +317,17 @@ export function Overview({ profile }: { profile: CalciteProfile }) {
 
 				<div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-[11px] leading-none tabular-nums">
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block size-2.5 bg-ink" /> {ui.mean} {fixed(s.mspt_mean, 2)} ms
+						<i className="inline-block size-2.5 bg-ink" /> {ui.mean} {fixed(s.mspt_mean, 2)} {milli}
 					</span>
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block size-2.5 border border-ink tint-50" /> p99 {fixed(s.mspt_p99, 2)} ms
+						<i className="inline-block size-2.5 border border-ink tint-50" /> p99 {fixed(s.mspt_p99, 2)} {milli}
 					</span>
 					<span className="inline-flex items-center gap-1.5">
-						<i className="inline-block h-2.5 w-0.5 bg-ink" /> {ui.slowest} {fixed(s.mspt_max, 1)} ms
+						<i className="inline-block h-2.5 w-0.5 bg-ink" /> {ui.slowest} {fixed(s.mspt_max, 1)} {milli}
 					</span>
 					<span className="inline-flex items-center gap-1.5">
 						<i className="inline-block size-2.5 border border-ink tint-12" />
-						{ui.over} {over > 0 ? <b className="bg-ink px-1 py-px font-normal text-paper">{fixed(over)}</b> : 0} {ui.of} {fixed(profile.ticks.length)} {ui.ticks}
+						{ui.over} {over > 0 ? <b className="bg-ink px-1 py-px font-normal text-paper">{fixed(over)}</b> : 0} {ui.of} {fixed(profile.ticks.length)} {profileTickTotal(locale, profile.ticks.length)}
 					</span>
 				</div>
 			</div>
@@ -404,11 +409,11 @@ function DeltaTable({ rows }: { rows: DiffRow[] }) {
 }
 
 export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; head: CalciteProfile; diff: ProfileDiff; onClose: () => void }) {
-	const { ui, fixed, signed } = usePanel();
+	const { ui, fixed, signed, milli } = usePanel();
 	const kpis = [
-		{ label: ui.avgMspt, a: base.summary.mspt_mean, b: head.summary.mspt_mean, d: diff.msptMeanDelta, unit: 'ms', lower: true },
-		{ label: 'p95 MSPT', a: base.summary.mspt_p95, b: head.summary.mspt_p95, d: diff.msptP95Delta, unit: 'ms', lower: true },
-		{ label: ui.slowTick, a: base.summary.mspt_max, b: head.summary.mspt_max, d: diff.msptMaxDelta, unit: 'ms', lower: true },
+		{ label: ui.avgMspt, a: base.summary.mspt_mean, b: head.summary.mspt_mean, d: diff.msptMeanDelta, unit: milli, lower: true },
+		{ label: 'p95 MSPT', a: base.summary.mspt_p95, b: head.summary.mspt_p95, d: diff.msptP95Delta, unit: milli, lower: true },
+		{ label: ui.slowTick, a: base.summary.mspt_max, b: head.summary.mspt_max, d: diff.msptMaxDelta, unit: milli, lower: true },
 		{ label: 'TPS', a: base.summary.tps_avg, b: head.summary.tps_avg, d: diff.tpsDelta, unit: 'TPS', lower: false },
 	];
 	return (
@@ -435,7 +440,7 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 						<div key={k.label} className={cn('min-w-0 px-5 py-5', i > 0 && 'lg:rule-l', i % 2 === 1 && 'max-lg:rule-l', i >= 2 && 'max-lg:rule-t')}>
 							<span className="flex items-center justify-between gap-3">
 								<span className="label leading-none">{k.label}</span>
-								{!flat && <Flag solid={better}>{better ? 'better' : 'worse'}</Flag>}
+								{!flat && <Flag solid={better}>{better ? ui.better : ui.worse}</Flag>}
 							</span>
 							<b className="mt-3 mb-2.5 block font-display text-[clamp(30px,2.7vw,44px)] leading-none font-extrabold tracking-[-0.035em] whitespace-nowrap tabular-nums">
 								{signed(k.d)}
@@ -450,10 +455,10 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 			</div>
 			<div className="mt-10 grid items-start gap-x-12 gap-y-10 xl:grid-cols-2">
 				<div className="min-w-0">
-					<Head level={3} title={ui.phases} note="ms / tick" />
+					<Head level={3} title={ui.phases} note={ui.msTick} />
 					<DeltaTable rows={diff.phases} />
 				</div>
-				<div className="grid min-w-0 gap-10">
+				<div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-10">
 					{diff.entities.length > 0 && (
 						<div>
 							<Head level={3} title={ui.entities} note={ui.largest} />
@@ -475,7 +480,7 @@ export function Compare({ base, head, diff, onClose }: { base: CalciteProfile; h
 /* ---- entities, block entities and functions --------------------------------------------------- */
 
 export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; ticks: number }) {
-	const { ui, fixed, percent } = usePanel();
+	const { ui, fixed, percent, milli, microSymbol } = usePanel();
 	const [kind, setKind] = useState<'entities' | 'be' | 'functions'>('entities');
 	const [needle, setNeedle] = useState('');
 	const [dimPick, setDimPick] = useState('all');
@@ -533,7 +538,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 					<Empty>{profile.functions.length === 0 ? ui.noFunctions : ui.noMatchFn}</Empty>
 				) : (
 					<DataTable
-						cols={[{ label: ui.fn }, { label: ui.shareTick, num: true }, { label: 'ms / tick', num: true }, { label: <><span className="normal-case">µs</span> {ui.perCall}</>, num: true }, { label: ui.slow, num: true }, { label: ui.calls, num: true }]}
+						cols={[{ label: ui.fn }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.perCall}</>, num: true }, { label: ui.slow, num: true }, { label: ui.calls, num: true }]}
 						rows={fns.map((f) => {
 							const share = (f.total_ns / total) * 100;
 							return {
@@ -547,7 +552,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 										{fixed(f.total_ns / 1e6 / ticks, 3)}
 									</b>,
 									fixed(f.calls > 0 ? f.total_ns / 1e3 / f.calls : 0, 1),
-									`${fixed(f.max_ns / 1e6, 2)} ms`,
+									`${fixed(f.max_ns / 1e6, 2)} ${milli}`,
 									fixed(f.calls),
 								],
 							};
@@ -558,7 +563,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 				<Empty>{source.length === 0 ? kind === 'be' ? ui.noBlocks : ui.noEntities : ui.noMatch}</Empty>
 			) : (
 				<DataTable
-					cols={[{ label: 'Type' }, { label: ui.dimension }, { label: ui.shareTick, num: true }, { label: 'ms / tick', num: true }, { label: ui.count, num: true }, { label: <><span className="normal-case">µs</span> {ui.each}</>, num: true }, { label: ui.slow, num: true }]}
+					cols={[{ label: ui.type }, { label: ui.dimension }, { label: ui.shareTick, num: true }, { label: ui.msTick, num: true }, { label: ui.count, num: true }, { label: <><span className="normal-case">{microSymbol}</span> {ui.each}</>, num: true }, { label: ui.slow, num: true }]}
 					rows={rows.map((e) => {
 						const share = (e.total_ns / total) * 100;
 						return {
@@ -574,7 +579,7 @@ export function EntitiesPanel({ profile, ticks }: { profile: CalciteProfile; tic
 								</b>,
 								fixed(e.count),
 								fixed(e.calls > 0 ? e.total_ns / 1e3 / e.calls : 0, 1),
-								e.max_ns > 0 ? `${fixed(e.max_ns / 1e6, 2)} ms` : '–',
+								e.max_ns > 0 ? `${fixed(e.max_ns / 1e6, 2)} ${milli}` : '–',
 							],
 						};
 					})}
@@ -609,7 +614,7 @@ export function PhaseKey({ fills }: { fills: Fills }) {
 }
 
 export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfile; fills: Fills; onShow: (tick: number) => void }) {
-	const { ui, locale, phaseLabel, fixed } = usePanel();
+	const { ui, locale, phaseLabel, fixed, milli } = usePanel();
 	const { dict } = useLocale();
 	const recorded = useMemo(() => new Set(profile.ticks.map((t) => t.t)), [profile.ticks]);
 	if (profile.spikes.length === 0) return <Empty>{tpl(ui.noSpikes, { ms: fixed(profile.summary.spike_threshold_ms) })}</Empty>;
@@ -618,25 +623,39 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-5">
 			<DataTable
-				cols={[{ label: 'Tick' }, { label: ui.took, num: true }, { label: ui.mostly }, { label: ui.split }, { label: ui.during }, { label: '', num: true }]}
+				cols={[{ label: ui.tickHead }, { label: ui.took, num: true }, { label: ui.mostly }, { label: ui.split }, { label: ui.during }, { label: '', num: true }]}
 				rows={profile.spikes.map((sp, i) => {
 					const took = sp.ns / 1e6;
+					const cause = tickCause(sp, profile.cpu?.processors);
+					const steps = sp.steps?.slice(0, 3) ?? [];
+					const waits = sp.waits?.filter((w) => w.ns * 10 >= sp.ns) ?? [];
 					return {
 						key: `${sp.t}-${i}`,
 						cells: [
 							<span key="t" className="grid gap-1 leading-none tabular-nums">
 								<span>#{sp.t}</span>
-								<span className="text-[11px]">{sp.t >= profile.first_tick ? `+${fixed((sp.t - profile.first_tick) / rate, 1)} s` : ui.before}</span>
+								<span className="text-[11px]">{sp.t >= profile.first_tick ? `+${fixed((sp.t - profile.first_tick) / rate, 1)} ${unitsOf(locale).second.trim()}` : ui.before}</span>
 							</span>,
 							<span key="ms" className="inline-grid justify-items-end gap-1 leading-none">
-								<b className="font-medium">{fixed(took, 1)} ms</b>
-								<span className="text-[11px]">{fixed(took / budget, 1)}{ui.budgetUnit}</span>
+								<b className="font-medium">{fixed(took, 1)} {milli}</b>
+								<span className="text-[11px]">{tpl(ui.timesBudget, { n: fixed(took / budget, 1) })}</span>
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin || xrayNamed(sp) ? (
+								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
+										{cause && <b className="text-[12px] font-medium">{stepText(locale)[cause]}</b>}
+										{steps.map((s) => (
+											<span key={s.id} className="text-[12px] tabular-nums">
+												{stepLabel(locale, s.id)}: {fmtMs(s.ns, locale)}
+											</span>
+										))}
+										{waits.map((w) => (
+											<span key={w.id} className="text-[12px] tabular-nums">
+												{tpl(runText(locale).waitedFor, { what: waitLabel(locale, w.id) })}: {fmtMs(w.ns, locale)}
+											</span>
+										))}
 										{sp.plugin && (
 											<span className="font-mono text-[11px]">
 												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
@@ -653,7 +672,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							<PhaseBar key="b" p={sp.p} fills={fills} className="w-40 sm:w-56" />,
 							<span key="f" className="flex gap-1.5">
 								{(sp.flags & FLAG_AUTOSAVE) !== 0 && <Flag solid>{ui.autosave}</Flag>}
-								{(sp.flags & FLAG_JOURNAL) !== 0 && <Flag>journal</Flag>}
+								{(sp.flags & FLAG_JOURNAL) !== 0 && <Flag>{ui.journal}</Flag>}
 								{(sp.flags & (FLAG_AUTOSAVE | FLAG_JOURNAL)) === 0 && <span className="font-mono text-[12px]">{'–'}</span>}
 							</span>,
 							recorded.has(sp.t) ? (
@@ -674,14 +693,31 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 	);
 }
 
+export function StepsPanel({ profile, ticks }: { profile: CalciteProfile; ticks: number }) {
+	const { locale, intl, phaseLabel, fixed, milli } = usePanel();
+	const { dict } = useLocale();
+	const text = stepText(locale), cols = dict.profileXray;
+	const count = new Intl.NumberFormat(intl);
+	return (
+		<DataTable
+			cols={[{ label: text.step }, { label: text.phase }, { label: cols.time, num: true }, { label: cols.aTick, num: true }, { label: cols.ticks, num: true }, { label: cols.longestCol, num: true }]}
+			rows={[...(profile.steps ?? [])].sort((a, b) => b.total_ns - a.total_ns).map((s) => ({
+				key: s.id,
+				cells: [stepLabel(locale, s.id), phaseLabel(s.phase), fmtMs(s.total_ns, locale), `${fixed(s.total_ns / 1e6 / ticks, 3)} ${milli}`, count.format(s.ticks), fmtMs(s.max_ns, locale)],
+			}))}
+		/>
+	);
+}
+
 export function PluginsPanel({ profile }: { profile: CalciteProfile }) {
-	const { dict, intl } = useLocale();
+	const { dict, intl, locale } = useLocale();
+	const { milli, microSymbol } = unitsOf(locale);
 	const labels = dict.profilePlugins;
 	const { plugin_ns: time, plugin_share: share } = profile.summary;
 	const count = new Intl.NumberFormat(intl);
 	const decimal = new Intl.NumberFormat(intl, { maximumFractionDigits: 3 });
 	const percent = new Intl.NumberFormat(intl, { style: 'percent', maximumFractionDigits: 2 });
-	const duration = (ns: number) => ns > 0 && ns < 10_000 ? `${decimal.format(ns / 1e3)} µs` : `${decimal.format(ns / 1e6)} ms`;
+	const duration = (ns: number) => ns > 0 && ns < 10_000 ? `${decimal.format(ns / 1e3)} ${microSymbol}` : `${decimal.format(ns / 1e6)} ${milli}`;
 	const cols = [
 		{ label: labels.handler },
 		{ label: labels.calls, num: true },
@@ -726,13 +762,13 @@ const XRAY_COUNT_KEYS = ['chunks_hidden', 'blocks_hidden', 'decoys', 'watch_step
 
 /** Anti-xray's cost: what it took on the tick thread, which can lag the server, apart from its ray threads and chunk writers, which can't; each part; what it did; and its memory. */
 export function XrayPanel({ profile }: { profile: CalciteProfile }) {
-	const { locale, fixed, percent } = usePanel();
+	const { locale, fixed, percent, milli } = usePanel();
 	const { dict, intl } = useLocale();
 	const t = dict.profileXray;
 	const x = profile.hide_ores;
 	if (!x) return <Empty>{t.off}</Empty>;
 	const count = new Intl.NumberFormat(intl);
-	const ms = (v: number) => `${fixed(v, 2)} ms`;
+	const ms = (v: number) => `${fixed(v, 2)} ${milli}`;
 	const perTick = (v: number) => t.perTick.replace('{ms}', ms(v));
 	const whereLabels = { tick: t.tickThread, ray_threads: t.rayThreads, chunk_writers: t.chunkWriters };
 	const partLabel = (id: string, label: string) => (t.parts as Record<string, string>)[id] ?? (label || id);
@@ -791,7 +827,8 @@ export function XrayPanel({ profile }: { profile: CalciteProfile }) {
 /* ---- workers and system ----------------------------------------------------------------------- */
 
 export function SystemPanel({ profile }: { profile: CalciteProfile }) {
-	const { ui, locale, intl, fixed, percent } = usePanel();
+	const { ui, locale, intl, fixed, percent, milli } = usePanel();
+	const { dict } = useLocale();
 	const sv = profile.server, wg = profile.worldgen;
 	const stages = [
 		{ label: ui.rings, ns: wg.strongholds_ns },
@@ -804,15 +841,51 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 	const wgTotal = sum(stages.map((st) => st.ns));
 	const wgTop = Math.max(1, ...stages.map((st) => st.ns));
 	const env: [string, string][] = [
-		['Server', `${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`],
+		[ui.server, `${sv.brand} ${sv.calcite_commit}${sv.calcite_tag ? ` (${sv.calcite_tag})` : ''}`],
 		['Minecraft', sv.mc_version],
 		[ui.platform, `${sv.os} / ${sv.arch}`],
-		['CPU', `${sv.cpus} ${ui.cores} · ${fixed(sv.cpu_pct, 1)}${percent} ${ui.used}`],
+		['CPU', `${sv.cpus} ${profileNoun(locale, sv.cpus, 'core', ui.cores)} · ${fixed(sv.cpu_pct, 1)}${percent} ${ui.used}`],
 		[ui.memory, sv.memory_limit_bytes > 0 ? `${fmtRam(sv.rss_bytes, locale)} ${ui.of} ${fmtRam(sv.memory_limit_bytes, locale)}` : fmtRam(sv.rss_bytes, locale)],
 		[ui.distances, `${ui.view} ${sv.view_distance} · ${ui.simulation} ${sv.sim_distance}`],
-		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : 'auto'],
+		[ui.workers, sv.chunk_workers > 0 ? `${sv.chunk_workers}` : ui.auto],
 		[ui.uptime, fmtDuration(sv.uptime_ms, locale)],
 	];
+	const run = runText(locale);
+	if (sv.build) {
+		const { mode, commit, branch, changed, built_at: builtAt, calx_version: calx, calx_commit: calxCommit } = sv.build;
+		const made = builtAt > 0 ? ` · ${new Date(builtAt).toLocaleString(intl, { dateStyle: 'medium', timeStyle: 'short' })}` : '';
+		env.push([run.build, `${mode === 'release' ? run.release : run.debug}${made}`]);
+		if (branch || changed) env.push([run.branch, changed ? tpl(run.localChanges, { branch: branch || commit.slice(0, 7) }) : branch]);
+		if (calx) env.push(['Calx', `${calx}${calxCommit ? ` (${calxCommit.slice(0, 7)})` : ''}`]);
+	}
+	if (sv.cpu_model) env.push([run.processor, sv.cpu_model]);
+	if (sv.container) env.push([run.container, run.yes]);
+	const packs = [...(sv.packs ?? []), ...(sv.other_packs ? [tpl(run.otherPacks, { count: fixed(sv.other_packs) })] : [])];
+	if (packs.length > 0) env.push([run.packs, packs.join(', ')]);
+	const lists = [
+		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
+		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
+	].filter((l) => l.facts.length > 0);
+	if (profile.chunks_away) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	// A pool's threads as the server is set up, and what they did.
+	const uses = profile.pools ?? [], waits = profile.waits ?? [];
+	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
+	const pools = [...new Set([...(sv.pools ?? []), ...uses].map((p) => p.id))].map((id) => ({ id, size: sv.pools?.find((p) => p.id === id), use: uses.find((u) => u.id === id) }));
+	const share = (ns: number | undefined, use: ProfilePoolUse | undefined) => {
+		const all = (use?.run_ns ?? 0) + (use?.wait_ns ?? 0) + (use?.idle_ns ?? 0);
+		return all > 0 ? `${fixed(((ns ?? 0) / all) * 100, 1)}${percent}` : '–';
+	};
+	const cpu = profile.cpu, text = stepText(locale);
+	if (cpu) {
+		const { ticks: counted, tick_run_ns: ran, tick_wait_ns: waited, quota_cpus: quota, stolen_us: stolen } = cpu;
+		if (counted) {
+			const perTick = (ns = 0) => tpl(text.aTick, { time: fmtMs(ns / counted, locale) });
+			env.push([text.ran, perTick(ran)], [text.waited, perTick(waited)]);
+		}
+		if (quota !== undefined) env.push([text.quota, quota > 0 ? tpl(text.cpus, { count: quota.toLocaleString(intl, { maximumFractionDigits: 2 }) }) : text.none]);
+		if (quota) env.push([text.usedUp, tpl(text.periods, { count: fixed(cpu.throttled_periods ?? 0), total: fixed(cpu.periods ?? 0) })]);
+		if (stolen) env.push([text.stolen, `${fixed(stolen / 1e3)} ${milli}`]);
+	}
 	return (
 		<div className="grid min-w-0 grid-cols-1 gap-12">
 			{profile.dimensions.length > 0 && (
@@ -840,7 +913,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 								<span className="relative h-3 tint4-12">
 									<i className="absolute inset-y-0 left-0 bg-ink" style={{ width: `${(st.ns / wgTop) * 100}%`, minWidth: st.ns > 0 ? 1 : 0 }} />
 								</span>
-								<span className="text-right font-mono text-[13px] tabular-nums">{fixed(st.ns / 1e6, 1)} ms</span>
+								<span className="text-right font-mono text-[13px] tabular-nums">{fixed(st.ns / 1e6, 1)} {milli}</span>
 								<span className="text-right font-mono text-[13px] tabular-nums max-sm:hidden">{fixed((st.ns / wgTotal) * 100, 1)}{percent}</span>
 							</div>
 						))}
@@ -859,6 +932,54 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 					))}
 				</dl>
 			</section>
+
+			{pools.length > 0 && (
+				<section>
+					<Head level={3} title={run.threads} />
+					<DataTable
+						cols={[{ label: run.pool }, { label: run.count, num: true }, ...(timed ? [{ label: run.busy, num: true }, { label: run.inLine, num: true }] : []), ...(queued ? [{ label: run.queue, num: true }] : [])]}
+						rows={pools.map(({ id, size, use }) => {
+							const threads = size?.threads ?? use?.threads;
+							return {
+								key: id,
+								cells: [
+									poolLabel(locale, id),
+									threads === undefined ? '–' : size?.per_dimension ? tpl(run.perDimension, { count: fixed(threads) }) : fixed(threads),
+									...(timed ? [share(use?.run_ns, use), share(use?.wait_ns, use)] : []),
+									...(queued ? [use?.queue_mean === undefined ? '–' : `${fixed(use.queue_mean, 1)} / ${fixed(use.queue_max ?? 0)}`] : []),
+								],
+							};
+						})}
+					/>
+				</section>
+			)}
+
+			{waits.length > 0 && (
+				<section>
+					<Head level={3} title={run.waits} />
+					<DataTable
+						cols={[{ label: '' }, { label: dict.profileXray.time, num: true }, { label: run.times, num: true }, { label: dict.profileXray.longestCol, num: true }]}
+						rows={[...waits].sort((a, b) => b.total_ns - a.total_ns).map((w) => ({
+							key: w.id,
+							cells: [waitLabel(locale, w.id), fmtMs(w.total_ns, locale), fixed(w.times), fmtMs(w.max_ns, locale)],
+						}))}
+					/>
+				</section>
+			)}
+
+			{lists.length > 0 && (
+				<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+					{lists.map(({ title, name, facts }) => (
+						<section key={title} className="min-w-0">
+							<Head level={3} title={title} />
+							<DataTable
+								cols={[{ label: name }, { label: run.value, num: true }]}
+								rows={facts.map(([key, value]) => ({ key, cells: [key, typeof value === 'number' ? value.toLocaleString(intl) : `${value}`] }))}
+							/>
+						</section>
+					))}
+				</div>
+			)}
 		</div>
 	);
 }

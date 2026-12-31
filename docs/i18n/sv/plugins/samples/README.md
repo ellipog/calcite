@@ -1,11 +1,11 @@
 ---
 title: Exempeltillägg
-description: Homes, Chat filter, Teleport requests, Zombie heart och Supply drops byggs med plugin-SDK:n.
+description: Homes, Chat filter, Teleport requests, Zombie heart, Supply drops och Keeper byggs med plugin-SDK:n.
 ---
 
 # Exempeltillägg
 
-De här fem pluginerna byggs som native bibliotek eller som WebAssembly med plugin-SDK:n. Calcite testar båda byggena på en testserver. [Pluginers värd-API](../api/HOST_API.md) och dess guider förklarar attributen och anropen som de använder.
+De här sex pluginerna byggs som native bibliotek eller som WebAssembly med plugin-SDK:n. Calcite testar båda byggena på en testserver. [Pluginers värd-API](../api/HOST_API.md) och dess guider förklarar attributen och anropen som de använder.
 
 | Tillägg | Belastar | Fil |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ De här fem pluginerna byggs som native bibliotek eller som WebAssembly med plug
 | Zombie heart (eget mobbdrop) | Entitets- och loothändelser, skapa ett föremål | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Teleport requests (teleport mellan regioner) | Meddelanden mellan regioninstanser, lämna över en spelare till en annan region | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Supply drops (tidsstyrd världshändelse) | Schemaläggare, den globala instansen, sändning till varje region | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (skydd, loggning och redigering) | Skyddade områden, ändringslogg och hur du köar och ångrar ändringar i världen | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Som standard får en plugin behörigheterna som dess manifest begär. Där operatören måste bevilja en behörighet för ett exempel nedan gäller det bara med `require-trusted-plugins=true`. Se [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -31,17 +32,39 @@ Zombie heart lägger till ett ätbart föremål av röd färg i dropsen från zo
 
 Supply drops placerar lootkistor nära inloggade spelare och tar bort utgångna kistor som ingen öppnade. Bygg från `supplydrop/` med `calx build --plugin supplydrop.calx` eller `calx build --target wasm32 supplydrop.calx`. [Paketera bygget](../../docs/plugins/packaging.md) med [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) som `plugin.toml`. Ta med den medföljande `data/`-katalogen i ett native paket, eller kopiera den till `plugins/supplydrop/data/` för båda körmiljöerna. Med `require-trusted-plugins=true` laddas ett pakets egen `data/` bara om pluginen står i `trusted-plugins`. Sätt `every` och `lifetime` i tickar, `min_players`, `radius` i block och `loot` i `plugins/supplydrop/config.toml`. Ett drop försöker med spelarens kolumn om den valda kolumnen inte är tillgänglig. En utgången låda väntar tills en spelare är i en region som kan redigera den.
 
+## Keeper {#keeper}
+
+Keeper skyddar ett konfigurerat område med `world_guards_set`. Med `world_changes_watch` och `world_changes_read` skriver den varje blockändring i världen till serverloggen, inklusive innehållet i behållare och blockentiteter. Den köar en ändring av ett block med `world_edit`. Kommandot `/keeper undo` använder sparade ångerdata för att återställa blocket. Kör `calx build --plugin keeper.calx` eller `calx build --target wasm32 keeper.calx` från `keeper/`, installera binärfilen bredvid [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) och ange området i `plugins/keeper/config.toml`. Med `require-trusted-plugins=true` måste du bevilja `action_audit` och `world_write` under `[plugins.keeper]` i `plugins/capabilities.toml`. Kommandona använder `keeper.admin`. Se [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) för området, loggraden och vilka åtgärder skyddet tillåter och blockerar.
+
 ## Pack links {#pack-links}
 
 Pack links publicerar resurspaket och ger spelarna länkar till dem. `/pack` listar paketen, och ett klick laddar ner paketet i webbläsaren. Kommandot använder `packlink.use`.
 
 Bygg [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) i `packlink/` med `calx build --plugin packlink.calx` eller `calx build --target wasm32 packlink.calx`. Lägg binärfilen bredvid [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Lägg färdiga zip-filer, eller mappar med en `pack.mcmeta`, i `plugins/packlink/files/`, och skriv namnen i `plugins/packlink/config.toml`, till exempel `packs = ["blocks.zip", "sounds"]`. Spelarna laddar ner från spelets egen port. Se [Resurspaket](../../docs/plugins/resource-packs.md).
 
+## Web link {#web-link}
+
+Web link lägger ut sidorna från ett program på den här maskinen på adressen som spelarna ansluter till och ger spelarna en länk till dem. `/web` visar länken, och ett klick öppnar den i webbläsaren. Kommandot använder `weblink.use`.
+
+Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `weblink/` med `calx build --plugin weblink.calx` eller `calx build --target wasm32 weblink.calx`. Lägg binärfilen bredvid [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). I `plugins/weblink/config.toml` anger du `path`, till exempel `"/"`, och programmets adress i `address`, till exempel `"127.0.0.1:8000"`. Med `require-trusted-plugins=true` måste den få behörigheten `web`. Se [Webbsidor](../../docs/plugins/web-pages.md).
+
+## Servers {#servers}
+
+Servers tar spelare från en server i ett [nätverk](../../docs/guide/network.md) till en annan. Esc-skärmen får en knapp som visar de andra servrarna, `/server` visar samma lista, och `/server <id>` går direkt till en av dem. Kommandona använder `servers.use`.
+
+Bygg [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) i `servers/` med `calx build --plugin servers.calx` eller `calx build --target wasm32 servers.calx`. Lägg binärfilen och [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) i nätverkets `plugins/`, bredvid `network.toml`: alla servrar får dem därifrån. I `plugins/servers/config.toml` anger `button`, `title` och `icon` texterna och ikonen bredvid dem, `icons` ger servrar en ikon, till exempel `["survival=iron_sword"]`, och `hidden` utelämnar servrar ur listan. Med `require-trusted-plugins=true` behöver den tillåtelse för `player_admin` och `virtual`.
+
 ## Exempel med moddad klient {#modded-client-showcase}
 
 Bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) från `modded_showcase/` med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Installera binären bredvid [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Operatören måste bevilja `registries` och `modded_clients`, under `[plugins.modded_showcase]` i `plugins/capabilities.toml`.
 
 Använd en testserver: klienter som inte annonserar `modded_showcase:version` i `minecraft:register` innan de svarar på Select Known Packs kan inte ansluta. Servern synkar skadetypen `modded_showcase:resonance` och skickar en versionsutmaning på en byte (`1`) på `modded_showcase:version`. En klient kontrollerar registerposten och svarar på samma kanal med sin stödda version som en byte. Bara version `1` låter konfigurationen slutföras. TCP-testet simulerar den här klienten; ingen klientmod för Fabric eller NeoForge ingår.
+
+## Exempel med liveinstans {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) lägger till en mätare med en [liveinstans](../../docs/plugins/live-instance.md) bakom. När du använder en går den och varje mätare som sitter ihop med den upp ett steg, till 15 och sedan tillbaka till 0. De lyser, räknar ner ett steg varje sekund och en komparator kan läsa dem. Det de visar sparas i deras blockentiteter. Få en med `/give @s live_showcase:gauge`.
+
+Bygg från `live_showcase/` med `calx build --plugin --release live_showcase.calx`. Den är bara native. Lägg biblioteket bredvid [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml), och kopiera `data/` till `plugins/live_showcase/data/` för dess loot table. Med `require-trusted-plugins=true` måste operatören bevilja `live` och `registries`.
 
 ## Exempel på världsgenerering och mobb-AI/strid {#world-generation-and-mob-aicombat-showcases}
 

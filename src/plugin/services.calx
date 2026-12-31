@@ -162,6 +162,7 @@ pub struct Firing {
     pub follows: Follows
     pub callback: u32
     pub captures: List<u8>
+    pub on_leave: u32? = none
     /// Where the task stood in the schedule, for `put_back`.
     pub order: u64 = 0
     pub due: i64 = 0
@@ -177,6 +178,45 @@ pub struct Scheduled {
     pub period: u32
     pub callback: u32
     pub captures: List<u8>
+    pub on_leave: u32? = none
+}
+
+impl Scheduled {
+    // Reuse the task's place and captures. The marker also keeps a final call
+    // distinct from an ordinary global timer during a hot restart.
+    fn lost_owner(mut self, now: i64) {
+        let last = self.on_leave else return
+        self.follows = Follows.Global
+        self.due = now.saturating_add(1)
+        self.callback = last
+        self.period = 0
+    }
+
+    /// Only a converted one-shot can have a departure callback in global scope.
+    pub fn valid_departure(self) -> bool {
+        return self.on_leave == none or self.follows != Follows.Global or
+            (self.period == 0 and self.on_leave == some(self.callback))
+    }
+}
+
+/// A pending task without the plugin's captured bytes. The source is the queue to cancel in.
+pub struct PendingTask {
+    pub id: u64
+    pub source: u32?
+    pub follows: Follows
+    pub due: i64
+    pub period: u32
+    pub callback: u32
+}
+
+fn pending_task(id: u64, t: Scheduled, source: u32?) -> PendingTask {
+    return PendingTask { id: id, source: source, follows: t.follows.copy(), due: t.due, period: t.period, callback: t.callback }
+}
+
+// A player can take a provisional handle to a new region in the same session.
+fn follows_session(task: Scheduled, session: u64?, player: (u64, Uuid)?) -> bool {
+    let (raw, uuid) = player else return false
+    return session == some(raw) and task.follows == Follows.Player(uuid)
 }
 
 /// Settled tasks by handle and allocator high water marks by region.
@@ -199,6 +239,8 @@ struct RegionalTasks {
 pub struct TaskBatch {
     pending: List<(u64, Scheduled)> = []
     canceled: Map<u64, u32?> = Map<u64, u32?>()
+    // How many of `canceled` were settled, so each frees a slot.
+    freed: usize = 0
 }
 
 /// Every plugin's tasks.
@@ -261,6 +303,7 @@ impl Scheduler {
         var orders = List<(u64, u64)>()
         for (id, t) in saved.tasks {
             let n = counts.get(t.plugin) ?? 0
+            if not t.valid_departure() { return none }
             if n >= s.limit or s.tasks.contains(id) or t.order > s.order {
                 return none
             }
@@ -305,24 +348,22 @@ impl Scheduler {
     /// Schedules `plugin`'s task to fire `delay` ticks after tick `now`, at least one, then every
     /// `period` ticks unless it's 0: its ID, or `bad_argument` where the plugin has
     /// reached its limit already. Regional handles are provisional until the barrier.
-    pub fn schedule(mut self, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32? = none) -> (i32, u64) {
+    pub fn schedule(mut self, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32? = none, on_leave: u32? = none) -> (i32, u64) {
         var batch = TaskBatch {}
-        let result = self.stage(mut batch, plugin, follows, now, delay, period, callback, captures, region)
+        let result = self.stage(mut batch, plugin, follows, now, delay, period, callback, captures, region, on_leave)
         self.accept(batch, plugin, region)
         return result
     }
 
-    pub fn stage(mut self, batch: mut TaskBatch, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32?) -> (i32, u64) {
+    pub fn stage(mut self, batch: mut TaskBatch, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32?, on_leave: u32? = none) -> (i32, u64) {
+        if on_leave != none and follows == Follows.Global { return (STATUS_BAD_ARGUMENT, 0) }
         // A cancellation in this call can free the last slot for its replacement.
-        var active = self.count(plugin) + batch.pending.len()
-        for (id, _) in batch.canceled {
-            if self.tasks.contains(id) { active -= 1 }
-        }
+        let active = self.count(plugin) + batch.pending.len() - batch.freed
         if active >= self.limit {
             return (STATUS_BAD_ARGUMENT, 0)
         }
         let wait: i64 = if delay == 0 { 1 } else { i64(delay) }
-        let task = Scheduled { plugin: plugin.copy(), follows: follows.copy(), due: now + wait, period: period, callback: callback, captures: captures.copy() }
+        let task = Scheduled { plugin: plugin.copy(), follows: follows.copy(), due: now + wait, period: period, callback: callback, captures: captures.copy(), on_leave: on_leave }
         if let r = region {
             if not self.regions.contains(r) {
                 self.regions.insert(r, RegionalTasks {})
@@ -358,36 +399,100 @@ impl Scheduler {
         let before = batch.pending.len()
         batch.pending.retain(|item| item.0 != id)
         if batch.pending.len() != before { return STATUS_OK }
-        if batch.canceled.contains(id) { return STATUS_NOT_FOUND }
+        if batch.canceled.contains(id) or not self.queued(none, plugin, id, region, player) { return STATUS_NOT_FOUND }
+        let settled = self.tasks.contains(id)
+        if settled { batch.freed += 1 }
+        batch.canceled.insert(id, if settled { region } else { some(u32.wrap(id)) })
+        return STATUS_OK
+    }
+
+    // Each region sees its own cancellations until the barrier. Only dispatch looks across regions.
+    fn canceled(self, id: u64, region: u32?) -> bool {
+        let r = region else return false
+        let q = self.regions.find(r) else return false
+        return q.canceled.contains(id)
+    }
+
+    /// The same view as cancellation, including schedules made in this call.
+    pub fn queued(self, batch: TaskBatch?, plugin: String, id: u64, region: u32?, player: (u64, Uuid)?) -> bool {
+        if let b = batch {
+            if b.canceled.contains(id) { return false }
+            for (key, _) in b.pending {
+                if key == id { return true }
+            }
+        }
         if let t = self.tasks.find(id) {
-            if t.plugin != plugin { return STATUS_NOT_FOUND }
-            if let r = region {
-                if let q = self.regions.find(r) {
-                    if q.canceled.contains(id) { return STATUS_NOT_FOUND }
+            return t.plugin == plugin and not self.canceled(id, region)
+        }
+        let current = region else return false
+        let origin = u32.wrap(id)
+        let q = self.regions.find(origin) else return false
+        for (key, task, session) in q.pending {
+            if key == id {
+                return task.plugin == plugin and (current == origin or follows_session(task, session, player))
+            }
+        }
+        return false
+    }
+
+    /// Visible tasks in handle order within each queue. No other plugin's tasks or captures.
+    pub fn pending(self, batch: TaskBatch, plugin: String, region: u32?, player: (u64, Uuid)?) -> List<PendingTask> {
+        var out = List<PendingTask>()
+        for (id, t) in self.tasks {
+            if t.plugin != plugin or self.canceled(id, region) { continue }
+            if batch.canceled.contains(id) { continue }
+            out.push(pending_task(id, t, region))
+        }
+        if let current = region {
+            for (origin, q) in self.regions {
+                if origin != current and player == none { continue }
+                for (id, t, session) in q.pending {
+                    if t.plugin != plugin or (current != origin and not follows_session(t, session, player)) { continue }
+                    if batch.canceled.contains(id) { continue }
+                    out.push(pending_task(id, t, some(origin)))
                 }
             }
-            batch.canceled.insert(id, region)
-            return STATUS_OK
         }
-        // A regional handle names its issuing queue even after a split or merge.
-        // Only the same player session may follow it into a different region.
-        let current = region else return STATUS_NOT_FOUND
-        let origin = u32.wrap(id)
-        let q = self.regions.find(origin) else return STATUS_NOT_FOUND
-        for (key, task, session) in q.pending {
-            if key != id or task.plugin != plugin { continue }
-            if current != origin {
-                let (raw, uuid) = player else return STATUS_NOT_FOUND
-                if session != some(raw) or task.follows != Follows.Player(uuid) { return STATUS_NOT_FOUND }
-            }
-            batch.canceled.insert(id, some(origin))
-            return STATUS_OK
+        for (id, t) in batch.pending { out.push(pending_task(id, t, region)) }
+        return out
+    }
+
+    /// Only tasks visible now are canceled. Later schedules survive, even in the same call.
+    pub fn stage_cancel_all(self, batch: mut TaskBatch, plugin: String, region: u32?, player: (u64, Uuid)?) -> u32 {
+        let local = batch.pending.len()
+        batch.pending.clear()
+        let seen = self.pending(batch, plugin, region, player)
+        for t in seen {
+            if self.tasks.contains(t.id) { batch.freed += 1 }
+            batch.canceled.insert(t.id, t.source)
         }
-        return STATUS_NOT_FOUND
+        return u32.wrap(local + seen.len())
     }
 
     pub fn accept(mut self, batch: TaskBatch, plugin: String, region: u32?, player: u64? = none) {
-        for (id, source) in batch.canceled { _ = self.cancel(plugin, id, source) }
+        // Remove provisional tasks in a single pass per issuing queue, including a bulk cancel.
+        if not batch.canceled.is_empty() {
+            var changed = Set<u32>()
+            for (id, source) in batch.canceled {
+                if let t = self.tasks.find(id) {
+                    if t.plugin != plugin { continue }
+                } else {
+                    if let r = source { changed.insert(r) }
+                    continue
+                }
+                if let r = source {
+                    if not self.regions.contains(r) { self.regions.insert(r, RegionalTasks {}) }
+                    self.regions[r].canceled.insert(id)
+                } else {
+                    _ = self.tasks.remove(id)
+                }
+            }
+            for r in changed {
+                if self.regions.contains(r) {
+                    self.regions[r].pending.retain(|item| item.1.plugin != plugin or not batch.canceled.contains(item.0))
+                }
+            }
+        }
         for (id, scheduled) in batch.pending {
             if let r = region {
                 self.regions[r].pending.push((id, scheduled.copy(), player))
@@ -514,7 +619,7 @@ impl Scheduler {
             if q.canceled.contains(id) { return none }
         }
         let task = self.tasks.remove(id) else return none
-        let firing = Firing { plugin: task.plugin.copy(), id: id, follows: task.follows.copy(), callback: task.callback, captures: task.captures.copy(), order: task.order, due: task.due, period: task.period }
+        let firing = Firing { plugin: task.plugin.copy(), id: id, follows: task.follows.copy(), callback: task.callback, captures: task.captures.copy(), order: task.order, due: task.due, period: task.period, on_leave: task.on_leave }
         if task.period > 0 {
             var again = task
             again.due = tick + i64(again.period)
@@ -527,7 +632,7 @@ impl Scheduler {
     /// left to run it. One that repeats is scheduled already, and waits for its next turn.
     pub fn put_back(mut self, f: Firing) {
         if f.period > 0 { return }
-        self.tasks.insert(f.id, Scheduled { order: f.order, plugin: f.plugin.copy(), follows: f.follows.copy(), due: f.due, period: 0, callback: f.callback, captures: f.captures.copy() })
+        self.tasks.insert(f.id, Scheduled { order: f.order, plugin: f.plugin.copy(), follows: f.follows.copy(), due: f.due, period: 0, callback: f.callback, captures: f.captures.copy(), on_leave: f.on_leave })
     }
 
     /// `take_due` for the world phase: a player back in Configuration since the global phase
@@ -550,26 +655,36 @@ impl Scheduler {
         return out
     }
 
-    /// Drops the tasks that follow `follows`, as it goes away.
-    pub fn drop_owner(mut self, follows: Follows) {
-        var one = Set<Follows>()
-        one.insert(follows.copy())
-        self.drop_owners(one)
+    /// A task with a departure callback stays in the schedule until it
+    /// runs, so the next server can recheck ownership before dispatch.
+    pub fn watches_owner(self, id: u64) -> bool {
+        let t = self.tasks.find(id) else return false
+        return t.on_leave != none
     }
 
-    /// `drop_owner` for each of `follows`, in one pass.
-    pub fn drop_owners(mut self, follows: Set<Follows>) {
+    /// End tasks following this owner. No plugin runs from here.
+    pub fn drop_owner(mut self, follows: Follows, now: i64 = 0) {
+        var one = Set<Follows>()
+        one.insert(follows.copy())
+        self.drop_owners(one, now)
+    }
+
+    /// A pending regional submission still has to win a place at the
+    /// barrier. Its last callback cannot get ahead of a cancellation.
+    pub fn drop_owners(mut self, follows: Set<Follows>, now: i64 = 0) {
         for q in mut self.regions.values() {
+            for item in mut q.pending {
+                if item.1.on_leave != none and follows.contains(item.1.follows) { item.1.lost_owner(now) }
+            }
             q.pending.retain(|item| not follows.contains(item.1.follows))
         }
         var gone = List<u64>()
         for (id, t) in self.tasks {
-            if follows.contains(t.follows) {
-                gone.push(id)
-            }
+            if follows.contains(t.follows) { gone.push(id) }
         }
         for id in gone {
-            _ = self.tasks.remove(id)
+            if self.tasks[id].on_leave != none { self.tasks[id].lost_owner(now) }
+            else { _ = self.tasks.remove(id) }
         }
     }
 
@@ -598,7 +713,7 @@ impl Scheduler {
                 let was = old[i].1
                 let a = self.tasks[id].copy()
                 let b = self.tasks[was].copy()
-                if a.follows == b.follows and a.callback == b.callback and a.period == b.period and a.captures == b.captures {
+                if a.follows == b.follows and a.callback == b.callback and a.on_leave == b.on_leave and a.period == b.period and a.captures == b.captures {
                     _ = self.tasks.remove(was)
                     self.tasks[id].due = b.due
                     carried.remove(was)
@@ -726,7 +841,11 @@ pub struct Delivery {
 
 /// Oldest messages win when a target stays unavailable.
 pub const MAX_RETAINED: usize = 1024
+/// With this many messages waiting for a tick with time left, or this many bytes of them, the slow
+/// handlers of a plugin with some among them are faults again, well before there's no room for more.
+pub const MAX_BEHIND: usize = MAX_RETAINED / 2
 pub const MAX_RETAINED_BYTES: usize = 8388608
+pub const MAX_BEHIND_BYTES: usize = MAX_RETAINED_BYTES / 2
 
 /// Mail still waiting after the barrier, in retry order. A global sender has no region ID.
 pub struct PostSnapshot {

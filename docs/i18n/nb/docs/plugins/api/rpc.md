@@ -1,6 +1,6 @@
 ---
 title: RPC for administrasjon
-description: Funksjonene i gruppen rpc i calcite_v1.
+description: Legg til metoder i serverens administrasjons-API som andre programmer kan kalle.
 ---
 
 # RPC for administrasjon

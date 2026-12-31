@@ -49,7 +49,7 @@ Där Calcite skiljer sig:
 - **`test`** kör funktionstester och blockbaserade tester, vanillas två sorter. Ett test av någon annan sort misslyckas som ett som Calcite inte kör ännu.
 - **`version`** avslutas med en rad om Calcite: vilken utgåva det är eller att det är en utvecklarversion, dess commit och plattformen.
 
-Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `pregen`, `restart`, `update`, `upgrade`, `quarantine` och `plugin` nivå 4:
+Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `dimension`, `language`, `tps`, `mspt` och `health` kräver behörighetsnivå 2, `profile` nivå 3, och `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents`, `moment` och `plugin` nivå 4:
 
 | Kommando | Vad det gör |
 | --- | --- |
@@ -57,16 +57,33 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `tps` | Aktuell TPS (5 s, 10 s, 1 min, 5 min, 15 min), MSPT för 10 s, CPU och RAM |
 | `mspt` | Percentiler för ticktid (snitt, p50, p95, p99, max) över 10 s, 1 min och 5 min, plus de tyngsta tickfaserna |
 | `health` | Ögonblicksbild av serverns hälsa: TPS, MSPT, CPU, RAM, antal per dimension, arbetarköer och toppar |
-| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering](profiling.md)) |
-| `pregen ...` | Genererar ett område i förväg ([Förgenerera chunkar](../pregen.md)) |
+| `profile ...` | Inbyggd profilerare: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `plugins`, `xray`, `monitor` ([Profilering av lagg på servern](profiling.md)) |
+| `diag [full]` | Skriver en enda fil med det som behövs för att undersöka ett problem: versionen, maskinen, inställningarna, tickarna, de senaste kraschrapporterna, slutet av loggen och en profil ([En fil att lämna över](profiling.md#a-file-to-hand-over)) |
+| `pregen ...` | Genererar ett område i förväg ([Så förgenererar du chunkar](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Startar om servern, och spelarna förblir anslutna där det går. Bara konsolen kan använda `restart into`, och RCON med `restart-into-from-rcon=true` ([Hot restart](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Installerar den senaste versionen för samma Minecraft-version, säger om det finns en, eller går tillbaka till versionen före ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
+| `update channel [release\|nightly]` | Säger om servern följer nightlyer eller stabila versioner, eller byter |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Går över till en nyare Minecraft-version, eller listar de nyare ([Uppdateringar och uppgraderingar](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Listar det som kraschade servern och hålls borta från världen, eller släpper tillbaka en sak ([Karantän](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Listar AI-agenterna som kan använda servern, ger en av dem en nyckel eller tar tillbaka den ([AI-agenter](configuration.md#ai-agents)) |
+| `moment [list]`, `moment save <name>`, `moment back <name> [run]`, `moment delete <name>` | Listar de sparade ögonblicken av servern, sparar ett, går tillbaka till ett eller tar bort ett ([Ögonblick](configuration.md#moments)) |
 | `plugin ...` | Hittar, installerar, uppdaterar, tar bort och läser in pluginer på nytt ([Installera pluginer](installing-plugins.md)) |
 | `flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
+
+## I chatten {#in-chat}
+
+När en spelare kör ett av Calcites kommandon står svaret bredvid en färgad kant, så det är lätt att se var det börjar och slutar. Färgen säger hur det gick:
+
+| Kant | Betydelse | Exempel |
+| --- | --- | --- |
+| Blå | Ett svar, en inställning du ändrade eller något som har börjat | `tps`, `flyspeed` eller en sida i pluginbutiken |
+| Grön | Det är klart, eller så fanns det inget kvar att göra | En säkerhetskopia är sparad, eller så har du redan den senaste versionen |
+| Gul | Det väntar på dig, eller så gick det på ett annat sätt än du bad om | En ny version eller en plugin som väntar på en omstart |
+| Röd | Det blev inte gjort, och varför | En nedladdning som misslyckades |
+
+Medan servern kontrollerar eller laddar ner något står det ovanför snabbfältet. När den börjar ladda ner en ny version eller göra en säkerhetskopia står det i chatten också. Håll pekaren över namnet på en plugin eller en förkortad text för att se resten, och klicka på orden inom hakparentes, till exempel `[Installera]`, för att gå vidare. Konsolen, RCON och kommandoblock får samma svar som vanlig text.
 
 ## Loggar {#logs}
 

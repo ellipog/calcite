@@ -1,6 +1,6 @@
 ---
 title: Texto
-description: Funciones de calcite_v1 del grupo text.
+description: Convierte marcado con colores, estilos y acciones de clic en texto de Minecraft y obtén las palabras de un texto sin formato.
 ---
 
 # Texto
@@ -15,7 +15,7 @@ Convierte marcado de estilo MiniMessage en un componente de texto con colores, e
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 23 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 23 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_text_parse(uint64_t ctx, const uint8_t* markup_ptr, size_t markup_len, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Obtiene el texto plano de un componente. Las partes traducibles se muestran en i
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 24 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 24 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_text_plain(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);

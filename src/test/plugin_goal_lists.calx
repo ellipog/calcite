@@ -1,0 +1,458 @@
+/// Checks a plugin's mobs put together from vanilla goals (CAL-3392, D2732), on a live server, natively
+/// and on Wasmtime: a type has the goals its definition lists and no others, or none. Each runs as
+/// vanilla's does on a base that never has it: a cow that attacks, a spider that does so by day and
+/// follows a player with meat, a zombie that hunts zombies but not its own type, a skeleton that flees
+/// cows and doesn't fight, and cows that breed. `goal_remove` takes one out by its class's name. A list
+/// that doesn't read is refused. They are the same loaded from a save. A recording of them plays back the
+/// same on one worker and on four, also where far regions' mobs have their turns side by side.
+module test.plugin_goal_lists
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.goal_names.{edit_name}
+import world.goals.{FLAG_REMOVED, GoalSelector}
+
+const ID: str = "herd"
+
+const HERD: str = ##"
+import calcite.{AbiError, GOAL_SELECTOR_GOALS, GlobalCtx, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{entity, plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "herd", name: "Herd", version: "1.0.0", api: "1.20")
+pub struct Herd {
+    bull: Bull
+    idle: Idle
+    lurker: Lurker
+    hunter: Hunter
+    coward: Coward
+    calf: Calf
+    guard: Guard
+    shy: Shy
+    edits: Edits
+}
+
+@entity("herd:bull")
+pub struct Bull {
+    pub mob: String = #"{base:'minecraft:cow',attributes:{'minecraft:attack_damage':5.0d},goals:[{goal:'FloatGoal',priority:0},{goal:'MeleeAttackGoal',priority:1,speed:1.5d,follow_unseen:1b},{goal:'WaterAvoidingRandomStrollGoal',priority:5},{goal:'PanicGoal',priority:7},{goal:'HurtByTargetGoal',priority:1,alert:1b},{goal:'NearestAttackableTargetGoal',priority:2,target:'minecraft:iron_golem',interval:1}]}"#
+}
+
+@entity("herd:idle")
+pub struct Idle {
+    pub mob: String = #"{base:'minecraft:zombie',goals:'none'}"#
+}
+
+@entity("herd:lurker")
+pub struct Lurker {
+    pub mob: String = #"{base:'minecraft:spider',goals:[{goal:'MeleeAttackGoal',priority:3},{goal:'TemptGoal',priority:2,items:'#minecraft:wolf_food'},{goal:'NearestAttackableTargetGoal',priority:1,target:'minecraft:pig',interval:1}]}"#
+}
+
+@entity("herd:hunter")
+pub struct Hunter {
+    pub mob: String = #"{base:'minecraft:zombie',goals:[{goal:'MeleeAttackGoal',priority:1},{goal:'NearestAttackableTargetGoal',priority:1,target:'minecraft:zombie',interval:0}]}"#
+}
+
+@entity("herd:coward")
+pub struct Coward {
+    pub mob: String = #"{base:'minecraft:skeleton',goals:[{goal:'AvoidEntityGoal',priority:1,target:'minecraft:cow',distance:24.0d},{goal:'RandomLookAroundGoal',priority:4}]}"#
+}
+
+@entity("herd:calf")
+pub struct Calf {
+    pub mob: String = #"{base:'minecraft:cow',goals:[{goal:'BreedGoal',priority:1},{goal:'TemptGoal',priority:2},{goal:'FollowParentGoal',priority:3},{goal:'LookAtPlayerGoal',priority:4,distance:4.0d,chance:0.5d}]}"#
+}
+
+@entity("herd:guard")
+pub struct Guard {
+    pub mob: String = #"{base:'minecraft:skeleton',goals:[{goal:'NearestAttackableTargetGoal',priority:0,interval:0}]}"#
+}
+
+@entity("herd:shy")
+pub struct Shy {
+    pub mob: String = #"{base:'minecraft:cow',goals:[{goal:'AvoidEntityGoal',priority:0,target:'minecraft:cow',distance:12.0d}]}"#
+}
+
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("herd:bull"), GOAL_SELECTOR_GOALS, String("PanicGoal"), -1)
+        try ctx.goal_move(String("herd:lurker"), GOAL_SELECTOR_GOALS, String("MeleeAttackGoal"), -1, 4)
+        for goals in [
+            "'most'",
+            #"[{goal:'FloatGoal'}]"#,
+            #"[{goal:'SwellGoal',priority:1}]"#,
+            #"[{goal:'FloatGoal',priority:-1}]"#,
+            #"[{goal:'FloatGoal',priority:1.5d}]"#,
+            #"[{goal:'FloatGoal',priority:1,speed:1.0d}]"#,
+            #"[{goal:'MeleeAttackGoal',priority:1,speed:3.1d}]"#,
+            #"[{goal:'BreedGoal',priority:1}]"#,
+            #"[{goal:'TemptGoal',priority:1}]"#,
+            #"[{goal:'TemptGoal',priority:1,items:'#minecraft:logs'}]"#,
+            #"[{goal:'NearestAttackableTargetGoal',priority:1,target:'minecraft:ghast'}]"#,
+            #"[{goal:'AvoidEntityGoal',priority:1,target:'herd:bull'}]"#,
+        ] {
+            let ok(definition) = parse_snbt("\{mob:\{base:'minecraft:zombie',goals:{goals}\}\}") else panic("{goals} doesn't read")
+            match ctx.registry_register(REGISTRY_ENTITY_TYPE, String("wrong"), to_bytes(definition)) {
+                ok(_) => panic("a mob took the goals {goals}"),
+                err(e) => if e.code != STATUS_BAD_ARGUMENT { fail e },
+            }
+        }
+    }
+}
+"##
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugin in `dir` of its own, `name`, as a native library binds to one host
+// in a process.
+fn host_for(dir: String, name: String, wasm: bool, replays: bool = false) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir, "universe-{name}"), trusted: [String(ID)], replays: replays }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// A server with the plugin in the world `world`, `name`'s own where it isn't given, kept as it was with
+// `kept`.
+fn started(dir: String, name: String, wasm: bool, record: bool = false, kept: String? = none) -> Rig {
+    let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), name.copy(), wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, if record { Link.record(net) } else { Link.live(net) }, join(dir, "world-{kept.copy() ?? name.copy()}"), kept == none)
+    server.seed_entities_from(7919)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule mob_drops false", "time set noon", "weather clear", "difficulty normal", "forceload add 0 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    return rig
+}
+
+fn mobs_of(server: mut Network) -> List<String> {
+    var out = server.mob_snapshot_for_test(0)
+    for (p, _, _, _, _) in server.entity_turns(0) { out.push("{p.id} {p.kind} {p.uuid} {p.x} {p.y} {p.z}") }
+    return out
+}
+
+fn all_of(rig: Rig, kind: str) -> List<(i32, f64, f64, f64)> {
+    var out = List<(i32, f64, f64, f64)>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == kind { out.push((p.id, p.x, p.y, p.z)) }
+    }
+    return out
+}
+
+fn of_kind(rig: Rig, kind: str) -> (i32, f64, f64, f64) {
+    let all = all_of(rig, kind)
+    if all.is_empty() { panic("no {kind}") }
+    return all[0]
+}
+
+// What the selector `g` runs, by its classes' names, with each one's priority.
+fn listed(g: GoalSelector) -> List<String> {
+    var out = List<String>()
+    for (priority, flags, held) in g.entries_for_test() {
+        if flags & FLAG_REMOVED != 0 { continue }
+        if let goal = held { out.push("{edit_name(-1, goal)} {priority}") }
+    }
+    return out
+}
+
+fn has(rig: mut Rig, kind: str, goals: List<str>, targets: List<str>) {
+    let id = of_kind(rig, kind).0
+    let (g, t, _) = rig.server.mob_goals_for_test(0, id)
+    let (is_goals, is_targets) = (listed(g).join(", "), listed(t).join(", "))
+    check(is_goals == goals.join(", ") and is_targets == targets.join(", "), "{kind} has {is_goals}; {is_targets}")
+}
+
+fn health_of(rig: mut Rig, selector: str) -> String {
+    return answer(mut rig, "data get entity {selector} Health")
+}
+
+// What `kind` hits for, as an attack asks, not only what `base get` says.
+fn hits_for(rig: mut Rig, kind: str, value: str) {
+    for asked in ["get", "base get"] {
+        let damage = answer(mut rig, "attribute @e[type={kind},limit=1] minecraft:attack_damage {asked}")
+        check(damage.contains(value), "a {kind}'s attack damage, {asked}: {damage}")
+    }
+}
+
+// Each has what its definition lists, in its order, with the plugin's own edits.
+fn has_all(rig: mut Rig) {
+    has(mut rig, "herd:bull", ["FloatGoal 0", "MeleeAttackGoal 1", "WaterAvoidingRandomStrollGoal 5"], ["HurtByTargetGoal 1", "NearestAttackableTargetGoal 2"])
+    has(mut rig, "herd:idle", [], [])
+    has(mut rig, "herd:lurker", ["MeleeAttackGoal 4", "TemptGoal 2"], ["NearestAttackableTargetGoal 1"])
+    has(mut rig, "herd:hunter", ["MeleeAttackGoal 1"], ["NearestAttackableTargetGoal 1"])
+    has(mut rig, "herd:coward", ["AvoidEntityGoal 1", "RandomLookAroundGoal 4"], [])
+    has(mut rig, "herd:calf", ["BreedGoal 1", "TemptGoal 2", "FollowParentGoal 3", "LookAtPlayerGoal 4"], [])
+    for (kind, value) in [("herd:bull", "5.0"), ("herd:lurker", "2.0"), ("herd:hunter", "3.0")] { hits_for(mut rig, kind, value) }
+}
+
+fn cleared(rig: mut Rig) {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=!player]")
+    rig.tick()
+}
+
+fn summon(rig: mut Rig, kind: str, x: i32, z: i32, more: str = "") {
+    rig.console("summon {kind} {x}.5 -60 {z}.5 \{PersistenceRequired:1b{more}\}")
+}
+
+fn applied(dir: String, wasm: bool) {
+    var rig = started(dir, String("a"), wasm)
+
+    // A skeleton with a bow gets no weapon's goal.
+    for (kind, x) in [("herd:bull", 1), ("herd:idle", 4), ("herd:lurker", 7), ("herd:hunter", 10), ("herd:coward", 13)] { summon(mut rig, kind, x, 14, ",NoAI:1b") }
+    summon(mut rig, "herd:calf", 1, 1, ",NoAI:1b")
+    rig.console("item replace entity @e[type=herd:coward] weapon.mainhand with bow")
+    rig.tick_n(3)
+    has_all(mut rig)
+    cleared(mut rig)
+
+    // A bull goes for the golem and hurts it by what its type says; an idle one stays where it is.
+    summon(mut rig, "herd:bull", 2, 2)
+    summon(mut rig, "iron_golem", 9, 2, ",NoAI:1b")
+    summon(mut rig, "herd:idle", 14, 14)
+    rig.tick_n(100)
+    let golem = health_of(mut rig, "@e[type=iron_golem,limit=1]")
+    check(not golem.contains("100.0") and (golem.contains("5.0f") or golem.contains("0.0f")), "a golem a bull goes for: {golem}, {mobs_of(mut rig.server)}")
+    let (_, ix, _, iz) = of_kind(rig, "herd:idle")
+    check(ix == 14.5 and iz == 14.5, "one with no goals went to {ix}, {iz}")
+    cleared(mut rig)
+
+    // One that's hurt calls the bulls about, and not a cow, which would never let go again.
+    summon(mut rig, "herd:bull", 2, 2)
+    summon(mut rig, "herd:bull", 6, 2)
+    summon(mut rig, "cow", 2, 6)
+    summon(mut rig, "zombie", 10, 8, ",NoAI:1b")
+    rig.tick()
+    rig.console("damage @e[type=herd:bull,limit=1,sort=arbitrary] 1 minecraft:mob_attack by @e[type=zombie,limit=1]")
+    rig.tick_n(3)
+    let zombie = of_kind(rig, "minecraft:zombie").0
+    for (id, _, _, _) in all_of(rig, "herd:bull") { check(rig.server.mob_target_for_test(0, id) == some(zombie), "the bull {id} isn't after what hurt one") }
+    let cow = of_kind(rig, "minecraft:cow").0
+    check(rig.server.mob_target_for_test(0, cow) == none, "a cow was called")
+    cleared(mut rig)
+
+    // Many bulls apart from each other, where vanilla's cows would have their turns by themselves and
+    // look for nobody.
+    rig.console("forceload add 0 0 31 31")
+    rig.tick_n(20)
+    rig.console("summon iron_golem 15.5 -60 13.2 \{NoAI:1b,PersistenceRequired:1b\}")
+    for k in 0..30 { rig.console("summon herd:bull {4.0 + f64(k % 6) * 4.6} -60 {4.0 + f64(k / 6) * 4.6} \{PersistenceRequired:1b\}") }
+    rig.tick_n(6)
+    let prey = of_kind(rig, "minecraft:iron_golem").0
+    var after = 0
+    for (id, _, _, _) in all_of(rig, "herd:bull") {
+        if rig.server.mob_target_for_test(0, id) == some(prey) { after += 1 }
+    }
+    check(after == 30, "{after} of 30 bulls are after the golem")
+    cleared(mut rig)
+
+    // A lurker attacks in the light of day and ridden, as a spider doesn't.
+    summon(mut rig, "herd:lurker", 2, 2, ",Passengers:[\{id:\"armor_stand\"\}]")
+    summon(mut rig, "pig", 7, 2, ",NoAI:1b")
+    rig.tick_n(60)
+    check(all_of(rig, "minecraft:pig").is_empty() or not health_of(mut rig, "@e[type=pig,limit=1]").contains("10.0"), "a pig by day: {mobs_of(mut rig.server)}")
+    cleared(mut rig)
+
+    // Two hunters go for the zombie and leave each other be.
+    summon(mut rig, "herd:hunter", 2, 2)
+    summon(mut rig, "herd:hunter", 2, 4)
+    summon(mut rig, "zombie", 8, 3, ",NoAI:1b,equipment:\{head:\{id:\"minecraft:stone_button\"\}\}")
+    rig.console("item replace entity @e[type=herd:hunter] armor.head with stone_button")
+    rig.tick_n(80)
+    check(all_of(rig, "minecraft:zombie").is_empty() or not health_of(mut rig, "@e[type=zombie,limit=1]").contains("20.0"), "a zombie two hunters go for: {mobs_of(mut rig.server)}")
+    let whole = answer(mut rig, "execute if entity @e[type=herd:hunter,nbt=\{Health:20.0f\}]")
+    check(whole.contains("2"), "the hunters' health: {whole}")
+    cleared(mut rig)
+
+    // A coward runs from a cow farther off than its follow range.
+    summon(mut rig, "herd:coward", 6, 8)
+    summon(mut rig, "cow", 25, 8, ",NoAI:1b")
+    rig.console("item replace entity @e[type=herd:coward] armor.head with stone_button")
+    rig.tick_n(60)
+    let (_, cx, _, cz) = of_kind(rig, "herd:coward")
+    let away = (cx - 25.5) * (cx - 25.5) + (cz - 8.5) * (cz - 8.5)
+    check(away > 400.0, "a coward 19 from a cow is at {cx}, {cz}")
+    cleared(mut rig)
+
+    // Two shy ones made on a cow don't flee each other, and do a cow.
+    summon(mut rig, "herd:shy", 4, 4)
+    summon(mut rig, "herd:shy", 8, 4)
+    rig.tick_n(40)
+    for (_, x, _, z) in all_of(rig, "herd:shy") { check((x == 4.5 or x == 8.5) and z == 4.5, "a shy one fled its own type to {x}, {z}") }
+    summon(mut rig, "cow", 6, 4, ",NoAI:1b")
+    rig.tick_n(40)
+    for (_, x, _, z) in all_of(rig, "herd:shy") { check((x - 6.5) * (x - 6.5) + (z - 4.5) * (z - 4.5) > 16.0, "a shy one stayed by a cow at {x}, {z}") }
+    cleared(mut rig)
+
+    // Two in love breed, and their young one is of their type.
+    for z in [4, 7] { summon(mut rig, "herd:calf", 6, z, ",InLove:600") }
+    rig.tick_n(120)
+    let young = answer(mut rig, "execute if entity @e[type=herd:calf]")
+    check(young.contains("3"), "after breeding: {young}, {mobs_of(mut rig.server)}")
+    cleared(mut rig)
+
+    // A lurker follows one with meat, whom it doesn't attack.
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 12.5 -60 6.5")
+    rig.console("item replace entity Steve weapon.mainhand with beef")
+    summon(mut rig, "herd:lurker", 4, 6)
+    rig.tick_n(5)
+    rig.accept_pending(steve)
+    rig.tick_n(80)
+    let (_, lx, _, _) = of_kind(rig, "herd:lurker")
+    check(lx > 8.0, "a lurker and one with meat: {mobs_of(mut rig.server)}")
+
+    // A guard is after a player, the default.
+    summon(mut rig, "herd:guard", 4, 6)
+    rig.console("item replace entity @e[type=herd:guard] armor.head with stone_button")
+    rig.tick_n(5)
+    let guard = of_kind(rig, "herd:guard").0
+    check(rig.server.mob_target_for_test(0, guard) != none, "a guard isn't after Steve")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+
+    // Loaded from the world's save, they are as they were.
+    for (kind, x) in [("herd:bull", 1), ("herd:idle", 4), ("herd:lurker", 7), ("herd:hunter", 10), ("herd:coward", 13)] { summon(mut rig, kind, x, 14, ",NoAI:1b") }
+    summon(mut rig, "herd:calf", 1, 1, ",NoAI:1b")
+    rig.tick_n(3)
+    stopped(mut rig)
+    var again = started(dir, String("b"), wasm, kept: some(String("a")))
+    has_all(mut again)
+    stopped(mut again)
+}
+
+// A fight of them all, played back on one worker and on four; with `split`, half of it far off, where
+// each region's mobs have their turns by themselves.
+fn fight(dir: String, runtime: String, split: bool) {
+    let wasm = runtime == "wasm"
+    let name = if split { "split" } else { "fight" }
+    var rig = started(dir.copy(), String(name), wasm, record: true)
+    if split {
+        rig.server.split_entities_for_test()
+        rig.console("forceload add 1024 0")
+        rig.tick_n(20)
+    }
+    for k in 0..18 {
+        summon(mut rig, ["herd:bull", "herd:lurker", "herd:hunter", "herd:coward", "herd:calf", "herd:idle"][usize.wrap(k % 6)], k % 6 * 2 + 2 + (if split and k >= 9 { 1024 } else { 0 }), k / 6 * 4 + 2)
+    }
+    for x in [0, 1024] {
+        if x > 0 and not split { continue }
+        for c in ["iron_golem {x + 8}.5 -60 8.5", "zombie {x + 14}.5 -60 14.5", "pig {x + 14}.5 -60 6.5", "cow {x + 5}.5 -60 14.5"] { rig.console("summon {c}") }
+    }
+    let steve = rig.join(String("Steve"))
+    rig.console("gamemode spectator Steve")
+    if split {
+        _ = rig.join(String("Alex"))
+        rig.console("gamemode spectator Alex")
+        rig.console("tp Alex 1032.5 -58 8.5")
+    }
+    var width: usize = 0
+    for _ in 0..200 {
+        rig.tick()
+        width = width.max(rig.server.mob_turn_width(0))
+    }
+    check(not split or width > 1, "the mobs never had their turns by region")
+    check(not rig.clients[steve].closed, "Steve left the fight")
+    let ended = mobs_of(mut rig.server)
+    _ = rig.server.take_logs()
+    let tape = rig.server.take_log()
+    stopped(mut rig)
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        let (vanilla, host) = load_vanilla_data_for(host_for(dir.copy(), "{name}-{threads}", wasm, true))
+        var replay = open_server_on(vanilla, Link.replay(tape.copy())!, join(dir.copy(), "world-{name}-{threads}"), true, false)
+        if split { replay.split_entities_for_test() }
+        replay.seed_entities_from(7919)
+        replay.install_plugins(host)
+        _ = replay.take_logs()
+        let report = replay.replay_all()
+        check(report.same() and report.compared > 1000, "{runtime} on {threads} workers: {report.to_string()}")
+        let now = mobs_of(mut replay)
+        check(now == ended, "{runtime} on {threads} workers: {now}, live {ended}")
+        if let d = mut replay.driver.value { d.host.shutdown() }
+        println("{runtime}: the {name} on {threads} workers: {report.to_string()}")
+    }
+    set_workers(original)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime, skipping it")
+        return
+    }
+    applied(dir.copy(), wasm)
+    fight(dir.copy(), runtime.copy(), false)
+    fight(dir, runtime.copy(), true)
+    println("{runtime}: a plugin's mobs with goals of their own")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_GOAL_LISTS_DIR") {
+        exercise(dir, variable("CALCITE_GOAL_LISTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_GOAL_LISTS_FIXTURES")
+    let publish = "CALCITE_BUILD_GOAL_LISTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(HERD), "\"registries\", \"providers\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_goal_lists").env("CALCITE_GOAL_LISTS_DIR", dir.copy()).env("CALCITE_GOAL_LISTS_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -11,7 +11,7 @@ Para el directorio de plugins y el sitio de publicación, consulta la [guía de 
 
 ## Reinicios en caliente {#hot-restarts}
 
-Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
+Un reinicio en caliente sustituye el servidor en ejecución por un proceso nuevo, con una compilación nueva o la misma, manteniendo conectados a los jugadores. No ven pantalla de carga ni se les vuelven a enviar sus chunks, salvo con las menas falsas (`hide-ores-decoys`) activadas. El mundo se detiene un instante, aproximadamente lo que dura un pico de lag, y luego la partida sigue.
 
 Formas de iniciar uno:
 
@@ -22,7 +22,7 @@ Formas de iniciar uno:
 
 SIGTERM, SIGINT y SIGHUP siguen deteniendo el servidor.
 
-Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows, cuando el servidor graba sus entradas (`record-inputs`) y mientras haya un jugador conectado a través de un plugin que traduce su versión del protocolo, `restart` reinicia por transferencia en su lugar (ver abajo).
+Los reinicios en caliente requieren Linux o macOS, y están probados en Linux. En Windows y cuando el servidor graba sus entradas (`record-inputs`), `restart` detiene el servidor y luego lo vuelve a iniciar ([Reinicios que detienen antes el servidor](#restarts-that-stop-first)). Los jugadores conectados a través de un plugin que traduce su versión del protocolo también siguen conectados si el plugin puede volver a hacerse cargo de la conexión. Si no, se les pide volver a entrar.
 
 ### Qué ocurre {#what-happens}
 
@@ -53,7 +53,7 @@ Un programa subido sin permiso de ejecución lo recupera antes de que el reinici
 | `EPERM` | Una política de seguridad como SELinux, AppArmor o el perfil seccomp de un contenedor, o los atributos del archivo, impiden ejecutarlo |
 | `ETXTBSY` | El archivo aún está abierto para escritura, como durante una subida |
 
-Si el hijo termina, o no confirma que está en marcha en 60 segundos después de recibir el relevo, el servidor antiguo retoma el servidor: mata al hijo, recupera el bloqueo del mundo, vuelve a escuchar y reinicia RCON y el puerto de query. El servidor de gestión permanece apagado hasta el siguiente reinicio. Como las conexiones de los jugadores ya habían avanzado en el hijo y el servidor antiguo no puede retomar desde ahí, se cierran y los jugadores pueden reconectarse de inmediato. Con el supervisor manteniendo las conexiones ([Jugadores ante un fallo](#players-through-a-crash)), no se cierran: el supervisor retiene a los jugadores igual que ante un fallo, y el servidor antiguo vuelve a configurarlos e iniciar su sesión. La consola indica el motivo en una línea que empieza por `**** RESTART FAILED after the new process took over`.
+Si el hijo termina, o no confirma que está en marcha en 60 segundos después de recibir el relevo, el servidor antiguo retoma el servidor: mata al hijo, recupera el bloqueo del mundo, vuelve a escuchar y reinicia RCON y el puerto de query. El servidor de gestión permanece apagado hasta el siguiente reinicio. Como las conexiones de los jugadores ya habían avanzado en el hijo y el servidor antiguo no puede retomar desde ahí, se cierran y los jugadores pueden reconectarse de inmediato. Con el supervisor manteniendo las conexiones ([Jugadores ante un fallo](#players-through-a-crash)), no se cierran: el supervisor retiene a los jugadores igual que ante un fallo, y el servidor antiguo vuelve a configurarlos e iniciar su sesión. Solo se cierran las de los jugadores cuya versión del protocolo traduce un plugin. La consola indica el motivo en una línea que empieza por `**** RESTART FAILED after the new process took over`.
 
 Después de soltar el control, el servidor antiguo termina o, si es el proceso al que espera lo que inició Calcite, se convierte en un retenedor (ver abajo). El proceso nuevo sigue escribiendo en el mismo `logs/latest.log`. Una compilación nueva que falla después de confirmar que está en marcha es un fallo como cualquier otro: consulta [Jugadores ante un fallo](#players-through-a-crash).
 
@@ -118,8 +118,11 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `motd`, `server-icon.png` | Los datos del servidor |
 | `bug-report-link` | Los enlaces del servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
+| El paquete creado con las carpetas `assets/` de los plugins, `plugin-resource-pack-assets` | Si cambió su contenido, se retira el paquete anterior y se ofrece el nuevo. Si no, los jugadores conservan el que tienen |
 | `max-world-size`, el borde del mundo | El borde del mundo |
+| `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
+| Los canales que registran los plugins | La lista nueva |
 | Cualquier otra cosa en partida | Se vuelven a enviar la lista de jugadores, la hora, el clima, el punto de aparición, la frecuencia de ticks, la salud, la experiencia, los efectos, los atributos, las barras de jefe, los comandos y el inventario |
 
 Estos ajustes no notifican nada a los clientes y se aplican desde el arranque del proceso nuevo: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; los listeners `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; y todos los ajustes de calcite.properties que las demás tablas de esta sección no nombran. `crash-guard` y `crash-keep-players` solo se leen cuando arranca el proceso que iniciaste, así que un reinicio no los cambia.
@@ -130,7 +133,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | --- | --- |
 | `network-compression-threshold` | Cada uno mantiene el umbral que recibió |
 | `enforce-secure-profile` | Cada uno mantiene lo acordado al iniciar sesión, y su chat se valida según eso |
-| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `accepts-transfers` | Nada: ya pasaron la fase de inicio de sesión |
+| `online-mode`, `prevent-proxy-connections`, `velocity-forwarding`, `velocity-secret`, `login-throttle`, `pending-connections-per-address`, `accepts-transfers` | Nada: ya pasaron la fase de inicio de sesión |
 | `max-players` | No se expulsa a nadie ya conectado |
 | `white-list`, `enforce-whitelist` | No se expulsa a nadie ya conectado |
 | `gamemode`, `force-gamemode` | Nada: se aplican cuando entran los jugadores |
@@ -147,12 +150,31 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | Las dimensiones, por ejemplo un datapack que añade o quita una |
 | Los registros, por ejemplo un datapack que cambia una variante de cuadro, un bioma o un tipo de dimensión, o una compilación nueva con otros registros |
 | Las funciones habilitadas, como un paquete de características |
+| Los bloques, objetos, entidades y demás que registran los plugins, por ejemplo al añadir, quitar o actualizar un plugin |
+| Un registro de un datapack que un plugin envía a los clientes con su mod |
 | `level-name`, otro mundo |
 | Algo que la compilación anterior envió a los clientes y esta compilación no conoce |
 
 `level-seed`, `level-type`, `generator-settings`, `generate-structures`, `initial-enabled-packs` e `initial-disabled-packs` solo se usan al crear un mundo, así que no cambian nada en un mundo existente. `use-native-transport` y `enable-jmx-monitoring` no hacen nada en Calcite.
 
-Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, hay un jugador conectado a través de un plugin que traduce su versión del protocolo, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo).
+Los jugadores solo son desconectados cuando el proceso nuevo no puede continuar sus conexiones en absoluto: los clientes hablan un protocolo que no soporta (una versión nueva del juego), no puede leer el formato del traspaso, se pidió `restart transfer`, un mundo guardado por un plugin de almacenamiento todavía tiene una recuperación pendiente, algo de lo guardado podría no estar en el disco, el mundo se guarda sin el diario de rescate, el servidor corre en Windows o está grabando sus entradas (`record-inputs`). La consola indica cuál es el motivo en las líneas del reinicio, y los jugadores se reenvían por transferencia o se les pide reconectar si `accepts-transfers` está desactivado (ver abajo). Una compilación más antigua a menudo no puede leer lo que le traspasa una más nueva, así que volver a una con un reinicio suele desconectar a los jugadores.
+
+### Reinicios que detienen antes el servidor {#restarts-that-stop-first}
+
+A veces ningún proceso nuevo puede relevar a un servidor que sigue en marcha. Entonces `restart` detiene el servidor como lo hace `stop` y lo vuelve a iniciar cuando ha soltado su mundo. Una actualización hace lo mismo. Ocurre así:
+
+- en Windows;
+- mientras el servidor graba sus entradas (`record-inputs`);
+- cuando un plugin de almacenamiento guarda el mundo del propio servidor;
+- mientras sigue pendiente la recuperación de un mundo creado por un plugin;
+- con `sync-chunk-writes=false`, desde que el disco no ha podido con un archivo de región;
+- mientras el mundo se guarda sin el diario de rescate, porque este no se podía escribir.
+
+A los jugadores se los devuelve por transferencia o se les pide volver a entrar, como en [Reiniciar por transferencia](#restarting-by-transfer).
+
+El proceso que inicias permanece hasta que se detiene el último servidor, así que un contenedor, un servicio, un panel de hosting o una terminal nunca lo ve terminar ni inicia un segundo servidor. Si mientras tanto se pide que el servidor se detenga, con `stop`, Ctrl+C o una señal, se queda detenido. En Linux y macOS es el supervisor quien vuelve a iniciar el servidor, y con `crash-guard=false` el programa nuevo ocupa el lugar del anterior con el mismo ID de proceso.
+
+En Windows, el proceso que inicias ejecuta el servidor en otro `calcite.exe` y lo espera, así que el Administrador de tareas muestra dos. El primero usa unos 5 MB, deja la consola al servidor y termina con el código de salida del servidor, y `--pidFile` recibe su ID de proceso. Si finalizas cualquiera de los dos en el Administrador de tareas, el servidor termina sin guardar. Con `crash-guard=false` hay un solo proceso. Entonces `restart` detiene el servidor sin volver a iniciarlo, y una actualización inicia el nuevo servidor como un proceso aparte.
 
 ### El retenedor {#the-holder}
 
@@ -186,10 +208,12 @@ El canal de control es un par de sockets, no un archivo ni un socket con nombre,
 - Lo que vanilla no guarda se reinicia igual que en una parada y arranque: un objeto en uso, como un arco tensándose o comida consumiéndose, y `/tick freeze`. Se informa a los clientes la frecuencia de ticks del proceso nuevo y que no está congelado.
 - Las entidades que no son jugadores reciben IDs nuevos al cargarse el mundo de nuevo, así que se reenvían a los clientes. Pueden reajustarse a su posición exacta.
 - A las conexiones que aún están iniciando sesión o configurándose se les pide volver a entrar.
+- Quien está conectado a través de un plugin que traduce su versión del protocolo ve cargar el mundo otra vez durante un momento. Lo que el plugin sabía de su conexión está en el proceso antiguo, así que el nuevo vuelve a pasar su cliente por la configuración y lo deja donde estaba.
+- Para eso hace falta un plugin que pueda empezar en mitad de una conexión. Con uno que no puede, se les pide volver a entrar. Salen cuando el servidor se congela, guardados como en cualquier desconexión, y si después el reinicio falla, igualmente tienen que volver a entrar.
 
 ## Reiniciar por transferencia {#restarting-by-transfer}
 
-Cuando un reinicio no puede entregar las conexiones de los jugadores al proceso nuevo, Calcite devuelve a cada jugador al servidor con el paquete de transferencia de vanilla en lugar de desconectarlo. Eso ocurre cuando la compilación nueva de un reinicio en caliente no puede leer el estado de la anterior o hablar el protocolo de los clientes, con `restart transfer`, mientras haya un jugador conectado a través de un plugin que traduce su versión del protocolo, en Windows y mientras se graban entradas. Todo lo demás que haya cambiado se aplica a los jugadores trasladados (ver arriba). Un proceso nuevo que falla o no puede arrancar no provoca una transferencia: el servidor antiguo recupera a sus jugadores y sigue adelante. En un reinicio en caliente, el servidor antiguo solo transfiere a sus jugadores cuando el proceso nuevo lleva 3 segundos funcionando; si falla antes, el servidor antiguo los conserva. Los jugadores ven brevemente la pantalla "Conectando al servidor" y vuelven al lugar donde estaban. No ven mensajes de entrada ni de salida, y nadie más los ve tampoco.
+Cuando un reinicio no puede entregar las conexiones de los jugadores al proceso nuevo, Calcite devuelve a cada jugador al servidor con el paquete de transferencia de vanilla en lugar de desconectarlo. Eso ocurre cuando la compilación nueva de un reinicio en caliente no puede leer el estado de la anterior o hablar el protocolo de los clientes, con `restart transfer`, en Windows y mientras se graban entradas. Todo lo demás que haya cambiado se aplica a los jugadores trasladados (ver arriba). Un proceso nuevo que falla o no puede arrancar no provoca una transferencia: el servidor antiguo recupera a sus jugadores y sigue adelante. En un reinicio en caliente, el servidor antiguo solo transfiere a sus jugadores cuando el proceso nuevo lleva 3 segundos funcionando; si falla antes, el servidor antiguo los conserva. Los jugadores ven brevemente la pantalla "Conectando al servidor" y vuelven al lugar donde estaban. No ven mensajes de entrada ni de salida, y nadie más los ve tampoco.
 
 Qué ocurre:
 
@@ -201,17 +225,19 @@ Qué ocurre:
 Qué necesita:
 
 - `accepts-transfers=true` en server.properties. Si está desactivado, el servidor rechazaría a los jugadores que vuelven por transferencia, así que en su lugar se les pide reconectar con el texto de `restart-rejoin-message`.
-- Algo debe estar ya aceptando conexiones en esa dirección cuando sale la transferencia. Un cliente vanilla se conecta una sola vez, de inmediato, y muestra "No se pudo conectar al servidor" si nada responde. El proceso nuevo de un reinicio en caliente ya tiene el socket de escucha en ese momento. Un reinicio sin proceso nuevo, como uno en el que no se pudo iniciar el nuevo proceso, solo transfiere jugadores cuando `restart-transfer-address` apunta a un servidor que responde. De lo contrario detiene el servidor con el mensaje anterior, y lo que ejecuta Calcite lo vuelve a arrancar: `restart: unless-stopped` en Docker o una unidad de systemd con `Restart=always`.
+- Algo debe estar ya aceptando conexiones en esa dirección cuando sale la transferencia. Un cliente vanilla se conecta una sola vez, de inmediato, y muestra "No se pudo conectar al servidor" si nada responde. El proceso nuevo de un reinicio en caliente ya tiene el socket de escucha en ese momento. Un reinicio que [detiene antes el servidor](#restarts-that-stop-first) solo transfiere jugadores cuando `restart-transfer-address` apunta a un servidor que responde. De lo contrario reciben el mensaje anterior.
 
 Quién recibe el mensaje en lugar de una transferencia:
 
 - los jugadores que aún están iniciando sesión, porque el protocolo de inicio de sesión no tiene paquete de transferencia;
+- los jugadores con una versión anterior a 1.20.5, conectados a través de un plugin que la traduce, porque esas versiones no tienen paquete de transferencia;
+- los jugadores conectados a través de un plugin que traduce su versión del protocolo y no puede volver a hacerse cargo de la conexión, cuando un proceso nuevo toma el relevo, porque salen cuando el servidor se congela, antes de que se envíe ninguna transferencia;
 - todos, cuando `accepts-transfers` está desactivado;
 - todos, detrás de un proxy Velocity (`velocity-forwarding=true`), porque una transferencia los sacaría del proxy.
 
 ### restart-transfer-address {#restart-transfer-address}
 
-`restart-transfer-address` en calcite.properties indica adónde enviar a los jugadores en lugar de la dirección a la que se conectaron, en formato `host` o `host:port`. El puerto por defecto es 25565, y una dirección IPv6 va entre corchetes: `[2001:db8::1]:25565`. Defínelo cuando el servidor reaparezca en otro lugar, o cuando la dirección que escriben los jugadores no sirva para devolverlos allí. Antes de transferir a nadie, un reinicio sin proceso nuevo deja de escuchar y comprueba que la dirección acepta conexiones, para que una dirección que apunte al mismo servidor falle la comprobación en lugar de responder por un servidor que se está deteniendo.
+`restart-transfer-address` en calcite.properties indica adónde enviar a los jugadores en lugar de la dirección a la que se conectaron, en formato `host` o `host:port`. El puerto por defecto es 25565, y una dirección IPv6 va entre corchetes: `[2001:db8::1]:25565`. Defínelo cuando los jugadores deban ir a otro servidor mientras este se reinicia, como un lobby, o cuando la dirección que escriben los jugadores no sirva para devolverlos allí. Antes de transferir a nadie, un reinicio que [detiene antes el servidor](#restarts-that-stop-first) deja de escuchar y comprueba que la dirección acepta conexiones, para que una dirección que apunte al mismo servidor falle la comprobación en lugar de responder por un servidor que se está deteniendo. El servidor vuelve a iniciarse aquí, se haya enviado o no a los jugadores a esa dirección. Para trasladar un servidor de forma definitiva, usa `stop`.
 
 El servidor en esa dirección necesita el mismo `calcite-restart.secret` para dejar entrar a los jugadores en silencio. Sin él entran como cualquier jugador normal. Mantén los relojes de ambas máquinas con pocos segundos de diferencia.
 
@@ -240,7 +266,7 @@ Cuando se rechaza una cookie, el registro dice por qué y el jugador entra como 
 
 Si se interrumpió una actualización o reversión del binario, no sustituyas a mano el ejecutable por una versión anterior. Puede que no entienda el diario del intercambio y se niegue a arrancar. Deja que una versión que entienda el diario termine la recuperación antes de volver a una versión anterior. No borres el diario: el ejecutable y la biblioteca Wasmtime podrían no corresponderse.
 
-`upgrade` copia `plugins/` y `plugins-data/` en `backups/pre-upgrade-<from>-<timestamp>-plugins/` después de la copia del mundo y antes de cambiar el programa. Si hay plugins que se ejecutan en WASM, para entonces la versión ya se ha descargado, para comprobarlos con su biblioteca Wasmtime. Cada archivo se vuelve a leer y se comprueba con su SHA-256 una vez escrito, y `plugin-set.txt` en la carpeta lista cada archivo con su SHA-256 y su tamaño. La copia se hace con el servidor en marcha, igual que la del mundo, así que un archivo que un plugin esté escribiendo en ese momento puede quedar a medias. Si la copia falla, el cambio de versión se detiene y no cambia nada de lo que está en uso.
+`upgrade` copia `plugins/` y `plugins-data/` en `backups/pre-upgrade-<from>-<timestamp>-plugins/` después de la copia del mundo y antes de cambiar el programa. Si hay plugins que se ejecutan en WASM, para entonces la versión ya se ha descargado, para comprobarlos con su biblioteca Wasmtime. Cada archivo se vuelve a leer y se comprueba con su SHA-256 una vez escrito, y `plugin-set.txt` en la carpeta lista cada archivo con su SHA-256 y su tamaño. La copia se hace con el servidor en marcha, igual que la del mundo. La base de datos propia de cada plugin, `plugins/<id>/plugin.sqlite`, se copia entera, con todo lo que el plugin había guardado hasta entonces. Cualquier otro archivo que un plugin esté escribiendo en ese momento puede quedar a medias. Si la copia falla, el cambio de versión se detiene y no cambia nada de lo que está en uso.
 
 Nada devuelve por ti las copias de una actualización de versión. Para volver atrás, detén el servidor y devuelve a mano la copia del mundo y la de los plugins, juntas, como un solo conjunto: la carpeta del mundo desde `backups/pre-upgrade-<from>-<timestamp>/`, y `plugins` y `plugins-data` desde `backups/pre-upgrade-<from>-<timestamp>-plugins/` en lugar de `plugins/` y `plugins-data/` (mueve antes las actuales a otro sitio). Si devuelves una sin la otra, los datos de los plugins no coinciden con el mundo. `upgrade` indica las dos carpetas al guardarlas.
 
@@ -261,6 +287,8 @@ Con la configuración predeterminada, en Linux o macOS, un jugador que está en 
 3. ha perdido como mucho alrededor de un cuarto de segundo de lo que hizo, y ningún objeto se duplica ni desaparece.
 
 Nadie tiene que reconectarse, arrancar el servidor de nuevo ni reparar el mundo. El informe del fallo queda en `crash-reports/`, y aquello que tumbó el servidor queda fuera del mundo hasta que un operador lo libere.
+
+Tarda más si los jugadores acaban de recorrer mucho terreno nuevo, porque antes hay que escribir en el mundo y comprobar cada chunk del diario. Hasta entonces los jugadores siguen conectados y ven "Reconfigurando". En una prueba, restaurar 26.592 chunks y 45.598 chunks de entidades tardó de 18 a 27 segundos. En otra, 25.355 chunks y 50.128 chunks de entidades tardaron de 19 a 37 segundos. Ambas se hicieron con cuatro núcleos de un Core i9-13900K con btrfs. Si hay 500 o más por restaurar, la consola dice cuántos son y luego, cada 5 segundos más o menos, cuánto lleva. Deja que termine: si se mata, el próximo inicio lo hace de nuevo.
 
 Medido con `src/rig/crash_guard.calx --shipped`: tres jugadores colocando bloques, caminando, llenando un cofre, renombrando una mascota y tirando objetos, la consola cambiando un marcador y la hora, y el servidor cayendo entre los 22 y 31 segundos, 10 veces de cada manera. La última columna es un kill -9 con el supervisor y el diario desactivados, guardando igual que vanilla, en 20 ejecuciones con el último guardado entre 20 y 35 segundos antes del kill. Vanilla hace autoguardado cada 5 minutos, así que puede perder hasta ese tiempo. Mediana / peor caso, en segundos:
 
@@ -316,25 +344,29 @@ Cada cuarto de segundo, al final de un tick, el servidor escribe lo que cambió 
 - cada chunk modificado en partida: bloques colocados o rotos, cofres y otras entidades de bloque modificadas;
 - las entidades alrededor de cada jugador, las que pasaron de un chunk a otro y todas las entidades cargadas cada 10 segundos.
 
-Cada escritura es un único lote con suma de verificación, sincronizado a disco. Como un jugador y el cofre o los objetos tirados a los que pasó objetos están en el mismo lote, un fallo los recupera juntos. Todo guardado normal de un jugador o de los datos del mundo pasa por el diario antes de llegar a su archivo, y el guardado de entidades de cada dimensión se anota primero en su propio diario, de modo que el diario nunca está más atrasado que el mundo. La carpeta del mundo en sí se escribe exactamente igual que en vanilla. Una parada limpia elimina el diario, y un reinicio en caliente también en cuanto su guardado está en disco.
+Cada escritura es un único lote con suma de verificación, sincronizado a disco. Como un jugador y el cofre o los objetos tirados a los que pasó objetos están en el mismo lote, un fallo los recupera juntos. En un servidor muy ocupado o con un disco lento, una escritura puede llegar unos segundos más tarde, porque espera a que todo lo que necesita quepa en un solo lote. Todo guardado normal de un jugador o de los datos del mundo pasa por el diario antes de llegar a su archivo, y el guardado de entidades de cada dimensión se anota primero en su propio diario, de modo que el diario nunca está más atrasado que el mundo. La carpeta del mundo en sí se escribe exactamente igual que en vanilla. Una parada limpia elimina el diario, y un reinicio en caliente también en cuanto su guardado está en disco. Si algo no se pudo guardar, la parada conserva el diario y lo indica en el registro, y el siguiente arranque lo recupera de ahí. Con `sync-chunk-writes=false`, un chunk sigue en el diario hasta que el archivo de región en el que se guardó está en el disco. Si el disco no puede con ese archivo, el registro lo indica y el diario se conserva. Un reinicio en caliente que lo descubre con el servidor ya congelado falla. En los demás casos, el reinicio [detiene antes el servidor](#restarts-that-stop-first), y al iniciar se recupera lo que hay en el diario. Revisa el disco antes de reiniciar.
 
-El siguiente arranque, antes de leer el mundo, aplica el diario al mundo si cada lote se lee limpiamente: las sumas de verificación, el análisis de cada archivo y chunk, que el archivo de cada jugador sea el suyo, que cada chunk esté en la posición que indica, la versión de datos de este servidor y que el `level.dat` del mundo sea uno que el diario vio, para no sobrescribir un mundo restaurado desde una copia de seguridad. Un último lote cortado por el fallo se descarta. Si algo falla, y ningún arranque anterior había empezado a aplicar el diario (ver abajo), todo el diario se mueve a `rescue/<level-name>/refused-<time>/`, se registra un error y el servidor arranca con el mundo tal como se guardó la última vez. Los archivos y archivos de región que el diario reemplaza se copian antes a `rescue/<level-name>/applied-<time>/replaced/`, y se conservan los últimos 3 diarios aplicados. Los chunks vuelven sin iluminación, que se recalcula al cargarse. El registro indica qué se recuperó:
+El siguiente arranque, antes de leer el mundo, aplica el diario al mundo si cada lote se lee limpiamente: las sumas de verificación, el análisis de cada archivo y chunk, que el archivo de cada jugador sea el suyo, que cada chunk esté en la posición que indica, la versión de datos de este servidor y que el `level.dat` del mundo sea uno que el diario vio, para no sobrescribir un mundo restaurado desde una copia de seguridad. Un último lote cortado por el fallo se descarta. Si un archivo no se puede leer o escribir, por ejemplo porque el disco está lleno, porque otro programa lo tiene abierto en Windows o porque el servidor no tiene permiso, el servidor deja como estaba lo que ya había cambiado y lo vuelve a intentar durante cinco segundos. Si otro programa tiene abierto el archivo en Windows, lo intenta durante un minuto y el registro dice enseguida qué archivo espera: basta con cerrar ese programa. Después se detiene y el diario se conserva. El registro nombra el archivo y el motivo y, si el disco está lleno, indica cuántos MB faltan más o menos. Hay dos formas de continuar. Libera espacio, o corrige lo que lo impide, y arranca el servidor de nuevo: todo se recupera. O, si el registro dice que el mundo está como se guardó por última vez, mueve `rescue/<level-name>/` a otro lugar y arranca sin el diario: en ese caso se pierde lo ocurrido desde el último guardado completo. Un archivo cuyo nombre es demasiado largo para el disco tampoco se pudo guardar nunca en el mundo, así que se omite y se nombra en el registro, y todo lo demás se recupera. Lo mismo pasa con un chunk con más de 32 MiB de datos, porque el servidor no puede leer uno tan grande: se recupera como lo tiene un registro anterior del diario, o queda como se guardó por última vez si no hay tal registro o si lo guardado es más reciente. Las entidades siempre se recuperan del registro, porque lo guardado de ellas no dice de cuándo es. El registro de la consola dice cuál de las dos cosas pasó. Si `level.dat` ya nunca se va a poder leer, pon en su lugar una copia anterior, como la de una copia de seguridad. El diario suele ser más nuevo que esa copia, así que entonces se aparta como se describe a continuación y se pierde lo ocurrido desde el último guardado. Si algo está mal en el propio diario, o algo no se lee tal como se escribió, y ningún arranque anterior había empezado a aplicar el diario (ver abajo), todo el diario se mueve a `rescue/<level-name>/refused-<time>/`, se registra un error y el servidor arranca con el mundo tal como se guardó la última vez. Lo que ya había cambiado se deja antes como estaba. Si algo no se puede dejar como estaba, por ejemplo con el disco lleno, o si el arranque se corta a medias, por ejemplo por otro fallo, el diario se conserva y el siguiente arranque continúa con él. El servidor no arranca hasta que se aplica entero, así que, si el disco está lleno, libera espacio y arranca el servidor de nuevo. En ese caso no muevas la carpeta de rescate: sin ella el mundo puede quedar incompleto. Si la carpeta del mundo está vacía, el diario también se mueve a `refused-<time>/` y el servidor crea un mundo nuevo. Si solo faltaba montar el disco de la carpeta, el mundo anterior sigue en él. Detén el servidor y monta el disco. Si hay archivos `.bin` directamente en `rescue/<level-name>/`, son del mundo nuevo: muévelos antes a otro lugar. Después devuelve los archivos de `refused-<time>/` a `rescue/<level-name>/` e inicia el servidor de nuevo. Los archivos y archivos de región que el diario reemplaza se copian antes a `replaced/` en `rescue/<level-name>/recovering-<id>/`, que pasa a ser `rescue/<level-name>/applied-<time>/` cuando termina la recuperación, y se conservan los últimos 3 diarios aplicados. Los chunks vuelven sin iluminación, que se recalcula al cargarse. El registro indica qué se recuperó:
 
 ```
-Recovered from an unclean stop with the rescue journal: 3 players, level.dat, 7 saved data files, 3 advancements and stats files, 9 chunks and 105 entity chunks, as of tick 800, 3 of the chunks put back from a save after the last batch. What they replaced is in ./rescue/world/applied-2026-12-05_16-19-52/replaced
+Recuperado tras un cierre inesperado con el diario de rescate: 3 jugadores, level.dat, 7 archivos de datos, 3 archivos de avances y estadísticas, 9 chunks y 105 chunks de entidades, hasta el tick 800. Los archivos anteriores están en ./rescue/world/applied-2026-12-05_16-19-52/replaced
 ```
 
 Un chunk guardado después del último lote se revierte a ese lote para que coincida con los jugadores. Cuando el [supervisor](#starting-again-after-a-crash) arranca de nuevo el servidor, la línea incluye el nombre del informe de fallo.
 
 Cuando un plugin guarda los chunks o las entidades del mundo en un almacenamiento propio, el diario se escribe de vuelta a través de ese almacenamiento en pasos que un arranque posterior puede terminar. Antes del primer cambio, el servidor escribe `rescue/<level-name>/recovering-<id>/attempt.bin`, que nombra el nivel, el mundo, si cada carpeta de regiones pasa por el almacenamiento del plugin, y cada diario que se aplica con su tamaño y su SHA-256, y lo que reemplaza cada cambio se copia antes a `replaced/`, a su lado. Si el almacenamiento no se puede abrir, o falla una escritura, un volcado o una relectura, no se revierte nada: el diario y las copias se conservan, el registro indica que el diario no se pudo aplicar por completo y por qué, y el servidor no arranca, a propósito, para que nunca se juegue el mundo a medio camino entre su último guardado y el del diario. Comprueba que el plugin está instalado y se carga y que su almacenamiento es accesible, y arranca el servidor de nuevo: el siguiente arranque vuelve a aplicar el diario. Solo continúa a través del mismo almacenamiento, así que un arranque sin ese plugin no cambia nada y tampoco arranca. Un chunk o una entidad que el almacenamiento no puede leer se sobrescribe con lo del diario, igual que uno que se lee, sin guardar copia, y el registro lo indica. Cuando todo se relee bien, `recovering-<id>/` pasa a ser `applied-<time>/`.
 
-Si un arranque anterior había empezado a aplicar el diario, así que puede haber cambiado el mundo, y ahora el diario no se puede aplicar, porque uno de sus diarios falta o cambió, el `level.dat` del mundo no es uno que el diario vio, o cambió la versión de datos del servidor, tampoco se mueve ni se aparta nada, y el registro indica qué falla. Para arrancar el servidor, devuelve sin cambios los diarios que ese arranque estaba aplicando, o restaura juntos, desde una misma copia de seguridad, la carpeta del mundo, el almacenamiento del plugin y `rescue/<level-name>/`. Deja `recovering-<id>/` donde está: es lo que indica al siguiente arranque que el mundo puede estar a medio camino del diario.
+No edites los registros de un almacenamiento así mientras el servidor funciona, ni después de que se haya detenido dejando un diario. Si algo ajeno al servidor cambia un registro, como puede hacerlo una edición a mano en una base de datos, el servidor no lo sobrescribe. Los cambios del propio servidor en ese registro quedan en el diario, el registro del servidor (log) nombra el mundo y el registro, y el servidor no puede volver a arrancar mientras sigan ahí. El log de un arranque que se detiene por esto también nombra el registro. Hay dos salidas. Para guardar los cambios del servidor, deja el registro como estaba, incluida su revisión: un servidor en marcha lo intenta de nuevo en unos 30 segundos, y uno detenido, al arrancar. Para conservar el otro cambio, detén el servidor y mueve `rescue/<level-name>/` a otro lugar. Tras una parada limpia, eso solo pierde lo que el almacenamiento no había aceptado. Tras un fallo del servidor, pierde todo desde el último guardado.
+
+Si un almacenamiento así es accesible pero rechaza guardar un registro en cada arranque, el servidor no arranca y no se pierde nada. El registro de la consola indica cuál es, por qué se rechaza y un archivo. Si puedes, haz que el plugin lo acepte y arranca el servidor de nuevo. Si no puedes, crea un archivo vacío `leave-out-refused` en `rescue/<level-name>/` y arranca el servidor. Entonces continúa sin los registros que el plugin rechaza, aplica todo lo demás y nombra en la consola cada uno que omitió. Lo que el diario tiene de ellos se conserva en `rescue/<level-name>/left-out-<time>/`, pero nada lo recupera más tarde. En el mundo, el chunk, las entidades o los puntos de interés de un registro así quedan como el almacenamiento los tenía por última vez, así que faltan sus cambios más recientes. Si el almacenamiento nunca los tuvo, empiezan de cero: el chunk se genera de nuevo, sin nada de lo construido en él. Un chunk puede quedar entonces más antiguo que los jugadores y las entidades a su alrededor, y puede haber objetos duplicados o desaparecidos. El archivo vale para un solo arranque: el servidor lo elimina cuando termina la recuperación, también si no se omitió nada. El servidor sigue sin arrancar, no omite nada y conserva el archivo si el plugin rechaza más de 64 registros, falla o no responde, si otra cosa cambió un registro rechazado o si no se puede escribir la carpeta `left-out-<time>/`.
+
+Si un arranque anterior había empezado a aplicar el diario, así que puede haber cambiado el mundo, y ahora el diario no se puede aplicar, porque uno de sus diarios falta o cambió, el `level.dat` del mundo no es uno que el diario vio, o cambió la versión de datos del servidor, tampoco se mueve ni se aparta nada, y el registro indica qué falla. Para arrancar el servidor, devuelve sin cambios los diarios que ese arranque estaba aplicando, o restaura juntos, desde una misma copia de seguridad, la carpeta del mundo, el almacenamiento del plugin y `rescue/<level-name>/`. Deja `recovering-<id>/` donde está: es lo que indica al siguiente arranque que el mundo puede estar a medio camino del diario. Solo si la copia no contiene `rescue/<level-name>/` y restauras de ella todo el mundo y el almacenamiento del plugin, aparta esa carpeta: así nada en el mundo queda a medias.
 
 Cualquier diario de un conjunto puede contener el registro más reciente de algún chunk, así que los diarios se sueltan juntos. Antes de mover el primero, el servidor escribe `rescue/<level-name>/retiring.bin`, que nombra cada diario con su tamaño y su SHA-256 y adónde van, y borra el archivo cuando ha movido el último. Un arranque que lo encuentra termina de mover esos diarios antes que nada y lo indica en el registro; un diario que cambió desde entonces se conserva y se recupera como cualquier otro. Un diario que no se puede mover se borra, y el registro lo indica. Si `retiring.bin` no se puede leer o es de otro mundo, el servidor no arranca ni mueve nada. Si un diario que nombra no se puede leer, o no se puede mover ni borrar, el servidor no arranca: los diarios ya movidos se quedan donde están, `retiring.bin` se conserva y el siguiente arranque termina el resto. En ambos casos, el registro indica qué hacer.
 
 Para cualquier mundo, con un plugin así o sin él, el servidor no arranca ni cambia nada mientras `rescue/<level-name>/` exista pero no se pueda leer, para que nunca se dé un diario por perdido: haz que sea una carpeta que el servidor pueda leer y arráncalo de nuevo. Tampoco arranca mientras esa carpeta contenga un `recovering-<id>/` empezado para otro mundo, como cuando la carpeta se copió de otro servidor: arranca antes ese mundo para que termine su recuperación, o restaura juntas, desde una misma copia de seguridad, la carpeta de este mundo, con su almacenamiento, y `rescue/<level-name>/`.
 
-Busca «No se pudo aplicar por completo el diario de rescate en …» en el registro de arranque. Antes de reintentar, comprueba que `level-name` y la versión del servidor coinciden con los que se usaron al escribir el diario.
+Busca «No se pudo aplicar por completo el diario de rescate en …» en el registro de arranque. Antes de reintentar, comprueba que `level-name` y la versión del servidor coinciden con los que se usaron al escribir el diario. Si en cambio dice que todo lo que se puede recuperar del diario ya está en el mundo pero falló el último paso, inicia el servidor de nuevo.
 
 Si el almacenamiento original se ha perdido definitivamente, restaura una copia de seguridad que corresponda al mundo y al almacenamiento, si la tienes. Como último recurso, con el servidor detenido, haz una copia del mundo y del almacenamiento que quede del plugin, y aparta toda la carpeta de rescate que indica el registro (normalmente `rescue/<level-name>/`). Esto omite la recuperación; no hace que se cargue un proveedor que falta. Si el mundo puede abrirse sin el diario, puede arrancar en un estado intermedio entre el último guardado y lo que conservó el diario. Una vez que se empiece a jugar en ese estado, volver a colocar la carpeta no lo deshace.
 
@@ -342,9 +374,15 @@ Si el almacenamiento original se ha perdido definitivamente, restaura una copia 
 | --- | --- | --- |
 | `rescue-journal` | `true` | `false` desactiva el diario, y un fallo pierde lo mismo que en vanilla |
 | `rescue-interval-ticks` | 5 | Ticks entre escrituras del diario, de 1 a 1200. 5 es un cuarto de segundo |
-| `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536 |
+| `rescue-journal-max-mb` | 256 | Tamaño en MiB a partir del cual el diario se compacta a la última copia de cada archivo y chunk, de 16 a 65536. Hasta que termina puede ocupar alrededor del doble en el disco, y más si falla |
 
-Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, como máximo un cuarto de segundo después, para que el mundo nunca vaya por delante del diario.
+Si el disco no puede escribir el diario durante un rato, por ejemplo porque está lleno, el servidor sigue funcionando y lo dice en el registro, con el motivo. Lo que falta se guarda en memoria y se vuelve a intentar, primero al cabo de un segundo y al final cada 30 segundos, y el registro avisa cuando ya está escrito. Hasta entonces tampoco se escriben en el mundo los chunks ni los archivos de los jugadores, así que un fallo pierde lo ocurrido desde ese momento y `save-all` dice que no pudo guardar. Si no se puede escribir el archivo de un jugador, se reintenta igual y no detiene nada más.
+
+Si detienes el servidor mientras tanto, guarda el mundo sin el diario. Antes deja un archivo vacío en la carpeta del mundo, `rescue-past-…`, que le indica al siguiente arranque que el diario es más antiguo que el mundo. No lo borres: el siguiente arranque lo elimina.
+
+Cuando el diario lleva 5 minutos sin poder escribirse mientras hay cambios esperándolo, o cuando esperan 256 MiB, el servidor deja de esperarlo y guarda el mundo sin él, como con `rescue-journal=false`. Un fallo pierde entonces lo que aún no se ha guardado. El mismo archivo vacío se deja en la carpeta del mundo, y el diario anterior se queda hasta que todo el mundo esté guardado. Después empieza por sí solo un diario nuevo, y el registro indica cada uno de estos pasos. Si tampoco se puede guardar el mundo, por ejemplo con el disco lleno, sus chunks y entidades esperan en memoria y se vuelve a intentar. A partir de 512 MiB en total se pierden los más antiguos, y el registro nombra cada uno, así que libera espacio antes. Si se perdieron chunks y no se volvieron a guardar, el diario nuevo solo empieza después de detener e iniciar el servidor. Hasta que empiece un diario nuevo, un reinicio [detiene antes el servidor](#restarts-that-stop-first).
+
+Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por segundo: al cuarto de segundo predeterminado, unos 110 KiB/s escritos y 3.5 sincronizaciones por segundo; a un segundo (`rescue-interval-ticks=20`), unos 45 KiB/s y 1 sincronización. Cada escritura le toma al tick del servidor alrededor de un milisegundo con el valor predeterminado y 20 jugadores, y unos 5 ms a un segundo, donde acumula más cambios. Con 100 jugadores en 8 lugares son unos 2.8 MiB/s y 4 sincronizaciones por segundo con el valor predeterminado, y cada escritura ocupa unos 3 ms de un tick. Los chunks se guardan en el mundo cuando los guarda vanilla, y cada uno se escribe a disco una vez que lo hace la siguiente escritura del diario, casi siempre en menos de un cuarto de segundo, para que el mundo nunca vaya por delante del diario.
 
 ### Qué se pierde en un fallo {#what-a-crash-loses}
 
@@ -356,6 +394,8 @@ Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por se
 | Bloques y entidades de bloque cambiados en partida, incluido el contenido de cofres | alrededor de un cuarto de segundo |
 | Entidades cerca de un jugador o que cambiaron de chunk: mascotas, objetos tirados, marcos de objetos, vagonetas | alrededor de un cuarto de segundo |
 | Posición y estado de otras entidades, como un mob deambulando dentro de su chunk | 10 segundos |
+
+Una escritura llega más tarde cuando han cambiado más chunks de los que un tick tiene tiempo de copiar, o cuando las dos anteriores aún no están en el disco. Con 100 jugadores, 99 de cada 100 escrituras llegaron como máximo 6 ticks (0.3 segundos) después de la anterior, y como máximo 8 (0.4 segundos) mientras entraban todos. Los intervalos más largos se deben al disco: en una máquina ocupada con otras tareas, una escritura tardó 3 segundos. Un autoguardado apenas los alarga, ya que el diario sigue escribiendo mientras se guardan sus archivos. Con un tercio del tiempo para copiar, para representar una máquina más lenta, 99 de cada 100 llegaron como máximo a los 7 ticks, y a los 10 mientras entraban todos, y el intervalo más largo fue de 17.
 
 Con `rescue-journal=false` un fallo pierde lo mismo que en vanilla: unos 10 segundos de bloques, todo lo demás desde el último autoguardado (hasta 5 minutos), y los objetos movidos a un cofre en los últimos minutos reaparecen en ambos sitios. Las cifras medidas, con y sin diario, están en [Qué le cuesta un fallo a un jugador](#what-a-crash-costs-a-player).
 
@@ -400,9 +440,31 @@ lee cada archivo del mundo en `<folder>`, la carpeta que contiene `level.dat`, i
 
 No modifica nada ni bloquea el mundo. Ejecútalo con el servidor detenido: un archivo que el servidor esté escribiendo en ese momento puede aparecer como ausente. Los archivos temporales que dejó un guardado (`*.tmp`) se cuentan pero no son problemas.
 
+### Reparar los archivos de región del mundo {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+repara los archivos de región, entidades y POI del mundo en `<folder>`, la carpeta que contiene `level.dat` o `level.dat_old`. Ejecútalo con el servidor detenido y como el usuario que ejecuta el servidor: los archivos modificados pertenecen a quien ejecuta el comando.
+
+**Qué hace.** Toma el `session.lock` del mundo mientras se ejecuta y se detiene si otro servidor lo tiene. Rechaza una carpeta sin `level.dat` ni `level.dat_old` y un mundo mantenido por un plugin de almacenamiento, indicando qué plugin. Omite `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (donde una conversión de almacenamiento guarda los archivos antiguos), su propia carpeta `repair-backups/`, que `--check-world` también omite, y los archivos y carpetas enlazados, e imprime una línea por cada enlace que omite. Los chunks conservados mantienen su hora de guardado y se reescriben desde el primer sector después de la cabecera, lo que compacta sectores compartidos y espacio no usado. Un chunk cuyos bytes están en su archivo `c.X.Z.mcc` conserva ese archivo y su stub se reescribe; un archivo `c.X.Z.mcc` de la región que ningún chunk conservado utilice se elimina.
+
+**Qué descarta.** Descarta un chunk cuya entrada de cabecera apunta dentro de la cabecera, más allá del archivo o a ningún sector, cuyo flujo está truncado o no se descomprime, cuya compresión es desconocida o que no se lee como NBT de su tipo. Un chunk que dice pertenecer a otro sitio solo se descarta si el chunk que dice ser también está en el archivo con los mismos datos; si los datos difieren, se conserva con una advertencia.
+
+**Qué conserva.** Un chunk legible cuya posición guardada es incorrecta o falta se conserva con una advertencia. Un chunk de más de 32 MiB se conserva con una advertencia.
+
+**Dónde está la copia de seguridad.** Antes de una reescritura que descarte un chunk o elimine un archivo externo, el archivo de región original y cualquier archivo `.mcc` eliminado se copian, se sincronizan y se guardan en una carpeta con fecha dentro de `repair-backups/`, y el comando imprime la ruta de esa carpeta. Los archivos de región modificados se reemplazan en un paso y conservan su modo de archivo.
+
+**Cómo restaurar una copia de seguridad.** Detén el servidor. Copia el archivo de región de `<folder>/repair-backups/<date>/` a su ruta original en `<folder>` (por ejemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`) y copia también los archivos `.mcc` de esa misma carpeta. Restaurar un archivo de región también deshace todo lo construido en esa región desde la reparación. Vuelve a iniciar el servidor.
+
+El comando imprime una línea por cada chunk descartado o conservado con advertencia, archivo eliminado, enlace omitido, carpeta de copia de seguridad, archivo reparado o compactado y fallo, y luego un resumen que cuenta por separado los archivos reparados y compactados. Termina con código 1 si un archivo no se pudo leer, listar o escribir, si no se llama `r.X.Z.mca`, si la carpeta no es un mundo o está bloqueada o si un plugin de almacenamiento mantiene el mundo, y con 0 en caso contrario.
+
 ## Arrancar de nuevo tras un fallo {#starting-again-after-a-crash}
 
 Vanilla termina cuando falla, y lo que lo inició tiene que arrancarlo otra vez. Calcite se arranca solo de nuevo. Con `crash-guard=true`, el valor predeterminado en Linux y macOS, el proceso que inicias es un supervisor: ejecuta el servidor en un proceso aparte y lo vuelve a arrancar tras un fallo. Conserva su ID de proceso todo el tiempo, así que PID 1 en un contenedor, un servicio de systemd o una terminal siguen esperando por él, y actúa como [retenedor](#the-holder) en los reinicios en caliente.
+
+En Windows no hay supervisor. Un fallo termina el proceso que iniciaste, y lo que lo inició tiene que arrancarlo otra vez. Allí `crash-guard=true` solo hace que el servidor vuelva a iniciarse [después de un reinicio](#restarts-that-stop-first).
 
 - **Las señales** pasan por él: SIGTERM, SIGINT y SIGHUP detienen el servidor, SIGUSR2 lo reinicia, y el supervisor termina con el código de salida con el que se detuvo el servidor.
 - **La consola** sigue siendo la del servidor. El supervisor reenvía la salida de error estándar del servidor a la suya y conserva los últimos 256 KB.
@@ -434,6 +496,8 @@ Algunos pánicos solo afectan a la operación concreta en curso, y el servidor s
 | Al codificar paquetes para un jugador | Se cierra la conexión de ese jugador |
 | Al analizar un comando | Quien lo envió recibe "An unexpected error occurred while trying to execute that command" |
 | Al iluminar chunks | La iluminación de la dimensión se reinicia e ilumina de nuevo cada chunk cargado; mientras tanto los chunks conservan la luz que tenían. Los chunks guardados en ese intervalo se guardan sin iluminar y se iluminan al volver a cargarse. |
+| Consultar a los plugins sobre un golpe o una curación durante la [llamada live](plugins/live-instance.md) de un plugin | El golpe o la curación sigue como si no se hubiera consultado a ningún plugin |
+| Mover al jugador de un agente de IA | El jugador sale del juego y se avisa a su agente. Tras 20 veces, los jugadores de agentes no pueden entrar hasta que se reinicie el servidor |
 
 Cada caso escribe un informe en `crash-reports/contained-<time>-<where>.txt`, o en `debug/` para un chunk, y registra su ubicación. Más de 20 en un minuto en un mismo sitio cuentan como fallo completo, o más de 3 en iluminación. Un pánico en cualquier otro lugar es un fallo completo.
 
@@ -464,6 +528,7 @@ Algunas conexiones no se pueden retener porque el cliente está a mitad de un pr
 | En partida | Retenida y reconectada de nuevo |
 | Iniciando sesión o configurando, sin respuesta aún del servidor | Entregada al servidor nuevo como conexión nueva |
 | Iniciando sesión o configurando, con respuesta ya enviada | Se le muestra `crash-message-rejoin` y se cierra. El jugador puede volver a entrar de inmediato |
+| A través de un plugin que traduce la versión del protocolo del cliente, con respuesta ya enviada | Se cierra sin mensaje, porque el supervisor no conoce los paquetes de esa versión. El jugador puede volver a entrar de inmediato |
 | Ping de lista de servidores | Respondido con el último estado enviado por el servidor mientras no hay servidor activo |
 | Conectándose mientras no hay servidor activo | Espera en la pantalla de inicio de sesión del cliente hasta que arranque el servidor |
 
@@ -471,7 +536,7 @@ Si el servidor falla `crash-loop-limit` veces y queda detenido, todos los reteni
 
 Un bloqueo también cuenta como fallo. El detector de bloqueos mata un servidor colgado tras `crash-hang-seconds`, 25 por defecto. Los clientes llevan ese tiempo sin noticias del servidor y se desconectan a los 30 segundos, así que mantenlo por debajo de 28.
 
-Si el proceso nuevo de un reinicio en caliente muere tras haber tomado el relevo de los jugadores, el supervisor los retiene de la misma forma, y el servidor antiguo, al retomar el servicio, los reconfigura e inicia su sesión.
+Si el proceso nuevo de un reinicio en caliente muere tras haber tomado el relevo de los jugadores, el supervisor los retiene de la misma forma, y el servidor antiguo, al retomar el servicio, los reconfigura e inicia su sesión. Los jugadores cuya versión del protocolo traduce un plugin se desconectan también en este caso.
 
 ### Bucles de fallos {#crash-loops}
 
@@ -484,7 +549,17 @@ Si el servidor falla `crash-loop-limit` veces dentro de `crash-loop-minutes`, 3 
 
 ### Bloqueos {#hangs}
 
-Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor en qué trabaja el generador de chunks de cada dimensión y a qué esperan las lecturas y los guardados de chunks del servidor, y el informe recoge las respuestas en "Chunk generator". Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+Un servidor que no ha ejecutado ningún tick durante `crash-hang-seconds`, 25 por defecto, mientras hay jugadores en partida, es terminado: primero con SIGQUIT para que el sistema pueda guardar un volcado de memoria, y 2 segundos después con SIGKILL, o hasta un minuto después mientras el sistema escribe el volcado. Su informe figura como "Watching Server", igual que el del watchdog, y se vuelve a iniciar como cualquier fallo. Un segundo antes del SIGQUIT, el supervisor pregunta al servidor qué está haciendo, para el informe. Si el SIGQUIT ya toca cuando el supervisor empieza a vigilar, como al escribir `stop` a un servidor bloqueado sin jugadores en partida, pregunta en ese momento, y el SIGQUIT espera la respuesta hasta un segundo. Los clientes abandonan un servidor tras 30 segundos de silencio. Un reinicio en caliente informa al supervisor de que puede tardar hasta 150 segundos, para que un guardado lento no se confunda con un bloqueo. También lo hacen `save-all flush` y el guardado del mundo de un plugin antes de descargarlo o de tomar una instantánea de él, pero un tick que guarda se sigue deteniendo tras `max-tick-time`, 60 segundos por defecto. Sin jugadores en partida, o con `crash-hang-seconds=0`, los bloqueos quedan a cargo de `max-tick-time`, igual que en vanilla. Tras escribir `stop` o `/stop` en la consola, un bloqueo termina el supervisor en su lugar, también sin jugadores en partida: consulta [Cuando falla el servidor](#when-the-server-crashes).
+
+El informe dice dónde se quedó bloqueado el servidor, igual que el que escribe `max-tick-time`:
+
+- Tras la excepción vienen las llamadas en las que estaba el hilo del servidor, la más interna primero, cada una con su archivo y su línea. Las de un plugin también aparecen.
+- "Server thread" dice en qué trabajaba, como una entidad, un comando o un plugin, y cuánto tiempo de procesador usó mientras se le observaba. Si es casi nada, estaba esperando.
+- "Chunk generator" y "Light and entities" dicen qué les quedaba por hacer a los hilos de cada dimensión y a qué esperaban sus lecturas y guardados de chunks.
+- "Calcite" recoge la versión y la compilación, la memoria, los hilos, los ajustes que influyen en la velocidad, las distancias, los chunks modificados, quién jugaba y dónde, y los plugins.
+- "Thread Dump" recoge las llamadas de todos los hilos.
+
+Puedes publicar el informe. Calcite no pone en él la dirección de ningún jugador ni rutas fuera de la carpeta del servidor, y de un comando que alguien escribió solo pone el nombre. Sí contiene los nombres de los jugadores y dónde estaban, la semilla del mundo, como los informes de vanilla, y en el del supervisor las últimas líneas que el servidor o un plugin escribió en la salida de error estándar. Si los nombres de las llamadas no llegan en ese segundo, el informe da en su lugar la posición de las del hilo del servidor en los archivos de Calcite, con el ID de compilación que hace falta para buscarlas.
 
 ### Configuración ante fallos {#crash-settings}
 
@@ -492,7 +567,7 @@ En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de ca
 
 | Ajuste | Valor predeterminado | Qué hace |
 | --- | --- | --- |
-| `crash-guard` | `true` | `false` ejecuta el servidor en el proceso que inicias, como vanilla, sin reinicio tras fallos. Solo se lee al iniciar el proceso |
+| `crash-guard` | `true` | `false` ejecuta el servidor en el proceso que inicias, como vanilla, sin reinicio tras fallos. En Windows, `restart` detiene entonces el servidor sin volver a iniciarlo. Solo se lee al iniciar el proceso |
 | `crash-loop-limit` | 3 | Cuántos fallos dentro de `crash-loop-minutes` detienen el reinicio automático, de 1 a 100 |
 | `crash-loop-minutes` | 10 | Minutos sobre los que se cuentan esos fallos, de 1 a 1440 |
 | `crash-hang-seconds` | 25 | Tiempo que puede pasar sin un tick mientras hay jugadores en partida antes de matarlo y volver a iniciarlo, de 3 a 600. 0 lo desactiva |
@@ -506,3 +581,66 @@ En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de ca
 ### Docker y systemd {#docker-and-systemd}
 
 Mantén `restart: unless-stopped` o `Restart=on-failure`. El supervisor se encarga por sí mismo de los fallos. Solo termina cuando el servidor se detiene, con el código de salida del servidor, o con código 1 cuando se le ordena detenerse mientras había dejado el servidor parado. Dale tiempo a `docker stop` para guardar, como antes: `--stop-timeout 60`.
+
+Igual que Java, Calcite sube su límite de archivos abiertos hasta donde el sistema lo permite. Si aun así queda por debajo de 4096, el registro lo avisa al arrancar el servidor. Súbelo con `LimitNOFILE=` en la unidad de systemd o con `docker run --ulimit nofile=`.
+
+## Varios servidores tras un solo puerto {#several-servers-behind-one-port}
+
+Con un `network.toml` al lado, el proceso que inicias ejecuta varios servidores tras un solo puerto ([Cómo funciona una red de servidores](../../../network-design.md), en inglés). Mantiene el puerto e inicia un supervisor para cada servidor, así que lo que dice esta página vale para cada uno por separado. Esto es lo que cambia:
+
+- **SIGUSR2** al proceso que iniciaste hace lo mismo que `restart` en su consola: todos los servidores en marcha se reinician, uno tras otro. También inicia los que terminaron por sí solos, como uno que falló demasiadas veces. Uno que detuviste sigue detenido y uno dormido sigue dormido. SIGUSR1 no hace nada.
+- **SIGTERM, SIGINT y SIGHUP** detienen todos los servidores. El proceso termina cuando se han detenido.
+- **Un servidor que falla demasiadas veces** termina y los demás siguen. `start SERVER`, `restart` o SIGUSR2 lo inicia de nuevo. Hasta entonces, si es el servidor de entrada, a quien entra se le dice que el servidor está cerrado.
+- **Un servidor que tiene que [detenerse antes](#restarts-that-stop-first)** para reiniciarse lo vuelve a iniciar su supervisor. Sus jugadores van al servidor de entrada. Si es el propio servidor de entrada, se les dice que vuelvan a entrar, y quien entra mientras tanto espera a que esté en marcha.
+- **`update`** instala la nueva compilación para todos los servidores, ya que comparten un programa. Escrito en la consola de la red, va a la entrada o, si no está en marcha, al primer servidor que lo esté. Escrito en un servidor o en el juego, va a ese. Ese servidor se reinicia primero y, cuando ya usa la nueva compilación, se reinician también los demás, uno tras otro. Si la nueva compilación no arranca, siguen con la que tienen. El proceso que iniciaste, que mantiene el puerto, pasa a la nueva compilación en último lugar. Sigue siendo el mismo proceso, y nadie se desconecta. Si la nueva compilación no puede tomar el relevo, el registro lo dice y el proceso sigue con la anterior hasta que detengas la red y la inicies de nuevo.
+- **`upgrade`** también cambia el programa para todos los servidores, pero comprueba los plugins y hace la copia de seguridad del mundo solo del servidor en el que lo escribiste. Haz antes una copia de los demás. Después, detén la red e iníciala de nuevo para que todos pasen a la nueva versión de Minecraft.
+- **`auto-update=apply`** se rechaza en una red, porque un servidor cambiaría el programa de los demás.
+- **El registro.** Lo que dice la propia red, como un fallo o un reinicio, está en `logs/latest.log` junto a `network.toml`. Cada servidor tiene su propio registro en su carpeta.
+- **El código de salida** es 0 tras detenerla. Si los servidores terminaron por sí solos, es el del último que lo hizo, y si no se pudo iniciar ninguno, es 1.
+
+## Guardar el mundo en un plugin de almacenamiento {#keeping-the-world-in-a-storage-plugin}
+
+Los chunks, las entidades y los puntos de interés están en los archivos de región de vanilla, salvo que los guarde un plugin de almacenamiento. Pon el plugin en `plugins/` y concédele `providers` y `dynamic_worlds` en `plugins/capabilities.toml`. Después, crea un mundo nuevo con él o traslada el que ya tienes.
+
+| Ajuste (calcite.properties) | Predeterminado | Qué hace |
+| --- | --- | --- |
+| `world-storage` | `anvil` | Qué guarda un mundo que se crea en este inicio: `anvil` para los archivos de región de vanilla, o el ID de un plugin de almacenamiento. Un mundo que ya existe se queda donde está, y el servidor avisa si es otro sitio |
+
+Para trasladar un mundo, detén el servidor, haz una copia de seguridad e inícialo una vez con `--convert-storage <plugin ID>`. `--convert-storage anvil` lo devuelve. El servidor copia todos los registros, los lee de nuevo y los compara, y solo entonces usa los nuevos. Si se detiene antes, el mundo está como estaba, y el siguiente inicio con la opción empieza otra vez. El registro indica cuánto lleva y cuál fue el resultado.
+
+- Necesitas espacio para el mundo dos veces. Los archivos antiguos quedan en la carpeta `storage/` de cada dimensión, los de Anvil en `storage/anvil/`. Bórralos cuando el mundo esté a tu gusto.
+- Los mundos creados por plugins se quedan donde están.
+- Esta versión tiene que haber abierto antes el mundo, y `rescue-journal` tiene que seguir activado.
+- El registro enumera y cuenta los registros dañados que el servidor omite. Si falla una lectura o no se puede abrir un archivo de región, la conversión se detiene.
+- Mientras un plugin guarda el mundo, un reinicio siempre es completo: los jugadores se desconectan, y el plugin tiene que estar presente para que el servidor inicie. Vanilla y las herramientas que leen archivos de región no ven los chunks hasta que los devuelvas.
+- Antes de volver a un Calcite más antiguo, detén el servidor de forma normal y comprueba que el registro no diga que quedan guardados en el diario de rescate. Si quedan, una versión anterior a la 1.2 puede detenerse al arrancar e indicar `truncated section value`. En ese caso no hay nada dañado. Conserva la carpeta `rescue/` e inicia de nuevo la versión más reciente.
+
+## Suspensión profunda {#deep-sleep}
+
+Con `deep-sleep=true` en `calcite.properties`, el servidor se apaga mientras no hay nadie conectado y vuelve a arrancar cuando alguien entra. Está desactivado por defecto. Está pensado para máquinas que ejecutan muchos servidores: en un mundo nuevo, un servidor que solo estaba en pausa (`pause-when-empty-seconds`) ocupaba 120 MB de memoria, y uno dormido en Linux, menos de 0,1 MB. En Linux, un servidor dormido no usa nada de procesador hasta que alguien se conecta. Si `execveat` no está disponible, Calcite intenta reiniciarse mediante `/proc/self/exe`. En macOS, o si el sistema impide el reinicio o el uso de `memfd_create`, el supervisor entero sigue en memoria, lo que en Linux ocupa unos 11 MB.
+
+Cuando no ha habido nadie conectado durante `deep-sleep-after-seconds`, el servidor guarda y se detiene, igual que con `stop`. El [supervisor](#when-the-server-crashes) sigue en marcha con el mismo ID de proceso, así que un panel de hosting o un contenedor sigue viendo el servidor como activo. Mientras el servidor duerme, el supervisor:
+
+- responde a la lista de servidores con el último estado del servidor, que aparece en línea y sin nadie conectado;
+- arranca el servidor cuando entra un jugador, que espera en la pantalla de inicio de sesión hasta que esté listo: menos de un segundo en un mundo plano pequeño, y lo que el servidor tarde normalmente en arrancar en uno más grande;
+- arranca el servidor cuando se escribe algo en la consola, que luego se ejecuta, y con SIGUSR2;
+- termina con código 0 al recibir SIGTERM, SIGINT o SIGHUP.
+
+Ver el servidor en la lista de servidores no lo despierta, y tampoco una comprobación de estado que solo se conecta. Cualquier inicio de sesión sí, también el de un bot o el de un jugador que no está en la lista blanca.
+
+Antes de activarlo:
+
+- **El mundo se queda quieto.** Nada crece ni se mueve, igual que cuando el servidor está en pausa.
+- **Los plugins también se detienen.** Se descargan cuando el servidor se duerme y se cargan de nuevo cuando despierta, así que entretanto no hacen nada, y el servidor no busca actualizaciones. Si un plugin cambia lo que muestra la lista de servidores, se muestra la última respuesta que dio sin nadie conectado.
+- **RCON, el query, el servidor de gestión y `agent-tools` deben estar desactivados**, porque nada les respondería. Con alguno activado, el servidor sigue despierto y lo indica en el registro.
+- **Ningún plugin puede tener [páginas web](plugins/web-pages.md)**, porque nada respondería por ellas. Mientras alguno las tenga, el servidor sigue despierto y lo indica en el registro. `plugin-web=false` las desactiva.
+- **Necesita que el supervisor mantenga las conexiones**: Linux o macOS, con `crash-guard` y `crash-keep-players` activados y `record-inputs` desactivado. En otro caso, el servidor sigue despierto y lo indica en el registro.
+- Un comando escrito mientras el servidor guarda para dormirse se pierde. `stop` no.
+- El servidor no se duerme mientras busca o descarga una actualización. Si 10 minutos después de empezar a detenerse todavía no ha terminado, el supervisor lo cierra a la fuerza y lo vuelve a iniciar, como tras un [fallo](#when-the-server-crashes). `crash-hang-seconds=0` desactiva ese límite.
+
+Los dos ajustes están en calcite.properties y se leen cuando arranca el servidor:
+
+| Ajuste | Valor predeterminado | Qué hace |
+| --- | --- | --- |
+| `deep-sleep` | `false` | `true` apaga el servidor mientras no hay nadie conectado y lo vuelve a arrancar cuando alguien entra |
+| `deep-sleep-after-seconds` | 60 | Cuántos segundos sin nadie conectado pasan antes de que el servidor se duerma, 1 como mínimo |

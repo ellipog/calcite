@@ -4,21 +4,22 @@ module server.client_ids
 
 import json.tree.{Json}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH}
-import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION, STATUS_OK}
+import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION, STATUS_OK}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.block_views.{BlockView}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
-import protocol.common.{ClientboundUpdateTags}
+import protocol.common.{ClientboundUpdateTags, TagIds}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
-import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENTS}
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundMapItemData, DEBUG_BEE_HIVES, DEBUG_GAME_EVENTS}
 import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, NodeKind}
 import protocol.state.{State}
 import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements, Particle}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
+import registry.registry.{Registry}
 import registry.streams.{Stream, Streams, WirePart}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS, BiomeContainer}
@@ -81,6 +82,11 @@ pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) ->
         return body
     }
     return try decompress(body, threshold)
+}
+
+/// The entity type `id` as the client numbers it (CAL-2676).
+pub fn client_entity_type(c: ConnHooks, h: NetHooks, id: i32) -> i32 {
+    return translate(c, h, REGISTRY_ENTITY_TYPE, id)
 }
 
 fn translate(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
@@ -235,6 +241,35 @@ fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> Lis
         out.raw(entry)
     }
     return out.into_bytes()
+}
+
+// The shared packet can go straight to a vanilla client. Put back only
+// events the recipient has an explicit ID for, at their original positions.
+// A connection's own map replaces the entire server map for this registry.
+fn mapped_game_events(c: ConnHooks, h: NetHooks, events: Registry, tags: mut List<TagIds>) {
+    let count = events.entries.len()
+    if events.name_of(count) == none { return }
+    let personal = c.remap.has(REGISTRY_GAME_EVENT)
+    var by_name = Map<Identifier, usize>()
+    for i in 0..tags.len() { by_name.insert(tags[i].name.copy(), i) }
+    for source in events.tags {
+        let i = by_name.get(source.name) else continue
+        if source.values.len() <= tags[i].ids.len() { continue }
+        var plain = List<i32>()
+        var mapped_ids = List<i32>()
+        for id in source.values {
+            if id < 0 { continue }
+            if usize.wrap(id) < count {
+                plain.push(id)
+            } else {
+                let known = if personal { c.remap.gives(REGISTRY_GAME_EVENT, u32.wrap(id)) } else { h.server_remap.gives(REGISTRY_GAME_EVENT, u32.wrap(id)) }
+                if not known or events.name_of(usize.wrap(id)) == none { continue }
+            }
+            mapped_ids.push(id)
+        }
+        // Keep a change an interception made to this tag's membership.
+        if tags[i].ids == plain { tags[i].ids = mapped_ids }
+    }
 }
 
 fn dedup_i32(ids: mut List<i32>) {
@@ -840,8 +875,77 @@ fn effect_particles(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) -> 
     return true
 }
 
+/// Whether a packet of the kind `id` goes through `client_packet` for every client, also one with no
+/// IDs of its own: metadata some stacks are taken out of, and effects and tags where plugins have
+/// effects of their own, which not every client knows.
+pub fn filters_packet(h: NetHooks, items: ItemCodecs?, state: State, id: i32) -> bool {
+    return filter_metadata(items, state, id) or (h.own_effects != u32.MAX and (gives_effect(state, id) or id == ClientboundUpdateTags.id(state)))
+}
+
+/// Whether the bytes of `packet`, of the kind `id`, can be other than the server's for a client with no
+/// IDs of its own. Unlike `filters_packet` it looks inside metadata: what holds only numbers, as a
+/// player's who sneaks or is hurt, has no stack or text to take anything out of.
+pub fn filters_bytes(h: NetHooks, items: ItemCodecs?, state: State, id: i32, packet: List<u8>) -> bool {
+    if not filters_packet(h, items, state, id) { return false }
+    return not filter_metadata(items, state, id) or not plain_metadata(packet)
+}
+
+// Whether the entity data `packet` reads to its end and holds only values `entity_data` never changes
+// for a client with no IDs of its own. Any other kind, or a packet that ends early, isn't plain.
+fn plain_metadata(packet: List<u8>) -> bool {
+    var at = after_varint(packet, after_varint(packet, 0))
+    while at < packet.len() {
+        if packet[at] == 255u8 { return at + 1 == packet.len() }
+        // Every kind up to 127 is a byte. A longer one's first byte is none of these.
+        if at + 1 >= packet.len() { return false }
+        let kind = i32(packet[at + 1])
+        at += 2
+        match kind {
+            BYTE | BOOLEAN => at += 1,
+            INT | DIRECTION | POSE | HUMANOID_ARM => at = after_varint(packet, at),
+            FLOAT => at += 4,
+            VECTOR3 => at += 12,
+            QUATERNION => at += 16,
+            OPTIONAL_COMPONENT => {
+                if at >= packet.len() or packet[at] != 0u8 { return false }
+                at += 1
+            },
+            OPTIONAL_BLOCK_POS => {
+                if at >= packet.len() or packet[at] > 1u8 { return false }
+                at += if packet[at] == 1u8 { 9 } else { 1 }
+            },
+            PARTICLES => {
+                if at >= packet.len() or packet[at] != 0u8 { return false }
+                at += 1
+            },
+            _ => return false,
+        }
+    }
+    return false
+}
+
+// Where the varint at `at` ends, or the packet's length where it doesn't.
+fn after_varint(packet: List<u8>, at: usize) -> usize {
+    for i in at..(at + 5).min(packet.len()) {
+        if packet[i] < 128u8 { return i + 1 }
+    }
+    return packet.len()
+}
+
+// Whether the client has the effect `id`: vanilla's, or a plugin's that its remapping or the
+// server's gives.
+fn knows_effect(c: ConnHooks, h: NetHooks, id: u32) -> bool {
+    if id < h.own_effects { return true }
+    if c.remap.has(REGISTRY_MOB_EFFECT) { return c.remap.gives(REGISTRY_MOB_EFFECT, id) }
+    return h.server_remap.gives(REGISTRY_MOB_EFFECT, id)
+}
+
+fn gives_effect(state: State, id: i32) -> bool {
+    return state == State.Play and (id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state))
+}
+
 // Pairing and dirty packets share packed server values, including saved hover items.
-pub fn filter_metadata(items: ItemCodecs?, state: State, id: i32) -> bool {
+fn filter_metadata(items: ItemCodecs?, state: State, id: i32) -> bool {
     if state != State.Play or id != ClientboundSetEntityData.id(state) {
         return false
     }
@@ -942,14 +1046,33 @@ fn mapped_stacks(c: ConnHooks, h: NetHooks) -> bool {
         has(c, h, REGISTRY_ENTITY_TYPE) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
 }
 
+/// Translate both the merchant packet and plugin previews with the same stack codecs.
+pub fn client_offers(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let limit = r.left()
+    let n = try r.count(limit)
+    w.count(n)
+    for _ in 0..n {
+        try cost(c, h, mut r, mut w, items, streams)
+        try slot(c, h, mut r, mut w, items, streams)
+        let second = try r.bool()
+        w.bool(second)
+        if second {
+            try cost(c, h, mut r, mut w, items, streams)
+        }
+        // Stock flag, uses, max uses, XP, special price, multiplier and demand.
+        w.raw(try r.bytes(25))
+    }
+}
+
 /// The packet as the client is sent it, with its own IDs; empty for one it isn't sent at all, a
-/// custom block entity's whose type a vanilla client has none for.
-pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
+/// custom block entity's whose type a vanilla client has none for, or a plugin's own effect's that
+/// it doesn't know. One a plugin built itself, `plugins_own`, only has its IDs changed.
+pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?, plugins_own: bool = false) -> List<u8> ! DecodeError {
     let remap = mapped(c, h)
     if state != State.Play and state != State.Configuration {
         return packet
     }
-    if not remap {
+    if not remap and h.own_effects == u32.MAX {
         let codecs = items else return packet
         if not codecs.has_wire_filters() {
             return packet
@@ -957,7 +1080,13 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     }
     var r = Reader.new(packet)
     let id = try r.varint()
-    let filter = filter_metadata(items, state, id)
+    if h.own_effects != u32.MAX and not plugins_own and gives_effect(state, id) {
+        let start = r.position()
+        _ = try r.varint()
+        if not knows_effect(c, h, u32.wrap(try r.varint())) { return [] }
+        r.rewind(start)
+    }
+    let filter = filters_packet(h, items, state, id)
     if not remap and not filter {
         return r.into_bytes()
     }
@@ -968,11 +1097,24 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundUpdateTags.id(state) {
         var update = try ClientboundUpdateTags.read(mut r)
         for i in 0..update.registries.len() {
+            // A client can't resolve a plugin's effect it doesn't have.
+            if h.own_effects != u32.MAX and not plugins_own and update.registries[i].registry.is_named("mob_effect") {
+                for t in mut update.registries[i].tags {
+                    t.ids.retain(|e| knows_effect(c, h, u32.wrap(e)))
+                }
+            }
             if let key = registry_key(c, h, update.registries[i].registry, false) {
                 // A vanilla client would count a custom block as the block it's shown as.
                 if key == REGISTRY_BLOCK and c.viewed(h) {
                     for t in mut update.registries[i].tags {
                         t.ids.retain(|b| not h.block_view.is_custom(u32.wrap(b)))
+                    }
+                } else if key == REGISTRY_GAME_EVENT {
+                    if let codecs = items {
+                        let registries = codecs.item_registries()
+                        if let at = registries.value.find_builtin("game_event") {
+                            mapped_game_events(c, h, registries.value.builtin[at], mut update.registries[i].tags)
+                        }
                     }
                 }
                 for j in 0..update.registries[i].tags.len() {
@@ -1131,6 +1273,26 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         commands.write(mut w)
     } else if id == ClientboundSetEntityData.id(state) and (filter or mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
         try entity_data(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundMapItemData.id(state) and has(c, h, REGISTRY_MAP_DECORATION_TYPE) {
+        w.varint(try r.varint())
+        // Its scale and whether it's locked, then whether its decorations are there.
+        w.raw(try r.bytes(2))
+        let shown = try r.bool()
+        w.bool(shown)
+        if shown {
+            let limit = r.left()
+            let n = try r.count(limit)
+            w.count(n)
+            for _ in 0..n {
+                w.varint(translate(c, h, REGISTRY_MAP_DECORATION_TYPE, try r.varint()))
+                let start = r.position()
+                _ = try r.bytes(3)
+                if try r.bool() {
+                    _ = try r.nbt(Accounter.unlimited())
+                }
+                try copy_read(mut r, mut w, start)
+            }
+        }
     } else if not mapped_stacks(c, h) {
         return r.into_bytes()
     } else if id == ClientboundUpdateAdvancements.id(state) {
@@ -1174,20 +1336,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         }
     } else if id == ClientboundMerchantOffers.id(state) {
         w.varint(try r.varint())
-        let limit = r.left()
-        let n = try r.count(limit)
-        w.count(n)
-        for _ in 0..n {
-            try cost(c, h, mut r, mut w, items, streams)
-            try slot(c, h, mut r, mut w, items, streams)
-            let second = try r.bool()
-            w.bool(second)
-            if second {
-                try cost(c, h, mut r, mut w, items, streams)
-            }
-            // Stock flag, uses, max uses, XP, special price, multiplier and demand.
-            w.raw(try r.bytes(25))
-        }
+        try client_offers(c, h, mut r, mut w, items, streams)
     } else if id == ClientboundSetEquipment.id(state) {
         w.varint(try r.varint())
         loop {

@@ -1,6 +1,6 @@
 // Supported locales and URL/Accept-Language helpers. Shared between proxy, server and client.
 
-export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv'] as const;
+export const LOCALES = ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl', 'ru'] as const;
 export type Locale = (typeof LOCALES)[number];
 
 export const DEFAULT_LOCALE: Locale = 'en';
@@ -14,6 +14,9 @@ export const HTML_LANG: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
+	ru: 'ru-RU',
 };
 
 export const INTL_LOCALE: Record<Locale, string> = {
@@ -24,6 +27,9 @@ export const INTL_LOCALE: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
+	ru: 'ru-RU',
 };
 
 export const OG_LOCALE: Record<Locale, string> = {
@@ -34,6 +40,9 @@ export const OG_LOCALE: Record<Locale, string> = {
 	pt: 'pt_BR',
 	nb: 'nb_NO',
 	sv: 'sv_SE',
+	de: 'de_DE',
+	pl: 'pl_PL',
+	ru: 'ru_RU',
 };
 
 export const HREFLANG: Record<Locale, string> = {
@@ -44,6 +53,9 @@ export const HREFLANG: Record<Locale, string> = {
 	pt: 'pt-BR',
 	nb: 'nb-NO',
 	sv: 'sv-SE',
+	de: 'de-DE',
+	pl: 'pl-PL',
+	ru: 'ru-RU',
 };
 
 export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
@@ -53,6 +65,9 @@ export const DOCS_DIR: Record<Exclude<Locale, 'en'>, string> = {
 	pt: 'pt-BR',
 	nb: 'nb',
 	sv: 'sv',
+	de: 'de',
+	pl: 'pl',
+	ru: 'ru',
 };
 
 export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = {
@@ -63,20 +78,19 @@ export const LOCALE_LABELS: Record<Locale, { native: string; short: string }> = 
 	pt: { native: 'Português', short: 'PT' },
 	nb: { native: 'Norsk', short: 'NO' },
 	sv: { native: 'Svenska', short: 'SV' },
+	de: { native: 'Deutsch', short: 'DE' },
+	pl: { native: 'Polski', short: 'PL' },
+	ru: { native: 'Русский', short: 'RU' },
 };
 
 export function isLocale(value: string | undefined | null): value is Locale {
-	return value === 'en' || value === 'zh' || value === 'ja' || value === 'es' || value === 'pt' || value === 'nb' || value === 'sv';
+	return typeof value === 'string' && LOCALES.some((locale) => locale === value);
 }
 
-/** Norwegian and Swedish put a space before `%` and short units, and write `min` for minutes. */
-export function spacesUnits(locale: Locale): boolean {
-	return locale === 'nb' || locale === 'sv';
-}
 
-// The card fonts cover Latin scripts. CJK cards use English while their metadata stays localized.
+// The card fonts cover Latin scripts. Chinese, Japanese and Russian cards use English while their metadata stays localized.
 export function openGraphLocale(locale: string): Locale {
-	return isLocale(locale) && locale !== 'zh' && locale !== 'ja' ? locale : DEFAULT_LOCALE;
+	return isLocale(locale) && locale !== 'zh' && locale !== 'ja' && locale !== 'ru' ? locale : DEFAULT_LOCALE;
 }
 
 /** Prefix a site path for `locale`. English stays unprefixed as the canonical URL. */
@@ -115,16 +129,14 @@ export function pickLocale(acceptLanguage: string | null | undefined): Locale {
 		.filter((x) => x.tag && x.q > 0)
 		.sort((a, b) => b.q - a.q || a.idx - b.idx);
 
-	for (const { tag } of parsed) {
-		const base = tag.split('-')[0];
-		if (base === 'zh') return 'zh';
-		if (base === 'ja') return 'ja';
-		if (base === 'es') return 'es';
-		if (base === 'pt') return 'pt';
-		// Bokmål, the macrolanguage tag and Nynorsk all get Bokmål, the nearest we have.
-		if (base === 'nb' || base === 'no' || base === 'nn') return 'nb';
-		if (base === 'sv') return 'sv';
-		if (base === 'en') return 'en';
+	return preferredLocale(parsed.map(({ tag }) => tag)) ?? DEFAULT_LOCALE;
+}
+
+/** Unlike routing, the picker must not suggest English for an unsupported browser language. */
+export function preferredLocale(tags: readonly string[]): Locale | undefined {
+	for (const tag of tags) {
+		const base = tag.toLowerCase().split(/[-_]/)[0];
+		if (base === 'no' || base === 'nn') return 'nb';
+		if (isLocale(base)) return base;
 	}
-	return DEFAULT_LOCALE;
 }

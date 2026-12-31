@@ -1,0 +1,417 @@
+/// Build a recipe away from the host, then register it while the plugin
+/// loads. The host checks the plugin's namespace, the item registries,
+/// component values, stack limits and the encoded size.
+module recipes
+
+import calcite.{AbiError, GlobalCtx}
+import ingredients.{GridIngredient, IngredientPart}
+import pack_entries.{bad_entry, resource_key}
+import std.json.{Json}
+
+/// What a recipe makes. The components are the ones an ingredient can ask for. The host refuses others.
+pub struct RecipeResult {
+    pub item: String
+    pub count: i32 = 1
+    pub components: List<IngredientPart> = List<IngredientPart>()
+}
+
+impl RecipeResult {
+    pub fn json(self) -> Json ! AbiError {
+        if self.count < 1 or self.count > 99 { fail bad_entry() }
+        var out = LinkedMap<String, Json>()
+        out.insert("id", Json.Str(try item_key(self.item)))
+        if self.count != 1 { out.insert("count", Json.Int(i64(self.count))) }
+        if not self.components.is_empty() {
+            // The same component types and checks as in a grid slot.
+            let Json.Object(slot) = try GridIngredient.Matching(self.item.copy(), self.components.copy()).json() else fail bad_entry()
+            out.insert("components", slot["components"].copy())
+        }
+        return Json.Object(out)
+    }
+}
+
+fn item_key(name: String) -> String ! AbiError {
+    let id = try resource_key(name)
+    if id == "minecraft:air" { fail bad_entry() }
+    return id
+}
+
+fn common(kind: str, notify: bool) -> LinkedMap<String, Json> {
+    var out = LinkedMap<String, Json>()
+    out.insert("type", Json.Str("minecraft:{kind}"))
+    if not notify { out.insert("show_notification", Json.Bool(false)) }
+    return out
+}
+
+fn book_settings(out: mut LinkedMap<String, Json>, category: str, group: String) {
+    if category != "misc" { out.insert("category", Json.Str(String(category))) }
+    if not group.is_empty() { out.insert("group", Json.Str(group.copy())) }
+}
+
+fn declare(ctx: GlobalCtx, name: String, recipe: Json) ! AbiError {
+    let definition = "{recipe}"
+    if name.is_empty() or name.len() > 256 or definition.len() > 8192 { fail bad_entry() }
+    try ctx.recipe_register(name.copy(), definition)
+}
+
+// A station accepts a vanilla item or a list of them. A transmutation
+// shares one set across both inputs and its result so they cannot overlap.
+fn items(names: List<String>, seen: mut Set<String>) -> Json ! AbiError {
+    if names.is_empty() { fail bad_entry() }
+    var choices = List<Json>()
+    for name in names {
+        let id = try item_key(name)
+        if not id.starts_with("minecraft:") or seen.contains(id) { fail bad_entry() }
+        seen.insert(id.copy())
+        if names.len() == 1 { return Json.Str(id) }
+        choices.push(Json.Str(id))
+    }
+    return Json.Array(choices)
+}
+
+fn station(names: List<String>) -> Json ! AbiError {
+    var seen = Set<String>()
+    return try items(names, mut seen)
+}
+
+pub enum Cooker {
+    Furnace
+    BlastFurnace
+    Smoker
+    Campfire
+}
+
+pub enum CookingCategory {
+    Food
+    Blocks
+    Misc
+}
+
+pub struct CookingRecipe {
+    pub name: String
+    pub cooker: Cooker
+    pub input: List<String>
+    pub result: RecipeResult
+    pub ticks: i32
+    pub experience: f32 = 0.0f32
+    pub category: CookingCategory = CookingCategory.Misc
+    pub group: String = String()
+    pub show_notification: bool = true
+}
+
+impl CookingRecipe {
+    pub fn json(self) -> Json ! AbiError {
+        let xp = self.experience
+        if self.ticks < 1 or self.ticks > 32767 or not xp.is_finite() or xp < 0.0f32 or xp > 32767.0f32 { fail bad_entry() }
+        let kind = match self.cooker {
+            Cooker.Furnace => "smelting",
+            Cooker.BlastFurnace => "blasting",
+            Cooker.Smoker => "smoking",
+            Cooker.Campfire => {
+                if xp != 0.0f32 { fail bad_entry() }
+                "campfire_cooking"
+            },
+        }
+        let category = match self.category {
+            CookingCategory.Food => "food",
+            CookingCategory.Blocks => "blocks",
+            CookingCategory.Misc => "misc",
+        }
+        var out = common(kind, self.show_notification)
+        book_settings(mut out, category, self.group)
+        out.insert("ingredient", try station(self.input))
+        out.insert("result", try self.result.json())
+        out.insert("cookingtime", Json.Int(i64(self.ticks)))
+        if xp != 0.0f32 { out.insert("experience", Json.Float(f64(xp))) }
+        return Json.Object(out)
+    }
+
+    pub fn register(self, ctx: GlobalCtx) ! AbiError {
+        try declare(ctx, self.name, try self.json())
+    }
+}
+
+pub enum CraftingGrid {
+    /// Rows and the symbols used in them. A space is an empty slot.
+    Shaped(List<String>, List<(String, GridIngredient)>)
+    /// Repeat an ingredient for every slot it takes.
+    Shapeless(List<GridIngredient>)
+    /// Input choices, material choices and the number of material slots, 1 to 8.
+    /// The result needs a count of 1 and no components. Input, material and
+    /// result can't share an item.
+    Transmute(List<String>, List<String>, i32)
+}
+
+pub enum CraftingCategory {
+    Building
+    Redstone
+    Equipment
+    Misc
+}
+
+pub struct CraftingRecipe {
+    pub name: String
+    pub grid: CraftingGrid
+    pub result: RecipeResult
+    pub player_only: bool = false
+    pub category: CraftingCategory = CraftingCategory.Misc
+    pub group: String = String()
+    pub show_notification: bool = true
+}
+
+fn shaped(out: mut LinkedMap<String, Json>, rows: List<String>, keys: List<(String, GridIngredient)>) ! AbiError {
+    if rows.is_empty() or rows.len() > 3 or keys.is_empty() or keys.len() > 9 { fail bad_entry() }
+    let width = rows[0].utf16_len()
+    if width == 0 or width > 3 { fail bad_entry() }
+    var used = Set<String>()
+    var pattern = List<Json>()
+    for row in rows {
+        if row.utf16_len() != width { fail bad_entry() }
+        for ch in row.runes() {
+            var symbol = String()
+            symbol.push(ch)
+            if symbol != " " { used.insert(symbol) }
+        }
+        pattern.push(Json.Str(row.copy()))
+    }
+    if used.len() != keys.len() { fail bad_entry() }
+    var entries = LinkedMap<String, Json>()
+    for (symbol, slot) in keys {
+        if symbol.utf16_len() != 1 or not used.contains(symbol) or entries.contains(symbol) { fail bad_entry() }
+        entries.insert(symbol.copy(), try slot.json())
+    }
+    out.insert("pattern", Json.Array(pattern))
+    out.insert("key", Json.Object(entries))
+}
+
+impl CraftingRecipe {
+    pub fn json(self) -> Json ! AbiError {
+        var out = match self.grid {
+            CraftingGrid.Shaped(rows, keys) => {
+                var fields = common("crafting_shaped", self.show_notification)
+                try shaped(mut fields, rows, keys)
+                fields.insert("result", try self.result.json())
+                fields
+            },
+            CraftingGrid.Shapeless(slots) => {
+                if slots.is_empty() or slots.len() > 9 { fail bad_entry() }
+                var fields = common("crafting_shapeless", self.show_notification)
+                var values = List<Json>()
+                for slot in slots { values.push(try slot.json()) }
+                fields.insert("ingredients", Json.Array(values))
+                fields.insert("result", try self.result.json())
+                fields
+            },
+            CraftingGrid.Transmute(input, material, count) => {
+                if count < 1 or count > 8 or self.result.count != 1 or not self.result.components.is_empty() { fail bad_entry() }
+                var fields = common("crafting_transmute", self.show_notification)
+                var seen = Set<String>()
+                fields.insert("input", try items(input, mut seen))
+                fields.insert("material", try items(material, mut seen))
+                fields.insert("material_count", Json.Int(i64(count)))
+                fields.insert("result", try items([self.result.item.copy()], mut seen))
+                fields
+            },
+        }
+        let category = match self.category {
+            CraftingCategory.Building => "building",
+            CraftingCategory.Redstone => "redstone",
+            CraftingCategory.Equipment => "equipment",
+            CraftingCategory.Misc => "misc",
+        }
+        book_settings(mut out, category, self.group)
+        if self.player_only { out.insert("player_only", Json.Bool(true)) }
+        return Json.Object(out)
+    }
+
+    pub fn register(self, ctx: GlobalCtx) ! AbiError {
+        try declare(ctx, self.name, try self.json())
+    }
+}
+
+pub struct StonecuttingRecipe {
+    pub name: String
+    pub input: List<String>
+    pub result: RecipeResult
+    pub show_notification: bool = true
+}
+
+impl StonecuttingRecipe {
+    pub fn json(self) -> Json ! AbiError {
+        var out = common("stonecutting", self.show_notification)
+        out.insert("ingredient", try station(self.input))
+        out.insert("result", try self.result.json())
+        return Json.Object(out)
+    }
+
+    pub fn register(self, ctx: GlobalCtx) ! AbiError {
+        try declare(ctx, self.name, try self.json())
+    }
+}
+
+pub enum SmithingResult {
+    Transform(RecipeResult)
+    /// A named pattern. The addition supplies the trim material.
+    Trim(String)
+}
+
+pub struct SmithingRecipe {
+    pub name: String
+    pub base: List<String>
+    pub result: SmithingResult
+    pub template: List<String>? = none
+    pub addition: List<String>? = none
+    pub show_notification: bool = true
+}
+
+impl SmithingRecipe {
+    pub fn json(self) -> Json ! AbiError {
+        var out = match self.result {
+            SmithingResult.Transform(stack) => {
+                if stack.count != 1 { fail bad_entry() }
+                var fields = common("smithing_transform", self.show_notification)
+                fields.insert("result", try stack.json())
+                fields
+            },
+            SmithingResult.Trim(pattern) => {
+                if self.template == none or self.addition == none { fail bad_entry() }
+                let id = try resource_key(pattern)
+                if id.len() > 256 { fail bad_entry() }
+                var fields = common("smithing_trim", self.show_notification)
+                fields.insert("pattern", Json.Str(id))
+                fields
+            },
+        }
+        out.insert("base", try station(self.base))
+        if let template = self.template { out.insert("template", try station(template)) }
+        if let addition = self.addition { out.insert("addition", try station(addition)) }
+        return Json.Object(out)
+    }
+
+    pub fn register(self, ctx: GlobalCtx) ! AbiError {
+        try declare(ctx, self.name, try self.json())
+    }
+}
+
+@test
+fn cooking_keeps_the_book_and_a_detached_result() {
+    var recipe = CookingRecipe {
+        name: "glass", cooker: Cooker.Furnace, ticks: 1, input: ["sand", "red_sand"],
+        result: RecipeResult { item: "glass", count: 2, components: [IngredientPart.CustomName(Json.Str("Clear"))] },
+        category: CookingCategory.Blocks, group: "glass", experience: 0.25f32, show_notification: false,
+    }
+    let first = recipe.json()!
+    recipe.input[0] = String("coal")
+    recipe.cooker = Cooker.Smoker
+    recipe.result.count = 1
+    let second = recipe.json()!
+    assert(first.get("type") == some(Json.Str("minecraft:smelting")))
+    assert(second.get("type") == some(Json.Str("minecraft:smoking")))
+    assert(first.get("ingredient") == some(Json.Array([Json.Str("minecraft:sand"), Json.Str("minecraft:red_sand")])))
+    assert(first.get("group") == some(Json.Str("glass")) and first.get("category") == some(Json.Str("blocks")))
+    assert(first.get("experience") == some(Json.Float(0.25)) and first.get("show_notification") == some(Json.Bool(false)))
+    let output = first.get("result")!
+    assert(output.get("count") == some(Json.Int(2)) and second.get("result")!.get("count") == none)
+    assert(output.get("components")!.get("minecraft:custom_name") == some(Json.Str("Clear")))
+}
+
+@test
+fn cooking_checks_the_clock_and_experience_before_registration() {
+    var recipe = CookingRecipe { name: "charcoal", cooker: Cooker.BlastFurnace, input: ["oak_log"], result: RecipeResult { item: "charcoal" }, ticks: 32767, experience: 32767.0f32 }
+    assert(recipe.json()!.get("type") == some(Json.Str("minecraft:blasting")))
+    for ticks in [0, -1, 32768] {
+        recipe.ticks = ticks
+        let err(e) = recipe.json() else panic("accepted a bad time")
+        assert(e == bad_entry())
+    }
+    recipe.ticks = 1
+    for xp in [-1.0f32, 32768.0f32, f32.from_bits(0x7fc0_0000), f32.from_bits(0x7f80_0000)] {
+        recipe.experience = xp
+        let err(e) = recipe.json() else panic("accepted bad experience")
+        assert(e == bad_entry())
+    }
+    recipe.cooker = Cooker.Campfire
+    recipe.experience = 1.0f32
+    let err(e) = recipe.json() else panic("accepted campfire experience")
+    assert(e == bad_entry())
+    recipe.experience = 0.0f32
+    assert(recipe.json()!.get("type") == some(Json.Str("minecraft:campfire_cooking")))
+}
+
+@test
+fn grids_check_symbols_and_preserve_repeated_ingredients() {
+    let book = GridIngredient.Item("book")
+    let key = (String("B"), book.copy())
+    var recipe = CraftingRecipe { name: "case", result: RecipeResult { item: "bookshelf" },
+        grid: CraftingGrid.Shaped([" BB", "B  "], [key.copy()]), player_only: true, category: CraftingCategory.Building }
+    assert(recipe.json()!.get("key")!.get("B") == some(Json.Str("minecraft:book")))
+    assert(recipe.json()!.get("player_only") == some(Json.Bool(true)))
+    recipe.grid = CraftingGrid.Shapeless([book.copy(), book.copy()])
+    assert(recipe.json()!.get("ingredients")!.len() == 2)
+    for grid in [
+        CraftingGrid.Shaped([], []), CraftingGrid.Shaped([" "], [(String(" "), book.copy())]),
+        CraftingGrid.Shaped(["BB", "B"], [key.copy()]), CraftingGrid.Shaped(["BBBB"], [key.copy()]),
+        CraftingGrid.Shaped(["X"], [key.copy()]), CraftingGrid.Shaped(["BX"], [key.copy(), key.copy()]),
+        CraftingGrid.Shaped(["B"], [key.copy(), (String("X"), book.copy())]), CraftingGrid.Shapeless([]),
+    ] {
+        recipe.grid = grid.copy()
+        let err(e) = recipe.json() else panic("accepted an invalid grid")
+        assert(e == bad_entry())
+    }
+}
+
+@test
+fn transmutation_keeps_the_three_item_sets_disjoint() {
+    var recipe = CraftingRecipe { name: "forge", result: RecipeResult { item: "diamond_sword" },
+        grid: CraftingGrid.Transmute(["iron_sword"], ["diamond"], 8) }
+    assert(recipe.json()!.get("material_count") == some(Json.Int(8)))
+    for grid in [
+        CraftingGrid.Transmute(["iron_sword"], ["diamond"], 0), CraftingGrid.Transmute(["iron_sword"], ["diamond"], 9),
+        CraftingGrid.Transmute(["iron_sword"], ["minecraft:iron_sword"], 1), CraftingGrid.Transmute(["diamond_sword"], ["diamond"], 1),
+    ] {
+        recipe.grid = grid.copy()
+        let err(e) = recipe.json() else panic("accepted ambiguous transmutation")
+        assert(e == bad_entry())
+    }
+    recipe.grid = CraftingGrid.Transmute(["iron_sword"], ["diamond"], 1)
+    recipe.result.components.push(IngredientPart.ItemModel("stone"))
+    let err(e) = recipe.json() else panic("accepted an output patch")
+    assert(e == bad_entry())
+}
+
+@test
+fn stations_keep_optional_slots_distinct_from_invalid_inputs() {
+    let iron = RecipeResult { item: "iron_sword" }
+    var smith = SmithingRecipe { name: "smith", base: ["stone_sword"], result: SmithingResult.Transform(iron.copy()) }
+    assert(smith.json()!.get("addition") == none and smith.json()!.get("template") == none)
+    smith.result = SmithingResult.Trim("coast")
+    let err(e) = smith.json() else panic("accepted a partial trim")
+    assert(e == bad_entry())
+    smith.template = some([String("coast_armor_trim_smithing_template")])
+    smith.addition = some([String("diamond")])
+    assert(smith.json()!.get("pattern") == some(Json.Str("minecraft:coast")))
+    var cut = StonecuttingRecipe { name: "cut", input: ["stone"], result: iron }
+    assert(cut.json()!.get("ingredient") == some(Json.Str("minecraft:stone")))
+    let bad: List<List<String>> = [[], ["air"], ["#stone"], ["mine:stone"], ["stone", "minecraft:stone"]]
+    for inputs in bad {
+        cut.input = inputs.copy()
+        let err(failure) = cut.json() else panic("accepted a bad station input")
+        assert(failure == bad_entry())
+    }
+}
+
+@test
+fn results_check_counts_and_repeated_components() {
+    let model = IngredientPart.ItemModel("snow")
+    var result = RecipeResult { item: "demo:flake", count: 99, components: [model.copy()] }
+    assert(result.json()!.get("id") == some(Json.Str("demo:flake")))
+    for count in [0, 100] {
+        result.count = count
+        let err(e) = result.json() else panic("accepted a bad count")
+        assert(e == bad_entry())
+    }
+    result.count = 1
+    result.components.push(model)
+    let err(e) = result.json() else panic("accepted a repeated component")
+    assert(e == bad_entry())
+}

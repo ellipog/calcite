@@ -1,0 +1,141 @@
+/// Checks what a client says of itself in custom payloads, its brand and its mods, as 26.4's
+/// `ServerCommonPacketListenerImpl.handleCustomPayload` takes it (CAL-3047): in the tick, in turn with
+/// what else the client sent, and a second brand fails.
+///
+/// - `configuration`: a second brand in configuration ends the connection, and is logged.
+/// - `brands`: a brand in configuration and one in play are two. The lever used before the second is
+///   pulled, the one used after it isn't, and the player's told `disconnect.packetError`.
+/// - `mods`: the same for a mod's property given twice, where the client may name its mods in as many
+///   payloads as it likes.
+module test.cal_3047
+
+import chat.component.{Component}
+import protocol.common.{ClientboundDisconnect, ModEntry, ModListPayload, ModProperty, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, core, information, load_vanilla_data, one_player, packet, stopped, use_on}
+import world.pos.{BlockPos}
+
+const LEVERS: [str; 2] = ["1 -60 1", "2 -60 1"]
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_3047: {what}")
+    }
+}
+
+fn payload(path: str, body: own Writer, state: State) -> List<u8> {
+    return packet(ServerboundCustomPayload { channel: Identifier { namespace: "minecraft", path: String(path) }, payload: body.into_bytes() }, state)
+}
+
+fn brand(name: str, state: State) -> List<u8> {
+    var w = Writer.new()
+    w.string(String(name), 32767)
+    return payload("brand", w, state)
+}
+
+fn mod_version(mod_name: str, version: str) -> List<u8> {
+    let key = Identifier { namespace: "test", path: "version" }
+    var w = Writer.new()
+    ModListPayload { entries: [ModEntry { id: Identifier { namespace: "test", path: String(mod_name) }, properties: [ModProperty { key: key, value: String(version) }] }] }.write(mut w)
+    return payload("mod_list", w, State.Play)
+}
+
+// What the server logs of packets that failed, once each, and whether it logged a player's leaving so.
+fn failures(rig: mut Rig) -> (List<String>, i32) {
+    var failed = List<String>()
+    var lost = 0
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Failed to handle packet ") { failed.push(e.message.copy()) }
+        if e.message.contains("lost connection: Network Protocol Error") { lost += 1 }
+    }
+    return (failed, lost)
+}
+
+// Sends `bytes` between uses of the two levers, all in one tick. They fail as they're handled: only the
+// first lever's pulled, and the player's told why and gone, with `logged` in the log.
+fn fails(rig: mut Rig, client: usize, what: str, bytes: own List<u8>, logged: str) {
+    for at in LEVERS { rig.console("setblock {at} lever[face=floor,powered=false]") }
+    _ = rig.server.take_logs()
+    rig.clients[client].play_bytes = some([])
+    rig.send(client, use_on(BlockPos { x: 1, y: -60, z: 1 }, 1))
+    rig.send(client, bytes)
+    rig.send(client, use_on(BlockPos { x: 2, y: -60, z: 1 }, 2))
+    check(not rig.clients[client].closed, "{what} ends the connection before the tick")
+    rig.tick_n(2)
+    check(rig.closes(client), "{what} leaves the player on the server")
+    check(answer(mut rig, "execute if block {LEVERS[0]} lever[powered=true]").contains("Test passed"), "the lever used before {what} isn't pulled")
+    check(answer(mut rig, "execute if block {LEVERS[1]} lever[powered=false]").contains("Test passed"), "the lever used after {what} is pulled")
+    var told = 0
+    for (id, sent) in rig.clients[client].play_bytes!.copy() {
+        if id == ClientboundDisconnect.id(State.Play) {
+            var r = Reader.new(sent.copy())
+            let why = ClientboundDisconnect.read(mut r)!.reason.to_json()
+            check(why == Component.translatable("disconnect.packetError", []).to_json(), "{what} is told {why}")
+            told += 1
+        }
+    }
+    check(told == 1, "{what} is told why {told} times")
+    let (failed, lost) = failures(mut rig)
+    check(failed.len() == 1 and failed[0].contains(logged) and lost == 1, "{what} is logged as {failed}, and the player's loss {lost} times")
+}
+
+fn configuration(rig: mut Rig) {
+    _ = rig.server.take_logs()
+    let twice = rig.begin_configuration(String("Twice"))
+    rig.send(twice, brand("vanilla", State.Configuration))
+    rig.tick_n(2)
+    check(not rig.clients[twice].closed, String("one brand in configuration ends the connection"))
+    rig.send(twice, brand("vanilla", State.Configuration))
+    check(not rig.clients[twice].closed, String("a second brand in configuration ends the connection before the tick"))
+    rig.tick_n(2)
+    check(rig.closes(twice), String("a second brand in configuration leaves the client connected"))
+    let (failed, _) = failures(mut rig)
+    check(failed.len() == 1 and failed[0].contains("java.lang.IllegalStateException: Brand already set to vanilla"), "a second brand in configuration is logged as {failed}")
+    println("ok configuration")
+}
+
+fn brands(rig: mut Rig) {
+    let at = rig.begin_configuration(String("Branded"))
+    rig.send(at, brand("vanilla", State.Configuration))
+    rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    rig.until_finished(at)
+    rig.finish_join(at)
+    rig.console(String("tp Branded 0.5 -60 0.5 0 0"))
+    rig.accept_pending(at)
+    rig.tick()
+    check(not rig.clients[at].closed, String("one brand ends the connection"))
+    fails(mut rig, at, "a second brand", brand("other", State.Play), "ServerboundCustomPayloadPacket[payload=BrandPayload[brand=other]], suppressing error\njava.lang.IllegalStateException: Brand already set to vanilla")
+    println("ok brands")
+}
+
+fn mods(rig: mut Rig) {
+    let at = rig.join(String("Modded"))
+    rig.console(String("tp Modded 0.5 -60 0.5 0 0"))
+    rig.accept_pending(at)
+    rig.send(at, mod_version("one", "1"))
+    rig.send(at, mod_version("two", "1"))
+    rig.send(at, brand("modded", State.Play))
+    rig.tick_n(2)
+    check(not rig.clients[at].closed, String("two mods and a brand end the connection"))
+    fails(mut rig, at, "a mod's version given twice", mod_version("one", "2"), "java.lang.IllegalStateException: Duplicate mod property: test:one/test:version, old: 1, new: 2")
+    println("ok mods")
+}
+
+pub fn main() {
+    let v: Vanilla = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (joined, _) = one_player(v, rsa, String("cal3047"), String("Host"), true)
+    var rig = joined
+    rig.console(String("forceload add 0 0"))
+    configuration(mut rig)
+    brands(mut rig)
+    mods(mut rig)
+    check(rig.server.players_online() == 1, "{rig.server.players_online()} are online at the end")
+    stopped(mut rig)
+    println("ok")
+}

@@ -11,7 +11,7 @@ module test.cal_1751
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_close_race_failure_retried_before_close, check_drain_finishes_when_parked_pending_empties_outside_written, check_failed_park_encode_retried_on_stop, check_full_save_failure_and_hold_clear_state, check_held_peek_during_failed_park_retries_newer_save, check_init_gone_gen0_ack_preserves_init_saved_during_park, check_level_write_replacing_park_clears_pending_and_drains, check_look_and_peeked_honor_retry_backoff, check_ordinary_encode_error_sends_not_saved, check_partial_batch_park_read, check_settle_retries_failed_park_with_backoff_and_cap, check_stale_ack_does_not_clear_newer_park, check_stale_older_gen_failure_ignored}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, check_close_race_failure_retried_before_close, check_drain_finishes_when_parked_pending_empties_outside_written, check_drain_lines, check_failed_park_encode_retried_on_stop, check_full_save_failure_and_hold_clear_state, check_held_peek_during_failed_park_retries_newer_save, check_init_gone_gen0_ack_preserves_init_saved_during_park, check_late_dropped, check_late_kept, check_late_parks, check_late_writes, check_level_write_replacing_park_clears_pending_and_drains, check_look_and_peeked_honor_retry_backoff, check_ordinary_encode_error_sends_not_saved, check_partial_batch_park_read, check_settle_retries_failed_park_with_backoff_and_cap, check_stale_ack_does_not_clear_newer_park, check_stale_older_gen_failure_ignored}
 import server.log.{Entry}
 import server.play.{block_states}
 import std.fs.{is_file, make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
@@ -26,6 +26,8 @@ import world.modes.{Difficulty}
 import world.pos.{ChunkPos}
 import worldgen.facts.{Facts}
 import worldgen.generator.{GenSetup, GenTime, Worker}
+import worldgen.locate.{LevelStarts, Reach, Saved as Known, Wanted}
+import worldgen.references.{StartsCame}
 import worldgen.region.{RegionChunk}
 import worldgen.scheduler.{Saved, Scheduler}
 
@@ -76,27 +78,18 @@ fn wait_quiet(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut
     }
 }
 
-fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant, want_log: str = "") {
+fn close_jobs(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, start: Instant) {
     jobs.close()
     jobs.close()
     assert(jobs.closing() == 1, "duplicate close counted another pending notification")
     var closed = false
-    var saw_log = false
     while not closed {
         assert(unsafe { Instant.now() }.nanos_since(start) < 2 * MOST + 30000000000, "the generator didn't close")
         net.poll(250, mut events)
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
-                Done.Drained => {
-                    assert(want_log == "" or saw_log, "generator drained without forwarding {want_log}")
-                    jobs.close_io()
-                },
-                Done.DrainLogs(lines) => {
-                    for line in lines {
-                        if line.message.starts_with(want_log) { saw_log = true }
-                    }
-                },
+                Done.Drained => jobs.close_io(),
                 Done.Closed(_, _) => closed = true,
                 _ => {},
             }
@@ -193,6 +186,117 @@ fn test_quiet_then_new_chunk(setup: own GenSetup, ctx: own ChunkContext) {
     remove_dir_all(root)!
 }
 
+// Takes what's come, a tick at a time, till `jobs` has rested, asked to rest on where it `stays`.
+// Whether the chunk `x`, 0 came meanwhile.
+fn wait_rested(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut i64, stays: bool, x: i32) -> bool {
+    let began = unsafe { Instant.now() }
+    var came = false
+    while not jobs.rest_gen(stays) {
+        assert(unsafe { Instant.now() }.nanos_since(began) < MOST, "the generator didn't rest")
+        tick(mut jobs, net, mut events, mut ticks)
+        if came_in(mut jobs).contains(x) { came = true }
+    }
+    return came
+}
+
+// The `x` of each chunk that's come, and of each whose starts have.
+fn came_in(jobs: mut ChunkJobs) -> List<i32> {
+    var came = List<i32>()
+    var pending = jobs.take_done()
+    while let done = pending.pop_first() {
+        match done {
+            Done.Chunk(pos, _, _, _, _) => came.push(pos.x),
+            Done.Proto(pos, _, _, _, _) => came.push(pos.x),
+            Done.Logged(e) => panic("generation failed: {e}"),
+            _ => {},
+        }
+    }
+    return came
+}
+
+// Waits for the chunk `x`, 0.
+fn wait_chunk(jobs: mut ChunkJobs, net: Net, events: mut List<Event>, ticks: mut i64, x: i32) {
+    let began = unsafe { Instant.now() }
+    while not came_in(mut jobs).contains(x) {
+        assert(unsafe { Instant.now() }.nanos_since(began) < MOST, "chunk {x}, 0 wasn't made")
+        tick(mut jobs, net, mut events, mut ticks)
+    }
+}
+
+// The generator rests for a hot restart (CAL-2884). It makes no chunk then, but the server's
+// thread still gets what it waits for, a chunk's starts and a structure searched for, and a flush
+// the server asks for waits till it has rested. It makes chunks again once it's told to go on, or
+// by itself where it was only to rest once.
+fn test_rests(setup: own GenSetup, ctx: own ChunkContext) {
+    let root = temp_dir()!
+    let dir = join(root.copy(), "rests")
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    let start = unsafe { Instant.now() }
+    var jobs = ChunkJobs.new(join(dir, "region"), ctx, some(setup), net.waker()!, 2, false)
+    var events = List<Event>()
+    var ticks: i64 = 0
+    assert(jobs.rest_gen(true), "a generator that hasn't started doesn't rest")
+    jobs.init_only(ChunkPos { x: 0, z: 0 }, INIT_WANT)
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    wait_chunk(mut jobs, net, mut events, mut ticks, 0)
+
+    // It's at work on the next as it's asked to rest. A fast machine may have made it by then, and a
+    // busy one not begun it, and what follows holds then too (CAL-2942).
+    jobs.ask_chunk(ChunkPos { x: 20, z: 0 })
+    for _ in 0..3 {
+        tick(mut jobs, net, mut events, mut ticks)
+        _ = came_in(mut jobs)
+    }
+    assert(not jobs.rest_gen(true), "the generator rested before it was asked to")
+    var flushed = jobs.flush_probe_late() else panic("no flush was asked for")
+    assert(flushed.wait() == some(true), "the flush failed")
+    _ = jobs.take_done()
+    assert(jobs.rest_gen(true), "a flush went ahead of the rest it was asked after")
+
+    let read = jobs.read_starts_now(ChunkPos { x: 40, z: 40 })
+    assert(read.starts != none, "no starts were made for the server as the generator rested")
+    let known = LevelStarts { chunks: Map<i64, Known>(), came: StartsCame(), structures: none }
+    let found = jobs.locate(Wanted.One(String("minecraft:stronghold")), 0, 64, 0, Reach.Sectors(100), known)
+    assert(found.at != none, "no stronghold was found as the generator rested")
+    var again = jobs.flush_probe_late() else panic("no flush was asked for")
+    assert(again.wait() == some(true), "the flush failed after what the server waited for")
+    // The first chunk may have been made with those. The starts a new holder asks for aren't
+    // waited for, so they're not made, nor any chunk with them.
+    _ = jobs.take_done()
+    jobs.ask_chunk(ChunkPos { x: 24, z: 0 })
+    jobs.ask_proto(ChunkPos { x: 80, z: 80 }, true)
+    for _ in 0..60 {
+        tick(mut jobs, net, mut events, mut ticks)
+        let came = came_in(mut jobs)
+        assert(not came.contains(24) and not came.contains(80), "a chunk or a new holder's starts were made though the generator rested")
+    }
+    // Asked to rest anew, it's to say it has again.
+    jobs.rest_gen_again()
+    assert(not jobs.rest_gen(true), "the generator's last rest was taken for the next one")
+    assert(not wait_rested(mut jobs, net, mut events, mut ticks, true, 24), "a chunk was made as the generator rested anew")
+    jobs.wake_gen()
+    wait_chunk(mut jobs, net, mut events, mut ticks, 24)
+
+    // Told to go on before it said it had rested: what it says then isn't taken for the next time.
+    jobs.ask_chunk(ChunkPos { x: 40, z: 0 })
+    assert(not jobs.rest_gen(true), "the generator rested before it was asked to again")
+    jobs.wake_gen()
+    wait_chunk(mut jobs, net, mut events, mut ticks, 40)
+    jobs.ask_chunk(ChunkPos { x: 60, z: 0 })
+    assert(not jobs.rest_gen(false), "a rest called off was taken for the next one")
+    // Only to rest once, it makes the chunk after by itself.
+    if not wait_rested(mut jobs, net, mut events, mut ticks, false, 60) {
+        wait_chunk(mut jobs, net, mut events, mut ticks, 60)
+    }
+    assert(jobs.rest_gen(false), "the generator that has rested is to rest again")
+    assert(not jobs.rest_gen(true), "the generator that rested once was taken to rest on")
+    _ = wait_rested(mut jobs, net, mut events, mut ticks, true, 60)
+
+    close_jobs(mut jobs, net, mut events, start)
+    remove_dir_all(root)!
+}
+
 // A transient storage write failure during the first idle park must rearm settlement so the
 // rebuilt biome-only neighbor is parked once storage recovers, without needing a new request.
 fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
@@ -233,7 +337,7 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
             }
         }
     }
-    // Wait until the generator has received the real "Failed to store chunk [1, -2]:" log line
+    // Wait until the server has been handed the real "Failed to store chunk [1, -2]:" log line
     // before removing the blocking directory, so another chunk failing first or descheduling
     // inside park() cannot let (1, -2) land on its first write without a retry.
     let wait_fail = unsafe { Instant.now() }
@@ -241,11 +345,9 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
     while not saw_write_failure {
         assert(unsafe { Instant.now() }.nanos_since(wait_fail) < MOST, "no real storage write failure was observed before recovery")
         tick(mut jobs, net, mut events, mut ticks)
-        _ = jobs.take_done()
-        for e in jobs.gen_lines() {
-            if e.message.starts_with("Failed to store chunk [1, -2]:") {
-                saw_write_failure = true
-                break
+        for d in jobs.take_done() {
+            if let Done.Wrote(lines) = d {
+                if lines.any(|e| e.message.starts_with("Failed to store chunk [1, -2]:")) { saw_write_failure = true }
             }
         }
     }
@@ -274,7 +376,7 @@ fn test_retry_failed_park_write(setup: own GenSetup, ctx: own ChunkContext) {
         _ => panic("parked biome neighbor (1, -2) missing from disk after retry"),
     }
 
-    close_jobs(mut jobs, net, mut events, start, "Failed to store chunk [1, -2]:")
+    close_jobs(mut jobs, net, mut events, start)
     remove_dir_all(root)!
 }
 
@@ -362,6 +464,7 @@ fn test_cal_1879_regressions(setup: own GenSetup, ctx: ChunkContext) {
     check_stale_ack_does_not_clear_newer_park(dir_stale, ctx.copy(), waker)
     check_ordinary_encode_error_sends_not_saved(ctx.copy(), waker)
     check_settle_retries_failed_park_with_backoff_and_cap(waker)
+    check_drain_lines(waker)
     let dir_close = join(root.copy(), "close_race")
     make_dir_all(dir_close.copy())!
     check_close_race_failure_retried_before_close(dir_close, ctx.copy(), waker)
@@ -402,6 +505,34 @@ fn test_cal_1879_regressions(setup: own GenSetup, ctx: ChunkContext) {
     remove_dir_all(root)!
 }
 
+// A chunk decorated later than the server saved it (CAL-2884).
+fn test_late_saves(setup: own GenSetup, ctx: ChunkContext) {
+    let root = temp_dir()!
+    let facts = Facts.new(setup.blocks.copy(), setup.fluids.copy(), setup.table.copy())!
+    var made = List<RegionChunk>()
+    for state in 1u32..4 {
+        var sections = List<Section>()
+        for _ in 0..usize.wrap(ctx.sections) { sections.push(Section.new(ctx.table, ctx.format.plains)) }
+        var chunk = Chunk.of(ctx.min_section * 16, sections)
+        _ = chunk.set_block(ctx.table, 0, ctx.min_section * 16, 0, state)
+        var data = ChunkData.generated(ctx.format, ChunkPos { x: 9, z: 5 }, chunk, ChunkRest.empty(usize.wrap(ctx.sections)))
+        data.status = ctx.format.part_way_status(true)
+        made.push(RegionChunk.saved(facts, data, ctx.min_section * 16, ctx.sections * 16))
+    }
+    let net = Net.new()!
+    let dir = join(root.copy(), "late")
+    make_dir_all(dir.copy())!
+    check_late_parks(dir, ctx, made, net.waker()!)
+    let zip = setup.data.copy()!.value.copy()
+    let worker = Worker.new(zip, setup)!
+    var rings = worker.ring_searches()
+    rings.clear()
+    check_late_writes(Scheduler.new(worker.structures(), rings.copy()), ctx, made[0], net.waker()!)
+    check_late_dropped(Scheduler.new(worker.structures(), rings.copy()), ctx, made[0], net.waker()!)
+    check_late_kept(Scheduler.new(worker.structures(), rings), ctx, made[0], net.waker()!)
+    remove_dir_all(root)!
+}
+
 pub fn main() {
     let vanilla = load_vanilla()!
     let regs = vanilla.registries
@@ -418,6 +549,8 @@ pub fn main() {
     test_cal_1879_regressions(setup.copy(), ctx.copy())
     test_partial_batch_park_read(setup.copy(), ctx.copy())
     test_failed_park_encode_retried_on_stop(setup.copy(), ctx.copy())
+    test_late_saves(setup.copy(), ctx)
+    test_rests(setup.copy(), ctx.copy())
     test_quiet_then_new_chunk(setup.copy(), ctx.copy())
     test_retry_failed_park_write(setup, ctx)
     println("ok")

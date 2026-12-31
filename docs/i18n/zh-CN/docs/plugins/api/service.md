@@ -1,6 +1,6 @@
 ---
 title: 服务
-description: calcite_v1 服务组中的函数。
+description: 以名称和版本向其他插件提供函数，并调用其他插件提供的函数。
 ---
 
 # 服务
@@ -34,7 +34,7 @@ int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 95 | 1.0 | region, global, net | `messaging` | `services` | 不绑定协议版本 |
+| 95 | 1.0 | region, global, net, server, live | `messaging` | `services` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
@@ -54,7 +54,7 @@ int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 96 | 1.0 | region, global, net | `messaging` | `services` | 不绑定协议版本 |
+| 96 | 1.0 | region, global, net, server, live | `messaging` | `services` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -67,3 +67,21 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 | `input` | `bytes` | 服务定义的参数。 |
 
 结果： `bytes`. 服务定义的结果。
+
+## plugin_services
+
+按导出顺序列出已启用插件的服务。读取列表不会获取句柄，也不会登记版本要求。重新加载期间，在新版本接管之前仍显示原有服务。ID 格式有误时返回 `bad_argument`，插件未启用时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `plugin` | `str` | 导出服务的插件 ID。 |
+
+结果： `str`. 每行一组 `name version`，省略构建元数据。请跳过一行中在此之后的内容，后续版本可能会增加。插件未导出服务时为空。

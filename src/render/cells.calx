@@ -1,0 +1,229 @@
+/// A chunk as a picture is drawn from it (CAL-2496): what each block looks like and the color of the
+/// biome it's in, whatever the chunk came from. `Ground` is where chunks come from, so that a map,
+/// and every other picture, is drawn the same way of a world's folder, `render.world`, and of
+/// anything else that has blocks and biomes.
+module render.cells
+
+import render.shapes.{NONE, WHOLE}
+import std.palette.{BitStorage}
+import storage.chunk.{HeldStart}
+import world.pos.{ChunkPos}
+
+/// How many blocks a layer has, 16 × 16 × 16.
+pub const LAYER: usize = 4096
+
+/// What a block is to a picture.
+pub enum Kind {
+    /// Nothing to see from above or in a slice: air, and what has no map color, such as glass and
+    /// torches, unless a picture is asked for only that.
+    Clear
+    Solid
+    /// Water, and what grows in it, drawn darker the deeper it is.
+    Water
+    /// Bedrock. A column that starts with it is under a roof, as the Nether is.
+    Roof
+}
+
+/// How a block looks: its color, `0xRRGGBB`, and what it is. The rest is for a 3D picture (CAL-2498),
+/// which shows what's `Kind.Clear` too where that has a shape.
+pub struct Look {
+    pub kind: Kind
+    pub color: u32
+    /// Its shape's number in `render.shapes.Shapes`.
+    pub shape: u32 = WHOLE
+    /// Whether what's behind it shows through, as with water and glass.
+    pub through: bool = false
+    /// Whether there's water around it in its block.
+    pub wet: bool = false
+}
+
+impl Look {
+    /// Whether a 3D picture has nothing to show of it.
+    pub fn is_nothing(self) -> bool {
+        return self.shape == NONE and not self.wet
+    }
+}
+
+/// How air looks.
+pub fn clear() -> Look {
+    return Look { kind: Kind.Clear, color: 0, shape: NONE }
+}
+
+/// A layer's values, one for every `each` blocks each way, 1 or 4, by `y`, then `z`, then `x`: a
+/// list of the different ones, and which of them each is, or none where they're all the first.
+pub struct Grid<T> {
+    pub values: List<T>
+    pub which: BitStorage?
+    pub each: i32 = 1
+}
+
+impl<T: Copy> Grid<T> {
+    /// The value at a place in the layer, each part 0 to 15, or `fallback` where the list has none
+    /// for it.
+    pub fn at(self, x: i32, y: i32, z: i32, fallback: T) -> T {
+        var i: usize = 0
+        if let bits = self.which {
+            let across = 16 / self.each
+            i = usize(bits.get(usize.wrap(((y / self.each) * across + z / self.each) * across + x / self.each)))
+        }
+        return if i < self.values.len() { self.values[i] } else { fallback }
+    }
+}
+
+/// 16 blocks of a chunk's height.
+pub struct Layer {
+    pub blocks: Grid<Look>
+    /// The biomes' colors, `0xRRGGBB`.
+    pub biomes: Grid<u32>
+}
+
+impl Layer {
+    /// Whether there's nothing to see in it.
+    pub fn is_clear(self) -> bool {
+        for look in self.blocks.values {
+            if look.kind != Kind.Clear {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether a 3D picture has nothing to show of it.
+    pub fn is_nothing(self) -> bool {
+        for look in self.blocks.values {
+            if not look.is_nothing() {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+/// What's seen looking down a column.
+pub struct Surface {
+    pub look: Look
+    pub y: i32
+    /// How many blocks of water there are from it down, 0 where it isn't water.
+    pub depth: i32
+}
+
+/// A chunk's layers, from the bottom up, none where it has none there.
+pub struct Cells {
+    /// The lowest layer's height, in layers: -4 for one that starts at y -64.
+    pub bottom: i32
+    pub layers: List<Layer?>
+    /// The structures that start in it, where the ground was asked for them, and which ones reach into
+    /// it from the chunk where they start.
+    pub starts: List<HeldStart> = List<HeldStart>()
+    pub started_in: List<(String, ChunkPos)> = List<(String, ChunkPos)>()
+}
+
+impl Cells {
+    /// The height of its lowest block.
+    pub fn min_y(self) -> i32 {
+        return self.bottom * 16
+    }
+
+    /// The height of its highest block.
+    pub fn max_y(self) -> i32 {
+        return (self.bottom + i32.wrap(self.layers.len())) * 16 - 1
+    }
+
+    /// The block at `x`, `y`, `z`, `x` and `z` in the chunk, 0 to 15: air outside its layers.
+    pub fn look(self, x: i32, y: i32, z: i32) -> Look {
+        let i = (y >> 4) - self.bottom
+        if i < 0 or i >= i32.wrap(self.layers.len()) {
+            return clear()
+        }
+        if let layer = self.layers[usize.wrap(i)] {
+            return layer.blocks.at(x, y & 15, z, clear())
+        }
+        return clear()
+    }
+
+    /// The color of the biome at `x`, `y`, `z`, or none where nothing says which it is.
+    pub fn biome(self, x: i32, y: i32, z: i32) -> u32? {
+        let i = (y >> 4) - self.bottom
+        if i < 0 or i >= i32.wrap(self.layers.len()) {
+            return none
+        }
+        let layer = self.layers[usize.wrap(i)] else return none
+        if layer.biomes.values.is_empty() {
+            return none
+        }
+        return some(layer.biomes.at(x, y & 15, z, layer.biomes.values[0]))
+    }
+
+    /// What's seen looking down the column at `x`, `z`: its highest block that isn't clear, or none
+    /// if every one is. Where that's bedrock, it's a roof, as over the Nether, so it's looked under:
+    /// the first block after the first clear one below it, or the roof itself where there's none.
+    pub fn surface(self, x: i32, z: i32) -> Surface? {
+        var roof: Surface? = none
+        // Whether there's been a clear block under the roof.
+        var open = false
+        var i = self.layers.len()
+        while i > 0 {
+            i -= 1
+            let layer = self.layers[i] else {
+                open = true
+                continue
+            }
+            if layer.is_clear() {
+                open = true
+                continue
+            }
+            for down in 0..16 {
+                let look = layer.blocks.at(x, 15 - down, z, clear())
+                if look.kind == Kind.Clear {
+                    open = true
+                    continue
+                }
+                let y = (self.bottom + i32.wrap(i)) * 16 + 15 - down
+                if roof == none and look.kind == Kind.Roof {
+                    roof = some(Surface { look: look, y: y, depth: 0 })
+                    open = false
+                    continue
+                }
+                if roof != none and not open {
+                    continue
+                }
+                return some(Surface { look: look, y: y, depth: self.depth(x, y, z) })
+            }
+        }
+        return roof
+    }
+
+    // How many blocks of water there are from `y` down.
+    fn depth(self, x: i32, y: i32, z: i32) -> i32 {
+        var n = 0
+        while y - n >= self.min_y() and self.look(x, y - n, z).kind == Kind.Water {
+            n += 1
+        }
+        return n
+    }
+}
+
+/// What looking for a chunk came to.
+pub enum Found {
+    /// It isn't there, or it isn't finished.
+    Missing
+    /// It isn't finished, but these structures start in it, where the ground was asked for them. They
+    /// can reach into chunks that are.
+    Unfinished(List<HeldStart>)
+    /// It's there, but it doesn't read.
+    Unreadable
+    /// A newer version of the game saved it.
+    Newer
+    Chunk(Cells)
+}
+
+/// Where a picture's chunks come from, a region of 32 × 32 chunks at a time, so that a world larger
+/// than the memory can be drawn.
+pub interface Ground {
+    /// Gets the chunks of `region` ready, those in `wanted`, which are all that are asked for, and
+    /// lets go of those of the region before it.
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>)
+
+    /// The chunk at `pos`, in the region opened last. Several threads ask at once.
+    fn chunk(self, pos: ChunkPos) -> Found
+}

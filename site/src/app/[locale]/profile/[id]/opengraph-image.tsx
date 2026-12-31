@@ -4,7 +4,6 @@ import { card, CARD } from '@/lib/og-card';
 import { profileCard } from '@/lib/profile-card';
 import { isValidProfileId, peekProfile } from '@/lib/profile-store';
 
-export const alt = 'A Calcite server profile: its tick rate, tick times and where the tick time went';
 export const size = CARD;
 export const contentType = 'image/png';
 export const dynamic = 'force-dynamic';

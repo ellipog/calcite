@@ -10,7 +10,8 @@
 /// mc_version = "26.3"
 /// protocol = [775]
 /// main = "homes.calx"
-/// capabilities = ["commands", "persistence"]
+/// capabilities = ["commands", "data_folder", "persistence"]
+/// data_folder = "Homes"
 ///
 /// [dependencies]
 /// economy = "^1.2"
@@ -27,6 +28,8 @@
 module plugin.manifest
 
 import plugin.abi_v1.{ABI_MAJOR}
+import plugin.bundle.{device_name}
+import resources.identifier.{Identifier}
 import plugin.escape.{clipped}
 import std.toml
 import std.toml.{Toml}
@@ -384,9 +387,23 @@ pub struct Manifest {
     pub depends: List<Dependency> = List<Dependency>()
     /// The capabilities it asks for, by name.
     pub capabilities: List<String> = List<String>()
+    /// Block entity ID and namespaced table prefix. Only unopened containers match.
+    pub reserved_loot: List<(String, String)> = []
+    /// An omitted key list covers all the owner's tracked take-only views.
+    pub reserved_loot_views: List<i64> = []
+    /// Include two-way menus only for explicitly listed loot views.
+    pub reserved_loot_deposits: bool = false
+    /// Inventory listeners that never enumerate other online players can opt in.
+    pub inventory_events_actor_only: bool = false
+    /// The folder in `plugins/` it reads and writes at once, with the `data_folder` capability
+    /// (CAL-2839).
+    pub data_folder: String? = none
     pub query_services: Set<String> = Set<String>()
     pub act_services: Set<String> = Set<String>()
     pub service_undo: Set<String> = Set<String>()
+    /// `[worldgen] continues`: the other versions of it whose worlds it goes on generating, none
+    /// where it names none (CAL-3448).
+    pub continues: VersionReq? = none
 }
 
 /// Metadata supplied by the target release. D35 doesn't require an API minor.
@@ -438,6 +455,32 @@ pub fn id_problem(id: String) -> String? {
         }
     }
     return none
+}
+
+/// The most bytes a data folder's name has.
+pub const DATA_FOLDER_MAX: usize = 64
+
+/// Why `name` can't be a plugin's data folder, or none: 1 to 64 ASCII letters, digits, `_`, `-` and
+/// `.`, the characters Bukkit lets a plugin's name have but for the space, which it makes a `_`. So
+/// it's one name on every system, and never a path. It can't start or end with a `.`, be a name
+/// Windows gives a device, be Calcite's `plugins/sdk/`, or end as a file Calcite reads in
+/// `plugins/` does, such as `capabilities.toml`.
+pub fn data_folder_problem(name: String) -> String? {
+    if name.is_empty() or name.len() > DATA_FOLDER_MAX {
+        return some("`{clipped(name)}` can't be a data folder: its name is 1 to {DATA_FOLDER_MAX} characters")
+    }
+    for b in name.to_bytes() {
+        let letter = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+        if not letter and not (b >= b'0' and b <= b'9') and b != b'_' and b != b'-' and b != b'.' {
+            return some("`{clipped(name)}` can't be a data folder: it's one name of letters, digits, `_`, `-` and `.`")
+        }
+    }
+    let folded = name.to_lower_root()
+    var kept = folded == "sdk" or name.starts_with(".") or name.ends_with(".") or device_name(name)
+    for end in [".toml", ".calcite", ".wasm", ".so", ".dylib", ".dll", ".lib", ".h", ".part"] {
+        if folded.ends_with(end) { kept = true }
+    }
+    return if kept { some("`{clipped(name)}` can't be a data folder: Calcite or the system uses that name") } else { none }
 }
 
 /// Why `main` can't be a source plugin's main file, or none: a relative `.calx` path without `..`,
@@ -524,6 +567,68 @@ impl Manifest {
                 }
             }
         }
+        if let flag = doc.get(String("inventory_events_actor_only")) {
+            let Toml.Bool(actor_only) = flag else fail "plugin.toml: inventory_events_actor_only must be true or false"
+            m.inventory_events_actor_only = actor_only
+        }
+        if let value = doc.get(String("reserved_loot")) {
+            let Toml.Array(rules) = value else fail "plugin.toml: reserved_loot must be an array"
+            if rules.is_empty() or rules.len() > 32 { fail "plugin.toml: expected 1 to 32 loot reservations" }
+            for rule in rules {
+                let line = rule.as_str() else fail "plugin.toml: expected block=namespace:path/"
+                let pair = line.split("=")
+                if pair.len() != 2 or (pair[0] != "minecraft:chest" and pair[0] != "minecraft:barrel") {
+                    fail "plugin.toml: loot reservations support chests and barrels"
+                }
+                let prefix = pair[1].copy()
+                let path = prefix.split(":")
+                if path.len() != 2 or path[0].is_empty() or path[1].len() < 2 or not prefix.ends_with("/") or prefix.len() > 256 {
+                    fail "plugin.toml: expected a namespaced loot table directory"
+                }
+                if let err(_) = Identifier.parse(prefix) { fail "plugin.toml: invalid loot table directory" }
+                m.reserved_loot.push((pair[0].copy(), prefix))
+            }
+        }
+        if m.capabilities.contains("reserved_loot") != (not m.reserved_loot.is_empty()) {
+            fail "plugin.toml: declare reserved_loot and its capability together"
+        }
+        if let view = doc.get(String("reserved_loot_view")) {
+            if m.reserved_loot.is_empty() { fail "plugin.toml: reserved_loot_view needs reserved_loot" }
+            let keys = match view {
+                Toml.Array(items) => items,
+                _ => [view],
+            }
+            if keys.is_empty() or keys.len() > 32 { fail "plugin.toml: reserved_loot_view needs 1 to 32 keys" }
+            for item in keys {
+                let key = item.as_i64() else fail "plugin.toml: reserved_loot_view must be an integer or a list of integers"
+                if key < 0 { fail "plugin.toml: reserved_loot_view keys must be nonnegative" }
+                m.reserved_loot_views.push(key)
+            }
+        }
+        if let flag = doc.get(String("reserved_loot_deposits")) {
+            let Toml.Bool(deposits) = flag else fail "plugin.toml: reserved_loot_deposits must be true or false"
+            if deposits and m.reserved_loot_views.is_empty() { fail "plugin.toml: reserved_loot_deposits needs reserved_loot_view" }
+            if deposits and m.api_minor < 70 { fail "plugin.toml: reserved_loot_deposits needs api_version 1.70" }
+            m.reserved_loot_deposits = deposits
+        }
+        m.data_folder = try optional_str(doc, "data_folder")
+        if let folder = m.data_folder {
+            if let p = data_folder_problem(folder) { fail "plugin.toml: {p}" }
+        }
+        if m.capabilities.contains("data_folder") != (m.data_folder != none) {
+            fail "plugin.toml: `data_folder` and the `data_folder` capability go together: name the folder in `plugins/`, and ask for it in `capabilities`"
+        }
+        if let w = doc.get(String("worldgen")) {
+            let Toml.Table(_) = w else fail "plugin.toml: [worldgen] is a table"
+            if let c = w.get(String("continues")) {
+                let range = c.as_str() else fail "plugin.toml: [worldgen] continues: a version requirement, such as \">=1.0, <2\""
+                if range.trim().is_empty() { fail "plugin.toml: [worldgen] continues: a version requirement, such as \">=1.0, <2\"" }
+                match VersionReq.parse(range) {
+                    ok(r) => m.continues = some(r),
+                    err(e) => fail "plugin.toml: [worldgen] continues: {e}",
+                }
+            }
+        }
         var named = Set<String>()
         for (key, soft) in [("dependencies", false), ("soft-dependencies", true)] {
             let table = doc.get(String(key)) else continue
@@ -551,6 +656,21 @@ impl Manifest {
             }
         }
         return m
+    }
+
+    /// Whether it goes on generating a world its version `was` did: the same version, or one
+    /// `continues` takes in.
+    pub fn goes_on_from(self, was: String) -> bool {
+        if was == self.version_text { return true }
+        let range = self.continues else return false
+        return match Version.parse(was) { ok(v) => range.matches(v), err(_) => false }
+    }
+
+    /// Whether `plugins/<id>/` may be its data folder, on a disk that folds case at least. What it
+    /// writes there isn't the operator's, so no data pack is read from it.
+    pub fn writes_own_folder(self) -> bool {
+        let folder = self.data_folder else return false
+        return folder.to_lower_root() == self.id
     }
 
     /// The declared version if its major is incompatible. New slots are optional (D35).
@@ -629,4 +749,24 @@ fn optional_str(doc: Toml, key: str) -> String? ! String {
     let v = doc.get(String(key)) else return none
     let s = v.as_str() else fail "plugin.toml: `{key}` is text"
     return some(s)
+}
+
+@test
+fn a_version_goes_on_with_the_worlds_it_names() {
+    let base = "id = \"islands\"\nversion = \"2.1.0\"\napi_version = \"1.0\"\n"
+    let plain = Manifest.parse(String(base))!
+    assert(plain.goes_on_from(String("2.1.0")), "the same version was refused")
+    assert(not plain.goes_on_from(String("2.0.9")), "an older version was taken with no `continues`")
+    let ranged = Manifest.parse("{base}[worldgen]\ncontinues = \">=1.4, <2.1\"\n")!
+    assert(ranged.goes_on_from(String("1.4.0")) and ranged.goes_on_from(String("2.0.9")), "a version in the range was refused")
+    assert(ranged.goes_on_from(String("2.1.0")), "its own version was refused")
+    for was in ["1.3.9", "2.2.0", "2.0.0-beta.1", "not a version"] {
+        assert(not ranged.goes_on_from(String(was)), "{was} was taken")
+    }
+    for bad in ["continues = \"\"", "continues = 2", "continues = \"soon\""] {
+        match Manifest.parse("{base}[worldgen]\n{bad}\n") {
+            ok(_) => panic("{bad} was taken"),
+            err(e) => assert(e.contains("continues"), e),
+        }
+    }
 }

@@ -1,0 +1,138 @@
+/// What plugins guard in a dimension, read from its `data/calcite/guards.dat` as the server starts or
+/// a plugin opens a world. A file that can't be read, or that has a plugin's boxes that can't be, is
+/// kept beside the one the next save writes, as those boxes are nowhere else.
+module server.saved_guards
+
+import nbt.tag.{Tag}
+import server.i18n.{Locale, log_boxes_file_unread, log_boxes_kept, log_boxes_not_kept, log_boxes_unread}
+import server.link.{FileRead, Link}
+import server.log.{Entry, Look}
+import std.fs.{FsError, exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.net.{Net}
+import storage.saved.{SavedFiles}
+import storage.world.{FirstLevel, replace_file}
+import world.guards.{GuardBox, GuardSet, Guards, guards_id, load_guards}
+
+/// The boxes of each plugin saved in the dimension `world`, whose saved data is in `files`, read
+/// through `link`: a replay, which has none, takes what the recording read and logged, and writes
+/// nothing. What's logged goes in `lines`. A `level.dat` that's still to be written is before a file's kept.
+pub fn read_saved_guards(files: SavedFiles?, world: String, loc: Locale, link: mut Link, lines: mut List<Entry>, level: mut FirstLevel?) -> List<(String, GuardSet)> {
+    var found = FileRead.Absent
+    if let saved = files {
+        let path = saved.file(guards_id())!
+        var unread = List<String>()
+        if let data = saved.load(guards_id(), mut lines) {
+            found = if load_guards(data, mut unread) != none { FileRead.Read(data) } else { FileRead.Unreadable }
+        } else if exists(path) {
+            found = FileRead.Unreadable
+        }
+        for id in unread { lines.push(Entry.error(log_boxes_unread(Locale.En, id, world)).calcite(Look.Words(log_boxes_unread(loc, id, world)))) }
+        if let FileRead.Unreadable = found {
+            lines.push(Entry.error(log_boxes_file_unread(Locale.En, world)).calcite(Look.Words(log_boxes_file_unread(loc, world))))
+        } else if unread.is_empty() {
+            return passed(found, mut link, mut lines)
+        }
+        if let first = level.take() { first.write(mut lines) }
+        lines.push(match keep_aside(path) {
+            some(at) => Entry.warn(log_boxes_kept(Locale.En, at)).calcite(Look.Words(log_boxes_kept(loc, at))),
+            none => Entry.error(log_boxes_not_kept(Locale.En, path)).calcite(Look.Words(log_boxes_not_kept(loc, path))),
+        })
+    }
+    return passed(found, mut link, mut lines)
+}
+
+fn passed(found: own FileRead, link: mut Link, lines: mut List<Entry>) -> List<(String, GuardSet)> {
+    let FileRead.Read(data) = link.file(found, mut lines) else return []
+    var unread = List<String>()
+    return load_guards(data, mut unread) ?? []
+}
+
+// Copies the file at `path` to `guards.dat_old` beside it, and says where it is; none where it can't be.
+// One kept there before is left alone, and another one goes to `guards.dat_old2` and so on. The server
+// reads the same file at each start until a plugin sets its boxes, and then it's there already.
+fn keep_aside(path: String) -> String? {
+    let ok(bytes) = read(path) else return none
+    var n = 1
+    loop {
+        let at = if n == 1 { "{path}_old" } else { "{path}_old{n}" }
+        match read(at) {
+            ok(kept) => if kept == bytes { return some(at) },
+            err(FsError.NotFound) => {
+                if let ok = replace_file(at, bytes) { return some(at) }
+                // Empty then, where the disk had no room for more.
+                match remove_file(at) {
+                    ok => {},
+                    err(_) => {},
+                }
+                return none
+            },
+            err(_) => return none,
+        }
+        n += 1
+    }
+}
+
+// What reading `files` gives: whose boxes, and what's logged.
+fn told(files: SavedFiles?, link: mut Link) -> (String, List<String>) {
+    var lines = List<Entry>()
+    var level: FirstLevel? = none
+    let found = read_saved_guards(files, String("test:here"), Locale.Es, mut link, mut lines, mut level)
+    return (found.map(|g| g.0.copy()).join(","), lines.map(|e| e.message.copy()))
+}
+
+@test
+fn a_file_of_boxes_that_cannot_be_read_is_kept() {
+    let root = temp_dir()!
+    let files = SavedFiles.at(root)
+    let path = files.file(guards_id())!
+    var link = Link.record(Net.new()!)
+    // None yet, which is nothing to tell of.
+    assert(told(some(files.copy()), mut link) == ("", []))
+    var guards = Guards()
+    for id in ["one", "two"] { guards.set(String(id), GuardSet { boxes: [GuardBox { min_x: 0, min_y: 0, min_z: 0, max_x: 9, max_y: 9, max_z: 9, deny: 16 }] }) }
+    var lines = List<Entry>()
+    files.save(guards_id(), guards.pack(), mut lines)!
+    let whole = read(path)!
+    assert(told(some(files.copy()), mut link) == ("one,two", []) and not exists("{path}_old"))
+
+    // Cut short, twice over, then empty, which is another file.
+    let cut = whole[..whole.len() / 2].copy()
+    let lost = ["Error loading saved data: SavedDataType[calcite:guards]", "Couldn't read the boxes plugins protect in test:here. They protect nothing until their plugins set them again"]
+    for (bytes, kept) in [(cut.copy(), "{path}_old"), (cut.copy(), "{path}_old"), (List<u8>(), "{path}_old2"), (cut.copy(), "{path}_old")] {
+        write(path, bytes)!
+        let (who, said) = told(some(files.copy()), mut link)
+        assert(who == "" and said == [String(lost[0]), String(lost[1]), "The file they were in is kept as {kept}"], "{who}: {said}")
+        assert(read(kept)! == bytes and read("{path}_old")! == cut and read(path)! == bytes)
+    }
+    assert(not exists("{path}_old3"))
+
+    // One plugin's can't be read, and a file that's something else.
+    var plugins = JavaHashMap<String, Tag>()
+    if let Tag.Compound(data) = guards.pack() { if let Tag.Compound(held) = data.find("plugins") { plugins = held.copy() } }
+    plugins.insert("two", Tag.ByteArray([1i8, 2i8]))
+    for (held, who, what) in [(some(Tag.Compound(plugins)), "one", "Couldn't read the boxes two protects in test:here"), (none, "", lost[1])] {
+        var data = JavaHashMap<String, Tag>()
+        data.insert("version", Tag.Int(1))
+        if let tag = held { data.insert("plugins", tag.copy()) }
+        files.save(guards_id(), Tag.Compound(data), mut lines)!
+        let (read_of, said) = told(some(files.copy()), mut link)
+        assert(read_of == who and said.len() == 2 and said[0].starts_with(what) and said[1].starts_with("The file they were in is kept as {path}_old"), "{read_of}: {said}")
+    }
+    // A folder is where the copy would go.
+    make_dir_all("{path}_old5")!
+    write(path, [7u8])!
+    let (_, unkept) = told(some(files.copy()), mut link)
+    assert(unkept.len() == 3 and unkept[2].starts_with("Couldn't make a copy of {path}."), "{unkept}")
+
+    // The replay says the same with no folder there.
+    remove_dir_all(root)!
+    var replay = Link.replay(link.take_log())!
+    for i in 0..9 {
+        let again = told(none, mut replay)
+        if i == 1 { assert(again == ("one,two", []), "{again.0}: {again.1}") }
+        if i == 2 { assert(again.0 == "" and again.1 == [String(lost[0]), String(lost[1]), "The file they were in is kept as {path}_old"], "{again.1}") }
+        if i == 6 { assert(again.0 == "one" and again.1.len() == 2, "{again.1}") }
+        if i == 8 { assert(again == ("", unkept.copy()), "{again.1}") }
+    }
+    assert(not exists(root))
+}

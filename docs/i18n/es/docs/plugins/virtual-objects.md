@@ -34,7 +34,7 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 | Tipo | Es |
 | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | [Bloques](#fake-blocks) que se muestran en lugar de los reales. |
-| `VIRTUAL_KIND_FAKE_ENTITY` | Una [entidad](#fake-entities-and-holograms), incluidas las entidades de visualización. |
+| `VIRTUAL_KIND_FAKE_ENTITY` | Una [entidad](#fake-entities-and-holograms), incluidas las entidades de visualización y los [jugadores falsos](#fake-players). |
 | `VIRTUAL_KIND_HOLOGRAM` | [Líneas de texto](#fake-entities-and-holograms) flotando en una posición. |
 | `VIRTUAL_KIND_BOSS_BAR` | Una [barra de jefe](#virtual-hud). |
 | `VIRTUAL_KIND_SCOREBOARD` | Una [barra lateral, un equipo o puntuaciones](#virtual-hud) en la lista de jugadores o debajo de los nombres. |
@@ -45,11 +45,28 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 
 ## Diálogos {#dialogs}
 
-Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones y ocho campos de texto. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
+Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
 
-El título y todas las etiquetas son de 1 a 1024 bytes de texto plano. `kind` es `notice` (un botón), `confirmation` (dos) o `multi_action`. `fields` asocia el nombre de cada campo (de 1 a 32 letras minúsculas, dígitos y `_`) con su etiqueta, y la respuesta en uno tiene como mucho 32 caracteres.
+El título y todas las etiquetas son de 1 a 1024 bytes de texto plano. `kind` es `notice` (un botón), `confirmation` (dos) o `multi_action`.
 
-Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y valores de campos no confiables. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
+Un diálogo tiene hasta 16 campos, que se muestran en el orden en que los añades:
+
+| Método | Campo | En la respuesta |
+| --- | --- | --- |
+| `text(name, label, max_length: 32, lines: 1, initial: "")` | Un cuadro de texto. | Su texto, en `fields`. |
+| `checkbox(name, label, initial: false)` | Una casilla. | Si está marcada, en `flags`. |
+| `choice(name, label, options, initial: "")` | Un botón que alterna entre hasta 64 opciones. `options` asocia el ID de cada opción con su etiqueta. Empieza en `initial` o en la primera opción. | El ID elegido, en `fields`. |
+| `number(name, label, start, end, step: 0.0, initial: none)` | Un control deslizante de `start` a `end`. Empieza en `initial` o en `start`, y con `step` solo se detiene en pasos enteros desde ahí. | Su número, en `numbers`. |
+
+Los nombres y los ID son de 1 a 32 letras minúsculas, dígitos y `_`, y dos campos no pueden tener el mismo nombre. Un cuadro de texto tiene hasta 64 líneas, y los cuadros de texto de un diálogo admiten hasta 8192 caracteres en total. En un cuadro de varias líneas, el texto que pasa a la línea siguiente también cuenta, a unos 32 caracteres por línea, y un texto `initial` que necesita más líneas de las que hay lo deja vacío. `fields` es una forma más corta de añadir hasta ocho cuadros de texto de 32 caracteres: asocia cada nombre con su etiqueta, y van antes que los demás campos.
+
+El `start` de un control deslizante es menor que su `end`, `initial` está entre ambos y `step` no supera la distancia entre ellos. El control solo se detiene en `end` si está a un número entero de pasos.
+
+`paragraph(text)` e `item(stack, description: "", tooltip: true, decorations: true)` añaden hasta 16 textos y objetos debajo del mensaje. `stack` es lo que devuelve `item_make`, `description` se muestra al lado y `decorations` es la cantidad y la barra de durabilidad.
+
+Un plugin que escribe por sí mismo el NBT de la especificación usa `inputs`, una lista de compuestos con `kind` (`text`, `checkbox`, `choice` o `number`), `name`, `label` y los argumentos de arriba con los mismos nombres, donde `options` es una lista de `{id, label}`. `body` es una lista de `{text}` y `{item, description, tooltip, decorations}`. `max_length` y `lines` son int, los valores de un control deslizante float, y lo que está activado o no, byte. Un servidor anterior a `inputs` y `body` devuelve `bad_argument` para una especificación que tenga cualquiera de los dos. Todos los servidores cuyo `abi_version` es 1.18 o posterior aceptan ambos.
+
+Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y los valores por nombre de campo. Los valores vienen del cliente, así que no te fíes de su texto: puede tener caracteres que nadie puede escribir en el cuadro, como `§`. Una respuesta que el diálogo no puede haber dado, por ejemplo con una opción que no tiene o un texto demasiado largo, nunca llega al plugin. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
 
 `/nick` pide un apodo y lo muestra delante del nombre del jugador:
 
@@ -90,6 +107,30 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
 }
 ```
 
+Este formulario pide un color y un número:
+
+```calx
+var form = Dialog { title: "Order wool", buttons: ["Order", "Cancel"] }
+let wool = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:white_wool")
+try form.item(try ctx.item_make(wool, 1, []), description: "Sheared today")
+var colours = LinkedMap<String, String>()
+colours.insert("white", "White")
+colours.insert("red", "Red")
+form.choice("colour", "Colour", colours)
+form.number("count", "How many", 1.0, 64.0, step: 1.0)
+form.checkbox("gift", "Wrap it")
+```
+
+### Diálogos en la pantalla de pausa {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` pone en la pantalla de Esc de los jugadores un botón que abre un diálogo de tu plugin, y `dialog_show(player, dialog)` le muestra uno a un jugador al momento. Las dos reciben el diálogo como está en un paquete de datos, en NBT, y necesitan `virtual`. El cliente hace por sí solo lo que dicen los botones, como ejecutar un comando en nombre del jugador, así que no se llama a ningún manejador `@on_dialog`.
+
+- `pause_dialog_set` vale para los jugadores que entren a partir de entonces. Llámala en `"server_started"`, antes de que nadie pueda entrar, y en `@on_reload`, ya que una recarga en vivo quita el diálogo. Uno vacío también lo quita.
+- El texto del botón es el `external_title` del diálogo. Su `title` va encima del diálogo.
+- Las dos devuelven `bad_argument` para un diálogo que vanilla no puede leer. `pause_dialog_set` devuelve `wrong_phase` mientras el servidor arranca.
+
+El [ejemplo Servers](../../plugins/samples/README.md#servers) usa las dos.
+
 ## Cámara y borde {#camera-and-border}
 
 La cámara recibe `world`, `pos` (tres doubles) y `rotation` opcional (giro e inclinación, dos floats). Funciona en el mundo del jugador, dentro del alcance y en un chunk ya enviado. El borde admite `center` (dos doubles), `size` (double), `warning_blocks` y `warning_time` (enteros no negativos, tiempo en segundos). Por defecto usa los valores de vanilla. Gana el identificador más alto; al ocultarlo se restaura la vista anterior o la del juego. El borde real no cambia.
@@ -102,11 +143,68 @@ Los textos aceptan cadenas o componentes. Una actualización puede omitir campos
 
 - `VIRTUAL_KIND_BOSS_BAR`: Requiere `title`. `progress` es un flotante de 0 a 1 (predeterminado 1). Los enteros `color`, `overlay` y `flags` valen 0 por defecto y admiten de 0 a 6, de 0 a 4 y de 0 a 7, respectivamente.
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (predeterminado) acepta `title` y hasta 15 `lines` de texto. `mode: team` acepta `title`, `prefix` y `suffix` opcionales, el entero `color` (-1 sin color, o de 0 a 15) y hasta 64 nombres distintos en `members` (40 bytes cada uno). `mode: list` y `mode: below_name` aceptan `title` y un compuesto `scores` con hasta 64 nombres (hasta 40 bytes cada uno) asociados a enteros NBT. En cada ranura gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o el objetivo actual del mundo.
-- `VIRTUAL_KIND_TAB_LIST`: Requiere `label`. Los enteros `latency` (milisegundos) y `order` no pueden ser negativos y valen 0 por defecto. `mode: header_footer` acepta `header` y `footer`. Gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o se borran ambos campos.
+- Al crear una entrada (`mode: entry`) de `VIRTUAL_KIND_TAB_LIST` se requiere `label`. Los enteros `latency` (milisegundos) y `order` no pueden ser negativos y valen 0 por defecto. Las entradas con un `order` mayor van primero. `mode: header_footer` acepta `header` y `footer`. Gana el identificador más alto. Al retirarlo se restaura la siguiente superposición o se borran ambos campos.
 
 `mode: sidebar` también admite hasta 15 `entries` en lugar de `lines`. Cada compuesto incluye un `label` de texto, un `score` entero NBT (puede ser negativo) y un `number_format` opcional: `{mode:"blank"}` oculta el número, `{mode:"styled",style:{bold:1b}}` le da estilo y `{mode:"fixed",text:"Points"}` lo sustituye por texto. Sin formato se muestra el entero sin estilo. Una actualización que define `entries` sustituye a `lines`, y viceversa.
 
 `mode: team` también admite `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) y los booleanos de tipo byte NBT `friendly_fire` y `see_friendly_invisibles` (`0b` o `1b`). Los valores predeterminados son `always` para las reglas y `0b` para ambos indicadores. Solo se envían al espectador y no cambian las colisiones ni el combate en el servidor.
+
+Con el permiso `virtual`, usa `calcite.boss_bars` para mostrar una barra de jefe a los jugadores que elijas. Indica el título con `BossBar.named` o asigna un componente de texto a `title`. Por defecto la barra está llena, es rosa y no tiene divisiones ni efectos activos.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Al actualizar se conservan los campos omitidos. `progress` debe ser un número finito entre 0 y 1, ambos incluidos. Al indicar `flags` se sustituyen a la vez `darken_screen`, `play_music` y `create_fog`. Usa `some(BarFlags {})` para desactivar los tres efectos. `virtual_hide` oculta la barra a un jugador y `virtual_destroy` la elimina para todos.
+
+Usa `calcite.scoreboards` para crear un marcador. Elige `Sidebar.plain` para líneas sencillas o `SidebarRows.Entries` para dar a cada entrada su propia puntuación y formato numérico. Usa `ScoreView` con `ScoreSlot.PlayerList` o `ScoreSlot.BelowName` para mostrar puntuaciones junto a los nombres de los jugadores.
+
+Para crear un equipo, empieza con `var team = TeamView.named("Blue")` y asigna `team.members = some(["Alex"])`. Pasa `VIRTUAL_KIND_SCOREBOARD` y `try team.spec()` a `virtual_create`. Muestra el equipo a un jugador con `virtual_show`. Para ocultar las etiquetas de nombre, define `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` y pasa el identificador y `try patch.spec()` a `virtual_update`. Si omites `members`, Alex sigue en el equipo. Con `members: some(List<String>())` se eliminan todos los miembros del equipo virtual.
+
+Con el permiso `virtual`, usa `calcite.tab_list` para personalizar la lista que ve un jugador. Crea un objeto por modo con `VIRTUAL_KIND_TAB_LIST` y `.spec()`. Usa `TabEntry` para una entrada, `TabHeader` para el encabezado y el pie, y `HiddenPlayers` para los jugadores que quieras ocultar. Al actualizar un objeto debes conservar su modo.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Pasa a `clear_tab_footer` el identificador de un objeto `TabHeader`. Si omites `header`, el encabezado se conserva. Asigna `some(Tag.String(""))` al campo que quieras borrar. Pasa a `set_hidden_players` el identificador de un objeto `HiddenPlayers` y hasta 64 valores `calcite.Uuid` distintos (`most` y `least`). Cada actualización reemplaza la lista. Una lista vacía vuelve a mostrar a los jugadores que solo ocultaba este objeto. `hidden.spec()` codifica cada UUID como una cadena.
 
 `mode: hidden_players` recibe `players`, una lista de hasta 64 UUID distintos de jugadores como cadenas. Cada UUID queda fuera de la lista para ese espectador mientras algún objeto mostrado lo oculte, incluso si el jugador vuelve a entrar. No se elimina el perfil ni se cambia la entidad o su aspecto. La entrada vuelve al ocultar o destruir el último objeto que la oculta o al recargar su plugin. Un reinicio en caliente conserva las ocultaciones de los plugins que se cargan y restaura las entradas ocultas solo por plugins que no se cargaron.
 
@@ -155,7 +253,7 @@ Solo el cliente ve un bloque falso. El servidor sigue usando el real para todo l
 
 ## Entidades falsas y hologramas {#fake-entities-and-holograms}
 
-Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar a un cliente, salvo un jugador o un dragón del End. Un holograma es una entidad de visualización de texto que mira a quien la observa, con su texto hecho de líneas.
+Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar a un cliente, salvo un dragón del End. Un holograma es una entidad de visualización de texto que mira a quien la observa, con su texto hecho de líneas.
 
 | Campo | Tipo | Es |
 | --- | --- | --- |
@@ -167,12 +265,18 @@ Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar 
 | `data` | Int | Solo entidad falsa. El dato del paquete de aparición, como el ID de estado de un bloque que cae, que cada cliente recibe con el número que ese cliente da a ese estado, como con un bloque que cae real. 0 si no se da. |
 | `invisible` | Byte | Solo entidad falsa. 1 para invisible, 0 si no. |
 | `pose` | String | Solo entidad falsa. Su postura, por su nombre en minúsculas, como `"crouching"` o `"sleeping"`. |
+| `name` | String | Solo [jugador falso](#fake-players). Su nombre, de 1 a 16 caracteres. Un jugador falso debe tener uno. |
+| `skin` | Compuesto | Solo [jugador falso](#fake-players). Su aspecto, tal como lo da `player_skin`. Uno vacío es el aspecto predeterminado, que también se usa si no se da. |
+| `equipment` | Compuesto | Solo entidad falsa, de un tipo vivo. Los stacks que sostiene y lleva puestos, tal como los da `item_make`, por ranura: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` y `saddle`. Un compuesto vacío vacía su ranura. Necesita la API 1.65. |
+| `look_range` | Int | Solo entidad falsa, de un tipo vivo. A cuántos bloques puede estar un jugador para que lo mire, de 0 a 64. Cada jugador ve que lo mira a él, y los que están más lejos la ven orientada según su `rotation`. Si no se da es 0, es decir, nunca. Necesita la API 1.65. |
 | `lines` | Lista | Solo holograma. Cada línea es un string o un componente de texto, como mucho 256. |
 | `nbt` | Compuesto | Valores tal como los tienen los datos guardados de la entidad, de la lista de abajo. |
 
 `nbt` puede dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` y `TicksFrozen` para cualquier tipo. Una entidad de visualización de bloque, objeto o texto puede dar además sus campos de visualización (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) y los suyos propios: `block_state`; `item` e `item_display`; o `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` y `alignment`. Una interacción puede dar `width`, `height` y `response`. Un valor se lee como lo lee la carga propia de la entidad, así que uno que no puede leer se queda con su valor por defecto. El texto de un holograma sale de sus `lines`, no de `nbt`.
 
-Una actualización puede dar cualquiera de estos campos y conserva el resto. Los valores de `nbt` se añaden a los dados antes. Un `type` nuevo toma el alcance de ese tipo salvo que se dé `range`, y conserva solo los valores de `nbt` que puede tener cualquier tipo. Cada jugador ve como mucho 4096 entidades falsas entre los objetos de todos los plugins. Los campos de un objeto, con sus líneas y los valores de `nbt` de todas sus actualizaciones, ocupan como mucho 256 KiB, sus cadenas como mucho 65535 bytes cada una en Modified UTF-8, y sus listas y compuestos como mucho 512 niveles de profundidad tal como los lleva un reinicio en caliente, donde una línea está cuatro niveles dentro y un valor de `nbt` dos. Cuentan para los 1048576 bloques falsos de una invocación como uno, más uno por cada 16 bytes. Las entidades falsas y los hologramas de un plugin ocupan como mucho 32 MiB en total, y una creación o actualización que lo pase da `denied`.
+Una actualización puede dar cualquiera de estos campos y conserva el resto. Los valores de `nbt` se añaden a los dados antes. Un `type` nuevo toma el alcance de ese tipo salvo que se dé `range`, y conserva solo los valores de `nbt` que puede tener cualquier tipo. También se pierden el `name` y el `skin` de un jugador falso, el `equipment` y el `look_range`. En una actualización, `equipment` cambia solo las ranuras que da. Cada jugador ve como mucho 4096 entidades falsas entre los objetos de todos los plugins. Los campos de un objeto, con sus líneas y los valores de `nbt` de todas sus actualizaciones, ocupan como mucho 256 KiB, sus cadenas como mucho 65535 bytes cada una en Modified UTF-8, y sus listas y compuestos como mucho 512 niveles de profundidad tal como los lleva un reinicio en caliente, donde una línea está cuatro niveles dentro y un valor de `nbt` dos. Cuentan para los 1048576 bloques falsos de una invocación como uno, más uno por cada 16 bytes. Una actualización que solo da `pos`, `rotation` o ambos cuenta como uno, más uno por cada jugador al que se muestra, así que omite los demás campos al mover una entidad. Las entidades falsas y los hologramas de un plugin ocupan como mucho 32 MiB en total, y una creación o actualización que lo pase da `denied`.
+
+Una actualización también puede dar `animation`, que una entidad falsa de un tipo vivo hace una vez: `swing_main_hand`, `swing_off_hand` o `hurt`. La mano se mueve como corresponde al objeto que sostiene, y `hurt` no suena. Solo la ven los jugadores que tienen la entidad dentro del alcance en ese momento, y no se guarda nada de ella. Dala sola o con `pos` y `rotation`, que juntos no cuentan más que un movimiento. Necesita la API 1.65.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -192,11 +296,50 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 }
 ```
 
-A un jugador se le envía una entidad falsa que se le muestra en cuanto está en un chunk que tiene su cliente y a no más distancia en horizontal que su alcance o la distancia de visión del jugador, la que sea menor, como con una entidad real. Se quita cuando sale de ahí y se vuelve a enviar cuando vuelve. Un movimiento o un cambio de sus valores se envía como tal, y un cambio de tipo o de mundo la quita y la vuelve a enviar.
+A un jugador se le envía una entidad falsa que se le muestra en cuanto está en un chunk que tiene su cliente y a no más distancia en horizontal que su alcance o la distancia de visión del jugador, la que sea menor, como con una entidad real. Se quita cuando sale de ahí y se vuelve a enviar cuando vuelve. Un movimiento o un cambio de sus valores se envía como tal, y un cambio de tipo, mundo, nombre o aspecto la quita y la vuelve a enviar.
 
 Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
 
 Suscríbete a `virtual_interact` para recibir los ataques y usos sobre tus propias entidades falsas que se hayan mostrado al jugador. El evento incluye al jugador, el identificador del objeto virtual y la acción. Si es un uso, también indica la mano, el punto de impacto relativo a la entidad y si el jugador mantenía pulsada la tecla de agacharse. Estos tres valores vienen del cliente. No se ejecuta ninguna acción de vanilla y se ignoran los clics sobre entidades falsas retiradas al recargar un plugin.
+
+## Jugadores falsos {#fake-players}
+
+Una entidad falsa de tipo `player` es un jugador falso, por ejemplo un tendero. Necesita la API 1.65. Un servidor más antiguo responde con `bad_argument`.
+
+`calcite.kit.FakeEntity` construye la especificación. Para una actualización, empieza con uno vacío y dale solo lo que cambia.
+
+```calx
+import calcite.{AbiError, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.kit.{FakeEntity, Source}
+
+// Shows the player who ran the command a guard only they see, with their own skin and a sword.
+fn guard_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var guard = FakeEntity.player("Guard")
+    guard.place(x, y, z, "overworld")
+    guard.look(16)
+    try guard.skin(try ctx.player_skin(player))
+    let sword = try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:iron_sword"), 1, [])
+    try guard.wear("mainhand", sword)
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, guard.bytes())
+    try ctx.virtual_show(o, player)
+    return o
+}
+
+// Has the guard step to a place and swing its sword.
+fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiError {
+    var step = FakeEntity {}
+    step.place(x, y, z)
+    step.animate("swing_main_hand")
+    try ctx.virtual_update(guard, step.bytes())
+}
+```
+
+Funciona como cualquier otra entidad falsa, también con los clics. No aparece en la lista de jugadores y el servidor no lo cuenta como jugador. Aun así, el cliente sugiere su nombre al escribir en el chat.
+
+El texto sobre su cabeza es su `name`, no `CustomName`. Para darle color, ocultarlo o añadirle algo, crea un [equipo](#virtual-hud) con el nombre en `members` y muéstralo a los mismos jugadores. Un jugador falso con el mismo nombre que uno real comparte su equipo, así que el prefijo o el color de uno se ve también en el otro.
+
+Los clientes solo muestran un aspecto firmado por Mojang, así que da también su `signature`. Sin ella muestran el aspecto predeterminado.
 
 ## Recargas y reinicios {#reloads-and-restarts}
 
@@ -206,6 +349,6 @@ Un reinicio en caliente conserva cada objeto salvo los diálogos, con su handle 
 
 Un jugador que se va no ve nada al volver a entrar. Muéstrale los objetos otra vez.
 
-Una pantalla de contenedor sin ningún bloque detrás es `inventory_open_virtual`, en [Inventarios](inventories.md). `player_set_prefix`, en [Jugadores](players.md), también usa la capacidad `virtual`.
+Una pantalla de contenedor sin ningún bloque detrás es `inventory_open_virtual`, en [Inventarios](inventories.md). `player_set_prefix` y `player_set_suffix`, en [Jugadores](players.md), también usan la capacidad `virtual`.
 
 Referencia (en inglés): [virtual](../../../../../docs/plugins/api/virtual.md).

@@ -1,6 +1,6 @@
 ---
 title: Objetos virtuales
-description: Funciones de calcite_v1 del grupo de objetos virtuales.
+description: Muestra hologramas, bloques falsos y otros objetos a los jugadores que elijas sin cambiar el mundo.
 ---
 
 # Objetos virtuales
@@ -15,7 +15,7 @@ Crea un objeto que solo se representa mediante paquetes. Aún no se muestra a na
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 110 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ Modifica un objeto representado solo mediante paquetes y lo reenvía a los jugad
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 111 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ Muestra a un jugador un objeto representado solo mediante paquetes. Volver a mos
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 112 | 1.0 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ Oculta a un jugador un objeto representado solo mediante paquetes.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 113 | 1.0 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ Destruye un objeto representado solo mediante paquetes y lo retira para todos lo
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 114 | 1.0 | region, global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
@@ -100,5 +100,42 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `object` | [`handle:virtual_object`](README.md#handles) | El objeto. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## pause_dialog_set
+
+Fija el diálogo que este plugin muestra desde la pantalla de pausa a los jugadores que entren a partir de ahora, o lo quita. El cliente lo abre por sí solo, con un botón que lleva el `external_title` del diálogo o con su tecla de acciones rápidas. Si hay allí otros diálogos, de paquetes de datos o de otros plugins, un solo botón lleva a todos. Fíjalo en `server_started`, antes de que nadie pueda entrar, y otra vez tras una recarga en vivo, que lo quita. Devuelve `bad_argument` para un diálogo que vanilla no puede leer, y `wrong_phase` mientras el servidor arranca, antes de que el mundo tenga sus registros.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `dialog` | `bytes` | El diálogo, como un compuesto NBT sin nombre con los campos que tiene un diálogo de un paquete de datos, o vacío para ninguno. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## dialog_show
+
+Muestra a un jugador un diálogo tal como los tiene vanilla, en lugar del que tenga abierto. El plugin no se entera de lo que pulsa: los botones hacen lo que dice el diálogo, como ejecutar un comando en nombre del jugador. Para recibir respuestas, usa un `dialog` de `virtual_create`. Devuelve `bad_argument` para un diálogo que vanilla no puede leer.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 513 | 1.136 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `dialog` | `bytes` | El diálogo, como un compuesto NBT sin nombre con los campos que tiene un diálogo de un paquete de datos. |
 
 Devuelve 0 si la operación se completa correctamente.

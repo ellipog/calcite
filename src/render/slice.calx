@@ -1,0 +1,276 @@
+/// A slice: the ground cut through along a line and seen from the side, the line's first end on the
+/// left and the sky at the top (CAL-2497). Each pixel is one block, or, at a scale of n, the first of
+/// n × n, from the line's first end and from the lowest block up. What isn't there is transparent.
+///
+/// It goes along the line a region at a time, so what it takes is the picture's own size and one
+/// region's chunks.
+module render.slice
+
+import render.cells.{Cells, Found, Ground, Kind}
+import render.colors.{between}
+import render.map.{Drawn, MOST_SCALE, View, fits}
+import std.image.{Color, Image, Kind as Pixels}
+import std.panic.{isolate}
+import world.pos.{ChunkPos}
+
+/// How far to white the biome of what's clear is, such as air, out of 100: what's solid stands out
+/// from it.
+const PALE: i32 = 60
+
+// No color, for what's transparent.
+const NOTHING: u32 = u32.MAX
+
+/// A line across the ground, from one block to another.
+pub struct Line {
+    pub x1: i32
+    pub z1: i32
+    pub x2: i32
+    pub z2: i32
+}
+
+impl Line {
+    /// How many blocks long it is, both its ends among them: a slanted one has a block for each
+    /// block of its length, so that what's in it is as wide as it is high.
+    pub fn blocks(self) -> i64 {
+        let dx = i64(self.x2) - i64(self.x1)
+        let dz = i64(self.z2) - i64(self.z1)
+        return root(dx * dx + dz * dz) + 1
+    }
+
+    /// The column `i` blocks along it, up to `blocks`, the one nearest to the line there.
+    pub fn at(self, i: i64) -> (i32, i32) {
+        let steps = (self.blocks() - 1).max(1)
+        return (self.x1 + part(i64(self.x2) - i64(self.x1), i, steps), self.z1 + part(i64(self.z2) - i64(self.z1), i, steps))
+    }
+}
+
+// `whole * i / steps`, to the nearest whole number, and up from halfway.
+fn part(whole: i64, i: i64, steps: i64) -> i32 {
+    let over = 2 * whole * i + steps
+    let under = 2 * steps
+    let down = over / under
+    return i32.wrap(if over % under < 0 { down - 1 } else { down })
+}
+
+// The square root of `n`, to the nearest whole number.
+fn root(n: i64) -> i64 {
+    var r = i64.saturate(f64.nearest(n).sqrt())
+    while r * r > n {
+        r -= 1
+    }
+    while (r + 1) * (r + 1) <= n {
+        r += 1
+    }
+    return if n - r * r > r { r + 1 } else { r }
+}
+
+/// What a slice covers: the blocks from the height `low` to `high` along a line.
+pub struct Cut {
+    pub line: Line
+    pub low: i32
+    pub high: i32
+}
+
+impl Cut {
+    /// How many pixels wide and high a picture of it is at `scale`.
+    pub fn pixels(self, scale: i32) -> (i64, i64) {
+        return ((self.line.blocks() - 1) / i64(scale) + 1, (i64(self.high) - i64(self.low)) / i64(scale) + 1)
+    }
+
+    /// Whether any of it is between the heights `low` and `high`.
+    pub fn meets(self, low: i32, high: i32) -> bool {
+        return self.low <= high and self.high >= low
+    }
+
+    /// The least scale a picture of it is drawn at, or none where there's none.
+    pub fn least_scale(self) -> i32? {
+        for scale in 1..MOST_SCALE + 1 {
+            let (w, h) = self.pixels(scale)
+            if fits(w, h) {
+                return some(scale)
+            }
+        }
+        return none
+    }
+}
+
+// The pixels across, from and up to, whose columns are in one chunk. A line is in each chunk it goes
+// through only once.
+struct Run {
+    chunk: ChunkPos
+    from: i64
+    to: i64
+}
+
+fn region_of(pos: ChunkPos) -> ChunkPos {
+    return ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
+}
+
+// The chunks of `line`, from its first end, those of each region together, and only of those in
+// `regions` where that's given.
+fn along(regions: List<ChunkPos>?, line: Line, scale: i32) -> List<List<Run>> {
+    var have = Set<ChunkPos>()
+    if let given = regions {
+        for r in given {
+            have.insert(r)
+        }
+    }
+    var out = List<List<Run>>()
+    let width = (line.blocks() - 1) / i64(scale) + 1
+    // The region it's in, and whether that has any chunks.
+    var region: ChunkPos? = none
+    var there = false
+    for px in 0i64..width {
+        let (x, z) = line.at(px * i64(scale))
+        let chunk = ChunkPos { x: x >> 4, z: z >> 4 }
+        if region != some(region_of(chunk)) {
+            region = some(region_of(chunk))
+            there = regions == none or have.contains(region_of(chunk))
+            if there {
+                out.push(List<Run>())
+            }
+        }
+        if not there {
+            continue
+        }
+        let group = out.len() - 1
+        let n = out[group].len()
+        if n > 0 and out[group][n - 1].chunk == chunk {
+            out[group][n - 1].to = px + 1
+        } else {
+            out[group].push(Run { chunk: chunk, from: px, to: px + 1 })
+        }
+    }
+    return out
+}
+
+/// How many chunks a slice along `line` at `scale` is made from.
+pub fn chunks_along(line: Line, scale: i32) -> usize {
+    var n: usize = 0
+    for group in along(none, line, scale) {
+        n += group.len()
+    }
+    return n
+}
+
+/// The lowest and highest block of the first chunk along `line` that's drawn, for a slice of all of
+/// a world's height, which is the same in every chunk. None where no chunk is. `regions` as `draw`
+/// takes them.
+pub fn heights<G: Ground>(ground: mut G, regions: List<ChunkPos>?, line: Line, scale: i32) -> (i32, i32)? {
+    for group in along(regions, line, scale) {
+        ground.open(region_of(group[0].chunk), chunks_of(group))
+        for run in group {
+            if let ok(some(found)) = isolate(|| height_of(ground, run.chunk)) {
+                return some(found)
+            }
+        }
+    }
+    return none
+}
+
+fn height_of<G: Ground>(ground: G, pos: ChunkPos) -> (i32, i32)? {
+    return match ground.chunk(pos) {
+        Found.Chunk(cells) => some((cells.min_y(), cells.max_y())),
+        _ => none,
+    }
+}
+
+fn chunks_of(group: List<Run>) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for run in group {
+        out.push(run.chunk)
+    }
+    return out
+}
+
+/// Draws `cut` at `scale` from the chunks of `regions`, which are those the ground has any in, or none
+/// where it has every one: with `View.Blocks` its blocks, and with `View.Biomes` the biome each is in,
+/// paler where nothing's there. The picture must fit, `render.map.fits`.
+@track_caller
+pub fn draw<G: Ground>(ground: mut G, regions: List<ChunkPos>?, view: View, cut: Cut, scale: i32) -> Drawn {
+    let (w, h) = cut.pixels(scale)
+    if not fits(w, h) {
+        panic("a slice of {w} × {h} pixels is too large")
+    }
+    var out = Drawn { image: Image.new(usize.wrap(w), usize.wrap(h), Pixels.Rgba, Color.rgba(0, 0, 0, 0)), chunks: 0, unreadable: 0, newer: 0 }
+    for group in along(regions, cut.line, scale) {
+        ground.open(region_of(group[0].chunk), chunks_of(group))
+        var strips = List<Strip>()
+        for _ in group {
+            strips.push(unreadable())
+        }
+        // As for a map, a damaged chunk that panics is one that can't be read.
+        parallel for i in 0usize..group.len() {
+            strips[i] = match isolate(|| strip(ground, view, cut, scale, group[i])) {
+                ok(s) => s,
+                err(_) => unreadable(),
+            }
+        }
+        for i in 0..group.len() {
+            out.chunks += strips[i].drawn
+            out.unreadable += strips[i].unreadable
+            out.newer += strips[i].newer
+            if strips[i].drawn > 0 {
+                paint(strips[i].colors, usize.wrap(group[i].from), usize.wrap(h), mut out.image)
+            }
+        }
+    }
+    return out
+}
+
+// What a chunk came to: 1 in the count it goes in, and the colors of its pixels, a column after
+// another from the left, each from the bottom up.
+struct Strip {
+    drawn: usize = 0
+    unreadable: usize = 0
+    newer: usize = 0
+    colors: List<u32> = List<u32>()
+}
+
+fn unreadable() -> Strip {
+    return Strip { unreadable: 1 }
+}
+
+fn strip<G: Ground>(ground: G, view: View, cut: Cut, scale: i32, run: Run) -> Strip {
+    let cells = match ground.chunk(run.chunk) {
+        Found.Chunk(c) => c,
+        Found.Missing => return Strip {},
+        Found.Unfinished(_) => return Strip {},
+        Found.Unreadable => return unreadable(),
+        Found.Newer => return Strip { newer: 1 },
+    }
+    // One the slice goes over or under has nothing to draw.
+    if not cut.meets(cells.min_y(), cells.max_y()) {
+        return Strip {}
+    }
+    var out = Strip { drawn: 1 }
+    let (_, h) = cut.pixels(scale)
+    out.colors.reserve(usize.wrap((run.to - run.from) * h))
+    for px in run.from..run.to {
+        let (x, z) = cut.line.at(px * i64(scale))
+        for up in 0i64..h {
+            out.colors.push(color_at(cells, view, x & 15, i32.wrap(i64(cut.low) + up * i64(scale)), z & 15))
+        }
+    }
+    return out
+}
+
+fn color_at(cells: Cells, view: View, x: i32, y: i32, z: i32) -> u32 {
+    let look = cells.look(x, y, z)
+    let clear = look.kind == Kind.Clear
+    if view == View.Biomes {
+        let color = cells.biome(x, y, z) else return NOTHING
+        return if clear { between(color, 0xFFFFFF, PALE, 100) } else { color }
+    }
+    return if clear { NOTHING } else { look.color }
+}
+
+// Draws columns of `h` pixels from the one at `left`.
+fn paint(colors: List<u32>, left: usize, h: usize, image: mut Image) {
+    for i in 0..colors.len() {
+        let color = colors[i]
+        if color != NOTHING {
+            image.set(left + i / h, h - 1 - i % h, Color.rgb(u8.wrap(color >> 16), u8.wrap(color >> 8), u8.wrap(color)))
+        }
+    }
+}

@@ -1,0 +1,227 @@
+/// Checks `worldgen.gpu_program` without a graphics card: which densities it writes a program for,
+/// what it says of those it won't, where it leaves the blocks to the processor, what it works out
+/// once a column and what at every height, and that functions read twice at every step down don't
+/// take twice as long to write each time. Whatever may not come to a number is refused. And no
+/// chunk blended with old ones, saved part-way or made again below zero is one the card's asked for
+/// (D2619).
+module test.gpu_program
+
+import json.tree.{Json, parse}
+import pack.data.{Data, Place}
+import nbt.tag.{Tag}
+import std.time.{Instant}
+import storage.chunk.{ChunkData}
+import world.pos.{ChunkPos}
+import worldgen.blending.{Blender}
+import worldgen.density.{CompiledSampler, Functions}
+import worldgen.generator.{Job, TerrainJob}
+import worldgen.gpu_program.{AquiferFacts, FillFacts, GridProgram, translate}
+
+const LOW: i32 = -64
+const HEIGHT: i32 = 384
+
+// `input` between corners `xz` and `y` blocks apart.
+fn cells(input: String, xz: i32, y: i32) -> String {
+    let across = "\{\"cell_size\":{xz},\"mode\":\"interpolate_linear\"\}"
+    return "\{\"type\":\"upscale\",\"input\":{input},\"x\":{across},\"y\":\{\"cell_size\":{y},\"mode\":\"interpolate_linear\"\},\"z\":{across}\}"
+}
+
+const SLOPE: str = #"{"type":"add","left":{"type":"distance_to_point","point":[3,64,9],"metric":"euclidean"},"right":-60.0}"#
+
+fn slope() -> String {
+    return String(SLOPE)
+}
+
+// From `a` at the bottom of the world to `b` at its top.
+fn rising(a: str, b: str) -> String {
+    return "\{\"type\":\"gradient\",\"axis\":\"y\",\"from_coordinate\":-64,\"from_value\":{a},\"to_coordinate\":320,\"to_value\":{b}\}"
+}
+
+fn program(json: String) -> GridProgram ! String {
+    return try program_in(json, false)
+}
+
+fn compiled(functions: mut Functions, data: Data, json: Json) -> usize ! String {
+    let f = try functions.read(data, json)
+    return match functions.compile_sampler(f) {
+        CompiledSampler.Ready(i) => i,
+        CompiledSampler.Failed(e) => panic(e.message),
+    }
+}
+
+// The program of `json`, with an aquifer that's the same everywhere if it's `wet`.
+fn program_in(json: String, wet: bool) -> GridProgram ! String {
+    var functions = Functions.new(false, 0)
+    let data = Data.new([], [(String("data/minecraft/worldgen/noise/some.json"), Place.Bytes(String(#"{"base_octave":-3}"#).to_bytes()))])
+    let root = try compiled(mut functions, data, parse(json.copy()) ?? panic("not JSON: {json}"))
+    var aquifer: AquiferFacts? = none
+    if wet {
+        let half = try compiled(mut functions, data, Json.Number("0.5"))
+        aquifer = some(AquiferFacts { barrier: half, floodedness: half, spread: half, lava: half, exclusion: half, surface: half, legacy: false, low: 11, high: 22 })
+    }
+    let facts = FillFacts { sea_level: 63, fluid: 2, lava: 3, fluid_lava: false, fluid_water: true, fluid_air: false, fluid_flows: true, lava_flows: true, aquifer: aquifer }
+    return try translate(functions.program, root, LOW, HEIGHT, some(facts))
+}
+
+fn refused(json: String, why: str) {
+    match program(json.copy()) {
+        ok(_) => panic("{json} isn't refused"),
+        err(e) => assert(e == why, "{json}: {e}, not {why}"),
+    }
+}
+
+fn binary(op: str, left: String, right: String) -> String {
+    return "\{\"type\":\"{op}\",\"left\":{left},\"right\":{right}\}"
+}
+
+fn unary(op: str, input: String) -> String {
+    return "\{\"type\":\"{op}\",\"input\":{input}\}"
+}
+
+// A spline by `coordinate`, each point's place, slope and value.
+fn curve(coordinate: String, points: List<(str, str, String)>) -> String {
+    var all = List<String>()
+    for (place, tilt, value) in points {
+        all.push("\{\"location\":{place},\"derivative\":{tilt},\"value\":{value}\}")
+    }
+    return "\{\"coordinate\":{coordinate},\"points\":[{all.join(",")}]\}"
+}
+
+fn u64_at(b: List<u8>, at: usize) -> u64 {
+    var v: u64 = 0
+    for i in 0..8usize {
+        v = v | (u64(b[at + i]) << u64(i * 8))
+    }
+    return v
+}
+
+fn job() -> TerrainJob {
+    return TerrainJob { x: 5, z: -9, beard: none, biomes: [] }
+}
+
+fn on_disk() -> ChunkData {
+    return ChunkData { pos: ChunkPos { x: 5, z: -9 }, min_section: -4, last_update: 0, inhabited_time: 0, status: 0, blending: none, retrogen: none, upgrade: none, heightmaps: [], block_ticks: [], fluid_ticks: [], post_processing: [], light_correct: false, sections: [], entities: [], block_entities: [], structures: Tag.Int(0) }
+}
+
+// What may be infinite or no number the processor does one way at a point and another over a
+// volume, and leaves out by its bounds, so the card does nothing with it. Where it's only a block's,
+// the card still does the corners.
+fn what_is_no_number() {
+    let why = "one of its functions may not come to a number"
+    let above = rising("1.0", "3.0")
+    let across = rising("-1.0", "1.0")
+    let noise = String(#"{"type":"noise","noise":"minecraft:some","xz_scale":1.0,"y_scale":1.0}"#)
+    for op in ["sqrt", "reciprocal"] {
+        refused(cells(unary(op, across.copy()), 4, 8), why)
+        refused(cells(unary(op, slope()), 4, 8), why)
+        // A block's own part is a noise here, as one of its height alone is a slice across.
+        for unsure in [slope(), noise.copy()] {
+            let made = program(binary("add", cells(slope(), 4, 8), unary(op, unsure)))!
+            assert(made.fill == none and made.no_fill == why, "{op} of a block: {made.no_fill}")
+        }
+        let sure = unary(op, binary("add", noise.copy(), String("5.0")))
+        let made = program(binary("add", cells(sure.copy(), 4, 8), sure))!
+        assert(made.fill != none, "{op} of what's above 0: {made.no_fill}")
+    }
+    for under in [across.copy(), rising("0.0", "1.0"), rising("-1.0", "0.0"), slope()] {
+        refused(cells(binary("div", above.copy(), under.copy()), 4, 8), why)
+        refused(cells(binary("div", String("2.0"), under), 4, 8), why)
+    }
+    for by in ["5.0", "-5.0"] {
+        let made = program(cells(binary("div", noise.copy(), binary("add", noise.copy(), String(by))), 4, 8))!
+        assert(made.fill != none, "a quotient by what's about {by}: {made.no_fill}")
+    }
+    // A 0 between corners has a sign the card's corners don't, so what divides by one is refused whole,
+    // and not only its blocks. A root of one isn't told by it.
+    let divided = "it divides by what it interpolates where that may be 0"
+    let between = cells(slope(), 4, 8)
+    refused(unary("reciprocal", between.copy()), divided)
+    refused(binary("div", String("1.0"), between.copy()), divided)
+    refused(binary("div", noise.copy(), binary("add", between.copy(), noise.copy())), divided)
+    refused("\{\"type\":\"pow\",\"base\":{between},\"exponent\":-1.0\}", divided)
+    let root = program(unary("sqrt", between.copy()))!
+    assert(root.fill == none and root.no_fill == why, "the root of what's interpolated: {root.no_fill}")
+    let apart = program(unary("reciprocal", cells(binary("add", noise.copy(), String("5.0")), 4, 8)))!
+    assert(apart.fill != none, "a quotient by what's interpolated and above 0: {apart.no_fill}")
+    // A spline is between its points' values where it's level at each, though each is a spline of its
+    // own. One that falls from its first point, or on past it, may get to 0 between or before them.
+    let low = curve(noise.copy(), [("-1.0", "0.0", String("0.6")), ("1.0", "0.0", String("9.0"))])
+    let level = curve(noise.copy(), [("-0.5", "0.0", String("6.0")), ("0.1", "0.0", low.copy()), ("0.5", "0.0", String("1.5"))])
+    for by in [low, level.copy(), curve(noise.copy(), [("-0.5", "-0.1", level), ("0.5", "0.1", String("1.0"))])] {
+        let made = program(cells(binary("div", noise.copy(), "\{\"type\":\"spline\",\"spline\":{by}\}"), 4, 8))!
+        assert(made.fill != none, "a quotient by a spline above 0: {made.no_fill}")
+    }
+    let near: List<List<(str, str, String)>> = [[("-0.5", "-8.0", String("1.0")), ("0.5", "8.0", String("1.0"))], [("-0.5", "3.0", String("1.0")), ("0.5", "0.0", String("1.0"))], [("-0.5", "0.0", String("1.0")), ("0.5", "0.0", String("-1.0"))]]
+    for points in near {
+        refused(cells(binary("div", String("2.0"), "\{\"type\":\"spline\",\"spline\":{curve(noise.copy(), points)}\}"), 4, 8), why)
+    }
+    // Too large for a number, if only on the way to one that isn't.
+    let huge = unary("cube", unary("cube", binary("mul", slope(), String("1000000.0"))))
+    refused(cells(binary("min", String("1.0"), huge), 4, 8), why)
+    // A choice comes to a number whatever it's by, but to which may not be the same.
+    refused(cells("\{\"type\":\"range_choice\",\"input\":{unary("sqrt", across.copy())},\"min_inclusive\":0.0,\"max_exclusive\":0.5,\"when_in_range\":1.0,\"when_out_of_range\":-1.0\}", 4, 8), why)
+    // A spline's points out of order, or two in one place, have a place in it found otherwise.
+    for (places, right) in [(["-0.5", "0.2", "0.5"], true), (["-0.5", "0.5", "0.2"], false), (["0.0", "0.0", "1.0"], false)] {
+        var points = List<String>()
+        for l in places {
+            points.push("\{\"location\":{l},\"derivative\":0.0,\"value\":{l}\}")
+        }
+        let spline = cells("\{\"type\":\"spline\",\"spline\":\{\"coordinate\":{across},\"points\":[{points.join(",")}]\}\}", 4, 8)
+        if right { _ = program(spline)! } else { refused(spline, why) }
+    }
+}
+
+pub fn main() {
+    for (xz, y) in [(2, 8), (4, 8), (8, 4), (16, 16), (4, 2)] {
+        let made = program(cells(slope(), xz, y))!
+        assert(made.xz == xz and made.ys == y and made.fill != none, "cells of {xz} by {y}: {made.no_fill}")
+    }
+    // The processor keeps 16 corners across for these, one a block, where this has one more.
+    refused(cells(slope(), 1, 8), "its cells are 1 by 8 blocks")
+    refused(cells(slope(), 32, 8), "its cells are 32 by 8 blocks")
+    refused(slope(), "it interpolates nothing")
+    refused(binary("min", cells(slope(), 4, 8), cells(slope(), 8, 8)), "it interpolates over cells of more than one size")
+    refused(cells(unary("floor", slope()), 4, 8), "it rounds")
+    refused(cells(binary("add", unary("log", rising("1.0", "3.0")), String("1.0")), 4, 8), "it takes a logarithm")
+    what_is_no_number()
+
+    // A noise shifted up is another at every height. Only one that takes no height, shifted by what
+    // takes none, is worked out once a column.
+    for (y_scale, shift, column) in [("1.0", String("10.0"), false), ("0.0", String("10.0"), true), ("0.0", rising("-1.0", "1.0"), false)] {
+        let made = program(cells("\{\"type\":\"noise\",\"noise\":\"minecraft:some\",\"xz_scale\":1.0,\"y_scale\":{y_scale},\"shift_y\":{shift}\}", 4, 8))!
+        let once = made.plan.passes.any(|p| p.kernel == "columns")
+        assert(once == column, "a noise by {y_scale} up, shifted by {shift}: once a column is {once}")
+    }
+
+    // An aquifer's cells are placed by the seeds beside the first noise's numbers, noise or none.
+    let dry = program_in(cells(slope(), 4, 8), true)!
+    assert(dry.fill != none and dry.plan.constants[1].len() == 64, "{dry.plan.constants[1].len()} bytes of no noise: {dry.no_fill}")
+    assert(u64_at(dry.plan.constants[1], 48) == 11 and u64_at(dry.plan.constants[1], 56) == 22, "the seeds aren't there")
+    // And their heights are kept as a block's place has them, in both ways to pick one.
+    assert(dry.plan.source.split("packed(gy*12+b)").len() == 3, "a cell past Y 2047 isn't where the processor has it")
+
+    // Each step reads the one before twice, so what's written for all of them has to be kept.
+    var deep = rising("-1.0", "1.0")
+    for _ in 0..12 {
+        deep = "\{\"type\":\"clamp\",\"input\":{binary("mul", deep.copy(), binary("add", deep.copy(), String("1.0")))},\"min\":-1.0,\"max\":1.0\}"
+    }
+    let from = unsafe { Instant.now() }
+    let made = program(cells(deep, 4, 8))!
+    let took = unsafe { Instant.now() }.nanos_since(from) / 1000000
+    assert(made.plan.source.len() < 100000 and took < 20000, "{made.plan.source.len()} bytes in {took} ms for 12 steps")
+
+    // A world as tall as they come has fewer chunks at a time.
+    assert(made.plan.most * made.plan.result_bytes() <= 67108864, "{made.plan.most} chunks of {made.plan.result_bytes()} bytes")
+
+    assert(Job.Terrain(job()).corners_at() == some((5, -9)), "a new chunk isn't asked for")
+    var blended = job()
+    blended.blend = some(Blender { near: [], dense: [], at: Map<i64, usize>(), carving: [], filters: false })
+    assert(Job.Terrain(blended).corners_at() == none, "a chunk blended with old ones is asked for")
+    var saved = job()
+    saved.saved = some(on_disk())
+    assert(Job.Terrain(saved).corners_at() == none, "a chunk that's saved is asked for")
+    var retro = job()
+    retro.retro = some(on_disk())
+    assert(Job.Terrain(retro).corners_at() == none, "a chunk made again below zero is asked for")
+    println("ok")
+}

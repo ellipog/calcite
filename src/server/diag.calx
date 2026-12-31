@@ -1,0 +1,287 @@
+/// `/diag` (CAL-2931): one text file with what it takes to look into a problem, for an owner to hand
+/// over. It has what the server runs on, how its ticks go, a profile, its last crash reports and the
+/// end of its log, is written on the server's disk and is sent nowhere.
+///
+/// An owner posts it in public, so what isn't known to be fit for that is left out:
+///
+/// - **Settings** are those `server.profile_facts` lists.
+/// - **The log and the crash reports** have the lines and the details `server.diag_lines` lists. A
+///   warning that isn't listed, as a plugin's isn't, is there by its time alone.
+/// - **What those have filled in**, an error's words or a player's name, goes through
+///   `server.diag_hider`, which takes out names, addresses, paths, seeds and settings.
+///
+/// `/diag full` keeps names, addresses, chat and paths, for an owner who wants them there. It still
+/// leaves out the seed and what the settings hold.
+module server.diag
+
+import java.properties.{Properties}
+import server.config.{default_text}
+import server.diag_hider.{Hider}
+import server.diag_lines.{log_copy, report_copy}
+import server.properties.{settled}
+import server.stall.{SNAPSHOTS, SNAPSHOT_NAME}
+import server.written.{Written, write_new}
+import std.env.{variable}
+import std.fs.{is_dir, is_file, list, metadata, read, read_part}
+
+import std.text.utf8.{decode_lossy}
+
+import std.time.{Timestamp}
+import std.zlib.{Format, decompress}
+
+/// How long it profiles the server, in seconds.
+pub const DIAG_SECONDS: u64 = 10
+
+// The most lines of the log it has, and how much of the log's end it reads for them, in bytes.
+const LOG_LINES: usize = 500
+const LOG_READ: usize = 2097152
+
+// The most crash reports it has, how much of each, and how many days old they may be.
+const REPORTS: usize = 3
+const REPORT_BYTES: usize = 65536
+const REPORT_DAYS: i64 = 30
+
+// A server that started less than this ago, in milliseconds, may have crashed just before, so the log
+// before this one is in it too, if it's no larger than `ARCHIVE_BYTES`.
+const JUST_STARTED_MS: u64 = 1800000
+const ARCHIVE_BYTES: usize = 67108864
+
+// The files in a plugin's folder that may be its config, whose values it looks for, how many besides
+// `config.toml`, and the largest: a plugin may keep a file for each player there.
+const CONFIGS: [str; 7] = [".toml", ".json", ".yml", ".yaml", ".properties", ".conf", ".txt"]
+const CONFIG_FILES: usize = 16
+const CONFIG_BYTES: u64 = 262144
+
+/// The values of the properties file `text` that aren't shared: those of settings whose names aren't
+/// in `shared`, where they aren't what `defaults` has.
+pub fn private_values(text: String, defaults: Properties, shared: List<String>) -> List<String> {
+    var out = List<String>()
+    let given = match Properties.parse(text) {
+        ok(p) => p,
+        err(_) => {
+            // One the server can't read either still mustn't be shared.
+            for line in text.lines() {
+                if let (_, value) = line.split_once("=") { out.push(value) }
+            }
+            return out
+        },
+    }
+    for e in given.entries() {
+        if shared.contains(e.key) { continue }
+        if let usual = defaults.get(e.key) {
+            if usual == e.value { continue }
+        }
+        out.push(e.value.copy())
+    }
+    return out
+}
+
+/// What the server's thread hands over for the file, which another thread reads the rest for and
+/// writes.
+pub struct DiagJob {
+    /// The server's folder.
+    pub folder: String
+    /// The parts it says itself, each a title and its lines.
+    pub parts: List<(String, List<String>)>
+    /// The profile's JSON, none where another was running.
+    pub profile: String?
+    /// Whether it's `/diag full`.
+    pub full: bool = false
+    /// The players' names and the worlds' seeds, to leave out.
+    pub names: List<String> = List<String>()
+    pub seeds: List<i64> = List<i64>()
+    /// The names of the settings that are shared.
+    pub shared: List<String>
+    pub at: Timestamp
+    pub uptime_ms: u64
+    /// The file's name, without `.txt`.
+    pub stem: String
+}
+
+/// Writes the file for `job`.
+pub fn write_diag(job: own DiagJob) -> Written {
+    return write_new(job.folder, "debug/diag", job.stem, || diag_text(job))
+}
+
+/// The file's text for `job`: what the server's thread said, then the crash reports, the log and the
+/// profile, read from the server's folder.
+pub fn diag_text(job: DiagJob) -> String {
+    var hide = Hider.new(job.folder.copy(), job.full)
+    for name in job.names { hide.name(name) }
+    for seed in job.seeds { hide.seed(seed) }
+    hide_settings(job, mut hide)
+    let latest = log_end("{job.folder}/logs/latest.log")
+    let before = if job.uptime_ms < JUST_STARTED_MS { log_before(job.folder, job.at) } else { none }
+    hide.names_in(latest)
+    if let (_, text) = before { hide.names_in(text) }
+
+    var out = String("Calcite diagnostics\n\n")
+    out.push_str(if job.full { "Made with /diag full, so it has players' names, addresses, chat and commands, and paths on this machine.\nThe world's seed and what the settings files hold are left out.\n" } else { "Players' names, addresses, chat and commands, the world's seed, paths outside the server's folder and\nany setting that isn't listed below are left out.\n" })
+    out.push_str("Coordinates are in it, such as those of the busiest chunks.\nIt was written on the server and sent nowhere. Read it before you share it.\n")
+    for (title, lines) in job.parts {
+        part(mut out, title)
+        for line in lines { out.push_str("{line}\n") }
+    }
+    for (name, text, cut) in last_reports(job.folder, job.at) {
+        part(mut out, name)
+        out.push_str(report_copy(text, job.shared, mut hide))
+        if cut { out.push_str("The rest isn't here.\n") }
+    }
+    // These have nothing to leave out, but for a plugin's ID that's a player's name.
+    for (name, text, _) in last_of(job.folder, newest("{job.folder}/{SNAPSHOTS}", job.at, REPORT_DAYS, |n| n.starts_with(SNAPSHOT_NAME) and n.ends_with(".txt"))) {
+        part(mut out, name)
+        for line in text.lines() { out.push_str("{hide.clean(line)}\n") }
+    }
+    if let (name, text) = before { log_part(mut out, "The log before, {name}", text, mut hide) }
+    log_part(mut out, String("The log"), latest, mut hide)
+    part(mut out, String("Profile"))
+    if let json = job.profile {
+        out.push_str("{json}\n")
+    } else {
+        out.push_str("There's none, as another one was running or this one was stopped.\n")
+    }
+    return out
+}
+
+fn part(out: mut String, title: String) {
+    out.push_str("\n== {title} ==\n\n")
+}
+
+fn log_part(out: mut String, title: String, text: String, hide: mut Hider) {
+    part(mut out, title)
+    let log = log_copy(text, mut hide, LOG_LINES)
+    if not hide.full { out.push_str("Lines that may name somebody or say what they wrote are left out. {log.left_out} aren't here at all, such as chat, commands and\nwho came and went. The rest of one that's here with [left out] is in the server's own log, at the same time.\n\n") }
+    for line in log.lines { out.push_str("{line}\n") }
+}
+
+// Hides what the server's settings files and its plugins' have that isn't shared.
+fn hide_settings(job: DiagJob, hide: mut Hider) {
+    let usual = match settled(Properties.new(), String()) {
+        ok(p) => p,
+        err(_) => Properties.new(),
+    }
+    let ours = match Properties.parse(default_text()) {
+        ok(p) => p,
+        err(_) => Properties.new(),
+    }
+    for (file, defaults) in [("server.properties", usual), ("calcite.properties", ours)] {
+        for v in private_values(text_of("{job.folder}/{file}"), defaults, job.shared) { hide.setting(v) }
+    }
+    if let v = variable("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD") { hide.setting(v) }
+    for name in names_of(job.folder) {
+        if name.ends_with(".secret") { hide.setting(text_of("{job.folder}/{name}")) }
+    }
+    for id in names_of("{job.folder}/plugins") {
+        let home = "{job.folder}/plugins/{id}"
+        if not is_dir(home) { continue }
+        hide.config(config_of("{home}/config.toml"))
+        var others = names_of(home)
+        others.sort()
+        var read_ones: usize = 0
+        for name in others {
+            if read_ones == CONFIG_FILES { break }
+            if name == "config.toml" or not CONFIGS.any(|end| name.ends_with(end)) { continue }
+            hide.config(config_of("{home}/{name}"))
+            read_ones += 1
+        }
+    }
+}
+
+fn config_of(path: String) -> String {
+    return if size_of(path) > CONFIG_BYTES { String() } else { text_of(path) }
+}
+
+fn names_of(folder: String) -> List<String> {
+    return match list(folder) {
+        ok(names) => names,
+        err(_) => List<String>(),
+    }
+}
+
+fn size_of(path: String) -> u64 {
+    return match metadata(path) {
+        ok(m) => m.size,
+        err(_) => 0,
+    }
+}
+
+fn text_of(path: String) -> String {
+    return match read(path) {
+        ok(bytes) => decode_lossy(bytes, 0, bytes.len()),
+        err(_) => String(),
+    }
+}
+
+// The last `LOG_READ` bytes of the log at `path`, from the start of a line.
+fn log_end(path: String) -> String {
+    let size = size_of(path)
+    let from = size.saturating_sub(u64(LOG_READ))
+    let bytes = match read_part(path, from, LOG_READ) {
+        ok(b) => b,
+        err(_) => return String(),
+    }
+    return whole_lines(decode_lossy(bytes, 0, bytes.len()), from > 0)
+}
+
+// `text` from its first line break on, where `cut` says its first line isn't whole.
+fn whole_lines(text: String, cut: bool) -> String {
+    if not cut { return text.copy() }
+    return if let at = text.find("\n") { text[at + 1..].copy() } else { String() }
+}
+
+// The end of the newest archived log in `folder`, with its name, if it's less than a day older than
+// `at`.
+fn log_before(folder: String, at: Timestamp) -> (String, String)? {
+    let found = newest("{folder}/logs", at, 1, |n| n.ends_with(".log.gz"))
+    if found.is_empty() { return none }
+    let (name, path, _) = found[0].copy()
+    if size_of(path) > u64(ARCHIVE_BYTES) { return none }
+    let packed = match read(path) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let bytes = match decompress(packed, Format.Gzip, ARCHIVE_BYTES) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let from = bytes.len().saturating_sub(LOG_READ)
+    return some((name, whole_lines(decode_lossy(bytes, from, bytes.len()), from > 0)))
+}
+
+// The newest `REPORTS` crash reports in `folder`.
+fn last_reports(folder: String, at: Timestamp) -> List<(String, String, bool)> {
+    // Not the supervisor's list of the reports after several crashes, `crash-loop-DATE.txt`.
+    var found = newest("{folder}/crash-reports", at, REPORT_DAYS, |n| n.ends_with(".txt") and not n.starts_with("crash-loop-"))
+    found.extend(newest("{folder}/debug", at, REPORT_DAYS, |n| n.starts_with("chunk-") and n.ends_with(".txt")))
+    found.sort_by(|a, b| b.2.cmp(a.2))
+    return last_of(folder, found)
+}
+
+// The first `REPORTS` of the files `found`, each its path from `folder`, the start of its text and
+// whether there's more.
+fn last_of(folder: String, found: List<(String, String, i64)>) -> List<(String, String, bool)> {
+    var out = List<(String, String, bool)>()
+    for (_, path, _) in found {
+        if out.len() == REPORTS { break }
+        if let ok(bytes) = read_part(path, 0, REPORT_BYTES) {
+            out.push((path[folder.len() + 1..].copy(), decode_lossy(bytes, 0, bytes.len()), size_of(path) > u64(REPORT_BYTES)))
+        }
+    }
+    return out
+}
+
+// The files in `folder` that `wanted` takes by name and that changed within `days` days of `at`, the
+// newest first: each its name, its path and when it changed.
+fn newest<F: Fn(String) -> bool>(folder: String, at: Timestamp, days: i64, wanted: F) -> List<(String, String, i64)> {
+    var out = List<(String, String, i64)>()
+    if not is_dir(folder) { return out }
+    for name in names_of(folder) {
+        let path = "{folder}/{name}"
+        if not wanted(name) or not is_file(path) { continue }
+        if let ok(m) = metadata(path) {
+            if at.unix_ms - m.modified.unix_ms <= days * 86400000 { out.push((name.copy(), path, m.modified.unix_ms)) }
+        }
+    }
+    out.sort_by(|a, b| (b.2, b.0.copy()).cmp((a.2, a.0.copy())))
+    return out
+}

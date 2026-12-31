@@ -27,8 +27,10 @@ import server.log.{Entry}
 import world.equal.{same_value}
 import world.grindstone.{curses_cost, grind_result}
 import world.inventory.{Inventory, kept_pick}
-import world.recipes.{Recipes}
+import world.recipes.{Crafting, Recipe, Recipes}
+import resources.identifier.{Identifier}
 import world.menu.{HOPPER_MENU, bundle_pick, bundle_unmarked, place_recipe, select_bundle_item, ANVIL_MENU, BEACON_MENU, BREWING_MENU, CARTOGRAPHY_MENU, CHEST_MENU, CLONE, CRAFTER_MENU, CRAFTING_MENU, Clicker, DISPENSER_MENU, ENCHANTMENT_MENU, Effect, FURNACE_MENU, GRINDSTONE_MENU, HORSE_MENU, HashedStack, INVENTORY_MENU, LECTERN_MENU, LOOM_MENU, MERCHANT_MENU, Menu, PICKUP, PICKUP_ALL, QUICK_CRAFT, QUICK_MOVE, SHULKER_MENU, SMITHING_MENU, STONECUTTER_MENU, SWAP, Slots, THROW, add_item, empty_stack, menu_removed_range, same_components, select_trade}
+import world.menu.{pickup_remaining, transfer_crafting}
 
 fn check(got: String, want: str, what: str) {
     if got != String(want) {
@@ -58,15 +60,18 @@ fn effects(fx: List<Effect>) -> String {
             Effect.Thrown(t) => "thrown {t.to_snbt()}",
             Effect.BookEmptied => String("book emptied"),
             Effect.Changed => String("changed"),
+            Effect.Unknown(kind) => "unknown {kind}",
             Effect.TradeUpdated(valid) => "trade updated {valid}",
             Effect.Traded(index) => "traded {index}",
             Effect.Crafted(holding, grid) => "crafted {holding.id} of {grid.len()}",
             Effect.Made(item, count) => "made {item} {count}",
             Effect.Input(old, now) => "input {shown(old)} {shown(now)}",
-            Effect.Cooked(n) => "cooked {n}",
+            Effect.Cooked => String("cooked"),
             Effect.Brewed(t) => "brewed {shown(t)}",
             Effect.Cut => String("cut"),
             Effect.Ground(n) => "ground {n}",
+            Effect.Grounded(least, most) => "grounded {least} {most}",
+            Effect.PrepareStation => "prepare station",
             Effect.Enchanting => "enchanting",
             Effect.Anvil => "anvil",
             Effect.Anviled(n, _) => "anviled {n}",
@@ -225,6 +230,18 @@ pub fn main() {
     check("{synced.changes(s, items).len()}", "0", "the client has it")
     synced.receive(44, wrong)
     check("{synced.changes(s, items).len()}", "1", "the client has another")
+    // One with no components is another too, unless it says nothing of them, which a client a plugin
+    // translates may, `connection_clicks_by_item`; then its item and count alone are compared.
+    synced.receive(44, HashedStack { item: some(sword), count: 1 })
+    check("{synced.changes(s, items).len()}", "1", "the client has it plain")
+    synced.receive(44, HashedStack { item: some(sword), count: 1, by_item: true })
+    check("{synced.changes(s, items).len()}", "0", "the client has it, its components not known")
+    synced.receive(44, HashedStack { item: some(sword), count: 2, by_item: true })
+    check("{synced.changes(s, items).len()}", "1", "the client has two of it")
+    synced.receive(44, HashedStack { item: some(damage), count: 1, by_item: true })
+    check("{synced.changes(s, items).len()}", "1", "the client has another item")
+    synced.receive_carried(HashedStack { item: some(sword), count: 1, by_item: true })
+    check("{synced.changes(s, items).len()}", "1", "the client carries it, and nothing's carried")
     synced.receive(43, HashedStack())
     check("{synced.changes(s, items).len()}", "0", "an empty slot the client has empty")
     containers(items, who)
@@ -232,8 +249,10 @@ pub fn main() {
     let recipes = Shared(Recipes.of(loaded.registries, Streams.new(), mut logs))
     crafting(items, who, recipes)
     table(items, who, recipes)
+    plugin_crafting_transfer(items, recipes)
     crafted_counts(items, who, recipes)
     adding(items, who)
+    stacking_order(items)
     // A grindstone's repair cost for each curse kept, twice and one more, stays at an int's most
     // from the 31st curse on, `calculateIncreasedRepairCost` (CAL-711).
     check("{curses_cost(0)} {curses_cost(2)} {curses_cost(31)} {curses_cost(32)} {curses_cost(40)}", "0 3 2147483647 2147483647 2147483647", "a grindstone's cost for curses")
@@ -243,7 +262,101 @@ pub fn main() {
     empties(items)
     colored_names()
     colored_matches(items)
+    slot_views(items)
     println("ok")
+}
+
+// A component can distinguish the two zeroes even when a float comparison can't.
+fn marked_stack(value: f32) -> Tag? {
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("value"), Tag.Float(value))
+    var patch = JavaHashMap<String, Tag>()
+    patch.insert(String("minecraft:custom_data"), Tag.Compound(data))
+    var saved = JavaHashMap<String, Tag>()
+    saved.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    saved.insert(String("components"), Tag.Compound(patch))
+    return some(Tag.Compound(saved))
+}
+
+// A client's slot can change without a listener, and a listener without the client.
+fn slot_views(items: ItemCodecs) {
+    let a = stack("\{id:\"minecraft:stone\",count:2\}")
+    let b = stack("\{id:\"minecraft:stone\",count:1\}")
+    let saved = parse(String("\{Slot:0b,id:\"minecraft:stone\",count:2\}"))!
+    var s = Slots { inv: Inventory.empty() }
+    s.inv.set_menu_slot(9, a.copy())
+    var initial = Menu()
+    assert(initial.listen(9, a))
+    initial.sent_all(s)
+    assert(initial.still(9, a) and initial.still_saved(9, saved))
+    assert(not initial.still(9, b))
+    var menu = initial.copy()
+    assert(menu.same_display(s) and menu.changes(s, items).is_empty())
+    assert(menu.listen(9, b) and menu.same_display(s))
+    assert(not menu.sync_slot(9, a, items) and menu.sync_slot(9, b, items))
+    assert(not menu.same_display(s))
+    menu = initial.copy()
+    menu.new_listener()
+    assert(menu.same_display(s) and not menu.sync_slot(9, a, items))
+    menu = initial.copy()
+    menu.set_remote(9, b)
+    assert(not menu.still(9, a) and not menu.still_saved(9, saved))
+    assert(not menu.listen(9, a) and menu.sync_slot(9, a, items))
+    assert(menu.still(9, a))
+    menu.receive(9, HashedStack())
+    assert(not menu.still(9, a) and menu.sync_slot(9, a, items))
+    let stone = items.builtin_id("item", String("minecraft:stone")) ?? -1
+    menu.receive(9, HashedStack { item: some(stone), count: 2 })
+    assert(not menu.still(9, a) and not menu.sync_slot(9, a, items))
+    assert(menu.still(9, a))
+    menu.suppress()
+    assert(menu.listen(9, b) and menu.still(9, b) and not menu.sync_slot(9, b, items))
+    menu.resume()
+    assert(not menu.still(9, b) and menu.sync_slot(9, b, items))
+    assert(menu.still(9, b))
+    menu.new_listener()
+    assert(not menu.listen(10, none) and not menu.still(9, none))
+    assert(menu.listen(9, b) and menu.still(9, b))
+
+    s.inv.set_menu_slot(9, b.copy())
+    menu = initial.copy()
+    assert(menu.changes(s, items).len() == 1 and not menu.still(9, a))
+    menu = initial.copy()
+    menu.sent_all(s)
+    assert(not menu.still(9, a))
+    menu = initial.copy()
+    assert(menu.sync_slot(9, b, items) and not menu.still(9, a))
+    var chest = Menu.of(63)
+    assert(chest.listen(27, b))
+    menu = initial.copy()
+    menu.transfer_from(chest, 27)
+    assert(not menu.still(9, b) and not menu.listen(9, b))
+    chest.set_remote(27, a)
+    menu = initial.copy()
+    menu.transfer_from(chest, 27)
+    assert(not menu.still(9, b) and menu.sync_slot(9, b, items))
+    assert(initial.still(9, a))
+    chest.sent_all(Slots { inv: s.inv.copy(), container: empty_slots(27), kind: CHEST_MENU })
+    menu.transfer_from(chest, 27)
+    assert(menu.still(9, b) and menu.same_display(s))
+    assert(menu.listen(9, a) and menu.same_display(s) and not menu.still(9, a))
+    assert(chest.still(27, b))
+
+    var wide = Menu.of(90)
+    wide.sent_all(Slots { inv: Inventory.empty(), container: empty_slots(54), kind: CHEST_MENU })
+    for n in [0usize, 63usize, 64usize, 89usize] {
+        assert(wide.listen(n, a))
+        wide.set_remote(n, a)
+        assert(wide.still(n, a) and wide.still_saved(n, saved))
+        wide.set_remote(n, b)
+        assert(not wide.still(n, a) and not wide.still_saved(n, saved))
+    }
+    wide.set_remote(64, a)
+    assert(not wide.still(0, a) and wide.still(64, a))
+    let zero = marked_stack(0.0f32)
+    assert(wide.listen(5, zero))
+    wide.set_remote(5, marked_stack(-0.0f32))
+    assert(not wide.still(5, zero))
 }
 
 // A component's `name:value` as `name":value`, to follow its namespace and opening quote.
@@ -653,12 +766,47 @@ fn adding(items: ItemCodecs, who: Clicker) {
         }
         inv.set_menu_slot(44, stack("\{id:\"minecraft:stone\",count:60\}"))
         let by = if infinite { creative } else { who }
-        let left = add_item(mut inv, stack("\{id:\"minecraft:stone\",count:10\}") ?? Tag.End, items, by)
+        let offered = stack("\{id:\"minecraft:stone\",count:10\}") ?? Tag.End
+        assert(pickup_remaining(inv, offered, items, by) == some(if infinite { 0 } else { 6 }))
+        let left = add_item(mut inv, offered, items, by)
         check(shown(left), if infinite { "-" } else { "\{count:6,id:\"minecraft:stone\"\}" }, "what's left of the stone")
         check(shown(inv.menu_slot(44)), "\{count:64,id:\"minecraft:stone\"\}", "the stone that went in")
-        let none_in = add_item(mut inv, stack("\{id:\"minecraft:diamond\",count:2\}") ?? Tag.End, items, by)
+        let diamonds = stack("\{id:\"minecraft:diamond\",count:2\}") ?? Tag.End
+        assert(pickup_remaining(inv, diamonds, items, by) == (if infinite { some(0) } else { none }))
+        let none_in = add_item(mut inv, diamonds, items, by)
         check(shown(none_in), if infinite { "-" } else { "\{count:2,id:\"minecraft:diamond\"\}" }, "the diamonds")
+
+        // Two spaces in the held stack, three in the offhand. The held
+        // slot also occurs in the normal inventory scan. Count it once.
+        inv.set_menu_slot(36, stack("\{id:\"minecraft:stone\",count:62\}"))
+        inv.set_menu_slot(45, stack("\{id:\"minecraft:stone\",count:61\}"))
+        assert(pickup_remaining(inv, offered, items, by) == some(if infinite { 0 } else { 5 }))
+        check(shown(inv.menu_slot(36)), "\{count:62,id:\"minecraft:stone\"\}", "held stack after preview")
+        check(shown(inv.menu_slot(45)), "\{count:61,id:\"minecraft:stone\"\}", "offhand after preview")
+        let sword = stack("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":7\}\}") ?? Tag.End
+        assert(pickup_remaining(inv, sword, items, by) == (if infinite { some(0) } else { none }))
+        inv.set_menu_slot(37, none)
+        assert(pickup_remaining(inv, sword, items, by) == some(0))
+        assert(inv.menu_slot_is_empty(37))
     }
+}
+
+// `getSlotWithRemainingSpace`: a stack picked up goes onto one like it in the held slot, then the
+// offhand's, then the hotbar's and the rest in order, past full ones and one with another name.
+fn stacking_order(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    for n in 9usize..45 { inv.set_menu_slot(n, stack("\{id:\"minecraft:stone\",count:64\}")) }
+    inv.set_menu_slot(37, stack("\{id:\"minecraft:stone\",count:1,components:\{\"minecraft:custom_name\":\"mine\"\}\}"))
+    let spaces: List<usize> = [40, 45, 36, 39, 9, 35]
+    for n in spaces { inv.set_menu_slot(n, stack("\{id:\"minecraft:stone\",count:63\}")) }
+    let by = Clicker { infinite: false, creative: false, selected: 4 }
+    let one = stack("\{id:\"minecraft:stone\",count:1\}") ?? Tag.End
+    for n in spaces {
+        let before = shown(inv.menu_slot(n))
+        let left = shown(add_item(mut inv, one, items, by))
+        if before == shown(inv.menu_slot(n)) or left != "-" { panic("slot {n} was not the next to fill, {left} left") }
+    }
+    check(shown(add_item(mut inv, one, items, by)), "\{count:1,id:\"minecraft:stone\"\}", "with no room")
 }
 
 fn made_of(fx: List<Effect>) -> String {
@@ -675,6 +823,54 @@ fn made_of(fx: List<Effect>) -> String {
         out.push_str(part)
     }
     return out
+}
+
+fn plugin_crafting_transfer(items: ItemCodecs, recipes: Shared<Recipes>) {
+    var s = Slots { inv: Inventory.empty(), container: empty_slots(10), kind: CRAFTING_MENU, recipes: some(recipes.copy()) }
+    let moves: List<u8> = [10, 1, 1, 10, 2, 1, 10, 4, 1, 10, 5, 1]
+    s.inv.set_menu_slot(9, stack("\{id:\"minecraft:oak_planks\",count:8\}"))
+    s.container[9] = stack("\{id:\"minecraft:cobblestone\",count:1\}")
+    var fx = List<Effect>()
+    assert(transfer_crafting(mut s, moves, true, items, mut fx))
+    check(shown(s.container[0]), "\{count:1,id:\"minecraft:crafting_table\"\}", "plugin transfer result")
+    for n in [1usize, 2usize, 4usize, 5usize] {
+        check(shown(s.container[n]), "\{count:2,id:\"minecraft:oak_planks\"\}", "moves the largest number of complete sets")
+    }
+    check(shown(s.inv.menu_slot(9)), "\{count:1,id:\"minecraft:cobblestone\"\}", "stows an old grid stack")
+
+    for n in 9usize..45 {
+        s.inv.set_menu_slot(n, stack("\{id:\"minecraft:oak_planks\",count:64\}"))
+    }
+    s.container[9] = stack("\{id:\"minecraft:cobblestone\",count:1\}")
+    let before = s.copy()
+    fx.clear()
+    assert(not transfer_crafting(mut s, moves, false, items, mut fx))
+    assert(not transfer_crafting(mut s, [0, 1, 1], false, items, mut fx))
+    assert(s.container == before.container and fx.is_empty())
+    for n in 9usize..45 {
+        assert(s.inv.menu_slot(n) == before.inv.menu_slot(n))
+    }
+
+    // A live matcher's first answer is requested after the inventory move.
+    // The normal menu effects must be retained so its result can be refreshed.
+    let custom = Shared(Recipes { asks: true, all: [
+        Recipe { id: Identifier.parse(String("test:custom"))!, kind: String("test:matcher"), value: Tag.End },
+    ], crafting: [
+        Crafting { at: 0, kind: String("test:matcher"), asked: some(String("test:custom")) },
+    ] })
+    var pending = Slots { inv: Inventory.empty(), container: empty_slots(10), kind: CRAFTING_MENU, recipes: some(custom) }
+    pending.inv.set_menu_slot(9, stack(#"{id:"minecraft:feather",count:2}"#))
+    pending.used = s.used.copy()
+    fx.clear()
+    assert(transfer_crafting(mut pending, [10, 1, 1], false, items, mut fx))
+    assert(pending.container[0] == none)
+    check(shown(pending.container[1]), #"{count:1,id:"minecraft:feather"}"#, "places the custom recipe input")
+    check(shown(pending.inv.menu_slot(9)), #"{count:1,id:"minecraft:feather"}"#, "preserves the rest of the stack")
+    assert(pending.craft_wanted(items) != none)
+    assert(fx.contains(Effect.Unknown(CRAFTING_MENU)))
+    // Other plugins are asked about the custom recipe, not the one the table made before.
+    assert(s.craft_recipe(items) == some(String("minecraft:crafting_table")))
+    assert(pending.craft_recipe(items) == some(String("test:custom")))
 }
 
 // A crafting table's menu (CAL-147): its result, its 3 by 3 grid, then the player's 36.

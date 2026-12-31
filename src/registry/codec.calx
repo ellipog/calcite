@@ -16,6 +16,7 @@ import hash.ops.{hash_bool, hash_list, hash_map, hash_string, hash_tag}
 import json.gson.{JsonWriter, int_value, long_value}
 import json.tree.{Json, Member}
 import nbt.tag.{Tag, is_hidden, typed_number}
+import registry.pending_enchantments.{INACTIVE, check_copied_levels, read_saved_levels}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -70,8 +71,9 @@ pub enum Codec {
     Xor(usize, usize)
     /// A codec of vanilla's own that's written out by hand, such as text components'.
     Custom(fn(Codecs, Json, Registries) -> Read)
-    /// A named value whose declaration determines how to read the original JSON.
-    NamedCustom(String, fn(Codecs, Json, String) -> Read)
+    /// A named value whose declaration determines how to read the original JSON, hashed and
+    /// written with the codec at the place given.
+    NamedCustom(String, fn(Codecs, Json, String, Registries, mut Refs) -> Read, usize)
     /// One written out by hand that reads some of its value with other codecs, which note what
     /// they name in `Refs`, such as a biome's.
     Nested(fn(Codecs, Json, Registries, mut Refs) -> Read)
@@ -142,6 +144,8 @@ pub struct Field {
     pub name: String
     pub of: usize
     pub need: Need
+    /// Marks the first field of an item stack or stack template.
+    pub stack: bool = false
 }
 
 /// Whether a field must be there, and what it is when it isn't.
@@ -176,6 +180,9 @@ pub struct Kinds {
     /// The kind when `key` isn't there, as `optionalFieldOf(key, default)` reads it, which isn't
     /// written. Empty where `key` must be there.
     pub default: String = String()
+    /// Whether a kind only a plugin registered is taken as it is, with nothing but `key` kept, for
+    /// the plugin to read the rest (CAL-2676).
+    pub open: bool = false
 }
 
 /// A registry's entries, by ID.
@@ -202,6 +209,14 @@ pub enum HolderKind {
     ByName
 }
 
+/// At plugin load a built-in registry can still gain new entries. A vanilla client
+/// knows only entries with a network ID, even once the server can use all of them.
+pub enum PluginHolders {
+    Pending
+    Bound
+    Vanilla
+}
+
 /// A codec, and what's done with what it reads.
 pub struct Then {
     pub of: usize
@@ -224,6 +239,71 @@ pub struct Dispatched {
     /// Whether a duplicate's message names the key as `DataComponentPatch.PatchKey` does, its
     /// type and whether it's taken away, as `DataComponentPatch.CODEC`'s map does.
     pub patch_key: bool = false
+}
+
+// What `read_dispatched` has read so far.
+struct DispatchedMap {
+    out: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+    // The errors, oldest first (joined newest-first at the end), and the entries they're of.
+    errors: List<String> = []
+    failed: List<Member> = []
+    // What the whole map reads as, where an entry's codec threw.
+    stop: Read? = none
+}
+
+impl DispatchedMap {
+    // Takes in what the value of `m` read as, whose key read as `name`.
+    fn keep(mut self, got: own Read, name: own String, m: Member, patch_key: bool) {
+        var g = got
+        if g.threw() {
+            self.stop = some(g)
+            return
+        }
+        if let v = g.value.take() {
+            if self.out.contains(name) {
+                let shown = if patch_key {
+                    let removed = name.starts_with("!")
+                    let id = if removed { name[1..].copy() } else { name.copy() }
+                    "PatchKey[type={id}, removed={removed}]"
+                } else {
+                    name.copy()
+                }
+                self.fail_at(m, "Duplicate entry for key: '{shown}'")
+                return
+            }
+            self.out.insert(name, v)
+        }
+        if let e = g.error.take() { self.fail_at(m, e) }
+    }
+
+    fn fail_at(mut self, m: Member, e: own String) {
+        self.failed.push(Member { key: m.key.copy(), value: m.value.copy() })
+        self.errors.push(e)
+    }
+}
+
+fn join_reverse(errors: List<String>) -> String {
+    var message = String()
+    var i = errors.len()
+    while i > 0 {
+        i -= 1
+        if not message.is_empty() {
+            message.push_str("; ")
+        }
+        message.push_str(errors[i])
+    }
+    return message
+}
+
+// The codec of the value of the key `name`, the last where it's there more than once.
+fn value_codec(d: Dispatched, name: String) -> usize? {
+    var of: usize? = none
+    for (n, c) in d.values {
+        if n == name {
+            of = some(c)
+        }
+    }
+    return of
 }
 
 /// The codecs of an `unboundedMap`'s keys and values.
@@ -255,11 +335,12 @@ pub struct MapOf {
 
 // The map `out` as it's written: a compound, or, where the server keeps its order, a list
 // of `{key, value}` compounds in that order (CAL-712).
-fn map_written(kept: bool, out: JavaHashMap<String, Tag>) -> Tag {
+fn map_written(kept: bool, out: own JavaHashMap<String, Tag>) -> Tag {
     if not kept {
-        return Tag.Compound(out.copy())
+        return Tag.Compound(out)
     }
     var pairs = List<Tag>()
+    pairs.reserve(out.len())
     for (k, v) in out {
         var pair = JavaHashMap<String, Tag>()
         pair.insert(String("key"), Tag.Str(k.copy()))
@@ -321,6 +402,11 @@ impl Read {
 pub struct Refs {
     /// Network entries use compounds even for maps whose iteration order the server keeps.
     pub syncing: bool = false
+    /// Only the world's item reader may recover inactive enchantments.
+    pub saved_items: bool = false
+    /// A copied level that exists again goes through the active component codec.
+    pub copied_items: bool = false
+    pub missing_levels: List<String> = []
     pub needs_order: bool = false
     pub values: List<(usize, Identifier)>
     pub tags: List<(usize, Identifier)>
@@ -344,11 +430,206 @@ fn kind_of_in(list: List<Codec>, at: usize, name: String) -> usize? {
     return none
 }
 
+struct DispatchedIndex {
+    // Last matching entry wins (used by decode `value_codec`).
+    last: Map<String, usize>
+    // First matching entry wins (used by `hash` and `write_json`), only populated if duplicates exist.
+    has_dups: bool = false
+    first: Map<String, usize> = Map<String, usize>()
+}
+
 // Frozen immutable codec graph shared across all copies of `Codecs` (ItemCodecs, Loot, Env,
 // and all GenWorkers) so copying `Codecs` is O(1) instead of duplicating hundreds of codecs.
 struct CodecDefs {
     all: List<Codec>
     names: Map<String, usize>
+    // Cached well-known codec indices.
+    item_stack: usize? = none
+    opt_item_stack: usize? = none
+    item_stack_record: usize? = none
+    item_stack_slot: usize? = none
+    item_stack_slot_record: usize? = none
+    component_patch: usize? = none
+    nested_component_patch: usize? = none
+    component_patch_record: usize? = none
+    exact_components: usize? = none
+    component_map: usize? = none
+    dialog: usize? = none
+    // Per-codec O(1) lookup tables (-1 if unindexed).
+    dispatched_slot: List<i32> = List<i32>()
+    dispatched_tables: List<DispatchedIndex> = List<DispatchedIndex>()
+    kinds_slot: List<i32> = List<i32>()
+    kinds_tables: List<Map<String, usize>> = List<Map<String, usize>>()
+    record_slot: List<i32> = List<i32>()
+    record_tables: List<Map<String, usize>> = List<Map<String, usize>>()
+}
+
+fn flatten_record_fields(all: List<Codec>, at: usize, out: mut Map<String, usize>, depth: i32) -> bool {
+    if depth > 16 {
+        return false
+    }
+    match all[at] {
+        Codec.Record(fields) => {
+            for f in fields {
+                if f.name.len() == 0 {
+                    if not flatten_record_fields(all, f.of, mut out, depth + 1) {
+                        return false
+                    }
+                } else if not out.contains(f.name) {
+                    out.insert(f.name.copy(), f.of)
+                }
+            }
+            return true
+        },
+        Codec.Matcher(kinds) => {
+            if not out.contains(kinds.key) {
+                out.insert(kinds.key.copy(), kinds.by)
+            }
+            for (_, rec) in kinds.kinds {
+                if not flatten_record_fields(all, rec, mut out, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        },
+        Codec.Either(first, second) => {
+            return flatten_record_fields(all, first, mut out, depth + 1) and flatten_record_fields(all, second, mut out, depth + 1)
+        },
+        Codec.Then(t) => return flatten_record_fields(all, t.of, mut out, depth + 1),
+        Codec.Promote(of, _) => return flatten_record_fields(all, of, mut out, depth + 1),
+        _ => return false,
+    }
+}
+
+fn build_codec_defs(all: own List<Codec>, names: own Map<String, usize>) -> CodecDefs {
+    let n = all.len()
+    var dispatched_slot = List<i32>()
+    dispatched_slot.reserve(n)
+    var dispatched_tables = List<DispatchedIndex>()
+    var kinds_slot = List<i32>()
+    kinds_slot.reserve(n)
+    var kinds_tables = List<Map<String, usize>>()
+    var record_slot = List<i32>()
+    record_slot.reserve(n)
+    var record_tables = List<Map<String, usize>>()
+
+    for i in 0..n {
+        var d_slot = -1
+        var k_slot = -1
+        var r_slot = -1
+        match all[i] {
+            Codec.Dispatched(d) => {
+                if d.values.len() >= 4 {
+                    var last = Map<String, usize>()
+                    var first = Map<String, usize>()
+                    var has_dups = false
+                    for (name, c) in d.values {
+                        if last.contains(name) {
+                            if not has_dups {
+                                first = last.copy()
+                                has_dups = true
+                            }
+                        } else if has_dups {
+                            first.insert(name.copy(), c)
+                        }
+                        last.insert(name.copy(), c)
+                    }
+                    d_slot = i32.wrap(dispatched_tables.len())
+                    dispatched_tables.push(DispatchedIndex { last: last, has_dups: has_dups, first: first })
+                }
+            },
+            Codec.Dispatch(k) => {
+                if k.kinds.len() >= 4 {
+                    var m = Map<String, usize>()
+                    for (name, of) in k.kinds {
+                        if not m.contains(name) {
+                            m.insert(name.copy(), of)
+                        }
+                    }
+                    k_slot = i32.wrap(kinds_tables.len())
+                    kinds_tables.push(m)
+                }
+            },
+            Codec.Matcher(k) => {
+                if k.kinds.len() >= 4 {
+                    var m = Map<String, usize>()
+                    for (name, of) in k.kinds {
+                        if not m.contains(name) {
+                            m.insert(name.copy(), of)
+                        }
+                    }
+                    k_slot = i32.wrap(kinds_tables.len())
+                    kinds_tables.push(m)
+                }
+            },
+            Codec.Record(fields) => {
+                var has_inline = false
+                for f in fields {
+                    if f.name.len() == 0 {
+                        has_inline = true
+                        break
+                    }
+                }
+                if has_inline or fields.len() >= 5 {
+                    var m = Map<String, usize>()
+                    if flatten_record_fields(all, i, mut m, 0) and m.len() >= 4 {
+                        r_slot = i32.wrap(record_tables.len())
+                        record_tables.push(m)
+                    }
+                }
+            },
+            _ => {},
+        }
+        dispatched_slot.push(d_slot)
+        kinds_slot.push(k_slot)
+        record_slot.push(r_slot)
+    }
+
+    let item_stack = names.get("item stack")
+    let opt_item_stack = names.get("optional item stack")
+    let item_stack_record = names.get("item stack record")
+    let item_stack_slot = names.get("item stack with slot")
+    let item_stack_slot_record = names.get("item stack with slot record")
+    let component_patch = names.get("component patch")
+    let nested_component_patch = names.get("nested component patch")
+    let component_patch_record = names.get("component patch record")
+    let exact_components = names.get("exact components")
+    let component_map = names.get("component map")
+    let dialog = names.get("dialog")
+
+    return CodecDefs {
+        all: all,
+        names: names,
+        item_stack: item_stack,
+        opt_item_stack: opt_item_stack,
+        item_stack_record: item_stack_record,
+        item_stack_slot: item_stack_slot,
+        item_stack_slot_record: item_stack_slot_record,
+        component_patch: component_patch,
+        nested_component_patch: nested_component_patch,
+        component_patch_record: component_patch_record,
+        exact_components: exact_components,
+        component_map: component_map,
+        dialog: dialog,
+        dispatched_slot: dispatched_slot,
+        dispatched_tables: dispatched_tables,
+        kinds_slot: kinds_slot,
+        kinds_tables: kinds_tables,
+        record_slot: record_slot,
+        record_tables: record_tables,
+    }
+}
+
+/// What an item's default components have of their own, past the ones every item shares.
+pub struct OwnDefaults {
+    /// Whether its `item_name` is a block's, `block.minecraft.` and its path, not an item's.
+    pub block_named: bool
+    /// Each component its patch names, by its whole ID, with its value, or none where the patch takes
+    /// it away. Items whose patches are the same share one.
+    pub patch: Shared<List<(String, Tag?)>>
+    /// Whether the patch reads. One that names a tag or an entry that isn't there doesn't, and only
+    /// what it doesn't name is known then.
+    pub reads: bool
 }
 
 /// The codecs, each by its place, and what they need to read some values.
@@ -365,16 +646,16 @@ pub struct Codecs {
     /// loaded: a data pack registry's entry or tag that isn't there then fails as it's read, as a
     /// built-in one's does, rather than going in `refs` to be checked once the packs load.
     pub frozen: bool = false
-    /// Each item's default components by its ID, as `read_item_defaults` reads them, which
-    /// `ItemStack.CODEC` checks a stack's patch against, or none, where nothing has read them.
+    /// Whole items' default components by their ID, asked before the ones below: on a server those of
+    /// the items plugins add or change, else every item's where `read_item_defaults` has read them.
     pub item_defaults: Shared<Map<String, Tag>> = Shared(Map<String, Tag>())
     /// The default components every item shares, `shared_components`, read as `item_defaults`
     /// are, none where they haven't been: an item's own patch that doesn't name one leaves it as
     /// it's read here (#32).
     pub shared_defaults: Shared<Tag>? = none
-    /// The components each item's own patch of the shared ones names, by its ID, with any leading
-    /// `!` stripped, empty where they haven't been read (#32).
-    pub patch_keys: Shared<Map<String, List<String>>> = Shared(Map<String, List<String>>())
+    /// What each item's own patch of the shared ones says, by its ID, empty where they haven't been
+    /// read (#32, CAL-2683).
+    pub own_defaults: Shared<Map<String, OwnDefaults>> = Shared(Map<String, OwnDefaults>())
     /// Whether the items' default components are bound, as they are once a server's packs have
     /// loaded, so an item's that `item_defaults` doesn't have are read from `world.item_defaults`
     /// as a stack needs them (D367).
@@ -404,6 +685,8 @@ pub struct Codecs {
     /// does when it has no data-pack registries: an entry of a registry that isn't there fails
     /// as it's read, rather than keeping its ID for a registry the caller doesn't model.
     pub empty_access: bool = false
+    /// Which plugin entries an enchantment can name at this stage of loading.
+    pub plugin_holders: PluginHolders = PluginHolders.Bound
     /// The registries the codecs read against, where they're the item codecs', which a text
     /// component's JSON written inside a codec, `flatRestrictedCodec`'s, writes an item's
     /// components and a dialog with, `RegistryOps.withParent(JsonOps.INSTANCE)` (CAL-1152).
@@ -416,9 +699,13 @@ pub struct Codecs {
 /// (CAL-1152).
 impl HeldJson for Codecs {
     fn write_held(self, w: mut JsonWriter, tag: Tag, components: bool) {
-        let name = if components { String("component patch") } else { String("dialog") }
         if let r = self.registries {
-            if let at = self.find(name) {
+            let found = if let d = self.defs {
+                if components { d.value.component_patch } else { d.value.dialog }
+            } else {
+                self.find(if components { String("component patch") } else { String("dialog") })
+            }
+            if let at = found {
                 if self.nbt {
                     self.write_json(at, tag, r.value, mut w)
                 } else {
@@ -487,7 +774,7 @@ impl Codecs {
         self.all = List<Codec>()
         let names = self.names.copy()
         self.names = Map<String, usize>()
-        self.defs = some(Shared(CodecDefs { all: all, names: names }))
+        self.defs = some(Shared(build_codec_defs(all, names)))
     }
 
     /// The place of the codec `shared` or `named` made as `name`, if there is one.
@@ -645,9 +932,57 @@ impl Codecs {
     /// or has no such kind, as a particle's type's `codec()` reads its options alone (CAL-165).
     pub fn kind_of(self, at: usize, name: String) -> usize? {
         if let d = self.defs {
+            let slot = d.value.kinds_slot[at]
+            if slot >= 0 {
+                return d.value.kinds_tables[usize.wrap(slot)].get(name)
+            }
             return kind_of_in(d.value.all, at, name)
         }
         return kind_of_in(self.all, at, name)
+    }
+
+    fn kinds_lookup(self, at: usize, kinds: Kinds, name: String) -> usize? {
+        if let d = self.defs {
+            let slot = d.value.kinds_slot[at]
+            if slot >= 0 {
+                return d.value.kinds_tables[usize.wrap(slot)].get(name)
+            }
+        }
+        for (n, of) in kinds.kinds {
+            if n == name {
+                return some(of)
+            }
+        }
+        return none
+    }
+
+    fn dispatched_last(self, at: usize, d: Dispatched, name: String) -> usize? {
+        if let defs = self.defs {
+            let slot = defs.value.dispatched_slot[at]
+            if slot >= 0 {
+                return defs.value.dispatched_tables[usize.wrap(slot)].last.get(name)
+            }
+        }
+        return value_codec(d, name)
+    }
+
+    fn dispatched_first(self, at: usize, d: Dispatched, name: String) -> usize? {
+        if let defs = self.defs {
+            let slot = defs.value.dispatched_slot[at]
+            if slot >= 0 {
+                let idx = usize.wrap(slot)
+                if defs.value.dispatched_tables[idx].has_dups {
+                    return defs.value.dispatched_tables[idx].first.get(name)
+                }
+                return defs.value.dispatched_tables[idx].last.get(name)
+            }
+        }
+        for (n, of) in d.values {
+            if n == name {
+                return some(of)
+            }
+        }
+        return none
     }
 
     pub fn read(self, at: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
@@ -657,282 +992,395 @@ impl Codecs {
         return self.read_in(self.all, at, value, r, mut refs)
     }
 
+    // Every kind but the ones that only hand on is read by a function of its own. An item within an
+    // item comes back here several times, so a debug build's frame of this one has to be small: with
+    // what each kind works with in it, 64 of them came near the end of a Windows stack (CAL-2776).
     fn read_in(self, clist: List<Codec>, at: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
         match clist[at] {
             Codec.Pending => return Read.bad(String("a codec that isn't made yet")),
+            Codec.Bool => return self.read_bool(value),
+            Codec.Int(range) => return self.read_int(range, value),
+            Codec.Long(range) => return self.read_long(range, value),
+            Codec.Float(range) => return self.read_float(range, value),
+            Codec.Double(range) => return self.read_double(range, value),
+            Codec.Str => return self.read_string(value),
+            Codec.Id => return self.read_id(value),
+            Codec.Names(names) => return self.read_name(names, value),
+            Codec.ListOf(many) => return self.read_list(many, value, r, mut refs),
+            Codec.Record(fields) => return self.read_record(fields, value, r, mut refs),
+            Codec.Dispatch(kinds) => return self.read_dispatch(at, kinds, value, r, mut refs),
+            Codec.Either(first, second) => return self.read_either(first, second, value, r, mut refs),
+            Codec.Compact(of) => return self.read_compact(of, value, r, mut refs),
+            Codec.Holder(h) => return self.read_holder(h, value, r, mut refs),
+            Codec.Holders(h) => return self.read_holder_set(h, value, r, mut refs),
+            Codec.Dispatched(d) => return self.read_dispatched(at, d, value, r, mut refs),
+            Codec.MapOf(m) => return self.read_map(m, value, r, mut refs),
+            Codec.Then(t) => return self.read_then(t, value, r, mut refs),
+            Codec.Xor(first, second) => return self.read_xor(first, second, value, r, mut refs),
+            Codec.Custom(f) => return f(self, value, r),
+            Codec.NamedCustom(name, f, _) => return f(self, value, name, r, mut refs),
+            Codec.Nested(f) => return f(self, value, r, mut refs),
+            Codec.Promote(of, prefix) => return self.read_promoted(of, prefix, value, r, mut refs),
+            Codec.Matcher(kinds) => return self.read_matcher(at, kinds, value, r, mut refs),
+            Codec.Late(name) => return self.read_late(name, value, r, mut refs),
+        }
+    }
+
+    fn read_bool(self, value: Json) -> Read {
+        if self.nbt {
+            let n = self.number(value) else return Read.bad(self.not_bool(value))
+            return Read.ok(Tag.Byte(if n.number_bool() ?? false { 1i8 } else { 0i8 }))
+        }
+        return match value {
+            Json.Bool(b) => Read.ok(Tag.Byte(if b { 1i8 } else { 0i8 })),
+            _ => Read.bad(self.not_bool(value)),
+        }
+    }
+
+    fn read_int(self, range: IntRange, value: Json) -> Read {
+        let v = self.int_of(value) else return Read.bad(self.not_number(value))
+        if v < range.min or v > range.max {
+            return Read.bad("{range.before}{v}{range.after}")
+        }
+        return Read.ok(Tag.Int(v))
+    }
+
+    fn read_long(self, range: LongRange, value: Json) -> Read {
+        let v = self.long_of(value) else return Read.bad(self.not_number(value))
+        if v < range.min or v > range.max {
+            return Read.bad("{range.before}{v}{range.after}")
+        }
+        return Read.ok(Tag.Long(v))
+    }
+
+    fn read_float(self, range: FloatRange, value: Json) -> Read {
+        let v = self.float_of(value) else return Read.bad(self.not_number(value))
+        if range.checked {
+            let low = v.total_cmp(range.min)
+            let fine_low = if range.above { low == Ordering.Greater } else { low != Ordering.Less }
+            if not fine_low or v.total_cmp(range.max) == Ordering.Greater {
+                return Read.bad("{range.before}{v}{range.after}")
+            }
+        }
+        return Read.ok(Tag.float(v))
+    }
+
+    fn read_double(self, range: DoubleRange, value: Json) -> Read {
+        let v = self.double_of(value) else return Read.bad(self.not_number(value))
+        if range.checked {
+            if v.total_cmp(range.min) == Ordering.Less or v.total_cmp(range.max) == Ordering.Greater {
+                return Read.bad("{range.before}{v}{range.after}")
+            }
+        }
+        return Read.ok(Tag.double(v))
+    }
+
+    fn read_string(self, value: Json) -> Read {
+        return match value {
+            Json.Str(s) => Read.ok(Tag.Str(s.copy())),
+            _ => Read.bad(self.not_string(value)),
+        }
+    }
+
+    fn read_id(self, value: Json) -> Read {
+        let s = string_of(value) else return Read.bad(self.not_string(value))
+        return match Identifier.parse(s) {
+            ok(id) => Read.ok(Tag.Str(id.to_string())),
+            err(e) => Read.bad("Not a valid resource location: {s} {e}"),
+        }
+    }
+
+    // One of `names`.
+    fn read_name(self, names: List<String>, value: Json) -> Read {
+        let s = string_of(value) else return Read.bad(self.not_string(value))
+        for n in names {
+            if n == s {
+                return Read.ok(Tag.Str(s.copy()))
+            }
+        }
+        return Read.bad("Unknown element name: {s}")
+    }
+
+    fn read_list(self, many: Many, value: Json, r: Registries, refs: mut Refs) -> Read {
+        if self.empty_array(value) {
+            return self.read_items(many, List<Json>(), r, mut refs)
+        }
+        return match value {
+            Json.Array(items) => self.read_items(many, items, r, mut refs),
+            _ => Read.bad(self.not_list(value)),
+        }
+    }
+
+    fn read_record(self, fields: List<Field>, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let Json.Object(members) = value else return Read.bad(self.not_map(value))
+        var out = JavaHashMap<String, Tag>()
+        let got = self.read_fields(fields, value, members, r, mut refs, mut out)
+        return with_value(got, Tag.Compound(out))
+    }
+
+    fn read_dispatch(self, at: usize, kinds: Kinds, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let Json.Object(members) = value else return Read.bad(self.not_map(value))
+        var out = JavaHashMap<String, Tag>()
+        let got = self.read_kind(at, kinds, value, members, r, mut refs, mut out)
+        return with_value(got, Tag.Compound(out))
+    }
+
+    fn read_matcher(self, at: usize, kinds: Kinds, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let Json.Object(members) = value else return Read.bad(self.not_map(value))
+        var out = JavaHashMap<String, Tag>()
+        let got = self.read_matched(at, kinds, value, members, r, mut refs, mut out)
+        return with_value(got, Tag.Compound(out))
+    }
+
+    fn fast_mismatch(self, list: List<Codec>, at: usize, value: Json, depth: i32) -> bool {
+        if depth > 6 {
+            return false
+        }
+        match list[at] {
+            Codec.Str | Codec.Id | Codec.Names(_) => {
+                return match value {
+                    Json.Str(_) => false,
+                    _ => true,
+                }
+            },
+            Codec.ListOf(_) => {
+                if self.empty_array(value) {
+                    return false
+                }
+                return match value {
+                    Json.Array(_) => false,
+                    _ => true,
+                }
+            },
+            Codec.Record(_) | Codec.Dispatch(_) | Codec.Matcher(_) | Codec.Dispatched(_) | Codec.MapOf(_) => {
+                return match value {
+                    Json.Object(_) => false,
+                    _ => true,
+                }
+            },
             Codec.Bool => {
                 if self.nbt {
-                    let n = self.number(value) else return Read.bad(self.not_bool(value))
-                    return Read.ok(Tag.Byte(if n.number_bool() ?? false { 1i8 } else { 0i8 }))
+                    return match value {
+                        Json.Number(_) => false,
+                        _ => true,
+                    }
                 }
                 return match value {
-                    Json.Bool(b) => Read.ok(Tag.Byte(if b { 1i8 } else { 0i8 })),
-                    _ => Read.bad(self.not_bool(value)),
+                    Json.Bool(_) => false,
+                    _ => true,
                 }
             },
-            Codec.Int(range) => {
-                let v = self.int_of(value) else return Read.bad(self.not_number(value))
-                if v < range.min or v > range.max {
-                    return Read.bad("{range.before}{v}{range.after}")
-                }
-                return Read.ok(Tag.Int(v))
-            },
-            Codec.Long(range) => {
-                let v = self.long_of(value) else return Read.bad(self.not_number(value))
-                if v < range.min or v > range.max {
-                    return Read.bad("{range.before}{v}{range.after}")
-                }
-                return Read.ok(Tag.Long(v))
-            },
-            Codec.Float(range) => {
-                let v = self.float_of(value) else return Read.bad(self.not_number(value))
-                if range.checked {
-                    let low = v.total_cmp(range.min)
-                    let fine_low = if range.above { low == Ordering.Greater } else { low != Ordering.Less }
-                    if not fine_low or v.total_cmp(range.max) == Ordering.Greater {
-                        return Read.bad("{range.before}{v}{range.after}")
-                    }
-                }
-                return Read.ok(Tag.float(v))
-            },
-            Codec.Double(range) => {
-                let v = self.double_of(value) else return Read.bad(self.not_number(value))
-                if range.checked {
-                    if v.total_cmp(range.min) == Ordering.Less or v.total_cmp(range.max) == Ordering.Greater {
-                        return Read.bad("{range.before}{v}{range.after}")
-                    }
-                }
-                return Read.ok(Tag.double(v))
-            },
-            Codec.Str => {
+            Codec.Int(_) | Codec.Long(_) | Codec.Float(_) | Codec.Double(_) => {
                 return match value {
-                    Json.Str(s) => Read.ok(Tag.Str(s.copy())),
-                    _ => Read.bad(self.not_string(value)),
+                    Json.Number(_) => false,
+                    _ => true,
                 }
             },
-            Codec.Id => {
-                let s = string_of(value) else return Read.bad(self.not_string(value))
-                return match Identifier.parse(s) {
-                    ok(id) => Read.ok(Tag.Str(id.to_string())),
-                    err(e) => Read.bad("Not a valid resource location: {s} {e}"),
-                }
-            },
-            Codec.Names(names) => {
-                let s = string_of(value) else return Read.bad(self.not_string(value))
-                for n in names {
-                    if n == s {
-                        return Read.ok(Tag.Str(s.copy()))
-                    }
-                }
-                return Read.bad("Unknown element name: {s}")
-            },
-            Codec.ListOf(many) => {
-                if self.empty_array(value) {
-                    return self.read_items(many, List<Json>(), r, mut refs)
-                }
-                return match value {
-                    Json.Array(items) => self.read_items(many, items, r, mut refs),
-                    _ => Read.bad(self.not_list(value)),
-                }
-            },
-            Codec.Record(fields) => {
-                match value {
-                    Json.Object(members) => {
-                        var out = JavaHashMap<String, Tag>()
-                        let got = self.read_fields(fields, value, members, r, mut refs, mut out)
-                        return with_value(got, Tag.Compound(out))
-                    },
-                    _ => return Read.bad(self.not_map(value)),
-                }
-            },
-            Codec.Dispatch(kinds) => {
-                match value {
-                    Json.Object(members) => {
-                        var out = JavaHashMap<String, Tag>()
-                        let got = self.read_kind(kinds, value, members, r, mut refs, mut out)
-                        return with_value(got, Tag.Compound(out))
-                    },
-                    _ => return Read.bad(self.not_map(value)),
-                }
-            },
-            Codec.Either(first, second) => {
-                let a = self.read(first, value, r, mut refs)
-                if a.is_ok() or a.threw() {
-                    return a
-                }
-                return either(a, self.read(second, value, r, mut refs))
-            },
-            Codec.Compact(of) => {
-                let list = if self.empty_array(value) {
-                    compact(self.read_items(Many { of: of }, List<Json>(), r, mut refs))
-                } else {
-                    match value {
-                        Json.Array(items) => compact(self.read_items(Many { of: of }, items, r, mut refs)),
-                        _ => Read.bad(self.not_list(value)),
-                    }
-                }
-                if list.is_ok() or list.threw() {
-                    return list
-                }
-                return either(list, self.read(of, value, r, mut refs))
-            },
-            Codec.Holder(h) => return self.read_holder(h, value, r, mut refs),
-            Codec.Holders(h) => {
-                // A tag, then a compact list of entries, as `Codec.either` tries them.
-                let tag = match value {
-                    Json.Str(s) => {
-                        if s.starts_with("#") {
-                            match Identifier.parse(s[1..]) {
-                                ok(id) => {
-                                    // A tag of a reloadable registry read with it, as
-                                    // `RegistryDataLoader.createContext` gives each its
-                                    // `concurrentRegistrationGetter`, is made where it's named and
-                                    // checked for as it's frozen (CAL-497).
-                                    for k in 0..self.reloading.len() {
-                                        if self.reloading[k] == h.registry {
-                                            refs.tags.push((RELOADING + k, id.copy()))
-                                            return Read.ok(Tag.Str("#{id.to_string()}"))
-                                        }
-                                    }
-                                    if reloadable(h.registry) {
-                                        if self.reloaded {
-                                            if let place = r.find_reloadable(h.registry.copy()) {
-                                                if r.reloadable[place].has_tag(id) {
-                                                    return Read.ok(Tag.Str("#{id.to_string()}"))
-                                                }
-                                            }
-                                            return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
-                                        }
-                                        return Read.bad("Registry {h.registry} is not available in this context")
-                                    }
-                                    // A synchronized registry's tag is made where it's named, and
-                                    // checked for once the packs load; a built-in one's tags are
-                                    // there already, so one that isn't fails, but where every tag
-                                    // is there.
-                                    let checked = not self.every_tag
-                                    let synced = r.find(h.registry)
-                                    if let place = synced {
-                                        if checked and self.frozen and not r.synced[place].has_tag(id) {
-                                            return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
-                                        }
-                                        refs.tags.push((place, id.copy()))
-                                    } else if let w = r.find_world(h.registry) {
-                                        if checked and self.frozen and not r.world[w].has_tag(id) {
-                                            return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
-                                        }
-                                        refs.tags.push((r.synced.len() + w, id.copy()))
-                                    } else {
-                                        if let b = r.find_builtin(h.registry) {
-                                            if checked and not r.builtin[b].has_tag(id) {
-                                                return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
-                                            }
-                                        }
-                                    }
-                                    return Read.ok(Tag.Str("#{id.to_string()}"))
-                                },
-                                err(e) => Read.bad("Not a valid resource location: {s[1..]} {e}"),
-                            }
-                        } else {
-                            Read.bad(String("Not a tag id"))
-                        }
-                    },
-                    _ => Read.bad(self.not_string(value)),
-                }
-                let list = if self.empty_array(value) {
-                    compact(self.read_holders(h, List<Json>(), r, mut refs))
-                } else {
-                    match value {
-                        Json.Array(items) => compact(self.read_holders(h, items, r, mut refs)),
-                        _ => Read.bad(self.not_list(value)),
-                    }
-                }
-                if list.is_ok() or list.threw() {
-                    return list
-                }
-                // A list only, `alwaysUseList`, not `compactListCodec`'s one entry alone
-                // (CAL-1094).
-                if h.list_only {
-                    return either(tag, list)
-                }
-                return either(tag, either(list, self.read_holder(h, value, r, mut refs)))
-            },
-            Codec.Dispatched(d) => {
-                return match value {
-                    Json.Object(members) => self.read_dispatched(d, members, r, mut refs),
-                    _ => Read.bad(self.not_map(value)),
-                }
-            },
-            Codec.MapOf(m) => {
-                return match value {
-                    Json.Object(members) => self.read_map(m, members, r, mut refs),
-                    _ => Read.bad(self.not_map(value)),
-                }
-            },
-            Codec.Then(t) => {
-                var got = self.read(t.of, value, r, mut refs)
-                if got.threw() {
-                    return got
-                }
-                let v = got.value.take() else return got
-                let f = t.then
-                return after(got.error.take(), f(self, v, t.with))
-            },
-            Codec.Xor(first, second) => {
-                var a = self.read(first, value, r, mut refs)
-                if a.threw() {
-                    return a
-                }
-                var b = self.read(second, value, r, mut refs)
-                if b.threw() {
-                    return b
-                }
-                if a.is_ok() and b.is_ok() {
-                    let left = a.value.take() ?? Tag.End
-                    let right = b.value.take() ?? Tag.End
-                    let both = "first: {left.to_snbt()} second: {right.to_snbt()}"
-                    return Read { value: some(left), error: some("Both alternatives read successfully, can not pick the correct one; {both}") }
-                }
-                if a.is_ok() {
-                    return a
-                }
-                if b.is_ok() {
-                    return b
-                }
-                // As `apply2` puts them together: the second's error first, and its partial value
-                // only if both have one.
-                let partial = if a.has_value() { b.value.take() } else { none }
-                return Read { value: partial, error: some("{b.error ?? String()}; {a.error ?? String()}") }
-            },
-            Codec.Custom(f) => return f(self, value, r),
-            Codec.NamedCustom(name, f) => return f(self, value, name),
-            Codec.Nested(f) => return f(self, value, r, mut refs),
-            Codec.Promote(of, prefix) => {
-                var got = self.read(of, value, r, mut refs)
-                // `DataResult.promotePartial` gives its consumer the error whether or not there's
-                // a partial value, which vanilla's codecs log with their prefix (CAL-1101).
-                if let e = got.error.copy() {
-                    refs.logged.push("{prefix}{e}")
-                    if got.has_value() {
-                        got.error = none
-                    }
-                }
-                return got
-            },
-            Codec.Matcher(kinds) => {
-                match value {
-                    Json.Object(members) => {
-                        var out = JavaHashMap<String, Tag>()
-                        let got = self.read_matched(kinds, value, members, r, mut refs, mut out)
-                        return with_value(got, Tag.Compound(out))
-                    },
-                    _ => return Read.bad(self.not_map(value)),
-                }
-            },
-            Codec.Late(name) => {
-                let place = self.find(name) else return Read.bad("Calcite can't read {name} here")
-                return self.read(place, value, r, mut refs)
-            },
+            Codec.Then(t) => return self.fast_mismatch(list, t.of, value, depth + 1),
+            Codec.Either(first, second) => return self.fast_mismatch(list, first, value, depth + 1) and self.fast_mismatch(list, second, value, depth + 1),
+            _ => return false,
         }
+    }
+
+    fn is_fast_mismatch(self, at: usize, value: Json) -> bool {
+        if let d = self.defs {
+            return self.fast_mismatch(d.value.all, at, value, 0)
+        }
+        return self.fast_mismatch(self.all, at, value, 0)
+    }
+
+    fn read_either(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        if self.is_fast_mismatch(first, value) {
+            return self.read_either_skipped(first, second, value, r, mut refs)
+        }
+        let a = self.read(first, value, r, mut refs)
+        if a.is_ok() or a.threw() {
+            return a
+        }
+        return either(a, self.read(second, value, r, mut refs))
+    }
+
+    fn read_either_skipped(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let b = self.read(second, value, r, mut refs)
+        if b.is_ok() or b.threw() or b.has_value() {
+            return b
+        }
+        return either(self.read(first, value, r, mut refs), b)
+    }
+
+    fn read_compact(self, of: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        if self.empty_array(value) {
+            return self.read_compact_list(of, List<Json>(), value, r, mut refs)
+        }
+        if let Json.Array(items) = value {
+            return self.read_compact_list(of, items, value, r, mut refs)
+        }
+        // Not a list: try single element before formatting `self.not_list(value)`.
+        let single = self.read(of, value, r, mut refs)
+        if single.is_ok() or single.threw() or single.has_value() {
+            return single
+        }
+        return either(Read.bad(self.not_list(value)), single)
+    }
+
+    fn read_compact_list(self, of: usize, items: List<Json>, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let list = compact(self.read_items(Many { of: of }, items, r, mut refs))
+        if list.is_ok() or list.threw() {
+            return list
+        }
+        return either(list, self.read(of, value, r, mut refs))
+    }
+
+    // A tag, then a compact list of entries, as `Codec.either` tries them.
+    fn read_holder_set(self, h: HolderCodec, value: Json, r: Registries, refs: mut Refs) -> Read {
+        if let Json.Str(s) = value {
+            if s.starts_with("#") {
+                if let ok(id) = Identifier.parse(s[1..]) {
+                    return self.read_tag(h, id, r, mut refs)
+                }
+            }
+        }
+        if self.empty_array(value) {
+            return self.read_holder_set_list(h, List<Json>(), value, r, mut refs)
+        }
+        if let Json.Array(items) = value {
+            return self.read_holder_set_list(h, items, value, r, mut refs)
+        }
+        // Not a `#tag` and not an array: try single holder before formatting `not_string`/`not_list`.
+        if not h.list_only {
+            let single = self.read_holder(h, value, r, mut refs)
+            if single.is_ok() or single.threw() or single.has_value() {
+                return single
+            }
+            return either(self.holder_set_tag_err(value), either(Read.bad(self.not_list(value)), single))
+        }
+        return either(self.holder_set_tag_err(value), Read.bad(self.not_list(value)))
+    }
+
+    fn holder_set_tag_err(self, value: Json) -> Read {
+        if let Json.Str(s) = value {
+            if s.starts_with("#") {
+                if let err(e) = Identifier.parse(s[1..]) {
+                    return Read.bad("Not a valid resource location: {s[1..]} {e}")
+                }
+            }
+            return Read.bad(String("Not a tag id"))
+        }
+        return Read.bad(self.not_string(value))
+    }
+
+    fn read_holder_set_list(self, h: HolderCodec, items: List<Json>, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let list = compact(self.read_holders(h, items, r, mut refs))
+        if list.is_ok() or list.threw() {
+            return list
+        }
+        let tag = self.holder_set_tag_err(value)
+        if h.list_only {
+            return either(tag, list)
+        }
+        return either(tag, either(list, self.read_holder(h, value, r, mut refs)))
+    }
+
+    // The tag `id` of a holder set's registry.
+    fn read_tag(self, h: HolderCodec, id: Identifier, r: Registries, refs: mut Refs) -> Read {
+        // A tag of a reloadable registry read with it, as `RegistryDataLoader.createContext` gives
+        // each its `concurrentRegistrationGetter`, is made where it's named and checked for as it's
+        // frozen (CAL-497).
+        for k in 0..self.reloading.len() {
+            if self.reloading[k] == h.registry {
+                refs.tags.push((RELOADING + k, id.copy()))
+                return Read.ok(Tag.Str("#{id.to_string()}"))
+            }
+        }
+        if reloadable(h.registry) {
+            if self.reloaded {
+                if let place = r.find_reloadable(h.registry.copy()) {
+                    if r.reloadable[place].has_tag(id) {
+                        return Read.ok(Tag.Str("#{id.to_string()}"))
+                    }
+                }
+                return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
+            }
+            return Read.bad("Registry {h.registry} is not available in this context")
+        }
+        // A synchronized registry's tag is made where it's named, and checked for once the packs
+        // load; a built-in one's tags are there already, so one that isn't fails, but where every
+        // tag is there.
+        let checked = not self.every_tag
+        let synced = r.find(h.registry)
+        if let place = synced {
+            if checked and self.frozen and not r.synced[place].has_tag(id) {
+                return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
+            }
+            refs.tags.push((place, id.copy()))
+        } else if let w = r.find_world(h.registry) {
+            if checked and self.frozen and not r.world[w].has_tag(id) {
+                return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
+            }
+            refs.tags.push((r.synced.len() + w, id.copy()))
+        } else {
+            if let b = r.find_builtin(h.registry) {
+                if checked and not r.builtin[b].has_tag(id) {
+                    return Read.bad("Missing tag: '{id.to_string()}' in '{h.registry}'")
+                }
+            }
+        }
+        return Read.ok(Tag.Str("#{id.to_string()}"))
+    }
+
+    fn read_then(self, t: Then, value: Json, r: Registries, refs: mut Refs) -> Read {
+        var got = self.read(t.of, value, r, mut refs)
+        if got.threw() {
+            return got
+        }
+        let v = got.value.take() else return got
+        let f = t.then
+        return after(got.error.take(), f(self, v, t.with))
+    }
+
+    fn read_xor(self, first: usize, second: usize, value: Json, r: Registries, refs: mut Refs) -> Read {
+        var a = self.read(first, value, r, mut refs)
+        if a.threw() {
+            return a
+        }
+        var b = self.read(second, value, r, mut refs)
+        if b.threw() {
+            return b
+        }
+        if a.is_ok() and b.is_ok() {
+            let left = a.value.take() ?? Tag.End
+            let right = b.value.take() ?? Tag.End
+            let both = "first: {left.to_snbt()} second: {right.to_snbt()}"
+            return Read { value: some(left), error: some("Both alternatives read successfully, can not pick the correct one; {both}") }
+        }
+        if a.is_ok() {
+            return a
+        }
+        if b.is_ok() {
+            return b
+        }
+        // As `apply2` puts them together: the second's error first, and its partial value only if
+        // both have one.
+        let partial = if a.has_value() { b.value.take() } else { none }
+        return Read { value: partial, error: some("{b.error ?? String()}; {a.error ?? String()}") }
+    }
+
+    fn read_promoted(self, of: usize, prefix: String, value: Json, r: Registries, refs: mut Refs) -> Read {
+        var got = self.read(of, value, r, mut refs)
+        // `DataResult.promotePartial` gives its consumer the error whether or not there's a partial
+        // value, which vanilla's codecs log with their prefix (CAL-1101).
+        if let e = got.error.copy() {
+            refs.logged.push("{prefix}{e}")
+            if got.has_value() {
+                got.error = none
+            }
+        }
+        return got
+    }
+
+    fn read_late(self, name: String, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let place = self.find(name) else return Read.bad("Calcite can't read {name} here")
+        return self.read(place, value, r, mut refs)
     }
 
     /// Reads the fields of the record at `at` from `value`, an object whose members are
@@ -949,67 +1397,11 @@ impl Codecs {
     fn read_into_in(self, list: List<Codec>, at: usize, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
         match list[at] {
             Codec.Record(fields) => return self.read_fields(fields, value, members, r, mut refs, mut out),
-            Codec.Dispatch(kinds) => return self.read_kind(kinds, value, members, r, mut refs, mut out),
-            Codec.Nested(f) => {
-                // A `MapCodec` written by hand, such as `ExtraCodecs.dispatchOptionalValue`: what
-                // it reads of the whole object, its fields put in with the others (CAL-153).
-                var got = f(self, value, r, mut refs)
-                if let Tag.Compound(m) = got.value.take() ?? Tag.End {
-                    put_all(mut out, m)
-                    got.value = some(Tag.End)
-                }
-                return got
-            },
-            Codec.Either(first, second) => {
-                // `Codec.mapEither`: the first record's fields, else the second's. Where neither
-                // reads, both errors, as `apply2` puts them together: the second's first, and its
-                // fields only if both have a partial value.
-                var a_fields = JavaHashMap<String, Tag>()
-                let a = self.read_into(first, value, members, r, mut refs, mut a_fields)
-                if a.threw() {
-                    return a
-                }
-                if a.is_ok() {
-                    put_all(mut out, a_fields)
-                    return a
-                }
-                var b_fields = JavaHashMap<String, Tag>()
-                let b = self.read_into(second, value, members, r, mut refs, mut b_fields)
-                if b.threw() {
-                    return b
-                }
-                if b.is_ok() {
-                    put_all(mut out, b_fields)
-                    return b
-                }
-                let both = a.has_value() and b.has_value()
-                if both {
-                    put_all(mut out, b_fields)
-                }
-                return Read { value: if both { some(Tag.End) } else { none }, error: some("{b.error ?? String()}; {a.error ?? String()}") }
-            },
-            Codec.Then(t) => {
-                // `MapCodec.validate` and the like: the record read on its own, then its fields put
-                // in with the others.
-                var mine = JavaHashMap<String, Tag>()
-                var got = self.read_into(t.of, value, members, r, mut refs, mut mine)
-                if got.value == none or got.threw() {
-                    return got
-                }
-                let f = t.then
-                var next = after(got.error.take(), f(self, Tag.Compound(mine), t.with))
-                match next.value.take() {
-                    some(Tag.Compound(fields)) => {
-                        for (k, v) in fields {
-                            out.insert(k.copy(), v.copy())
-                        }
-                        next.value = some(Tag.End)
-                    },
-                    _ => {},
-                }
-                return next
-            },
-            Codec.Matcher(kinds) => return self.read_matched(kinds, value, members, r, mut refs, mut out),
+            Codec.Dispatch(kinds) => return self.read_kind(at, kinds, value, members, r, mut refs, mut out),
+            Codec.Nested(f) => return self.read_into_nested(f, value, r, mut refs, mut out),
+            Codec.Either(first, second) => return self.read_into_either(first, second, value, members, r, mut refs, mut out),
+            Codec.Then(t) => return self.read_into_then(t, value, members, r, mut refs, mut out),
+            Codec.Matcher(kinds) => return self.read_matched(at, kinds, value, members, r, mut refs, mut out),
             Codec.Late(name) => {
                 let place = self.find(name) else return Read.bad("Calcite can't read {name} here")
                 return self.read_into(place, value, members, r, mut refs, mut out)
@@ -1018,9 +1410,83 @@ impl Codecs {
         }
     }
 
+    fn read_into_nested(self, f: fn(Codecs, Json, Registries, mut Refs) -> Read, value: Json, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        var got = f(self, value, r, mut refs)
+        if let Tag.Compound(m) = got.value.take() ?? Tag.End {
+            put_all(mut out, m)
+            got.value = some(Tag.End)
+        }
+        return got
+    }
+
+    fn read_into_either(self, first: usize, second: usize, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        var a_fields = JavaHashMap<String, Tag>()
+        let a = self.read_into(first, value, members, r, mut refs, mut a_fields)
+        if a.threw() {
+            return a
+        }
+        if a.is_ok() {
+            put_all(mut out, a_fields)
+            return a
+        }
+        var b_fields = JavaHashMap<String, Tag>()
+        let b = self.read_into(second, value, members, r, mut refs, mut b_fields)
+        if b.threw() {
+            return b
+        }
+        if b.is_ok() {
+            put_all(mut out, b_fields)
+            return b
+        }
+        let both = a.has_value() and b.has_value()
+        if both {
+            put_all(mut out, b_fields)
+        }
+        return Read { value: if both { some(Tag.End) } else { none }, error: some("{b.error ?? String()}; {a.error ?? String()}") }
+    }
+
+    fn read_into_then(self, t: Then, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        var mine = JavaHashMap<String, Tag>()
+        var got = self.read_into(t.of, value, members, r, mut refs, mut mine)
+        if got.value == none or got.threw() {
+            return got
+        }
+        let f = t.then
+        var next = after(got.error.take(), f(self, Tag.Compound(mine), t.with))
+        match next.value.take() {
+            some(Tag.Compound(fields)) => {
+                put_all(mut out, fields)
+                next.value = some(Tag.End)
+            },
+            _ => {},
+        }
+        return next
+    }
+
+    fn matcher_miss_single(self, of: usize, members: List<Member>) -> bool {
+        if let d = self.defs {
+            if let Codec.Record(fields) = d.value.all[of] {
+                if fields.len() == 1 and not fields[0].stack {
+                    if let Need.Required = fields[0].need {
+                        return given(members, fields[0].name) == none
+                    }
+                }
+            }
+            return false
+        }
+        if let Codec.Record(fields) = self.all[of] {
+            if fields.len() == 1 and not fields[0].stack {
+                if let Need.Required = fields[0].need {
+                    return given(members, fields[0].name) == none
+                }
+            }
+        }
+        return false
+    }
+
     // A `Matcher`'s record: the kind the key names, or the first that reads with no error, its
     // fields only, as `StrictEither` and `FuzzyCodec` read them.
-    fn read_matched(self, kinds: Kinds, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+    fn read_matched(self, at: usize, kinds: Kinds, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
         if let i = given(members, kinds.key) {
             var kind = self.read(kinds.by, members[i].value, r, mut refs)
             if kind.threw() {
@@ -1033,15 +1499,16 @@ impl Codecs {
                 some(Tag.Str(s)) => s,
                 _ => String(),
             }
-            for (n, of) in kinds.kinds {
-                if n == name {
-                    return self.read_into(of, value, members, r, mut refs, mut out)
-                }
+            if let of = self.kinds_lookup(at, kinds, name) {
+                return self.read_into(of, value, members, r, mut refs, mut out)
             }
             // `LateBoundIdMapper.codec`'s message.
             return Read.bad("Unknown element id: {name}")
         }
         for (_, of) in kinds.kinds {
+            if self.matcher_miss_single(of, members) {
+                continue
+            }
             var mine = JavaHashMap<String, Tag>()
             let got = self.read_into(of, value, members, r, mut refs, mut mine)
             if got.threw() {
@@ -1060,6 +1527,20 @@ impl Codecs {
     // puts them together, and there's a partial value only if every required field has one: an
     // optional field always has one.
     fn read_fields(self, fields: List<Field>, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        if (refs.copied_items or refs.saved_items) and not fields.is_empty() and fields[0].stack {
+            if refs.copied_items {
+                if let err(message) = check_copied_levels(members) { return Read.bad(message) }
+            }
+            if let (live, pending) = read_saved_levels(members, r, refs.copied_items, mut refs.missing_levels) {
+                let Json.Object(ready) = live else return Read.bad(self.not_map(live))
+                if let levels = pending { out.insert(String(INACTIVE), levels.copy()) }
+                return self.read_members(fields, live, ready, r, mut refs, mut out)
+            }
+        }
+        return self.read_members(fields, value, members, r, mut refs, mut out)
+    }
+
+    fn read_members(self, fields: List<Field>, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
         var errors = List<String>()
         var whole = true
         for f in fields {
@@ -1149,13 +1630,13 @@ impl Codecs {
 
     // A dispatched record: its kind, then that kind's fields, then the kind written after them,
     // unless it's the default kind.
-    fn read_kind(self, kinds: Kinds, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
-        let at = given(members, kinds.key)
-        if at == none and kinds.default.is_empty() {
+    fn read_kind(self, at: usize, kinds: Kinds, value: Json, members: List<Member>, r: Registries, refs: mut Refs, out: mut JavaHashMap<String, Tag>) -> Read {
+        let found = given(members, kinds.key)
+        if found == none and kinds.default.is_empty() {
             return Read.bad("No key {kinds.key} in MapLike[{self.shown(value)}]")
         }
         var name = kinds.default.copy()
-        if let i = at {
+        if let i = found {
             var kind = self.read(kinds.by, members[i].value, r, mut refs)
             if kind.threw() {
                 return kind
@@ -1168,14 +1649,16 @@ impl Codecs {
                 _ => String(),
             }
         }
-        for (n, of) in kinds.kinds {
-            if n == name {
-                let got = self.read_into(of, value, members, r, mut refs, mut out)
-                if name != kinds.default {
-                    out.insert(kinds.key.copy(), Tag.Str(name))
-                }
-                return got
+        if let of = self.kinds_lookup(at, kinds, name) {
+            let got = self.read_into(of, value, members, r, mut refs, mut out)
+            if name != kinds.default {
+                out.insert(kinds.key.copy(), Tag.Str(name))
             }
+            return got
+        }
+        if kinds.open {
+            out.insert(kinds.key.copy(), Tag.Str(name))
+            return Read.ok(Tag.End)
         }
         return Read.bad("no codec for the kind {name}")
     }
@@ -1184,7 +1667,9 @@ impl Codecs {
     // met, as `apply2stable` puts them, and the items that read are its partial value.
     fn read_items(self, many: Many, items: List<Json>, r: Registries, refs: mut Refs) -> Read {
         var out = List<Tag>()
-        var message: String? = none
+        let cap = if items.len() < many.max { items.len() } else { many.max }
+        out.reserve(cap)
+        var errors = List<String>()
         for item in items {
             if out.len() >= many.max {
                 continue
@@ -1194,10 +1679,7 @@ impl Codecs {
                 return got
             }
             if let e = got.error.take() {
-                message = some(match message.take() {
-                    some(m) => "{e}; {m}",
-                    none => e,
-                })
+                errors.push(e)
             }
             if let v = got.value.take() {
                 out.push(v)
@@ -1212,28 +1694,28 @@ impl Codecs {
         if items.len() > many.max {
             return Read { value: some(Tag.List(out)), error: some("List is too long: {items.len()}, expected range [{many.min}-{many.max}]") }
         }
+        let message: String? = if errors.is_empty() { none } else { some(join_reverse(errors)) }
         return Read { value: some(Tag.List(out)), error: message }
     }
 
     // A list of a registry's entries.
     fn read_holders(self, h: HolderCodec, items: List<Json>, r: Registries, refs: mut Refs) -> Read {
         var out = List<Tag>()
-        var message: String? = none
+        out.reserve(items.len())
+        var errors = List<String>()
         for item in items {
             var got = self.read_holder(h, item, r, mut refs)
             if got.threw() {
                 return got
             }
             if let e = got.error.take() {
-                message = some(match message.take() {
-                    some(m) => "{e}; {m}",
-                    none => e,
-                })
+                errors.push(e)
             }
             if let v = got.value.take() {
                 out.push(v)
             }
         }
+        let message: String? = if errors.is_empty() { none } else { some(join_reverse(errors)) }
         return Read { value: some(Tag.List(out)), error: message }
     }
 
@@ -1305,76 +1787,88 @@ impl Codecs {
                 return Read.bad("Can't access registry {h.registry}")
             },
         }
-        return known(r.builtin[b], h, key)
+        if self.plugin_holders == PluginHolders.Pending and key.namespace != "minecraft" and key.namespace != "calcite" {
+            return Read.ok(Tag.Str(key.to_string()))
+        }
+        return known(r.builtin[b], h, key, self.plugin_holders != PluginHolders.Vanilla)
+    }
+
+    fn read_string_key(self, at: usize, key: String, r: Registries, refs: mut Refs) -> Read {
+        if let d = self.defs {
+            return self.read_string_key_in(d.value.all, at, key, r, mut refs)
+        }
+        return self.read_string_key_in(self.all, at, key, r, mut refs)
+    }
+
+    fn read_string_key_in(self, list: List<Codec>, at: usize, key: String, r: Registries, refs: mut Refs) -> Read {
+        match list[at] {
+            Codec.Str => return Read.ok(Tag.Str(key.copy())),
+            Codec.Id => {
+                return match Identifier.parse(key) {
+                    ok(id) => Read.ok(Tag.Str(id.to_string())),
+                    err(e) => Read.bad("Not a valid resource location: {key} {e}"),
+                }
+            },
+            Codec.Names(names) => {
+                for n in names {
+                    if n == key {
+                        return Read.ok(Tag.Str(key.copy()))
+                    }
+                }
+                return Read.bad("Unknown element name: {key}")
+            },
+            _ => return self.read(at, Json.Str(key.copy()), r, mut refs),
+        }
     }
 
     // A map whose keys pick their values' codecs, as `DispatchedMapCodec` reads one: each entry
     // in turn, the errors newest first, a key that doesn't read said twice, as its value fails
     // with its error too, and the entries that failed after them. What read is its partial value.
-    fn read_dispatched(self, d: Dispatched, members: List<Member>, r: Registries, refs: mut Refs) -> Read {
-        var out = JavaHashMap<String, Tag>()
-        var message: String? = none
-        var failed = List<Member>()
+    //
+    // A value may hold another such map, up to NBT's 512 deep, so all but reading it is in functions
+    // of their own, for a debug build's frame of this one to be small (CAL-3276).
+    fn read_dispatched(self, at: usize, d: Dispatched, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let Json.Object(members) = value else return Read.bad(self.not_map(value))
+        var made = DispatchedMap()
         for m in members {
-            var key = self.read(d.key, Json.Str(m.key.copy()), r, mut refs)
-            if key.threw() {
-                return key
-            }
-            var error: String? = none
-            if let e = key.error.take() {
-                error = some("{e}; {e}")
-            } else {
-                let name = match key.value.take() {
-                    some(Tag.Str(s)) => s,
-                    _ => String(),
-                }
-                var of: usize? = none
-                for (n, c) in d.values {
-                    if n == name {
-                        of = some(c)
-                    }
-                }
-                var got = Read.ok(Tag.End)
-                if let at = of {
-                    got = self.read(at, m.value, r, mut refs)
+            if let name = self.read_dispatched_key(d, m, r, mut refs, mut made) {
+                let got = if let codec_at = self.dispatched_last(at, d, name) {
+                    self.read(codec_at, m.value, r, mut refs)
                 } else {
                     let k = d.keyed else return Read.bad("no codec for the key {name}")
-                    got = self.read_keyed(k, m.value, Tag.Str(name.copy()), r, mut refs)
+                    self.read_keyed(k, m.value, Tag.Str(name.copy()), r, mut refs)
                 }
-                if got.threw() {
-                    return got
-                }
-                error = got.error.take()
-                if let v = got.value.take() {
-                    if out.contains(name) {
-                        failed.push(Member { key: m.key.copy(), value: m.value.copy() })
-                        let shown = if d.patch_key {
-                            let removed = name.starts_with("!")
-                            let id = if removed { name[1..].copy() } else { name.copy() }
-                            "PatchKey[type={id}, removed={removed}]"
-                        } else {
-                            name.copy()
-                        }
-                        let e = "Duplicate entry for key: '{shown}'"
-                        message = some(match message.take() {
-                            some(old) => "{e}; {old}",
-                            none => e,
-                        })
-                        continue
-                    }
-                    out.insert(name, v)
-                }
+                made.keep(got, name, m, d.patch_key)
             }
-            if let e = error {
-                failed.push(Member { key: m.key.copy(), value: m.value.copy() })
-                message = some(match message.take() {
-                    some(old) => "{e}; {old}",
-                    none => e,
-                })
-            }
+            if let stop = made.stop.take() { return stop }
         }
-        let e = message else return Read.ok(Tag.Compound(out))
-        return Read { value: some(Tag.Compound(out)), error: some("{e} missed input: {self.shown(Json.Object(failed))}") }
+        return self.dispatched(made)
+    }
+
+    // The key of `m`, or none where it doesn't read, which `made` then says.
+    fn read_dispatched_key(self, d: Dispatched, m: Member, r: Registries, refs: mut Refs, made: mut DispatchedMap) -> String? {
+        var key = self.read_string_key(d.key, m.key, r, mut refs)
+        if key.threw() {
+            made.stop = some(key)
+            return none
+        }
+        if let e = key.error.take() {
+            made.fail_at(m, "{e}; {e}")
+            return none
+        }
+        return some(match key.value.take() {
+            some(Tag.Str(s)) => s,
+            _ => String(),
+        })
+    }
+
+    // What the entries in `made` are read as.
+    fn dispatched(self, made: own DispatchedMap) -> Read {
+        if made.errors.is_empty() {
+            return Read.ok(Tag.Compound(made.out))
+        }
+        let e = join_reverse(made.errors)
+        return Read { value: some(Tag.Compound(made.out)), error: some("{e} missed input: {self.shown(Json.Object(made.failed))}") }
     }
 
     // A value read with the `Then` at `at`, given `with` in place of its own.
@@ -1403,7 +1897,8 @@ impl Codecs {
     // A map as `BaseMapCodec` reads one: each entry's key and value read, the value's error
     // before the key's, as `apply2stable` puts them, the errors newest first, and the entries
     // that failed after them. What read is its partial value.
-    fn read_map(self, m: MapOf, members: List<Member>, r: Registries, refs: mut Refs) -> Read {
+    fn read_map(self, m: MapOf, value: Json, r: Registries, refs: mut Refs) -> Read {
+        let Json.Object(members) = value else return Read.bad(self.not_map(value))
         let kept = m.kept and not refs.syncing
         if m.kept and refs.syncing {
             refs.needs_order = true
@@ -1412,10 +1907,10 @@ impl Codecs {
         if kept or m.ordered {
             out.keep_order()
         }
-        var message: String? = none
+        var errors = List<String>()
         var failed = List<Member>()
         for member in members {
-            var key = self.read(m.key, Json.Str(member.key.copy()), r, mut refs)
+            var key = self.read_string_key(m.key, member.key, r, mut refs)
             if key.threw() {
                 return key
             }
@@ -1450,11 +1945,7 @@ impl Codecs {
                 if let v = got.value.take() {
                     if out.contains(n) {
                         failed.push(Member { key: member.key.copy(), value: member.value.copy() })
-                        let e = "Duplicate entry for key: '{m.before}{shown_key(m, n)}{m.after}'"
-                        message = some(match message.take() {
-                            some(old) => "{e}; {old}",
-                            none => e,
-                        })
+                        errors.push("Duplicate entry for key: '{m.before}{shown_key(m, n)}{m.after}'")
                         continue
                     }
                     out.insert(n, v)
@@ -1462,13 +1953,13 @@ impl Codecs {
             }
             if let e = error {
                 failed.push(Member { key: member.key.copy(), value: member.value.copy() })
-                message = some(match message.take() {
-                    some(old) => "{e}; {old}",
-                    none => e,
-                })
+                errors.push(e)
             }
         }
-        let e = message else return Read.ok(map_written(kept, out))
+        if errors.is_empty() {
+            return Read.ok(map_written(kept, out))
+        }
+        let e = join_reverse(errors)
         return Read { value: some(map_written(kept, out)), error: some("{e} missed input: {self.shown(Json.Object(failed))}") }
     }
 
@@ -1495,113 +1986,236 @@ impl Codecs {
                     _ => hash_tag(value),
                 }
             },
-            Codec.ListOf(many) => {
-                let items = elements(value) else return hash_tag(value)
+            Codec.ListOf(many) => return self.hash_list_tag(many.of, value, r),
+            Codec.Record(fields) => return self.hash_fields(list, at, value, r, not fields.is_empty() and fields[0].stack),
+            Codec.Dispatch(_) => return self.hash_fields(list, at, value, r),
+            Codec.Matcher(_) => return self.hash_fields(list, at, value, r),
+            Codec.Either(first, second) => {
+                if self.reads_check(list, first, value, r) {
+                    return self.hash_in(list, first, value, r)
+                }
+                return self.hash_in(list, second, value, r)
+            },
+            Codec.Xor(first, second) => {
+                if self.reads_check(list, first, value, r) {
+                    return self.hash_in(list, first, value, r)
+                }
+                return self.hash_in(list, second, value, r)
+            },
+            Codec.Compact(of) => return self.hash_compact_tag(list, of, value, r),
+            Codec.Holder(h) => return self.hash_holder(h, value, r),
+            Codec.Holders(h) => return self.hash_holders_tag(h, value, r),
+            Codec.Dispatched(d) => return self.hash_dispatched(list, at, d, value, r),
+            Codec.MapOf(mo) => return self.hash_map_of(list, mo, value, r),
+            Codec.Then(t) => return self.hash_in(list, t.of, value, r),
+            Codec.NamedCustom(_, _, of) => return self.hash_in(list, of, value, r),
+            Codec.Promote(of, _) => return self.hash_in(list, of, value, r),
+            Codec.Late(name) => {
+                let place = self.find(name) else return hash_tag(value)
+                return self.hash_in(list, place, value, r)
+            },
+            Codec.Nested(_) => {
+                let place = self.nested_record(at) else return hash_tag(value)
+                return self.hash_in(list, place, value, r)
+            },
+            _ => return hash_tag(value),
+        }
+    }
+
+    fn hash_dispatched(self, list: List<Codec>, at: usize, d: Dispatched, value: Tag, r: Registries) -> u32 {
+        let Tag.Compound(m) = value else return hash_tag(value)
+        var entries = List<(u32, u32)>()
+        entries.reserve(m.len())
+        for (k, v) in m {
+            let picked = self.dispatched_first(at, d, k) ?? d.keyed
+            entries.push((hash_string(k), match picked {
+                some(of) => self.hash_in(list, of, v, r),
+                none => hash_tag(v),
+            }))
+        }
+        return hash_map(entries)
+    }
+
+    fn hash_map_of(self, list: List<Codec>, mo: MapOf, value: Tag, r: Registries) -> u32 {
+        let Tag.Compound(m) = value else return hash_tag(value)
+        var entries = List<(u32, u32)>()
+        entries.reserve(m.len())
+        for (k, v) in m {
+            entries.push((hash_string(k), self.hash_in(list, mo.value, v, r)))
+        }
+        return hash_map(entries)
+    }
+
+    fn hash_list_tag(self, of: usize, value: Tag, r: Registries) -> u32 {
+        match value {
+            Tag.List(items) => {
                 var hashes = List<u32>()
                 hashes.reserve(items.len())
                 for item in items {
-                    hashes.push(self.hash(many.of, item, r))
+                    hashes.push(self.hash(of, item, r))
                 }
                 return hash_list(hashes)
             },
-            Codec.Record(_) => return self.hash_fields(at, value, r),
-            Codec.Dispatch(_) => return self.hash_fields(at, value, r),
-            Codec.Matcher(_) => return self.hash_fields(at, value, r),
-            Codec.Either(first, second) => {
-                if self.reads(first, value, r) {
-                    return self.hash(first, value, r)
-                }
-                return self.hash(second, value, r)
-            },
-            Codec.Xor(first, second) => {
-                if self.reads(first, value, r) {
-                    return self.hash(first, value, r)
-                }
-                return self.hash(second, value, r)
-            },
-            Codec.Compact(of) => {
-                // A list of one is written as the value alone, as `compactListCodec` writes it.
-                if let items = elements(value) {
-                    var all_read = true
-                    for item in items {
-                        if not self.reads(of, item, r) {
-                            all_read = false
-                            break
-                        }
-                    }
-                    if all_read {
-                        var hashes = List<u32>()
-                        for item in items {
-                            hashes.push(self.hash(of, item, r))
-                        }
-                        return hash_list(hashes)
-                    }
-                }
-                return self.hash(of, value, r)
-            },
-            Codec.Holder(h) => return self.hash_holder(h, value, r),
-            Codec.Holders(h) => {
-                let items = elements(value) else return self.hash_holder(h, value, r)
+            Tag.ByteArray(a) => {
                 var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash(of, Tag.Byte(v), r))
+                }
+                return hash_list(hashes)
+            },
+            Tag.IntArray(a) => {
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash(of, Tag.Int(v), r))
+                }
+                return hash_list(hashes)
+            },
+            Tag.LongArray(a) => {
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash(of, Tag.Long(v), r))
+                }
+                return hash_list(hashes)
+            },
+            _ => return hash_tag(value),
+        }
+    }
+
+    fn hash_compact_tag(self, list: List<Codec>, of: usize, value: Tag, r: Registries) -> u32 {
+        match value {
+            Tag.List(items) => {
+                for item in items {
+                    if not self.reads_check(list, of, item, r) {
+                        return self.hash_in(list, of, value, r)
+                    }
+                }
+                var hashes = List<u32>()
+                hashes.reserve(items.len())
+                for item in items {
+                    hashes.push(self.hash_in(list, of, item, r))
+                }
+                return hash_list(hashes)
+            },
+            Tag.ByteArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Byte(v), r) {
+                        return self.hash_in(list, of, value, r)
+                    }
+                }
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_in(list, of, Tag.Byte(v), r))
+                }
+                return hash_list(hashes)
+            },
+            Tag.IntArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Int(v), r) {
+                        return self.hash_in(list, of, value, r)
+                    }
+                }
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_in(list, of, Tag.Int(v), r))
+                }
+                return hash_list(hashes)
+            },
+            Tag.LongArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Long(v), r) {
+                        return self.hash_in(list, of, value, r)
+                    }
+                }
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_in(list, of, Tag.Long(v), r))
+                }
+                return hash_list(hashes)
+            },
+            _ => return self.hash_in(list, of, value, r),
+        }
+    }
+
+    fn hash_holders_tag(self, h: HolderCodec, value: Tag, r: Registries) -> u32 {
+        match value {
+            Tag.List(items) => {
+                var hashes = List<u32>()
+                hashes.reserve(items.len())
                 for item in items {
                     hashes.push(self.hash_holder(h, item, r))
                 }
                 return hash_list(hashes)
             },
-            Codec.Dispatched(d) => {
-                let Tag.Compound(m) = value else return hash_tag(value)
-                var entries = List<(u32, u32)>()
-                for (k, v) in m {
-                    var picked = d.keyed
-                    for (name, of) in d.values {
-                        if name == k {
-                            picked = some(of)
-                            break
-                        }
-                    }
-                    let key = self.hash(d.key, Tag.Str(k.copy()), r)
-                    entries.push((key, match picked {
-                        some(of) => self.hash(of, v, r),
-                        none => hash_tag(v),
-                    }))
+            Tag.ByteArray(a) => {
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_holder(h, Tag.Byte(v), r))
                 }
-                return hash_map(entries)
+                return hash_list(hashes)
             },
-            Codec.MapOf(mo) => {
-                let Tag.Compound(m) = value else return hash_tag(value)
-                var entries = List<(u32, u32)>()
-                for (k, v) in m {
-                    entries.push((self.hash(mo.key, Tag.Str(k.copy()), r), self.hash(mo.value, v, r)))
+            Tag.IntArray(a) => {
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_holder(h, Tag.Int(v), r))
                 }
-                return hash_map(entries)
+                return hash_list(hashes)
             },
-            Codec.Then(t) => return self.hash(t.of, value, r),
-            Codec.Promote(of, _) => return self.hash(of, value, r),
-            Codec.Late(name) => {
-                let place = self.find(name) else return hash_tag(value)
-                return self.hash(place, value, r)
+            Tag.LongArray(a) => {
+                var hashes = List<u32>()
+                hashes.reserve(a.len())
+                for v in a {
+                    hashes.push(self.hash_holder(h, Tag.Long(v), r))
+                }
+                return hash_list(hashes)
             },
-            Codec.Nested(_) => {
-                let place = self.nested_record(at) else return hash_tag(value)
-                return self.hash(place, value, r)
-            },
-            _ => return hash_tag(value),
+            _ => return self.hash_holder(h, value, r),
         }
     }
 
     // A record's fields, or a dispatched kind's, as a map: each key a string, each value hashed
     // with its field's codec, but what only Calcite's memory holds, `is_hidden`, as a fireworks'
     // flight a client sent (CAL-884).
-    fn hash_fields(self, at: usize, value: Tag, r: Registries) -> u32 {
+    fn hash_fields(self, list: List<Codec>, at: usize, value: Tag, r: Registries, stack: bool = false) -> u32 {
         let Tag.Compound(m) = value else return hash_tag(value)
+        let skip_inactive = stack or self.is_slot_record(at)
         var entries = List<(u32, u32)>()
         entries.reserve(m.len())
+        if let Codec.Dispatch(kinds) = list[at] {
+            let kind_rec = self.resolve_dispatch_record(at, kinds, m)
+            for (k, v) in m {
+                if is_hidden(k, v) or (skip_inactive and k == INACTIVE) {
+                    continue
+                }
+                let of: usize? = if k == kinds.key {
+                    some(kinds.by)
+                } else if let rec = kind_rec {
+                    self.field_codec_in(list, rec, k, m)
+                } else {
+                    none
+                }
+                let h = match of {
+                    some(c) => self.hash_in(list, c, v, r),
+                    none => hash_tag(v),
+                }
+                entries.push((hash_string(k), h))
+            }
+            return hash_map(entries)
+        }
         for (k, v) in m {
-            if is_hidden(k, v) {
+            // Nested stacks keep levels the client never sees. The same key in custom data counts.
+            if is_hidden(k, v) or (skip_inactive and k == INACTIVE) {
                 continue
             }
-            let h = match self.field_codec(at, k, m) {
-                some(of) => self.hash(of, v, r),
+            let h = match self.field_codec_in(list, at, k, m) {
+                some(of) => self.hash_in(list, of, v, r),
                 none => hash_tag(v),
             }
             entries.push((hash_string(k), h))
@@ -1609,21 +2223,25 @@ impl Codecs {
         return hash_map(entries)
     }
 
-    // The codec of the field `key` of the record at `at`, or of a record whose fields are its
-    // own, `m` being the whole map, which names a dispatched kind.
-    fn field_codec(self, at: usize, key: String, m: JavaHashMap<String, Tag>) -> usize? {
-        if let d = self.defs {
-            return self.field_codec_in(d.value.all, at, key, m)
+    fn resolve_dispatch_record(self, at: usize, kinds: Kinds, m: JavaHashMap<String, Tag>) -> usize? {
+        if let Tag.Str(s) = m.find(kinds.key) {
+            return self.kinds_lookup(at, kinds, s)
         }
-        return self.field_codec_in(self.all, at, key, m)
+        return self.kinds_lookup(at, kinds, kinds.default)
     }
 
     fn field_codec_in(self, list: List<Codec>, at: usize, key: String, m: JavaHashMap<String, Tag>) -> usize? {
         match list[at] {
             Codec.Record(fields) => {
+                if let d = self.defs {
+                    let slot = d.value.record_slot[at]
+                    if slot >= 0 {
+                        return d.value.record_tables[usize.wrap(slot)].get(key)
+                    }
+                }
                 for f in fields {
                     if f.name.len() == 0 {
-                        if let found = self.field_codec(f.of, key, m) {
+                        if let found = self.field_codec_in(list, f.of, key, m) {
                             return some(found)
                         }
                     } else if f.name == key {
@@ -1636,46 +2254,35 @@ impl Codecs {
                 if kinds.key == key {
                     return some(kinds.by)
                 }
-                var kind = kinds.default.copy()
-                if m.contains(kinds.key.copy()) {
-                    match m[kinds.key.copy()] {
-                        Tag.Str(s) => kind = s.copy(),
-                        _ => {},
-                    }
-                }
-                for (name, record) in kinds.kinds {
-                    if name == kind {
-                        return self.field_codec(record, key, m)
-                    }
-                }
-                return none
+                let rec = self.resolve_dispatch_record(at, kinds, m) else return none
+                return self.field_codec_in(list, rec, key, m)
             },
             Codec.Matcher(kinds) => {
                 if kinds.key == key {
                     return some(kinds.by)
                 }
                 for (_, record) in kinds.kinds {
-                    if let found = self.field_codec(record, key, m) {
+                    if let found = self.field_codec_in(list, record, key, m) {
                         return some(found)
                     }
                 }
                 return none
             },
             Codec.Either(first, second) => {
-                if let found = self.field_codec(first, key, m) {
+                if let found = self.field_codec_in(list, first, key, m) {
                     return some(found)
                 }
-                return self.field_codec(second, key, m)
+                return self.field_codec_in(list, second, key, m)
             },
-            Codec.Then(t) => return self.field_codec(t.of, key, m),
-            Codec.Promote(of, _) => return self.field_codec(of, key, m),
+            Codec.Then(t) => return self.field_codec_in(list, t.of, key, m),
+            Codec.Promote(of, _) => return self.field_codec_in(list, of, key, m),
             Codec.Late(name) => {
                 let place = self.find(name) else return none
-                return self.field_codec(place, key, m)
+                return self.field_codec_in(list, place, key, m)
             },
             Codec.Nested(_) => {
                 let place = self.nested_record(at) else return none
-                return self.field_codec(place, key, m)
+                return self.field_codec_in(list, place, key, m)
             },
             _ => return none,
         }
@@ -1694,7 +2301,22 @@ impl Codecs {
     // The codec a codec written out by hand writes with, where it's an item stack's or a patch's,
     // which hash by their records.
     fn nested_record(self, at: usize) -> usize? {
-        if self.is_named(at, "item stack") {
+        if let d = self.defs {
+            if d.value.item_stack == some(at) or d.value.opt_item_stack == some(at) {
+                return d.value.item_stack_record
+            }
+            if d.value.item_stack_slot == some(at) {
+                return d.value.item_stack_slot_record
+            }
+            if d.value.component_patch == some(at) or d.value.nested_component_patch == some(at) {
+                return d.value.component_patch_record
+            }
+            if d.value.exact_components == some(at) {
+                return d.value.component_map
+            }
+            return none
+        }
+        if self.is_named(at, "item stack") or self.is_named(at, "optional item stack") {
             return self.find(String("item stack record"))
         }
         if self.is_named(at, "item stack with slot") {
@@ -1709,15 +2331,191 @@ impl Codecs {
         return none
     }
 
+    fn is_slot_record(self, at: usize) -> bool {
+        if let d = self.defs {
+            return d.value.item_stack_slot_record == some(at)
+        }
+        return self.is_named(at, "item stack with slot record")
+    }
+
     fn is_named(self, at: usize, name: str) -> bool {
         let found = self.find(String(name)) else return false
         return found == at
     }
 
+    // Fast structural check before falling back to full `to_typed_json` + `read`:
+    // returns 1 if guaranteed to read, -1 if guaranteed to fail, 0 if uncertain.
+    fn reads_fast(self, list: List<Codec>, at: usize, value: Tag, depth: i32) -> i8 {
+        if depth > 16 {
+            return 0i8
+        }
+        match list[at] {
+            Codec.Str => {
+                return match value {
+                    Tag.Str(_) => 1i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Id => {
+                return match value {
+                    Tag.Str(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Names(names) => {
+                let Tag.Str(s) = value else return -1i8
+                for n in names {
+                    if n == s {
+                        return 1i8
+                    }
+                }
+                return -1i8
+            },
+            Codec.Bool => {
+                if not self.nbt {
+                    return 0i8
+                }
+                return match value {
+                    Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) => 1i8,
+                    Tag.Float(v) => if v.is_finite() { 1i8 } else { 0i8 },
+                    Tag.Double(v) => if v.is_finite() { 1i8 } else { 0i8 },
+                    _ => -1i8,
+                }
+            },
+            Codec.Int(range) => {
+                if not self.nbt {
+                    return 0i8
+                }
+                return match value {
+                    Tag.Byte(v) => if i32(v) >= range.min and i32(v) <= range.max { 1i8 } else { -1i8 },
+                    Tag.Short(v) => if i32(v) >= range.min and i32(v) <= range.max { 1i8 } else { -1i8 },
+                    Tag.Int(v) => if v >= range.min and v <= range.max { 1i8 } else { -1i8 },
+                    Tag.Long(v) => {
+                        let iv = i32.wrap(v)
+                        if iv >= range.min and iv <= range.max { 1i8 } else { -1i8 }
+                    },
+                    Tag.Float(_) | Tag.Double(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Long(range) => {
+                if not self.nbt {
+                    return 0i8
+                }
+                return match value {
+                    Tag.Byte(v) => if i64(v) >= range.min and i64(v) <= range.max { 1i8 } else { -1i8 },
+                    Tag.Short(v) => if i64(v) >= range.min and i64(v) <= range.max { 1i8 } else { -1i8 },
+                    Tag.Int(v) => if i64(v) >= range.min and i64(v) <= range.max { 1i8 } else { -1i8 },
+                    Tag.Long(v) => if v >= range.min and v <= range.max { 1i8 } else { -1i8 },
+                    Tag.Float(_) | Tag.Double(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Float(range) => {
+                if not self.nbt {
+                    return 0i8
+                }
+                return match value {
+                    Tag.Float(raw) => {
+                        if not raw.is_finite() {
+                            0i8
+                        } else if not range.checked {
+                            1i8
+                        } else {
+                            // `to_typed_json` + `Tag.float` normalizes `-0.0` to `+0.0`.
+                            let v = if raw == 0.0f32 { 0.0f32 } else { raw }
+                            let low = v.total_cmp(range.min)
+                            let fine_low = if range.above { low == Ordering.Greater } else { low != Ordering.Less }
+                            if fine_low and v.total_cmp(range.max) != Ordering.Greater { 1i8 } else { -1i8 }
+                        }
+                    },
+                    Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) | Tag.Double(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Double(range) => {
+                if not self.nbt {
+                    return 0i8
+                }
+                return match value {
+                    Tag.Double(raw) => {
+                        if not raw.is_finite() {
+                            0i8
+                        } else if not range.checked {
+                            1i8
+                        } else {
+                            // `to_typed_json` + `Tag.double` normalizes `-0.0` to `+0.0`.
+                            let v = if raw == 0.0 { 0.0 } else { raw }
+                            if v.total_cmp(range.min) != Ordering.Less and v.total_cmp(range.max) != Ordering.Greater {
+                                1i8
+                            } else {
+                                -1i8
+                            }
+                        }
+                    },
+                    Tag.Byte(_) | Tag.Short(_) | Tag.Int(_) | Tag.Long(_) | Tag.Float(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Record(_) | Codec.Dispatch(_) | Codec.Matcher(_) | Codec.Dispatched(_) | Codec.MapOf(_) => {
+                return match value {
+                    Tag.Compound(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.ListOf(_) => {
+                return match value {
+                    Tag.List(_) | Tag.ByteArray(_) | Tag.IntArray(_) | Tag.LongArray(_) => 0i8,
+                    _ => -1i8,
+                }
+            },
+            Codec.Then(t) => {
+                if self.reads_fast(list, t.of, value, depth + 1) == -1i8 {
+                    return -1i8
+                }
+                return 0i8
+            },
+            Codec.Promote(of, _) => {
+                if self.reads_fast(list, of, value, depth + 1) == -1i8 {
+                    return -1i8
+                }
+                return 0i8
+            },
+            Codec.Either(first, second) => {
+                let a = self.reads_fast(list, first, value, depth + 1)
+                if a == 1i8 {
+                    return 1i8
+                }
+                let b = self.reads_fast(list, second, value, depth + 1)
+                if a == -1i8 and b == -1i8 {
+                    return -1i8
+                }
+                return 0i8
+            },
+            Codec.Holder(h) => {
+                match value {
+                    Tag.Str(_) => return 0i8,
+                    _ => {
+                        if h.kind != HolderKind.File {
+                            return -1i8
+                        }
+                        let inline = h.inline else return -1i8
+                        return self.reads_fast(list, inline, value, depth + 1)
+                    },
+                }
+            },
+            _ => return 0i8,
+        }
+    }
+
     // Whether the codec at `at` reads `value`, NBT, back in full.
-    fn reads(self, at: usize, value: Tag, r: Registries) -> bool {
+    fn reads_check(self, list: List<Codec>, at: usize, value: Tag, r: Registries) -> bool {
+        let fast = self.reads_fast(list, at, value, 0)
+        if fast != 0i8 {
+            return fast > 0i8
+        }
         var refs = Refs.new()
-        return self.read(at, value.to_typed_json(), r, mut refs).is_ok()
+        return self.read_in(list, at, value.to_typed_json(), r, mut refs).is_ok()
     }
 
     /// `value`, as the codec at `at` writes it to NBT, written to `w` as the codec writes it with
@@ -1744,62 +2542,32 @@ impl Codecs {
                 }
             },
             Codec.ListOf(many) => {
-                if let items = elements(value) {
-                    w.begin_array()
-                    for item in items {
-                        self.write_json(many.of, item, r, mut w)
-                    }
-                    w.end_array()
+                if self.write_list_tag(list, many.of, value, r, mut w) {
                     return
                 }
             },
-            Codec.Record(_) => {
-                self.write_fields(at, value, r, mut w)
-                return
-            },
-            Codec.Dispatch(_) => {
-                self.write_fields(at, value, r, mut w)
-                return
-            },
-            Codec.Matcher(_) => {
-                self.write_fields(at, value, r, mut w)
+            Codec.Record(_) | Codec.Dispatch(_) | Codec.Matcher(_) => {
+                self.write_fields(list, at, value, r, mut w)
                 return
             },
             Codec.Either(first, second) => {
-                if self.reads(first, value, r) {
-                    self.write_json(first, value, r, mut w)
+                if self.reads_check(list, first, value, r) {
+                    self.write_json_in(list, first, value, r, mut w)
                 } else {
-                    self.write_json(second, value, r, mut w)
+                    self.write_json_in(list, second, value, r, mut w)
                 }
                 return
             },
             Codec.Xor(first, second) => {
-                if self.reads(first, value, r) {
-                    self.write_json(first, value, r, mut w)
+                if self.reads_check(list, first, value, r) {
+                    self.write_json_in(list, first, value, r, mut w)
                 } else {
-                    self.write_json(second, value, r, mut w)
+                    self.write_json_in(list, second, value, r, mut w)
                 }
                 return
             },
             Codec.Compact(of) => {
-                if let items = elements(value) {
-                    var all_read = true
-                    for item in items {
-                        if not self.reads(of, item, r) {
-                            all_read = false
-                            break
-                        }
-                    }
-                    if all_read {
-                        w.begin_array()
-                        for item in items {
-                            self.write_json(of, item, r, mut w)
-                        }
-                        w.end_array()
-                        return
-                    }
-                }
-                self.write_json(of, value, r, mut w)
+                self.write_compact_tag(list, of, value, r, mut w)
                 return
             },
             Codec.Holder(h) => {
@@ -1807,72 +2575,40 @@ impl Codecs {
                 return
             },
             Codec.Holders(h) => {
-                if let items = elements(value) {
-                    w.begin_array()
-                    for item in items {
-                        self.write_holder(h, item, r, mut w)
-                    }
-                    w.end_array()
-                } else {
-                    self.write_holder(h, value, r, mut w)
-                }
+                self.write_holders_tag(h, value, r, mut w)
                 return
             },
             Codec.Dispatched(d) => {
-                if let Tag.Compound(m) = value {
-                    w.begin_object()
-                    for (k, v) in m {
-                        if is_hidden(k, v) {
-                            continue
-                        }
-                        var picked = d.keyed
-                        for (name, of) in d.values {
-                            if name == k {
-                                picked = some(of)
-                                break
-                            }
-                        }
-                        w.name(k)
-                        match picked {
-                            some(of) => self.write_json(of, v, r, mut w),
-                            none => w.tree(v.to_json()),
-                        }
-                    }
-                    w.end_object()
+                if self.write_dispatched(list, at, d, value, r, mut w) {
                     return
                 }
             },
             Codec.MapOf(mo) => {
-                if let Tag.Compound(m) = value {
-                    w.begin_object()
-                    for (k, v) in m {
-                        if is_hidden(k, v) {
-                            continue
-                        }
-                        w.name(k)
-                        self.write_json(mo.value, v, r, mut w)
-                    }
-                    w.end_object()
+                if self.write_map_of(list, mo, value, r, mut w) {
                     return
                 }
             },
             Codec.Then(t) => {
-                self.write_json(t.of, value, r, mut w)
+                self.write_json_in(list, t.of, value, r, mut w)
+                return
+            },
+            Codec.NamedCustom(_, _, of) => {
+                self.write_json_in(list, of, value, r, mut w)
                 return
             },
             Codec.Promote(of, _) => {
-                self.write_json(of, value, r, mut w)
+                self.write_json_in(list, of, value, r, mut w)
                 return
             },
             Codec.Late(name) => {
                 if let place = self.find(name) {
-                    self.write_json(place, value, r, mut w)
+                    self.write_json_in(list, place, value, r, mut w)
                     return
                 }
             },
             Codec.Nested(_) => {
                 if let place = self.nested_record(at) {
-                    self.write_json(place, value, r, mut w)
+                    self.write_json_in(list, place, value, r, mut w)
                     return
                 }
             },
@@ -1881,21 +2617,212 @@ impl Codecs {
         w.tree(value.to_json())
     }
 
-    // A record's fields, or a dispatched kind's, as an object: each value written with its
-    // field's codec, in the compound's order, but what only Calcite's memory holds.
-    fn write_fields(self, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
-        let Tag.Compound(m) = value else {
-            w.tree(value.to_json())
-            return
+    fn write_dispatched(self, list: List<Codec>, at: usize, d: Dispatched, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
+        let Tag.Compound(m) = value else return false
+        w.begin_object()
+        for (k, v) in m {
+            if is_hidden(k, v) {
+                continue
+            }
+            let picked = self.dispatched_first(at, d, k) ?? d.keyed
+            w.name(k)
+            match picked {
+                some(of) => self.write_json_in(list, of, v, r, mut w),
+                none => w.tree(v.to_json()),
+            }
         }
+        w.end_object()
+        return true
+    }
+
+    fn write_map_of(self, list: List<Codec>, mo: MapOf, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
+        let Tag.Compound(m) = value else return false
         w.begin_object()
         for (k, v) in m {
             if is_hidden(k, v) {
                 continue
             }
             w.name(k)
-            match self.field_codec(at, k, m) {
-                some(of) => self.write_json(of, v, r, mut w),
+            self.write_json_in(list, mo.value, v, r, mut w)
+        }
+        w.end_object()
+        return true
+    }
+
+    fn write_list_tag(self, list: List<Codec>, of: usize, value: Tag, r: Registries, w: mut JsonWriter) -> bool {
+        match value {
+            Tag.List(items) => {
+                w.begin_array()
+                for item in items {
+                    self.write_json_in(list, of, item, r, mut w)
+                }
+                w.end_array()
+                return true
+            },
+            Tag.ByteArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Byte(v), r, mut w)
+                }
+                w.end_array()
+                return true
+            },
+            Tag.IntArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Int(v), r, mut w)
+                }
+                w.end_array()
+                return true
+            },
+            Tag.LongArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Long(v), r, mut w)
+                }
+                w.end_array()
+                return true
+            },
+            _ => return false,
+        }
+    }
+
+    fn write_compact_tag(self, list: List<Codec>, of: usize, value: Tag, r: Registries, w: mut JsonWriter) {
+        match value {
+            Tag.List(items) => {
+                for item in items {
+                    if not self.reads_check(list, of, item, r) {
+                        self.write_json_in(list, of, value, r, mut w)
+                        return
+                    }
+                }
+                w.begin_array()
+                for item in items {
+                    self.write_json_in(list, of, item, r, mut w)
+                }
+                w.end_array()
+                return
+            },
+            Tag.ByteArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Byte(v), r) {
+                        self.write_json_in(list, of, value, r, mut w)
+                        return
+                    }
+                }
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Byte(v), r, mut w)
+                }
+                w.end_array()
+                return
+            },
+            Tag.IntArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Int(v), r) {
+                        self.write_json_in(list, of, value, r, mut w)
+                        return
+                    }
+                }
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Int(v), r, mut w)
+                }
+                w.end_array()
+                return
+            },
+            Tag.LongArray(a) => {
+                for v in a {
+                    if not self.reads_check(list, of, Tag.Long(v), r) {
+                        self.write_json_in(list, of, value, r, mut w)
+                        return
+                    }
+                }
+                w.begin_array()
+                for v in a {
+                    self.write_json_in(list, of, Tag.Long(v), r, mut w)
+                }
+                w.end_array()
+                return
+            },
+            _ => {
+                self.write_json_in(list, of, value, r, mut w)
+                return
+            },
+        }
+    }
+
+    fn write_holders_tag(self, h: HolderCodec, value: Tag, r: Registries, w: mut JsonWriter) {
+        match value {
+            Tag.List(items) => {
+                w.begin_array()
+                for item in items {
+                    self.write_holder(h, item, r, mut w)
+                }
+                w.end_array()
+            },
+            Tag.ByteArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_holder(h, Tag.Byte(v), r, mut w)
+                }
+                w.end_array()
+            },
+            Tag.IntArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_holder(h, Tag.Int(v), r, mut w)
+                }
+                w.end_array()
+            },
+            Tag.LongArray(a) => {
+                w.begin_array()
+                for v in a {
+                    self.write_holder(h, Tag.Long(v), r, mut w)
+                }
+                w.end_array()
+            },
+            _ => self.write_holder(h, value, r, mut w),
+        }
+    }
+
+    // A record's fields, or a dispatched kind's, as an object: each value written with its
+    // field's codec, in the compound's order, but what only Calcite's memory holds.
+    fn write_fields(self, list: List<Codec>, at: usize, value: Tag, r: Registries, w: mut JsonWriter) {
+        let Tag.Compound(m) = value else {
+            w.tree(value.to_json())
+            return
+        }
+        w.begin_object()
+        if let Codec.Dispatch(kinds) = list[at] {
+            let kind_rec = self.resolve_dispatch_record(at, kinds, m)
+            for (k, v) in m {
+                if is_hidden(k, v) {
+                    continue
+                }
+                w.name(k)
+                let of: usize? = if k == kinds.key {
+                    some(kinds.by)
+                } else if let rec = kind_rec {
+                    self.field_codec_in(list, rec, k, m)
+                } else {
+                    none
+                }
+                match of {
+                    some(c) => self.write_json_in(list, c, v, r, mut w),
+                    none => w.tree(v.to_json()),
+                }
+            }
+            w.end_object()
+            return
+        }
+        for (k, v) in m {
+            if is_hidden(k, v) {
+                continue
+            }
+            w.name(k)
+            match self.field_codec_in(list, at, k, m) {
+                some(of) => self.write_json_in(list, of, v, r, mut w),
                 none => w.tree(v.to_json()),
             }
         }
@@ -1917,45 +2844,14 @@ impl Codecs {
     }
 }
 
-// The elements of a list or an array, each its own tag, or `none` for anything else.
-fn elements(value: Tag) -> List<Tag>? {
-    return match value {
-        Tag.List(items) => some(items.copy()),
-        Tag.ByteArray(a) => {
-            var out = List<Tag>()
-            for v in a {
-                out.push(Tag.Byte(v))
-            }
-            some(out)
-        },
-        Tag.IntArray(a) => {
-            var out = List<Tag>()
-            for v in a {
-                out.push(Tag.Int(v))
-            }
-            some(out)
-        },
-        Tag.LongArray(a) => {
-            var out = List<Tag>()
-            for v in a {
-                out.push(Tag.Long(v))
-            }
-            some(out)
-        },
-        _ => none,
-    }
-}
-
 // Whether the registry `name` is one vanilla loads with a server's resources, after the ones a
 // data pack's other entries are read with, so `RegistryOps` has no lookup for it while they're
 // read and none of its entries can be named then, only given in full.
 fn reloadable(name: String) -> bool {
-    for r in ["loot_table", "predicate", "item_modifier", "slot_source", "context_float_provider", "context_int_provider"] {
-        if name == "minecraft:{r}" {
-            return true
-        }
+    return match name {
+        "minecraft:loot_table" | "minecraft:predicate" | "minecraft:item_modifier" | "minecraft:slot_source" | "minecraft:context_float_provider" | "minecraft:context_int_provider" => true,
+        _ => false,
     }
-    return false
 }
 
 // A map's key as its `toString` shows it in a duplicate's message.
@@ -1989,8 +2885,8 @@ pub fn after(before: own String?, next: own Read) -> Read {
 }
 
 // The entry `key` of `registry`, which `h` reads, or the error for one that isn't there.
-fn known(registry: Registry, h: HolderCodec, key: Identifier) -> Read {
-    if registry.network_id(key) == none {
+fn known(registry: Registry, h: HolderCodec, key: Identifier, plugins: bool = true) -> Read {
+    if registry.network_id(key) == none and (not plugins or registry.tagged_id(key) == none) {
         if h.kind == HolderKind.ByName {
             return Read.bad("Unknown registry key in ResourceKey[minecraft:root / {h.registry}]: {key.to_string()}")
         }
@@ -2060,7 +2956,8 @@ pub fn same(a: Tag, b: Tag) -> bool {
                         return false
                     }
                     for (k, v) in x {
-                        if not y.contains(k) or not same(v, y[k]) {
+                        let w = y.find(k) else return false
+                        if not same(v, w) {
                             return false
                         }
                     }

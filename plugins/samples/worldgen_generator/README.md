@@ -6,7 +6,7 @@ A generator for the whole Overworld: continents and seas, mountain ranges worn d
 
 1. Put `calx.toml` and `worldgen_generator.calx` in `plugins/worldgen_generator/`, with `worldgen_generator.toml` beside them as `plugin.toml`.
 2. Copy the SDK to `plugins/sdk` and set the `calcite` path in `calx.toml` to `../sdk`.
-3. Set `compile-source-plugins=true` and `trusted-source-plugins=worldgen_generator` in `calcite.properties`. Leave the plugin out of `trusted-plugins`: a prebuilt native library can't generate terrain.
+3. Set `compile-source-plugins=true` and `trusted-source-plugins=worldgen_generator` in `calcite.properties`. Leave the plugin out of `trusted-plugins`.
 4. In `plugins/capabilities.toml`, give the chunks that erode new land more time:
 
 ```toml

@@ -24,6 +24,19 @@ export function localizedPath(path: string, locale: Locale = DEFAULT_LOCALE): st
 
 export const readLocalized = (path: string, locale: Locale = DEFAULT_LOCALE) => read(localizedPath(path, locale));
 
+/** The guide's pictures, each a PNG, served at `/docs-media/<name>`. */
+const PICTURES = 'docs/guide/images';
+export const pictureNames = () => readdirSync(join(ROOT, PICTURES)).filter((f) => f.endsWith('.png'));
+export const readPicture = (name: string) => readFileSync(join(ROOT, PICTURES, name));
+
+/** The address of the picture at `path` in the repo, and its size in pixels, from the PNG's header. */
+export function pictureAt(path: string): { src: string; width: number; height: number } {
+	const name = posix.basename(path);
+	if (posix.dirname(path) !== PICTURES || !pictureNames().includes(name)) throw new Error(`${path}: the guide's pictures are PNG files in ${PICTURES}/`);
+	const png = readPicture(name);
+	return { src: `/docs-media/${name}`, width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
 export interface Doc {
 	slug: string;
 	/** Canonical repo path (used for link resolution and git metadata). */
@@ -61,10 +74,27 @@ function doc(slug: string, path: string, group: string, locale: Locale = DEFAULT
 	return { slug, path, sourcePath, group, title: meta.title ?? h1, description: first, body: `# ${h1}\n\n${cut < 0 ? '' : rest.slice(cut + 2)}` };
 }
 
-// When a file last changed, from git, as an ISO date. Nothing in a shallow clone, where a file
-// untouched since the clone's oldest commit would look as new as that commit, or without git.
+/** The dates of the pages in site/changed.json, which deploy/store/store.calx writes as it builds
+ *  the image, since that has no git history. None without the file, or for what isn't a date. */
+export function writtenDates(text: string): Map<string, string> {
+	let all: unknown;
+	try {
+		all = JSON.parse(text);
+	} catch {
+		return new Map();
+	}
+	if (typeof all !== 'object' || all === null || Array.isArray(all)) return new Map();
+	return new Map(
+		Object.entries(all).filter((e): e is [string, string] => typeof e[1] === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/.test(e[1]) && !Number.isNaN(Date.parse(e[1]))),
+	);
+}
+
+// When a file last changed, from git, as an ISO date. In a shallow clone, where a file untouched
+// since the clone's oldest commit would look as new as that commit, or without git, it's the date
+// site/changed.json gives, or none.
 const changes = new Map<string, string | undefined>();
 let shallow: boolean | undefined;
+let written: Map<string, string> | undefined;
 export function changed(path: string): string | undefined {
 	if (changes.has(path)) return changes.get(path);
 	let at: string | undefined;
@@ -74,6 +104,11 @@ export function changed(path: string): string | undefined {
 		if (!shallow) at = git('log', '-1', '--format=%cI', '--', path) || undefined;
 	} catch {
 		shallow = true;
+	}
+	if (shallow) {
+		const file = join(process.cwd(), 'changed.json');
+		written ??= writtenDates(existsSync(file) ? readFileSync(file, 'utf8') : '');
+		at = written.get(path);
 	}
 	changes.set(path, at);
 	return at;
@@ -157,14 +192,38 @@ export function differences(): Difference[] {
 		});
 }
 
-let DECISIONS: Map<string, string> | undefined;
+export interface Decision {
+	/** What's shown when its id is pointed at. */
+	said: string;
+	/** The file in the repo that has it. */
+	path: string;
+}
 
-/** The decision log's entries by id, as "Topic: the decision", for the pages that cite them. */
-export function decisions(): Map<string, string> {
-	if (!DECISIONS) {
-		DECISIONS = new Map();
-		for (const m of read('docs/decisions.md').matchAll(/^\| (D\d+) \| [^|]+ \| ([^|]+) \| ([^|]+) \|/gm)) DECISIONS.set(m[1], `${m[2].trim()}: ${m[3].trim()}`);
-	}
+/** The decisions that are rows of docs/decisions.md, by id. A long one is told by its topic alone,
+ *  which then says what was decided. */
+export function decisionRows(text: string): [string, Decision][] {
+	return [...text.matchAll(/^\| (D\d+) \| [^|]+ \| ([^|]+) \| ([^|]+) \|/gm)].map((m) => {
+		const [topic, choice] = [m[2].trim(), m[3].trim()];
+		return [m[1], { said: choice.length > 300 ? topic : `${topic}: ${choice}`, path: 'docs/decisions.md' }];
+	});
+}
+
+/** The decision in a file of its own in docs/decisions/, by its heading: "# D2560: What was decided". */
+export function decisionFile(text: string, path: string): [string, Decision][] {
+	const m = /^# (D\d+): (.+)/.exec(text);
+	return m ? [[m[1], { said: m[2].trim(), path }]] : [];
+}
+
+let DECISIONS: Map<string, Decision> | undefined;
+
+/** Every decision by id, for the pages that cite them. */
+export function decisions(): Map<string, Decision> {
+	DECISIONS ??= new Map([
+		...decisionRows(read('docs/decisions.md')),
+		...readdirSync(join(ROOT, 'docs/decisions'))
+			.filter((f) => /^D\d+\.md$/.test(f))
+			.flatMap((f) => decisionFile(read(`docs/decisions/${f}`), `docs/decisions/${f}`)),
+	]);
 	return DECISIONS;
 }
 
@@ -239,7 +298,7 @@ export function phases(plan = read('docs/PLAN.md')): { phases: Phase[]; passed: 
 
 /** A section of a Markdown file: from its heading to the next heading as high or higher, without
  *  the heading itself. Matches either an exact heading line or an explicit `{#id}` / slugified id. */
-export function section(md: string, headingOrId: string): string {
+export function section(md: string, headingOrId: string, { includeHeading = false } = {}): string {
 	const lines = md.split('\n');
 	const isId = headingOrId.startsWith('#') && !headingOrId.startsWith('##') && !headingOrId.includes(' ');
 	const wantId = isId ? headingOrId.slice(1) : null;
@@ -253,7 +312,7 @@ export function section(md: string, headingOrId: string): string {
 		return id === wantId;
 	});
 	if (at < 0) throw new Error(`no "${headingOrId}" heading to show on the site`);
-	const level = /^#+/.exec(lines[at].trim())![0].length, out: string[] = [];
+	const level = /^#+/.exec(lines[at].trim())![0].length, out: string[] = includeHeading ? [lines[at]] : [];
 	let fenced = false;
 	for (const l of lines.slice(at + 1)) {
 		if (l.startsWith('```')) fenced = !fenced;
@@ -272,7 +331,7 @@ export interface Sample {
 	code: string;
 }
 
-/** The five sample plugins, from plugins/samples/README.md's table, with their code. */
+/** The sample plugins from the table in plugins/samples/README.md, with their code. */
 export function samples(locale: Locale = DEFAULT_LOCALE): Sample[] {
 	const index = readLocalized('plugins/samples/README.md', locale);
 	return [...index.matchAll(/^\| ([^|]+) \| ([^|]+) \| \[`([^`]+)`\]\(([^)]+)\) \|$/gm)].map((m) => {
@@ -309,10 +368,10 @@ export interface Uptime {
 		rolled: number;
 		offRolled: number;
 		offRuns: number;
-		/** Whether no crash with the parts on duplicated or lost an item, and how many of how many
-		 *  items the kills with them off duplicated, as "15 to 25 of 36". */
+		/** Whether no crash with the parts on duplicated or lost an item, and the fewest and most
+		 *  items the kills with them off duplicated, of `total`. */
 		noneLost: boolean;
-		offDuplicated: string;
+		offDuplicated: { low: number; high: number; total: number };
 	};
 }
 
@@ -344,6 +403,9 @@ export function uptime(): Uptime {
 	if (!runs || !offRuns) throw fail('the line under "What a crash costs a player"');
 	const lostRow = row('Items duplicated or lost');
 
+	const dup = /^(\d+) to (\d+) of (\d+) duplicated$/.exec(lostRow[off]);
+	if (!dup) throw fail('the crash table\'s "Items duplicated or lost" row');
+
 	return {
 		restart,
 		crash: {
@@ -353,7 +415,7 @@ export function uptime(): Uptime {
 			offRolled: Math.max(...rolledRows.map((r) => pair(r[off])[1])),
 			offRuns,
 			noneLost: on.every((i) => lostRow[i] === 'None'),
-			offDuplicated: /^(.+ of \d+) duplicated$/.exec(lostRow[off])?.[1] ?? (() => { throw fail('the crash table\'s "Items duplicated or lost" row'); })(),
+			offDuplicated: { low: Number(dup[1]), high: Number(dup[2]), total: Number(dup[3]) },
 		},
 	};
 }

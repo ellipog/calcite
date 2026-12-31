@@ -1,0 +1,218 @@
+/// What the graphics card is given to do, and how it goes to the helper process that has it
+/// done: little-endian numbers and length-prefixed bytes over its standard input and output.
+module gpu.plan
+
+import server.i18n.{CardFault, Locale}
+
+/// A kernel run over `items` things of each chunk, or, `once`, over `items` by `once` things as
+/// the plan is set up. `args` are the plan's buffers.
+pub struct Pass {
+    pub kernel: String
+    pub items: usize
+    pub once: usize = 0
+    pub args: List<usize>
+}
+
+/// A program for the card and its buffers. They're numbered: the chunks' positions first, two
+/// 32-bit integers each, then the constants, then those filled once, then those of each chunk.
+pub struct Plan {
+    pub source: String = String()
+    pub options: String = String()
+    pub doubles: bool = false
+    pub constants: List<List<u8>> = List<List<u8>>()
+    /// The bytes of each buffer that's filled once.
+    pub once: List<usize> = List<usize>()
+    /// The bytes a chunk of each buffer the chunks have a part of.
+    pub each: List<usize> = List<usize>()
+    pub passes: List<Pass> = List<Pass>()
+    /// The buffers read back, in order, each of them one of `each`'s.
+    pub outputs: List<usize> = List<usize>()
+    /// The most chunks at once.
+    pub most: usize = 256
+}
+
+impl Plan {
+    /// The bytes that come back for a chunk.
+    pub fn result_bytes(self) -> usize {
+        var n: usize = 0
+        for o in self.outputs {
+            n += self.each[o - 1 - self.constants.len() - self.once.len()]
+        }
+        return n
+    }
+
+    pub fn write(self, out: mut List<u8>) {
+        put_text(mut out, self.source)
+        put_text(mut out, self.options)
+        put_u32(mut out, if self.doubles { 1u32 } else { 0u32 })
+        put_count(mut out, self.constants.len())
+        for c in self.constants {
+            put_count(mut out, c.len())
+            out.extend(c)
+        }
+        put_sizes(mut out, self.once)
+        put_sizes(mut out, self.each)
+        put_count(mut out, self.passes.len())
+        for p in self.passes {
+            put_text(mut out, p.kernel)
+            put_count(mut out, p.items)
+            put_count(mut out, p.once)
+            put_sizes(mut out, p.args)
+        }
+        put_sizes(mut out, self.outputs)
+        put_count(mut out, self.most)
+    }
+
+    /// The plan `r` holds, or none where it isn't one.
+    pub fn read(r: mut Reader) -> Plan? {
+        var p = Plan()
+        p.source = r.text()
+        p.options = r.text()
+        p.doubles = r.u32() != 0
+        for _ in 0..r.count() {
+            if r.bad { return none }
+            p.constants.push(r.bytes())
+        }
+        p.once = r.sizes()
+        p.each = r.sizes()
+        for _ in 0..r.count() {
+            if r.bad { return none }
+            let kernel = r.text()
+            let items = r.count()
+            let once = r.count()
+            p.passes.push(Pass { kernel: kernel, items: items, once: once, args: r.sizes() })
+        }
+        p.outputs = r.sizes()
+        p.most = r.count()
+        if r.bad or p.most == 0 { return none }
+        let first = 1 + p.constants.len() + p.once.len()
+        for o in p.outputs {
+            if o < first or o >= first + p.each.len() { return none }
+        }
+        for pass in p.passes {
+            for a in pass.args {
+                if a >= first + p.each.len() { return none }
+            }
+        }
+        return some(p)
+    }
+}
+
+/// Reads what the functions below write. `bad` once it's been asked for more than there is.
+pub struct Reader {
+    from: List<u8>
+    at: usize = 0
+    pub bad: bool = false
+}
+
+impl Reader {
+    pub fn new(from: own List<u8>) -> Reader {
+        return Reader { from: from }
+    }
+
+    pub fn u32(mut self) -> u32 {
+        if self.bad or self.at + 4 > self.from.len() {
+            self.bad = true
+            return 0
+        }
+        let v = u32_of(self.from, self.at)
+        self.at += 4
+        return v
+    }
+
+    pub fn count(mut self) -> usize {
+        return usize(self.u32())
+    }
+
+    pub fn bytes(mut self) -> List<u8> {
+        let n = self.count()
+        if self.bad or n > self.from.len() - self.at {
+            self.bad = true
+            return []
+        }
+        let b = self.from[self.at..self.at + n].copy()
+        self.at += n
+        return b
+    }
+
+    pub fn text(mut self) -> String {
+        if let s = String.from_utf8(self.bytes()) {
+            return s
+        }
+        self.bad = true
+        return String()
+    }
+
+    /// What `put_fault` wrote, or none where it isn't that.
+    pub fn fault(mut self) -> CardFault? {
+        let kind = self.u32()
+        let a = self.text()
+        let b = self.text()
+        if self.bad {
+            return none
+        }
+        return match kind {
+            0 => some(CardFault.Other(a)),
+            1 => some(CardFault.NoDriver),
+            2 => some(CardFault.NoCard),
+            3 => some(CardFault.NoneCalled(a, b)),
+            4 => some(CardFault.Inexact(a)),
+            5 => some(CardFault.NoDoubles(a)),
+            6 => some(CardFault.TwoAnswers),
+            _ => none,
+        }
+    }
+
+    pub fn sizes(mut self) -> List<usize> {
+        var out = List<usize>()
+        for _ in 0..self.count() {
+            if self.bad { return out }
+            out.push(self.count())
+        }
+        return out
+    }
+}
+
+pub fn u32_of(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+pub fn put_u32(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 24))
+}
+
+pub fn put_count(out: mut List<u8>, v: usize) {
+    put_u32(mut out, u32.wrap(v))
+}
+
+pub fn put_text(out: mut List<u8>, s: String) {
+    let b = s.to_bytes()
+    put_count(mut out, b.len())
+    out.extend(b)
+}
+
+/// Why the helper can't go on: what it knows by a number, and whatever else as it's put in English.
+pub fn put_fault(out: mut List<u8>, fault: CardFault) {
+    let (kind, a, b) = match fault {
+        CardFault.NoDriver => (1u32, String(), String()),
+        CardFault.NoCard => (2u32, String(), String()),
+        CardFault.NoneCalled(want, names) => (3u32, want.copy(), names.copy()),
+        CardFault.Inexact(name) => (4u32, name.copy(), String()),
+        CardFault.NoDoubles(name) => (5u32, name.copy(), String()),
+        CardFault.TwoAnswers => (6u32, String(), String()),
+        other => (0u32, other.words(Locale.En), String()),
+    }
+    put_u32(mut out, kind)
+    put_text(mut out, a)
+    put_text(mut out, b)
+}
+
+fn put_sizes(out: mut List<u8>, v: List<usize>) {
+    put_count(mut out, v.len())
+    for n in v {
+        put_count(mut out, n)
+    }
+}

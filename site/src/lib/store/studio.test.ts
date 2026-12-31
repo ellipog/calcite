@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { AppRouterContext } from 'next/dist/shared/lib/app-router-context.shared-runtime';
+import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime';
+import { LocaleProvider } from '@/components/locale-provider';
+import { StoreProvider } from '@/components/store/context';
+import { DraftForm, problemLine } from '@/components/store/studio/draft';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
-import { ReleaseRow } from '@/components/store/studio/project';
+import { ProjectStudio, ReleaseRow, RemovalNotes } from '@/components/store/studio/project';
 import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
+import { CLIENT_NB } from '@/lib/i18n/client-nb';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
@@ -16,11 +23,13 @@ import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_SV } from '@/lib/i18n/store-sv';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { read, ROOT } from '@/lib/repo';
-import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
+import { change, csv, daily, dailyActivity, dailyRate, dates, ownUploads, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
+import { acceptCredit, creditError, credits, inviteCredit, removeCredit } from './credits';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
+	draft as loadDraft,
 	draftOf,
 	drafts,
 	draftProblems,
@@ -33,6 +42,7 @@ import {
 	isDirty,
 	revertEdits,
 	undoEdit,
+	wholeOf,
 	withEdit,
 	isPageLink,
 	linesOf,
@@ -42,7 +52,9 @@ import {
 	galleryOf,
 	iconOf,
 	labelOf,
+	listedDraftOf,
 	listOf,
+	maintained,
 	mediaSrc,
 	moved,
 	moveGallery,
@@ -50,7 +62,11 @@ import {
 	profileOf,
 	profileProblems,
 	projectsOf,
-	removeDraft,
+	publisherName,
+	refusedField,
+	refusedProfileField,
+	removalOf,
+	removeProject,
 	RESERVED_IDS,
 	runCropSave,
 	saveDraft,
@@ -61,8 +77,13 @@ import {
 	tomlString,
 	uploadBundle,
 	uploads,
+	takeOut,
+	withdrawUpload,
 	type Draft,
 	type MediaItem,
+	type Removal,
+	ownedByAnother,
+	readsMedia,
 	type Upload,
 	TRAILER_MB,
 	trailerOf,
@@ -70,7 +91,7 @@ import {
 } from './studio';
 import { clock, nextRate, RATES, seekStep } from './player';
 import { STORE_BASE, studioPath } from './config';
-import { CATEGORIES } from './listing';
+import { CATEGORIES, DIRECTORY_LOCALES, editorLocale } from './listing';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -108,20 +129,58 @@ function upload(over: Partial<Upload> = {}): Upload {
 		tag: null,
 		revoked_reason: null,
 		taken_down: false,
+		by_creator: false,
+		another_owns: false,
+		own_upload: true,
 		...over,
 	};
 }
 
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
 
+const STUDIO = {
+	token: 'tok',
+	account: { provider: 'github' as const, account_id: '1' },
+	publisher: 'Cy',
+	verified: false,
+	uploads: [],
+	projects: [],
+	drafts: [],
+	opened: new Map<string, Draft>(),
+	openDraft: async () => {},
+	saveDraft: async (x: Draft) => x,
+	removeProject: async () => true as const,
+	withdraw: async () => {},
+	takeOut: async () => true,
+	profile: emptyProfile(),
+	saveProfile: async () => {},
+	reload: async () => {},
+	version: 0,
+	run: async () => true,
+	fail: () => {},
+	busy: false,
+};
+
 test('draft translations round-trip as optional bundle metadata', () => {
-	const translated = draft({ translations: { ja: { name: ' お茶 ', description: '# お茶' }, es: { summary: ' ' } } });
+	const translated = draft({ translations: { ja: { name: ' お茶 ', description: '# お茶' }, es: { summary: ' ' }, pl: { summary: ' Wróć do domu. ' } } });
 	const fields = fieldsOf(translated);
-	assert.deepEqual(fields.translations, { ja: { name: 'お茶', description: '# お茶' } });
+	assert.deepEqual(fields.translations, { ja: { name: 'お茶', description: '# お茶' }, pl: { summary: 'Wróć do domu.' } });
 	assert.deepEqual(draftOf({ ...fields, id: translated.id, revision: 1 })?.translations, fields.translations);
 	assert.match(directoryToml(translated), /translations_file = "assets\/translations\.json"/);
 	assert.doesNotMatch(directoryToml(draft()), /translations_file/);
 	assert.deepEqual(draftOf({ id: translated.id, revision: 1 })?.translations, {});
+});
+
+test('a reader language outside the directory starts the editor in English and never enters the bundle', () => {
+	assert.deepEqual(DIRECTORY_LOCALES, ['en', 'zh', 'ja', 'es', 'pt', 'nb', 'sv', 'de', 'pl']);
+	for (const locale of DIRECTORY_LOCALES) assert.equal(editorLocale(locale), locale);
+	assert.equal(editorLocale('ru'), 'en');
+	const translations = { ru: { name: 'Reader only', description: '# Other' }, ja: { name: ' ' } };
+	const d = draft({ description: '# Default\n', translations });
+	assert.equal(fieldsOf(d).description, d.description);
+	assert.equal(fieldsOf(d).translations, null);
+	assert.doesNotMatch(directoryToml(d), /translations_file/);
+	assert.deepEqual(draftOf({ id: d.id, revision: 1, translations })?.translations, {});
 });
 
 function media(over: Partial<MediaItem>): MediaItem {
@@ -153,6 +212,47 @@ test('a bundle goes up as its bytes, with the form token', async () => {
 	const headers = sent[0].init.headers as Record<string, string>;
 	assert.equal(headers['Content-Type'], 'application/octet-stream');
 	assert.equal(headers['X-Form-Token'], 'tok');
+});
+
+test('credits keep the publisher list separate from the inbox and reply to a specific invitation', async () => {
+	const publisher = { provider: 'github', account_id: '1', login: 'owner' };
+	const creator = { provider: 'github', account_id: '2', login: null };
+	const invitation = { id: 'teacup', credit: 17, publisher, creator, accepted: false };
+	const list = { credits: [invitation] };
+	const sent = fake([list, list, { changed: true }]);
+	assert.deepEqual(await credits('teacup'), [invitation]);
+	assert.deepEqual(await credits(), [invitation]);
+	await inviteCredit('tok', 'teacup', 'ann');
+	await acceptCredit('tok', 17);
+	await removeCredit('tok', 17);
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', '/api/v1/ids/teacup/credits'],
+			['GET', '/api/v1/credits'],
+			['POST', '/api/v1/ids/teacup/credits'],
+			['POST', '/api/v1/credits/17/accept'],
+			['DELETE', '/api/v1/credits/17'],
+		],
+	);
+	assert.equal(sent[2].init.body, JSON.stringify({ login: 'ann' }));
+	for (const s of sent.slice(2)) assert.equal(new Headers(s.init.headers).get('X-Form-Token'), 'tok');
+
+	for (const row of [null, { ...invitation, accepted: 'false' }, { ...invitation, credit: 0 }, { ...invitation, id: 'other' }, { ...invitation, creator: publisher }]) {
+		fake([{ credits: [row] }]);
+		await assert.rejects(credits('teacup'), TypeError);
+	}
+});
+
+test('Studio explains invitation errors and leaves session and network failures to the shell', () => {
+	assert.equal(creditError(new ApiError(400, 'bad_request', '')), 'unknown');
+	assert.equal(creditError(new ApiError(404, 'unknown_login', '')), 'unknown');
+	assert.equal(creditError(new ApiError(404, 'not_found', '')), 'conflict');
+	assert.equal(creditError(new ApiError(409, 'credit_conflict', '')), 'conflict');
+	assert.equal(creditError(new ApiError(409, 'credit_limit', '')), 'limit');
+	assert.equal(creditError(new ApiError(409, 'self_invite', '')), 'self');
+	assert.equal(creditError(new ApiError(401, 'signed_out', '')), null);
+	assert.equal(creditError(new TypeError()), null);
 });
 
 test('creator keys go through the session routes, writes with the form token', async () => {
@@ -389,13 +489,63 @@ test('a draft is checked as the directory checks its table', () => {
 	assert.deepEqual(draftProblems(draft({ summary: '字'.repeat(256) }), cats), [], 'characters, not bytes');
 	assert.deepEqual(draftProblems(draft({ tags: ['a', 'b', 'c', 'd', 'e', 'f'] }), cats), [{ field: 'tags', kind: 'tags', max: 5 }]);
 	assert.deepEqual(draftProblems(draft({ tags: ['Tea'] }), cats), [{ field: 'tags', kind: 'format' }]);
-	assert.deepEqual(draftProblems(draft({ source: 'http://example.org/x' }), cats), [{ field: 'source', kind: 'format' }]);
 	assert.deepEqual(draftProblems(draft({ calcite: '1.0' }), cats), [{ field: 'calcite', kind: 'format' }]);
 	assert.deepEqual(draftProblems(draft({ description: 'x'.repeat(20001) }), cats), [{ field: 'description', kind: 'long', max: 20000 }]);
 	assert.deepEqual(
 		draftProblems(draft({ port: true }), cats).map((p) => p.field),
-		['upstream', 'projectPage', 'permission'],
+		['authors', 'maintainers', 'upstream', 'projectPage', 'permission'],
 	);
+});
+
+test('a draft the directory would refuse names the field instead of being sent', () => {
+	const cats = ['utility'];
+	const port = (over: Partial<Draft> = {}) =>
+		draft({ port: true, upstream: 'Old Teacup', projectPage: 'https://example.org/mod/teacup', authors: ['Ann', 'Bo'], maintainers: ['Cy'], permission: 'MIT', ...over });
+	assert.deepEqual(draftProblems(port(), cats), []);
+	// and names who maintains it
+	assert.equal(fieldsOf(port({ maintainers: ['Cy', 'Di'] })).maintainers, 'Cy, Di');
+	assert.equal(fieldsOf(port({ maintainers: [] })).maintainers, null);
+	assert.deepEqual(draftProblems(port({ maintainers: [] }), cats), [{ field: 'maintainers', kind: 'required' }]);
+	assert.deepEqual(draftProblems(port({ maintainers: ['c'.repeat(257)] }), cats), [{ field: 'maintainers', kind: 'long', max: 256 }]);
+	assert.deepEqual(draftProblems(port({ maintainers: ['Cy ​'] }), cats), [{ field: 'maintainers', kind: 'hidden' }]);
+	// a port credits its original authors, and a plugin has none to credit
+	assert.equal(fieldsOf(port({ authors: [] })).authors, null);
+	assert.deepEqual(draftProblems(port({ authors: [] }), cats), [{ field: 'authors', kind: 'required' }]);
+	assert.deepEqual(draftProblems(draft({ authors: [] }), cats), []);
+	// the directory keeps them as one text, joined
+	assert.deepEqual(draftProblems(port({ authors: ['a'.repeat(127), 'b'.repeat(127)] }), cats), []);
+	assert.deepEqual(draftProblems(port({ authors: ['a'.repeat(127), 'b'.repeat(128)] }), cats), [{ field: 'authors', kind: 'long', max: 256 }]);
+	for (const field of ['upstream', 'permission'] as const) {
+		assert.deepEqual(draftProblems(port({ [field]: 'x'.repeat(257) }), cats), [{ field, kind: 'long', max: 256 }]);
+	}
+
+	const refused = ['http://example.org/x', 'https://example.org/x#readme', 'https://example.org/x?tab=readme', 'https://example.org:8443/x', 'https://localhost/x', `https://example.org/${'a'.repeat(237)}`];
+	for (const field of ['source', 'homepage', 'issues'] as const) {
+		for (const link of refused) assert.deepEqual(draftProblems(draft({ [field]: link }), cats), [{ field, kind: 'link' }], link);
+		for (const link of ['https://example.org', ' https://example.org/x ', ' ']) assert.deepEqual(draftProblems(draft({ [field]: link }), cats), [], link);
+	}
+	for (const link of [...refused, 'https://example.org', 'https://example.org/x.jar']) {
+		assert.deepEqual(draftProblems(port({ projectPage: link }), cats), [{ field: 'projectPage', kind: 'link' }], link);
+	}
+
+	// a pasted space around a link goes when it's saved
+	const spaced = port({ projectPage: ' https://example.org/mod/teacup ', trailer: ' https://example.org/trailer ' });
+	assert.deepEqual(draftProblems(spaced, cats), []);
+	assert.deepEqual([fieldsOf(spaced).upstream, fieldsOf(spaced).trailer], ['https://example.org/mod/teacup', 'https://example.org/trailer']);
+
+	// invisible characters, such as the one that ends the red heart emoji
+	const heart = '\u2764\uFE0F';
+	for (const field of ['name', 'summary', 'license', 'description', 'upstream', 'permission'] as const) {
+		assert.deepEqual(draftProblems(port({ [field]: `Tea ${heart}` }), cats), [{ field, kind: 'hidden' }]);
+	}
+	assert.deepEqual(draftProblems(port({ authors: ['Ann', heart] }), cats), [{ field: 'authors', kind: 'hidden' }]);
+	assert.deepEqual(draftProblems(draft({ commands: ['/tea \u200B'] }), cats), [{ field: 'commands', kind: 'hidden' }]);
+	for (const field of ['name', 'summary', 'description'] as const) {
+		assert.deepEqual(draftProblems(draft({ translations: { es: { [field]: 'Té' }, ja: { [field]: heart } } }), cats), [{ field, kind: 'hidden', locale: 'ja' }]);
+	}
+	assert.deepEqual(draftProblems(draft({ summary: 'Tea\nand cups' }), cats), [{ field: 'summary', kind: 'hidden' }], 'a summary is one line');
+	const lines = 'Tea \u{1F375}\n\t\\ cups\r\n';
+	assert.deepEqual(draftProblems(draft({ description: lines, translations: { ja: { description: lines } } }), cats), []);
 });
 
 test('a draft makes the [directory] table packaging.md describes', () => {
@@ -419,9 +569,127 @@ test('a draft makes the [directory] table packaging.md describes', () => {
 			'',
 		].join('\n'),
 	);
-	const port = directoryToml(draft({ port: true, upstream: 'Teacup', projectPage: 'https://example.org/teacup', authors: ['Ann'], permission: 'MIT' }));
-	assert.match(port, /\n\[directory\.port\]\nupstream = "Teacup"\nproject_page = "https:\/\/example.org\/teacup"\nauthors = \["Ann"\]\nmaintainers = \[\]\nlicense_or_permission = "MIT"\n/);
 	assert.deepEqual(listOf(' a, b,,a , c '), ['a', 'b', 'c']);
+});
+
+const PORT = {
+	port: true, tags: ['tea', 'cups'], source: 'https://example.org/src', license: 'MIT', commands: ['/tea <cup>'], trailer: 'https://example.org/trailer',
+	upstream: 'Old Teacup', projectPage: 'https://example.org/mod/teacup', authors: ['Ann', 'Bo'], permission: 'MIT',
+};
+
+test("a complete port's table is the one the bundle check passes", () => {
+	const port = maintained(draft(PORT), 'Cy "Kettle" Works');
+	assert.deepEqual(draftProblems(port, ['utility']), []);
+	// src/test/plugin_directory_inspect.calx checks this one as a bundle's
+	const checked = /const STUDIO_PORT: str = #"\n([^]*?)"#\n/.exec(read('src/test/plugin_directory_inspect.calx'))?.[1];
+	assert.equal(directoryToml(port), checked);
+
+	// a port that names its maintainers keeps them, and a plugin has none
+	assert.deepEqual(maintained(draft({ ...PORT, maintainers: ['Di'] }), 'Cy').maintainers, ['Di']);
+	assert.deepEqual(maintained(draft(), 'Cy').maintainers, []);
+
+	assert.equal(publisherName('Cy', 'cy-login'), 'Cy');
+	assert.equal(publisherName('', 'cy-login'), 'cy-login');
+	assert.equal(publisherName('', null), '');
+	assert.deepEqual(maintained(draft(PORT), publisherName('Kettle, Inc.')).maintainers, ['Kettle Inc.'], 'a name with a comma is one maintainer');
+});
+
+test('a license is an SPDX expression, as the bundle check takes one', () => {
+	const calx = read('src/test/plugin_directory_inspect.calx');
+	const cases = calx.slice(calx.indexOf('fn release_texts()'), calx.indexOf('for (bad, why) in bad_licenses'));
+	const good = JSON.parse(/for good in (\[.*\]) \{/.exec(cases)?.[1] ?? '[]') as string[];
+	const bad = [...cases.matchAll(/^\s*\((?:String\()?"([^"]*)"\)?, "/gm)].map((m) => m[1]);
+	assert.ok(good.length > 7 && bad.length > 26, `${good.length} good, ${bad.length} bad`);
+	for (const license of good) assert.deepEqual(draftProblems(draft({ license }), ['utility']), [], license);
+	for (const license of bad.filter((x) => x.trim())) assert.deepEqual(draftProblems(draft({ license }), ['utility']), [{ field: 'license', kind: 'license' }], license);
+	for (const license of ['MIT License', 'Apache 2.0', 'All rights reserved', 'MIT (ISC)', '(MIT OR ISC', 'MIT WITH LicenseRef-x:y']) {
+		assert.deepEqual(draftProblems(draft({ license }), ['utility']), [{ field: 'license', kind: 'license' }], license);
+	}
+	assert.equal(problemLine(STORE_EN, { field: 'license', kind: 'license' }), 'License must be an SPDX expression, such as MIT or Apache-2.0 OR MIT');
+	for (const license of ['', '  ', ' MIT ', 'MIT AND (ISC OR (Zlib AND 0BSD+)) OR CC0-1.0']) assert.deepEqual(draftProblems(draft({ license }), ['utility']), [], license);
+});
+
+test('the form of a draft waits until the draft is whole, so saving clears none of it', () => {
+	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
+	);
+	const pagesRouter: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { value: { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} } as never };
+	const query = { value: new URLSearchParams({ id: 'teacup', tab: 'listing' }) as never };
+	const whole = draft({ revision: 2, description: '# Long tea' });
+	const listed = listedDraftOf({ ...fieldsOf(whole), kind: 'plugin', id: whole.id })!;
+	const render = (opened: Map<string, Draft>) => {
+		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: projectsOf([], [listed]), drafts: [listed], opened } }, createElement(ProjectStudio));
+		const asked = createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page));
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, router, createElement(pagesRouter.AppRouterContext.Provider, router, asked)));
+	};
+	const waiting = render(new Map());
+	assert.ok(waiting.includes('Teacup') && !waiting.includes('<form'), waiting);
+	const ready = render(new Map([[whole.id, whole]]));
+	assert.ok(ready.includes('<form') && ready.includes('# Long tea'), ready);
+	const old = render(new Map([[whole.id, { ...whole, revision: 1 }]]));
+	assert.ok(!old.includes('<form'), 'nor does it open on an older revision');
+});
+
+test('a plugin another creator owns shows its releases, but no card, preview or media', () => {
+	const pages: typeof import('next/dist/shared/lib/hooks-client-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/hooks-client-context',
+	);
+	const pagesRouter: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { value: { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} } as never };
+	const released = (another_owns: boolean) => projectsOf([upload({ state: 'approved', published_at: NOW, another_owns })], [])[0];
+	const render = (p: ReturnType<typeof released>, tab: string) => {
+		const query = { value: new URLSearchParams({ id: p.id, tab }) as never };
+		const page = createElement(StudioContext.Provider, { value: { ...STUDIO, projects: [p] } }, createElement(ProjectStudio));
+		const asked = createElement(SearchParamsContext.Provider, query, createElement(pages.SearchParamsContext.Provider, query, page));
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, router, createElement(pagesRouter.AppRouterContext.Provider, router, asked)));
+	};
+	const s = STORE_EN.studio;
+	assert.ok(!readsMedia(released(true)) && readsMedia(released(false)));
+	for (const tab of ['overview', 'preview', 'media', 'listing']) {
+		const html = render(released(true), tab);
+		assert.ok(html.includes(s.anotherOwns) && html.includes('>v1.0.0<'), html);
+		for (const owners of ['preview', `>${s.storeCard}<`, `>${s.tabs.media}<`, `>${s.tabs.listing}<`, `>${s.takeOut}<`]) assert.ok(!html.includes(owners), `${tab}: ${owners}`);
+	}
+	const mine = render(released(false), 'overview');
+	assert.ok(mine.includes(`>${s.storeCard}<`) && mine.includes(`>${s.tabs.preview}<`) && mine.includes('card-preview') && !mine.includes(s.anotherOwns), mine);
+	// With only a draft there's no release to say it, so the draft does.
+	const drafted = (another_owns: boolean) => projectsOf([], [listedDraftOf({ id: 'teacup', name: 'Teacup', kind: 'plugin', revision: 1, updated: NOW, another_owns })!])[0];
+	for (const tab of ['overview', 'listing']) {
+		const html = render(drafted(true), tab);
+		assert.ok(html.includes(s.anotherOwns) && !html.includes(`>${s.tabs.listing}<`) && !html.includes(`>${s.storeCard}<`), `${tab}: ${html}`);
+	}
+	const own = render(drafted(false), 'overview');
+	assert.ok(!own.includes(s.anotherOwns) && own.includes(`>${s.tabs.listing}<`), own);
+});
+
+test("a port's form starts with the publisher as its maintainer", () => {
+	// Next's server testing helpers install a require hook. Depending on test order,
+	// useRouter can read the shared context or the Pages runtime's copy.
+	const pages: typeof import('next/dist/shared/lib/app-router-context.shared-runtime') = createRequire(import.meta.url)(
+		'next/dist/server/route-modules/pages/vendored/contexts/app-router-context',
+	);
+	const router = { back() {}, forward() {}, refresh() {}, push() {}, replace() {}, prefetch() {} };
+	const render = (initial: Draft, publisher: string) => {
+		const form = createElement(StudioContext.Provider, { value: { ...STUDIO, publisher } }, createElement(DraftForm, { initial, fixedId: true }));
+		const value = { value: router as never };
+		return renderToStaticMarkup(createElement(AppRouterContext.Provider, value, createElement(pages.AppRouterContext.Provider, value, form)));
+	};
+	const shown = (html: string) => /<input name="maintainers"[^>]* value="([^"]*)"/.exec(html)?.[1];
+	// kept before drafts named their maintainers
+	const old = render(draft({ ...PORT, revision: 1 }), 'Cy');
+	assert.equal(shown(old), 'Cy');
+	assert.ok(old.includes('maintainers = [&quot;Cy&quot;]'), old);
+	assert.ok(!old.includes(STORE_EN.studio.unsaved), 'nothing typed yet');
+	const named = render(draft({ ...PORT, maintainers: ['Di', 'Ed'], revision: 1 }), 'Cy');
+	assert.equal(shown(named), 'Di, Ed');
+	assert.ok(named.includes('maintainers = [&quot;Di&quot;, &quot;Ed&quot;]'), named);
+	assert.equal(shown(render(draft({ ...PORT, revision: 1 }), '')), '');
+	assert.equal(shown(render(draft({ revision: 1 }), 'Cy')), undefined, 'a plugin has no such field');
 });
 
 test('a profile takes https links and an X handle', () => {
@@ -430,6 +698,37 @@ test('a profile takes https links and an X handle', () => {
 		profileProblems({ name: 'x'.repeat(101), bio: 'x'.repeat(301), website: 'javascript:alert(1)', discord: 'http://discord.gg/x', x: 'no spaces' }).map((p) => p.field),
 		['name', 'bio', 'website', 'discord', 'x'],
 	);
+	const p = emptyProfile();
+	for (const field of ['website', 'discord'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'https://example.org/x?y=1' }), [{ field, kind: 'link' }]);
+	for (const field of ['name', 'bio'] as const) assert.deepEqual(profileProblems({ ...p, [field]: 'Ann \u200B' }), [{ field, kind: 'hidden' }]);
+	assert.deepEqual(profileProblems({ ...p, bio: 'Tea\nand cups' }), []);
+});
+
+test('a refusal marks the field it names', async () => {
+	const refusal = (field: string) => new ApiError(400, 'bad_request', `${field} is not valid`, field, "it's blank");
+	assert.deepEqual(refusedField(refusal('repository')), { field: 'source' });
+	assert.deepEqual(refusedField(refusal('original')), { field: 'upstream' });
+	assert.deepEqual(refusedField(refusal('upstream')), { field: 'projectPage' });
+	assert.deepEqual(refusedField(refusal('translations.nb.name')), { field: 'name', locale: 'nb' });
+	for (const field of ['', 'kind', 'revision', 'toString', 'translations', 'translations.nb', 'translations.fr.name', 'translations.ru.description', 'translations.nb.tags']) assert.equal(refusedField(refusal(field)), null, field);
+	assert.equal(refusedField(new TypeError('offline')), null);
+	// every field a draft sends has one on the form, but its kind and revision, and translations as a whole
+	const sent = [...new Set([...Object.keys(fieldsOf(draft())), ...Object.keys(fieldsOf(draft({ revision: 1 })))])];
+	assert.deepEqual(
+		sent.filter((field) => !refusedField(refusal(field))).sort(),
+		['kind', 'revision', 'translations'],
+	);
+	for (const field of ['name', 'bio', 'website', 'discord', 'x'] as const) assert.equal(refusedProfileField(refusal(field)), field);
+	assert.equal(refusedProfileField(refusal('colour')), null);
+
+	fake([{ error: 'bad_request', message: 'tags is not valid', field: 'tags', reason: "number 2: it's over 24 bytes" }], 400);
+	await assert.rejects(saveDraft('tok', draft()), (e: unknown) => {
+		assert.ok(e instanceof ApiError);
+		assert.deepEqual([e.message, e.field, e.reason, refusedField(e)], ['tags is not valid', 'tags', "number 2: it's over 24 bytes", { field: 'tags' }]);
+		return true;
+	});
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(saveDraft('tok', draft()), (e: unknown) => e instanceof ApiError && e.field === '' && e.reason === '' && refusedField(e) === null);
 });
 
 test('performance counts by UTC day, beside the period before', () => {
@@ -450,6 +749,16 @@ test('performance counts by UTC day, beside the period before', () => {
 	assert.deepEqual(timesOf('approvals', list), [NOW]);
 	assert.deepEqual(timesOf('releases', list), [NOW]);
 	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
+});
+
+test("performance leaves out what a plugin's owner before a hand-over uploaded", () => {
+	const before = upload({ version: '1.0.0', state: 'approved', decided_at: NOW, published_at: NOW, own_upload: false });
+	const own = upload({ version: '1.1.0', sha256: 'b'.repeat(64), staged_at: NOW - 2 * DAY, state: 'approved', decided_at: NOW - DAY, published_at: NOW - DAY });
+	const other = upload({ id: 'mug', sha256: 'c'.repeat(64) });
+	assert.deepEqual(ownUploads([before, own, other]), [own, other]);
+	assert.deepEqual(ownUploads([before, own, other], 'teacup'), [own]);
+	const counted = (metric: 'uploads' | 'approvals' | 'releases') => timesOf(metric, ownUploads([before, own], 'teacup'));
+	assert.deepEqual([counted('uploads'), counted('approvals'), counted('releases')], [[NOW - 2 * DAY], [NOW - DAY], [NOW - DAY]]);
 });
 
 test('the directory activity counts by UTC day, with conversion as downloads per view', () => {
@@ -500,16 +809,17 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt, c.name.nb, c.name.sv, c.name.de, c.name.pl]),
 		rows,
 	);
 });
 
 test('drafts come from the directory, and anything that is not one is left out', async () => {
 	const stored = { id: 'teacup', revision: 3, updated: NOW, kind: 'port', name: 'Teacup', summary: 'Tea.', category: 'utility', tags: ['tea'], repository: 'https://example.invalid/src', original: 'Old Teacup', upstream: 'https://example.invalid/mod', authors: 'Ann, Bo', permission: 'Asked' };
-	const sent = fake([{ projects: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
+	const sent = fake([{ drafts: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
 	const list = await drafts();
 	assert.equal(sent[0].url, '/api/v1/projects');
+	assert.equal('description' in list[0] || 'translations' in list[0], false, 'a listed draft says nothing about the texts it leaves out');
 	assert.deepEqual(
 		list.map((d) => d.id),
 		['teacup'],
@@ -520,13 +830,37 @@ test('drafts come from the directory, and anything that is not one is left out',
 	assert.equal(d.updated, NOW * 1000);
 	assert.deepEqual([d.source, d.upstream, d.projectPage, d.permission], ['https://example.invalid/src', 'Old Teacup', 'https://example.invalid/mod', 'Asked']);
 	assert.deepEqual(d.authors, ['Ann', 'Bo']);
+	assert.deepEqual(d.maintainers, [], 'a draft kept before it named its maintainers');
+	assert.deepEqual(draftOf({ ...stored, maintainers: 'Cy, Di' })?.maintainers, ['Cy', 'Di']);
 	assert.equal(d.homepage, '');
 	assert.equal(draftOf({ ...stored, name: 7, tags: ['ok', 3] })?.name, '');
 	assert.deepEqual(draftOf({ ...stored, tags: ['ok', 3] })?.tags, ['ok']);
 	assert.equal(draftOf([]), null);
 });
 
-test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
+test('a draft on its own has its long texts', async () => {
+	const sent = fake([{ project: { id: 'teacup', revision: 3, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.', description: '# Tea', translations: { ja: { name: 'お茶' } } } }]);
+	const d = await loadDraft('teacup');
+	assert.equal(sent[0].url, '/api/v1/projects/teacup');
+	assert.equal(sent[0].init.method, 'GET');
+	assert.deepEqual([d.revision, d.description, d.translations], [3, '# Tea', { ja: { name: 'お茶' } }]);
+	fake([{ project: null }]);
+	await assert.rejects(loadDraft('teacup'), TypeError);
+});
+
+test('an opened draft is read again once the list has another', () => {
+	const whole = draft({ revision: 1, updated: NOW * 1000, description: '# Tea' });
+	const opened = new Map([[whole.id, whole]]);
+	const listed = (over: Record<string, unknown> = {}) => listedDraftOf({ ...fieldsOf(whole), kind: 'plugin', id: whole.id, revision: 1, updated: NOW, ...over });
+	assert.equal(wholeOf(listed(), opened), whole);
+	assert.equal(wholeOf(listed(), new Map()), null, 'not opened yet');
+	assert.equal(wholeOf(listed({ id: 'mug' }), opened), null, 'another draft');
+	assert.equal(wholeOf(listed({ revision: 2 }), opened), null, 'saved elsewhere');
+	assert.equal(wholeOf(listed({ updated: NOW + 60 }), opened), null, 'deleted and made again, at revision 1 too');
+	assert.equal(wholeOf(null, opened), null, 'deleted');
+});
+
+test('a new draft goes up with its kind, an edit with its revision too, and empty fields clear', async () => {
 	const fresh = draft({ homepage: ' ', description: '  ', authors: [] });
 	const body = fieldsOf(fresh);
 	assert.equal(body.kind, 'plugin');
@@ -538,7 +872,7 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	const edited = draft({ revision: 2, port: true, authors: ['Ann', 'Bo'] });
 	const edit = fieldsOf(edited);
 	assert.equal(edit.revision, 2);
-	assert.equal('kind' in edit, false);
+	assert.equal(edit.kind, 'port');
 	assert.equal(edit.authors, 'Ann, Bo');
 
 	const sent = fake([{ project: { id: 'teacup', revision: 1, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.' } }]);
@@ -553,9 +887,16 @@ test('a new draft goes up with its kind, an edit with its revision, and empty fi
 	fake([{ error: 'revision_conflict', message: 'The draft changed since this page loaded it' }], 409);
 	await assert.rejects(saveDraft('tok', edited), (e) => e instanceof ApiError && e.code === 'revision_conflict');
 	const removed = fake([{ removed: true }]);
-	await removeDraft('tok', 'teacup');
+	await removeProject('tok', 'teacup');
 	assert.equal(removed[0].url, '/api/v1/projects/teacup');
 	assert.equal(removed[0].init.method, 'DELETE');
+	const taken = fake([{ withdrawn: true }]);
+	await withdrawUpload('tok', 'a'.repeat(64));
+	assert.equal(taken[0].url, `/api/v1/uploads/${'a'.repeat(64)}`);
+	assert.equal(taken[0].init.method, 'DELETE');
+	assert.equal((taken[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	fake([{ error: 'decided', message: 'This release has been reviewed' }], 409);
+	await assert.rejects(withdrawUpload('tok', 'a'.repeat(64)), (e) => e instanceof ApiError && e.code === 'decided');
 });
 
 test('the profile comes from the directory as text', async () => {
@@ -625,7 +966,7 @@ test('a draft carries its commands and trailer into the table and back', () => {
 		'https://example.org/a b',
 		`https://example.org/${'a'.repeat(240)}`,
 	]) {
-		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'link' }], t);
 		assert.equal(isPageLink(t), false, t);
 	}
 	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
@@ -641,24 +982,7 @@ test('a draft carries its commands and trailer into the table and back', () => {
 });
 
 test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {
-	const studio = {
-		token: 'tok',
-		account: { provider: 'github' as const, account_id: '1' },
-		verified: false,
-		uploads: [],
-		projects: [],
-		drafts: [],
-		saveDraft: async (x: Draft) => x,
-		removeDraft: async () => {},
-		profile: emptyProfile(),
-		saveProfile: async () => {},
-		reload: async () => {},
-		version: 0,
-		run: async () => true,
-		fail: () => {},
-		busy: false,
-	};
-	const html = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(Publishing)));
+	const html = renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(Publishing)));
 	assert.ok(html.includes('value="calx build src/directory/agent.calx -o build/directory-agent"'), html);
 	for (const t of MCP_TOOLS) assert.ok(html.includes(`<code>${t.name}</code>`), t.name);
 	assert.ok(html.includes('<small> stdio only</small>'), html);
@@ -667,28 +991,71 @@ test('the publishing page lists the stdio agent, the tools and no placeholder to
 });
 
 test('a creator key shows when it was made, and an upload a short hash', () => {
-	const studio = {
-		token: 'tok',
-		account: { provider: 'github' as const, account_id: '1' },
-		verified: false,
-		uploads: [],
-		projects: [],
-		drafts: [],
-		saveDraft: async (x: Draft) => x,
-		removeDraft: async () => {},
-		profile: emptyProfile(),
-		saveProfile: async () => {},
-		reload: async () => {},
-		version: 0,
-		run: async () => true,
-		fail: () => {},
-		busy: false,
-	};
-	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
+	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
 	assert.ok(!key.includes('k'.repeat(43)), key);
 	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
-	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), name: 'Teacup' }));
+	const shown = (u: Upload) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u, name: 'Teacup' })));
+	const row = shown(upload({ sha256: 'c'.repeat(64) }));
+	assert.ok(row.includes('>Withdraw</button>'), row);
+	for (const state of ['approved', 'rejected'] as const) assert.ok(!shown(upload({ state })).includes('Withdraw'), state);
 	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
 	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
 	assert.ok(row.includes('Teacup v1.0.0'), row);
+});
+
+test('a Norwegian developer key shows its creation time in Oslo', () => {
+	const k = { id: 'k'.repeat(43), created: Date.parse('2026-12-24T13:36:00Z') / 1000 };
+	const row = createElement(StudioContext.Provider, { value: STUDIO }, createElement(KeyRow, { k, reload: async () => {} }));
+	const store = createElement(StoreProvider, { d: STORE_NB, categories: [] }, row);
+	const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
+	const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
+	assert.match(html, /Opprettet 24\. des\. 2026.*14:36 CET/);
+});
+
+test('a release or a whole plugin goes out of the store by its own address, and asking changes nothing', async () => {
+	const removal = { versions: ['1.1.0'], uploads: [], needed_by: [], offered: '1.0.0' };
+	const sent = fake([{ removal }, { removal }, { removal }, { removal }]);
+	const sha = 'a'.repeat(64);
+	assert.deepEqual(await removalOf('teacup', sha), removal);
+	await removalOf('teacup');
+	await takeOut('tok', 'teacup', sha);
+	await takeOut('tok', 'teacup');
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', `/api/v1/ids/teacup/removal/${sha}`],
+			['GET', '/api/v1/ids/teacup/removal'],
+			['POST', `/api/v1/ids/teacup/removal/${sha}`],
+			['POST', '/api/v1/ids/teacup/removal'],
+		],
+	);
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('the question before it names what needs it, what is offered then and that it is for good', () => {
+	const r = { versions: ['1.1.0'], uploads: ['1.2.0', '1.3.0'], needed_by: [{ id: 'a', name: 'Kettle' }, { id: 'b', name: '<b>Tray</b>' }], offered: '1.0.0' };
+	const shown = (over: Partial<Removal>, whole: boolean) => renderToStaticMarkup(createElement(RemovalNotes, { r: { ...r, ...over }, whole }));
+	const one = shown({ uploads: [] }, false);
+	assert.ok(one.includes('These plugins need it: Kettle, &lt;b&gt;Tray&lt;/b&gt;.') && one.includes('The store then offers v1.0.0.') && one.includes('can’t be undone'), one);
+	assert.ok(shown({ offered: null, uploads: [], needed_by: [] }, false).includes('The store then has no version of it.'));
+	const all = shown({ offered: null, needed_by: [] }, true);
+	assert.ok(all.includes('v1.2.0, v1.3.0') && !all.includes('then has no version') && !all.includes('need it'), all);
+});
+
+test('a release its owner took out says so, and only one in the store can be taken out', () => {
+	const shown = (over: Partial<Upload>) => renderToStaticMarkup(createElement(StudioContext.Provider, { value: STUDIO }, createElement(ReleaseRow, { u: upload(over), name: 'Teacup' })));
+	const live = shown({ state: 'approved', published_at: NOW });
+	assert.ok(live.includes('>Take out of the store<'), live);
+	const out = shown({ state: 'approved', published_at: NOW, revoked_at: NOW, by_creator: true });
+	assert.ok(out.includes('>Taken out<') && !out.includes('>Take out of the store<') && !out.includes('>Revoked<'), out);
+	assert.ok(!shown({ state: 'pending' }).includes('>Take out of the store<'));
+	const handed = shown({ state: 'approved', published_at: NOW, another_owns: true });
+	assert.ok(handed.includes('>Published<') && !handed.includes('>Take out of the store<'), handed);
+	assert.ok(shown({ state: 'pending', another_owns: true }).includes('>Withdraw</button>'), 'their own upload in review is still theirs to withdraw');
+	const of = (us: Partial<Upload>[]) => projectsOf(us.map((u) => upload(u)), [])[0];
+	assert.ok(ownedByAnother(of([{ another_owns: true }])) && !ownedByAnother(of([{}])));
+	const states = (us: Partial<Upload>[]) => projectsOf(us.map((u, i) => upload({ state: 'approved', published_at: NOW - i, sha256: String(i), staged_at: NOW - i, ...u })), []).map((p) => p.status);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }]), ['taken_out']);
+	assert.deepEqual(states([{ revoked_at: NOW, by_creator: true }, {}]), ['live']);
+	assert.deepEqual(states([{ revoked_at: NOW }]), ['revoked']);
 });

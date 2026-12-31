@@ -1,0 +1,103 @@
+/// Times a server's ticks as chunks full of chests unload, unchanged since they loaded or with a
+/// block changed in each, and as they load again, run from the repository's root on the
+/// data read from the server jar at oracle/jars/.
+module rig.chest_unload_bench
+
+import std.crypto.{RsaKey}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, new_server, stopped}
+
+const ROUNDS: i32 = 9
+
+fn median(values: List<i64>) -> i64 {
+    var sorted = values.copy()
+    sorted.sort()
+    return sorted[sorted.len() / 2]
+}
+
+// `layers` of 256 chests in each of 16 chunks, 40 chunks from the spawn, each with a block changed
+// before it unloads where `changed`, and a jukebox, which must be read whole, where `jukebox`.
+fn case(v: Vanilla, rsa: RsaKey, layers: i32, changed: bool, jukebox: bool) {
+    let dir = temp_dir()!
+    let net = Net.new()!
+    let server = new_server(v, net, rsa, join(dir.copy(), "world"))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false"] {
+        rig.console(String(c))
+    }
+    var items = String()
+    for slot in 0..27 {
+        if slot > 0 { items.push_str(",") }
+        items.push_str("\{Slot:{slot}b,id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":5,\"minecraft:unbreaking\":3\},\"minecraft:custom_name\":\"Sword {slot}\"\}\}")
+    }
+    rig.console("forceload add 640 640 703 703")
+    for _ in 0..40 { rig.tick() }
+    for layer in 0..layers {
+        for cx in 0..4 {
+            for cz in 0..4 {
+                let (x, z) = (640 + cx * 16, 640 + cz * 16)
+                rig.console("fill {x} {-60 + layer} {z} {x + 15} {-60 + layer} {z + 15} minecraft:chest\{Items:[{items}]\}")
+            }
+        }
+    }
+    if jukebox {
+        for i in 0..16 { rig.console("setblock {640 + i % 4 * 16} -45 {640 + i / 4 * 16} minecraft:jukebox") }
+    }
+    for _ in 0..40 { rig.tick() }
+    var worst = List<i64>()
+    var total = List<i64>()
+    var loads = List<i64>()
+    for round in 0..ROUNDS + 1 {
+        if changed {
+            for i in 0..16 {
+                rig.console("setblock {640 + i % 4 * 16} -40 {640 + i / 4 * 16} {if round % 2 == 0 { "stone" } else { "dirt" }}")
+            }
+        }
+        rig.console("forceload remove 640 640 703 703")
+        var most = 0i64
+        var sum = 0i64
+        for _ in 0..60 {
+            rig.now += 50000000
+            let began = unsafe { Instant.now() }
+            rig.server.tick(rig.now)
+            let ns = i64.wrap(unsafe { Instant.now() }.nanos_since(began))
+            rig.settle()
+            most = most.max(ns)
+            sum += ns
+        }
+        if round > 0 {
+            worst.push(most / 1000)
+            total.push(sum / 1000)
+        }
+        assert(answer(mut rig, "execute if loaded 640 -60 640").contains("failed"), "the chunks didn't unload")
+        rig.console("forceload add 640 640 703 703")
+        var load = 0i64
+        for _ in 0..60 {
+            rig.now += 50000000
+            let began = unsafe { Instant.now() }
+            rig.server.tick(rig.now)
+            load = load.max(i64.wrap(unsafe { Instant.now() }.nanos_since(began)))
+            rig.settle()
+        }
+        if round > 0 { loads.push(load / 1000) }
+        assert(answer(mut rig, "execute if loaded 640 -60 640").contains("passed"), "the chunks didn't load")
+    }
+    println("bench chests={layers * 4096} changed={changed} jukebox={jukebox} worst_load_tick_us={median(loads)} worst_tick_us={median(worst)} sixty_ticks_us={median(total)}")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    for changed in [false, true] {
+        for layers in [0, 1, 4] {
+            case(v, rsa, layers, changed, false)
+        }
+    }
+    case(v, rsa, 1, false, true)
+}

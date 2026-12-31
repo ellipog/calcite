@@ -1,6 +1,6 @@
 ---
 title: 世界生成
-description: calcite_v1 世界生成组中的函数。
+description: 生成地形：在区块生成过程中设置方块、高度图、实体和方块实体。
 ---
 
 # 世界生成
@@ -76,7 +76,7 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 ## worldgen_heightmap_write
 
-替换区块的一种高度图，供已知各高度的生成器使用。
+替换区块的一种高度图，供已知各高度的生成器使用。 在 `complete` 和 `initial_mobs` 阶段返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 ## worldgen_claim
 
-包装或替换指定维度中的选定区块生成阶段。出生点、结构查找、生物群系查找和基础高度只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。
+包装或替换指定维度中的选定区块生成阶段。出生点、结构查找、生物群系查找和基础高度只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。`complete` 要求启用 `complete_worldgen`，使用替换模式、指定单个维度且掩码仅为 512。对同一维度上其他区块阶段的声明（包括通配符）以及对地物类型的声明会导致 `conflict`。出生点位置（128）和结构查找（256）可以分别用单独的声明同时注册。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | 维度标识符；留空或使用 `*` 表示所有维度。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
 | `priority` | `i32` | 优先级越高，包装越早执行，且在多个替换中胜出。 |
-| `stages` | `u32` | 每个 `WorldgenStage` 对应一位，第 7 位表示出生点，第 8 位表示结构查找，第 9 位表示生物群系查找，第 10 位表示基础高度。第 4 位不代表单独的阶段。零值和未知位无效。同一插件对同一目标中已声明的阶段或操作再次声明时会发生冲突。 |
+| `stages` | `u32` | 每个 `WorldgenStage` 对应一位，第 7 位表示出生点，第 8 位表示结构查找，第 10 位表示基础高度，第 12 位表示生物群系查找。第 4 位不代表单独的阶段。零值和未知位无效。同一插件对同一目标中已声明的阶段或操作再次声明时会发生冲突。 |
 
 结果： [`handle:provider`](README.md#handles). 声明句柄。
 
@@ -220,16 +220,128 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 结果： `i64`. 有符号 64 位世界种子。
 
-## worldgen_generator
+## worldgen_random_next
 
-为完整的生成器声明所选阶段。这些阶段不会生成原版内容，因此其中的 `provider_call_vanilla` 返回 `unsupported`。其他插件的包装会围绕该生成器的结果运行。如果生成器失败或被禁用，该维度的新区块会等待，原版和其他插件都不会代替它。插件 ID、`version` 和 `config` 用于标识在各维度中生成区块的生成器。
+放置特征所用随机数的接下来若干位，`BitRandomSource.next`。之后放置特征的东西从它停下之处继续。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。位数不在 1 至 32 之间时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.15 | global, 仅加载阶段 | `providers` | `worldgen` | 不绑定协议版本 |
+| 414 | 1.22 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `bits` | `u32` | 多少位，1 至 32。 |
+
+结果： `i32`. 这些位，为从 0 起的数；取 32 位时为任意 `i32`。
+
+## worldgen_height
+
+正在放置特征处的 `getHeight`：某列中高度图所计最高方块的上一格；没有则为世界的最低 Y。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。高度图不存在时返回 `bad_argument`；超出特征可写入的区块，即以所装饰区块为中心的 3 乘 3 区块时，返回 `out_of_region`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 415 | 1.22 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `heightmap` | `u32` | 高度图在 `Heightmap.Types` 中的编号：0 `WORLD_SURFACE_WG`、1 `WORLD_SURFACE`、2 `OCEAN_FLOOR_WG`、3 `OCEAN_FLOOR`、4 `MOTION_BLOCKING`、5 `MOTION_BLOCKING_NO_LEAVES`。两个 `_WG` 为地形生成后的样子。 |
+| `x` | `i32` | X 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `i32`. 高度。
+
+## worldgen_blocks_read
+
+正在放置特征处某个区域的方块状态，包括该特征已写入的内容。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。区域的第二个角低于第一个，或每边超过 33 格时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 416 | 1.22 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `x0` | `i32` | 其最低角的 X。 |
+| `y0` | `i32` | 其 Y。 |
+| `z0` | `i32` | 其 Z。 |
+| `x1` | `i32` | 其最高角的 X，该角包含在区域内。 |
+| `y1` | `i32` | 其 Y。 |
+| `z1` | `i32` | 其 Z。 |
+
+结果： `bytes`. 每个方块一个小端序 `u32` 状态，先按 Y，再按 Z，再按 X。特征不可写入之处（`ensureCanWrite`）或世界之外为最大的 `u32`。
+
+## worldgen_blocks_write
+
+在正在放置特征处放下方块状态，像矿石那样直接写入其分段，`BulkSectionAccess`：高度图不变，相邻方块不改变形状，也不创建方块实体。仅限 `feature` 提供者的调用，其他调用返回 `wrong_phase`。状态不存在时返回 `bad_argument`，有不完整的行时返回 `bad_layout`，特征不可写入之处或世界之外返回 `out_of_region`。出现这些情况时一个也不会放下。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 417 | 1.22 | worldgen | 无 | `feature_types` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `blocks` | `bytes` | 每个方块一行：X、Y 和 Z（小端序 `i32`），然后是状态（`u32`）。 |
+
+成功时返回 0。
+
+## worldgen_config_offer
+
+为本插件参与生成的维度提供配置。世界会保存插件首次生成该维度部分内容时使用的配置，此后无论提供什么，都继续使用该配置。请为每个维度调用一次，或用 `*` 表示未列出的维度。对同一维度再次提供会替换上一次的配置。空配置不会保存。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, 仅加载阶段 | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `dimension` | `str` | 维度标识符；留空或使用 `*` 表示所有未单独提供配置的维度。 |
+| `config` | `bytes` | 任意格式，最多 64 KiB。相同的设置应使用相同的字节。超过此大小会返回 `bad_argument`。 |
+
+结果： `bytes`. 世界为该维度保存的配置；如果没有保存，则为所提供的配置。对于 `*`，始终为所提供的配置，因为每个维度保存的配置可能不同。
+
+## worldgen_config
+
+本插件用于当前所生成世界的配置：世界保存的配置；如果没有保存，则为通过 `worldgen_config_offer` 提供的配置。每个维度的配置可能不同，因此请在每次世界生成调用中读取，不要保留加载时的值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 配置；如果没有则为空。
+
+## worldgen_generator
+
+为完整的生成器声明所选阶段。这些阶段不会生成原版内容，因此其中的 `provider_call_vanilla` 返回 `unsupported`。其他插件的包装会围绕该生成器的结果运行。如果生成器失败或被禁用，该维度的新区块会等待，原版和其他插件都不会代替它。请用 `worldgen_config_offer` 提供它的设置。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | global, 仅加载阶段 | `providers` | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
 ```
 
 | 参数 | 类型 | 说明 |
@@ -237,24 +349,8 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `target` | `str` | 维度标识符；留空或使用 `*` 表示所有维度。 |
 | `priority` | `i32` | 多个替换中优先级较高者胜出。 |
 | `stages` | `u32` | 与 `worldgen_claim` 相同的掩码，至少包含一个区块阶段。 |
-| `version` | `str` | 生成器输出的版本，1 到 64 字节。仅当相同种子和配置会生成不同区块时才更改。 |
-| `config` | `bytes` | 生成器针对此目标的设置，格式不限，最多 65536 字节。可以为空。 |
 
 结果： [`handle:provider`](README.md#handles). 声明句柄。
-
-## worldgen_config
-
-当前声明的生成器所使用的设置。如果世界已有生成器，则为随世界保存的设置。对于不是用 `worldgen_generator` 作出的声明，返回 `unsupported`。
-
-| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
-| --- | --- | --- | --- | --- | --- |
-| 271 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
-
-```c
-int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-结果： `bytes`. 设置。
 
 ## worldgen_block_get
 
@@ -262,7 +358,7 @@ int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 614 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +376,7 @@ int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 615 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +396,7 @@ int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 616 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +416,7 @@ int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 617 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +436,7 @@ int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 618 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +456,7 @@ int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 619 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +480,7 @@ int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 620 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +498,7 @@ int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 621 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +517,7 @@ int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, ui
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 622 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +535,7 @@ int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 623 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +553,7 @@ int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 624 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +573,7 @@ int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 625 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +592,7 @@ int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 626 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +606,7 @@ int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 627 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +625,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 628 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +645,7 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 629 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +663,7 @@ int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.15 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+| 630 | 1.180 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Hogares, Filtro de chat, Solicitudes de teletransporte, Corazón de zombi y Suministros aéreos compilan con el SDK de plugins.
+description: Hogares, Filtro de chat, Solicitudes de teletransporte, Corazón de zombi, Suministros aéreos y Keeper compilan con el SDK de plugins.
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se compilan como bibliotecas nativas o como WebAssembly con el SDK de plugins. Calcite prueba ambas versiones en un servidor de pruebas. La [API del host para plugins](../api/HOST_API.md) y sus guías explican los atributos y las llamadas que usan.
+Estos seis plugins se compilan como bibliotecas nativas o como WebAssembly con el SDK de plugins. Calcite prueba ambas versiones en un servidor de pruebas. La [API del host para plugins](../api/HOST_API.md) y sus guías explican los atributos y las llamadas que usan.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Estos cinco plugins se compilan como bibliotecas nativas o como WebAssembly con 
 | Corazón de zombi (botín de mob personalizado) | Eventos de entidades y botín, creación de un objeto | [`zombieheart/zombieheart.calx`](../../../../../plugins/samples/zombieheart/zombieheart.calx) |
 | Solicitudes de teletransporte (teletransporte entre regiones) | Mensajes entre instancias de región, traspaso de un jugador a otra región | [`tpa/tpa.calx`](../../../../../plugins/samples/tpa/tpa.calx) |
 | Suministros aéreos (evento temporal del mundo) | Planificador, instancia global, difusión a todas las regiones | [`supplydrop/supplydrop.calx`](../../../../../plugins/samples/supplydrop/supplydrop.calx) |
+| Keeper (protección, registro y edición) | Zonas protegidas, registro de cambios, ediciones del mundo en cola y cómo deshacerlas | [`keeper/keeper.calx`](../../../../../plugins/samples/keeper/keeper.calx) |
 
 Por defecto, un plugin recibe las capacidades que solicita su manifiesto. Cuando un ejemplo de abajo necesita una concesión, es solo con `require-trusted-plugins=true`. Consulta [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md).
 
@@ -31,17 +32,39 @@ Corazón de zombi añade un objeto comestible, hecho con tinte rojo, al botín d
 
 Suministros aéreos coloca cofres con botín cerca de jugadores conectados y retira los que caducan sin abrirse. Desde `supplydrop/`, ejecuta `calx build --plugin supplydrop.calx` o `calx build --target wasm32 supplydrop.calx`. [Empaqueta el binario](../../docs/plugins/packaging.md) con [`supplydrop.toml`](../../../../../plugins/samples/supplydrop/supplydrop.toml) como `plugin.toml`. Incluye el directorio `data/` del ejemplo en un paquete nativo, o cópialo a `plugins/supplydrop/data/` para cualquiera de las dos versiones. Con `require-trusted-plugins=true`, el `data/` propio de un paquete solo se carga si el plugin está en `trusted-plugins`. Configura `every` y `lifetime` en ticks, `min_players`, `radius` en bloques y `loot` en `plugins/supplydrop/config.toml`. Si la columna elegida no está disponible, el suministro prueba con la del jugador. Un cofre caducado espera hasta que haya un jugador en una región que pueda editarlo.
 
+## Keeper {#keeper}
+
+Keeper protege una zona rectangular con `world_guards_set`. Con `world_changes_watch` y `world_changes_read`, anota en el registro del servidor cada cambio de bloque de ese mundo, incluido el contenido de los contenedores y las entidades de bloque. Pone en cola una edición de un bloque con `world_edit`. El comando `/keeper undo` usa los registros de deshacer para revertirla. Desde `keeper/`, ejecuta `calx build --plugin keeper.calx` o `calx build --target wasm32 keeper.calx`, instala el binario junto a [`keeper.toml`](../../../../../plugins/samples/keeper/keeper.toml) y define la zona en `plugins/keeper/config.toml`. Si usas `require-trusted-plugins=true`, concede `action_audit` y `world_write` en la sección `[plugins.keeper]` de `plugins/capabilities.toml`. Los comandos usan `keeper.admin`. Consulta [`keeper/README.md`](../../../../../plugins/samples/keeper/README.md) para ver la zona, el formato del registro y las acciones que la protección permite o bloquea.
+
 ## Pack links {#pack-links}
 
 Pack links publica paquetes de recursos y da a los jugadores enlaces para descargarlos. `/pack` muestra los paquetes, y al hacer clic en uno se descarga en el navegador. El comando usa `packlink.use`.
 
 Compila [`packlink.calx`](../../../../../plugins/samples/packlink/packlink.calx) desde `packlink/` con `calx build --plugin packlink.calx` o `calx build --target wasm32 packlink.calx`. Instala el binario junto a [`packlink.toml`](../../../../../plugins/samples/packlink/packlink.toml). Pon zips terminados, o carpetas con un `pack.mcmeta`, en `plugins/packlink/files/`, y escribe sus nombres en `plugins/packlink/config.toml`, por ejemplo `packs = ["blocks.zip", "sounds"]`. Los jugadores descargan desde el propio puerto del juego. Consulta [Paquetes de recursos](../../docs/plugins/resource-packs.md).
 
+## Web link {#web-link}
+
+Web link publica las páginas de un programa de esta máquina en la dirección con la que entran los jugadores y les da un enlace. `/web` muestra el enlace, y al hacer clic se abre en el navegador. El comando usa `weblink.use`.
+
+Compila [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) desde `weblink/` con `calx build --plugin weblink.calx` o `calx build --target wasm32 weblink.calx`. Instala el binario junto a [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). En `plugins/weblink/config.toml`, define `path`, por ejemplo `"/"`, y la dirección del programa en `address`, por ejemplo `"127.0.0.1:8000"`. Con `require-trusted-plugins=true` hay que concederle `web`. Consulta [Páginas web](../../docs/plugins/web-pages.md).
+
+## Servers {#servers}
+
+Servers lleva a los jugadores de un servidor de una [red](../../docs/guide/network.md) a otro. La pantalla de Esc tiene un botón que muestra los demás servidores, `/server` muestra la misma lista y `/server <id>` va directo a uno. Los comandos usan `servers.use`.
+
+Compila [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) desde `servers/` con `calx build --plugin servers.calx` o `calx build --target wasm32 servers.calx`. Pon el binario y [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) en el `plugins/` de la red, junto a `network.toml`: todos los servidores los reciben de ahí. En `plugins/servers/config.toml`, `button`, `title` e `icon` fijan los textos y el icono que los acompaña, `icons` da un icono a los servidores, por ejemplo `["survival=iron_sword"]`, y `hidden` deja servidores fuera de la lista. Con `require-trusted-plugins=true` necesita permisos para `player_admin` y `virtual`.
+
 ## Demostración para clientes con mods {#modded-client-showcase}
 
 Compila [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) desde `modded_showcase/` con `calx build --plugin modded_showcase.calx` o `calx build --target wasm32 modded_showcase.calx`. Instala el binario junto a [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Necesita concesiones de `registries` y `modded_clients`, en `[plugins.modded_showcase]` de `plugins/capabilities.toml`.
 
 Usa un servidor de pruebas: los clientes que no anuncien `modded_showcase:version` en `minecraft:register` antes de responder a Select Known Packs no pueden entrar. El servidor sincroniza el tipo de daño `modded_showcase:resonance` y envía un reto de versión de un byte (`1`) por `modded_showcase:version`. El cliente comprueba la entrada del registro y responde por el mismo canal con un byte que indica la versión que admite. Solo la versión `1` permite terminar la configuración. La prueba TCP simula este cliente; no se incluye un mod de cliente para Fabric ni para NeoForge.
+
+## Demostración de instancia live {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) añade un medidor con una [instancia live](../../docs/plugins/live-instance.md) detrás. Al usar uno, él y todos los medidores unidos a él suben uno, hasta 15, y luego vuelven a 0. Se iluminan, bajan uno cada segundo y un comparador los lee. Lo que muestran se guarda en sus entidades de bloque. Consigue uno con `/give @s live_showcase:gauge`.
+
+Compila desde `live_showcase/` con `calx build --plugin --release live_showcase.calx`. Solo es nativo. Instala la biblioteca junto a [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml) y copia `data/` en `plugins/live_showcase/data/` para su tabla de botín. Con `require-trusted-plugins=true` necesita concesiones de `live` y `registries`.
 
 ## Demostraciones de generación de mundo e IA y combate de criaturas {#world-generation-and-mob-aicombat-showcases}
 

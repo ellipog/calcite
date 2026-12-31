@@ -1,0 +1,331 @@
+module test.cal_2793
+
+// CAL-2793: the copies made of the players and of the mobs that own projectiles as a level's
+// entities begin their tick read only the players who can be in one: what rides the copied entity,
+// its target, what it rides, and the same of those. Vanilla's own zombie and husk loot asks about
+// what they ride, so every copy looks for them. There are four players, one of them in the End. Two
+// share a boat, then one rides a pig and the other a cow, while mobs hold them as targets, straight
+// or through what they ride, one of the mobs from the End. The mobs' arrows fly and land, also once
+// a target has gone to another region or to the End. Every copy, every packet and the sealed regions
+// of every tick are the same as when each copy reads every player: with the three in the Overworld
+// in one region, and with East in one of their own, on 1 worker and with live owners on 4.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, hex, load_vanilla_data, one_player, stopped}
+
+const NAMES: [str; 4] = ["West", "Near", "East", "Far"]
+const WEST: usize = 0
+const NEAR: usize = 1
+const EAST: usize = 2
+const FAR: usize = 3
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// What one part of the run left: each copy made, what the clients were sent, which of the two
+// watched regions were sealed in each tick, and how many players were read for the copies.
+struct Part {
+    label: String
+    copies: List<String>
+    sent: List<String>
+    seals: String
+    read: u64
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    parts: List<Part>
+    seals: String = String()
+    watched: List<i32> = List<i32>()
+    read0: u64 = 0
+}
+
+impl Run {
+    fn run(mut self, command: String) {
+        self.rig.console(command)
+    }
+
+    // `command`, which has to work.
+    fn told(mut self, command: String, want: str) {
+        let said = answer(mut self.rig, command.copy())
+        check(said.contains(want), "{command}: {said}")
+    }
+
+    fn ticks(mut self, n: i32) {
+        for _ in 0..n {
+            self.rig.tick()
+            for c in 0..NAMES.len() {
+                check(not self.rig.clients[c].closed, "{NAMES[c]} was disconnected")
+                if self.rig.clients[c].pending {
+                    self.rig.accept_pending(c)
+                }
+            }
+            for id in self.watched {
+                let sealed = self.rig.server.mob_home_sealed(0, id)
+                self.seals.push_str(if sealed { "s" } else { "-" })
+            }
+        }
+    }
+
+    // Everything since the last part, under `label`.
+    fn part(mut self, label: str) {
+        var sent = List<String>()
+        for c in 0..NAMES.len() {
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                let name = self.names[usize.wrap(id)].copy()
+                // Chunks come as the workers have them ready, in no fixed order.
+                if name != "keep_alive" and name != "level_chunk_with_light" {
+                    sent.push("{NAMES[c]} {name} {hex(body)}")
+                }
+            }
+        }
+        let read = self.rig.server.copy_players_read
+        let copies = self.rig.server.copies_for_test.replace(List<String>()) ?? List<String>()
+        self.parts.push(Part { label: String(label), copies: copies, sent: sent, seals: self.seals.copy(), read: read - self.read0 })
+        self.seals = String()
+        self.read0 = read
+    }
+}
+
+// The entity of the Overworld tagged `tag`.
+fn tagged(rig: Rig, tag: str) -> i32 {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(String(tag)) {
+            return p.id
+        }
+    }
+    panic("missing {tag}")
+}
+
+// A mob that stays where it's put and keeps its target however far that goes, with an arrow of its
+// own that hangs in the air above it till it's sent off.
+fn hunter(kind: str, tag: str, n: i32, x: f64, z: f64, more: str) -> List<String> {
+    return [
+        "summon arrow {x} -40 {z} \{Tags:[\"dart_{tag}\"],NoGravity:1b,pickup:0b,Owner:[I;0,0,0,{n}]\}",
+        "summon {kind} {x} -60 {z} \{UUID:[I;0,0,0,{n}],Tags:[\"{tag}\"],PersistenceRequired:1b,Silent:1b,attributes:[\{id:\"minecraft:movement_speed\",base:0.0\},\{id:\"minecraft:follow_range\",base:2048.0\}]{more}\}",
+    ]
+}
+
+// The run with East by the others or `apart`, in a region of their own, and with each copy reading
+// `everyone` or not.
+fn ran(v: Vanilla, rsa: RsaKey, apart: bool, live: bool, threads: usize, everyone: bool) -> List<Part> {
+    set_workers(threads)
+    var made = one_player(v, rsa, "cal2793-{apart}-{live}-{everyone}", String(NAMES[0]), true, some(100)).0
+    if live {
+        made.server.enable_live_actors()
+    } else {
+        made.server.split_entities_for_test()
+    }
+    made.server.copy_reads_all = everyone
+    for i in 1..NAMES.len() {
+        _ = made.join(String(NAMES[i]), some(100 + i32.wrap(i) * 60))
+    }
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound), parts: List<Part>() }
+    for line in ["gamerule natural_health_regeneration false", "gamerule random_tick_speed 0", "gamerule advance_time false", "gamerule advance_weather false", "gamerule spawn_mobs false", "time set midnight", "difficulty normal", "gamemode survival @a", "effect give @a resistance infinite 4"] {
+        r.run(String(line))
+    }
+    // Too far out for the dragon's fight and its crystals, whose UUIDs come as chunks do.
+    r.run("execute in minecraft:the_end run forceload add 496 0")
+    r.run("execute in minecraft:the_end run fill 490 63 -4 515 63 4 minecraft:obsidian")
+    let east_x = if apart { 1024 } else { 24 }
+    r.run("tp West 0.5 -60 0.5")
+    r.run("tp Near 4.5 -60 4.5")
+    r.run("tp East {east_x}.5 -60 0.5")
+    r.run("execute in minecraft:the_end run tp Far 500.5 64 0.5")
+    r.ticks(2)
+    r.rig.send(FAR, chunks_received())
+    r.ticks(6)
+    // The west cow outlives every arrow it takes.
+    r.run("summon cow 12.5 -60 12.5 \{NoAI:1b,Silent:1b,Health:1000f,Tags:[\"west_cow\"],attributes:[\{id:\"minecraft:max_health\",base:1000.0\}]\}")
+    r.run("summon cow {east_x + 6}.5 -60 12.5 \{NoAI:1b,Silent:1b,Tags:[\"east_cow\"]\}")
+    r.run("execute in minecraft:the_end run summon cow 504.5 64 0.5 \{NoAI:1b,Silent:1b\}")
+    r.ticks(2)
+    let west = r.rig.clients[WEST].id
+    let near = r.rig.clients[NEAR].id
+    let east = r.rig.clients[EAST].id
+    check(r.rig.server.entity_region(0, west) == r.rig.server.entity_region(0, near), "apart={apart}: West and Near are in two regions")
+    check((r.rig.server.entity_region(0, west) != r.rig.server.entity_region(0, east)) == apart, "apart={apart}: the wrong region for East")
+    r.watched = [tagged(r.rig, "west_cow"), tagged(r.rig, "east_cow")]
+    for c in 0..NAMES.len() {
+        r.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    r.rig.server.copies_for_test = some(List<String>())
+    r.read0 = r.rig.server.copy_players_read
+    r.ticks(4)
+    r.part("nobody rides")
+
+    r.run("summon oak_boat 2.5 -60 -6.5 \{Tags:[\"boat\"]\}")
+    r.told("ride West mount @e[tag=boat,limit=1]", "started riding")
+    r.told("ride Near mount @e[tag=boat,limit=1]", "started riding")
+    r.ticks(4)
+    r.part("two in a boat")
+
+    // Near on a pig that a wolf is after, and West on the cow whose arrow it is.
+    r.told("ride Near dismount", "stopped riding")
+    r.told("ride West dismount", "stopped riding")
+    r.run("kill @e[tag=boat]")
+    r.run("summon pig 6.5 -60 6.5 \{UUID:[I;0,0,0,1],NoAI:1b,Silent:1b,Health:10f,Tags:[\"pig\"]\}")
+    let hunters: List<(str, str, i32, f64, f64, str)> = [
+        ("wolf", "after_near", 2, 12.5, 0.5, ""),
+        ("wolf", "after_pig", 3, 0.5, 12.5, ""),
+        ("wolf", "after_wolf", 4, -8.5, 0.5, ""),
+        ("spider", "steed", 5, -4.5, 12.5, #",Passengers:[{id:"minecraft:skeleton",UUID:[I;0,0,0,6],Tags:["jockey"],Silent:1b,PersistenceRequired:1b,equipment:{mainhand:{id:"minecraft:bow"}}}]"#),
+        ("cow", "carrier", 7, 8.5, -4.5, ",NoAI:1b"),
+    ]
+    for (kind, tag, n, x, z, more) in hunters {
+        for line in hunter(kind, tag, n, x, z, more) {
+            r.run(line)
+        }
+    }
+    r.run("summon arrow -4.5 -40 14.5 \{Tags:[\"dart_jockey\"],NoGravity:1b,pickup:0b,Owner:[I;0,0,0,6]\}")
+    // One in the End that's after Far, with its arrow in the Overworld.
+    let abroad = hunter("wolf", "after_far", 8, 507.5, 3.5, "")[1].split(" -60 ").join(" 64 ")
+    r.run("summon arrow 12.5 -40 3.5 \{Tags:[\"dart_after_far\"],NoGravity:1b,pickup:0b,Owner:[I;0,0,0,8]\}")
+    r.run("execute in minecraft:the_end run {abroad}")
+    r.ticks(1)
+    r.told("ride Near mount @e[tag=pig,limit=1]", "started riding")
+    r.told("ride West mount @e[tag=carrier,limit=1]", "started riding")
+    r.run("damage @e[tag=after_near,limit=1] 1 minecraft:player_attack by Near")
+    r.run("damage @e[tag=after_pig,limit=1] 1 minecraft:mob_attack by @e[tag=pig,limit=1]")
+    r.run("damage @e[tag=after_wolf,limit=1] 1 minecraft:mob_attack by @e[tag=after_near,limit=1]")
+    r.run("damage @e[tag=steed,limit=1] 1 minecraft:player_attack by Near")
+    r.run("damage @e[tag=jockey,limit=1] 1 minecraft:player_attack by West")
+    r.told("damage @e[tag=after_far,limit=1] 1 minecraft:player_attack by Far", "Applied 1.0 damage")
+    r.ticks(12)
+    r.part("hunted")
+
+    // Each arrow at the west cow in turn, and a player's own from another region and dimension.
+    for tag in ["after_near", "after_pig", "after_wolf", "steed", "carrier", "after_far"] {
+        r.run("tp @e[tag=dart_{tag}] 12.5 -59 10.0")
+        r.run("data merge entity @e[tag=dart_{tag},limit=1] \{Motion:[0d,0d,0.8d]\}")
+        r.ticks(12)
+    }
+    for c in [EAST, FAR, NEAR] {
+        let u = answer(mut r.rig, "data get entity {NAMES[c]} UUID")
+        let open = u.find("[I;") ?? panic("no UUID in {u}")
+        r.run("summon arrow 12.5 -59 10.0 \{NoGravity:1b,pickup:0b,Owner:{u[open..]},Motion:[0d,0d,0.8d]\}")
+        r.ticks(12)
+    }
+    r.part("arrows land")
+
+    // Near goes to East, still the target of mobs by West, as one's arrow lands.
+    r.told("ride Near dismount", "stopped riding")
+    r.run("summon arrow 12.5 -40 0.5 \{Tags:[\"late\"],NoGravity:1b,pickup:0b,Owner:[I;0,0,0,2]\}")
+    r.ticks(1)
+    r.run("tp Near {east_x + 4}.5 -60 4.5")
+    r.ticks(3)
+    check(r.rig.server.entity_region(0, near) == r.rig.server.entity_region(0, east), "apart={apart}: Near is not in East's region")
+    r.run("tp @e[tag=late] 12.5 -59 10.0")
+    r.run("data merge entity @e[tag=late,limit=1] \{Motion:[0d,0d,0.8d]\}")
+    r.ticks(6)
+    r.part("the target gone")
+
+    // Then to the End, while those mobs still have their arrows in the Overworld.
+    r.run("summon arrow 12.5 -40 0.5 \{NoGravity:1b,pickup:0b,Owner:[I;0,0,0,2]\}")
+    r.ticks(1)
+    r.run("execute in minecraft:the_end run tp Near 497.5 64 2.5")
+    r.ticks(4)
+    r.part("the target in the End")
+
+    // A death that reads who it was by, and each player off on their own again.
+    r.told("ride West dismount", "stopped riding")
+    r.run("kill @e[tag=pig]")
+    r.run("damage @e[tag=after_pig,limit=1] 100 minecraft:player_attack by West")
+    r.run("damage @e[tag=jockey,limit=1] 100 minecraft:arrow by West from @e[tag=after_near,limit=1]")
+    r.ticks(4)
+    r.part("deaths")
+    stopped(mut r.rig)
+    return r.parts
+}
+
+fn same(a: List<String>, b: List<String>, what: String) {
+    for k in 0..a.len().max(b.len()) {
+        let x = if k < a.len() { a[k].copy() } else { String("nothing") }
+        let y = if k < b.len() { b[k].copy() } else { String("nothing") }
+        check(x == y, "{what}, {k} of {a.len()} and {b.len()}:\n{x}\n{y}")
+    }
+}
+
+fn compared(a: List<Part>, b: List<Part>, what: String) {
+    check(a.len() == b.len(), "{what}: {a.len()} parts and {b.len()}")
+    for i in 0..a.len() {
+        same(a[i].copies, b[i].copies, "{what}, {a[i].label}: copy")
+        same(a[i].sent, b[i].sent, "{what}, {a[i].label}: packet")
+        check(a[i].seals == b[i].seals, "{what}, {a[i].label}: sealed {a[i].seals} and {b[i].seals}")
+    }
+}
+
+// Whether a copy of the sort `kind` made in the part `label` was of the entity tagged `tag`, or of
+// any where that's empty, and has each of `names` in it somewhere.
+fn holds(parts: List<Part>, label: str, kind: str, tag: str, names: List<str>) -> bool {
+    for p in parts {
+        if p.label != label { continue }
+        for c in p.copies {
+            // A mob's own tags come before those of what's about it. A player's may not.
+            let its_tags = if let at = c.find("tags: some([") { c[at..].split("]")[0].copy() } else { String() }
+            if c.starts_with(kind) and its_tags.contains(tag) and names.all(|name| c.contains(name)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    // In turn: the part, the sort of copy, whose it is and who's in it, and whether only with East
+    // apart, as with one region no copy is made in an owner's turn.
+    let wanted: List<(str, str, str, List<str>, bool)> = [
+        ("two in a boat", "player", "", ["West", "Near"], false),
+        ("hunted", "player", "", ["Near", "pig"], false),
+        ("hunted", "cut", "after_near", ["Near"], false),
+        ("hunted", "cut", "after_pig", ["Near"], false),
+        ("hunted", "cut", "after_wolf", ["Near"], false),
+        ("hunted", "cut", "steed", ["Near"], false),
+        ("hunted", "cut", "jockey", ["West", "steed"], false),
+        ("hunted", "cut", "carrier", ["West"], false),
+        ("hunted", "cut", "after_far", ["Far"], false),
+        ("arrows land", "turn", "after_near", ["Near"], true),
+        ("arrows land", "turn", "after_pig", ["Near"], true),
+        ("arrows land", "turn", "after_wolf", ["Near"], true),
+        ("arrows land", "turn", "carrier", ["West"], true),
+        ("the target gone", "turn", "after_near", ["Near"], true),
+        ("the target in the End", "cut", "after_near", [], false),
+    ]
+    var one: List<Part>? = none
+    var missing = List<String>()
+    for (apart, live, threads) in [(false, false, 1usize), (true, false, 1usize), (true, true, 4usize)] {
+        let what = "apart={apart} live={live} threads={threads}"
+        let few = ran(v, rsa, apart, live, threads, false)
+        let every = ran(v, rsa, apart, live, threads, true)
+        compared(few, every, "{what}: only who's about against everyone")
+        // Everyone's copy looks for what they ride, and nobody rides anything.
+        check(few[0].copies.len() > 0, "{what}: no copies with nobody riding")
+        check(few[0].read == 0, "{what}: {few[0].read} players read for {few[0].copies.len()} copies with nobody riding")
+        check(every[0].read > 0, "{what}: nobody read with every player asked for")
+        for (label, kind, tag, names, only_apart) in wanted {
+            if (apart or not only_apart) and not holds(few, label, kind, tag, names) {
+                missing.push("{what}, {label}: no {kind} copy of {tag} with {names}")
+            }
+        }
+        if apart {
+            if let first = one {
+                compared(few, first, "{what}: against 1 worker")
+            } else {
+                one = some(few)
+            }
+        }
+    }
+    check(missing.is_empty(), missing.join("\n"))
+    set_workers(original)
+    println("ok")
+}

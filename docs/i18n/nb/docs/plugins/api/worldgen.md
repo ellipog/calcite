@@ -1,6 +1,6 @@
 ---
 title: Verdensgenerering
-description: Funksjonene i gruppen worldgen i calcite_v1.
+description: Generer terreng, og sett blokker, høydekart, entiteter og blokkentiteter mens en chunk blir laget.
 ---
 
 # Verdensgenerering
@@ -76,7 +76,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_heightmap_write
 
-Erstatter ett av chunkens høydekart for generatorer som kjenner høydene.
+Erstatter ett av chunkens høydekart for generatorer som kjenner høydene. Gir `wrong_phase` under `complete` og `initial_mobs`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Returnerer 0 når kallet lykkes.
 
 ## worldgen_claim
 
-Pakker inn eller erstatter valgte trinn i chunkgenereringen for en dimensjon. Spawnpunkt, oppslag av strukturer og biomer og grunnhøyder kan bare erstattes. En maske for innpakning med en av disse gir `bad_argument`. Bruk samme maske for en hel generator på tvers av dimensjoner med tomt mål eller `*`. Eldre registreringer av verdensgenerering dekker bare terreng.
+Pakker inn eller erstatter valgte trinn i chunkgenereringen for en dimensjon. Spawnpunkt, oppslag av strukturer og biomer og grunnhøyder kan bare erstattes. En maske for innpakning med en av disse gir `bad_argument`. Bruk samme maske for en hel generator på tvers av dimensjoner med tomt mål eller `*`. Eldre registreringer av verdensgenerering dekker bare terreng. `complete` krever `complete_worldgen`, erstatningsmodus, en bestemt dimensjon og masken 512 uten andre biter. Krav på andre chunktrinn i dimensjonen, også med jokertegn, og på terrengdetaljtyper gir `conflict`. Spawnpunktet (128) og strukturoppslag (256) kan registreres ved siden av, hvert med sitt eget krav.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | Dimensjons-ID, eller tomt eller `*` for alle dimensjoner. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Pakke inn eller erstatte. |
 | `priority` | `i32` | Høyere prioritet kjører først ved innpakking og vinner ved erstatning. |
-| `stages` | `u32` | Én bit per `WorldgenStage`, bit 7 for spawnpunkt, bit 8 for strukturoppslag, bit 9 for biomoppslag og bit 10 for grunnhøyder. Bit 4 er ikke et eget trinn. Null og ukjente bit er ugyldige. Hvis pluginen reserverer samme trinn eller operasjon for samme mål på nytt, oppstår det en konflikt. |
+| `stages` | `u32` | Én bit per `WorldgenStage`, bit 7 for spawnpunkt, bit 8 for strukturoppslag, bit 10 for grunnhøyder og bit 12 for biomoppslag. Bit 4 er ikke et eget trinn. Null og ukjente bit er ugyldige. Hvis pluginen reserverer samme trinn eller operasjon for samme mål på nytt, oppstår det en konflikt. |
 
 Resultat: [`handle:provider`](README.md#handles). Registreringen.
 
@@ -220,16 +220,128 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 Resultat: `i64`. Verdensseedet som et 64-biters heltall med fortegn.
 
-## worldgen_generator
+## worldgen_random_next
 
-Reserverer de valgte trinnene for en hel generator. Vanilla genereres aldri i dem, så `provider_call_vanilla` gir `unsupported` der. Innpakninger fra andre plugins kjører rundt resultatet fra generatoren. Hvis generatoren feiler eller deaktiveres, venter nye chunks i dimensjonen, og verken Vanilla eller en annen plugin tar over. Plugin-ID-en, `version` og `config` identifiserer generatoren i hver dimensjon der den lager chunks.
+De neste bitene av tilfeldighetene en feature plasseres med, `BitRandomSource.next`. Det som plasserer features etter den, fortsetter der den stopper. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for et antall biter utenom 1 til 32.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.15 | global, bare i innlastingsfasen | `providers` | `worldgen` | versjonsuavhengig |
+| 414 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `bits` | `u32` | Hvor mange biter, 1 til 32. |
+
+Resultat: `i32`. Bitene, som et tall fra 0, eller en hvilken som helst `i32` med 32 av dem.
+
+## worldgen_height
+
+`getHeight` der en feature plasseres: én over den høyeste blokken et heightmap teller i en kolonne, eller verdenens laveste Y når det ikke teller noen. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for et heightmap som ikke finnes, og `out_of_region` utenfor chunkene featuren får skrive i, 3 ganger 3 rundt den som dekoreres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 415 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `heightmap` | `u32` | Nummeret på heightmapet i `Heightmap.Types`: 0 `WORLD_SURFACE_WG`, 1 `WORLD_SURFACE`, 2 `OCEAN_FLOOR_WG`, 3 `OCEAN_FLOOR`, 4 `MOTION_BLOCKING`, 5 `MOTION_BLOCKING_NO_LEAVES`. De to med `_WG` er slik terrenget etterlot dem. |
+| `x` | `i32` | X-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `i32`. Høyden.
+
+## worldgen_blocks_read
+
+Blokktilstandene i en boks der en feature plasseres, også det featuren har skrevet i den. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for en boks der det andre hjørnet er under det første, eller med mer enn 33 blokker per side.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 416 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `x0` | `i32` | X for det laveste hjørnet. |
+| `y0` | `i32` | Blokkens Y. |
+| `z0` | `i32` | Blokkens Z. |
+| `x1` | `i32` | X for det høyeste hjørnet, som er med i boksen. |
+| `y1` | `i32` | Blokkens Y. |
+| `z1` | `i32` | Blokkens Z. |
+
+Resultat: `bytes`. En tilstand per blokk som en `u32` i little-endian-format, etter Y, så Z, så X. Den største `u32` der featuren ikke får skrive, `ensureCanWrite`, eller utenfor verdenen.
+
+## worldgen_blocks_write
+
+Legger ned blokktilstander der en feature plasseres, rett i seksjonene slik malm gjør, `BulkSectionAccess`: ingen heightmap endres, ingen naboblokk får en annen form, og ingen blokkentitet lages. Bare i et kall fra `feature`-leverandøren: `wrong_phase` i alle andre. `bad_argument` for en tilstand som ikke finnes, `bad_layout` for en rad som ikke er hel, og `out_of_region` der featuren ikke får skrive eller utenfor verdenen. Da legges ingen av dem ned.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 417 | 1.22 | worldgen | ingen | `feature_types` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `blocks` | `bytes` | En rad per blokk: X, Y og Z som `i32` i little-endian-format, og deretter tilstanden som en `u32`. |
+
+Returnerer 0 når kallet lykkes.
+
+## worldgen_config_offer
+
+Tilbyr pluginens konfigurasjon for en dimensjon den genererer i. Verdenen beholder konfigurasjonen pluginen først genererer en del av dimensjonen med, og fortsetter med den uansett hva som tilbys senere. Kall funksjonen for hver dimensjon, eller med `*` for dem du ikke navngir. Et nytt tilbud for samme dimensjon erstatter det første. En tom konfigurasjon blir ikke beholdt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, bare i innlastingsfasen | ingen | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `dimension` | `str` | Dimensjons-ID, eller tomt eller `*` for alle dimensjoner uten et eget tilbud. |
+| `config` | `bytes` | Opptil 64 KiB i valgfritt format, med de samme bytene for de samme innstillingene. En større gir `bad_argument`. |
+
+Resultat: `bytes`. Konfigurasjonen verdenen beholder for dimensjonen, eller den som ble tilbudt hvis den ikke har noen. For `*` er det alltid den som ble tilbudt, siden hver dimensjon kan ha sin egen.
+
+## worldgen_config
+
+Pluginens konfigurasjon for verdenen som genereres: den verdenen beholder, eller den som ble tilbudt med `worldgen_config_offer` hvis den ikke har noen. Les den i hvert kall for verdensgenerering i stedet for å ta vare på den fra innlastingen, siden hver dimensjon kan ha sin egen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Konfigurasjonen, tom hvis det ikke finnes noen.
+
+## worldgen_generator
+
+Reserverer de valgte trinnene for en hel generator. Vanilla genereres aldri i dem, så `provider_call_vanilla` gir `unsupported` der. Innpakninger fra andre plugins kjører rundt resultatet fra generatoren. Hvis generatoren feiler eller deaktiveres, venter nye chunks i dimensjonen, og verken Vanilla eller en annen plugin tar over. Tilby innstillingene med `worldgen_config_offer`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | global, bare i innlastingsfasen | `providers` | `worldgen` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -237,24 +349,8 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `target` | `str` | Dimensjons-ID, eller tomt eller `*` for alle dimensjoner. |
 | `priority` | `i32` | Høyere prioritet vinner blant erstatninger. |
 | `stages` | `u32` | Samme maske som `worldgen_claim`, med minst ett chunktrinn. |
-| `version` | `str` | Versjonen av generatorens resultat, 1 til 64 byte. Endre den bare når samme seed og innstillinger ville gitt andre chunks. |
-| `config` | `bytes` | Generatorens innstillinger for dette målet i valgfritt format, opptil 65536 byte. Kan være tomt. |
 
 Resultat: [`handle:provider`](README.md#handles). Registreringen.
-
-## worldgen_config
-
-Innstillingene generatoren i den kjørende registreringen bruker. I en verden som allerede har en generator, er det de som er lagret med verdenen. Gir `unsupported` for en registrering uten `worldgen_generator`.
-
-| ID | Siden | Kontekster | Rettighet | Funksjon | API |
-| --- | --- | --- | --- | --- | --- |
-| 271 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
-
-```c
-int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-Resultat: `bytes`. Innstillingene.
 
 ## worldgen_block_get
 
@@ -262,7 +358,7 @@ En blokk i chunken som genereres, med kallets egne endringer av seksjoner og blo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 614 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +376,7 @@ Setter en blokk i chunken som dekoreres, eller i en av de åtte chunkene rundt, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 615 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +396,7 @@ En hel seksjon, lest slik `worldgen_block_get` leser blokker. I `features` kan o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 616 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +416,7 @@ Planlegger en blokk- eller væsketick, som kjører når chunken er lastet i verd
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 617 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +436,7 @@ Plasserer en plassert feature, eller en feature hvis det ikke finnes en plassert
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 618 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +456,7 @@ Plasserer en strukturmal, bare i `features`, etter at kallet er ferdig og i rekk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 619 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +480,7 @@ Kjører deler av vanillas eget arbeid over resultatet av kallet. `structures` og
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 620 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +498,7 @@ Ber om at en struktur starter i chunken, bare i `structure_starts`. Vanilla legg
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 621 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +517,7 @@ Biomet vanillas generator for dimensjonen har ved en blokk, hvor som helst i ver
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 622 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +535,7 @@ Klimaet vanillas generator for dimensjonen har ved en blokk, hvor som helst i ve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 623 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +553,7 @@ Høyden på vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 624 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +573,7 @@ Blokkene i vanillas grunnterreng i en kolonne, hvor som helst i verdenen, før o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 625 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +592,7 @@ Havnivået i vanillas generator for dimensjonen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 626 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +606,7 @@ Tar vare på pluginens data med chunken som genereres. Senere trinn leser dem me
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 627 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +625,7 @@ Leser data som et tidligere trinn eller dette kallet har tatt vare på med en ch
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 628 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +645,7 @@ Byte som en hvilken som helst arbeidstråd for generering har tatt vare på med 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 629 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +663,7 @@ Deler byte med alle arbeidstråder som genererer for denne registreringen og ver
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.15 | worldgen | ingen | `worldgen` | versjonsuavhengig |
+| 630 | 1.180 | worldgen | ingen | `worldgen` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

@@ -1,6 +1,6 @@
 ---
 title: Proveedores
-description: Todos los sistemas de juego reemplazables de calcite_v1 y sus operaciones.
+description: Todos los sistemas del juego que puede sustituir un plugin, como la generación de mundos, el combate y el botín, con las llamadas que recibe cada uno.
 ---
 
 # Proveedores
@@ -19,7 +19,7 @@ Genera chunks de una dimensión en los hilos de chunks, de forma completa o por 
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Ejecuta una etapa `WorldgenStage` para un chunk. | ID de operación. Lee el chunk con `worldgen_stage` y sus secciones con `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
+| `stage` | 0 | Ejecuta una etapa `WorldgenStage` para un chunk. | ID de operación. Lee el chunk con `worldgen_stage` y sus secciones con `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Para `complete`, devuelve 16 IDs de bioma (u32 little-endian, X varía antes que Z) para las secciones de aire omitidas. Las secciones escritas usan 64 IDs propios (X, luego Z, luego Y), uno por cubo de 4 × 4 × 4 bloques. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
 | `spawn_position` | 1 | Elige el punto de aparición del mundo. | ID de operación, seguido del identificador del mundo como `u64` little-endian. | Un `BlockPos`. |
 | `locate_structure` | 2 | Busca la estructura más cercana para `/locate`. | El ID de la operación, después un objeto NBT: `structure`, el ID o la etiqueta con `#` que se pidió, `structures`, una lista de los ID que representa, y `from` como matriz de enteros con X, Y y Z. | Un `BlockPos`, o nada si no hay ninguna en el alcance. |
 | `init` | 3 | Opta con `provider_claim_ops`. Se ejecuta la primera vez que la copia del trabajador usa la reclamación. La entrada de etapa añade los bytes de caché tras el ID de operación. | ID de operación, semilla bruta (`i64`), Y mínima y altura (`i32`), todos en orden little-endian, seguidos del ID del mundo en UTF-8. | Hasta 64 KiB de caché inmutable mediante `invocation_output`. |
@@ -43,7 +43,7 @@ ABI anterior para chunks completos. No puede abrir un mundo fijado a un proveedo
 
 ## mob_ai
 
-IA de un tipo de criatura, en dos fases para que las regiones concurridas ejecuten la primera en paralelo (CAL-1561). Reemplazar un tipo que usa objetivos, como `minecraft:zombie`, ejecuta `sense` y `act` en lugar de sus objetivos en cada tick; vanilla sigue moviéndolo, dirigiendo su vehículo y ejecutando su percepción. Una reclamación `wrap` envuelve su IA; cada capa delega con `provider_call_next` o `provider_call_vanilla`, como se explica en la sección de envolturas de la guía de proveedores. También se pueden reclamar tipos con Brain, como aldeanos y piglins. `*`, los tipos que no son criaturas y las criaturas sin un planificador compatible devuelven `unsupported`. `[mob_ai]` en `plugins/overrides.toml` elige entre plugins que reclaman el mismo tipo. `goal` ejecuta, sin reclamación, los objetivos que los plugins añaden al tipo con `goal_add`.
+IA de un tipo de criatura, en dos fases para que las regiones concurridas ejecuten la primera en paralelo (CAL-1561). Reemplazar un tipo de criatura ejecuta `sense` y `act` en lugar de sus objetivos o del tick de Brain en cada tick; vanilla sigue encargándose del movimiento y los vehículos. Una reclamación `wrap` envuelve su IA; cada capa delega con `provider_call_next` o `provider_call_vanilla`, como se explica en la sección de envolturas de la guía de proveedores. Las criaturas con Brain usan `brain_sensor_edit` y `brain_behavior_edit` para editar las planificaciones nativas sin reclamar el tipo. `*`, los tipos que no son criaturas y las criaturas sin un planificador compatible devuelven `unsupported`. `[mob_ai]` en `plugins/overrides.toml` elige entre plugins que reclaman el mismo tipo. `goal` ejecuta, sin reclamación, los objetivos que los plugins añaden al tipo con `goal_add`.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -78,12 +78,13 @@ Generación natural y especial: qué aparece, dónde y cuándo.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Elige qué aparece de forma natural en el chunk durante un tick. | ID de operación seguido de un compuesto NBT: `world` (long), `chunk` (arreglo int X/Z), `category` (cadena) y `caps` (enteros `count`, `limit` y bytes `regional`, `local_eligible`). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
+| `natural` | 0 | Elige qué aparece de forma natural en el chunk durante un tick. `regional` es 1 cuando `count` y `limit` son los de la propia región del chunk: la categoría tiene un límite regional de `caps` y el nivel tiene varias regiones. Si no, es 0 y son los del nivel. | ID de operación seguido de un compuesto NBT: `world` (long), `chunk` (arreglo int X/Z), `category` (cadena) y `caps` (enteros `count`, `limit` y bytes `regional`, `local_eligible`). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
 | `special` | 1 | Ejecuta un generador especial. | ID de operación seguido de un compuesto NBT: `world` (long), `spawner` (cadena con espacio de nombres) y `origin` opcional (lista double XYZ). | Byte `0` para el comportamiento original o una lista NBT de hasta 16 compuestos con `type` (cadena), `pos` (lista double XYZ) y `nbt` (compuesto). Una lista vacía suprime el intento. |
 | `spawner_block` | 2 | Se ejecuta una vez por ciclo de un bloque `minecraft:spawner`, no de una vagoneta. Se conservan los tiempos, los límites de proximidad y los efectos. Omitir cuenta como intentos fallidos. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `pos` (arreglo int XYZ) y `spawn_data` (compuesto). | Byte `0` para vanilla, byte `1` para omitir o un compuesto NBT SpawnData sin nombre de hasta 16384 bytes, solo para este ciclo. |
 | `trial_spawner` | 3 | Se ejecuta una vez por intento de un bloque `minecraft:trial_spawner`. Se conservan los efectos, los tiempos y el seguimiento de UUID. Omitir cuenta como intento fallido. | Igual que `spawner_block`, con `ominous` (byte). | Byte `0` para vanilla, byte `1` para omitir o un compuesto NBT SpawnData sin nombre de hasta 16384 bytes, solo para este intento. |
-| `caps` | 4 | Fija los límites de la categoría reclamada una vez por tick del nivel, antes de filtrar los chunks. El límite regional solo se aplica a niveles divididos. Selecciona esta operación con `provider_claim_ops`. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `category` (cadena con espacio de nombres), `count`, `global`, `region` y `local` (int) y `regional` (byte). | Byte `0` para vanilla o un compuesto NBT sin nombre con límites int opcionales `global`, `region` y `local` de 0 a 1024. Los límites omitidos se conservan. |
+| `caps` | 4 | Fija los límites de la categoría reclamada una vez por tick del nivel, antes de filtrar los chunks. `regional` es 1 mientras el nivel tenga varias regiones. Solo entonces se aplica el límite regional, a los mobs de la categoría de cada región por separado. Los jugadores muy alejados entre sí están en regiones distintas, y también es una región aparte una zona que sigue activa lejos de todos los jugadores, como la que `/forceload` mantiene cargada. Selecciona esta operación con `provider_claim_ops`. | ID de operación little-endian seguido de un compuesto NBT sin nombre: `world` (long), `category` (cadena con espacio de nombres), `count`, `global`, `region` y `local` (int) y `regional` (byte). | Byte `0` para vanilla o un compuesto NBT sin nombre con límites int opcionales `global`, `region` y `local` de 0 a 1024. Los límites omitidos se conservan. |
 | `raid_wave` | 5 | Reclama `minecraft:raid`. Se llama una vez por oleada, antes de sortear su composición. La delegación devuelve el marcador de vanilla. Omitir cuenta una oleada y conserva la espera normal. El servidor valida toda la lista, incluidos los jinetes que añade, y conserva el estado de la incursión y sus capitanes. | ID de operación little-endian y compuesto NBT sin nombre: `world` (long), `raid`, `wave` (desde uno), `difficulty` y `omen` (int), `bonus` (byte), `pos` (array int XYZ) y `limits` (array int en orden vindicador, evocador, saqueador, bruja, devastador, incluidos los jinetes). | Byte `0` para vanilla, `1` para omitir o `2` seguido de registros de nueve bytes: índice de tipo y desplazamientos X y Z f32 little-endian en [0, 1) respecto al bloque. La altura no cambia. |
+| `spawner_minecart` | 6 | Reclama `minecraft:spawner_minecart` por separado. Se llama una vez al inicio de cada ciclo, antes de los intentos. Si se omite, el ciclo sigue pendiente. El reemplazo solo vale para ese ciclo. | ID de operación en little-endian seguido de un compuesto NBT binario sin nombre con `world` y `cart` (identificadores long), `pos` (arreglo int con las coordenadas XYZ del bloque) y `spawn_data` (compuesto). | Byte `0` para vanilla, byte `1` para omitir o un compuesto NBT SpawnData sin nombre de hasta 16384 bytes, solo para este ciclo. |
 
 ## combat
 
@@ -130,7 +131,7 @@ Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de u
 
 ## loot
 
-Sorteos de tablas de botín.
+Tiradas de la tabla de botín que nombra la reclamación.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -138,7 +139,7 @@ Sorteos de tablas de botín.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Sortea una tabla de botín. | ID de operación, seguido de un compuesto NBT con `table`, `seed` y el contexto del botín. | Una lista NBT de pilas de objetos. |
+| `roll` | 0 | Se llama después de que vanilla tire la tabla. Si falla, se usan las pilas de vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: `table` (cadena), `seed` y `world` (longs), `luck` (float) y, si la tirada los tiene, `origin`, `tool`, `state`, `damage_type` y las entidades del contexto del botín con sus nombres de vanilla. | Una lista NBT sin campo de nombre de pilas de objetos guardadas. Una lista vacía no suelta nada. |
 
 ## recipes
 
@@ -162,7 +163,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. |
+| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. El byte opcional `calcite:keep_special_price` con valor 1 conserva `specialPrice` cuando el aldeano calcula el precio para un cliente. La demanda sigue contando. |
 
 ## auth
 
@@ -213,3 +214,15 @@ Propagación programada de agua y lava. Reclama `minecraft:water` o `minecraft:l
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Tras comprobar el fluido actual, antes de mutaciones o sorteos. | ID de operación `u32` little-endian, seguido de `FluidTickCall`. | Un `FluidTickAnswer`. Vanilla devuelve la acción 0 sin ejecutar el tick. |
 | `spread` | 1 | Antes de colocar el fluido. Omitir el destino no repite la búsqueda de pendiente. | ID de operación `u32` little-endian, seguido de `FluidSpreadCall`. | `u32` little-endian: 0 coloca como vanilla, 1 omite el destino. |
+
+## feature
+
+Un tipo de característica del plugin. El destino de la reclamación es el ID del tipo, como `create:layered_ore`, nunca uno de los de vanilla. Los archivos `worldgen/feature` de los paquetes de datos pueden tener entonces ese `type`, y la colocan `/place feature`, las características colocadas y los biomas. Se ejecuta en el hilo que coloca la característica, varias a la vez, y nunca en la instancia live del plugin.
+
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
+| --- | --- | --- | --- | --- |
+| 15 | 1.22 | worldgen | `feature_types` | sí |
+
+| Operación | ID | Descripción | Entrada | Salida |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Coloca una característica, `Feature.place`. Lee y escribe el mundo con `worldgen_height`, `worldgen_blocks_read` y `worldgen_blocks_write`, y saca valores al azar con `worldgen_random_next`. Una llamada que falla no coloca nada más, y lo que ya había puesto se queda. | El ID de la operación, después la X, Y y Z del origen, la Y más baja del mundo y su altura, todos números little-endian de 4 bytes, y después el JSON de la característica en UTF-8 como lo tiene su paquete. | Un byte, 1 si colocó algo. Nada o 0 si no. |

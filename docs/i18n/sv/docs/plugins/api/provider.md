@@ -1,9 +1,9 @@
 ---
-title: Leverantörer
-description: Funktionerna i calcite_v1 i gruppen provider.
+title: Leverantörsfunktioner
+description: Ta över eller kapsla in ett spelsystem, som mob-AI, behörighetskontroller eller var chunkar sparas.
 ---
 
-# Leverantörer
+# Leverantörsfunktioner
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
@@ -36,7 +36,7 @@ Kör nästa leverantör i kedjan för den aktuella åtgärden: en annan plugins 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 1.0 | region, global, worldgen, net, storage | ingen | `providers` | versionstålig |
+| 100 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -55,7 +55,7 @@ Kör vanillas implementation av den aktuella åtgärden, och hoppar över resten
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 101 | 1.0 | region, global, worldgen, net, storage | ingen | `providers` | versionstålig |
+| 101 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Den aktiva behörighetsleverantören anropar detta utanför en behörighetskontr
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region, net | `providers` | `providers` | versionstålig |
+| 136 | 1.0 | global, region, net, server, live | `providers` | `providers` | versionstålig |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

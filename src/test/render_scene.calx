@@ -1,0 +1,750 @@
+module test.render_scene
+
+// 3D pictures, `--look` (CAL-2498): where a camera looks and what fits in its picture, what each ray
+// sees of blocks this test puts together, and what the command says and draws of a world it writes.
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import registry.registry.{Registry, Tag as BlockTag}
+import render.camera.{Camera, Lens, Point, Ray}
+import render.cells.{Cells, Found, Grid, Ground, Kind, Layer, Look}
+import render.colors.{BLOCKS, height, left_out, named}
+import render.command.{Job, Outcome, read_job, run}
+import render.filter.{Filter, named_in}
+import render.game.{blocks as game_blocks}
+import render.map.{Area, View}
+import render.scene.{PIECE, STRUCTURE, Scene, chunks_of, read}
+import render.shapes.{NONE, Shapes, THIN, WHOLE, enters, shapes_of_states}
+import render.world.{Palette}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import server.options.{split}
+import std.fs.{list, make_dir_all, read as read_file, remove_dir_all, temp_dir}
+import std.image.{Image}
+import std.palette.{BitStorage}
+import std.pool.{set_workers}
+import std.random.{Random}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import world.block_facts.{state_map_colors}
+import world.pos.{ChunkPos}
+import world.states.{StateCodec}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn glass() -> u32 {
+    return left_out(String("glass"))!
+}
+
+fn block(name: str) -> Tag {
+    return Tag.Str("minecraft:{name}")
+}
+
+fn state(name: str, properties: List<(str, str)>) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    for (key, value) in properties {
+        fields.insert(String(key), Tag.Str(String(value)))
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert("id", block(name))
+    out.insert("properties", Tag.Compound(fields))
+    return Tag.Compound(out)
+}
+
+// Chunks of one layer each, from y 0 to 15.
+struct Made {
+    chunks: Map<ChunkPos, Layer>
+    bottom: i32 = 0
+}
+
+impl Ground for Made {
+    fn open(mut self, region: ChunkPos, wanted: List<ChunkPos>) {
+        for pos in wanted {
+            check(pos.x >> 5 == region.x and pos.z >> 5 == region.z, "{pos.x}, {pos.z} is asked for with another region")
+        }
+    }
+
+    fn chunk(self, pos: ChunkPos) -> Found {
+        if let layer = self.chunks.find(pos) {
+            return Found.Chunk(Cells { bottom: self.bottom, layers: [some(layer.copy())] })
+        }
+        return Found.Missing
+    }
+}
+
+// The chunks from -1, -1 to 1, 1, with the block of `names` that `which` says at each place.
+fn made<F: Fn(i32, i32, i32) -> u32>(palette: Palette, names: List<Tag>, which: F) -> Made {
+    var values = List<Look>()
+    for n in names {
+        values.push(palette.block(n))
+    }
+    var out = Made { chunks: Map<ChunkPos, Layer>() }
+    for cz in -1..2 {
+        for cx in -1..2 {
+            var bits = BitStorage.new(4, 4096)
+            for i in 0..4096 {
+                bits.set(usize.wrap(i), which(cx * 16 + (i & 15), i >> 8, cz * 16 + (i >> 4 & 15)))
+            }
+            let layer = Layer { blocks: Grid<Look> { values: values.copy(), which: some(bits) }, biomes: Grid<u32> { values: [if cx < 0 { 0x112233u32 } else { 0x445566u32 }], which: none } }
+            out.chunks.insert(ChunkPos { x: cx, z: cz }, layer)
+        }
+    }
+    return out
+}
+
+fn everywhere() -> Area {
+    return Area { x1: -16, z1: -16, x2: 31, z2: 31 }
+}
+
+fn flat(yaw: f64, pitch: f64) -> Camera {
+    return Camera { yaw: yaw, pitch: pitch, fov: none, from: none }
+}
+
+fn picture(scene: Scene, camera: Camera, wide: i32, high: i32) -> Image {
+    return scene.draw(scene.lens(camera, wide, high), wide, high)
+}
+
+fn pixel(image: Image, x: usize, y: usize) -> u32? {
+    let c = image.get(x, y)
+    if c.a == 0 {
+        return none
+    }
+    return some((u32(c.a) << 24) | (u32(c.r) << 16) | (u32(c.g) << 8) | u32(c.b))
+}
+
+// `color` with nothing of what's behind it, as light as `light` says.
+fn lit(color: u32, light: f64) -> u32 {
+    return mixed([(color, light)])
+}
+
+// Each color over the ones after it, all but the last hiding 60 % of them.
+fn mixed(colors: List<(u32, f64)>) -> u32 {
+    var parts: [f64; 3] = [0.0, 0.0, 0.0]
+    var left = 1.0
+    for i in 0..colors.len() {
+        let (color, light) = colors[i]
+        let share = if i + 1 == colors.len() { left } else { left * 0.6 }
+        for k in 0usize..3 {
+            parts[k] += share * light * f64(color >> u32.wrap(16 - k * 8) & 255)
+        }
+        left -= share
+    }
+    return 0xFF000000 | (part(parts[0]) << 16) | (part(parts[1]) << 8) | part(parts[2])
+}
+
+fn part(v: f64) -> u32 {
+    return u32.wrap(i32.saturate(v + 0.5))
+}
+
+fn same(got: u32?, want: u32, what: String) {
+    let color = got ?? 0
+    // Each of a pixel's rays is rounded by itself.
+    for shift in [0u32, 8, 16, 24] {
+        let a = i32.wrap(color >> shift & 255)
+        let b = i32.wrap(want >> shift & 255)
+        check((a - b).abs() <= 1, "{what}: got {color:08X}, not {want:08X}")
+    }
+}
+
+// What fits in a picture touches its sides, whichever way it's looked at and however wide the picture
+// is, or is a tenth of its own depth away, and none of it's past them.
+fn cameras() {
+    let low = Point { x: -40.0, y: 3.0, z: 100.0 }
+    let high = Point { x: 12.0, y: 90.0, z: 131.0 }
+    let fovs: List<f64?> = [none, some(30.0), some(70.0), some(150.0)]
+    for (yaw, pitch) in [(0.0, 0.0), (45.0, 30.0), (-130.0, -20.0), (180.0, 90.0), (77.0, -90.0), (359.0, 89.0)] {
+        for fov in fovs {
+            for shape in [0.25, 1.0, 1.7777777777777777, 6.0] {
+                let lens = Lens.new(Camera { yaw: yaw, pitch: pitch, fov: fov, from: none }, shape, low, high)
+                var most = 0.0
+                var near = f64.INFINITY
+                var far = 0.0
+                for i in 0..8 {
+                    let corner = Point { x: if i & 1 == 0 { low.x } else { high.x }, y: if i & 2 == 0 { low.y } else { high.y }, z: if i & 4 == 0 { low.z } else { high.z } }
+                    let (at, _) = lens.line(corner, corner) else panic("a corner is behind the camera")
+                    most = most.max(at.right.abs()).max(at.up.abs())
+                    near = near.min(at.away)
+                    far = far.max(at.away)
+                    // And the ray of where it's seen goes to it.
+                    let ray = lens.ray(at.right, at.up)
+                    let off = ray.from.plus(ray.way.times(at.away)).minus(corner)
+                    check(off.x.abs() < 0.000001 and off.y.abs() < 0.000001 and off.z.abs() < 0.000001, "the ray to a corner misses it by {off.x}, {off.y}, {off.z}")
+                }
+                let least = (near - (far - near) * 0.1).abs() < 0.000001
+                check((most - 0.96).abs() < 0.000001 or (least and most < 0.96), "yaw {yaw}, pitch {pitch}, fov {fov ?? 0.0}, {shape} times as wide: {most}")
+                check(near > 0.0, "everything's in front of the camera")
+            }
+        }
+    }
+    // One that looks along the blocks' sides has rays that go nowhere else, however many times it's
+    // turned around.
+    for (yaw, pitch, way) in [(0.0, 0.0, (0.0, 0.0, 1.0)), (90.0, 0.0, (-1.0, 0.0, 0.0)), (-90.0, 0.0, (1.0, 0.0, 0.0)), (-180.0, 0.0, (0.0, 0.0, -1.0)), (270.0, 0.0, (1.0, 0.0, 0.0)), (360.0, 0.0, (0.0, 0.0, 1.0)), (180.0, 90.0, (0.0, -1.0, 0.0)), (90.0, -90.0, (0.0, 1.0, 0.0))] {
+        let ray = Lens.new(flat(yaw, pitch), 1.0, low, high).ray(0.3, -0.7)
+        check((ray.way.x, ray.way.y, ray.way.z) == way, "yaw {yaw}, pitch {pitch} looks by {ray.way.x}, {ray.way.y}, {ray.way.z}")
+    }
+    println("ok cameras")
+}
+
+// A block's sides, each of them in the color a camera that looks at it sees, and which way a camera
+// looks: south at a yaw of 0, with the west to its right.
+fn sides(palette: Palette) {
+    var one = made(palette, [block("air"), block("stone")], |x, y, z| if x == 3 and y == 4 and z == 5 { 1 } else { 0 })
+    let scene = read(mut one, none, everywhere(), none, View.Blocks)
+    check(scene.chunks == 9 and scene.filled != none, "{scene.chunks} chunks")
+    let stone = BLOCKS[11]
+    for (yaw, pitch, light) in [(0.0, 90.0, 1.0), (0.0, -90.0, 0.5), (0.0, 0.0, 0.8), (180.0, 0.0, 0.8), (90.0, 0.0, 0.6), (-90.0, 0.0, 0.6)] {
+        let image = picture(scene, flat(yaw, pitch), 100, 100)
+        for y in 0usize..100 {
+            for x in 0usize..100 {
+                if x >= 2 and x < 98 and y >= 2 and y < 98 {
+                    same(pixel(image, x, y), lit(stone, light), "yaw {yaw}, pitch {pitch} at {x}, {y}")
+                } else {
+                    check(pixel(image, x, y) == none, "nothing around it at {x}, {y}")
+                }
+            }
+        }
+    }
+    // In perspective, 10 blocks from the block's side and as wide as high, a picture is 20 blocks high.
+    let away = picture(scene, Camera { yaw: 0.0, pitch: 0.0, fov: some(90.0), from: some(Point { x: 3.5, y: 4.5, z: -5.0 }) }, 200, 200)
+    for y in 0usize..200 {
+        for x in 0usize..200 {
+            check((pixel(away, x, y) != none) == (x >= 95 and x < 105 and y >= 95 and y < 105), "10 pixels in the middle, at {x}, {y}")
+        }
+    }
+    check(pixel(picture(scene, Camera { yaw: 180.0, pitch: 0.0, fov: some(90.0), from: some(Point { x: 3.5, y: 4.5, z: -5.0 }) }, 20, 20), 10, 10) == none, "nothing of what's behind it")
+
+    var row = made(palette, [block("air"), block("stone"), block("oak_planks"), block("sand")], |x, y, z| if y != 4 { 0 } else if x == 2 and z == 5 { 1 } else if x == 3 and z == 5 { 2 } else if x == 2 and z == 6 { 3 } else { 0 })
+    let three = read(mut row, none, everywhere(), none, View.Blocks)
+    let south = picture(three, flat(0.0, 0.0), 40, 40)
+    same(pixel(south, 10, 20), lit(BLOCKS[13], 0.8), "the east is to the left of what looks south")
+    same(pixel(south, 30, 20), lit(stone, 0.8), "and the west to the right")
+    // As a map has it, north at the top.
+    let map = picture(three, flat(180.0, 90.0), 40, 40)
+    same(pixel(map, 10, 10), lit(stone, 1.0), "the north-west")
+    same(pixel(map, 30, 10), lit(BLOCKS[13], 1.0), "the north-east")
+    same(pixel(map, 10, 30), lit(BLOCKS[2], 1.0), "the south-west")
+    check(pixel(map, 30, 30) == none, "nothing in the south-east")
+    println("ok sides")
+}
+
+// Which block `at` has at `x`, `y`, `z`, of the 48 × 16 × 48 that `made` makes.
+fn block_at(at: List<u32>, x: i32, y: i32, z: i32) -> u32 {
+    return at[usize.wrap((y * 48 + z + 16) * 48 + x + 16)]
+}
+
+// What a ray sees first, found by trying every block, is what the walk through the layers finds, for
+// rays from everywhere to everywhere, and through blocks of every kind of shape.
+fn walks(palette: Palette) {
+    let names: List<Tag> = [
+        block("air"), block("stone"), state("oak_slab", [("type", "bottom")]), state("oak_stairs", [("facing", "east"), ("half", "top")]),
+        state("oak_fence", [("north", "true"), ("east", "true")]), block("lectern"), state("snow", [("layers", "3")]), block("tall_grass"),
+    ]
+    var random = Random.new(2498)
+    var at = List<u32>()
+    // A few blocks, more in the west than in the east, and nothing in the last chunk.
+    for i in 0..48 * 48 * 16 {
+        let x = i % 48
+        at.push(if x < 32 and random.chance(if x < 16 { 0.05 } else { 0.005 }) { u32.wrap(random.range(1, 7)) } else { 0 })
+    }
+    var many = made(palette, names, |x, y, z| block_at(at, x, y, z))
+    let area = Area { x1: -13, z1: -9, x2: 25, z2: 30 }
+    let scene = read(mut many, none, area, some((1, 13)), View.Blocks)
+    let shapes = Shapes.new()
+    var looks = List<Look>()
+    for n in names {
+        looks.push(palette.block(n))
+    }
+    check(looks[1].shape == WHOLE and looks[0].shape == NONE and looks[7].shape == WHOLE + THIN, "a whole block, none, and tall grass")
+    var hits = 0
+    for _ in 0..3000 {
+        let from = Point { x: random.uniform(-30.0, 45.0), y: random.uniform(-15.0, 31.0), z: random.uniform(-30.0, 45.0) }
+        let to = Point { x: random.uniform(-13.0, 26.0), y: random.uniform(1.0, 14.0), z: random.uniform(-9.0, 31.0) }
+        var way = to.minus(from)
+        // Some along an axis or two, as a camera that looks straight has.
+        if random.chance(0.2) {
+            way.x = 0.0
+        }
+        if random.chance(0.2) {
+            way.y = 0.0
+        }
+        let ray = Ray { from: from, way: way }
+        if way.x == 0.0 and way.y == 0.0 and way.z == 0.0 {
+            continue
+        }
+        var nearest = f64.INFINITY
+        var color: u32 = 0
+        for y in 1..14 {
+            for z in area.z1..area.z2 + 1 {
+                for x in area.x1..area.x2 + 1 {
+                    let look = looks[usize(block_at(at, x, y, z))]
+                    if look.shape == NONE {
+                        continue
+                    }
+                    let low = Point { x: f64(x), y: f64(y), z: f64(z) }
+                    let hit = if look.shape == WHOLE { enters(ray, low, low.plus(Point { x: 1.0, y: 1.0, z: 1.0 })) } else { shapes.hit(look.shape, x, y, z, ray) }
+                    if let h = hit {
+                        if h.at > 0.0 and h.at < nearest {
+                            nearest = h.at
+                            let light = if h.side == 0 { 0.6 } else if h.side == 2 { 0.8 } else if way.y < 0.0 { 1.0 } else { 0.5 }
+                            color = lit(look.color, light)
+                        }
+                    }
+                }
+            }
+        }
+        let seen = scene.look(ray)
+        let what = "from {from.x}, {from.y}, {from.z} by {way.x}, {way.y}, {way.z}"
+        if nearest == f64.INFINITY {
+            check(seen.color == 0, "{what}: nothing's there, not {seen.color:08X}")
+            continue
+        }
+        hits += 1
+        check((f64(seen.away) - nearest).abs() < 0.0001, "{what}: {seen.away} away, not {nearest}")
+        same(some(seen.color), color, what)
+    }
+    check(hits > 500, "{hits} rays met a block")
+    println("ok walks")
+}
+
+// What's seen from above at `z`.
+fn down(scene: Scene, z: f64) -> u32? {
+    return some(scene.look(Ray { from: Point { x: 3.5, y: 40.0, z: z }, way: Point { x: 0.0, y: -1.0, z: 0.0 } }).color)
+}
+
+// Water and glass count once however thick they are, and what's behind them shows through.
+fn see_through(palette: Palette) {
+    let water = BLOCKS[12]
+    let pane = glass()
+    // By z: water over stone, water alone, two panes of glass with air between them, a waterlogged slab
+    // and the water in front of it, glass in water, and with nothing over them a slab as high as the
+    // water it's in, one half as high, and one that's dry.
+    let names: List<Tag> = [
+        block("air"), block("stone"), block("water"), block("glass"), state("oak_slab", [("type", "top"), ("waterlogged", "true")]),
+        state("oak_slab", [("type", "bottom"), ("waterlogged", "true")]), state("oak_slab", [("type", "bottom")]),
+    ]
+    var tank = made(palette, names, |_x, y, z| match (y, z) {
+        (0, 0) => 1,
+        (1, 0) => 2, (2, 0) => 2, (3, 0) => 2,
+        (1, 1) => 2, (2, 1) => 2,
+        (0, 2) => 1, (1, 2) => 3, (3, 2) => 3,
+        (0, 3) => 1, (1, 3) => 4, (2, 3) => 2,
+        (0, 4) => 1, (1, 4) => 2, (2, 4) => 3, (3, 4) => 2,
+        (1, 5) => 4, (1, 6) => 5, (1, 7) => 6,
+        _ => 0,
+    })
+    let scene = read(mut tank, none, Area { x1: 0, z1: 0, x2: 7, z2: 7 }, none, View.Blocks)
+    same(down(scene, 0.5), mixed([(water, 1.0), (BLOCKS[11], 1.0)]), "stone under water")
+    let alone = down(scene, 1.5) ?? 0
+    check(alone >> 24 == 153 and alone & 255 == part(f64(water & 255) * 0.6), "nothing under water: {alone:08X}")
+    same(down(scene, 2.5), mixed([(pane, 1.0), (pane, 1.0), (BLOCKS[11], 1.0)]), "two panes")
+    same(down(scene, 3.5), mixed([(water, 1.0), (BLOCKS[13], 1.0)]), "a slab in water")
+    same(down(scene, 4.5), mixed([(water, 1.0), (pane, 1.0), (water, 1.0), (BLOCKS[11], 1.0)]), "glass in water")
+    same(down(scene, 5.5), lit(BLOCKS[13], 1.0), "a slab with no water over it")
+    same(down(scene, 6.5), mixed([(water, 1.0), (BLOCKS[13], 1.0)]), "one the water in its block is over")
+    let dry = scene.look(Ray { from: Point { x: 3.5, y: 40.0, z: 7.5 }, way: Point { x: 0.0, y: -1.0, z: 0.0 } })
+    same(some(dry.color), lit(BLOCKS[13], 1.0), "and a dry one")
+    check(dry.away == 38.5, "half a block high: {dry.away} away")
+    let up = scene.look(Ray { from: Point { x: 3.5, y: -40.0, z: 3.5 }, way: Point { x: 0.0, y: 1.0, z: 0.0 } })
+    same(some(up.color), lit(BLOCKS[11], 0.5), "stone from below")
+    check(up.away == 40.0, "{up.away} away")
+    // A camera in water sees through it, and one in stone past the stone it's in.
+    let inside = scene.look(Ray { from: Point { x: 3.5, y: 2.5, z: 0.5 }, way: Point { x: 0.0, y: -1.0, z: 0.0 } })
+    same(some(inside.color), mixed([(water, 1.0), (BLOCKS[11], 1.0)]), "from in the water")
+    let buried = scene.look(Ray { from: Point { x: 3.5, y: 0.5, z: 0.5 }, way: Point { x: 0.0, y: 0.0, z: 1.0 } })
+    check(buried.away == 1.5, "past the stone it's in there's air, and then stone {buried.away} away")
+    println("ok see through")
+}
+
+// Only the blocks in the area and between the heights are there, and the other views have the maps'
+// colors.
+fn cuts(palette: Palette) {
+    var ground = made(palette, [block("stone")], |_x, _y, _z| 0)
+    ground.bottom = 2
+    let area = Area { x1: -5, z1: 3, x2: 19, z2: 20 }
+    check(chunks_of(area) == 6, "{chunks_of(area)} chunks")
+    let all = read(mut ground, none, area, none, View.Blocks).filled!
+    check(all.x1 == -5 and all.x2 == 19 and all.z1 == 3 and all.z2 == 20 and all.y1 == 32 and all.y2 == 47, "the area: {all.x1}, {all.y1}, {all.z1} to {all.x2}, {all.y2}, {all.z2}")
+    let part_of_it = read(mut ground, none, area, some((35, 36)), View.Heights)
+    let some_of_it = part_of_it.filled!
+    check(some_of_it.y1 == 35 and some_of_it.y2 == 36, "from {some_of_it.y1} to {some_of_it.y2}")
+    same(pixel(picture(part_of_it, flat(0.0, 90.0), 40, 40), 20, 20), lit(height(36), 1.0), "the height's color")
+    check(read(mut ground, none, area, some((48, 90)), View.Blocks).filled == none, "nothing up there")
+    let biomes = picture(read(mut ground, none, area, none, View.Biomes), flat(180.0, 90.0), 100, 72)
+    same(pixel(biomes, 10, 36), lit(0x112233, 1.0), "the west's biome")
+    same(pixel(biomes, 90, 36), lit(0x445566, 1.0), "the east's biome")
+    let given: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }]
+    check(read(mut ground, some(given), area, none, View.Blocks).chunks == 4, "only the 4 in the region that's there are read")
+    check(chunks_of(Area { x1: -30000000, z1: -30000000, x2: 29999999, z2: 29999999 }) == 14062500000000, "all of a world's")
+    check(chunks_of(Area { x1: 90, z1: 90, x2: -90, z2: -90 }) == 0, "none of what ends before it starts")
+    println("ok cuts")
+}
+
+// The same picture on one thread as on many.
+fn threads(palette: Palette) {
+    var random = Random.new(7)
+    var at = List<u32>()
+    for _ in 0..48 * 48 * 16 {
+        at.push(if random.chance(0.03) { u32.wrap(random.range(1, 3)) } else { 0 })
+    }
+    var many = made(palette, [block("air"), block("stone"), block("water"), state("oak_fence", [])], |x, y, z| block_at(at, x, y, z))
+    var first: Image? = none
+    for workers in [1usize, 3, 16] {
+        set_workers(workers)
+        let scene = read(mut many, none, everywhere(), none, View.Blocks)
+        let image = picture(scene, Camera { yaw: 30.0, pitch: 40.0, fov: some(60.0), from: none }, 333, 217)
+        check(image.width() == 333 and image.height() == 217, "{image}")
+        if let f = first {
+            check(image == f, "the same on {workers} threads")
+        } else {
+            first = some(image)
+        }
+    }
+    println("ok threads")
+}
+
+fn filtered(only: str?, without: str?, blocks: Registry) -> Filter ! String {
+    let first = if let o = only { named_in(String(o)) } else { none }
+    let second = if let w = without { named_in(String(w)) } else { none }
+    return try Filter.new(Locale.En, first, second, blocks)
+}
+
+fn filters() {
+    var blocks = game_blocks()
+    var logs = List<i32>()
+    for name in ["oak_log", "birch_log"] {
+        logs.push(blocks.id(Identifier { namespace: String("minecraft"), path: String(name) })!)
+    }
+    blocks.tags.push(BlockTag { name: Identifier { namespace: String("minecraft"), path: String("logs") }, values: logs })
+    var palette = Palette.new()
+    let solid = |name: str, p: Palette| p.block(block(name)).shape != NONE
+    palette.filter = some(filtered(some("minecraft:stone, #logs"), some("birch_log"), blocks)!)
+    check(solid("stone", palette) and solid("oak_log", palette) and not solid("birch_log", palette) and not solid("dirt", palette), "only stone and oak logs")
+    check(not palette.block(state("oak_slab", [("waterlogged", "true")])).wet, "no water either")
+    palette.filter = some(filtered(none, some("minecraft:oak_slab,create:cogwheel"), blocks)!)
+    check(solid("stone", palette) and palette.block(Tag.Str(String("create:cogwheel"))).shape == NONE and palette.block(Tag.Str(String("create:shaft"))).color == named(String("create:shaft")), "another namespace's")
+    let flooded = palette.block(state("oak_slab", [("waterlogged", "true")]))
+    check(flooded.color == BLOCKS[12] and flooded.shape == WHOLE, "the water a slab that isn't shown is in")
+    palette.filter = some(filtered(none, some("minecraft:water"), blocks)!)
+    let dry = palette.block(state("oak_slab", [("waterlogged", "true")]))
+    check(dry.color == BLOCKS[13] and not dry.wet and palette.block(block("water")).shape == NONE, "the slab without its water")
+    check(not solid("kelp", palette) and not solid("bubble_column", palette) and not solid("seagrass", palette), "and nothing of what the water's full of")
+    palette.filter = some(filtered(none, some("minecraft:kelp"), blocks)!)
+    check(palette.block(block("kelp")).kind == Kind.Water, "the water kelp was in")
+    palette.filter = some(filtered(some("minecraft:kelp,minecraft:glass"), none, blocks)!)
+    check(palette.block(block("kelp")).kind == Kind.Water and not solid("water", palette), "only the water kelp is in")
+    check(palette.block(block("glass")).kind == Kind.Solid and palette.block(block("torch")).kind == Kind.Clear, "a map shows glass that's asked for")
+    for (given, why) in [("minecraft:stoen", "there's no block minecraft:stoen"), ("#minecraft:nothing", "there's no block tag #minecraft:nothing")] {
+        match filtered(some(given), none, blocks) {
+            ok(_) => panic("{given} is no block"),
+            err(e) => check(e == why, e),
+        }
+    }
+    for bad in ["", "stone,", "#", "Stone", "stone dirt"] {
+        check(named_in(String(bad)) == none, "\"{bad}\" names nothing")
+    }
+    println("ok filters")
+}
+
+// Every block of the game's that has an outline is seen, but for the three a player doesn't see either.
+fn every_block(palette: Palette) {
+    let blocks = game_blocks()
+    let codec = StateCodec.new(blocks)
+    let shapes = shapes_of_states()
+    let colors = state_map_colors()
+    var unseen = List<String>()
+    for i in 0..blocks.entries.len() {
+        let name = blocks.entries[i].path.copy()
+        let look = palette.block(Tag.Str("minecraft:{name}"))
+        let at = usize(codec.default_state(u32.wrap(i)))
+        if look.is_nothing() and shapes[at] != 0 {
+            unseen.push(name.copy())
+        }
+        // A map leaves out what it left out before there was 3D.
+        check((look.kind == Kind.Clear) == (colors[at] == 0), "{name} on a map")
+    }
+    unseen.sort()
+    check(unseen == [String("barrier"), String("structure_void"), String("tripwire")], "not seen: {unseen}")
+    check(palette.block(block("lava")).shape == WHOLE and palette.block(block("water")).shape == WHOLE and palette.block(block("light")).is_nothing(), "lava, water and light")
+    println("ok every block")
+}
+
+fn whole_box(x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) -> Tag {
+    return Tag.IntArray([x1, y1, z1, x2, y2, z2])
+}
+
+// What a chunk saves of the structure `id` that starts in it, with a piece for each of `boxes`.
+fn start(id: str, boxes: List<Tag>) -> (String, Tag) {
+    var pieces = List<Tag>()
+    for b in boxes {
+        var piece = JavaHashMap<String, Tag>()
+        piece.insert("id", Tag.Str(String("minecraft:jigsaw")))
+        piece.insert("BB", b.copy())
+        pieces.push(Tag.Compound(piece))
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert("id", Tag.Str(String(id)))
+    out.insert("Children", Tag.List(pieces))
+    return (String(id), Tag.Compound(out))
+}
+
+// A chunk of stone up to y 6 with a layer of glass on it, the structures in it, and how far the game
+// has come with it.
+fn saved(pos: ChunkPos, starts: List<(String, Tag)>, from: List<(str, ChunkPos)>, status: str) -> List<u8> {
+    var bits = BitStorage.new(4, 4096)
+    for i in 0usize..4096 {
+        bits.set(i, if i < 7 * 256 { 0 } else if i < 8 * 256 { 1 } else { 2 })
+    }
+    var blocks = JavaHashMap<String, Tag>()
+    blocks.insert("palette", Tag.List([block("stone"), block("glass"), block("air")]))
+    blocks.insert("data", Tag.LongArray(bits.into_longs()))
+    var biomes = JavaHashMap<String, Tag>()
+    biomes.insert("palette", Tag.List([block("plains")]))
+    var section = JavaHashMap<String, Tag>()
+    section.insert("Y", Tag.Byte(0))
+    section.insert("block_states", Tag.Compound(blocks))
+    section.insert("biomes", Tag.Compound(biomes))
+    var there = JavaHashMap<String, Tag>()
+    for (id, s) in starts {
+        there.insert(id.copy(), s.copy())
+    }
+    var references = JavaHashMap<String, Tag>()
+    for (id, at) in from {
+        references.insert(String(id), Tag.LongArray([(i64(at.z) << 32) | (i64(at.x) & 0xFFFFFFFF)]))
+    }
+    var structures = JavaHashMap<String, Tag>()
+    structures.insert("starts", Tag.Compound(there))
+    structures.insert("References", Tag.Compound(references))
+    var out = JavaHashMap<String, Tag>()
+    out.insert("DataVersion", Tag.Int(DATA_VERSION))
+    out.insert("xPos", Tag.Int(pos.x))
+    out.insert("zPos", Tag.Int(pos.z))
+    out.insert("yPos", Tag.Int(0))
+    out.insert("status", Tag.Str("minecraft:{status}"))
+    out.insert("sections", Tag.List([Tag.Compound(section)]))
+    out.insert("structures", Tag.Compound(structures))
+    return encode_tag(Tag.Compound(out), Compression.Deflate)
+}
+
+// A world of 4 × 4 chunks from -1, -1, with two huts, and a tower that starts in chunk 2, 0 and
+// reaches into 1, 0. East of it is a chunk that isn't finished, 3, 1, where a mine starts that reaches
+// into 2, 1, and a well that doesn't.
+fn write_world(world: String) {
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    make_dir_all(folder.copy())!
+    var store = RegionStorage.new(folder, false)
+    var chunks = List<(ChunkPos, List<u8>?)>()
+    let far = ChunkPos { x: 2, z: 0 }
+    let unfinished = ChunkPos { x: 3, z: 1 }
+    for z in -1..3 {
+        for x in -1..3 {
+            let pos = ChunkPos { x: x, z: z }
+            var starts = List<(String, Tag)>()
+            var from = List<(str, ChunkPos)>()
+            if x == 0 and z == 0 {
+                starts.push(start("test:hut", [whole_box(2, 6, 2, 6, 9, 6), whole_box(6, 6, 2, 9, 7, 4)]))
+                starts.push(start("test:nothing", []))
+            }
+            if x == -1 and z == -1 {
+                starts.push(start("test:hut", [whole_box(-14, 0, -14, -12, 3, -12)]))
+            }
+            if pos == far {
+                starts.push(start("test:tower", [whole_box(28, 5, 1, 33, 30, 6)]))
+            }
+            if x == 1 and z == 0 {
+                from.push(("test:tower", far))
+            }
+            if x == 2 and z == 1 {
+                from.push(("test:mine", unfinished))
+            }
+            chunks.push((pos, some(saved(pos, starts, from, "full"))))
+        }
+    }
+    let begun: List<(String, Tag)> = [start("test:mine", [whole_box(40, 2, 18, 55, 9, 29)]), start("test:well", [whole_box(50, 2, 18, 55, 9, 29)])]
+    chunks.push((unfinished, some(saved(unfinished, begun, [], "structure_starts"))))
+    var lines = List<Entry>()
+    store.write(chunks, 0, mut lines)!
+    store.close()!
+}
+
+fn job(args: List<String>) -> Job ! String {
+    let parts = try split(args)
+    return try read_job(Locale.En, parts.calcite, parts.vanilla)
+}
+
+fn ran(args: List<String>) -> Outcome {
+    return match job(args) {
+        ok(j) => run(Locale.En, j),
+        err(why) => panic(why),
+    }
+}
+
+// How many pixels are more like `color` than like any other of the picture's colors.
+fn count(image: Image, color: u32) -> i32 {
+    var n = 0
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            if pixel(image, x, y) == some(0xFF000000 | color) {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+// The color of a line of `color` behind the top of a block of `block_color`.
+fn dimmed(color: u32, block_color: u32) -> u32 {
+    var out: u32 = 0
+    for shift in [0u32, 8, 16] {
+        out |= part(f64(color >> shift & 255) * 0.3 + f64(block_color >> shift & 255) * 0.7) << shift
+    }
+    return out
+}
+
+// The picture of `world` that the options `more` ask for, drawn into `file`, and what was said.
+fn drawn(world: String, file: String, more: List<String>) -> (Image, List<String>) {
+    var args: List<String> = ["--render", world.copy(), "--out", file.copy()]
+    args.extend(more)
+    let o = ran(args)
+    check(o.failed == none, o.failed.copy() ?? String())
+    return (Image.open(file.copy())!, o.lines)
+}
+
+fn command(dir: String) {
+    let world = "{dir}/world"
+    write_world(world)
+    let file = "{dir}/out.png"
+    let (plain, said) = drawn(world, file, ["--look", "45,30"])
+    check(said == ["Drew 16 chunks of minecraft:overworld, from -16, -16 to 63, 47, into {file} (1280 × 960 pixels)"], "{said}")
+    check(plain.width() == 1280 and plain.height() == 960, "{plain}")
+    let bytes = read_file(file.copy())!
+    let (again, _) = drawn(world, file, ["--look", "45,30"])
+    check(again == plain and read_file(file.copy())! == bytes, "the same file each time")
+    // The glass on the stone, from above.
+    let (top, _) = drawn(world, file, ["--look", "180,90", "--size", "60,40"])
+    check(top.width() == 60 and top.height() == 40, "{top}")
+    same(pixel(top, 30, 20), mixed([(glass(), 1.0), (BLOCKS[11], 1.0)]), "glass over stone")
+    let (bare, _) = drawn(world, file, ["--look", "180,90", "--size", "60,40", "--without", "glass"])
+    same(pixel(bare, 30, 20), lit(BLOCKS[11], 1.0), "stone without the glass")
+    let (low, _) = drawn(world, file, ["--look", "180,90", "--size", "60,40", "--y", "0,3", "--view", "heights"])
+    same(pixel(low, 30, 20), lit(height(3), 1.0), "up to y 3")
+    // A map and a slice take the filter too.
+    let (map, _) = drawn(world, file, ["--without", "stone"])
+    check(pixel(map, 5, 5) == none, "no stone on the map")
+    let (panes, _) = drawn(world, file, ["--only", "glass"])
+    check(pixel(panes, 5, 5) != none, "glass on the map, where it's asked for")
+
+    // The camera is said where it was placed, and the same picture comes from there.
+    let (fitted, where) = drawn(world, file, ["--look", "20,35", "--fov", "50", "--size", "300,200"])
+    check(where.len() == 2 and where[0].starts_with("The camera is at "), "{where}")
+    let (_, distant) = drawn(world, file, ["--look", "0,0", "--fov", "1", "--size", "30,10000"])
+    check(distant.len() == 2 and distant[0].starts_with("The camera is at ") and not distant[0].contains("E"), "{distant}")
+    let place = where[0]["The camera is at ".len()..].replace(" ", "")
+    let (from_there, quiet) = drawn(world, file, ["--look", "20,35", "--fov", "50", "--size", "300,200", "--from", place.copy()])
+    check(quiet.len() == 1, "{quiet}")
+    var off = 0
+    for y in 0usize..200 {
+        for x in 0usize..300 {
+            if (pixel(fitted, x, y) == none) != (pixel(from_there, x, y) == none) {
+                off += 1
+            }
+        }
+    }
+    check(off < 600, "{off} pixels moved")
+    let (wide, _) = drawn(world, file, ["--look", "20,35", "--size", "300,200", "--from", place])
+    check(wide != from_there, "the game's 70 degrees without --fov")
+
+    // The boxes of all the structures, that of the tower with the edge the area cuts it at.
+    let (boxes, _) = drawn(world, file, ["--look", "180,90", "--size", "640,640", "--structures"])
+    check(count(boxes, STRUCTURE) > 300 and count(boxes, PIECE) > 20, "{count(boxes, STRUCTURE)} and {count(boxes, PIECE)} pixels")
+    check(count(plain, STRUCTURE) == 0, "none without the option")
+    let (near, _) = drawn(world, file, ["--look", "180,90", "--size", "640,640", "--structures", "--area", "16,0,31,15"])
+    check(count(near, STRUCTURE) > 100 and count(near, PIECE) == 0, "the tower's, which starts outside")
+    // The mine's, whose chunk isn't finished, in the area and past its edge.
+    for area in ["32,16,63,31", "32,16,47,31"] {
+        let (mine, _) = drawn(world, file, ["--look", "180,90", "--size", "640,640", "--structures", "--area", String(area)])
+        check(count(mine, STRUCTURE) > 100, "{count(mine, STRUCTURE)} pixels in {area}")
+    }
+    // Where stone hides a box its lines are dimmer, in perspective as well. One hut is all in the
+    // ground, and the other stands on it.
+    let seen_from: List<List<String>> = [["--from", "-4,30,-24"], ["--size", "640,640"]]
+    for more in seen_from {
+        var args: List<String> = ["--look", "0,60", "--structures", "--without", "glass", "--area", "-16,-16,15,15"]
+        args.extend(more)
+        let (hidden, _) = drawn(world, file, args)
+        let bright = count(hidden, STRUCTURE)
+        let dim = count(hidden, dimmed(STRUCTURE, BLOCKS[11]))
+        check(bright > 50 and dim > 50, "{more}: {bright} pixels of lines in sight, and {dim} of lines that aren't")
+    }
+
+    // One structure alone, the hut that's nearer to the middle.
+    let (hut, found) = drawn(world, file, ["--look", "180,90", "--size", "80,80", "--structure", "test:hut", "--without", "glass", "--area", "-16,-16,31,31"])
+    check(found.len() == 2 and found[0] == "test:hut goes from 2, 6, 2 to 9, 9, 6", "{found}")
+    check(found[1].starts_with("Drew 1 chunk of minecraft:overworld, from 2, 2 to 9, 6, into "), "{found}")
+    same(pixel(hut, 40, 40), lit(BLOCKS[11], 1.0), "the ground in it")
+    let (_, begun) = drawn(world, file, ["--look", "0,90", "--structure", "test:mine", "--size", "80,80"])
+    check(begun.len() == 2 and begun[0] == "test:mine goes from 40, 2, 18 to 55, 9, 29" and begun[1].starts_with("Drew 1 chunk of "), "{begun}")
+    let (other, _) = drawn(world, file, ["--look", "0,90", "--structure", "test:hut", "--area", "-16,-16,-1,-1", "--size", "80,80"])
+    same(pixel(other, 40, 40), lit(BLOCKS[11], 1.0), "the other hut")
+
+    let failing: List<(List<String>, str)> = [
+        (["--structure", "test:castle"], "no test:castle starts in that area. These do: test:hut, test:mine, test:tower"),
+        (["--structure", "test:castle", "--area", "0,16,15,31"], "no test:castle starts in that area, and no other structure does"),
+        (["--y", "100,200"], "there's no block to draw there"),
+        (["--only", "dirt"], "there's no block to draw there"),
+        (["--only", "drit"], "there's no block minecraft:drit"),
+        (["--area", "100,100,120,120", "--fov", "50"], "there's no finished chunk there that can be drawn"),
+        // Almost none of it's there, but it's no smaller for that.
+        (["--area", "-30000000,-30000000,29999999,29999999"], "that takes 14062500000000 chunks, and the most is 4096. Use a smaller --area"),
+        (["--area", "0,0,1000000,100"], "that takes 437507 chunks, and the most is 4096. Use a smaller --area"),
+        (["--size", "16384,16384"], "the picture would be 16384 × 16384 pixels, and the most is 67108864. Use a smaller --size"),
+    ]
+    for (more, why) in failing {
+        var args: List<String> = ["--render", world.copy(), "--look", "10,10", "--out", "{dir}/none.png"]
+        args.extend(more)
+        let o = ran(args)
+        check(o.failed != none and o.failed!.ends_with(why), "{more}: {o.failed ?? String("it didn't fail")}")
+        check(o.lines.is_empty(), "{more}: {o.lines}")
+    }
+    check(not list(dir.copy())!.contains(String("none.png")), "no picture of what failed")
+
+    let refused: List<(List<String>, str)> = [
+        (["--look", "10"], "--look takes a yaw and a pitch in degrees, YAW,PITCH, such as 45,30, not 10"),
+        (["--look", "10,91"], "--look takes "), (["--look", "400,0"], "--look takes "), (["--look", "NaN,0"], "--look takes "),
+        (["--look", "0,0", "--fov", "0"], "--fov takes a number of degrees from 1 to 170, not 0"),
+        (["--look", "0,0", "--from", "1,2"], "--from takes "), (["--look", "0,0", "--size", "0,5"], "--size takes "), (["--look", "0,0", "--size", "20000,5"], "--size takes "),
+        (["--look", "0,0", "--structure", "A B"], "--structure takes "), (["--only", ","], "--only takes "), (["--without", "#"], "--without takes "),
+        (["--fov", "50"], "--fov only goes with --look"), (["--structures"], "--structures only goes with --look"),
+        (["--look", "0,0", "--slice", "0,0,5,5"], "--slice can't be used with --look"), (["--look", "0,0", "--scale", "2"], "--scale can't be used with --look"),
+        (["--y", "3"], "--y only goes with --slice or --look"),
+    ]
+    for (more, why) in refused {
+        var args: List<String> = ["--render", world.copy()]
+        args.extend(more)
+        match job(args) {
+            ok(_) => panic("{more} is taken"),
+            err(e) => check(e.starts_with(why), "{more}: {e}"),
+        }
+    }
+    println("ok command")
+}
+
+pub fn main() {
+    let palette = Palette.new()
+    cameras()
+    sides(palette)
+    walks(palette)
+    see_through(palette)
+    cuts(palette)
+    threads(palette)
+    filters()
+    every_block(palette)
+    let dir = temp_dir()!
+    command(dir)
+    remove_dir_all(dir)!
+    println("ok")
+}

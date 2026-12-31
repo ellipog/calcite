@@ -1,6 +1,6 @@
 ---
 title: 物品栏和物品
-description: calcite_v1 物品栏组中的函数。
+description: 读取和更改物品栏，创建物品，并打开没有对应方块的菜单。
 ---
 
 # 物品栏和物品
@@ -11,11 +11,11 @@ description: calcite_v1 物品栏组中的函数。
 
 ## inventory_size
 
-获取物品栏的槽位数。
+获取物品栏的槽位数。如果插件声明了 API 1.174 或更高版本，对受跟踪菜单的编辑有一次写入失败后，读取该编辑会返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 68 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -29,11 +29,11 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 ## inventory_get
 
-槽位中的物品堆。
+槽位中的物品堆。如果插件声明了 API 1.174 或更高版本，对受跟踪菜单的编辑有一次写入失败后，读取该编辑会返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+| 69 | 1.0 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 时，对玩家的物品栏返回 `conflict`。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_drop_slot`、`player_drop_stack`、`player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。在 `item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | 无 | `core` | 不绑定协议版本 |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | 不绑定协议版本 |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | 不绑定协议版本 |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t seq
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | 无 | `core` | 不绑定协议版本 |
+| 246 | 1.7 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -257,3 +257,279 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 复合标签，最多 32 个 ID，每个 ID 最多 16 行，每行最多 256 个 UTF-8 字节，共 8192 字节。空列表隐藏说明，零字节清除全部覆盖。 |
 
 成功时返回 0。
+
+## inventory_set_virtual_interactive
+
+在打开菜单的调用中，允许玩家在已跟踪的虚拟菜单里移动物品。`put` 和 `take` 中每个槽位各占一位，最低位对应槽位 0：一个槽位可以放入物品、取出物品、两者皆可，或保持锁定、当作按钮，对箱子接受的任何点击方式都有效。没有设置任何位时，它是按钮菜单，与不调用此函数相同。`inventory_click` 仍在点击之前触发，并可取消点击。物品移动后，`virtual_menu` 发送 `click`，没有移动任何物品的点击也会发送；关闭时发送 `closed`，并带有槽位中的物品。这些物品属于插件，因此插件应在每次点击时保存它们：关闭菜单只会归还光标上的物品。菜单未被跟踪时返回 `conflict`，铁砧返回 `unsupported`，有超出最后一个槽位的位时返回 `bad_argument`，菜单属于其他插件或已经打开时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` 返回的物品栏。 |
+| `put` | `u64` | 玩家可以放入物品的槽位。 |
+| `take` | `u64` | 玩家可以取出物品的槽位。 |
+
+成功时返回 0。
+
+## crafting_transfer
+
+在游戏阶段的自定义负载处理器中调用，将物品原子地移入玩家当前打开的原版工作台。只使用九个输入槽和主物品栏的 36 个槽。仅在完整摆放成功后更新物品栏并重新计算合成结果。若指定本插件的应答通道，则在应答末尾附加一个字节，成功为 1，拒绝为 0。移动之前会先触发 `recipe_book_place`，取消该事件即拒绝此次移动。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 到 45 组三字节：来源槽（1 到 45）、目标输入槽（1 到 9）和每组所需的正数数量。 |
+| `use_max` | `bool` | 摆放尽可能多的完整套数。 |
+| `reply` | `str` | 可选的游戏阶段应答通道。 |
+| `reply_prefix` | `bytes` | 结果前最多 128 字节。没有应答通道时留空。 |
+
+成功时返回 0。
+
+## player_item_sequence
+
+读取此插件为该玩家最后提交的物品事务编号。请在之后的调用中确认。编号随物品栏一起保存。回执损坏时返回 bad_layout。已记录 1024 个插件 ID 时，新 ID 会得到 budget_exceeded。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本次调用可以访问其物品栏的玩家。 |
+
+结果： `i64`. 首次事务前为零，之后为上次提交的编号。
+
+## player_item_transaction
+
+在发送者的区域命令中，或在首个将 handled 设为 true 的 player_use_item 处理器中，一起暂存物品替换和奖励。其他调用返回 wrong_phase。未指定所用槽位、槽位内容不变或请求无效时返回 bad_argument。只有空间不足时才返回 denied。物品堆已变、编号不符、槽位重复或存在冲突的写入（例如 after_use）时返回 conflict。NBT 格式错误或回执损坏时返回 bad_layout。超出回执或效果上限时返回 budget_exceeded。命令失败、取消使用或其他物品栏写入仍可能导致计划被丢弃，且不会另行通知。请稍后检查 player_item_sequence。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 命令发送者或使用物品的玩家。 |
+| `sequence` | `i64` | 下一个编号，从一开始。重试时使用相同编号。 |
+| `request` | `bytes` | 未命名的 NBT 复合标签，最多 262144 字节，before 和 after 都计入上限。changes 列表指定 1 到 41 个互不重复的槽位。每行包含 Int 类型的 slot 以及可选的 before 和 after 物品堆。省略物品堆表示空槽。可选的 give 列表在替换后添加 1 到 36 堆物品。命令可以只发送 give。 |
+
+成功时返回 0。
+
+## item_crafting_remainder
+
+返回一份原料通常会在合成栏中留下的物品。留下的数量是一个，带有默认组件。 没有剩余物品或该物品不可用时返回 `not_found`。条目无效、物品已停用或条目属于其他注册表时返回 `bad_handle`。加载期间或物品注册表尚未就绪时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | 原料的物品注册表条目。 |
+
+结果： [`handle:registry_entry`](README.md#handles). 剩余物品的注册表条目。
+
+## item_potion
+
+读取物品堆叠的药水内容、生效前的基础效果和显示颜色。不会施加效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 格式的物品堆叠。 |
+
+结果： `bytes`. NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。每个效果都有 `id`。`duration`（单位为刻，-1 表示永久）或 `amplifier` 缺失时为 0，`ambient` 缺失时为 false，`show_particles` 缺失时为 true，`show_icon` 缺失时与 `show_particles` 相同。`amplifier` 是一个字节，应按无符号数读取，范围为 0 到 255。组件缺失或物品堆叠为空时返回空字节串。
+
+## trade_price
+
+按交易菜单的规则计算第一项费用。不修改交易、库存或玩家。加载期间或物品注册表就绪前返回 `wrong_phase`，交易或顾客参数无效时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `offer` | `bytes` | 交易提供方的无名 NBT 列表，只能包含一项交易，最大 1 MiB。 |
+| `villager` | `bool` | 是否为村民的顾客重新计算特殊价格。false 表示使用保存的值。 |
+| `reputation` | `i32` | 顾客在该村民处的声望。使用保存的价格时填 0。 |
+| `hero` | `i32` | 村庄英雄效果的增幅值为 0 到 255，无效果时填 -1。使用保存的价格时填 -1。 |
+
+结果： `i32`. 第一项费用的物品数量，最少为 1，最多为堆叠上限。
+
+## enchantment_conflicts
+
+检查两个附魔是否相同，或其中一个是否排斥另一个。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | 第一个附魔。 |
+| `second` | [`handle:registry_entry`](README.md#handles) | 第二个附魔。 |
+
+是则返回 1，否则返回 0。
+
+## enchantment_supports
+
+检查当前规则是否允许在此物品类型上使用该附魔。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 要检查的附魔。 |
+| `item` | [`handle:registry_entry`](README.md#handles) | 物品类型。 |
+| `primary` | `bool` | 同时要求该物品属于按等级选择附魔时的首选物品。 |
+
+是则返回 1，否则返回 0。
+
+## item_enchantment_preview
+
+选择附魔，不应用结果，也不使用玩家的种子。忽略现有等级。加载期间返回 `wrong_phase`，标签不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 以 NBT 表示的非空物品堆，包含对 `enchantable` 的修改。 |
+| `cost` | `i32` | 随机调整前需要的等级数，范围为 1 到 238609311。 |
+| `seed` | `i64` | 用于新建传统随机数源的种子。 |
+| `tag` | `str` | 不带 `#` 的附魔标签。空字符串表示所有附魔。 |
+
+结果： `bytes`. 按选取顺序排列的 NBT 列表。每个复合标签都包含字符串类型的 `id` 和 Int 类型的 `level`。如果没有符合条件的附魔，列表为空。
+
+## item_defaults
+
+物品类型已注册的默认值，尚未应用物品堆的覆盖或移除操作。在加载回调中调用会返回 `wrong_phase`，重新加载插件时的 `on_load` 也不例外。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | 物品类型。 |
+
+结果： `bytes`. 以完整组件 ID 为键的二进制 NBT 复合标签。
+
+## player_drop_slot
+
+暂存一次从命令发送者的物品栏丢出物品的请求。槽位为空时返回 `not_found`。同一次调用中再次请求丢出物品，或同时发放物品、执行物品事务或写入发送者的物品栏，无论先后顺序，都返回 `conflict`。对命令发送者以外的玩家以及绑定的物品返回 `denied`；命令在另一次丢出或物品栏更改过程中运行时返回 `wrong_phase`；玩家正在离开时返回 `stale_handle`；物品堆对本次调用过大时返回 `budget_exceeded`。即使命令执行成功，也要等 `item_drop` 和 `entity_spawn` 都允许后才会丢出物品。如果调用之后发送者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是命令自身造成的，也会以 `changed` 拒绝。参见 `player_drop_result`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 执行此命令的玩家。 |
+| `request` | `i64` | 插件选定的正数，用于匹配结果。重复使用同一个数仍可能再次丢出物品。 |
+| `slot` | `u32` | 物品栏槽位编号，范围为 0 到 40，包含盔甲和副手槽位。 |
+| `amount` | `i32` | 要取出的数量，至少为一个，最多取出槽位中的现有数量。修改准备丢出的物品不会改变这个数量。 |
+| `scatter` | `bool` | 为 true 时向随机方向抛出物品。为 false 时朝玩家注视的方向抛出。 |
+
+成功时返回 0。
+
+## player_drop_stack
+
+暂存一次让命令发送者丢出新物品堆的请求，不从物品栏取出物品。与 `player_drop_slot` 共用次数限制，并接受相同的检查。调用成功只表示请求已排队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 执行此命令的玩家。 |
+| `request` | `i64` | 插件选定的正数，用于匹配结果。重复使用同一个数仍可能再次丢出物品。 |
+| `stack` | `bytes` | 一个未命名的物品复合标签，最多 262144 字节。物品数量不能超过该物品的堆叠上限。 |
+| `scatter` | `bool` | 为 true 时向随机方向抛出物品。为 false 时朝玩家注视的方向抛出。 |
+
+成功时返回 0。
+
+## item_compost_chance
+
+物品堆中的单个物品为堆肥桶增加一层的概率，范围为 0 到 1。取决于物品堆的 `compostable` 组件和已加载的数据包。达到 7 层的堆肥桶不再接受任何物品，因此概率为 0。物品堆为空或堆肥桶不接受该物品时返回 `not_found`。数据包让概率取决于堆肥桶方块状态以外的因素时返回 `unsupported`。物品堆或状态无效时返回 `bad_argument`。加载期间返回 `wrong_phase`。NBT 格式错误或末尾有多余字节时返回 `bad_layout`。只接受堆肥桶的方块状态。算术运算和需要超过 256 步提供器求值的规则也会返回 `unsupported`。具名谓词、上下限或次数本身也要抽取的 `uniform` 或 `binomial`，以及 `p` 不是普通数字的 `binomial` 也一样。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 格式的物品堆。 |
+| `state` | `u32` | 堆肥桶的方块状态。在原版中，空堆肥桶总能得到第一层。 |
+
+结果： `f64`. 概率。堆肥桶接受但永远不会增加层数的物品也是 0。

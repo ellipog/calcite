@@ -1,0 +1,210 @@
+/// What dispensers about to tick find of a level's entities, `Entities.dispenser_finds`, against the
+/// level-wide `blocking`, `wearers` and `shearables` it stands in for: in every block a dispenser may
+/// face, the same boxes in the way and the same entities to equip or shear, in the same order, with
+/// leashes held near and far, over chunk edges and below 0, and none from elsewhere in the level.
+module test.dispenser_finds
+
+import registry.registries.{Registries}
+import test.support.hostile.{load_vanilla_data}
+import world.boat.{Boat}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.entities.{DispenserFronts, Entities}
+import world.hopper_reach.{Shearable, Wearer, shearables_in, wearers_in}
+import world.knot.{LeashKnot}
+import world.leash.{Held, Leash}
+import world.living.{ArmorStand, LivingFacts}
+import world.mob.{ARMADILLO, COW, Mob, SHEEP, SLIME}
+import world.pos.{BlockPos, ChunkPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+}
+
+fn in_the_way(boxes: List<Aabb>, b: Aabb) -> List<String> {
+    var out = List<String>()
+    for o in boxes {
+        if o.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+            out.push("{o.min_x} {o.min_y} {o.min_z} {o.max_x} {o.max_y} {o.max_z}")
+        }
+    }
+    // They're only asked whether any is there, so their order's free.
+    out.sort()
+    return out
+}
+
+fn worn(ws: List<Wearer>, b: Aabb) -> List<String> {
+    var out = List<String>()
+    for k in wearers_in(ws, b) {
+        out.push("{ws[k].id} {ws[k].kind} {ws[k].open} {ws[k].passenger_depth}")
+    }
+    return out
+}
+
+fn shorn(ts: List<Shearable>, b: Aabb) -> List<String> {
+    var out = List<String>()
+    for k in shearables_in(ts, b) {
+        out.push("{ts[k].id} {ts[k].species} {ts[k].leashes} {ts[k].ready} {ts[k].brushable} {ts[k].swallower} {ts[k].holds} {ts[k].chestable} {ts[k].chest_sound} {ts[k].lights} {ts[k].passenger_depth}")
+    }
+    return out
+}
+
+// Whether every block beside each of `places` has the same found in it either way; how many it found.
+fn same_in_front(es: Entities, places: List<BlockPos>) -> usize {
+    let (blockers, wearers, shearables) = es.dispenser_finds(DispenserFronts.of(places))
+    let (all_blockers, all_wearers, all_shearables) = (es.blocking(), es.wearers(), es.shearables())
+    var found: usize = 0
+    for p in places {
+        for (dx, dy, dz) in [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)] {
+            let (x, y, z) = (f64(p.x + dx), f64(p.y + dy), f64(p.z + dz))
+            let b = Aabb { min_x: x, min_y: y, min_z: z, max_x: x + 1.0, max_y: y + 1.0, max_z: z + 1.0 }
+            assert(in_the_way(blockers, b) == in_the_way(all_blockers, b), "what's in the way at {x} {y} {z}")
+            let (got_worn, want_worn) = (worn(wearers, b), worn(all_wearers, b))
+            assert(got_worn == want_worn, "to equip at {x} {y} {z}: {got_worn}, not {want_worn}")
+            let (got_shorn, want_shorn) = (shorn(shearables, b), shorn(all_shearables, b))
+            assert(got_shorn == want_shorn, "to shear at {x} {y} {z}: {got_shorn}, not {want_shorn}")
+            found += got_worn.len() + got_shorn.len()
+        }
+    }
+    return found
+}
+
+fn crowds(lf: LivingFacts, mf: MobFacts) {
+    let species: List<i32> = [SHEEP, COW, ARMADILLO, SLIME]
+    var seed = 7u32
+    var found: usize = 0
+    for round in 0..12 {
+        var es = Entities.new()
+        for i in 0..160 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let roll = i32.wrap(seed >> 8)
+            // Over the corner of four chunks, two of them below 0.
+            let (x, z) = (f64(roll & 127) / 8.0 - 8.0, f64(roll >> 7 & 127) / 8.0 - 8.0)
+            let y = 63.0 + f64(roll >> 14 & 3)
+            let id = 10 + i
+            let what = roll >> 16 & 7
+            if what == 0 {
+                es.add_stand(ArmorStand.new(lf, 0u32, id, i64(id), x, y, z))
+            } else if what == 1 {
+                es.add_boat(Boat.placed(id, i64(id), x, y, z, 0.0f32, String("minecraft:oak_boat")))
+            } else {
+                var m = Mob.made(lf, mf, species[usize.wrap(i64(roll >> 19 & 3))], 1, id, i64(id), x, y, z)
+                if what == 2 and i > 0 {
+                    // Held by one that came before it, a mob or not.
+                    let holder = 10 + (roll >> 21 & 7) % i
+                    m.leash = some(Leash { holder: some(Held { id: holder, uuid: (0i64, i64(holder)) }) })
+                }
+                es.add_mob(m)
+            }
+        }
+        var places = List<BlockPos>()
+        for _ in 0..round * 3 + 1 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let roll = i32.wrap(seed >> 8)
+            places.push(BlockPos { x: (roll & 15) - 8, y: 63 + (roll >> 4 & 3), z: (roll >> 6 & 15) - 8 })
+        }
+        found += same_in_front(es, places)
+    }
+    assert(found > 50, "only {found} were in front of a dispenser")
+    println("ok 1 the same in front of every dispenser")
+}
+
+// One dispenser and one entity filed a section off that reaches the block in front, on each side, as
+// among many a section left out is searched for another dispenser.
+fn alone(lf: LivingFacts, mf: MobFacts) {
+    for off in [0i32, -32] {
+        for (at, cow) in [(14i32, 16.2f64), (1, -0.2)] {
+            for along_x in [true, false] {
+                let (p, c) = (at + off, cow + f64(off))
+                let (px, pz) = if along_x { (p, 0) } else { (0, p) }
+                let (cx, cz) = if along_x { (c, 0.5) } else { (0.5, c) }
+                var es = Entities.new()
+                es.add_mob(Mob.made(lf, mf, COW, 1, 1, 1i64, cx, 64.0, cz))
+                assert(same_in_front(es, [BlockPos { x: px, y: 64, z: pz }]) > 0, "a cow at {cx} {cz} beside {px} {pz}")
+            }
+        }
+    }
+    for (at, feet) in [(66i32, 63.5f64), (63, 64.2), (-14, -16.5)] {
+        var es = Entities.new()
+        es.add_stand(ArmorStand.new(lf, 0u32, 1, 1i64, 0.5, feet, 0.5))
+        assert(same_in_front(es, [BlockPos { x: 0, y: at, z: 0 }]) > 0, "a stand at {feet} beside {at}")
+    }
+    println("ok 2 one filed a section off")
+}
+
+fn leads(lf: LivingFacts, mf: MobFacts) {
+    // A knot beside a dispenser, its pig 10 blocks off, in no dispenser's reach, then too far off.
+    for (off, tied) in [(10.5, true), (20.5, false)] {
+        var es = Entities.new()
+        let knot = LeashKnot.made(1, 1i64, (0, 64, 0))
+        let uuid = knot.body.uuid
+        es.add_knot(knot)
+        var cow = Mob.made(lf, mf, COW, 1, 2, 2i64, off, 64.0, 0.5)
+        cow.leash = some(Leash { holder: some(Held { id: 1, uuid: uuid, knot: some((0, 64, 0)) }) })
+        es.add_mob(cow)
+        let near: List<BlockPos> = [BlockPos { x: 0, y: 64, z: 1 }]
+        let (_, wearers, shearables) = es.dispenser_finds(DispenserFronts.of(near))
+        assert(shearables.any(|s| s.id == 1 and s.leashes) == tied, "a knot whose cow is at {off}")
+        assert(wearers.is_empty() and not shearables.any(|s| s.id == 2), "a cow at {off} is in front of no dispenser")
+        _ = same_in_front(es, near)
+    }
+    println("ok 3 leashes held from farther off")
+}
+
+fn bounds(lf: LivingFacts, mf: MobFacts) {
+    var es = Entities.new()
+    for i in 0..50 {
+        es.add_mob(Mob.made(lf, mf, SHEEP, 1, 10 + i, i64(10 + i), 100.5 + f64(i), 64.0, 100.5))
+    }
+    es.add_mob(Mob.made(lf, mf, SHEEP, 1, 1, 1i64, 0.5, 64.0, 1.5))
+    let near: List<BlockPos> = [BlockPos { x: 0, y: 64, z: 0 }, BlockPos { x: 0, y: 64, z: 0 }]
+    let (blockers, wearers, shearables) = es.dispenser_finds(DispenserFronts.of(near))
+    assert(blockers.len() == 1 and wearers.len() == 1 and shearables.len() == 1, "one sheep's in front, not {blockers.len()}, {wearers.len()}, {shearables.len()}")
+    let (none_block, none_wear, none_shear) = es.dispenser_finds(DispenserFronts.of([]))
+    assert(none_block.is_empty() and none_wear.is_empty() and none_shear.is_empty(), "no dispenser finds nothing")
+
+    let one = DispenserFronts.of([BlockPos { x: 0, y: 64, z: 0 }])
+    assert(one.meets(Aabb { min_x: 1.9, min_y: 64.0, min_z: 0.0, max_x: 2.5, max_y: 65.0, max_z: 1.0 }), "a box in the block beside it")
+    assert(not one.meets(Aabb { min_x: 2.0, min_y: 64.0, min_z: 0.0, max_x: 2.5, max_y: 65.0, max_z: 1.0 }), "a box that only touches it")
+    assert(one.meets(Aabb { min_x: -5000.0, min_y: 0.0, min_z: -5000.0, max_x: 5000.0, max_y: 100.0, max_z: 5000.0 }), "a huge box about it")
+    // As wide as an interaction's box may be made, whose columns are past counting.
+    for far in [3.0e9, 5.0e9, 1.0e30] {
+        assert(one.meets(Aabb { min_x: -far, min_y: 64.0, min_z: -far, max_x: far, max_y: 65.0, max_z: far }), "a box {far} out about it")
+        assert(not one.meets(Aabb { min_x: -far, min_y: 66.0, min_z: -far, max_x: far, max_y: 67.0, max_z: far }), "a box {far} out over it")
+    }
+    let below = DispenserFronts.of([BlockPos { x: -5, y: -60, z: -17 }])
+    assert(below.meets(Aabb { min_x: -6.0, min_y: -59.0, min_z: -17.0, max_x: -6.0, max_y: -58.5, max_z: -17.0 }), "a box of no width below 0")
+    assert(below.meets(Aabb { min_x: -5.5, min_y: -58.1, min_z: -17.8, max_x: -5.2, max_y: -57.0, max_z: -17.5 }), "a box in the block over it")
+    assert(not below.meets(Aabb { min_x: -4.5, min_y: -58.0, min_z: -16.5, max_x: -4.2, max_y: -57.0, max_z: -16.2 }), "a box on the block over it")
+    assert(not below.meets(Aabb { min_x: -4.5, min_y: -62.0, min_z: -16.5, max_x: -4.2, max_y: -61.0, max_z: -16.2 }), "a box under the block below it")
+
+    // As vanilla's `EntitySectionStorage` has it, a box that reaches the block from a section past
+    // the 2 blocks a search looks beyond it isn't found.
+    var slimes = Entities.new()
+    var huge = Mob.made(lf, mf, SLIME, 1, 2, 2i64, 17.5, 64.0, 0.5)
+    huge.set_slime_size(19, true)
+    slimes.add_mob(huge)
+    let (missed, _, _) = slimes.dispenser_finds(DispenserFronts.of([BlockPos { x: 11, y: 64, z: 0 }]))
+    assert(slimes.blocking()[0].min_x < 13.0 and missed.is_empty(), "a slime filed a section off")
+
+    es.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), false)
+    let (_, hidden, _) = es.dispenser_finds(DispenserFronts.of(near))
+    assert(hidden.is_empty(), "none is found in a chunk that isn't accessible")
+    println("ok 4 only what's beside them")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    crowds(lf, mf)
+    alone(lf, mf)
+    leads(lf, mf)
+    bounds(lf, mf)
+    println("ok")
+}

@@ -1,0 +1,389 @@
+module test.cal_2909
+
+// CAL-2909: one player the locator bar's quick ways can't take leaves them to everyone else. West, Near
+// and Far walk about while Odd sneaks, wears a pumpkin, sits in a boat, spectates, has a short range or
+// none, lies dead, or is more than 100,000 blocks out, and as each starts and stops, and as Odd's client
+// goes. Every packet each client gets is the same with the quick ways and with every pair looked at,
+// and none of the three's moves looks at every pair.
+
+import std.crypto.{RsaKey}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import test.support.hostile.{Rig, Vanilla, answer, hex, load_vanilla_data, one_player, packet, stopped}
+
+// Odd's packets come after West's and before the others'.
+const WEST: usize = 0
+const ODD: usize = 1
+const NEAR: usize = 2
+const FAR: usize = 3
+const NAMES: [str; 4] = ["West", "Odd", "Near", "Far"]
+const STARTS: [(f64, f64); 4] = [(0.5, 0.5), (-6.5, 4.5), (10.5, 8.5), (700.5, 0.5)]
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Part {
+    label: String
+    sent: List<String>
+    quick: u64
+    every: u64
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    at: List<(f64, f64)>
+    y: List<f64>
+    parts: List<Part> = List<Part>()
+    odd_left: bool = false
+}
+
+impl Run {
+    fn told(mut self, command: str, want: str) {
+        let said = answer(mut self.rig, String(command))
+        check(said.contains(want), "{command}: {said}")
+    }
+
+    fn tick(mut self) {
+        self.rig.tick()
+        for c in 0..NAMES.len() {
+            if c == ODD and self.odd_left {
+                continue
+            }
+            check(not self.rig.clients[c].closed, "{NAMES[c]} was disconnected")
+            if self.rig.clients[c].pending {
+                self.rig.accept_pending(c)
+                let (x, y, z) = self.rig.clients[c].at
+                self.at[c] = (x, z)
+                self.y[c] = y
+            }
+        }
+    }
+
+    fn step(mut self, c: usize, dx: f64, dz: f64) {
+        let (x, z) = self.at[c]
+        self.at[c] = (x + dx, z + dz)
+        self.rig.send(c, packet(ServerboundMovePlayerPos { x: x + dx, y: self.y[c], z: z + dz, flags: ON_GROUND }, State.Play))
+        self.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    // Each of `who` walks 12 ticks and back: inside a block, a block, a few and a chunk at a time.
+    fn walk(mut self, who: List<usize>) {
+        for dx in [0.1, 0.1, 1.0, 1.0, 3.0, 8.0, -8.0, -3.0, -1.0, -1.0, -0.1, -0.1] {
+            for c in who {
+                self.step(c, dx, dx * 0.5)
+            }
+            self.tick()
+        }
+    }
+
+    // What the three do, and what everyone's sent meanwhile, under `label`.
+    fn part(mut self, label: str) {
+        self.part_of(label, [WEST, NEAR, FAR])
+    }
+
+    fn part_of(mut self, label: str, who: List<usize>) {
+        let quick = self.rig.server.waypoint_fast_looks
+        let every = self.rig.server.waypoint_full_looks
+        self.walk(who)
+        let looks = (self.rig.server.waypoint_fast_looks - quick, self.rig.server.waypoint_full_looks - every)
+        self.note(label, looks.0, looks.1)
+    }
+
+    // What everyone's been sent since the last part.
+    fn note(mut self, label: str, quick: u64, every: u64) {
+        var sent = List<String>()
+        for c in 0..NAMES.len() {
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                let name = self.names[usize.wrap(id)].copy()
+                // Chunks come as the workers have them ready, in no fixed order.
+                if name != "keep_alive" and name != "level_chunk_with_light" {
+                    sent.push("{NAMES[c]} {name} {hex(body)}")
+                }
+            }
+        }
+        self.parts.push(Part { label: String(label), sent: sent, quick: quick, every: every })
+    }
+
+    // Odd starts or stops, and moves themselves, which may look at every pair, till they're at rest.
+    fn changed(mut self) {
+        self.tick()
+        self.step(ODD, 0.1, 0.0)
+        self.tick()
+        self.step(ODD, 1.0, 0.0)
+        self.tick()
+        for c in [WEST, NEAR, FAR] {
+            self.step(c, 0.05, 0.0)
+        }
+        for _ in 0..10 {
+            self.tick()
+        }
+        self.note("Odd changes", 0, 0)
+    }
+
+    // All four move at once by `dx`.
+    fn together(mut self, dx: f64) {
+        for c in 0..NAMES.len() {
+            self.step(c, dx, 0.0)
+        }
+        self.tick()
+        self.note("all move at once", 0, 0)
+    }
+}
+
+fn shift(on: bool) -> List<u8> {
+    return packet(ServerboundPlayerInput { flags: if on { 32u8 } else { 0u8 } }, State.Play)
+}
+
+fn ran(v: Vanilla, rsa: RsaKey, quick: bool) -> List<Part> {
+    var made = one_player(v, rsa, "cal2909-{quick}", String(NAMES[0]), true, some(100)).0
+    made.server.waypoint_fast_enabled = quick
+    // Each quick look also looks at the ways it left out, and stops the server at one to tell.
+    made.server.check_entities(true)
+    for i in 1..NAMES.len() {
+        _ = made.join(String(NAMES[i]), some(100 + i32.wrap(i) * 60))
+    }
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound), at: [STARTS[0], STARTS[1], STARTS[2], STARTS[3]], y: [-60.0, -60.0, -60.0, -60.0] }
+    for command in ["gamerule random_tick_speed 0", "difficulty peaceful", "gamemode survival @a", "forceload add 99984 0 100031 0"] {
+        r.rig.console(command)
+    }
+    for c in 0..NAMES.len() {
+        let (x, z) = STARTS[c]
+        r.rig.console("tp {NAMES[c]} {x} -60 {z} 0 0")
+    }
+    for _ in 0..4 {
+        r.tick()
+    }
+    for c in 0..NAMES.len() {
+        r.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    r.part("everyone walks")
+
+    r.rig.send(ODD, shift(true))
+    r.changed()
+    r.part("Odd sneaks")
+    // Enough for the way to Far to turn, within a chunk.
+    for dz in [3.5, 3.5, -3.5, -3.5] {
+        r.step(ODD, 0.0, dz)
+        r.tick()
+    }
+    r.note("Odd sneaks about", 0, 0)
+    // Tracked again while they sneak, with nothing to transmit.
+    r.told("waypoint modify Odd color red", "")
+    r.part("Odd sneaks in red")
+    r.rig.send(ODD, shift(false))
+    r.changed()
+    r.part("Odd stands")
+
+    r.told("item replace entity Odd armor.head with minecraft:carved_pumpkin", "Replaced")
+    r.changed()
+    r.part("Odd wears a pumpkin")
+    r.told("item replace entity Odd armor.head with minecraft:air", "Replaced")
+    r.changed()
+    r.part("Odd wears nothing")
+
+    r.told("summon minecraft:oak_boat -4.5 -60 4.5 \{Tags:[\"boat\"]\}", "Summoned")
+    r.told("ride Odd mount @e[tag=boat,limit=1]", "started riding")
+    r.tick()
+    r.part("Odd sits in a boat")
+    r.told("tp @e[tag=boat] 40.5 -60 4.5", "Teleported")
+    r.part("Odd's boat is taken away")
+    r.told("ride Odd dismount", "stopped riding")
+    r.changed()
+    r.part("Odd is out")
+
+    r.rig.console("gamemode spectator Odd")
+    r.changed()
+    r.part("Odd spectates")
+    // Another spectator, who sees the first.
+    r.rig.console("gamemode spectator Far")
+    r.tick()
+    r.walk([FAR, ODD])
+    r.note("two spectate", 0, 0)
+    r.rig.console("gamemode survival Far")
+    r.tick()
+    r.walk([FAR, ODD])
+    r.rig.console("gamemode survival Odd")
+    r.changed()
+    r.part("nobody spectates")
+
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 20", "set to 20")
+    r.changed()
+    r.part("Odd is heard from nearby")
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 60000000", "set to")
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 20", "set to 20")
+    r.changed()
+    r.part("Odd hears those nearby")
+    // With no range to receive they aren't tracked, but their team's change links the others to them all
+    // the same. Their own moves then tell nobody, and the next of each other's does.
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.changed()
+    r.part("Odd hears nobody")
+    r.told("team add red", "Created")
+    r.told("team join red Odd", "Added")
+    r.tick()
+    r.part_of("Odd hears nobody, in a team", [WEST, ODD, NEAR, FAR])
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.changed()
+    r.part("Odd hears everyone")
+
+    // Odd steps a block, unheard, and their range comes back: before their tick ends West is told where
+    // they went, as West moves.
+    r.rig.console("tp Odd -6.5 -60 4.5")
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.changed()
+    r.told("team leave Odd", "Removed")
+    r.tick()
+    r.step(ODD, 1.0, 0.0)
+    r.tick()
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.step(WEST, 0.1, 0.0)
+    r.tick()
+    r.note("Odd's range is back as West moves", 0, 0)
+    r.changed()
+
+    // Odd hears those nearby again, and in the tick they first look, before it ends, Near walks out.
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.rig.console("tp Odd -8.5 -60 8.5")
+    r.changed()
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 20", "set to 20")
+    r.step(ODD, 0.1, 0.0)
+    r.step(NEAR, 6.0, 0.0)
+    r.tick()
+    r.note("Near walks out as Odd's range is back", 0, 0)
+    r.step(NEAR, -6.0, 0.0)
+    r.changed()
+
+    // West hears only those nearby, and Near comes in range as Odd, who hears everyone again, looks.
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.told("attribute West minecraft:waypoint_receive_range base set 20", "set to 20")
+    r.rig.console("tp Near -23.5 -60 0.5")
+    r.changed()
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.step(ODD, 0.1, 0.0)
+    r.step(NEAR, 8.0, 0.0)
+    r.tick()
+    r.note("Near comes close as Odd's range is back", 0, 0)
+    r.told("attribute West minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.rig.console("tp Near 10.5 -60 8.5")
+    r.changed()
+
+    // Only West is near enough to hear Odd, who hears nobody and changes team, and walks out as Near
+    // moves too: nobody's linked to Odd any more.
+    r.rig.console("tp Odd -14.5 -60 0.5")
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 20", "set to 20")
+    r.changed()
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.changed()
+    r.told("team join red Odd", "Added")
+    r.tick()
+    r.step(WEST, 8.0, 0.0)
+    r.step(NEAR, 0.1, 0.0)
+    r.tick()
+    r.note("West walks out of Odd's range", 0, 0)
+    r.step(WEST, -8.0, 0.0)
+    r.told("team leave Odd", "Removed")
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 60000000", "set to")
+    r.told("attribute Odd minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.rig.console("tp Odd -6.5 -60 4.5")
+    r.changed()
+
+    // Only Odd's left to hear West, and is heard, in the tick West's own range comes back.
+    r.told("attribute West minecraft:waypoint_receive_range base set 0", "set to 0")
+    r.changed()
+    r.told("attribute West minecraft:waypoint_receive_range base set 60000000", "set to")
+    r.step(WEST, 0.1, 0.0)
+    r.step(ODD, 1.0, 0.0)
+    r.tick()
+    r.note("West's range is back as Odd steps", 0, 0)
+    r.changed()
+
+    // Odd dies, and lies there while West, who spectates, looks at every pair just before the others'
+    // moves.
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 20", "set to 20")
+    r.rig.console("gamemode spectator West")
+    r.rig.console("kill Odd")
+    for _ in 0..25 {
+        r.tick()
+    }
+    r.walk([WEST, NEAR, FAR])
+    r.note("Odd is dead", 0, 0)
+    r.rig.send(ODD, packet(ServerboundClientCommand { action: 0 }, State.Play))
+    for _ in 0..5 {
+        r.tick()
+    }
+    r.rig.console("gamemode survival West")
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 60000000", "set to")
+    r.rig.console("tp Odd -6.5 -60 4.5")
+    r.changed()
+    r.part("Odd lives")
+
+    r.rig.console("tp Odd 100010.5 -60 4.5")
+    r.changed()
+    r.part("Odd is far out")
+    // Over the edge on foot, and back, in the same tick as the others move.
+    r.rig.console("tp Odd 99998.4 -60 4.5")
+    r.changed()
+    r.together(1.0)
+    r.part("Odd walked out")
+    r.together(-1.0)
+    r.part("Odd walked in")
+    r.rig.console("tp Odd -6.5 -60 4.5")
+    r.changed()
+    r.part("Odd is back")
+
+    // All of them by the edge, near enough to go by blocks, and Odd over it within one, which looks at
+    // no pair at all. Near and Far, who move after, still have Odd looked at one by one.
+    for command in ["tp West 99990.5 -60 4.5", "tp Odd 100000.0 -60 4.5", "tp Near 99992.5 -60 4.5", "tp Far 99986.5 -60 4.5"] {
+        r.rig.console(command)
+    }
+    for _ in 0..10 {
+        r.tick()
+    }
+    r.note("all by the edge", 0, 0)
+    r.together(0.01)
+    r.together(-0.02)
+
+    // Odd's client goes, and in that tick, before Odd's taken out, West walks out of the little range
+    // Odd has: the packet that ends it comes as West moves, before what the others' moves send.
+    for command in ["tp West 0.5 -60 0.5", "tp Odd -17.5 -60 0.5", "tp Near 10.5 -60 8.5", "tp Far 700.5 -60 0.5"] {
+        r.rig.console(command)
+    }
+    r.told("attribute Odd minecraft:waypoint_transmit_range base set 20", "set to 20")
+    r.changed()
+    let conn = r.rig.clients[ODD].conn
+    r.rig.net.close(conn)
+    r.rig.clients[ODD].closed = true
+    r.odd_left = true
+    r.rig.settle()
+    for c in [WEST, NEAR, FAR] {
+        r.step(c, 6.0, 0.0)
+    }
+    r.tick()
+    r.walk([WEST, NEAR, FAR])
+    r.note("Odd's client goes", 0, 0)
+    stopped(mut r.rig)
+    return r.parts
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let want = ran(v, rsa, false)
+    let got = ran(v, rsa, true)
+    check(got.len() == want.len(), "{got.len()} parts, not {want.len()}")
+    for i in 0..got.len() {
+        let label = got[i].label.copy()
+        check(got[i].sent.len() == want[i].sent.len(), "part {i}, {label}: {got[i].sent.len()} packets, not {want[i].sent.len()}")
+        for j in 0..got[i].sent.len() {
+            check(got[i].sent[j] == want[i].sent[j], "part {i}, {label}, packet {j}: {got[i].sent[j]}, not {want[i].sent[j]}")
+        }
+        check(got[i].every == 0, "part {i}, {label}: {got[i].every} looks at every pair, {got[i].quick} quick")
+        check(want[i].quick == 0, "part {i}, {label}: a quick look with the quick ways off")
+    }
+    println("ok")
+}

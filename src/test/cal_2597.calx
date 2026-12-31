@@ -23,8 +23,8 @@ module test.cal_2597
 
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.abi_v1.{AbiHandle, BlockBox, EntitySnapshot, FEATURES_ALL, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
-import plugin.host.{Bindings, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, MOB_HANDLE_GENERATION, OnlinePlayer, mob_handle}
+import plugin.abi_v1.{AbiHandle, BlockBox, CAP_PROVIDERS, CAP_WHOLE_WORLD, EntitySnapshot, FEATURES_ALL, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import plugin.host.{Bindings, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, MOB_HANDLE_GENERATION, OnlinePlayer, collect_effects, mob_handle}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
@@ -37,7 +37,7 @@ import world.chunk.{BlockStates}
 import world.entities.{Entities}
 import world.falling_block.{FallingBlock}
 import world.living.{LivingFacts}
-import world.mob.{ALLAY, COW, Mob, PIG, SKELETON, VILLAGER, WARDEN, ZOMBIE}
+import world.mob.{ALLAY, COW, Mob, MobOrder, PIG, SKELETON, SLIME, SQUID, VILLAGER, WARDEN, ZOMBIE, follows_paths, takes_orders}
 import world.pos.{ChunkPos}
 import world.tnt.{PrimedTnt}
 import world.variants.{MobFacts}
@@ -112,6 +112,7 @@ impl TestLentEntities {
                     if (shared & 0x40) != 0 { flags |= 32 }
                     if health != none { flags |= 64 }
                     let region = if dim < self.region_by_dim.len() { self.region_by_dim[dim] } else { 0 }
+                    let sight = es.mob_sight(id)
                     found = some(EventEntity {
                         snapshot: EntitySnapshot {
                             entity: mob_handle(id),
@@ -132,6 +133,10 @@ impl TestLentEntities {
                         region: region,
                         world: world,
                         owned: false,
+                        mob: sight != none,
+                        follows_orders: if let m = sight { takes_orders(m.species) } else { false },
+                        walks: if let m = sight { follows_paths(m.species) } else { false },
+                        strikes: if let m = sight { m.strikes } else { false },
                     })
                 }
             }
@@ -166,6 +171,8 @@ impl TestLentEntities {
 }
 
 impl LentRegionEntities for TestLentEntities {
+    fn anywhere(self, raw: u64) -> EventEntity? { return self.entity(raw, 0) }
+
     fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
         let handle = AbiHandle { raw: raw }
         if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION {
@@ -304,6 +311,7 @@ fn test_core_host_lent_entities() {
 
     var nether = Entities.new()
     nether.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), true)
+    nether.add_mob(Mob.made(lf, mf, ZOMBIE, 8, 60, 600, 9.5, 70.0, 8.5))
     nether.add_mob(Mob.made(lf, mf, PIG, 2, 50, 500, 8.5, 70.0, 8.5))
 
     // Wide Y span, oversized (> 64 chunks), and inverted checks directly on Entities.box_ids.
@@ -361,7 +369,7 @@ fn test_core_host_lent_entities() {
         bindings.worlds = some(worlds.copy())
         bindings.owners = some(owners.copy())
         bindings.online = some(online.copy())
-        bindings.region_entities = some(lent)
+        bindings.region_entities = some(lent.copy())
         _ = host_box.attach(bindings)
         var api = host_box.wasm_host()
         let ctx = host_box.begin(SCOPE_REGION, false, [])
@@ -437,7 +445,40 @@ fn test_core_host_lent_entities() {
 
         host_box.end()
     }
+    // whole_world can see the Nether zombie from the Overworld. Only the Nether pig is
+    // in its world, even though the player and cow are in the caller's region.
+    {
+        var host = HostBox.new(String("cal2597"), (1u64 << CAP_PROVIDERS) | (1u64 << CAP_WHOLE_WORLD), FEATURES_ALL)
+        var bindings = Bindings.empty(none)
+        bindings.whole = true
+        bindings.region = ow_region
+        bindings.region_world = ow_handle.raw
+        bindings.worlds = some(worlds.copy())
+        bindings.owners = some(owners.copy())
+        bindings.online = some(online.copy())
+        bindings.region_entities = some(lent)
+        let state = host.attach(bindings)
+        var api = host.wasm_host()
+        let ctx = host.begin(SCOPE_REGION, false, [])
+        let zombie = AbiHandle { raw: mob_handle(60) }
+        let pig = AbiHandle { raw: mob_handle(50) }
+        check(api.mob_set_target(ctx, zombie, pig) == STATUS_OK, "target in the mob's world")
+        check(api.mob_attack(ctx, zombie, pig) == STATUS_OK, "attack in the mob's world")
+        for target in [AbiHandle { raw: mob_handle(30) }, AbiHandle { raw: player_entity_handle }] {
+            check(api.mob_set_target(ctx, zombie, target) == STATUS_OUT_OF_REGION, "target in another world")
+            check(api.mob_attack(ctx, zombie, target) == STATUS_OUT_OF_REGION, "attack in another world")
+        }
+        check(collect_effects(state, true).entity_orders.len() == 2, "only the two local orders were queued")
+        host.end()
+    }
     slots.clear()
+
+    // A spawn and its first order may reach the mob together, before the host sees its species.
+    for species in [SLIME, SQUID, COW] {
+        var mob = Mob.made(lf, mf, species, 0, 70, 700, 4.5, 64.0, 4.5)
+        mob.add_order(MobOrder.Navigate(5.5, 64.0, 4.5, 1.0))
+        check((mob.ai_orders != none) == (species == COW), "navigation for species {species}")
+    }
 }
 
 fn test_indexed_entities() {

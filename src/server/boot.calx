@@ -11,15 +11,22 @@
 /// any other key, or that can't be read, is ignored and made again, so a new build, a new pin or
 /// a broken file costs one slow start, never a wrong one. It's written beside its path and moved
 /// there, so a server stopped halfway leaves none.
+///
+/// What follows the key is in parts, each with its length and its CRC-32 before the first of them, so
+/// a start reads them side by side.
 module server.boot
 
 import chat.chat_type.{Decoration, Parameter}
 import chat.component.{Component}
 import chat.language.{Language}
+import json.strict.{parse_strict}
 import json.tree.{parse}
+import nbt.tag.{Tag as Nbt}
+import pack.data.{Data}
 import pack.pin.{data_sha256}
 import pack.repository.{Found, Source, is_vanilla_fingerprint, vanilla_default_fingerprint}
 import pack.resources.{KnownPack, Resources}
+import pack.vanilla.{data_kept, data_path}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
@@ -29,10 +36,53 @@ import std.build.{build_id}
 import std.c.{CLibrary}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{Kind, exists, kind, list as list_dir, make_dir_all, open_read, read, remove_file, rename, write}
+import std.fs.{Kind, exists, kind, list as list_dir, make_dir_all, metadata, read_part, remove_file, rename, write}
 import std.path.{file_name, join, parent_dir}
-import std.zlib.{crc32_range}
+import std.zlib.{crc32}
 import storage.level.{DataPacks, VANILLA_FEATURES}
+
+/// What a world generates from in `resources`, its packs: each file of `worldgen/`, its tags and
+/// `structure/`, and its dimensions, from the top pack that has it (CAL-92). With the worldgen tags,
+/// which features and `locate` read, else a world with a pack of its own generates flat (CAL-447);
+/// and the block transformers, which an item's `block_transformer` names, a pack's among them, read as
+/// one's first used (CAL-1178).
+pub fn world_data(resources: Resources) -> Data {
+    let dirs: List<(String, String)> = [(String("worldgen"), String(".json")), (String("tags/worldgen"), String(".json")), (String("structure"), String(".nbt")), (String("dimension"), String(".json")), (String("block_transformer"), String(".json"))]
+    return resources.data(dirs)
+}
+
+/// The world's dimensions as it runs with them, `WorldDimensions.bake`: each of `stems`, the world's
+/// settings', unless its packs have one of the same ID in `dimension/`, which stands in for it, as
+/// a world's packs' do every time it starts, without changing what's saved (CAL-92). A pack's that
+/// isn't JSON is left out here: the registries' loading would have stopped the server for it.
+pub fn baked_stems(stems: JavaHashMap<String, Nbt>, data: Shared<Data>?) -> JavaHashMap<String, Nbt> {
+    var out = stems.copy()
+    let d = data else return out
+    for i in 0..d.value.len() {
+        let path = d.value.name(i)
+        // `data/<namespace>/dimension/<path>.json`
+        if not path.starts_with("data/") or not path.ends_with(".json") {
+            continue
+        }
+        let rest = path[5..]
+        let slash = rest.find("/") else continue
+        let namespace = rest[..slash]
+        let inside = rest[slash + 1..]
+        if not inside.starts_with("dimension/") {
+            continue
+        }
+        let id = "{namespace}:{inside[10..inside.len() - 5]}"
+        let bytes = match d.value.read(i) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        match parse_strict(bytes) {
+            ok(json) => out.insert(id, Nbt.from_json(json)),
+            err(_) => {},
+        }
+    }
+    return out
+}
 
 /// What the server makes of the data packs as it starts.
 pub struct Boot {
@@ -60,6 +110,9 @@ pub struct Boot {
     pub recipe_logs: List<Entry> = List<Entry>()
     /// Whether any synced or world registry entry came from a non-vanilla pack.
     pub has_foreign: bool = false
+    /// Vanilla's own files, for the world. The cache has them only where they're read from the disk, as
+    /// where each is in the stretch, which its key pins.
+    pub files: Data? = none
 }
 
 /// Where the server keeps the cache, in the folder it runs in.
@@ -94,58 +147,54 @@ fn magic() -> String {
     return String("Calcite boot cache")
 }
 
-const FORMAT: i32 = 13
+const FORMAT: i32 = 14
 
 // The longest string or list count the cache holds.
 const LONGEST: usize = 16777216
 
+// More bytes than the header takes: the key names three hashes.
+const HEAD_MOST: usize = 1024
+
 /// Reads only the header of the cache at `path` and returns its stored key when the magic and
 /// format match, or `none` when the file is missing, unreadable, or from another format.
 pub fn peek_boot_key(path: String) -> String? {
-    let f = match open_read(path) {
-        ok(file) => file,
-        err(_) => return none,
-    }
-    let head_opt: List<u8>? = match f.read_part(0, 512) {
-        ok(b) => some(b),
-        err(_) => none,
-    }
-    match f.close() {
-        ok => {},
-        err(_) => {},
-    }
-    let head = head_opt else return none
-    var r = Reader.new(head)
-    let m = match r.raw_string(LONGEST) {
-        ok(s) => s,
-        err(_) => return none,
-    }
-    if m != magic() {
-        return none
-    }
-    let fmt = match r.varint() {
-        ok(v) => v,
-        err(_) => return none,
-    }
-    if fmt != FORMAT {
-        return none
-    }
-    return match r.raw_string(LONGEST) {
-        ok(k) => some(k),
-        err(_) => none,
-    }
+    let ok(bytes) = read_part(path, 0, HEAD_MOST) else return none
+    let ok(some((key, _))) = read_head(bytes) else return none
+    return some(key)
 }
 
-/// The cache at `path`, if it's there, can be read, has `key`, and passes its body checksum.
+/// The cache at `path`, if it's there, can be read, has `key`, and its parts pass their checksums.
 pub fn load_boot(path: String, key: String) -> Boot? {
-    let bytes = match read(path) {
-        ok(b) => b,
-        err(_) => return none,
+    let parts = parts_at(path, key) else return none
+    return read_beside(path, parts, none)
+}
+
+/// `load_boot`, with vanilla's data at `data` checked meanwhile. The `files` are left out where that isn't
+/// there or isn't right, so the start gets it again.
+pub fn load_warm(path: String, data: String, key: String) -> Boot? {
+    let parts = parts_at(path, key) else return none
+    return read_beside(path, parts, some(data.copy()))
+}
+
+// The parts of the cache at `path`, none where it hasn't `key` or isn't as long as they say.
+fn parts_at(path: String, key: String) -> List<Part>? {
+    let ok(bytes) = read_part(path, 0, HEAD_MOST) else return none
+    let ok(some((its_key, parts))) = read_head(bytes) else return none
+    let ok(facts) = metadata(path) else return none
+    if its_key != key or facts.size != u64(ends_at(parts)) { return none }
+    return some(parts)
+}
+
+// What the `parts` of the cache at `path` hold, read side by side, with vanilla's data at `data`, where
+// it's given, checked beside them. None where one of them doesn't read.
+fn read_beside(path: String, given: own List<Part>, data: String?) -> Boot? {
+    var parts = given
+    if data != none { parts.push(Part { kind: DATA, at: 0, len: 0, sum: 0 }) }
+    parallel for p in mut parts { p.read(path, data) }
+    for p in parts {
+        if p.problem != none { return none }
     }
-    return match decode(bytes, key) {
-        ok(b) => b,
-        err(_) => none,
-    }
+    return some(put_together(parts, data != none))
 }
 
 /// Current process ID via libc/kernel32 so concurrent servers in one directory never share a
@@ -416,26 +465,162 @@ pub fn publish_boot(path: String, before_key: String?, discovered_fingerprint: S
     }
 }
 
-/// The cache's bytes: the magic, the format, the key, a CRC-32 checksum over the body, then what
-/// `boot` holds.
+// The parts, those that take the longest to read first.
+const RELOADABLE: usize = 0
+const LANGUAGE: usize = 1
+const BUILTIN: usize = 2
+const SYNCED: usize = 3
+const REST: usize = 4
+const PARTS: usize = 5
+// Not one of the cache's: vanilla's data, which a warm start checks beside them.
+const DATA: usize = 5
+
+// A part of the cache, where it is, and what it holds once it's read.
+struct Part {
+    kind: usize
+    at: usize
+    len: usize
+    sum: u32
+    language: Language? = none
+    registries: List<List<Registry>> = List<List<Registry>>()
+    rest: Boot? = none
+    /// Whether vanilla's data is there and right.
+    right: bool = false
+    problem: String? = none
+}
+
+impl Part {
+    // Reads it from the cache at `path`, or checks vanilla's data at `data`.
+    fn read(mut self, path: String, data: String?) {
+        if self.kind == DATA {
+            if let d = data { self.right = data_kept(d) }
+            return
+        }
+        match read_part(path, u64(self.at), self.len) {
+            ok(bytes) => self.decode(bytes),
+            err(e) => self.problem = some("{e}"),
+        }
+    }
+
+    fn decode(mut self, bytes: own List<u8>) {
+        if bytes.len() != self.len or crc32(bytes) != self.sum {
+            self.problem = some(String("boot cache checksum mismatch"))
+            return
+        }
+        var r = Reader.new(bytes)
+        match self.take(mut r) {
+            ok => {},
+            err(e) => {
+                self.problem = some(e.message)
+                return
+            },
+        }
+        if r.left() != 0 { self.problem = some("{r.left()} bytes after the end of a part") }
+    }
+
+    fn take(mut self, r: mut Reader) ! DecodeError {
+        if self.kind == LANGUAGE {
+            let ends = try r.byte_array(LONGEST)
+            self.language = match Language.from_bytes(ends, try r.byte_array(LONGEST)) {
+                ok(l) => some(l),
+                err(why) => fail DecodeError { message: why },
+            }
+        } else if self.kind == REST {
+            self.rest = some(try read_rest(mut r))
+        } else {
+            self.registries.push(try read_registry_list(mut r))
+            // The world registries, their entries and tags, which location predicates' structure
+            // tags read (CAL-334).
+            if self.kind == SYNCED { self.registries.push(try read_registry_list(mut r)) }
+        }
+    }
+}
+
+// Where the last of `parts` ends.
+fn ends_at(parts: List<Part>) -> usize {
+    return parts[parts.len() - 1].at + parts[parts.len() - 1].len
+}
+
+// The boot the read `parts` are of, with vanilla's files where they needn't be checked or are right.
+fn put_together(given: own List<Part>, checked: bool) -> Boot {
+    var parts = given
+    var boot = parts[REST].rest.take()!
+    boot.language = parts[LANGUAGE].language.take()!
+    let world = parts[SYNCED].registries.pop()!
+    boot.registries = Registries { synced: parts[SYNCED].registries.pop()!, builtin: parts[BUILTIN].registries.pop()!, world: world, reloadable: parts[RELOADABLE].registries.pop()! }
+    if checked and not parts[DATA].right { boot.files = none }
+    return boot
+}
+
+/// The cache's bytes: the magic, the format, the key, each part's length and CRC-32, then the parts,
+/// which hold what `boot` holds.
 pub fn encode(boot: Boot, key: String) -> List<u8> {
+    var parts = List<List<u8>>()
+    for n in 0..PARTS {
+        var part = Writer.new()
+        match n {
+            LANGUAGE => {
+                let (ends, texts) = boot.language.to_bytes()
+                part.byte_array(ends)
+                part.byte_array(texts)
+            },
+            RELOADABLE => write_registry_list(boot.registries.reloadable, mut part),
+            BUILTIN => write_registry_list(boot.registries.builtin, mut part),
+            SYNCED => {
+                write_registry_list(boot.registries.synced, mut part)
+                write_registry_list(boot.registries.world, mut part)
+            },
+            _ => write_rest(boot, mut part),
+        }
+        parts.push(part.into_bytes())
+    }
     var w = Writer.new()
     w.raw_string(magic())
     w.varint(FORMAT)
     w.raw_string(key)
-    let sum_at = w.len()
-    w.i32(0)
-    let body_at = w.len()
-    let texts = boot.language.texts()
-    w.count(texts.len())
-    for (k, text) in texts {
-        w.raw_string(k)
-        w.raw_string(text)
+    for part in parts {
+        w.i32(i32.wrap(part.len()))
+        w.i32(i32.wrap(crc32(part)))
     }
-    write_registry_list(boot.registries.synced, mut w)
-    write_registry_list(boot.registries.builtin, mut w)
-    write_registry_list(boot.registries.reloadable, mut w)
-    write_registry_list(boot.registries.world, mut w)
+    for part in parts { w.raw(part) }
+    return w.into_bytes()
+}
+
+// The key and the parts the header at the start of `bytes` names, none where it's another format's.
+fn read_head(bytes: List<u8>) -> (String, List<Part>)? ! DecodeError {
+    var r = Reader.new(bytes.copy())
+    let name = try r.raw_string(LONGEST)
+    if name != magic() { return none }
+    if try r.varint() != FORMAT { return none }
+    let key = try r.raw_string(LONGEST)
+    var parts = List<Part>()
+    var at = r.position() + PARTS * 8
+    for n in 0..PARTS {
+        let len = try r.i32()
+        if len < 0 { fail DecodeError { message: "a part of {len} bytes" } }
+        parts.push(Part { kind: n, at: at, len: usize.wrap(len), sum: u32.wrap(try r.i32()) })
+        at += usize.wrap(len)
+    }
+    return some((key, parts))
+}
+
+/// What the cache in `bytes` holds, `none` if its key isn't `key`, or why it can't be read.
+pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
+    let head = try read_head(bytes[..HEAD_MOST.min(bytes.len())].copy())
+    let (its_key, given) = head else return none
+    if its_key != key { return none }
+    var parts = given
+    if ends_at(parts) != bytes.len() { fail DecodeError { message: "{bytes.len()} bytes, not {ends_at(parts)}" } }
+    for i in 0..parts.len() {
+        let (from, to) = (parts[i].at, parts[i].at + parts[i].len)
+        parts[i].decode(bytes[from..to].copy())
+        if let problem = parts[i].problem { fail DecodeError { message: problem.copy() } }
+    }
+    return some(put_together(parts, false))
+}
+
+// What's in the last part: all but the language and the registries.
+fn write_rest(boot: Boot, w: mut Writer) {
     write_decorations(boot.chat_types, mut w)
     write_known_packs(boot.packs, mut w)
     write_strings(boot.selected.enabled, mut w)
@@ -450,42 +635,16 @@ pub fn encode(boot: Boot, key: String) -> List<u8> {
     write_entries(boot.advancement_logs, mut w)
     write_entries(boot.recipe_logs, mut w)
     w.bool(boot.has_foreign)
-    var out = w.into_bytes()
-    let sum = crc32_range(out, body_at, out.len())
-    out[sum_at] = u8.wrap((sum >> 24) & 0xFF)
-    out[sum_at + 1] = u8.wrap((sum >> 16) & 0xFF)
-    out[sum_at + 2] = u8.wrap((sum >> 8) & 0xFF)
-    out[sum_at + 3] = u8.wrap(sum & 0xFF)
-    return out
+    if let files = boot.files {
+        w.bool(files.is_on_disk())
+        if files.is_on_disk() { files.write_places(mut w) }
+    } else {
+        w.bool(false)
+    }
 }
 
-/// What the cache in `bytes` holds, `none` if its key isn't `key`, or why it can't be read.
-pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
-    var r = Reader.new(bytes)
-    if try r.raw_string(LONGEST) != magic() or try r.varint() != FORMAT or try r.raw_string(LONGEST) != key {
-        return none
-    }
-    let expected_sum = u32.wrap(try r.i32())
-    let body_at = r.position()
-    let raw = r.into_bytes()
-    if crc32_range(raw, body_at, raw.len()) != expected_sum {
-        fail DecodeError { message: String("boot cache checksum mismatch") }
-    }
-    r = Reader.new(raw)
-    r.rewind(body_at)
-    var lang_table = Map<String, String>()
-    let lang_count = try r.count(LONGEST)
-    for _ in 0..lang_count {
-        let k = try r.raw_string(LONGEST)
-        lang_table.insert(k, try r.raw_string(LONGEST))
-    }
-    let language = Language.from_map(lang_table)
-    let synced = try read_registry_list(mut r)
-    let builtin = try read_registry_list(mut r)
-    let reloadable = try read_registry_list(mut r)
-    // The world registries, their entries and tags, which location predicates' structure tags
-    // read (CAL-334).
-    let world = try read_registry_list(mut r)
+// What `write_rest` wrote, in a boot whose language and registries are still empty.
+fn read_rest(r: mut Reader) -> Boot ! DecodeError {
     let chat_types = try read_decorations(mut r)
     let packs = try read_known_packs(mut r)
     let enabled = try read_strings(mut r)
@@ -499,15 +658,9 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
     for _ in 0..fp_count {
         found_packs.push(try Found.read(mut r, LONGEST))
     }
-    let advancement_logs = try read_entries(mut r)
-    let recipe_logs = try read_entries(mut r)
-    let has_foreign = try r.bool()
-    if r.left() != 0 {
-        fail DecodeError { message: "{r.left()} bytes after the end" }
-    }
-    return some(Boot {
-        language: language,
-        registries: Registries { synced: synced, builtin: builtin, world: world, reloadable: reloadable },
+    return Boot {
+        language: Language.empty(),
+        registries: Registries { synced: List<Registry>(), builtin: List<Registry>() },
         chat_types: chat_types,
         packs: packs,
         selected: DataPacks { enabled: enabled, disabled: disabled },
@@ -515,10 +668,11 @@ pub fn decode(bytes: own List<u8>, key: String) -> Boot? ! DecodeError {
         logs: logs,
         available: available,
         found_packs: found_packs,
-        advancement_logs: advancement_logs,
-        recipe_logs: recipe_logs,
-        has_foreign: has_foreign,
-    })
+        advancement_logs: try read_entries(mut r),
+        recipe_logs: try read_entries(mut r),
+        has_foreign: try r.bool(),
+        files: if try r.bool() { some(try Data.read_places(data_path(), mut r)) } else { none },
+    }
 }
 
 fn write_strings(list: List<String>, w: mut Writer) {

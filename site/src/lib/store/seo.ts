@@ -2,15 +2,16 @@
 
 import type { Metadata } from 'next';
 import type { Project } from './catalogue';
-import { projectPath, STORE_BASE, tabPath, type Tab } from './config';
+import { FORUM_BASE, projectPath, STORE_BASE, tabPath } from './config';
 import { CREATORS, creatorPath, creatorsOf } from './creators';
+import type { ForumMode } from './forum-mode';
 
 /** Opt in to Store indexing and sitemap inclusion. */
 export const indexed = (storeIndexable: string | undefined) => storeIndexable === '1';
 
 export const STORE_INDEXED: boolean = indexed(process.env.STORE_INDEXABLE);
 
-/** For pages that are never indexed: Creator Studio and the admin pages. */
+/** Creator Studio, admin pages and individual discussions are never indexed. */
 export const PRIVATE = { index: false, follow: false } satisfies Metadata['robots'];
 
 export const storeRobots = (on = STORE_INDEXED): Metadata['robots'] => (on ? { index: true, follow: true } : PRIVATE);
@@ -23,14 +24,15 @@ const newest = (projects: Project[]) =>
 		.at(-1);
 
 /** The Store pages a sitemap lists, unprefixed, each with the day it last changed when known:
- *  the two browse pages, every plugin and port, the creator index and every creator. */
-export function storePages(projects: Record<Tab, Project[]>): [path: string, modified?: string][] {
-	const all = [...projects.plugins, ...projects.ports];
-	return [
-		[STORE_BASE, newest(projects.plugins)],
-		[tabPath('ports'), newest(projects.ports)],
-		...all.map((p): [string, string?] => [projectPath(p.tab, p.id), newest([p])]),
-		[CREATORS, newest(all)],
-		...creatorsOf(all).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
+ *  the browse page, its mod ports, every project, the creator index, each creator and any public forum. */
+export function storePages(projects: Project[], forumMode: ForumMode = 'off'): [path: string, modified?: string][] {
+	const pages: [string, string?][] = [
+		[STORE_BASE, newest(projects)],
+		[tabPath('ports'), newest(projects.filter((p) => p.tab === 'ports'))],
+		...projects.map((p): [string, string?] => [projectPath(p.id), newest([p])]),
+		[CREATORS, newest(projects)],
+		...creatorsOf(projects).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
 	];
+	if (forumMode !== 'off') pages.push([FORUM_BASE, undefined]);
+	return pages;
 }

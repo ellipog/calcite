@@ -178,6 +178,26 @@ A call to an exported service arrives as a `service` call: its target is the ser
 
 ## Calling
 
+Look up a service when your plugin loads. To follow later changes, use `@on("service_change")` with `GlobalCtx`, `events` and `messaging`. Match both `plugin` and `name`. The notification describes a registration and gives no handle. Call `service_lookup` with your version requirement to find the current service.
+
+Use `ServiceChange.read(e)` from `calcite.services` to get the provider, name, version and reason. Check `matches` before calling `lookup`. On reload, even a removal notification looks up the new registration. If the provider no longer exports that name or the new version does not match, `lookup` returns `not_found`. Handle that case so the host does not count it as a fault.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` finds the service and `service_call` calls one of its functions, as a typed call does underneath. This shop deposits 5 coins in the bank above when a player runs `/sell`:
 
 ```calx
@@ -211,7 +231,7 @@ Undoing a call reaches what it asked the host to do, not the service plugin itse
 
 List exported names in `service_undo = ["bank"]` in `plugin.toml` to receive `CALL_KIND_SERVICE_UNDO` once per undone invocation. After the outermost call ends, the host sends it in the same scope with the original handle and input. The notification cannot route other services.
 
-A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps stays broken: each later call to it gets `service_failed` and counts another fault, until enough of them disable its plugin and calls get `stale_handle`.
+A service that fails or faults undoes its own work and whatever it called, and its caller gets the status and carries on. A fault counts against the service that had it, never its caller, and enough of them disable the service's plugin as they would any plugin's. A WebAssembly service that traps gets a [new instance](capabilities-and-budgets.md#faults) for its next call, unless its plugin asks for `hold_tick`. Once its plugin is disabled, calls get `stale_handle`.
 
 A change a service makes to a player, such as a prefix, is the service's plugin's, not its caller's: that plugin can undo it, and it goes when that plugin is disabled.
 
@@ -282,6 +302,7 @@ A panic, a budget stop, a skipped call or a result that isn't JSON answers -3260
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name or version that isn't valid, `conflict` when the plugin already exports that name. `denied` for a live export during recording or replay. `budget_exceeded` at the service or handle limit. |
+| `plugin_services(plugin)` | Lists an enabled plugin's services in export order. Reading the list takes no handle and records no version requirement. During a reload it shows the old services until the replacement takes over. One `name version` per line, without build metadata. Empty if the plugin exports no services. `ServiceList` in `calcite.plugins` reads it. Region, global instance and network thread. | `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled. |
 | `service_lookup(plugin, name, version)` | Finds another plugin's service whose version meets a requirement, such as `^1.2`, and returns its handle. Region, global instance and network thread. | `not_found` when the plugin isn't loaded or exports no such service, `bad_argument` for a malformed ID, name or requirement. |
 | `service_call(service, function, input)` | Calls a function of a service, by its index, in the caller's scope, and returns its result. The service defines what `input` and the result hold. Region, global instance and network thread. | The statuses below. |
 | `rpc_register(name, description)` | Registers a management RPC method, `plugin:<id>/<name>`, and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name that isn't 1 to 64 of `a-z`, `0-9`, `_`, `-`, `.` and `/`, or starts or ends with `/`, or a description over 256 bytes; `conflict` when the plugin already registered that name; `missing_capability` without `management_rpc`. |

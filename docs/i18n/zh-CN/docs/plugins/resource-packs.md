@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 将资源包放在 `plugins/lobby/files/textures/` 中，`pack.mcmeta` 直接位于该目录下。此示例需要 `commands` 和 `events` 能力。发布本身不需要任何能力。
 
-[Pack links 示例](../../plugins/samples/README.md#pack-links)会发布多个资源包，并将每个显示为玩家可点击的链接。
+[Pack links 示例](../../../../../plugins/samples/packlink/packlink.calx)会发布多个资源包，并将每个显示为玩家可点击的链接。
 
 ## 发布 {#publishing}
 
@@ -53,12 +53,13 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 | `PackSource.Folder(path)` | 同一位置下的目录，由 Calcite 打包。名称以点开头的文件和目录不会包含在内 |
 | `PackSource.Zip(bytes)` | 插件内存中已打包好的 zip |
 | `PackSource.Files(files)` | 插件内存中的文件，每个包含其在资源包中的路径和字节内容，由 Calcite 打包 |
+| `PackSource.Bundle(path)` | 随插件附带的成品 zip：`PackSource.Bundle(String("lobby.zip"))` 即其 `.calcite` 文件中的 `assets/lobby.zip`。请直接放在 `assets/` 下：其中文件夹里的内容会提供给所有玩家。需要 Calcite 1.2 |
 
 这项工作在游戏刻之外完成，资源包可供下载后会运行 [`@io`](async-io.md) 回调。此时 `r.pack` 包含其 SHA-1、大小以及地址末尾的路径。如果失败，`r.ok` 为 false，`r.error` 说明原因。无论成功与否，`r.pack_name` 都是资源包的名称。
 
 - 名称由插件自定：1 至 64 个字符，可用 `a` 至 `z`、`0` 至 `9`、`_`、`-` 和 `.`。两个插件可以使用相同的名称。
 - 再次发布同一名称时，新资源包就绪后会替换旧的。如果新的失败，旧的会保留。
-- 单个资源包最大 64 MiB。每个插件最多 128 个资源包，合计 512 MiB。
+- 单个资源包最大 250 MiB (来自插件自身 `assets/` 的为 128 MiB)。每个插件最多 128 个资源包，合计 1 GiB。
 - 浏览器将资源包保存为 `<name>.zip`。如需其他名称，请指定 `file_name`。
 - 插件重载和热重启会保留资源包。普通启动后需要重新发布。
 
@@ -77,8 +78,14 @@ Calcite 提供的是自己的副本，因此插件之后可以修改或删除自
 | `not_found` | 插件没有该名称的资源包，或尚未发布完成 |
 | `denied` | 无法得知地址，因为服务端位于 Velocity 转发之后，或客户端发送的主机既不是普通名称也不是 IP 地址。服主需要设置 `plugin-resource-pack-url` |
 
-地址包含资源包的 SHA-1，因此修改后的资源包会得到新地址，客户端绝不会把旧副本当作新的。地址并非秘密。任何拥有地址的人都能下载资源包，因此不要放入玩家不应看到的内容。
+地址包含资源包的 SHA-1，因此修改后的资源包会得到新地址，客户端绝不会把旧副本当作新的。带有 HTTP `Range` 标头的请求会得到资源包的相应部分。地址并非秘密。任何拥有地址的人都能下载资源包，因此不要放入玩家不应看到的内容。
 
-Calcite 不会主动向任何人提供已发布的资源包。由插件决定谁能得到地址以及以何种方式得到。由插件的 `assets/` 目录生成的资源包是另一回事：请参阅[插件资源包](../guide/configuration.md#plugin-resource-packs)，其中也说明了服主可以设置的内容。
+Calcite 不会主动向任何人提供已发布的资源包。由插件决定谁能得到地址以及以何种方式得到。
+
+## 面向所有玩家的资源包 {#a-pack-for-every-player}
+
+如果所有玩家都应得到该资源包，插件无需编写任何代码。把文件放进插件的 `assets/` 目录，并像普通资源包一样放在各自命名空间的文件夹中，例如 `assets/lobby/textures/item/wand.png`。不需要 `pack.mcmeta`。Calcite 会将所有插件的 `assets/` 合并为一个资源包，提供给每位加入的玩家，玩家可以拒绝。直接放在 `assets/` 下的文件，以及 `description_file` 和 `translations_file` 为[插件目录](packaging.md)指定的文件，不会包含在内。
+
+服主可以关闭这个资源包，或从其他地址提供资源包：请参阅[插件资源包](../guide/configuration.md#plugin-resource-packs)。
 
 参考文档：[资源包](api/resource_pack.md)。

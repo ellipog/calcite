@@ -49,7 +49,7 @@ CPU は 80% 以上で黄・95% 以上で赤、RAM は使用できる量の 80% �
 - **`test`**：バニラにある 2 種類のテスト、ファンクションテストとブロックベースのテストを実行します。それ以外の種類のテストは、Calcite がまだ実行できないテストとして失敗します。
 - **`version`**：最後に Calcite のビルドの行が加わります。リリース（または開発ビルドであること）、コミット、プラットフォームを示します。
 
-Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`plugin` にはレベル 4 が必要です。
+Calcite 独自のコマンドはバニラのコマンドの後に並びます。`gmc` などの短縮形、`flyspeed`、`dimension`、`language`、`tps`、`mspt`、`health` には権限レベル 2、`profile` にはレベル 3、`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`agents`、`moment`、`plugin` にはレベル 4 が必要です。
 
 | コマンド | 内容 |
 | --- | --- |
@@ -57,16 +57,33 @@ Calcite 独自のコマンドはバニラのコマンドの後に並びます。
 | `tps` | 現在の TPS（5 秒、10 秒、1 分、5 分、15 分）、10 秒間の MSPT、CPU、RAM |
 | `mspt` | 10 秒、1 分、5 分間のティック時間（平均、p50、p95、p99、最大）と、時間のかかったティックフェーズ |
 | `health` | サーバーの状態の一覧：TPS、MSPT、CPU、RAM、ディメンションごとの数、ワーカーのキュー、ラグスパイク |
-| `profile ...` | 内蔵プロファイラー：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（[プロファイリング](profiling.md)） |
-| `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクの事前生成](../pregen.md)） |
+| `profile ...` | 内蔵プロファイラー：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（[サーバーのラグを調べる](profiling.md)） |
+| `diag [full]` | 問題の調査に必要な情報を 1 つのファイルに書き出します：バージョン、マシン、設定、ティック、直近のクラッシュレポート、ログの末尾、プロファイル（[調査用のファイル](profiling.md#a-file-to-hand-over)） |
+| `pregen ...` | 指定範囲のチャンクを事前に生成します（[チャンクを事前生成する方法](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | サーバーを再起動します。可能な場合はプレイヤーの接続を維持します。`restart into` を使えるのはコンソールと、`restart-into-from-rcon=true` の場合の RCON だけです（[ホットリスタート](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 同じ Minecraft バージョンの最新ビルドをインストールする、新しいビルドがあるかどうかを表示する、または 1 つ前のビルドに戻します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
+| `update channel [release\|nightly]` | サーバーがナイトリーと安定版のどちらに従っているかを表示する、または切り替えます |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 新しい Minecraft バージョンに移るか、利用できる新しいバージョンを一覧表示します（[アップデートとアップグレード](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | サーバーをクラッシュさせてワールドから隔離されているものを一覧表示するか、そのうち 1 つの隔離を解除します（[隔離](../hosting.md#the-crash-report-and-the-quarantine)） |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | サーバーを使える AI エージェントを一覧表示するか、キーを発行または取り消します（[AI エージェント](configuration.md#ai-agents)） |
+| `moment [list]`, `moment save <name>`, `moment back <name> [run]`, `moment delete <name>` | サーバーのモーメントを一覧表示、保存、削除するか、モーメントに戻ります（[モーメント](configuration.md#moments)） |
 | `plugin ...` | プラグインの検索、インストール、更新、削除、リロードを行います（[プラグインのインストール](installing-plugins.md)） |
 | `flyspeed [<speed>]` | テスト用にプレイヤーの飛行速度をバニラの倍率で指定します（最大 1,000）。飛行中は移動速度上限も合わせて引き上げられるため、高速飛行時に引き戻されません |
 | `dimension <dimension> [<player>]` | テスト用にプレイヤーを別のディメンションへ移動します |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Calcite のコマンドやゲーム内メッセージの言語を確認・変更します（コンソールから実行するとコンソール UI と Calcite サーバーログの言語も切り替わります） |
+
+## チャットでの表示 {#in-chat}
+
+プレイヤーが Calcite のコマンドを実行すると、答えは色付きの線の横に表示されるので、どこからどこまでがその答えかがわかります。色は結果を表します。
+
+| 線の色 | 意味 | 例 |
+| --- | --- | --- |
+| 青 | 答え、変更した設定、または始まった処理 | `tps`、`flyspeed`、プラグインストアのページ |
+| 緑 | 完了したか、することが残っていなかった | バックアップが保存された、またはすでに最新ビルドである |
+| 黄 | 操作を待っているか、頼んだとおりにはならなかった | 再起動を待っている新しいビルドやプラグイン |
+| 赤 | 実行されなかったこととその理由 | ダウンロードの失敗 |
+
+サーバーが確認やダウンロードをしている間は、ホットバーの上に表示されます。新しいビルドのダウンロードやバックアップを始めるときは、チャットにも表示されます。プラグイン名や省略された文にカーソルを合わせると残りが表示され、`[インストール]` のような角かっこの言葉をクリックすると次に進めます。コンソール、RCON、コマンドブロックには同じ答えが通常のテキストで届きます。
 
 ## ログ {#logs}
 

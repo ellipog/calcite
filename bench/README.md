@@ -13,7 +13,7 @@ Five with recorded results, each on a release build:
 - [light](#light), Calcite's light engine against vanilla's;
 - [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
-[The split-layout benchmark](split-realistic.md) has a page of its own, and [the rest](#other-benchmarks) record nothing here.
+[The split-layout benchmark](split-realistic.md) and [loading a new area with Calcite and Basalt](basalt.md) have their own results. [The other benchmarks](#other-benchmarks) record nothing here.
 
 ## Calcite properties and plugins
 
@@ -184,6 +184,76 @@ Vanilla's own worldgen, without the packs: Calcite (Minecraft 26.4.1, commit 65e
 
 Calcite led every thread count: 4.65 times Pumpkin's rate on one thread (7.24 times C2ME's, 6.65 times Paper's, 9.49 times vanilla's), 7.17 times Pumpkin on 8 (5.60 times C2ME), 6.03 times Pumpkin on 16 (5.22 times C2ME), and 4.11 times Pumpkin on 32 (4.38 times C2ME, 21.89 times vanilla). Pumpkin was the fastest competitor on 1, 2 and 32 threads (reaching 1,346.2 chunks/s unrestricted at 32 threads), while C2ME led it on 4 to 16 threads and Paper on 4 and 8, because Pumpkin sizes its internal compute pool from half its visible CPUs (at 16 threads Pumpkin's three passes were 864.0, 909.4 and one slow outlier at 491.0; all pass spreads are in the JSON files). Over the whole launch, Calcite used 50 s of CPU on one thread (against Pumpkin's 162 s, Paper's 308 s, C2ME's 343 s and vanilla's 401 s), 60 s at 8 threads (against 172, 335, 360 and 476 s), and 95 s at 32 threads (against 241, 491, 585 and 676 s). Peak RSS ranged from 761 MiB (1 thread) to 1,307 MiB (32 threads) for Calcite, and 668 MiB to 1,079 MiB for Pumpkin. Earlier on Linux 26.3 at commit dbd4af7, Calcite made 484.9, 950.0, 1,785.6, 3,012.7, 3,542.6 and 3,824.4 across 1 to 32 threads; earlier on Windows 11 (`results/worldgen-windows.json`), Calcite made 150.6, 1,014.1, 1,559.4 and 2,022.1 at 565d961 (and 136.3, 832.1, 1,286.4 and 1,689.8 at 868e0a0). Here the workers spent 59 to 62% on terrain, 29 to 31% on features, 3% on biomes, 2% on starts and 3 to 4% finishing chunks. These go through the whole server, as a player's chunks do: each chunk is lit, saved to its region file, deflated, and kept until it's let go. The generator by itself, with no server around it, made 3,078 to 3,091 chunks a second on 31 workers under WSL, over a 120-chunk radius on another seed (CAL-88).
 
+### SteelMC
+
+[Raw runs on Windows](results/steelmc-worldgen-windows.json) compare a fresh Overworld square on
+one machine. [SteelMC's startup task](https://steelmc.dev/reference/benchmarks/) runs at the
+origin. It cannot run the warmed, distant square above. These numbers stay out of the Linux curves
+and the pregeneration calculator.
+
+| Generation workers | Server | Minecraft | Median task | Task range | Chunks/s | Median launch to exit |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | Calcite | 26.4.1 | 7.93 s | 7.35–8.60 s | 1,286 | 8.74 s |
+| 4 | SteelMC | 26.3 | 15.04 s | 14.68–16.67 s | 678 | 19.14 s |
+| 8 | Calcite | 26.4.1 | 3.78 s | 3.60–3.91 s | 2,696 | 4.48 s |
+| 8 | SteelMC | 26.3 | 7.78 s | 7.20–9.80 s | 1,311 | 11.33 s |
+
+We repeated all 24 runs with [SteelMC's 26.4.1 development build](https://github.com/Steel-Foundation/SteelMC/pull/1062)
+at [5e30fbeb51](https://github.com/Steel-Foundation/SteelMC/tree/5e30fbeb51f7daf1a339833cb7d2f1fa34909c4f)
+and the same Calcite executable. This puts both on Minecraft 26.4.1. Compare within each table.
+Even Calcite's times changed between sessions. [Raw runs on 26.4.1](results/steelmc-26.4.1-worldgen-windows.json).
+
+| Generation workers | Server | Minecraft | Median task | Task range | Chunks/s | Median launch to exit |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | Calcite | 26.4.1 | 7.23 s | 7.00–7.70 s | 1,411 | 7.96 s |
+| 4 | SteelMC | 26.4.1 | 13.18 s | 12.87–13.29 s | 774 | 14.96 s |
+| 8 | Calcite | 26.4.1 | 3.40 s | 3.30–3.46 s | 3,000 | 4.05 s |
+| 8 | SteelMC | 26.4.1 | 6.83 s | 6.73–7.23 s | 1,493 | 8.19 s |
+
+To repeat the run on Windows 11 with a Ryzen 7 9800X3D, use release builds from the commits in
+the JSON. [Calcite 3d2a998678](https://github.com/ellipog/calcite/tree/3d2a99867814b5985e7a61873d19c2990fdd0fc9)
+used Calx 55c20296bf1a with `CALX_LTO=0` and a prepared vanilla data cache.
+[SteelMC 0.17.4](https://github.com/Steel-Foundation/SteelMC/tree/6b99fab9afd78a8ad1764cf99dea8779fd9aa678)
+and the development build used the pinned nightly and `cargo build --release --locked -p steel`. The only SteelMC source
+change was to bind the TCP listener to loopback in `steel/src/lib.rs`. Both ran at below-normal
+priority on the same drive. Allow one logical processor per physical core, masks `0x55` and
+`0x5555` for four and eight workers. Other desktop work can affect the timings.
+
+1. Run one server at a time with no players, plugins or extra packs. Use normal terrain, structures,
+   view and simulation distances of 10, seed `8500081009970950196`, and a new world for every run.
+   Use an accepted EULA for each test. Run six passes per setting, reversing server and worker-count
+   order each pass. There is no warm-up task.
+2. For Calcite use `chunk-workers` of 4 or 8, `gpu-worldgen=off`, `crash-guard=false`,
+   `record-inputs=false` and `console-dashboard=off`. Select the Overworld and use `pregen shape square`,
+   `pregen pattern region`, `pregen center 8 8`, `pregen radius 800`, then `pregen start`. The center
+   is the middle of chunk (0, 0). Time from the console's `Pregenerating` message to `Pregen minecraft:overworld done`.
+3. For SteelMC set `server.threads.chunk_generation` to the same count, `PREGEN_SIZE=101` and
+   `PREGEN_WINDOW_SIZE=64`. Start with `--plain`. Time from `Preparing spawn area` to
+   `Spawn area prepared`. The local test kept the public key request on loopback, so the expected
+   startup warning preceded the task. No client connected.
+4. Use a monotonic clock for both pairs of messages. Send `stop` once the task has finished
+   and the console accepts commands. Also time process creation through clean exit, including
+   startup, saving and shutdown. Divide 10,201 by the median task time for the rate. The median
+   of six samples averages the two middle times.
+
+The square covers chunk coordinates −50 through 50 on both axes. Spawn selection can prepare part
+of it before the clock starts. Every run saved all 10,201 requested chunks at full status, checked
+by coordinates and status in Calcite's Anvil records and by the full entries in SteelMC's region
+index. The checks do not establish block or entity parity. SteelMC logged skipped entities and
+discarded block entities in both sessions. Neither test measures gameplay with players online.
+
+### Disk space
+
+What a pregenerated chunk takes on the disk, for the site's pregeneration calculator, recorded in [`results/pregen-disk-linux.json`](results/pregen-disk-linux.json): the 1.0.0 release (Minecraft 26.4.1, commit fe8d579) with 4 `chunk-workers` and its other settings at their defaults, on a new world with the same seed. `pregen` made three squares of 4,096 chunks in each dimension, around 0, 0, around 10,240, 10,240 and around -20,480, 5,120, and then the server was stopped. The sizes are the files' own.
+
+| Dimension | Region files, a chunk | Entities and points of interest, a chunk | Around the squares, a chunk along the edge |
+| --- | --- | --- | --- |
+| Overworld | 9,929 bytes | 388 bytes | 82,688 bytes |
+| Nether | 6,470 bytes | 131 bytes | 59,760 bytes |
+| End | 4,350 bytes | 15 bytes | 54,645 bytes |
+
+The chunks around an area are made in part and saved too. That's the last column, over the 256 chunks along each square's four edges, so it matters less the larger the area is.
+
 ## A real client
 
 ```sh
@@ -248,7 +318,7 @@ Both engines' light came out the same in every workload. A flat world's light is
 
 ## Regions
 
-See also [the live split-layout benchmark](split-realistic.md) for WHOLE and split on the real server.
+See also [the live split-layout benchmark](split-realistic.md) for WHOLE and split on the real server, and for what one overloaded region does to the others. [`region_order.calx`](region_order.calx) works out how much sooner the work the regions share could end in another order.
 
 ```sh
 calx run --release src/rig/regions_bench.calx                     # 1 to 32 threads, 3 runs each
@@ -275,18 +345,88 @@ The world came out the same on each, after each of the 340 ticks, with 35,469 bo
 
 ## Other benchmarks
 
+To compare how far chunks tick while both players see the same terrain, follow
+[Two stationary clients at view distance 32](simulation-distance.md).
+
 These print their results, or write them where they're told. None is recorded in `results/`. Each one's header, or `--help`, has its options.
 
 | Benchmark | What it times |
 | --- | --- |
 | [`boot.calx`](boot.calx) | Starting with a folder datapack of about 40 MiB of JSON, with a warm cache and a cold one. `--base PATH` compares two builds |
+| [`scoreboard_journal_bench.calx`](../src/rig/scoreboard_journal_bench.calx) | Five server ticks with a rescue journal, with and without a score change before each batch |
+| [`scoreboard_cmd_bench.calx`](../src/rig/scoreboard_cmd_bench.calx) | Silent datapack loops of 2,000 `/scoreboard players add` and `/scoreboard players operation` commands |
+| [`join_scoreboard_bench.calx`](../src/rig/join_scoreboard_bench.calx) | Joining 10 players to a server whose scoreboard holds 5,000 tracked score entries and 1 displayed sidebar |
+| [`if_blocks_bench.calx`](../src/rig/if_blocks_bench.calx) | `/execute if blocks` (`all` and `masked`) over 32×32×32 (32,768-block) matching regions |
 | [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
 | [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
+| [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
-| [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
+| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 50 to 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`crafter_volley_bench.calx`](../src/rig/crafter_volley_bench.calx) | The slowest tick as 50 to 250 crafters on one signal throw what they make, and as many dispensers shoot arrows |
+| [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
+| [`unload_scan_bench.calx`](../src/rig/unload_scan_bench.calx) | The slowest tick as 480 empty chunks unload while up to 2,000 furnaces cook elsewhere in the level |
+| [`entity_save_bench.calx`](../src/rig/entity_save_bench.calx) | Time for `save-all flush` with a crowded chunk and a digest of the entities read back from disk |
+| [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel or, with `--chat`, intercepts chat |
+| [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
+| [`hopper_pickup_bench.calx`](../src/rig/hopper_pickup_bench.calx) | Server ticks as four hoppers collect stacks of drops and feed barrels |
+| [`hopper_shulker_bench.calx`](../src/rig/hopper_shulker_bench.calx) | Server ticks as 64 hoppers pull from 64 double chests filled with plain stone stacks or full shulker boxes |
+| [`bone_meal_chests_bench.calx`](../src/rig/bone_meal_chests_bench.calx) | The slowest tick of one bone meal on grass, alone and beside 1,344 full chests, as they were placed and once loaded again |
+| [`macro_bench.calx`](../src/rig/macro_bench.calx) | Repeated calls to a 20-line macro function rotating four argument sets, beside a plain function doing the same |
+| [`storage_loop_bench.calx`](../src/rig/storage_loop_bench.calx) | A datapack function interleaving 200 `data modify storage` and `scoreboard players add` commands with 0 to 500 storage entries |
+| [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
+| [`loot_chest_maps_bench.calx`](../src/rig/loot_chest_maps_bench.calx) | Opening a chest whose loot isn't made yet, with 0, 100 and 1,000 loaded maps |
+| [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
+| [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
+| [`poi_query_bench.calx`](../src/rig/poi_query_bench.calx) | `Pois.in_range` spatial queries (radius 48 and 128) across an 81-chunk village area |
+| [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
+| [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
+| [`data_merge_bench.calx`](../src/rig/data_merge_bench.calx) | 200 `/data merge storage` commands updating a top-level or nested key inside a 500-key command storage compound |
+| [`full_pickup_bench.calx`](../src/rig/full_pickup_bench.calx) | The tick as 5 or 20 players with no room left, for blocks or filled shulker boxes, stand on 30 dropped stacks each |
+| [`item_takers_bench.calx`](../src/rig/item_takers_bench.calx) | The tick as 20 or 100 hopper minecarts, piglins or villagers are near dropped items they have no room for, beside the items alone |
+| [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
+| [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
+| [`mob_farm_bench.calx`](../src/rig/mob_farm_bench.calx) | Server tick times, packet and movement digests in a walled pen with a player, live mobs and configurable cramming damage |
+| [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | [Mob turns across regions](#mob-turns-across-regions), without a plugin and with one running their AI |
+| [`mob_pen_bench.calx`](../src/rig/mob_pen_bench.calx) | The tick with 100 to 300 cows, piglins, zombified piglins, villagers, baby villagers, axolotls or hoglins crowded in a small pen |
+| [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players, with empty or full inventories |
+| [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
+| [`entity_data_bench.calx`](../src/rig/entity_data_bench.calx) | The tick as 25 players in a crowd of 50 to 150 start or stop sneaking, without a plugin and with one that has a custom item |
+| [`packet_cache_bench.calx`](../src/rig/packet_cache_bench.calx) | Cached chunk packet hits when 20 players teleport into chunks holding 256 and 1,024 signs |
+| [`clone_bench.calx`](../src/rig/clone_bench.calx) | `/clone` of 4,096 and 16,384 block volumes with 0 and 100 wandering mobs loaded |
+| [`inv_adv_bench.calx`](../src/rig/inv_adv_bench.calx) | `inventory_changed` advancement checks across 20 players with warm plans, 20 distinct first-time items, and after a revoked advancement |
+| [`if_items_bench.calx`](../src/rig/if_items_bench.calx) | `/execute if items` across a full 27-slot chest and a 36-slot player inventory |
+| [`loot_cache_bench.calx`](../src/rig/loot_cache_bench.calx) | 100 `/loot replace block` rolls of `chests/simple_dungeon` and `chests/end_city_treasure` |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
+| [`item_merge_bench.calx`](../src/rig/item_merge_bench.calx) | Server ticks with dropped items, including the ticks when they look for stacks to merge with |
+| [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
+| [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with one kind of entity, including orbs, displays and mobs with waypoints (1,000 by default) |
+| [`entity_updates_bench.calx`](../src/rig/entity_updates_bench.calx) | Time to tick a server when falling items send their positions to 48 players |
+| [`autosave_players_bench.calx`](../src/rig/autosave_players_bench.calx) | Time a save of 20 and 100 players takes on the server thread, by how many statistics and advancements they have |
+| [`vehicle_move_bench.calx`](../src/rig/vehicle_move_bench.calx) | Server ticks with 10 and 50 players standing, and riding horses and boats, with and without enchanted equipment |
+| [`entity_scenes_bench.calx`](../src/rig/entity_scenes_bench.calx) | Compare tick times, saved entities and packets in crowds of vehicles, mobs, items and orbs |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).
+
+### Mob turns across regions
+
+To measure what the worker pool does for mob turns, keep the four areas, the order of turns and the regional updates the same.
+
+```sh
+calx run --release src/rig/mob_ai_bench.calx -- --areas 4 --workers 4 --schedule direct --digest
+calx run --release src/rig/mob_ai_bench.calx -- --areas 4 --workers 4 --schedule workers --digest
+```
+
+| Schedule | Entity turns | Regional updates |
+|---|---|---|
+| `whole` | One pass | Off |
+| `regions` | One pass | On when players are far enough apart |
+| `split` | By owner on the tick thread | Off |
+| `direct` | By owner on the tick thread | On |
+| `workers` | By owner, ready mob turns on the worker pool | On |
+
+The first two match the server's two settings for `parallel-regions`. The last three are for tests and need several areas. As before, omitting `--schedule` selects `whole` in one area and `split` in several. The separate `--serial` switch controls plugin sensing.
+
+Compare the two digests, then vary `--workers` and check each schedule against itself. A digest covers the 20 ticks after timing. Changing the order of turns or regional updates can give a mob different random numbers. Wave width counts the most mob turns ready together in a timed tick, even when one thread runs them.

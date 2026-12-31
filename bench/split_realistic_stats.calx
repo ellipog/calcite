@@ -1,0 +1,385 @@
+module bench.split_realistic_stats
+
+import std.fs.{glob, read_text}
+import std.json
+import std.json.{Json}
+import bench.kit.{json_num, median_f64}
+
+// Ticks in one window of a run that turns a change on and off as it goes. The change is on in a tick
+// when `tick / WINDOW % 2 == 1`.
+pub const WINDOW: i64 = 20
+
+// One tick as the profiler kept it, in ms, with its phases in the order of `Profile.phases`.
+pub struct Tick {
+    pub number: i64
+    // When it began, in ms of the wall clock.
+    pub at: i64
+    pub ms: f64
+    pub phases: List<f64>
+}
+
+// What a leg's local profile says: each tick, and the parts of chunk ticking in ms per tick.
+pub struct Profile {
+    pub phases: List<String>
+    pub ticks: List<Tick>
+    pub parts: List<(String, f64)>
+    // Whether `Tick.at` is the wall clock's. It's the server's own clock's if no tick was slow enough
+    // to set the two by each other.
+    pub on_wall_clock: bool
+}
+
+fn field(object: Json, name: str) -> Json {
+    return object.get(String(name)) ?? panic("missing {name}")
+}
+
+fn number(value: Json) -> f64 {
+    return json_num(value) ?? panic("expected a number")
+}
+
+fn text(object: Json, name: str) -> String {
+    if let Json.Str(value) = field(object, name) { return value }
+    panic("expected text in {name}")
+}
+
+fn array(object: Json, name: str) -> List<Json> {
+    if let Json.Array(items) = field(object, name) { return items }
+    panic("expected an array in {name}")
+}
+
+// The file in a server's folder that `--tick-times` writes.
+pub const TICK_TIMES: str = "tick-times.txt"
+
+// The one profile a server in `dir` wrote, with when its ticks began.
+pub fn read_profile(dir: String) -> Profile {
+    let files = glob("{dir}/debug/profiling/*.calcite-profile.json")!
+    assert(files.len() == 1, "{dir}: expected one profile, found {files.len()}")
+    return parse_profile(read_text(files[0])!!, read_text("{dir}/{TICK_TIMES}")!!)
+}
+
+// When each of the server's ticks began, in ms, the first tick's first, and whether that's by the wall
+// clock. `times` has them by the server's own clock, a line each. The profile has the wall clock's
+// time for its slow ticks alone, those over 50 ms, which sets the two clocks by each other. The
+// server reads one just after the other, so on a busy machine a tick can be off by more than 10 ms
+// now and then. More than 1 in 20 of them off means the times are another run's.
+fn tick_starts(data: Json, times: String) -> (List<f64>, bool) {
+    var starts = List<f64>()
+    for line in times.lines() {
+        if not line.starts_with("#") { starts.push(f64.parse(line.split_whitespace()[0])! / 1000000.0) }
+    }
+    var ahead = List<f64>()
+    for row in array(data, "spikes") {
+        ahead.push(number(field(row, "at_ms")) - starts[usize.wrap(i64.saturate(number(field(row, "t")))) - 1])
+    }
+    if ahead.is_empty() { return (starts, false) }
+    let offset = match clocks_apart(ahead) {
+        ok(ms) => ms,
+        err(message) => panic(message),
+    }
+    return (starts.map(|at| at + offset), true)
+}
+
+// How far the wall clock is ahead of the server's own, by how far each slow tick has it.
+fn clocks_apart(ahead: List<f64>) -> f64 ! String {
+    let offset = median_f64(ahead)
+    let off = ahead.filter(|value| (value - offset).abs() >= 10.0).len()
+    if off * 20 > ahead.len() {
+        fail "the profile's ticks aren't the ones in {TICK_TIMES}: {off} of {ahead.len()} are off"
+    }
+    return offset
+}
+
+fn parse_profile(raw: String, times: String) -> Profile {
+    let data = json.parse(raw)!
+    let (starts, on_wall_clock) = tick_starts(data, times)
+    var phases = List<String>()
+    for row in array(data, "phases") { phases.push(text(row, "id")) }
+    var ticks = List<Tick>()
+    for row in array(data, "ticks") {
+        var parts = List<f64>()
+        for ns in array(row, "p") { parts.push(number(ns) / 1000000.0) }
+        assert(parts.len() == phases.len(), "a tick has {parts.len()} phases, not {phases.len()}")
+        let at = i64.saturate(number(field(row, "t")))
+        ticks.push(Tick { number: at, at: i64.saturate(starts[usize.wrap(at) - 1]), ms: number(field(row, "ns")) / 1000000.0, phases: parts })
+    }
+    let count = number(field(data, "tick_count"))
+    assert(count > 0.0 and f64.nearest(ticks.len()) == count, "the profiler kept {ticks.len()} of {count} ticks: time fewer")
+    var parts = List<(String, f64)>()
+    for dim in array(field(data, "tree"), "children") {
+        for phase in array(dim, "children") {
+            if text(phase, "name") != "chunks" { continue }
+            for row in array(phase, "children") {
+                let name = text(row, "name")
+                let ms = number(field(row, "total_ns")) / 1000000.0 / count
+                var known = false
+                for i in 0..parts.len() {
+                    if parts[i].0 == name {
+                        parts[i].1 += ms
+                        known = true
+                    }
+                }
+                if not known { parts.push((name, ms)) }
+            }
+        }
+    }
+    return Profile { phases: phases, ticks: ticks, parts: parts, on_wall_clock: on_wall_clock }
+}
+
+// How something differs from what it's compared with, in ms per tick: what that took, what it took
+// itself, and the difference of the two with its 95% range.
+pub struct Change {
+    pub was: f64
+    pub now: f64
+    pub by: f64
+    pub low: f64
+    pub high: f64
+}
+
+impl Change {
+    // The difference and its range, in percent of what it was.
+    pub fn percent(self) -> (f64, f64, f64) {
+        return (self.by / self.was * 100.0, self.low / self.was * 100.0, self.high / self.was * 100.0)
+    }
+}
+
+// How many places apart two values of a run may still have something to do with each other.
+const NEARBY: usize = 3
+
+// The change over all of `runs`. Each has what was compared, in the order it was timed, as what it was
+// compared with took and what it took itself. The change is that of the means, so those of the phases
+// add up to the tick's. The range allows for values close together being alike, as they are when the
+// rest of the machine is busy for a while, but not for runs that differ as a whole.
+pub fn change_of(runs: List<List<(f64, f64)>>) -> Change {
+    var was = 0.0
+    var now = 0.0
+    var count = 0usize
+    for run in runs {
+        for (before, after) in run {
+            was += before
+            now += after
+            count += 1
+        }
+    }
+    assert(count >= 2, "there are only {count} values to compare")
+    let n = f64.nearest(count)
+    let by = (now - was) / n
+    // The squares of how far each is from the mean, then the products with those just before it.
+    var alone = 0.0
+    var nearby = 0.0
+    for run in runs {
+        for i in 0..run.len() {
+            let off = run[i].1 - run[i].0 - by
+            alone += off * off
+            for apart in 1..=NEARBY.min(i) {
+                nearby += 2.0 * (1.0 - f64.nearest(apart) / f64.nearest(NEARBY + 1)) * off * (run[i - apart].1 - run[i - apart].0 - by)
+            }
+        }
+    }
+    let error = ((alone + nearby.max(0.0)) / (n * (n - 1.0))).sqrt()
+    // How many of those errors 95% of Student's t distribution is within, close enough from 5 values.
+    let free = n - 1.0
+    let reach = error * (1.96 + 2.37 / free + 2.82 / (free * free))
+    return Change { was: was / n, now: now / n, by: by, low: by - reach, high: by + reach }
+}
+
+// Each window with the change on: what a tick took with it off, by the average of the windows just
+// before and after, so a run that slowly speeds up or slows down cancels out, and what one took with
+// it on, in ms. `pick` says what of a tick to measure. Only whole windows count.
+pub fn window_pairs<F: Fn(Tick) -> f64>(ticks: List<Tick>, pick: F) -> List<(f64, f64)> {
+    var windows = List<(i64, f64)>()
+    var at = 0usize
+    while at < ticks.len() {
+        let window = ticks[at].number / WINDOW
+        var sum = 0.0
+        var count = 0i64
+        while at < ticks.len() and ticks[at].number / WINDOW == window {
+            sum += pick(ticks[at])
+            count += 1
+            at += 1
+        }
+        if count == WINDOW { windows.push((window, sum / f64.nearest(WINDOW))) }
+    }
+    var pairs = List<(f64, f64)>()
+    for i in 1usize..windows.len().max(2) - 1 {
+        let (window, on) = windows[i]
+        let (before, first) = windows[i - 1]
+        let (after, second) = windows[i + 1]
+        if window % 2 == 1 and before == window - 1 and after == window + 1 {
+            pairs.push(((first + second) / 2.0, on))
+        }
+    }
+    return pairs
+}
+
+// A stretch in which a server ran while the others it's timed with were stopped, in ms of the wall
+// clock.
+pub struct Turn {
+    pub from: i64
+    pub to: i64
+}
+
+// A tick that begins this close to a turn's end, in ms, isn't counted. Without this, which of the
+// last ones fit would depend on how long they took.
+const TURN_END: i64 = 400
+
+// The whole ticks of a turn. The one the server was stopped in ends in its next turn, and took the
+// time it was stopped as well, so it's in neither. That can also leave out a tick of over 400 ms that
+// began sooner.
+pub fn ticks_in(ticks: List<Tick>, turn: Turn) -> List<Tick> {
+    return ticks.filter(|t| in_turn(t.at, t.ms, turn))
+}
+
+// Whether what began at `at` and took `ms` counts as the turn's, by the rule for its ticks.
+pub fn in_turn(at: i64, ms: f64, turn: Turn) -> bool {
+    return at >= turn.from and at < turn.to - TURN_END and f64.nearest(at) + ms <= f64.nearest(turn.to)
+}
+
+// The mean of a turn's ticks, by turn, or `none` for one without a whole tick.
+pub fn turn_means<F: Fn(Tick) -> f64>(ticks: List<Tick>, turns: List<Turn>, pick: F) -> List<f64?> {
+    var means = List<f64?>()
+    for turn in turns {
+        var sum = 0.0
+        let kept = ticks_in(ticks, turn)
+        for t in kept { sum += pick(t) }
+        means.push(if kept.is_empty() { none } else { some(sum / f64.nearest(kept.len())) })
+    }
+    return means
+}
+
+// Each turn of one server beside what the reference took at that moment, taken from its turns just
+// before and after, so a machine that slowly speeds up or slows down cancels out: the turn, the
+// reference's mean and its own. `ahead` is how much later the server's turns come than the reference's
+// of the same number, as a share of the time from one to the next, and less than 0 when they come
+// sooner.
+pub fn against(reference: List<f64?>, theirs: List<f64?>, ahead: f64) -> List<(usize, f64, f64)> {
+    var out = List<(usize, f64, f64)>()
+    for (k, value) in theirs.enumerate() {
+        let next = if ahead > 0.0 { k + 1 } else { k }
+        if next == 0 or next >= reference.len() { continue }
+        let share = if ahead > 0.0 { ahead } else { 1.0 + ahead }
+        let ms = value else continue
+        let before = reference[next - 1] else continue
+        let after = reference[next] else continue
+        out.push((k, before * (1.0 - share) + after * share, ms))
+    }
+    return out
+}
+
+fn tick(at: i64, ms: f64) -> Tick {
+    return Tick { number: at, at: at * 50, ms: ms, phases: [ms] }
+}
+
+@test
+fn a_profile_gives_its_ticks_phases_and_chunk_parts() {
+    let raw = #"{"tick_count":2,"phases":[{"id":"chunks"},{"id":"entities"}],"ticks":[{"t":2,"ns":3000000,"p":[1000000,2000000]},{"t":3,"ns":5000000,"p":[1500000,3500000]}],"spikes":[{"t":3,"at_ms":90101}],"tree":{"children":[{"children":[{"name":"chunks","children":[{"name":"random_ticks","total_ns":2000000}]}]},{"children":[{"name":"entities","children":[]},{"name":"chunks","children":[{"name":"random_ticks","total_ns":1000000}]}]}]}}"#
+    let profile = parse_profile(String(raw), "1000000 9\n51000000 9\n#sprint-begin:1\n101000000 9\n151000000 9\n")
+    assert(profile.phases == ["chunks", "entities"])
+    assert(profile.ticks.len() == 2 and profile.ticks[0].at == 90051 and profile.ticks[1].number == 3 and profile.ticks[1].at == 90101 and profile.ticks[1].ms == 5.0 and profile.ticks[1].phases == [1.5, 3.5])
+    assert(profile.parts.len() == 1 and profile.parts[0].0 == "random_ticks" and profile.parts[0].1 == 1.5)
+    assert(profile.on_wall_clock)
+    let quick = parse_profile(String(raw).replace("\{\"t\":3,\"at_ms\":90101\}", ""), "1000000 9\n51000000 9\n101000000 9\n")
+    assert(not quick.on_wall_clock and quick.ticks[1].at == 101)
+}
+
+// Twenty slow ticks, one read 40 ms late, still set the clocks by each other. Those of another
+// run, each off by its own time, don't.
+@test
+fn one_late_tick_doesnt_stop_a_run_and_another_runs_do() {
+    var ahead = List<f64>()
+    for i in 0..19 { ahead.push(90000.0 + f64(i % 3)) }
+    ahead.push(90041.0)
+    assert(clocks_apart(ahead)! == 90001.0)
+    ahead[0] = 90041.0
+    assert(refused(ahead).ends_with("2 of 20 are off"))
+    var other = List<f64>()
+    for i in 0..20 { other.push(90000.0 + 35.0 * f64(i)) }
+    assert(refused(other).contains("aren't the ones in {TICK_TIMES}"))
+}
+
+fn refused(ahead: List<f64>) -> String {
+    return match clocks_apart(ahead) {
+        ok(ms) => "{ms}",
+        err(message) => message,
+    }
+}
+
+fn slower_by(deltas: List<f64>) -> List<(f64, f64)> {
+    return deltas.map(|by| (10.0, 10.0 + by))
+}
+
+// Ten differences of 1, 2, 3, 4 and 5 ms twice, in an order that leaves those next to each other
+// unlike: a mean of 3, an error of 0.47 and a t of 2.26 for ten values. In rising order they're alike
+// where they're close, and the range is wider. Two runs don't count as next to each other.
+@test
+fn a_change_has_the_mean_and_an_honest_range() {
+    let mixed = change_of([slower_by([1.0, 5.0, 2.0, 4.0, 3.0, 1.0, 5.0, 2.0, 4.0, 3.0])])
+    assert(mixed.was == 10.0 and mixed.now == 13.0 and mixed.by == 3.0, "{mixed.by}")
+    assert((mixed.high - 3.0 - 2.26 * 0.4714).abs() < 0.01 and (mixed.high + mixed.low - 6.0).abs() < 0.000001, "{mixed.low} to {mixed.high}")
+    let rising = change_of([slower_by([1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0])])
+    assert(rising.high > mixed.high + 0.5, "{rising.high}")
+    var runs = List<List<(f64, f64)>>()
+    for by in [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0] { runs.push(slower_by([by])) }
+    let apart = change_of(runs)
+    assert((apart.high - mixed.high).abs() < 0.000001, "{apart.high}")
+    let (percent, _, _) = mixed.percent()
+    assert(percent == 30.0)
+}
+
+// Two servers that take the same time have to come out even, also when a few ticks take far longer
+// than the rest, which would pull the median of the differences below zero.
+@test
+fn a_change_of_nothing_is_nothing_with_a_few_slow_turns() {
+    // Every fifth turn takes 100 ms and the rest 10, for both servers, each beside every turn of the
+    // other.
+    var pairs = List<(f64, f64)>()
+    for i in 0..25 {
+        for k in 0..25 {
+            let first = if k % 5 == 0 { 100.0 } else { 10.0 }
+            let second = if k / 5 == 0 { 100.0 } else { 10.0 }
+            pairs.push(((first + second) / 2.0, if i % 5 == 0 { 100.0 } else { 10.0 }))
+        }
+    }
+    assert(change_of([pairs]).by.abs() < 0.000001)
+}
+
+// A turn's ticks are the ones that began after the server went on and were done before it was
+// stopped again, less those that began in the last 400 ms.
+@test
+fn a_turn_keeps_only_whole_ticks() {
+    let ticks: List<Tick> = [
+        // Cut by the stop before this turn, so it has the time the server was stopped in it.
+        Tick { number: 1, at: 900, ms: 5200.0, phases: [5200.0] },
+        Tick { number: 2, at: 6000, ms: 50.0, phases: [50.0] },
+        Tick { number: 3, at: 6050, ms: 70.0, phases: [70.0] },
+        // Whole, but too near the end.
+        Tick { number: 4, at: 7600, ms: 50.0, phases: [50.0] },
+        // Cut by the stop after it.
+        Tick { number: 5, at: 7500, ms: 4000.0, phases: [4000.0] },
+    ]
+    let turn = Turn { from: 6000, to: 8000 }
+    assert(ticks_in(ticks, turn).map(|t| t.number) == [2, 3])
+    assert(turn_means(ticks, [turn, Turn { from: 20000, to: 22000 }], |t| t.ms) == [some(60.0), none])
+}
+
+// The reference takes 100 ms in its first turn and 10 more in each after it. A server that takes the
+// same, a quarter of the way to the reference's next turn, or a quarter before its own, is even.
+@test
+fn against_allows_for_when_a_turn_came() {
+    let reference: List<f64?> = [some(100.0), some(110.0), some(120.0), some(130.0)]
+    assert(against(reference, [some(103.5), some(112.5), none, some(132.5)], 0.25) == [(0, 102.5, 103.5), (1, 112.5, 112.5)])
+    assert(against(reference, [some(97.5), some(107.5), some(117.5), some(127.5)], -0.25) == [(1, 107.5, 107.5), (2, 117.5, 117.5), (3, 127.5, 127.5)])
+}
+
+// Ticks get 0.01 ms slower each, and the change takes 2 ms. The windows cut short at both ends don't
+// count, nor does an on window without a whole off window on each side.
+@test
+fn window_pairs_cancel_a_steady_drift() {
+    var ticks = List<Tick>()
+    for n in 15i64..190 {
+        let on = if n / WINDOW % 2 == 1 { 2.0 } else { 0.0 }
+        ticks.push(tick(n, 10.0 + f64.nearest(n) * 0.01 + on))
+    }
+    let pairs = window_pairs(ticks, |t| t.ms)
+    assert(pairs.len() == 3, "{pairs}")
+    for (off, on) in pairs { assert((on - off - 2.0).abs() < 0.000001, "{pairs}") }
+    assert(window_pairs(ticks[..30], |t| t.ms).len() == 0)
+}

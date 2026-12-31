@@ -5,6 +5,7 @@
 /// sensor saves it under `listener`.
 module world.vibrations
 
+import registry.registries.{GameEventProfile}
 import math.mth.{floor}
 import nbt.tag.{Tag}
 import world.collision.{CollisionBlocks}
@@ -22,13 +23,6 @@ pub const MASK_SENSOR: u8 = 1u8
 pub const MASK_CALIBRATED: u8 = 2u8
 pub const MASK_SHRIEKER: u8 = 4u8
 pub const MASK_CATALYST: u8 = 8u8
-
-/// Bitmask flags for the five vibration game-event tags checked by `game_events.post`.
-pub const GE_TAG_VIBRATIONS: u8 = 1u8
-pub const GE_TAG_IGNORE_SNEAKING: u8 = 2u8
-pub const GE_TAG_SHRIEKER: u8 = 4u8
-pub const GE_TAG_WARDEN: u8 = 8u8
-pub const GE_TAG_ALLAY: u8 = 16u8
 
 /// A registered block-entity listener's position, pre-packed coordinate, and kind.
 pub struct ListenerEntry {
@@ -216,9 +210,13 @@ pub fn redstone_strength(distance: f32, radius: i32) -> i32 {
 }
 
 /// A vibration on its way, `VibrationInfo`: its game event, how far it's to go, where it came
-/// from, and what made it and, where that's a projectile, its owner.
+/// from, and what made it and, where that's a projectile, its owner. And whether no warden may
+/// target what made it, `EventSource.untargetable`, which isn't saved: `VibrationInfo` keeps the
+/// entity itself, also once it's left its level, till it's read back with only its UUID (CAL-2811).
 pub struct Vibration {
     pub event: String
+    // Resolve once on selection or restore. A vibration on disk carries only the name.
+    pub signal: i32 = -1
     pub distance: f32
     pub x: f64
     pub y: f64
@@ -226,9 +224,14 @@ pub struct Vibration {
     pub source: (i64, i64)? = none
     pub owner: (i64, i64)? = none
     pub responsible: (i64, i64)? = none
+    pub untargetable: bool = false
 }
 
 impl Vibration {
+    pub fn signal_frequency(self) -> i32 {
+        return if self.signal >= 0 { self.signal } else { frequency(self.event.copy()) }
+    }
+
     /// As `VibrationInfo.CODEC` saves it: `game_event`, `distance`, `pos`, and `source` and
     /// `projectile_owner` where it has them.
     pub fn to_tag(self) -> Tag {
@@ -251,12 +254,22 @@ impl Vibration {
     /// fixed size (CAL-1931), or its game event isn't an ID of one, `GameEvent.CODEC`, which it's
     /// kept as with its namespace, so `step` saves back as `minecraft:step` (CAL-957).
     pub fn from_tag(tag: Tag) -> Vibration? {
+        return Vibration.from_registered_tag(tag, none)
+    }
+
+    pub fn from_registered_tag(tag: Tag, profiles: Shared<Map<String, GameEventProfile>>?) -> Vibration? {
         let Tag.Compound(c) = tag else return none
         if not c.contains("game_event") or not c.contains("distance") or not c.contains("pos") {
             return none
         }
         let Tag.Str(text) = c["game_event"] else return none
-        let event = game_event_of(text.copy()) else return none
+        let profile = if let known = profiles { known.value.get(text) } else { none }
+        let (event, signal) = if let entry = profile {
+            (text.copy(), entry.frequency)
+        } else {
+            let id = game_event_of(text.copy()) else return none
+            (id, -1)
+        }
         let distance = c["distance"].number_float() else return none
         if not (distance >= 0.0f32 and distance <= f32.MAX) {
             return none
@@ -283,7 +296,7 @@ impl Vibration {
             py = pos[1]
             pz = pos[2]
         }
-        return some(Vibration { event: event, distance: distance, x: px, y: py, z: pz, source: whole_uuid_of(c, "source"), owner: whole_uuid_of(c, "projectile_owner") })
+        return some(Vibration { event: event, signal: signal, distance: distance, x: px, y: py, z: pz, source: whole_uuid_of(c, "source"), owner: whole_uuid_of(c, "projectile_owner") })
     }
 }
 
@@ -305,7 +318,7 @@ impl Selector {
     pub fn try_add(mut self, v: own Vibration, tick: i64) -> bool {
         let replaces = match self.chosen {
             none => true,
-            some(old) => tick == self.tick and (v.distance < old.distance or (not (v.distance > old.distance) and frequency(v.event.copy()) > frequency(old.event.copy()))),
+            some(old) => tick == self.tick and (v.distance < old.distance or (not (v.distance > old.distance) and v.signal_frequency() > old.signal_frequency())),
         }
         if replaces {
             self.chosen = some(v)
@@ -339,12 +352,16 @@ impl Selector {
 
     /// As `VibrationSelector.CODEC` reads it; none without its `tick`.
     pub fn from_tag(tag: Tag) -> Selector? {
+        return Selector.from_registered_tag(tag, none)
+    }
+
+    pub fn from_registered_tag(tag: Tag, profiles: Shared<Map<String, GameEventProfile>>?) -> Selector? {
         let Tag.Compound(c) = tag else return none
         if not c.contains("tick") {
             return none
         }
         let tick = c["tick"].number_long() else return none
-        let chosen = if c.contains("event") { Vibration.from_tag(c["event"]) } else { none }
+        let chosen = if c.contains("event") { Vibration.from_registered_tag(c["event"], profiles) } else { none }
         return some(Selector { chosen: chosen, tick: tick })
     }
 }
@@ -382,11 +399,15 @@ impl Carried {
     /// and the rest as read, the partial value `TagValueInput.read` takes of
     /// `optionalAlwaysPresentFieldOf`'s failed field (CAL-871).
     pub fn from_tag(tag: Tag) -> Carried {
+        return Carried.from_registered_tag(tag, none)
+    }
+
+    pub fn from_registered_tag(tag: Tag, profiles: Shared<Map<String, GameEventProfile>>?) -> Carried {
         let Tag.Compound(c) = tag else return Carried {}
         if not c.contains("selector") {
             return Carried {}
         }
-        let selector = Selector.from_tag(c["selector"]) else return Carried {}
+        let selector = Selector.from_registered_tag(c["selector"], profiles) else return Carried {}
         var travel: i32 = 0
         if c.contains("event_delay") {
             if let d = c["event_delay"].number_int() {
@@ -395,7 +416,7 @@ impl Carried {
                 }
             }
         }
-        let current = if c.contains("event") { Vibration.from_tag(c["event"]) } else { none }
+        let current = if c.contains("event") { Vibration.from_registered_tag(c["event"], profiles) } else { none }
         return Carried { current: current, travel: travel, selector: selector, reload_particle: true }
     }
 }

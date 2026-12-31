@@ -1,0 +1,326 @@
+/// A database the directory service keeps open for as long as it runs (CAL-2098), which gets a new
+/// connection when a rollback fails and leaves its transaction open. On the old one, everything
+/// written after that would be part of the failed transaction, and lost, and everything read would
+/// have in it what was never saved. So the old one does nothing more, and while there's no new
+/// connection to get, every call fails with why.
+module directory.live_db
+
+import std.env.{os}
+import std.fs.{remove_dir_all, temp_dir}
+import std.sqlite.{Database, Limit, SqliteError, Value}
+
+pub struct LiveDb {
+    path: String
+    // Whether a symlink to the file is refused.
+    no_follow: bool
+    // A failed rollback on a reader must never reopen it with write permissions.
+    read_only: bool = false
+    // The settings SQLite keeps for a connection rather than in the file, run on each one.
+    settings: str
+    // The one connection, in a list so another can take its place.
+    conn: List<Database>
+    // Why the last `mend` got no connection to go on with.
+    stuck: SqliteError? = none
+}
+
+// Has `db` do nothing more: with no room for any SQL, SQLite runs none. Setting a limit takes no
+// memory and can't fail, and it needs no `mut`, which the catalog's methods don't have.
+fn retire(db: Database) {
+    if let err(_) = db.set_limit(Limit.SqlLength, 0) {}
+}
+
+impl LiveDb {
+    /// The database at `path`, made if nothing is there, with `settings` run on each connection
+    /// and `schema` now. A symlink isn't followed to it, but Windows' SQLite can't refuse one:
+    /// there the store's folder is the operator's to keep.
+    pub fn open(path: String, settings: str, schema: str) -> LiveDb ! SqliteError {
+        let no_follow = os() != "windows"
+        let db = try Database.open(path, no_follow)
+        for script in [settings, schema] {
+            if let err(e) = db.execute_script(String(script)) {
+                if let err(_) = db.close() {}
+                fail e
+            }
+        }
+        return LiveDb.of(db, path, no_follow, settings)
+    }
+
+    /// Open the existing catalog without write access, following the catalog's symlink
+    /// policy. Replacing a failed connection keeps those permissions.
+    pub fn open_read(path: String) -> LiveDb ! SqliteError {
+        let conn = try Database.open_read(path)
+        var reader = LiveDb.of(conn, path, false, "")
+        reader.read_only = true
+        return reader
+    }
+
+    /// `db`, which the caller opened at `path` and ran `settings` on.
+    pub fn of(db: own Database, path: String, no_follow: bool, settings: str) -> LiveDb {
+        var conn = List<Database>()
+        conn.push(db)
+        return LiveDb { path: path.copy(), no_follow: no_follow, settings: settings, conn: conn }
+    }
+
+    pub fn close(own self) ! SqliteError {
+        var l = self
+        while let db = l.conn.pop() {
+            try db.close()
+        }
+    }
+
+    fn retired(self) -> bool {
+        return self.conn[0].limit(Limit.SqlLength) == 0
+    }
+
+    // Fails with why while there's no connection to use.
+    fn usable(self) ! SqliteError {
+        if not self.retired() {
+            return
+        }
+        if let e = self.stuck {
+            fail e.copy()
+        }
+        fail SqliteError { code: 4, message: String("a transaction before this couldn't be undone") }
+    }
+
+    pub fn execute(self, sql: String, params: List<Value> = []) -> usize ! SqliteError {
+        try self.usable()
+        return try self.conn[0].execute(sql, params)
+    }
+
+    pub fn query(self, sql: String, params: List<Value> = []) -> List<List<Value>> ! SqliteError {
+        try self.usable()
+        return try self.conn[0].query(sql, params)
+    }
+
+    /// A read that may scan user content on a shared connection. None when SQLite interrupted
+    /// it. Never leave its deadline on the next request, which might be a write.
+    pub fn bounded_query(self, sql: String, params: List<Value>, timeout_ms: u32) -> List<List<Value>>? ! SqliteError {
+        try self.usable()
+        _ = try self.conn[0].set_progress(timeout_ms: timeout_ms)
+        match self.conn[0].query(sql, params) {
+            ok(rows) => {
+                self.conn[0].clear_progress()
+                return some(rows)
+            },
+            err(e) => {
+                self.conn[0].clear_progress()
+                if e.code == 9 { return none }
+                fail e
+            },
+        }
+    }
+
+    pub fn query_one(self, sql: String, params: List<Value> = []) -> List<Value>? ! SqliteError {
+        try self.usable()
+        return try self.conn[0].query_one(sql, params)
+    }
+
+    pub fn last_insert_id(self) -> i64 {
+        return self.conn[0].last_insert_id()
+    }
+
+    /// Begins a transaction, to end with `commit` or `undo`.
+    pub fn begin(self) ! SqliteError {
+        try self.usable()
+        if let err(e) = self.conn[0].begin() {
+            // An interrupted one can leave its transaction open.
+            self.undo_unmended()
+            fail e
+        }
+    }
+
+    /// Saves what ran since `begin`, or undoes it when that fails.
+    pub fn commit(mut self) ! SqliteError {
+        if let err(e) = self.commit_unmended() {
+            self.mend()
+            fail e
+        }
+    }
+
+    /// Undoes what ran since `begin`, for a caller that fails with an error of its own.
+    pub fn undo(mut self) {
+        self.undo_unmended()
+        self.mend()
+    }
+
+    /// As `commit`, for a caller that can't change this: after a rollback that fails, every call
+    /// fails until someone who can calls `mend`.
+    pub fn commit_unmended(self) ! SqliteError {
+        if let err(e) = self.conn[0].commit() {
+            self.undo_unmended()
+            fail e
+        }
+    }
+
+    /// As `undo`, for a caller that can't change this. See `commit_unmended`.
+    pub fn undo_unmended(self) {
+        // SQLite may have rolled it back already.
+        if not self.conn[0].in_transaction() {
+            return
+        }
+        if let err(_) = self.conn[0].rollback() {}
+        if self.conn[0].in_transaction() {
+            retire(self.conn[0])
+        }
+    }
+
+    fn reopen(self) -> Database ! SqliteError {
+        if self.read_only { return try Database.open_read(self.path, self.no_follow) }
+        return try Database.open(self.path, self.no_follow)
+    }
+
+    /// Gets a new connection if a rollback failed and there's none yet. Call it with no
+    /// transaction of the caller's own open.
+    pub fn mend(mut self) {
+        if not self.retired() {
+            return
+        }
+        match self.reopen() {
+            ok(db) => self.conn.push(db),
+            err(e) => {
+                self.stuck = some(e)
+                return
+            },
+        }
+        // Closing the old one undoes its transaction, and lets go of the lock that can keep the
+        // settings from running on the new one.
+        if let err(_) = self.conn.swap_remove(0).close() {}
+        self.stuck = none
+        if let err(e) = self.conn[0].execute_script(String(self.settings)) {
+            self.stuck = some(e)
+            retire(self.conn[0])
+        }
+    }
+
+    /// Tests only: leaves things as a rollback that failed does, with `sql` in the transaction.
+    pub fn jam(self, sql: str) ! SqliteError {
+        try self.begin()
+        _ = try self.execute(String(sql))
+        interrupt_next(self)
+        self.undo_unmended()
+    }
+}
+
+// Tests only: makes the next statement on `db`'s connection fail as an interrupted one does,
+// before it does anything.
+fn interrupt_next(db: LiveDb) {
+    _ = db.conn[0].set_progress(instructions: 1)!
+}
+
+@test
+fn a_slow_read_does_not_interrupt_the_next_request() {
+    let db = LiveDb.open(":memory:", "", "CREATE TABLE t (x INTEGER);")!
+    let slow = String("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000000) SELECT sum(n) FROM numbers")
+    assert(db.bounded_query(slow, [], 1)! == none)
+    _ = db.execute("INSERT INTO t VALUES(4)")!
+    assert(db.bounded_query("SELECT x FROM t", [], 1000)! == some([[Value.Int(4)]]))
+    assert(match db.bounded_query("SELECT x FROM missing", [], 1000) { ok(_) => false, err(e) => e.code != 9 })
+    _ = db.execute("INSERT INTO t VALUES(5)")!
+    assert(db.query("SELECT sum(x) FROM t")! == [[Value.Int(9)]])
+    db.close()!
+}
+
+// Whether every kind of call fails.
+fn refuses(db: LiveDb) -> bool {
+    let writes = match db.execute("INSERT INTO t VALUES (9)") { ok(_) => true, err(_) => false }
+    let reads = match db.query("SELECT x FROM t") { ok(_) => true, err(_) => false }
+    let begins = match db.begin() { ok => true, err(_) => false }
+    return not writes and not reads and not begins
+}
+
+@test
+fn a_failed_rollback_gets_a_new_connection() {
+    let dir = temp_dir()!
+    let path = "{dir}/live.sqlite"
+    var db = LiveDb.open(path.copy(), "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;", "CREATE TABLE IF NOT EXISTS t (x INTEGER);")!
+    db.begin()!
+    _ = db.execute("INSERT INTO t VALUES (1)")!
+    interrupt_next(db)
+    db.undo()
+    assert(not db.conn[0].in_transaction() and db.conn.len() == 1)
+    _ = db.execute("INSERT INTO t VALUES (2)")!
+    assert(db.query("PRAGMA foreign_keys")! == [[Value.Int(1)]])
+
+    // A commit that fails is undone. Only its rollback failing too would need another connection.
+    db.begin()!
+    _ = db.execute("INSERT INTO t VALUES (3)")!
+    interrupt_next(db)
+    assert(match db.commit() { ok => false, err(_) => true })
+    db.begin()!
+    _ = db.execute("INSERT INTO t VALUES (4)")!
+    db.commit()!
+    db.close()!
+
+    let again = LiveDb.open(path, "", "")!
+    assert(again.query("SELECT x FROM t ORDER BY x")! == [[Value.Int(2)], [Value.Int(4)]])
+    again.close()!
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_read_only_connection_stays_read_only_after_recovery() {
+    let dir = temp_dir()!
+    let file = "{dir}/catalog.sqlite"
+    let writer = LiveDb.open(file.copy(), "", "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")!
+    var reader = LiveDb.open_read(file)!
+    for _ in 0..2 {
+        assert(reader.query("SELECT x FROM t")! == [[Value.Int(1)]])
+        assert(match reader.execute("DELETE FROM t") { ok(_) => false, err(e) => e.code == 8 })
+        reader.jam("PRAGMA query_only = ON")!
+        reader.mend()
+    }
+    reader.close()!
+    writer.close()!
+    remove_dir_all(dir)!
+}
+
+// Without a write-ahead log, a transaction that has started to write the file locks out every
+// other connection, a new one's settings with them.
+@test
+fn a_transaction_that_locks_the_file_is_undone_too() {
+    let dir = temp_dir()!
+    var db = LiveDb.open("{dir}/live.sqlite", "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;", "CREATE TABLE t (x INTEGER);")!
+    db.conn[0].execute_script("BEGIN EXCLUSIVE")!
+    _ = db.execute("INSERT INTO t VALUES (1)")!
+    interrupt_next(db)
+    db.undo_unmended()
+    assert(refuses(db))
+    db.mend()
+    assert(db.query("PRAGMA foreign_keys")! == [[Value.Int(1)]] and db.query("SELECT x FROM t")!.is_empty())
+    db.close()!
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_connection_that_cannot_be_replaced_is_replaced_later() {
+    let dir = temp_dir()!
+    let path = "{dir}/live.sqlite"
+    var db = LiveDb.open(path.copy(), "PRAGMA foreign_keys = ON;", "CREATE TABLE t (x INTEGER);")!
+    db.jam("INSERT INTO t VALUES (1)")!
+    assert(refuses(db))
+    // Nothing can be opened at this path, a folder.
+    db.path = dir.copy()
+    db.mend()
+    let why = match db.execute("INSERT INTO t VALUES (1)") { ok(_) => panic("written"), err(e) => "{e}" }
+    assert(refuses(db) and why.contains("open"))
+    // The failed transaction may have ended by itself since. It's replaced all the same.
+    _ = db.conn[0].set_limit(Limit.SqlLength, 100)!
+    db.conn[0].rollback()!
+    retire(db.conn[0])
+    db.path = path
+    // A connection its settings don't run on isn't used without them.
+    db.settings = "PRAGMA foreign_keys = ON; SELECT * FROM missing;"
+    db.mend()
+    assert(refuses(db) and db.conn.len() == 1)
+    db.settings = "PRAGMA foreign_keys = ON;"
+    db.mend()
+    _ = db.execute("INSERT INTO t VALUES (3)")!
+    db.begin()!
+    _ = db.execute("INSERT INTO t VALUES (4)")!
+    db.commit()!
+    assert(db.query("SELECT x FROM t ORDER BY x")! == [[Value.Int(3)], [Value.Int(4)]])
+    assert(db.query("PRAGMA foreign_keys")! == [[Value.Int(1)]])
+    db.close()!
+    remove_dir_all(dir)!
+}

@@ -1,13 +1,15 @@
 /// Checks `storage.world` on a folder of its own: the lock, `level.dat` saved and read back, the
 /// old one kept, a corrupt one replaced from `level.dat_old` and kept, and the lines vanilla
-/// logs on the way. The rig's `world_folder` probe checks the same against vanilla.
+/// logs on the way. The rig's `world_folder` probe checks the same against vanilla. Also that neither file is lost
+/// where each is moved but the folder can't be synced (CAL-3142).
 module test.world_folder
 
 import nbt.tag.{Accounter, Tag}
 import server.log.{Entry}
-import std.fs.{list, read, remove_dir_all, temp_dir, write}
+import std.fs.{list, make_dir_all, read, remove_dir_all, set_mode, temp_dir, write}
+import std.thread.{Task}
 import std.time.{DateTime}
-import storage.world.{WorldFolder, exists, gzipped, join, read_compressed, read_gzipped, safe_replace}
+import storage.world.{WorldFolder, exists, gzipped, join, read_compressed, read_gzipped, safe_replace, save_level_in_checked}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -43,6 +45,92 @@ fn opened(universe: String) -> WorldFolder {
         ok(w) => w,
         err(e) => panic("the world didn't open: {e}"),
     }
+}
+
+// The names in the `level.dat` in `dir` and in its `level.dat_old`.
+fn both(dir: String) -> String {
+    var names = String()
+    for file in ["level.dat", "level.dat_old"] {
+        var accounter = Accounter.unlimited()
+        let name = match read_compressed(join(dir, String(file)), mut accounter) {
+            ok(root) => match root["Data"] {
+                Tag.Compound(tags) => name_of(some(tags.copy())),
+                _ => String("no compound"),
+            },
+            err(e) => e,
+        }
+        names.push_str("{name} ")
+    }
+    return names
+}
+
+// Lets a folder be opened and not, by turns, till it's told to stop.
+struct Flicker {
+    dir: String
+    stop: Receiver<bool>
+}
+
+impl Task for Flicker {
+    fn run(own self) {
+        var me = self
+        while me.stop.next() == none {
+            set_mode(me.dir.copy(), 0o300u32)!
+            set_mode(me.dir.copy(), 0o755u32)!
+        }
+    }
+}
+
+// `level.dat` replaced in a folder that can be written in but not opened: each move works, and then fails as the
+// folder can't be synced. That's as with a failing disk, or too many files open for a moment.
+fn unsynced(dir: String) {
+    make_dir_all(dir)!
+    let target = join(dir, String("target"))
+    let new = join(dir, String("new"))
+    let backup = join(dir, String("backup"))
+    write(target, [2u8])!
+    write(new, [3u8])!
+    write(backup, [1u8])!
+    set_mode(dir, 0o300u32)!
+    // It says nothing where there are no such modes, as on Windows, or to root.
+    if let ok(_) = list(dir) {
+        set_mode(dir, 0o755u32)!
+        return
+    }
+    var lines = List<Entry>()
+    let worked = safe_replace(target, new, backup, false, mut lines)
+    set_mode(dir, 0o755u32)!
+    check("{worked} {exists(new)} {read(target)!} {read(backup)!}", "false false [3] [2]", "the files after moves that couldn't be synced: {shown(lines)}")
+    check("[{lines[2].message}]", "[Failed to create backup {backup}, retrying 0/10]", "the try that moved it")
+    check("[{lines[5].message}]", "[Failed to replace {target} with {new}, retrying 0/10]", "the next one, which went on")
+
+    // Saves in a row, none of them known to be on the disk: the new one's there each time, and the one before.
+    lines = List<Entry>()
+    check("{save_level_in_checked(dir, data("saved"), mut lines)} {shown(lines)}", "true ", "a level.dat")
+    var before = String("saved")
+    for name in ["one", "two", "three"] {
+        set_mode(dir, 0o300u32)!
+        let saved = save_level_in_checked(dir, data(name), mut lines)
+        set_mode(dir, 0o755u32)!
+        check("{saved} {both(dir)}", "false \"{name}\" \"{before}\" ", "level.dat and level.dat_old after {name}")
+        before = String(name)
+    }
+
+    // And where the folder can be opened at some moments and not at others. A save that worked after a failed sync
+    // did only the sync again. How many do depends on the moments.
+    let stop = Receiver<bool>()
+    var to = stop.sender()
+    let thread = unsafe { Thread.spawn(Flicker { dir: dir.copy(), stop: stop }) }
+    var synced_again = 0
+    for i in 0..500 {
+        lines = List<Entry>()
+        let saved = save_level_in_checked(dir, data("{i}"), mut lines)
+        check(both(dir), "\"{i}\" \"{before}\" ", "level.dat and level.dat_old after {i}, with {shown(lines)}")
+        if saved and lines.any(|e| e.message.starts_with("Failed to replace")) { synced_again += 1 }
+        before = "{i}"
+    }
+    to.send(true)
+    thread.join()
+    println("{synced_again} of 500 saves synced the folder at another try")
 }
 
 pub fn main() {
@@ -146,6 +234,7 @@ pub fn main() {
     again.close(mut lines)
     let files = list(join(universe, String("world")))!
     check("{files.len()}", "3", "the files")
+    unsynced(join(universe, String("unsynced")))
     remove_dir_all(universe)!
     println("ok")
 }

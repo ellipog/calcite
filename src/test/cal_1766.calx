@@ -172,7 +172,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         saving.tick = 5
         saving.hold()
         for i in 0usize..40usize {
-            saving.save(Save.Player(Uuid.new(1, i64.wrap(i + 1)), "Bot{i}", dummy_player_tag(i)))
+            saving.save(Save.Player(Uuid.new(1, i64.wrap(i + 1)), "Bot{i}", Shared(dummy_player_tag(i))))
         }
         saving.release()
         saving.wait()
@@ -199,7 +199,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         saving.tick = 6
         saving.hold()
         for i in 0usize..5usize {
-            saving.save(Save.Player(Uuid.new(3, i64.wrap(i + 1)), "Small{i}", dummy_player_tag(i)))
+            saving.save(Save.Player(Uuid.new(3, i64.wrap(i + 1)), "Small{i}", Shared(dummy_player_tag(i))))
         }
         saving.release()
         saving.wait()
@@ -213,7 +213,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         saving.tick = 7
         saving.hold()
         for i in 0usize..40usize {
-            saving.save(Save.Player(Uuid.new(4, i64.wrap(i + 1)), "Due{i}", dummy_player_tag(i)))
+            saving.save(Save.Player(Uuid.new(4, i64.wrap(i + 1)), "Due{i}", Shared(dummy_player_tag(i))))
         }
         saving.release()
         saving.wait()
@@ -233,7 +233,7 @@ fn test_saver_hot_flush_and_idle_trim() {
     {
         var saving = Saving.start_with_idle_trim(PlayerFiles { folder: players_dir.copy() }, world_dir.copy(), waker, true, 0, some(idle_rx.sender()), long_ns, some(idle_exit.sender()))
         saving.tick = 10
-        saving.save(Save.Player(Uuid.new(2, 1), String("IdleOne"), dummy_player_tag(1)))
+        saving.save(Save.Player(Uuid.new(2, 1), String("IdleOne"), Shared(dummy_player_tag(1))))
         saving.wait()
         _ = saving.take_done()
         let t1 = unsafe { idle_rx.wait_for(5000000000) } ?? panic("Saver did not trim after first save")
@@ -241,7 +241,7 @@ fn test_saver_hot_flush_and_idle_trim() {
         check("{idle_rx.next() == none}", "true", "Saver must not spin-trim while idle")
 
         saving.tick = 20
-        saving.save(Save.Player(Uuid.new(2, 2), String("IdleTwo"), dummy_player_tag(2)))
+        saving.save(Save.Player(Uuid.new(2, 2), String("IdleTwo"), Shared(dummy_player_tag(2))))
         saving.wait()
         _ = saving.take_done()
         let t2 = unsafe { idle_rx.wait_for(5000000000) } ?? panic("Saver did not trim after second save")
@@ -255,6 +255,20 @@ fn test_saver_hot_flush_and_idle_trim() {
 
 fn test_alloc_trim_gate_and_network() {
     // 2a. Pure AllocTrimGate state transitions (step and try_trim_now).
+    var due = AllocTrimGate.new()
+    for _ in 0u32..(ALLOC_IDLE_TICKS * 2) {
+        assert(not due.step(false, false, false, true))
+    }
+    assert(due.step(false, false, false))
+    due.note_activity()
+    for _ in 0u32..ALLOC_IDLE_TICKS {
+        assert(not due.step(false, false, false, true))
+    }
+    assert(not due.step(false, false, true))
+    for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
+        assert(not due.step(false, false, false))
+    }
+    assert(due.step(false, false, false))
     var gate = AllocTrimGate.new()
     for _ in 0u32..(ALLOC_IDLE_TICKS - 1) {
         check("{gate.step(false, false, false)}", "false", "gate must wait full ALLOC_IDLE_TICKS")
@@ -470,6 +484,8 @@ fn test_pause_transition_trim_gate() {
     var s_busy = make_server(Link.live(net_busy))
     s_busy.open_saving(PlayerFiles { folder: players_dir.copy() }, world_dir.copy(), true)
     s_busy.set_world_state(pause_state.copy())
+    // The saver keeps the autosave until it's let go, so it can't be done within a tick.
+    s_busy.hold_saves()
     var bnow: u64 = 4000000000
     var busy_paused = false
     for _ in 0..20 {
@@ -485,8 +501,16 @@ fn test_pause_transition_trim_gate() {
     }
     check("{busy_paused}", "true", "busy server reached pause transition")
     check("{s_busy.saves_away() > 0}", "true", "pause autosave leaves async saves in flight")
-    // Phase 1: wait for the async autosave's own completion (`saves_away() == 0`) with a
-    // generous wall-time guard, confirming paused ticks never trim while saves are in flight.
+    // Phase 1: paused ticks never trim while saves are in flight, however many there are.
+    for _ in 0u32..(ALLOC_IDLE_TICKS + 5) {
+        s_busy.tick(bnow)
+        bnow += 50000000
+    }
+    check("{s_busy.saves_away() > 0}", "true", "held saves stay in flight")
+    check("{s_busy.alloc_trim_count()}", "0", "paused tick while async autosave is in flight must not trim")
+    // Then the autosave's own completion, with a generous wall-time guard. No tick runs here: one
+    // in which the save completes is a quiet tick already.
+    s_busy.release_saves()
     var busy_events = List<Event>()
     let settle_start = unsafe { Instant.now() }
     let settle_deadline_ns: u64 = 30000000000
@@ -497,11 +521,6 @@ fn test_pause_transition_trim_gate() {
         net_busy.poll(50, mut busy_events)
         for e in busy_events {
             _ = s_busy.handle(e, bnow)
-        }
-        if s_busy.saves_away() > 0 {
-            s_busy.tick(bnow)
-            bnow += 50000000
-            check("{s_busy.alloc_trim_count()}", "0", "paused tick while async autosave is in flight must not trim")
         }
     }
     check("{s_busy.alloc_trim_count()}", "0", "deferred pause trim waits for ALLOC_IDLE_TICKS after async save settles")

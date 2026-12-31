@@ -1,0 +1,220 @@
+/// A plugin with a live instance (CAL-2676) beside one whose calls reach the whole server (CAL-2839),
+/// on Wasmtime. A call that waits for a chunk isn't disturbed by what that chunk brings the live
+/// instance, which is told of it once the call is over. A live call can't wait for a chunk, nor can
+/// what the other plugin does about damage dealt within one, which can't make a world then either,
+/// though both may in their other calls.
+/// And what a live call takes isn't held against the others that may hold a tick up.
+module test.plugin_live_whole
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.path.{join}
+import test.support.hostile.{Rig, load_vanilla_data, stopped}
+import test.support.live_probe.{joined, lines, plugin_server, probe, says}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, BLOCK_UPDATE_NEIGHBORS, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+const CODE: str = #"
+struct Probe {}
+
+// Work for a processor, of `rounds` rounds.
+fn turn(rounds: i64) -> i64 {
+    var n: i64 = 88172645463325252
+    for _ in 0..rounds {
+        n ^= n << 13
+        n ^= n >> 7
+        n ^= n << 17
+    }
+    return n | 1
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['probe:crate']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone',block_entity:'probe:crate'\}"))
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = self
+        if what != LIVE_CALL_CHUNK_LOAD and what != LIVE_CALL_CHUNK_UNLOAD { return false }
+        let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+        let (x, y, z) = (i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 20)), i32.wrap(u32_le(input, 24)))
+        if what == LIVE_CALL_CHUNK_UNLOAD {
+            try ctx.live_block_entity_write(world, x, y, z, nbt("\{last:1\}"), [], false)
+            let there = if let ok(_) = ctx.live_block_get(world, x, y, z) { "with" } else { "without" }
+            say(ctx, "crate went at {x} {there} its block")
+            return false
+        }
+        say(ctx, "crate came at {x} with {text(try ctx.live_block_entity_read(world, x, y, z)).contains("last:1")}")
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = self
+        if n == 0 {
+            let crate = try ctx.block_state_resolve(String("probe:crate"))
+            say(ctx, "crate put {try ctx.live_block_set(world, 963, -60, 3, crate, BLOCK_UPDATE_NEIGHBORS)}")
+        } else if n == 1 {
+            say(ctx, "hurts {try ctx.live_entity_hurt(try ctx.player_entity(player), String("minecraft:generic"), 1.0f32, none, none)}")
+        } else if n == 2 {
+            let got = abi.chunk_load(ctx.token, world.raw, 2000, 0)
+            say(ctx, "chunk_load gives {got}")
+        } else if n == 3 {
+            say(ctx, "took its time {turn(200000000) != 0}")
+        }
+    }
+}
+"#
+
+const WIDE: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, LOG_LEVEL_INFO, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "wide", api: "1.20")
+pub struct Wide {
+    load: Load
+    damaged: Damaged
+}
+
+/// Loads the chunk at chunk X `cx`, and says what it reads after.
+@command("load")
+pub fn load(ctx: ServerCtx, cx: i32) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let all = BlockBox { min_x: -64, min_y: -64, min_z: -64, max_x: 64, max_y: 100, max_z: 64 }
+    let before = (try ctx.entities_in_box(w, all)).len()
+    let there = try ctx.chunk_load(w, cx, 0)
+    let after = (try ctx.entities_in_box(w, all)).len()
+    let block = try ctx.block_get(w, BlockPos { x: cx * 16 + 3, y: -60, z: 3 })
+    let ground = try ctx.block_get(w, BlockPos { x: cx * 16 + 4, y: -60, z: 3 })
+    try ctx.log(LOG_LEVEL_INFO, "loaded {there}")
+    return Text.plain("there {there}, crate {block != ground}, seen {before > 0 and before == after}.")
+}
+
+@on("entity_damage")
+pub fn damaged(ctx: ServerCtx, _e: Event) ! AbiError {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let loads = if try ctx.chunk_load(w, 70, 0) { "loads" } else { "can't load" }
+    let made = match ctx.world_create("wide:made", to_bytes(parse_snbt("\{like:'minecraft:overworld'\}")!)) {
+        ok(_) => String("is made"),
+        err(e) => "gives {e.name()}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "heard of damage, {loads} a chunk, a world {made}")
+}
+"#
+
+// How long plugins with `hold_tick` may have held a tick up and still start another call: under what
+// the live plugin's slow call takes on any machine.
+const HOLD_START: u64 = 40000000
+
+// Both plugins on a flat world in `dir`, the live one trusted.
+fn both(dir: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], live_terrain: false }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.hold_start_ns = HOLD_START
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.len() == 2, "{host.load_order}")
+    var rig = plugin_server(host, dir, true)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    return rig
+}
+
+fn asked(rig: mut Rig, line: String) -> String {
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+// Ticks until the plugins said something, and gives it.
+fn heard(rig: mut Rig) -> List<String> {
+    for _ in 0..2000 {
+        rig.tick()
+        rig.wait_step()
+        let got = lines(mut rig)
+        if not got.is_empty() { return got }
+    }
+    panic("nothing was said")
+}
+
+fn scene(dir: String) {
+    var rig = both(dir)
+    let ann = joined(mut rig, "Ann")
+
+    // The crate's chunk goes, and comes again in the middle of the other plugin's call.
+    rig.console("summon pig 5 -60 5 \{NoAI:1b\}")
+    _ = asked(mut rig, "forceload add 960 0")
+    rig.tick_n(20)
+    says(mut rig, ann, 0, ["crate put true"])
+    _ = asked(mut rig, "forceload remove 960 0")
+    // What's written into it as its chunk goes doesn't bring the chunk back.
+    assert(heard(mut rig) == ["crate went at 963 without its block"], "its chunk went")
+    rig.tick_n(40)
+    let quiet = lines(mut rig)
+    assert(quiet.is_empty(), "it stays away: {quiet}")
+    let said = asked(mut rig, "wide:load 60")
+    assert(said == "there true, crate true, seen true.", "the call reads on as before: {said}")
+    var told = lines(mut rig)
+    if told.len() < 2 { told.extend(heard(mut rig)) }
+    assert(told == ["loaded true", "crate came at 963 with true"], "the live instance is told after it, with what it had written: {told}")
+    assert(heard(mut rig) == ["crate went at 963 without its block"], "nothing holds it once the call is over")
+
+    // Let go of right before such a call, which waits for another chunk, it's there till that's over,
+    // and the live instance is told of it once.
+    _ = asked(mut rig, "forceload add 960 0")
+    assert(heard(mut rig) == ["crate came at 963 with true"], "it comes again")
+    rig.tick_n(20)
+    _ = asked(mut rig, "forceload remove 960 0")
+    let other = asked(mut rig, "wide:load 90")
+    assert(other == "there true, crate false, seen true.", "the other chunk is there: {other}")
+    var went = lines(mut rig)
+    if went.len() < 2 { went.extend(heard(mut rig)) }
+    assert(went == ["loaded true", "crate went at 963 without its block"], "the live instance is told after it: {went}")
+    rig.tick_n(40)
+    let after = lines(mut rig)
+    assert(after.is_empty(), "it stays away, and is told once: {after}")
+
+    // The other plugin is asked about what a live call hurts, but can't load a chunk or make a world
+    // then, as it can when anything else hurts a player. Nor can the live call wait for a chunk.
+    rig.console("gamemode survival Ann")
+    says(mut rig, ann, 1, ["heard of damage, can't load a chunk, a world gives wrong_phase", "hurts true"])
+    rig.tick_n(30)
+    _ = lines(mut rig)
+    rig.console("damage Ann 1 minecraft:generic")
+    let hurt = heard(mut rig)
+    assert(hurt.contains("heard of damage, loads a chunk, a world is made"), "any other damage: {hurt}")
+    rig.console("gamemode creative Ann")
+    says(mut rig, ann, 2, ["chunk_load gives -5"])
+
+    // The live plugin has `hold_tick` too, and takes longer over a tick than all such plugins may
+    // before no other starts a call.
+    says(mut rig, ann, 3, ["took its time true"])
+    let still = asked(mut rig, "wide:load 0")
+    assert(still.starts_with("there true"), "the other is called all the same: {still}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_WHOLE_RUN") {
+        scene(dir)
+        return
+    }
+    if variable("CALCITE_LIVE_INSTANCE_FIXTURES") == none and not has_wasm_ld() { return }
+    let caps = "\"live\", \"registries\", \"modded_clients\", \"world_write\", \"whole_world\", \"hold_tick\""
+    let wide = "\"commands\", \"events\", \"world_write\", \"whole_world\", \"hold_tick\", \"dynamic_worlds\""
+    let built = live_fixture("whole", ID, probe(IMPORTS, CODE), caps, [("wide", String(WIDE), wide)]) else return
+    run_child("plugin_live_whole", "CALCITE_LIVE_WHOLE_RUN", built)
+    println("ok")
+}

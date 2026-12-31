@@ -21,6 +21,7 @@ import {
 	moveGallery,
 	orderGallery,
 	removeMedia,
+	readsMedia,
 	runCropSave,
 	saveCrop,
 	TRAILER_FRAME,
@@ -464,12 +465,12 @@ export function MediaEditor({ id, onEdit }: { id: string; onEdit: () => void }) 
 	);
 }
 
-/** The project as the store will show it, with pending media in place of what it replaces. */
-export function Preview({ p, card = false }: { p: StudioProject; card?: boolean }) {
+/** The project as the store will show it, with pending media in place of what it replaces. A card
+ *  has no description. */
+export function Preview({ p, description, card = false }: { p: StudioProject; description?: string; card?: boolean }) {
 	const { d } = useStore();
 	const { account, profile, verified } = useStudio();
-	const owned = p.releases.some((u) => u.state === 'approved');
-	const [media] = useMedia(p.id, owned);
+	const [media] = useMedia(p.id, readsMedia(p));
 	const icon = media ? iconOf(media) : null;
 	const gallery = media ? galleryOf(media) : [];
 	const iconSrc = icon && mediaSrc(icon.url);
@@ -498,9 +499,9 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 					))}
 				</div>
 			)}
-			{!card && p.draft?.description && (
+			{!card && description && (
 				<div className="rich">
-					<Rich markdown={p.draft.description} />
+					<Rich markdown={description} />
 				</div>
 			)}
 		</article>

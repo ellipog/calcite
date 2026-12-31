@@ -44,6 +44,8 @@ import storage.symlinks.{AllowList}
 import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_held_cli, plugin_io_cli, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
 import test.support.boot_settle.{check_boot_settle}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.restart_waits.{LAMPS, check_restart_waits}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
 
@@ -502,7 +504,11 @@ fn load(token: u64) -> i32 {
     if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed")!.is_empty() {
         ctx.log(LOG_LEVEL_INFO, "reopened")!
     }
-    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    let probe = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 5, [])!
+    if ctx.task_cancel_all()! != 1 or ctx.task_queued(probe)! { return -3 }
+    let repeat = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    let waiting = ctx.task_pending()!
+    if waiting.len() != 1 or waiting[0].task != repeat.raw or waiting[0].period != 1 { return -4 }
     return 0
 }
 
@@ -519,6 +525,9 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 1 {
         let ctx = GlobalCtx { token: token }
         if ctx.server_now_millis()! != 1761696000000 { return -2 }
+        let running = ctx.task_current()!
+        if not ctx.task_queued(running)! { return -5 }
+        if not ctx.task_pending()!.any(|row| row.task == running.raw and row.callback == 1 and row.delay == 1) { return -6 }
         for p in ctx.server_players()! {
             if ctx.server_tick()! == 4002 {
                 ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 2, [], 0)!
@@ -537,6 +546,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 4 {
         let ctx = GlobalCtx { token: token }
         let handles = ctx.invocation_input()!
+        if ctx.task_queued(ctx.task_current()!)! { return -7 }
         ctx.task_cancel(Task { raw: bytes.u64_le(handles, 0) })!
         ctx.task_cancel(Task { raw: bytes.u64_le(handles, 8) })!
         ctx.log(LOG_LEVEL_INFO, "cancelled queued tasks")!
@@ -546,6 +556,9 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if target == 5 { ctx.log(LOG_LEVEL_INFO, "cancelled task ran")!; return 0 }
     let player = Player { raw: ctx.server_players()![0].player }
     _ = ctx.player_abilities(player)!
+    if kind == CALL_KIND_MESSAGE {
+        if let ok(_) = ctx.task_current() { return -8 }
+    } else if ctx.task_queued(ctx.task_current()!)! { return -9 }
     let text = if kind == CALL_KIND_MESSAGE { "message" } else { "timer" }
     ctx.player_send(player, to_bytes(Tag.String("{text} {ctx.server_tick()!}")), false)!
     return 0
@@ -580,6 +593,9 @@ fn loaded(token: u64, step: mut i32) ! AbiError {
     let count = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "count")
     step = 2
     try ctx.log(LOG_LEVEL_INFO, if count.is_empty() { "load fresh" } else { "load kept" })
+    for row in try ctx.task_pending() {
+        if row.owner == TASK_OWNER_PLAYER { try ctx.log(LOG_LEVEL_INFO, "held {row.callback} {row.uuid_most != 0}") }
+    }
     step = 3
     _ = try ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 1, 1, [])
     step = 4
@@ -671,7 +687,7 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
 "#
 
 const IO_LOCKSTEP: str = #"
-import calcite.{AsyncOp, CALL_KIND_ASYNC, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.{AsyncOp, CALL_KIND_ASYNC, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_HANDLE, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Request, SqlValue}
 import std.bytes
@@ -683,16 +699,47 @@ fn load(token: u64) -> i32 {
     return 0
 }
 
+// From one operation's handle to that of the next its region starts.
+const NEXT: u64 = 0x100000000
+
+fn asked(ctx: RegionCtx, op: AsyncOp) -> (i32, i32, i32) {
+    let sent = match ctx.async_send(op, [1]) {
+        ok => STATUS_OK,
+        err(e) => e.code,
+    }
+    let result = match ctx.async_result(op) {
+        ok(_) => STATUS_OK,
+        err(e) => e.code,
+    }
+    let cancelled = match ctx.async_cancel(op) {
+        ok => STATUS_OK,
+        err(e) => e.code,
+    }
+    return (sent, result, cancelled)
+}
+
 @export_c("calcite_v1_on_call")
 fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
     let ctx = RegionCtx { token: token }
     if kind == CALL_KIND_EVENT {
         _ = kit.file(ctx, FileOp.Read, "endpoint", [], 1)!
+        // An operation this region started this tick, before the barrier (CAL-1783).
+        let op = kit.file(ctx, FileOp.Read, "endpoint", [], 9)!
+        assert(asked(ctx, op) == (STATUS_BAD_HANDLE, STATUS_PENDING, STATUS_OK))
+        assert(asked(ctx, op) == (STATUS_STALE_HANDLE, STATUS_STALE_HANDLE, STATUS_STALE_HANDLE))
+        // The first one's callback cancels the second, which `io-cancel-` has complete with it.
+        let first = kit.file(ctx, FileOp.Read, "endpoint", [], 8)!
+        let second = kit.file(ctx, FileOp.Read, "endpoint", [], 9)!
+        assert(second.raw == first.raw + NEXT)
         return 0
     }
     assert(kind == CALL_KIND_ASYNC)
     let data = ctx.invocation_input()!
+    if target == 8 {
+        ctx.async_cancel(AsyncOp { raw: bytes.u64_le(data, 0) + NEXT })!
+        return 0
+    }
     let raw = ctx.async_result(AsyncOp { raw: bytes.u64_le(data, 0) })!
     let result = IoResult.read(raw)!
     assert(result.ok, result.error)
@@ -701,9 +748,13 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         1 => _ = kit.http(ctx, Request.post(result.text()!, [0u8, 255]), 2)!,
         2 => {
             assert(result.status == 201 and result.data == [20u8, 0, 255])
-            _ = kit.sql(ctx, "CREATE TABLE writes (n INTEGER)", [], 3)!
+            _ = kit.sql(ctx, "PRAGMA journal_mode = WAL", [], 3)!
         },
-        3 => _ = kit.sql(ctx, "INSERT INTO writes VALUES (73)", [], 4)!,
+        3 => {
+            let SqlValue.Text(mode) = result.rows[0][0] else panic("expected the journal mode")
+            assert(mode == "wal")
+            _ = kit.sql(ctx, "CREATE TABLE writes AS SELECT 73 AS n", [], 4)!
+        },
         4 => _ = kit.sql(ctx, "SELECT n FROM writes", [], 5)!,
         5 => {
             assert(result.rows.len() == 1 and result.rows[0].len() == 1)
@@ -807,7 +858,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String, wasm: bo
     args.extend(["{id}.calx", "-o", join(dest.copy(), "{id}.{ext}")])
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else if id == "io_lockstep" { ", \"files\", \"net_http\", \"sqlite\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else if id == "io_lockstep" { ", \"files\", \"net_http\", \"sqlite\"" } else if id == "lamps" { ", \"registries\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -1010,6 +1061,7 @@ fn carry(base: own Settings, dir: String, mode: String) {
     assert(owners == "sessions 1 0 tasks 1 0", "after the take-over: {owners} {logs}")
     // The session records were there before the plugin loaded again.
     assert(logs.contains("carry: load kept"), "load: {logs}")
+    assert(logs.contains("carry: held 3 true"), "the player's task as it loads: {logs}")
     // Mail sent and not yet routed, from `on_unload`.
     assert(logs.contains("carry: unload mail"), "queued mail: {logs}")
     var beats = List<String>()
@@ -1272,8 +1324,13 @@ fn command_functions(host: own PluginHost, dir: String) {
     var v = load_vanilla_data()
     v.world.functions.files.push((Identifier.parse("test:access")!, "openroute\nclosedroute\nfunction test:inner"))
     v.world.functions.files.push((Identifier.parse("test:inner")!, "execute as Steve run routes:list\nexecute as Steve run probe private"))
-    v.world.functions.files.push((Identifier.parse("test:scheduled")!, "marker\nexecute run routes:marker"))
+    // Work that no plugin has a part in, so that a tick's short time for them is over by the end of it.
+    var work = String()
+    for _ in 0..100 { work.push_str("execute if entity @e[type=armor_stand,tag=nobody]\n") }
+    v.world.functions.files.push((Identifier.parse("test:scheduled")!, "{work}marker\nexecute run routes:marker"))
     var logs = List<Entry>()
+    // Without `marker`, which is alpha's here and faults it.
+    v.world.functions.files.push((Identifier.parse("test:late")!, "execute run routes:marker"))
     let reward = Advancement.of("test:reward", parse(#"{criteria:{done:{trigger:"minecraft:impossible"}},requirements:[["done"]],rewards:{function:"test:access"}}"#)!)
     v.world.advancements = some(Shared(Advancements.made([reward], mut logs)))
     let net = Net.new()!
@@ -1341,16 +1398,23 @@ fn command_functions(host: own PluginHost, dir: String) {
         assert(granted == [String("routes: openroute"), "routes: list player"], "reward grants: {granted} {reply}")
     }
     // A command typed as the server's own work has used up the tick's time for plugins still runs,
-    // but one in a function doesn't.
-    for (command, runs) in [("routes:marker", true), ("function test:scheduled", false), ("debug function test:scheduled", false)] {
+    // but one in a function doesn't. In a tick that starts late plugins have a tenth of its period
+    // (D2721): 10 us at the highest rate, which are over before the function comes to one, and 100 ms
+    // at the lowest, in which the function's runs too.
+    for (rate, command, runs) in [
+        ("10000", "routes:marker", true), ("10000", "function test:scheduled", false), ("10000", "debug function test:scheduled", false),
+        ("1", "routes:marker", true), ("1", "function test:late", true), ("1", "debug function test:late", true),
+    ] {
+        _ = answer(mut rig, "tick rate {rate}")
         if let d = mut rig.server.driver.value { _ = lines(mut d.host) }
         rig.server.command(String(command))
         rig.now += 50000000
         rig.server.tick(rig.now, some((unsafe { Instant.now() }, 1)))
         if let d = mut rig.server.driver.value {
             let ran = lines(mut d.host)
-            assert(ran == (if runs { [String("routes: scheduled marker")] } else { List<String>() }), "{command} in a late tick: {ran}")
+            assert(ran == (if runs { [String("routes: scheduled marker")] } else { List<String>() }), "{command} in a late tick at {rate} ticks a second: {ran}")
         }
+        _ = answer(mut rig, "tick rate 20")
     }
     if let d = mut rig.server.driver.value { d.host.new_tick(1) }
     let late = answer(mut rig, "routes:marker")
@@ -1674,6 +1738,30 @@ fn offline_records(settings: own Settings, dir: String, mode: String) {
     println("ok {mode}")
 }
 
+// A regional callback cancels an operation that completed in the same collection, whose callback then
+// never runs (CAL-1783).
+fn regional_cancel(settings: own Settings) {
+    let files = join(settings.dir.copy(), "io_lockstep/files")
+    make_dir_all(files.copy())!
+    write_text(join(files, "endpoint"), "http://127.0.0.1:1/effect")!
+    var host = PluginHost.start(settings, [])
+    assert(host.find("io_lockstep") != none, "{host.take_notices()}")
+    let resume = host.pause_io_worker_for_test()
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw))
+    host.barrier_services(Snapshot {})
+    var signal = resume
+    signal.send(true)
+    assert(host.wait_io_worker_for_test(), "the reads didn't finish")
+    var tape = MemoryTape.recording()
+    let ready = host.cut_io(mut tape)
+    let called = ready.map(|c| c.callback)
+    assert(called == [1u32, 8, 9], "{called}")
+    for c in ready { host.complete_io(c) }
+    let seen = lines(mut host)
+    assert(seen.len() == 1 and seen[0].starts_with("io_lockstep: 1 "), "{seen}")
+    host.shutdown()
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
@@ -1684,6 +1772,10 @@ fn exercise(dir: String) {
         }
         if mode == "boot-settle-cli" {
             check_boot_settle(variable("CALCITE_TEST_SERVER") ?? current_exe(), join(dir, mode))
+            return
+        }
+        if mode == "restart-waits-cli" {
+            check_restart_waits(variable("CALCITE_TEST_SERVER") ?? current_exe(), join(dir.copy(), "plugins/lamps-only"), join(dir, mode))
             return
         }
         if mode == "plans" or mode == "gate" or mode == "help" {
@@ -1756,6 +1848,14 @@ fn exercise(dir: String) {
                 if mode == "io-cli-held" { plugin_held_cli(root) } else { plugin_io_cli(root, wasm) }
                 return
             }
+            if mode.starts_with("io-cancel-") {
+                let wasm = mode == "io-cancel-wasm"
+                settings.dir = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
+                settings.trusted = ["io_lockstep"]
+                if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+                regional_cancel(settings)
+                return
+            }
             if mode.starts_with("io-lockstep-") {
                 let wasm = mode.starts_with("io-lockstep-wasm")
                 settings.dir = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
@@ -1823,8 +1923,14 @@ fn exercise(dir: String) {
         let flush = mode == "flush"
         if flush { settings.universe = join(dir.copy(), "flush") }
         if hot {
-            settings.dir = join(settings.dir.copy(), "timers-only")
-            settings.trusted = ["timers"]
+            if mode.starts_with("hot-wasm") {
+                settings.dir = join(settings.dir.copy(), "timers-wasm")
+                settings.universe = join(dir.copy(), "hot-wasm")
+                settings.wasm = some(WasmConfig { allow_download: true })
+            } else {
+                settings.dir = join(settings.dir.copy(), "timers-only")
+                settings.trusted = ["timers"]
+            }
         }
         settings.game_time = 4000
         let root = settings.universe.copy()
@@ -1905,7 +2011,7 @@ fn exercise(dir: String) {
 }
 
 fn cli_mode(mode: String) -> bool {
-    return mode == "boot-settle-cli" or mode.starts_with("io-cli-")
+    return mode == "boot-settle-cli" or mode == "restart-waits-cli" or mode.starts_with("io-cli-")
 }
 
 fn cli_server(dir: String) -> String? {
@@ -1951,10 +2057,11 @@ pub fn main() {
         build(dir, calx, "alpha", ALPHA, plans)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
-        if which("wasm-ld") != none {
+        if has_wasm_ld() {
             let offline = join(plugins.copy(), "offline-wasm")
             build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy(), true)
             build(dir, calx, "offline_peer", OFFLINE_PEER, offline, true)
+            build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-wasm"), true)
             build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
             build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-wasm"), true)
             if os() != "windows" {
@@ -1967,6 +2074,7 @@ pub fn main() {
         build(dir, calx, "offline_records", OFFLINE_RECORDS, offline.copy())
         build(dir, calx, "offline_peer", OFFLINE_PEER, offline)
         build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-native"))
+        build(dir, calx, "lamps", LAMPS, join(plugins.copy(), "lamps-only"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
         build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
@@ -1979,6 +2087,7 @@ pub fn main() {
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    modes.push("io-cancel-native")
     modes.push("io-lockstep-native")
     modes.push("io-cli-native")
     modes.push("io-cli-held")
@@ -1987,6 +2096,9 @@ pub fn main() {
     modes.push("boot-settle-cli")
     if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
         assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
+        modes.push("hot-wasm")
+        modes.push("hot-wasm-again")
+        modes.push("io-cancel-wasm")
         modes.push("io-lockstep-wasm")
         modes.push("io-cli-wasm")
         modes.push("offline-wasm-record")
@@ -1994,6 +2106,7 @@ pub fn main() {
     }
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
+        modes.push("restart-waits-cli")
         modes.push("carry-old")
         modes.push("carry-new")
         modes.push("carry-native-warm")

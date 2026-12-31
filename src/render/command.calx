@@ -1,0 +1,628 @@
+/// `calcite --render WORLD`, which draws a saved world into a PNG and ends, from above (CAL-2496), cut
+/// through along a line and seen from the side (CAL-2497), or in 3D (CAL-2498):
+///
+/// ```
+/// calcite --render WORLD [--view blocks|biomes|heights] [--area X1,Z1,X2,Z2]
+///         [--dimension ID] [--scale N] [--out FILE.png]
+/// calcite --render WORLD --slice X1,Z1,X2,Z2 [--y LOW,HIGH] [--view blocks|biomes] ...
+/// calcite --render WORLD --look YAW,PITCH [--fov DEGREES] [--from X,Y,Z] [--size W,H] [--y LOW,HIGH]
+///         [--structures] [--structure ID] ...
+/// ```
+///
+/// Without `--area` it's everything saved, and without `--y` all of the world's height. All take
+/// `--only` and `--without`, each with blocks and block tags. It starts no server, opens no log and
+/// takes no lock.
+module render.command
+
+import plugin.escape.{escaped, escaped_path}
+import registry.registry.{Registry}
+import render.camera.{Camera, Point}
+import render.cells.{Ground}
+import render.filter.{Filter, Named, named_in}
+import render.game.{blocks as game_blocks, tagged_blocks}
+import render.map.{Area, Drawn, MOST_PIXELS, MOST_SCALE, View, draw, fits}
+import render.scene.{Cuboid, LONGEST, MOST_CHUNKS, chunks_of, read as read_scene, structure_in}
+import render.slice.{Cut, Line, draw as draw_slice, heights as heights_along}
+import render.world.{World}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale, generate_too_many, pack_not_a_folder, render_bad_area, render_bad_blocks, render_bad_dimension, render_bad_fov, render_bad_from, render_bad_look, render_bad_out, render_bad_scale, render_bad_size, render_bad_slice, render_bad_structure, render_bad_view, render_bad_y, render_camera_at, render_cant_read, render_cant_write, render_done, render_failed, render_journal, render_newer, render_no_structure, render_no_value, render_none_drawn, render_none_saved, render_not_together, render_nothing_there, render_only_with, render_slice_done, render_structure_at, render_too_large, render_unknown_option, render_unreadable, render_y_outside}
+import std.fs.{FsError, exists, is_dir, real_path, remove_file, rename, write}
+import std.image.{Color, Image, Kind as Pixels}
+import std.path
+import storage.rescue.{journals_have_chunk, rescue_folder}
+import storage.world.{absolute, temp_path}
+import world.pos.{ChunkPos}
+
+/// How far from the middle of the world a map goes, in blocks: a little past where the world ends.
+const FARTHEST: i32 = 30000000
+
+/// How far from it a camera is, in blocks, as one that sees all of an area at the end of the world is
+/// past it.
+const FARTHEST_CAMERA: f64 = 100000000.0
+
+/// How many degrees a 3D picture in perspective takes in from top to bottom where that isn't given, as
+/// the game does.
+const FOV: f64 = 70.0
+
+/// The option without a value: the boxes of the structures in a 3D picture.
+pub const STRUCTURES: str = "--structures"
+
+/// What a 3D picture is asked to be (CAL-2498).
+pub struct Sight {
+    /// The camera's yaw and pitch, or none for a picture that isn't in 3D.
+    pub look: (f64, f64)? = none
+    pub fov: f64? = none
+    pub from: Point? = none
+    pub width: i32 = 1280
+    pub height: i32 = 960
+    /// Whether there's a box around each structure and its pieces.
+    pub boxes: bool = false
+    /// The structure whose box is the area, the one of its kind nearest to the middle of the area
+    /// that's given.
+    pub structure: Identifier? = none
+    /// The options given that only a 3D picture has.
+    pub given: List<String> = List<String>()
+}
+
+impl Sight {
+    // The camera. It's in perspective where it says how, and where it says where it stands.
+    fn camera(self, look: (f64, f64)) -> Camera {
+        let fov = if self.fov == none and self.from != none { some(FOV) } else { self.fov }
+        return Camera { yaw: look.0, pitch: look.1, fov: fov, from: self.from }
+    }
+}
+
+/// What to draw, and where to.
+pub struct Job {
+    /// The world's folder, or for `--render-generator` what makes one.
+    pub world: String
+    pub view: View
+    pub area: Area?
+    /// The line a slice is cut along, or none for a map.
+    pub slice: Line?
+    /// The lowest and the highest block of a slice, or none for all of the world's height.
+    pub heights: (i32, i32)?
+    pub dimension: Identifier
+    pub scale: i32
+    pub sight: Sight = Sight {}
+    /// The blocks that are drawn, or none for all, and those that aren't.
+    pub only: Named? = none
+    pub without: Named? = none
+    /// The picture's file, or none for one named after what's in it, in the current folder.
+    pub out: String?
+}
+
+/// What a run printed: `lines` go to standard output, and `failed`, if it did, to standard error.
+pub struct Outcome {
+    pub lines: List<String> = List<String>()
+    pub failed: String? = none
+}
+
+impl Job {
+    /// A map of the blocks of the Overworld of `world`.
+    pub fn of(world: String) -> Job {
+        return Job {
+            world: world.copy(),
+            view: View.Blocks,
+            area: none,
+            slice: none,
+            heights: none,
+            dimension: Identifier { namespace: String("minecraft"), path: String("overworld") },
+            scale: 1,
+            out: none,
+        }
+    }
+
+    /// Fails where what's asked for of one kind of picture is another's.
+    pub fn settled(self, loc: Locale) ! String {
+        if self.sight.look == none {
+            if not self.sight.given.is_empty() {
+                fail render_only_with(loc, self.sight.given[0], ["--look"])
+            }
+        } else {
+            if self.slice != none {
+                fail render_not_together(loc, "--slice", "--look")
+            }
+            if self.scale != 1 {
+                fail render_not_together(loc, "--scale", "--look")
+            }
+        }
+        if self.slice == none {
+            return
+        }
+        if self.area != none {
+            fail render_not_together(loc, "--area", "--slice")
+        }
+        if self.view == View.Heights {
+            fail render_not_together(loc, "--view heights", "--slice")
+        }
+    }
+
+    /// What a picture of `view`, as `--view` names it, is called in its file's name.
+    pub fn called(self, view: String) -> String {
+        if self.sight.look != none {
+            return "{view}-3d"
+        }
+        return if self.slice == none { view.copy() } else { "{view}-slice" }
+    }
+
+    /// Whether finding its blocks takes their tags.
+    pub fn has_tags(self) -> bool {
+        let only = if let o = self.only { not o.tags.is_empty() } else { false }
+        let without = if let w = self.without { not w.tags.is_empty() } else { false }
+        return only or without
+    }
+
+    /// Which blocks of `blocks` it shows, or none for all. Fails where it names one that isn't there.
+    pub fn filter(self, loc: Locale, blocks: Registry) -> Filter? ! String {
+        if self.only == none and self.without == none {
+            return none
+        }
+        return some(try Filter.new(loc, self.only.copy(), self.without.copy(), blocks))
+    }
+
+    /// Reads `value` as what its option `name` says of the picture. Fails with why it can't be.
+    pub fn set(mut self, loc: Locale, name: String, value: String) ! String {
+        match name {
+            "--view" => {
+                let view = view_named(value) else fail render_bad_view(loc, escaped(value))
+                self.view = view
+            },
+            "--area" => {
+                let area = area_of(value) else fail render_bad_area(loc, escaped(value))
+                self.area = some(area)
+            },
+            "--slice" => {
+                let at = numbers(value, 4, FARTHEST) else fail render_bad_slice(loc, escaped(value))
+                self.slice = some(Line { x1: at[0], z1: at[1], x2: at[2], z2: at[3] })
+            },
+            "--y" => {
+                let at = numbers(value, 1, i32.MAX) ?? numbers(value, 2, i32.MAX) else fail render_bad_y(loc, escaped(value))
+                let other = at[at.len() - 1]
+                self.heights = some((at[0].min(other), at[0].max(other)))
+            },
+            "--dimension" => {
+                self.dimension = match Identifier.parse(value) {
+                    ok(id) => id,
+                    err(_) => fail render_bad_dimension(loc, escaped(value)),
+                }
+            },
+            "--scale" => {
+                let n = i32.parse(value) ?? 0
+                if n < 1 or n > MOST_SCALE {
+                    fail render_bad_scale(loc, MOST_SCALE, escaped(value))
+                }
+                self.scale = n
+            },
+            "--only" => {
+                let named = named_in(value) else fail render_bad_blocks(loc, name, escaped(value))
+                self.only = some(named)
+            },
+            "--without" => {
+                let named = named_in(value) else fail render_bad_blocks(loc, name, escaped(value))
+                self.without = some(named)
+            },
+            "--look" => {
+                let at = decimals(value, 2, 360.0) else fail render_bad_look(loc, escaped(value))
+                if at[1].abs() > 90.0 {
+                    fail render_bad_look(loc, escaped(value))
+                }
+                self.sight.look = some((at[0], at[1]))
+            },
+            "--fov" => {
+                let degrees = decimals(value, 1, 170.0) else fail render_bad_fov(loc, escaped(value))
+                if degrees[0] < 1.0 {
+                    fail render_bad_fov(loc, escaped(value))
+                }
+                self.sight.fov = some(degrees[0])
+                self.sight.given.push(name.copy())
+            },
+            "--from" => {
+                let at = decimals(value, 3, FARTHEST_CAMERA) else fail render_bad_from(loc, escaped(value))
+                self.sight.from = some(Point { x: at[0], y: at[1], z: at[2] })
+                self.sight.given.push(name.copy())
+            },
+            "--size" => {
+                let at = numbers(value, 2, LONGEST) else fail render_bad_size(loc, LONGEST, escaped(value))
+                if at[0] < 1 or at[1] < 1 {
+                    fail render_bad_size(loc, LONGEST, escaped(value))
+                }
+                self.sight.width = at[0]
+                self.sight.height = at[1]
+                self.sight.given.push(name.copy())
+            },
+            "--structure" => {
+                self.sight.structure = match Identifier.parse(value) {
+                    ok(id) => some(id),
+                    err(_) => fail render_bad_structure(loc, escaped(value)),
+                }
+                self.sight.given.push(name.copy())
+            },
+            STRUCTURES => {
+                self.sight.boxes = true
+                self.sight.given.push(name.copy())
+            },
+            _ => {
+                if not value.ends_with(".png") {
+                    fail render_bad_out(loc, escaped_path(value))
+                }
+                self.out = some(value.copy())
+            },
+        }
+    }
+}
+
+/// A command's options, each with the word after it but for `STRUCTURES`, which has none, in the order
+/// they came.
+pub struct Words {
+    command: str
+    options: List<str>
+    args: List<String>
+    at: usize = 0
+}
+
+impl Words {
+    /// The options of `command`, itself and `options`, in `args`, Calcite's own as
+    /// `server.options.split` gives them, with `rest`, what it left for the server's own, which
+    /// there's no place for beside a command. Fails where there's any.
+    pub fn new(loc: Locale, command: str, options: List<str>, args: List<String>, rest: List<String>) -> Words ! String {
+        if not rest.is_empty() {
+            fail render_unknown_option(loc, command, escaped(rest[0]))
+        }
+        return Words { command: command, options: options.copy(), args: args.copy() }
+    }
+
+    /// The next option and the word after it, or none at the end. Fails where it's no option of the
+    /// command's, or the last word.
+    pub fn next(mut self, loc: Locale) -> (String, String)? ! String {
+        while self.at < self.args.len() {
+            let name = self.args[self.at].copy()
+            self.at += 1
+            if name.starts_with("-D") {
+                // Java's, as `-Xmx` before it is: nothing here reads one.
+                continue
+            }
+            var known = name == self.command
+            for o in self.options {
+                known = known or name == o
+            }
+            if not known {
+                fail render_unknown_option(loc, self.command, escaped(name))
+            }
+            if name == STRUCTURES {
+                return some((name, String()))
+            }
+            if self.at >= self.args.len() {
+                fail render_no_value(loc, name)
+            }
+            self.at += 1
+            return some((name, self.args[self.at - 1].copy()))
+        }
+        return none
+    }
+}
+
+/// The job `args` ask for, as `Words.new` takes them. Fails with why it can't be.
+pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! String {
+    var words = try Words.new(loc, "--render", ["--view", "--area", "--slice", "--y", "--dimension", "--scale", "--out", "--only", "--without", "--look", "--fov", "--from", "--size", "--structure", STRUCTURES], args, rest)
+    var job = Job.of(String())
+    while let (name, value) = try words.next(loc) {
+        if name == "--render" {
+            job.world = value
+        } else {
+            try job.set(loc, name, value)
+        }
+    }
+    try job.settled(loc)
+    if job.slice == none and job.sight.look == none and job.heights != none {
+        fail render_only_with(loc, "--y", ["--slice", "--look"])
+    }
+    return job
+}
+
+/// Draws `job`'s picture, and says what came of it.
+pub fn run(loc: Locale, job: Job) -> Outcome {
+    var out = Outcome {}
+    match drawn(loc, job, mut out.lines) {
+        ok => {},
+        err(why) => out.failed = some(render_failed(loc, escaped_path(job.world), why)),
+    }
+    return out
+}
+
+fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
+    if not is_dir(job.world) {
+        fail pack_not_a_folder(loc, escaped_path(job.world))
+    }
+    if job.sight.look != none {
+        try check_picture(loc, job)
+    }
+    let dimension = job.dimension.to_string()
+    let inside = regions_in(job.world, job.dimension)
+    let folder = "{job.world}/{inside}"
+    var world = World.new(folder, dimension)
+    let regions = match world.regions() {
+        ok(r) => r,
+        err(FsError.NotFound) => fail render_none_saved(loc, dimension),
+        err(e) => fail render_cant_read(loc, escaped_path(folder), "{e}"),
+    }
+    let (first, last) = world.bounds(regions) else fail render_none_saved(loc, dimension)
+    var area = job.area ?? Area { x1: first.x * 16, z1: first.z * 16, x2: last.x * 16 + 15, z2: last.z * 16 + 15 }
+    let blocks = if job.has_tags() { try tagged_blocks(loc, none) } else { game_blocks() }
+    world.palette.filter = try job.filter(loc, blocks)
+    world.structures = job.sight.boxes or job.sight.structure != none
+    var cut: Cut? = none
+    var seen: Drawn? = none
+    if let line = job.slice {
+        // Where no chunk along it is drawn there's no height, and nothing to draw.
+        let (low, high) = job.heights ?? heights_along(mut world, some(regions.copy()), line, job.scale) ?? (0, 0)
+        let slice = Cut { line: line, low: low, high: high }
+        try check_size(loc, slice, job.scale)
+        cut = some(slice)
+    } else if let look = job.sight.look {
+        let at = try placed(loc, mut world, some(regions.copy()), job, area, mut lines)
+        area = at.area
+        seen = some(try scene(loc, mut world, some(regions.copy()), job, look, at, mut lines))
+    } else if not area.fits(job.scale) {
+        let (w, h) = area.pixels(job.scale)
+        fail render_too_large(loc, "--area", w, h, MOST_PIXELS, area.least_scale())
+    }
+    let level = level_of(job.world)
+    if journal_pending(job.world, inside) {
+        lines.push(render_journal(loc))
+    }
+    let map = if let picture = seen { picture } else if let slice = cut { draw_slice(mut world, some(regions.copy()), job.view, slice, job.scale) } else { draw(mut world, regions, job.view, area, job.scale) }
+    if map.unreadable > 0 {
+        lines.push(render_unreadable(loc, map.unreadable))
+    }
+    if map.newer > 0 {
+        lines.push(render_newer(loc, map.newer))
+    }
+    if map.chunks == 0 {
+        if let slice = cut {
+            if let (low, high) = heights_along(mut world, some(regions.copy()), slice.line, job.scale) {
+                try check_heights(loc, slice, dimension, (low, high))
+            }
+        }
+        fail render_none_drawn(loc)
+    }
+    let file = job.out.copy() ?? free_name(".", level, job.dimension, job.called(word_of(job.view)))
+    try save(loc, file, map.image)
+    lines.push(done(loc, map, dimension, area, cut, file))
+}
+
+/// The blocks a 3D picture is of, from the height `heights.0` to `heights.1`, or all of them where
+/// that's none.
+pub struct Place {
+    pub area: Area
+    pub heights: (i32, i32)?
+}
+
+/// Fails where the 3D picture `job` asks for would be too large.
+pub fn check_picture(loc: Locale, job: Job) ! String {
+    if not fits(i64(job.sight.width), i64(job.sight.height)) {
+        fail render_too_large(loc, "--size", i64(job.sight.width), i64(job.sight.height), MOST_PIXELS, none)
+    }
+}
+
+/// Where the 3D picture `job` asks for is: `area`, or the box of the structure in it that's asked for,
+/// which `lines` gets a line about. Fails where there's none, or where it's too large. `regions` are
+/// those `ground` has any chunks in, or none where it has every one.
+pub fn placed<G: Ground>(loc: Locale, ground: mut G, regions: List<ChunkPos>?, job: Job, area: Area, lines: mut List<String>) -> Place ! String {
+    var out = Place { area: area, heights: job.heights }
+    if let id = job.sight.structure {
+        let (nearest, ids) = structure_in(mut ground, regions, area, id.to_string())
+        let start = nearest else fail render_no_structure(loc, id.to_string(), ids)
+        let b = Cuboid.of(start.whole ?? [0; 6], 0)
+        lines.push(render_structure_at(loc, id.to_string(), (b.x1, b.y1, b.z1), (b.x2, b.y2, b.z2)))
+        out.area = Area { x1: b.x1, z1: b.z1, x2: b.x2, z2: b.z2 }
+        out.heights = job.heights ?? some((b.y1, b.y2))
+    }
+    try check_area(loc, out.area)
+    return out
+}
+
+/// Fails where `area` is of more chunks than a 3D picture is made from, saved or not.
+pub fn check_area(loc: Locale, area: Area) ! String {
+    let chunks = chunks_of(area)
+    if chunks > MOST_CHUNKS {
+        fail generate_too_many(loc, chunks, MOST_CHUNKS, "--area")
+    }
+}
+
+/// Draws the 3D picture `job` asks for, of what's at `at`, with the yaw and pitch of `look`: one empty
+/// pixel where there's no chunk. Fails where there's no block to draw in those there are.
+pub fn scene<G: Ground>(loc: Locale, ground: mut G, regions: List<ChunkPos>?, job: Job, look: (f64, f64), at: Place, lines: mut List<String>) -> Drawn ! String {
+    let blocks = read_scene(mut ground, regions, at.area, at.heights, job.view, job.sight.boxes)
+    var out = Drawn { image: Image.new(1, 1, Pixels.Rgba, Color.rgba(0, 0, 0, 0)), chunks: blocks.chunks, unreadable: blocks.unreadable, newer: blocks.newer }
+    if blocks.chunks == 0 {
+        return out
+    }
+    if blocks.filled == none {
+        fail render_nothing_there(loc)
+    }
+    let camera = job.sight.camera(look)
+    let lens = blocks.lens(camera, job.sight.width, job.sight.height)
+    if camera.fov != none and camera.from == none {
+        lines.push(render_camera_at(loc, lens.from.x, lens.from.y, lens.from.z))
+    }
+    out.image = blocks.draw(lens, job.sight.width, job.sight.height)
+    return out
+}
+
+/// What's said of a picture drawn into `file`: a map or a 3D picture of `area`, or the slice `cut`.
+pub fn done(loc: Locale, map: Drawn, dimension: String, area: Area, cut: Cut?, file: String) -> String {
+    let into = escaped_path(file)
+    let w = map.image.width()
+    let h = map.image.height()
+    if let c = cut {
+        return render_slice_done(loc, map.chunks, dimension, (c.line.x1, c.line.z1), (c.line.x2, c.line.z2), (c.low, c.high), into, w, h)
+    }
+    return render_done(loc, map.chunks, dimension, (area.x1, area.z1), (area.x2, area.z2), into, w, h)
+}
+
+/// Fails where a picture of `cut` at `scale` would be too large.
+pub fn check_size(loc: Locale, cut: Cut, scale: i32) ! String {
+    let (w, h) = cut.pixels(scale)
+    if not fits(w, h) {
+        fail render_too_large(loc, "--slice", w, h, MOST_PIXELS, cut.least_scale())
+    }
+}
+
+/// Fails where none of `cut` is between the lowest and highest block of `dimension`, `heights`.
+pub fn check_heights(loc: Locale, cut: Cut, dimension: String, heights: (i32, i32)) ! String {
+    if not cut.meets(heights.0, heights.1) {
+        fail render_y_outside(loc, dimension, heights)
+    }
+}
+
+/// Writes the picture to `file`, a PNG. Fails with why it can't.
+pub fn save(loc: Locale, file: String, image: Image) ! String {
+    match put(file, image.encode_png()) {
+        ok => {},
+        err(e) => fail render_cant_write(loc, escaped_path(file), "{e}"),
+    }
+}
+
+// Writes `bytes` beside `file` and moves them there, so that a run that's stopped leaves what was
+// there before.
+fn put(file: String, bytes: List<u8>) ! FsError {
+    let temp = temp_path("{file}-", ".tmp")
+    var failed: FsError? = none
+    match write(temp, bytes) {
+        ok => match rename(temp, file) {
+            ok => return,
+            err(e) => failed = some(e),
+        },
+        err(e) => failed = some(e),
+    }
+    match remove_file(temp) {
+        ok => {},
+        err(_) => {},
+    }
+    if let e = failed {
+        fail e
+    }
+}
+
+// The world's folder where it really is, whatever links and dots `world` goes through.
+fn real(world: String) -> String {
+    return match real_path(world) {
+        ok(p) => p,
+        err(_) => world.copy(),
+    }
+}
+
+// The world's name, its folder's.
+fn level_of(world: String) -> String {
+    return path.file_name(real(world)) ?? String("world")
+}
+
+// The folder in the world's that has the dimension's region files. The game's own three were
+// elsewhere before 26.3, and a world is moved when a server first opens it, not here.
+fn regions_in(world: String, dimension: Identifier) -> String {
+    let now = "dimensions/{dimension.namespace}/{dimension.path}/region"
+    let before = match dimension.to_string() {
+        "minecraft:overworld" => "region",
+        "minecraft:the_nether" => "DIM-1/region",
+        "minecraft:the_end" => "DIM1/region",
+        _ => return now,
+    }
+    return if is_dir("{world}/{before}") and not is_dir("{world}/{now}") { String(before) } else { now }
+}
+
+// Whether the rescue journal of the server the world is of holds a chunk of the region files in
+// `inside`. The server has it in its own folder, by the name it knows the world by, which is a path
+// where the world's in a folder of the server's. Either can be a link's.
+fn journal_pending(world: String, inside: String) -> bool {
+    for at in [absolute(world), real(world)] {
+        var below = at.copy()
+        var level = String()
+        while let universe = path.parent_dir(below) {
+            let name = path.file_name(below) else break
+            level = if level.is_empty() { name } else { "{name}/{level}" }
+            if journals_have_chunk(rescue_folder(universe, level), inside) {
+                return true
+            }
+            below = universe
+        }
+    }
+    return false
+}
+
+/// The word `--view` takes for `view`.
+pub fn word_of(view: View) -> String {
+    return match view {
+        View.Blocks => String("blocks"),
+        View.Biomes => String("biomes"),
+        View.Heights => String("heights"),
+    }
+}
+
+/// A name nothing in `folder` has for a picture of the `view` of `dimension` in `level`:
+/// `world-blocks.png`, `world-the_nether-biomes.png`, and with `-2` and on where that's there.
+pub fn free_name(folder: String, level: String, dimension: Identifier, view: String) -> String {
+    var start = level.copy()
+    if dimension.to_string() != "minecraft:overworld" {
+        start.push_str("-{dimension.path.replace("/", "_")}")
+    }
+    start.push_str("-{view}")
+    var name = "{start}.png"
+    var n = 2
+    while exists("{folder}/{name}") {
+        name = "{start}-{n}.png"
+        n += 1
+    }
+    return name
+}
+
+/// The view `--view` takes `name` for.
+pub fn view_named(name: String) -> View? {
+    return match name {
+        "blocks" => some(View.Blocks),
+        "biomes" => some(View.Biomes),
+        "heights" => some(View.Heights),
+        _ => none,
+    }
+}
+
+// `X1,Z1,X2,Z2`: two corners, whichever two, both in the area.
+fn area_of(text: String) -> Area? {
+    let at = numbers(text, 4, FARTHEST) else return none
+    return some(Area { x1: at[0].min(at[2]), z1: at[1].min(at[3]), x2: at[0].max(at[2]), z2: at[1].max(at[3]) })
+}
+
+// The `count` numbers in `text`, with commas between them, none of them farther from 0 than `farthest`.
+fn decimals(text: String, count: usize, farthest: f64) -> List<f64>? {
+    let parts = text.split(",")
+    if parts.len() != count {
+        return none
+    }
+    var at = List<f64>()
+    for p in parts {
+        let n = f64.parse(p) else return none
+        if not n.is_finite() or n.abs() > farthest {
+            return none
+        }
+        at.push(n)
+    }
+    return some(at)
+}
+
+// The `count` whole numbers in `text`, with commas between them, none of them farther from 0 than
+// `farthest`.
+fn numbers(text: String, count: usize, farthest: i32) -> List<i32>? {
+    let parts = text.split(",")
+    if parts.len() != count {
+        return none
+    }
+    var at = List<i32>()
+    for p in parts {
+        let n = i32.parse(p.trim()) else return none
+        if n < -farthest or n > farthest {
+            return none
+        }
+        at.push(n)
+    }
+    return some(at)
+}

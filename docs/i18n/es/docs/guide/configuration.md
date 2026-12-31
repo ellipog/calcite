@@ -13,11 +13,13 @@ El archivo de vanilla, leído igual que lo lee vanilla: en UTF-8, o ISO-8859-1 s
 
 Al iniciar, el servidor vuelve a escribir el archivo igual que vanilla, de modo que un servidor nuevo recibe todos los ajustes de vanilla con el valor predeterminado de vanilla. La única excepción es `white-list`, que es `true` en el de vanilla y `false` en el de Calcite ([por qué](../../../../../rig/differences/properties-whitelist-default.md)). Las claves que vanilla no lee se conservan tal cual.
 
+El [generador de server.properties](https://calcitemc.com/es/server-properties-generator) crea el archivo para un servidor nuevo, y el [editor de MOTD](https://calcitemc.com/es/minecraft-motd-editor) crea la línea `motd` y el icono.
+
 Qué hace cada ajuste:
 
 | Ajuste | Qué hace |
 | --- | --- |
-| `server-ip`, `server-port` | Dónde escucha. 25565 por defecto |
+| `server-ip`, `server-port` | Dónde escucha. Deja `server-ip` vacío para todas las direcciones IPv4 e IPv6. El puerto es 25565 por defecto |
 | `online-mode` | Verifica las cuentas de los jugadores con Mojang. Activado por defecto |
 | `motd`, `max-players`, `enable-status`, `hide-online-players` | Qué muestra la lista de servidores |
 | `enable-legacy-status`, `status-contact-details` | Si responde a la lista de servidores de clientes anteriores a 1.7, activado por defecto, y los datos de contacto que se envían con el estado |
@@ -34,7 +36,7 @@ Qué hace cada ajuste:
 | `player-idle-timeout` | Expulsa a los jugadores que no hacen nada durante este número de minutos. Con 0, el valor predeterminado, no lo hace nunca |
 | `op-permission-level`, `function-permission-level` | El nivel de permisos de los operadores nuevos, 4 por defecto, y el de las funciones de los datapacks, 2 por defecto |
 | `broadcast-console-to-ops`, `broadcast-rcon-to-ops` | Avisa a los operadores de lo que hicieron los comandos de la consola y de RCON. Activado por defecto |
-| `pause-when-empty-seconds` | Pausa el mundo tras este número de segundos sin nadie conectado. 60 por defecto; con 0 o menos no se pausa nunca |
+| `pause-when-empty-seconds` | Pausa el mundo tras este número de segundos sin nadie conectado. 60 por defecto; con 0 o menos no se pausa nunca. La [suspensión profunda](../hosting.md#deep-sleep) apaga el servidor en su lugar |
 | `max-chained-neighbor-updates` | Cuántas actualizaciones de bloques puede desencadenar un solo cambio. 1000000 por defecto; por debajo de 0 no hay límite |
 | `view-distance`, `simulation-distance` | Hasta dónde ven los jugadores y hasta dónde se simula el mundo, en chunks |
 | `network-compression-threshold`, `rate-limit` | Los paquetes mayores a este tamaño se comprimen; un jugador que envía más paquetes por segundo que `rate-limit` es expulsado |
@@ -46,7 +48,7 @@ Qué hace cada ajuste:
 | `bug-report-link` | El enlace que ofrece el menú de pausa del juego para reportar un error |
 | `region-file-compression`, `sync-chunk-writes` | Cómo se escriben los archivos de región |
 | `entity-broadcast-range-percentage` | A qué distancia ven los jugadores las entidades, como porcentaje del alcance de cada tipo |
-| `max-tick-time` | Un tick que se retrasa tantos milisegundos detiene el servidor y guarda un informe de fallo en `crash-reports/`. 60000 por defecto, `-1` lo desactiva |
+| `max-tick-time` | Un tick que tarda tantos milisegundos de más detiene el servidor y guarda un informe de fallo en `crash-reports/`. Un servidor que solo va con retraso sigue en marcha. 60000 por defecto, `-1` lo desactiva |
 | `enable-rcon`, `rcon.port`, `rcon.password` | Consola remota. Desactivada por defecto, y también mientras la contraseña esté vacía. Puerto 25575 |
 | `enable-query`, `query.port` | Responde a consultas GameSpy 4, por UDP. Desactivado por defecto. Puerto 25565. `query-plugins` en `calcite.properties` decide si incluye los plugins |
 | `management-server-enabled`, `management-server-host`, `management-server-port`, `management-server-secret`, `management-server-allowed-origins`, `status-heartbeat-interval` | El servidor de gestión: su dirección, `localhost` por defecto; su puerto, donde 0 elige uno libre; las 40 letras y dígitos con que se identifica un cliente, que se crean al escribir el archivo por primera vez; los orígenes web que se admiten; y los segundos entre los avisos de estado que envía, 0 para no enviar ninguno. Desactivado por defecto |
@@ -87,11 +89,15 @@ A los jugadores se les muestra el mismo mensaje que en vanilla: que están vetad
 
 Vanilla permite que una dirección intente iniciar sesión tantas veces como quiera. En un servidor público, `login-throttle=4000` en `calcite.properties` rechaza un intento desde una dirección que probó hace menos de 4 segundos, e indica al jugador que espere un momento.
 
+Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos jugadores aún no han entrado, incluidas las consultas de la lista de servidores. Las demás se cierran al momento, y el registro lo indica como mucho una vez por minuto para cada dirección. Una dirección IPv6 cuenta junto con el resto de su /48. Los jugadores que ya han entrado no cuentan, así que puede jugar cualquier número de ellos desde una misma dirección. `pending-connections-per-address` fija el límite, y `0` lo quita, como en vanilla.
+
+`127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
+
 ## Anti-xray {#anti-xray}
 
 Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.
 
-- `hide-ores=true` envía cada bloque que vale la pena encontrar (una mena, un cofre u otro contenedor, un generador y similares) rodeado por sus seis lados de bloques opacos completos como la piedra que lo rodea: una mena en granito como granito, una en pizarra profunda como pizarra profunda. Lo que no está rodeado se envía tal cual. Cuando se rompe, se quema, explota o se empuja un bloque junto a uno oculto, el oculto se envía tal cual en el mismo tick, así que los jugadores nunca ven nada raro. Tampoco se envía la entidad de bloque de un cofre oculto, y la paleta de una sección nunca nombra un tipo oculto.
+- `hide-ores=true` envía cada bloque que vale la pena encontrar (una mena, un cofre u otro contenedor, un generador y similares) rodeado por sus seis lados de bloques opacos completos como la piedra propia de la dimensión: una mena en granito como piedra, una por debajo de y 0 en el Overworld como pizarra profunda. Lo que no está rodeado se envía tal cual. Cuando se rompe, se quema, explota o se empuja un bloque junto a uno oculto, el oculto se envía tal cual en el mismo tick, así que los jugadores nunca ven nada raro. Tampoco se envía la entidad de bloque de un cofre oculto, y la paleta de una sección nunca nombra un tipo oculto.
 - `hide-ores-decoys=veins` añade pequeñas vetas de menas falsas aquí y allá en lo hondo de la roca, de los tipos que se generan a esa altura; `full` envía como mena cada bloque de roca lo bastante profundo, las reales entre ellas, así que un cliente de x-ray ve un muro de menas. Nunca hay una falsa a menos de 5 bloques de aire, un fluido o un bloque que deje ver a través, y las falsas a las que se acerca una excavación se envían como lo que son antes de que el jugador llegue, así que minar nunca muestra una.
 - `hide-ores-raycast=true` oculta también los mismos bloques en las paredes de las cuevas a las que no llega la luz del día. A cada jugador se le envían los que están a menos de 3 secciones (48 bloques) de la suya solo mientras una línea desde sus ojos llega a ellos, y más allá, hasta su distancia de visión, los de las cuevas unidas a la suya. Trabaja para cada jugador en cada tick, en dos hilos en segundo plano, así que es la capa costosa.
 - `hide-ores-extra-blocks` nombra más bloques que ocultar, por ID, separados por comas.
@@ -107,6 +113,15 @@ Lo que oculta un chunk depende solo de sus bloques, nunca de quién mira, así q
 
 Un cambio se aplica en el siguiente arranque, y el servidor dice al arrancar qué está activado. Mientras el anti-xray está activado, `/mspt` tiene una línea con su tiempo.
 
+Un plugin solo puede cambiar estos cuatro ajustes de `calcite.properties`. Debe pedir `ore_settings` en `plugin.toml` y debes concedérsela en `plugins/capabilities.toml` incluso con `require-trusted-plugins=false` o si el plugin es de confianza. Sustituye `oretools` por su ID.
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+Si también figura en `deny`, se deniega. Reinicia para aplicar la nueva concesión. Consulta el registro para ver el ID del plugin y los valores anteriores y nuevos o un error de escritura. Los cambios guardados se aplican en el siguiente arranque. El archivo `calcite.properties` debe existir, estar en UTF-8, permitir la escritura y ocupar como máximo 256 KiB. Define cada clave que vayas a cambiar una sola vez y en una sola línea.
+
 ## Crackeo de la semilla {#seed-cracking}
 
 La semilla de un mundo decide dónde están sus minerales, estructuras y botines. Quien conoce la semilla, o la deduce a partir de lo que ve su cliente del juego, puede trazar el mapa de todo el mundo sin conectarse e ir directo a los diamantes, las fortalezas y las ciudades antiguas. Calcite es de código abierto, así que cómo convierte una semilla en un mundo tampoco es un secreto.
@@ -121,16 +136,35 @@ Con `seed-protection=true` en `calcite.properties`, Calcite coloca los minerales
 - `/seed` sigue mostrando la semilla a los operadores.
 - Cuesta unos pocos microsegundos por chunk, y solo al generar chunks.
 
+## Grandes explosiones de TNT {#big-tnt-explosions}
+
+Cuando miles de bloques de TNT explotan a la vez, vanilla calcula cada explosión en el tick que le toca, y el servidor se queda parado hasta que termina. `tnt-max-tick-time=20` en `calcite.properties` lo mantiene en marcha: cuando un tick lleva 20 milisegundos, la TNT que aún no ha tenido su turno espera al siguiente.
+
+- Toda la TNT acaba explotando, y las explosiones siguen empujando a la que espera. Pasa más tiempo hasta que explota la última, y los jugadores ven la TNT que espera suspendida en el aire.
+- Cada TNT espera tantos ticks como las demás, y la TNT siempre dispone de al menos 5 milisegundos de cada tick.
+- El resto del tick viene después de la TNT, así que los ticks duran más de lo que dice el ajuste. Por eso a la mayoría de los servidores les va bien 20 y no 50.
+- Mientras toda la TNT quepa en su tiempo, todo explota en el mismo tick que en vanilla. Si no cabe, un cañón de TNT puede fallar. Deja el ajuste desactivado donde eso importe más que el lag.
+
+Está desactivado por defecto y no hace nada mientras el servidor graba sus entradas.
+
+## Varios hilos {#multithreading}
+
+Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en hilos propios. Con tres procesadores o más, el servidor también reparte entre varios hilos una parte de cada tick en las dimensiones cuyos jugadores están lejos unos de otros, a unos 30 chunks o más: la aparición natural, los ticks aleatorios, como el crecimiento de los cultivos, la lluvia y la nieve. Las entidades siguen siempre en un solo hilo, así que nada cambia mientras todos estén en el mismo sitio.
+
+En ese caso los mobs aparecen y los cultivos crecen con las reglas y al ritmo de vanilla, pero no exactamente en los sitios que elegiría vanilla.
+
+Para desactivarlo, pon `parallel-regions=false` en `calcite.properties` y reinicia el servidor. El valor por defecto, `auto`, depende de cuántos procesadores puede usar el servidor, y `true` lo activa también con uno o dos. Al arrancar, el servidor registra `parallel-regions (regiones en paralelo): activado` o `parallel-regions (regiones en paralelo): desactivado`.
+
 ## Idioma {#language}
 
-Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`) y sueco (`sv`).
+Los comandos propios de Calcite, los avisos en el juego (mensajes de reinicio y fallo en la barra rápida, motivos de reconexión y actualización, progreso de pregeneración) y la consola y registros propios de Calcite están disponibles en inglés (`en`), chino simplificado (`zh`), japonés (`ja`), español (`es`), portugués de Brasil (`pt`), noruego bokmål (`nb`), sueco (`sv`), alemán (`de`) y polaco (`pl`).
 
 Por defecto `calcite.properties` usa `language=auto`:
 
 - En el juego, cada jugador recibe los mensajes de Calcite en el idioma de su cliente de Minecraft (con respaldo en inglés para idiomas aún no traducidos).
 - Las terminales interactivas detectan la configuración regional del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`); las tuberías, los paneles de alojamiento y `logs/latest.log` conservan la compatibilidad con vanilla.
-- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
-- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv]`.
+- Configurar `language=es`, `zh`, `ja`, `pt`, `nb`, `sv`, `de`, `pl` o `en` (o etiquetas como `es-ES`, `pt-BR`, `nb-NO` y `sv-SE`) fija el idioma del servidor.
+- Los operadores y la consola pueden cambiar de idioma en vivo con `/language [auto|en|zh|ja|es|pt|nb|sv|de|pl]`.
 - Cualquier mensaje de reinicio o fallo personalizado en `calcite.properties` se respeta tal cual sin traducirse.
 
 ## Heartbeat {#heartbeat}
@@ -141,7 +175,7 @@ Para contar servidores Calcite activos sin recopilar métricas, el servidor env�
 {"id":"123e4567-e89b-42d3-a456-426614174000"}
 ```
 
-No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos.
+No se envía nada más: sin datos de sistema o hardware, sin recuento ni nombres de jugadores, sin nombre de mundo, MOTD ni puerto. El receptor desactiva los registros de acceso HTTP, elimina las cabeceras de IP reenviadas y solo guarda `(id, last_seen)` para contar servidores únicos activos en una ventana de 90 minutos. También guarda el máximo de cada día. La [página de inicio](https://calcitemc.com/es) muestra ambos números.
 
 Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en silencio sin conexión y no se ejecuta en sesiones `--replay` ni del test rig. Para desactivarlo, configura `heartbeat=false` en `calcite.properties`.
 
@@ -149,26 +183,28 @@ Se ejecuta en un hilo en segundo plano con tiempos de espera cortos, falla en si
 
 Calcite separa las actualizaciones dentro de la misma versión de los saltos a una versión más nueva de Minecraft:
 
-- `update` descarga la compilación más reciente para tu versión actual de Minecraft, verifica su SHA-256 directamente contra `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, guarda el binario actual y la biblioteca Wasmtime que tiene al lado como `calcite.prev` y `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), coloca los nuevos a la vez y hace un reinicio en caliente sin desconectar jugadores (en Linux y macOS; en Windows renombra el `.exe` en ejecución y reinicia limpiamente). Una compilación sin biblioteca Wasmtime, como las de 26.3, deja la biblioteca junto al servidor como está. Usa `update check` para solo comprobar, `update <tag>` para una compilación concreta y `update rollback` para restaurar el binario y la biblioteca anteriores. Tras una actualización interrumpida y deshecha, el binario y la biblioteca en ejecución ya son los de antes, así que `update rollback` indica que no hay actualización que revertir y los deja como están. Si el último cambio incluyó plugins, `update rollback` también devuelve `plugins/` y `plugins-data/` en el reinicio, y si fue solo de plugins, deja el binario como está (consulta [Plugins en cambios de versión y reversiones](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` actualiza también los plugins instalados. Primero comprueba el directorio de plugins que elige `calcite.properties` (consulta [El directorio de plugins](#the-plugin-directory)) y detiene la actualización si esa comprobación falla.
+- `update` descarga la nightly más reciente para tu versión actual de Minecraft, o la última versión estable si el servidor sigue esas, verifica su SHA-256 directamente contra `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, guarda el binario actual y la biblioteca Wasmtime que tiene al lado como `calcite.prev` y `libwasmtime.so.prev` (en Windows `wasmtime.dll.prev` y `calcite.pdb.prev`, en macOS `libwasmtime.dylib.prev`), coloca los nuevos a la vez y hace un reinicio en caliente sin desconectar jugadores (en Linux y macOS; en Windows renombra el `.exe` en ejecución y reinicia limpiamente). Una compilación sin biblioteca Wasmtime, como las de 26.3, deja la biblioteca junto al servidor como está. Usa `update check` para solo comprobar, `update <tag>` para una compilación concreta, como `update 1.0.0`, y `update rollback` para restaurar el binario y la biblioteca anteriores. Tras una actualización interrumpida y deshecha, el binario y la biblioteca en ejecución ya son los de antes, así que `update rollback` indica que no hay actualización que revertir y los deja como están. Si el último cambio incluyó plugins, `update rollback` también devuelve `plugins/` y `plugins-data/` en el reinicio, y si fue solo de plugins, deja el binario como está (consulta [Plugins en cambios de versión y reversiones](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` actualiza también los plugins instalados. Primero comprueba el directorio de plugins que elige `calcite.properties` (consulta [El directorio de plugins](#the-plugin-directory)) y detiene la actualización si esa comprobación falla.
+- `update channel` dice si el servidor sigue las nightlies o las versiones estables, y `update channel release` y `update channel nightly` lo cambian. Lo que cambian es `update-channel` en `calcite.properties`, que por defecto es `auto`: nightlies en una nightly y versiones estables en una versión estable. El cambio por sí solo no instala nada. Si el servidor usa una nightly con cambios que la última versión estable no tiene, `update` lo dice y no instala nada, salvo que añadas `--force` ([Nightlies y versiones estables](start.md#nightlies-and-stable-releases)).
 - `upgrade` (o `upgrade <version>`) sube a una versión más reciente de Minecraft (rechaza retrocesos). Antes de hacer copias o descargar nada, comprueba cada plugin de `plugins/` contra el destino: la versión mayor de la API de plugins en `api_version`, un `mc_version` fijado y los números de `protocol` fijados. Lista cada plugin que no encaja y por qué y, en una línea aparte, cada plugin que no puede comprobar porque no se conoce la versión de la API de plugins o el protocolo del destino, y se detiene. Las versiones publicadas antes de que `releases.json` diera el protocolo no lo tienen, así que con una de ellas un plugin que fija `protocol` siempre lo detiene. `upgrade <version> --force` continúa de todos modos; `--no-plugins` no omite la comprobación. Si hay plugins que se ejecutan en WASM, después descarga la versión y comprueba que cada uno sigue compilando con la biblioteca Wasmtime de esa versión. Si alguno no compila, el cambio de versión se detiene, y `--force` no omite esto. Por defecto guarda entonces una copia del mundo en `backups/pre-upgrade-<from>-<timestamp>/` y, si hay plugins, de `plugins/` y `plugins-data/` en `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` omite ambas), desconecta a los jugadores indicando la nueva versión y arranca el binario actualizado. Las actualizaciones de plugins aún no forman parte de un cambio de versión. Usa `upgrade check` para listar versiones más recientes de Minecraft.
 
 Una compilación Legacy x86-64-v2 (consulta [Descargar una compilación nightly](start.md#download-a-nightly)) solo se actualiza y cambia de versión a compilaciones Legacy. Si la versión que instalaría no tiene archivo Legacy, `update` y `upgrade` se detienen con un mensaje antes de hacer copias o descargar nada, y nunca instalan la compilación Standard x86-64-v3, que necesita AVX2.
 
 El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases.
 
-Tres ajustes de `calcite.properties` lo ejecutan por sí solo:
+Solo `upgrade` pasa a una versión más reciente de Minecraft. `update` puede ejecutarse por sí solo, con dos ajustes de `calcite.properties`:
 
 - `auto-update` es `check` por defecto, que avisa en la consola cuando hay una compilación más reciente. `apply` la instala, y `off` no hace ninguna de las dos cosas. Lo comprueba 15 segundos después del arranque y cada 6 horas a partir de ahí. Si la variable de entorno `CI` o `GITHUB_ACTIONS` está definida, queda desactivado.
 - `auto-update-when` es `anytime` por defecto. Con `empty`, `apply` espera a que no haya nadie conectado.
-- `auto-upgrade` todavía no hace nada. Usa `upgrade` para pasar a una versión más reciente de Minecraft.
 
-Desde RCON, `update` y `upgrade` necesitan `restart-into-from-rcon=true`; `update check` y `upgrade check` no.
+Desde RCON, `update` y `upgrade` necesitan `restart-into-from-rcon=true`; `update check`, `upgrade check` y `update channel` a secas, no.
 
 ## Plugins {#plugins}
 
 Los plugins pueden mostrar elementos virtuales a jugadores concretos sin cambiar el marcador del mundo.
 
-El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Las eliminaciones, las sustituciones y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
+El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas y hacer [cambios compatibles en los objetos](../plugins/registries.md#items-on-vanilla-clients) sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. El plugin también puede sustituir, retirar o restaurar sus propios objetos con base de vanilla. Los demás cambios en las entradas existentes, salvo las recetas del propio plugin, y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
+
+Con `reconfigure`, `/plugin reload` permite al plugin añadir, cambiar o eliminar sus propias [recetas](../plugins/registries.md#recipes). Si solo cambian las recetas, los jugadores siguen jugando sin pasar por la configuración del cliente.
 
 Al [recargar en directo](../plugins/reloading.md#services) un plugin que exporta servicios, el servidor también comprueba si la nueva versión puede conservar los handles que usan los plugins que lo llaman.
 
@@ -189,12 +225,12 @@ Con `require-trusted-plugins=true` se activa el modo estricto: se rechazan las b
 
 Para usar en su lugar el `plugin.wasm` de un plugin, añade su ID a `wasm-plugins` (separados por comas). Así se ejecuta en WASM aunque tenga una versión nativa o no figure en `trusted-plugins`, y un plugin de la lista sin `plugin.wasm` no se carga. `wasm-plugins=*` hace lo mismo con todos los plugins que tengan `plugin.wasm`. Uno que no lo tenga se carga como lo haría sin el ajuste, y la consola lo nombra una vez ("se ejecuta de forma nativa: no tiene una versión WASM para wasm-plugins=*"). Se pueden combinar `*` e IDs: un ID de la lista sin `plugin.wasm` se sigue rechazando.
 
-Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=true`, uno de confianza sigue recibiendo todas las que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, igual que en nativo, y todas funcionan en WASM. Su paquete `data/` no se carga, porque solo los plugins nativos cargan paquetes `data/` incluidos. Además, se ejecuta de otra manera:
+Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=true`, uno de confianza sigue recibiendo todas las que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` y `protect_mining`, igual que en nativo, y todas funcionan en WASM. Su paquete `data/` no se carga, porque solo los plugins nativos cargan paquetes `data/` incluidos. Además, se ejecuta de otra manera:
 
 - `usize` e `isize` tienen 32 bits, no 64.
 - `plugin-heap-mb` limita la memoria de cada una de sus instancias, y no lo que ocupa una sola llamada, y esa memoria se conserva entre llamadas y nunca se reduce. Sus llamadas comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo.
 - Una llamada que supera su presupuesto de tiempo se detiene donde esté, alrededor de 1 ms después (16 ms en Windows). Una llamada nativa solo se detiene al agotar su combustible, si se compiló con él, y una que termina tarde cuenta como fallo.
-- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, todas las llamadas siguientes fallan hasta que se recargue el plugin, aunque sus etapas de generación del mundo reciben una instancia nueva. En un plugin nativo, la siguiente llamada se ejecuta con normalidad.
+- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, la siguiente llamada del plugin se ejecuta en una instancia nueva, así que se pierde lo que guardaba en su propia memoria. Lo que el servidor guarda por él, como sus datos y sus tareas, se conserva. Un plugin que pide `hold_tick` no recibe una instancia nueva: sus llamadas siguientes fallan hasta que se recargue o se desactive.
 
 Una repetición ejecuta los plugins de `plugins/` con el `calcite.properties` actual, sin importar lo que ejecutó la grabación. Repetir una grabación con otro `wasm-plugins` solo coincide si ambas versiones se comportan igual.
 
@@ -202,13 +238,13 @@ Wasmtime es una biblioteca compartida, independiente del manifiesto del plugin. 
 
 Los nombres de las entradas del paquete no pueden repetirse. El límite es de 512 MiB tanto en disco como una vez descomprimido, con un máximo de 128 MiB por entrada y 1 MiB para `plugin.toml`. Un plugin nativo puede registrar hasta 128 líneas y 64 KiB por llamada, contando los saltos de línea dentro de los mensajes.
 
-Se leen en paralelo al arrancar el servidor y se cargan en el orden que piden sus dependencias, y la consola indica cuánto tardó cada uno. Una llamada de un plugin que entra en pánico o supera `plugin-tick-budget-ms` se detiene sin detener el servidor y deja un informe en `crash-reports/plugin-<time>-<id>.txt`. Tras `plugin-fault-limit` fallos así en `plugin-fault-window-seconds`, el plugin se desactiva y se avisa a los operadores en el chat. Con `plugin-fault-limit=0` no se desactiva ninguno, y `fault-limit` en `plugins/capabilities.toml` fija el límite de un solo plugin ([Fallos](../plugins/capabilities-and-budgets.md#faults)).
+Se leen en paralelo al arrancar el servidor y se cargan en el orden que piden sus dependencias, y la consola indica cuánto tardó cada uno. Una llamada de un plugin que entra en pánico o supera `plugin-tick-budget-ms` se detiene sin detener el servidor y deja un informe en `crash-reports/plugin-<time>-<id>.txt`. Tras `plugin-fault-limit` fallos así en `plugin-fault-window-seconds`, el plugin se desactiva y se avisa a los operadores en el chat. Con `plugin-fault-limit=0` no se desactiva ninguno, y `fault-limit` en `plugins/capabilities.toml` fija el límite de un solo plugin ([Fallos](../plugins/capabilities-and-budgets.md#faults)). Si se desactiva el proveedor de permisos, solo los operadores de nivel 4 conservan los permisos de los plugins que estaban disponibles hasta que se reinicie el servidor u otro plugin se haga cargo. Con `plugin-permission-fallback=true` se aplica el valor predeterminado de cada permiso. Los jugadores podrían obtener permisos que se les habían denegado. Lo mismo ocurre si `permissions` en `plugins/overrides.toml` indica un ID de plugin válido y ningún plugin se encarga de los permisos. Si esto ocurre al arrancar, Calcite deja una advertencia en el log. Reinicia el servidor después de corregir el identificador. Calcite comprueba esta opción al arrancar y cuando el plugin que se recarga asume, mantiene o deja esa función.
 
-Los presupuestos cuentan el tiempo de CPU que las llamadas de un plugin usan en su hilo, así que el tiempo que la máquina dedica a otras cosas, como cuando está sobrecargada o usando swap, no cuenta en contra del plugin. Pasado el cuádruple de un presupuesto en tiempo real, y nunca menos de 50 ms, un plugin lo supera sea cual sea su tiempo de CPU, lo que detecta a uno que duerme o espera un bloqueo o E/S. Cuando el servidor detiene una llamada para cumplir su propio límite de tick, antes de que se agote el presupuesto del plugin, los efectos de la llamada se descartan, pero no cuenta como fallo. `plugin-worldgen-budget-ms` (500 por defecto) es el presupuesto de cada etapa de un chunk que genera un plugin.
+Los presupuestos cuentan el tiempo de CPU que las llamadas de un plugin usan en su hilo, así que el tiempo que la máquina dedica a otras cosas, como cuando está sobrecargada o usando swap, no cuenta en contra del plugin. Pasado el cuádruple de un presupuesto en tiempo real, y nunca menos que su margen de espera, un plugin lo supera sea cual sea su tiempo de CPU, lo que detecta a uno que duerme o espera un bloqueo o E/S. El margen de espera es `plugin-call-wait-ms` en `calcite.properties` (1000 ms por defecto, de 50 a 10000), y `wait-ms` bajo `[plugins.<id>]` en `plugins/capabilities.toml` lo fija para un plugin. Los plugins que pueden retener el tick y las instancias vivas conservan su margen mayor. En Linux y Windows, ese tiempo real no incluye el tiempo que la máquina retuvo el hilo, como cuando todos los procesadores están ocupados o se ha agotado el límite de CPU de un contenedor. En Windows sí cuenta si el hilo también durmió o esperó algo más o menos en ese momento, y en macOS cuenta siempre, porque no dicen cuánto fue. Cuando el servidor detiene una llamada para cumplir su propio límite de tick, antes de que se agote el presupuesto del plugin, los efectos de la llamada se descartan, pero no cuenta como fallo. `plugin-worldgen-budget-ms` (500 por defecto) es el presupuesto de cada etapa de un chunk que genera un plugin.
 
 `plugin-terrain-tickets` limita el total de [solicitudes de terreno](../plugins/api/world.md#terrain_request) pendientes y activas de todos los plugins. El valor por defecto es 16 y el mínimo es 1. Cada ticket espera hasta 100 ticks a que su chunk termine de cargarse. Una vez cargado el chunk, `plugin-terrain-ready-ticks` (por defecto 100, mínimo 1) controla cuánto tiempo sigue activo el ticket: los valores de 100 o menos limitan el tiempo restante sin ampliarlo, mientras que los valores superiores a 100 mantienen el chunk cargado durante ese número de ticks. Un plazo corto es adecuado para la generación en segundo plano, pero el chunk puede descargarse antes de que el plugin lo lea. Aumentar cualquiera de estos ajustes permite mantener cargados o generar más chunks a la vez y puede aumentar el uso de memoria y el tamaño del mundo.
 
-Por defecto (`require-trusted-plugins=false`), los plugins reciben las capacidades conocidas declaradas en `plugin.toml` salvo que aparezcan en `deny`, y las capacidades elevadas se registran al arrancar. Con `require-trusted-plugins=true`, las capacidades elevadas se conceden en `plugins/capabilities.toml`, donde también se pueden revocar capacidades o dar presupuestos propios a un plugin (si el archivo existe pero no se puede leer o analizar, no se carga ningún plugin hasta corregirlo):
+Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo `ore_settings`, `pause_hold` y las que figuran en `deny`. Calcite registra las capacidades elevadas concedidas al arrancar. Con `require-trusted-plugins=true`, las capacidades elevadas se conceden en `plugins/capabilities.toml`, donde también se pueden revocar capacidades o dar presupuestos propios a un plugin (si el archivo existe pero no se puede leer o analizar, no se carga ningún plugin hasta corregirlo):
 
 ```toml
 [plugins.homes]
@@ -218,9 +254,9 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-Un plugin que exporta servicios se ejecuta en las llamadas de otros plugins, y cualquier plugin puede llamarlo. Cada llamada a un servicio se detiene en su tope, el menor entre el presupuesto de tick del servicio y lo que le queda a quien llama menos 1 ms, y a quien llama se le cobra como mucho eso. Un servicio cuyo tiempo de CPU termina más de 2 ms después de su tope tiene la culpa, no quien lo llama (18 ms para un servicio WebAssembly en Windows), y también uno que tarda en tiempo real más del cuádruple de su tope, y al menos 50 ms. Ese límite en tiempo real cuenta también el tiempo real de los servicios que llama el propio servicio, y nunca es mayor que lo que le queda a quien llama de su propio cuádruple de presupuesto, al que cuenta el tiempo real de los servicios que llamó antes, ni menor que 2 ms después del tope, y a quien llama sin nada de eso se le rechazan las llamadas a servicios. Aun así, el tick espera a que el servicio se detenga: uno WebAssembly se detiene como mucho alrededor de 1 ms después de su tope, o 16 ms en Windows, donde el temporizador del sistema avanza en pasos de 15,6 ms, y uno nativo cuando se le acaba el combustible, más tarde cuanto más lento corre su código para su combustible. Un servicio que da un fallo grave por pasarse aún más de su tope, como uno nativo que duerme, retiene el tick más tiempo cada vez, hasta que sus fallos graves lo desactiven: con los valores por defecto, tras 5 en un minuto.
+Un plugin que exporta servicios se ejecuta en las llamadas de otros plugins, y cualquier plugin puede llamarlo. Cada llamada a un servicio se detiene en su tope, el menor entre el presupuesto de tick del servicio y lo que le queda a quien llama menos 1 ms, y a quien llama se le cobra como mucho eso. Un servicio cuyo tiempo de CPU termina más de 2 ms después de su tope tiene la culpa, no quien lo llama (18 ms para un servicio WebAssembly en Windows), y también uno que tarda en tiempo real más del cuádruple de su tope, y al menos su margen de espera. Ese límite en tiempo real cuenta también el tiempo real de los servicios que llama el propio servicio, y nunca es mayor que lo que le queda a quien llama de su propio margen de tiempo real (el cuádruple de su presupuesto de tick o su margen de espera, el mayor), al que cuenta el tiempo real de los servicios que llamó antes, ni menor que 2 ms después del tope, y a quien llama sin nada de eso se le rechazan las llamadas a servicios. Aun así, el tick espera a que el servicio se detenga: uno WebAssembly se detiene como mucho alrededor de 1 ms después de su tope, o 16 ms en Windows, donde el temporizador del sistema avanza en pasos de 15,6 ms, y uno nativo cuando se le acaba el combustible, más tarde cuanto más lento corre su código para su combustible. Un servicio que da un fallo grave por pasarse aún más de su tope, como uno nativo que duerme, retiene el tick más tiempo cada vez, hasta que sus fallos graves lo desactiven: con los valores por defecto, tras 5 en un minuto.
 
-Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Un plugin nativo que no figure en la lista también se ejecuta sin aislamiento. Calcite avisa al cargar una biblioteca nativa no listada y registra las capacidades elevadas concedidas automáticamente cuando `require-trusted-plugins=false`. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. En modo estricto (`require-trusted-plugins=true`), los plugins no listados solo reciben las 9 capacidades básicas o lo concedido en `plugins/capabilities.toml`, mientras que los de confianza reciben todas las que solicitan salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` y `protect_mining`, que debes conceder explícitamente en `plugins/capabilities.toml`.
+Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Un plugin nativo que no figure en la lista también se ejecuta sin aislamiento. Calcite avisa al cargar una biblioteca nativa no listada y registra las capacidades elevadas concedidas automáticamente cuando `require-trusted-plugins=false`. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. En modo estricto (`require-trusted-plugins=true`), los plugins no listados solo reciben las 9 capacidades básicas o lo concedido en `plugins/capabilities.toml`, mientras que los de confianza reciben todas las que solicitan salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` y `protect_mining`, que debes conceder explícitamente en `plugins/capabilities.toml`.
 
 Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plugins cuyo código fuente sea de confianza, separados por comas. Esto permite compilar con `--safe-only` sin conceder permisos adicionales ni autorizar bibliotecas precompiladas. No es un entorno aislado: incluso un módulo auxiliar puede escribir archivos o detener el servidor. Si el código usa `unsafe`, `extern`, C (`[c]`) o dependencias adicionales, requiere `trusted-plugins` en su lugar.
 
@@ -230,24 +266,80 @@ Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son
 
 ### Paquetes de recursos de plugins {#plugin-resource-packs}
 
-Los plugins pueden dar paquetes de recursos a los jugadores de dos maneras.
+Los plugins pueden dar paquetes de recursos a los jugadores de dos maneras. En ambos casos se descargan desde el propio puerto del juego, así que no hay que configurar nada.
 
-**Los paquetes que publica un plugin** con el servidor en marcha se descargan desde el propio puerto del juego, así que no hay que configurar nada. Calcite guarda una copia de cada uno en `cache/plugins/packs/` y la borra cuando el plugin retira el paquete o deja de ejecutarse, por lo que al quitar un plugin no queda ninguna. Si escribes plugins, consulta [Paquetes de recursos](../plugins/resource-packs.md). Dos ajustes de `calcite.properties` se aplican a estos paquetes:
+**El paquete creado con las carpetas `assets/` de los plugins** se ofrece a cada jugador que entra, aparte del `resource-pack` del servidor. El jugador puede rechazarlo. Calcite combina `assets/` de los paquetes o carpetas de código fuente de los plugins activos. Si dos plugins proporcionan la misma ruta, prevalece el último en cargarse y Calcite registra el conflicto. Tras una recarga de plugins o un reinicio en caliente, los jugadores conectados solo reciben un paquete nuevo si cambió su contenido. El comando original `/reload` no vuelve a generarlo. Para prescindir de este paquete, pon `plugin-resource-pack-assets` en `false`.
+
+**Los paquetes que publica un plugin** con el servidor en marcha llegan a los jugadores a los que el plugin da la dirección. Si escribes plugins, consulta [Paquetes de recursos](../plugins/resource-packs.md).
+
+Calcite guarda en `cache/plugins/packs/` una copia de cada paquete que sirve el puerto del juego y la borra cuando el paquete se sustituye o se retira, su plugin deja de ejecutarse o el servidor se detiene, por lo que al quitar un plugin no queda ninguna. Estos ajustes de `calcite.properties` son para estos paquetes:
 
 | Ajuste | Por defecto | Qué define |
 | --- | --- | --- |
-| `plugin-resource-pack-url` | vacío | El principio de la dirección de todos los paquetes publicados, para cuando los jugadores no pueden descargar desde la dirección con la que entran. El puerto del juego responde a las peticiones que empiezan por ella, y también la dirección de `plugin-resource-pack-bind` si está configurada |
-| `plugin-resource-pack-downloads-per-address` | `16` | Cuántos paquetes publicados puede descargar a la vez una dirección IP desde el puerto del juego. `0` significa sin límite |
+| `plugin-resource-pack-assets` | `true` | Si se ofrece a los jugadores el paquete creado con las carpetas `assets/` de los plugins |
+| `plugin-resource-pack-url` | vacío | El principio de la dirección de todos los paquetes, para cuando los jugadores no pueden descargar desde la dirección con la que entran. El puerto del juego responde a las peticiones que empiezan por ella, o la dirección de `plugin-resource-pack-bind` si está configurada |
+| `plugin-resource-pack-bind` | vacío | Una dirección y un puerto propios para los paquetes, como `127.0.0.1:8660`, para un servidor web o proxy inverso que le reenvíe las peticiones. Configura también `plugin-resource-pack-url` con la dirección a la que llegan los jugadores. El proxy no debe cambiar la ruta de la URL |
+| `plugin-resource-pack-downloads-per-address` | `16` | Cuántos paquetes puede descargar a la vez una dirección IP desde el puerto del juego. `0` significa sin límite |
 
-- **Velocity:** Los clientes se conectan al proxy, que no puede entregar paquetes, así que los plugins no obtienen ninguna dirección hasta que configures `plugin-resource-pack-url`. Usa una dirección que llegue directamente a este servidor, como `http://203.0.113.5:25566/`, o un servidor web que le reenvíe las peticiones.
-- **Túneles y otros proxies TCP:** No hay que configurar nada si reenvían las conexiones sin cambiarlas. Si hacen que todos los jugadores parezcan venir de una misma dirección IP, aumenta `plugin-resource-pack-downloads-per-address` o ponlo en `0`.
+- **Velocity:** Los clientes se conectan al proxy, que no puede entregar paquetes. Hasta que configures `plugin-resource-pack-url`, no se ofrece a los jugadores el paquete creado con las carpetas `assets/`, y los plugins no obtienen ninguna dirección para los suyos. Usa una dirección que llegue directamente a este servidor, como `http://203.0.113.5:25566/`, o un servidor web que le reenvíe las peticiones.
+- **Túneles y otros proxies TCP:** No hay que configurar nada si reenvían las conexiones sin cambiarlas. Si hacen que todos los jugadores parezcan venir de una misma dirección IP, aumenta `plugin-resource-pack-downloads-per-address` o ponlo en `0`. Si solo dejan pasar tráfico de Minecraft, las descargas fallan y necesitas `plugin-resource-pack-url`.
 - **Ancho de banda:** Las descargas comparten la conexión del servidor con el juego. Entre todas reciben como máximo 80 MiB por segundo, y puede haber hasta 256 a la vez. Este es el límite que protege al servidor. El límite por dirección solo evita que un cliente ocupe todos los puestos.
 - **Reinicios:** Con `crash-keep-players` activado, una descarga continúa durante un reinicio en caliente. Sin él se corta, y el jugador tiene que empezarla de nuevo.
 - **Acceso:** El puerto del juego envía los paquetes por HTTP sin cifrar, y cualquiera que tenga la dirección de un paquete puede descargarlo.
 
-**Los paquetes creados con las carpetas `assets/` de los plugins** necesitan su propia dirección de escucha. Para servir los recursos de plugins, configura `plugin-resource-pack-bind` (por ejemplo, `127.0.0.1:8660`) y `plugin-resource-pack-url` (por ejemplo, `https://packs.example.org/`) en `calcite.properties`. Ambos valores están vacíos por defecto. La dirección de escucha es local al servidor; los jugadores deben poder acceder a la URL. Si usas un proxy inverso, reenvía la ruta de la URL sin cambiarla.
+### Páginas web de plugins {#plugin-web-pages}
 
-Calcite combina `assets/` de los paquetes o carpetas de código fuente de los plugins activos. Si dos plugins proporcionan la misma ruta, prevalece el último en cargarse y Calcite registra el conflicto. Los jugadores reciben el paquete generado al entrar, aparte de `resource-pack`. Una recarga de plugins correcta sustituye solo el paquete generado si cambia su contenido. Los cambios en `data/` siguen requiriendo un reinicio para la recarga de plugins; el comando original `/reload` no vuelve a generar el paquete.
+Los plugins con la capacidad `web` pueden tener páginas web, como un mapa, en la dirección con la que entran los jugadores: `http://play.example.com:25565`. Las páginas están en el propio puerto del juego, así que no hay que abrir ningún otro. Si creas plugins, consulta [Páginas web](../plugins/web-pages.md).
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `plugin-web` | `true` | Si los plugins pueden tener páginas web |
+| `plugin-web-url` | vacío | Dónde encuentran las páginas los navegadores, para cuando no pueden usar la dirección con la que entran los jugadores. Los enlaces que dan los plugins empiezan por ella. Si tiene una ruta, lo que reenvíe las solicitudes debe quitarla |
+| `plugin-web-bind` | vacío | Dirección y puerto propios para las páginas, como `0.0.0.0:8100`. Si está vacío, están en el puerto del juego. Si solo esta máquina llega a esa dirección, configura también `plugin-web-url` |
+| `plugin-web-connections-per-address` | `32` | Cuántas conexiones a las páginas puede tener a la vez una misma IP pública. `0` significa sin límite |
+
+- **HTTPS:** Las páginas se envían por HTTP sin cifrar, así que cualquiera que esté en el camino puede leerlas, incluidos los inicios de sesión. Para tener HTTPS, pon delante un servidor web como Caddy o nginx. Haz que reenvíe las solicitudes al puerto del juego o a `plugin-web-bind` sin cambiar la cabecera `Host`, y pon su dirección `https://` en `plugin-web-url`. Entonces todas las visitas parecen venir del servidor web.
+- **Velocity:** Los navegadores no llegan a las páginas a través del proxy. Pon en `plugin-web-url` una dirección que llegue directamente a este servidor, o un servidor web que le reenvíe las solicitudes.
+- **Seguridad:** Un plugin con `web` elige un programa de esta máquina al que podrán llegar las visitas. Con `require-trusted-plugins=true`, solo la reciben los plugins de `trusted-plugins` y los que tú autorices.
+- **Carga:** Las páginas tienen su propio hilo, así que las visitas no ralentizan el juego, pero comparten el ancho de banda del servidor. Entre todas tienen como máximo 1000 conexiones y 64 MiB de memoria para lo que espera a enviarse. En Linux y macOS, cada conexión usa dos descriptores de archivo. Calcite sube su propio límite para ellos, pero caben menos conexiones si `ulimit -Hn` es inferior a 2512.
+- **Reinicios:** Con `crash-keep-players` activado, las páginas siguen en pie tras un fallo y un reinicio en caliente en Linux y macOS. Sin él, las páginas abiertas se cortan y los navegadores tienen que volver a conectarse.
+- **Windows:** Las páginas del puerto del juego pueden tener que esperar a un tick largo. Con `plugin-web-bind`, no.
+
+### Agentes de IA {#ai-agents}
+
+Con `agent-tools=true`, agentes de IA como Claude Code y Codex pueden usar el servidor por MCP, cada uno con su propia clave. Está desactivado por defecto.
+
+1. Pon `agent-tools=true` y reinicia. El registro indica dónde se conectan los agentes: `http://localhost:25585/mcp`, o en `management-server-port` si has puesto uno.
+2. Escribe `agents add <name> <level>` en la consola. La clave se guarda en `agents/<name>.key`.
+3. Dale al agente la dirección, y la clave como bearer token: `Authorization: Bearer <key>`.
+
+El nivel es `look`, `play` o `full`. Cada uno tiene también las herramientas de los anteriores.
+
+- **`look`** muestra cómo va el servidor y quién está conectado, los tiempos de tick, la memoria y lo que cuesta cada plugin, el registro y la configuración, y los bloques, las entidades y un mapa de una zona. No cambia nada.
+- **`play`** tiene además un jugador propio, llamado `AI-<name>`, que entra, mira a su alrededor, camina, chatea, rompe y coloca bloques, usa objetos, lucha, abre contenedores y fabrica. No necesita cuenta de Minecraft ni se comprueba en la lista blanca, pero puedes expulsarlo y banearlo. No ocupa la plaza de ningún jugador y no hace falta que duerma. Juegan 8 a la vez como máximo. Cada agente tiene un solo jugador, así que para tener otro hay que añadir otro agente. Sale cuando su agente lleva 10 minutos sin usarlo y cuando el servidor se reinicia o vuelve a un momento. El jugador no ve a través de las paredes, pero las herramientas de `look` sí.
+- **`full`** ejecuta comandos como la consola, cambia la configuración y hace correr ticks. Dáselo solo a un agente al que confiarías la consola. Los operadores ven lo que hacen sus comandos. No puede usar `/agents`. Como por RCON, solo puede actualizar Calcite y cambiar plugins con `restart-into-from-rcon=true`. También puede [guardar un momento](#moments) del servidor y volver a él.
+- **Plugins:** Con `full`, un agente también puede escribir plugins en Calx, compilarlos y ponerlos en el servidor. Para eso hace falta [Calx](https://calxlang.com) en el ordenador del servidor. Un plugin puede cambiar cualquier cosa del juego, así que da `full` solo a un agente al que confiarías todo el servidor. Los plugins de los agentes se ejecutan como WebAssembly en un entorno aislado, y su código está en `agents/plugins/`. Uno nuevo se inicia en el próximo reinicio. Estas herramientas no tocan tus demás plugins. Nada de esto necesita `restart-into-from-rcon`.
+
+- **Quién puede conectarse:** Solo los programas de este equipo. Para otros, pon en `management-server-host` una dirección a la que lleguen y en `management-server-tls-keystore` tu certificado. Sin TLS, los agentes no pueden conectarse ahí.
+- **Con el servidor de gestión activado:** Los agentes usan su dirección y su puerto. Configura `management-server-port`, porque 0 elige uno nuevo en cada arranque.
+- **Registro:** Lo que hace cada agente queda en `logs/agents/<name>.log`.
+- **Secretos:** Los agentes nunca ven contraseñas ni claves. El texto que escribieron los jugadores va marcado como suyo, para que un agente lo distinga del tuyo. Sí ven el resto del registro y de la configuración, como las direcciones IP de los jugadores y la semilla del mundo.
+- **Eliminar uno:** `agents remove <name>`. Su clave deja de funcionar al instante.
+
+### Momentos {#moments}
+
+`/moment save <name>` guarda el servidor entero tal como está: todas las dimensiones, los jugadores y lo que guardan los plugins. `/moment back <name>` lo devuelve a ese punto con los jugadores conectados, que ven una pantalla de carga. Sirve para probar algo y deshacerlo, y requiere nivel de permisos 4 o la consola.
+
+- **Después de volver:** El juego queda congelado hasta `/tick unfreeze`. Para que siga al instante, usa `/moment back <name> run`.
+- **Lo que se queda como está:** Calcite, los plugins y su `config.toml`, la configuración, los operadores, la lista blanca, los baneos y los agentes.
+- **Deshacerlo:** El servidor de antes se guarda como el momento `before-going-back`. La siguiente vuelta lo reemplaza.
+- **Lo que no se puede deshacer:** Lo que un plugin hizo por la red y los archivos que un plugin nativo guarda por su cuenta. `save_moment` y `list_moments` le dicen a un agente qué plugins pueden haberlo hecho.
+- **Lo que empieza de nuevo:** Lo que perseguía un mob, un cofre abierto o un bloque a medio romper, como tras un reinicio.
+- **Espacio:** Los momentos están en la carpeta `moments`, 10 como máximo, más `before-going-back`. Los archivos que no cambiaron se comparten entre ellos si el disco lo permite. Tiene que quedar 1 GB libre.
+- **Cuándo se rechaza:** Un plugin de almacenamiento guarda el mundo del servidor, se están grabando las entradas, el disco está demasiado lleno, o una carpeta que hay que mover contiene un enlace o es un disco aparte. Volver también se rechaza si el momento es de otro mundo o de otra versión de Minecraft, o si falta un plugin que generó su terreno.
+- **En Windows y con `hot-restart=false`:** El servidor se detiene y arranca de nuevo para volver, así que los jugadores tienen que entrar otra vez. Con `crash-guard=false` no puede.
+
+Los momentos no son copias de seguridad, porque están en el mismo disco que el mundo.
 
 ### El directorio de plugins {#the-plugin-directory}
 

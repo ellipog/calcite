@@ -1,0 +1,129 @@
+/// A storage plugin written in C, which has no Calx descriptor. The files the host opens for it have to
+/// outlive the call that opened them, whatever heap the plugin's calls have. Each record is a file.
+module test.plugin_foreign_storage
+
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.loader.{PluginHost, Settings}
+import server.log.{Entry}
+import std.env.{os}
+import std.fs.{current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+import storage.region.{Compression, encode, unpack}
+import storage.regions.{ChunkRead}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, StoreId, StoreOwners, WorldId, kinds}
+import plugin.bundle.{native_ext}
+import world.pos.{ChunkPos}
+
+const SHELF: str = #"
+#include "calcite_v1.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+CALCITE_V1_EXPORT uint32_t calcite_v1_plugin_abi(void) { return CALCITE_V1_ABI_VERSION; }
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_load(uint64_t ctx) {
+    uint64_t claim;
+    return calcite_v1_storage_claim(ctx, (const uint8_t *)"shelf:store", 11, 1, &claim);
+}
+
+static int32_t number(const uint8_t *p) { int32_t n; memcpy(&n, p, 4); return n; }
+
+CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t len) {
+    (void)target;
+    uint64_t store;
+    uint8_t *in = malloc(len), out[21 + 4096] = {0};
+    char name[64];
+    int32_t code = -1;
+    if (kind != CALCITE_V1_CALL_KIND_PROVIDER || !in || calcite_v1_invocation_input(ctx, in, len) != (int32_t)len || calcite_v1_storage_current_handle(ctx, &store)) goto done;
+    uint32_t n = 1, op = (uint32_t)number(in + 4);
+    if (op == 5) { memcpy(out + 1, in + 8, 8); n = 9; }
+    if (op == 6) n = 129;
+    if (op == 7) n = 5;
+    if (op == 2 || op == 3) {
+        int l = snprintf(name, sizeof name, "%d.%d.%d", in[8], number(in + 9), number(in + 13));
+        const uint8_t *file = (const uint8_t *)name;
+        if (op == 2) {
+            uint64_t size;
+            int32_t found = calcite_v1_storage_file_size(ctx, store, file, (size_t)l, &size);
+            if (found == CALCITE_V1_STATUS_NOT_FOUND) out[0] = 1;
+            else if (found || size > sizeof out - 1 || calcite_v1_storage_file_read_at(ctx, store, file, (size_t)l, 0, (uint32_t)size, out + 1, size) != (int32_t)size) goto done;
+            else n = 1 + (uint32_t)size;
+        } else {
+            const uint8_t *next = in + (in[25] ? 42 : 26);
+            if (calcite_v1_storage_file_write_at(ctx, store, file, (size_t)l, 0, next, (size_t)(in + len - next)) < 0) goto done;
+            memcpy(out + 1, next, 16);
+            n = 17;
+        }
+    }
+    code = calcite_v1_invocation_output(ctx, out, n);
+done:
+    free(in);
+    return code;
+}
+"#
+
+struct NoJournal {}
+
+impl JournalReplay for NoJournal {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String { return List<JournalWrite>() }
+    fn takes_mutations(self) -> bool { return true }
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 }, provider: some(revision) }
+    }
+}
+
+fn record(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0, 7, 0, 1, 98, 0, 0, 4, 0]
+    for i in 0..1024 { out.push(u8.wrap(pos.x * 7 + pos.z * 3 + i)) }
+    out.push(0)
+    return out
+}
+
+pub fn main() {
+    // Built with the machine's own compiler, as such a plugin is.
+    if os() == "windows" {
+        println("skipped: there's no cc to build the plugin with")
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write_text(join(dir.copy(), "shelf.c"), SHELF)!
+    write_text(join(plugins.copy(), "shelf.toml"), "id = \"shelf\"\nversion = \"1.0.0\"\napi_version = \"1.7\"\ncapabilities = [\"providers\", \"dynamic_worlds\"]\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.shelf]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+    let sdk = join(current_dir()!, "plugins/sdk")
+    let built = Command.new("cc").args(["-shared", "-fPIC", "-O1", "-I{sdk}/include", join(dir.copy(), "shelf.c"), "{sdk}/native/calcite_v1_native.c", "-o", join(plugins.copy(), "shelf.{native_ext()}")]).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["shelf"] }
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    var host = PluginHost.before_packs(settings)
+    let made = match host.new_storage_factory("shelf") {
+        ok(factory) => factory,
+        err(why) => panic("{why}: {host.take_notices()}"),
+    }
+    let factory = made.in_dimension(join(dir.copy(), "world"), "minecraft:overworld")!
+    let id = StoreId { world: WorldId.mint().to_string(), dimension: "minecraft:overworld" }
+    for round in 0..2 {
+        var owners = StoreOwners.new()
+        var stores = owners.open_recoverable(id.copy(), factory.copy(), NoJournal {})!
+        var lines = List<Entry>()
+        assert(stores.open_provider(mut lines) == none, "the C plugin's store didn't open: {lines}")
+        for kind in kinds() {
+            var store = stores.take(kind)!
+            for i in 0..40 {
+                let pos = ChunkPos { x: i, z: -i }
+                if round == 0 { assert(store.write_owned([(pos, some(encode(record(pos), Compression.Stored)))], 0, mut lines).all_written(), "{lines}") }
+                let ChunkRead.Stored(stored) = store.read_chunk(pos, mut lines) else panic("{kind.folder()} {i} is gone in round {round}: {lines}")
+                assert(unpack(pos, stored, mut lines)! == some(record(pos)))
+            }
+            assert(store.sync() == none and store.close() == none)
+        }
+    }
+    host.shutdown()
+    remove_dir_all(dir)!
+    print("ok")
+}

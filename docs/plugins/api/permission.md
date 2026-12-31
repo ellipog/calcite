@@ -1,6 +1,6 @@
 ---
 title: Permissions
-description: The calcite_v1 functions in the permission group.
+description: Register permission nodes with a default for each operator level, and check whether a player has one.
 ---
 
 # Permissions
@@ -34,7 +34,7 @@ Whether a player has a permission node, asking the permission provider if one is
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 84 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -65,3 +65,43 @@ int32_t calcite_v1_permission_register_namespace(uint64_t ctx, const uint8_t* pr
 | `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has descendant nodes by default. |
 
 Returns 0 on success.
+
+## permission_check_default
+
+Whether a player has a permission node, as `permission_check` says it, but with the caller's own default for a node no plugin registered. A plugin that makes nodes as it runs, as Bukkit plugins can, passes the default it gave each.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 299 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `node` | `str` | The node. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has it where no plugin registered it. |
+
+Returns 1 for yes and 0 for no.
+
+## permission_list
+
+Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes come first, then namespaces, each in name order. A name registered as both appears twice. Read all pages in one callback. This never checks a player or asks a provider. While plugins load, the list has only what has been registered so far.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `in_namespaces` | `bool` | Start with false. For the next page, pass whether the last row was a namespace. |
+| `after` | `str` | Start with an empty string. For the next page, pass the last name returned. It is excluded. A nonempty name must be a valid permission node. |
+| `limit` | `u32` | How many rows to return at most, from 1 to 128. An invalid limit or name gives `bad_argument`. |
+
+Result: `bytes`. Two little-endian `u32` values give the total across both kinds and the number of rows here. Each row starts with a little-endian `u16`, the number of bytes in the rest of it. Then come a byte for the kind (0 for a node, 1 for a namespace), a byte for the declared `PermissionDefault`, then two little-endian `u16` byte lengths for the name and the registering plugin's ID, followed by those two UTF-8 strings in that order. Skip anything a row has after them and any row of another kind, as later versions may add both. An empty page ends the list.

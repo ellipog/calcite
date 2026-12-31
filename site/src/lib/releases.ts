@@ -1,24 +1,35 @@
 // Server-side GitHub Releases discovery for /download and /download/archive.
 // Reads published releases (dated nightlies on main + maintenance bugfix builds on older branches),
 // fetches their nightly.json metadata, and falls back to the static RELEASE_LINES if the GitHub
-// API is unavailable or rate-limited.
+// API is unavailable or rate-limited. Releases such as v1.0.0 are kept apart from those, in
+// fetchReleases.
 
 import {
 	compareVersionsDesc,
 	DEFAULT_RELEASE_LINE,
+	hasVersionPage,
 	isNightlyTag,
 	isValidReleaseTag,
 	parseVersionFromRelease,
 	RELEASE_LINES,
 	releaseDownloadBase,
 	releasePageUrl,
+	releaseVersion,
 	type Nightly,
+	type Release,
 	type ReleaseBuild,
 	type VersionLine,
 } from '@/lib/downloads';
 
-const REPO_API = 'https://api.github.com/repos/ellipog/calcite/releases?per_page=50';
+// Next keeps no answer over 2 MB, and each release is about 40 KB of one.
+const PER_PAGE = 30;
+const MAX_PAGES = 4;
+const REPO_API = `https://api.github.com/repos/ellipog/calcite/releases?per_page=${PER_PAGE}`;
+// GitHub's latest release, which is never a prerelease, so never a nightly.
+const LATEST_METADATA = 'https://github.com/ellipog/calcite/releases/latest/download/nightly.json';
+const MAX_NIGHTLIES = 50;
 const MAX_METADATA_FETCHES = 20;
+const MAX_RELEASES = 10;
 const REVALIDATE_SECONDS = 300;
 
 interface GithubReleaseAsset {
@@ -49,8 +60,12 @@ function githubHeaders(): HeadersInit {
 }
 
 async function fetchNightlyJson(tag: string, fresh = false): Promise<Nightly | null> {
+	return fetchMetadata(`${releaseDownloadBase(tag)}nightly.json`, fresh);
+}
+
+async function fetchMetadata(url: string, fresh = false): Promise<Nightly | null> {
 	try {
-		const r = await fetch(`${releaseDownloadBase(tag)}nightly.json`, {
+		const r = await fetch(url, {
 			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
 		});
@@ -59,6 +74,16 @@ async function fetchNightlyJson(tag: string, fresh = false): Promise<Nightly | n
 	} catch {
 		return null;
 	}
+}
+
+/** Calcite's version: the newest release, such as `1.0.0`, or before the first one the newest nightly's
+ *  tag. Undefined when GitHub doesn't say. */
+export async function newestVersion(): Promise<string | undefined> {
+	const raw = (await fetchGithubReleases())?.filter((rel) => !rel.draft) ?? [];
+	const releases = raw.flatMap((rel) => (rel.prerelease ? [] : (/^v(\d+\.\d+\.\d+)$/.exec(rel.tag_name)?.[1] ?? [])));
+	if (releases.length > 0) return releases.sort(compareVersionsDesc)[0];
+	const nightlies = raw.map((rel) => rel.tag_name).filter((tag) => /^nightly-\d{4}-\d{2}-\d{2}$/.test(tag));
+	return nightlies.sort().at(-1);
 }
 
 async function fallbackCatalog(formatDate: (iso: string) => string): Promise<VersionLine[]> {
@@ -89,9 +114,25 @@ async function fallbackCatalog(formatDate: (iso: string) => string): Promise<Ver
 	return entries;
 }
 
-async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | null> {
+// Every release, the newest first, or as many pages of them as GitHub gave.
+const fetchGithubReleases = async (fresh = false): Promise<GithubRelease[] | null> => (await fetchGithubList(fresh))?.all ?? null;
+
+// The same, and whether a page of them is missing.
+async function fetchGithubList(fresh = false): Promise<{ all: GithubRelease[]; complete: boolean } | null> {
+	const all = await fetchGithubPage(1, fresh);
+	if (!all) return null;
+	let complete = true;
+	for (let page = 2; page <= MAX_PAGES && all.length === (page - 1) * PER_PAGE; page++) {
+		const more = await fetchGithubPage(page, fresh);
+		if (!more) complete = false;
+		all.push(...(more ?? []));
+	}
+	return { all, complete };
+}
+
+async function fetchGithubPage(page: number, fresh: boolean): Promise<GithubRelease[] | null> {
 	try {
-		const r = await fetch(REPO_API, {
+		const r = await fetch(page === 1 ? REPO_API : `${REPO_API}&page=${page}`, {
 			headers: githubHeaders(),
 			...(fresh ? { cache: 'no-store' as const } : { next: { revalidate: REVALIDATE_SECONDS } }),
 			signal: AbortSignal.timeout(5000),
@@ -106,6 +147,60 @@ async function fetchGithubReleases(fresh = false): Promise<GithubRelease[] | nul
 	return null;
 }
 
+// The nightlies and maintenance builds, newest first.
+function nightlies(raw: GithubRelease[]): GithubRelease[] {
+	return raw
+		.filter((rel) => !releaseVersion(rel.tag_name))
+		.slice(0, MAX_NIGHTLIES)
+		.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
+		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+}
+
+
+// The releases such as v1.0.0, the newest version first.
+function stable(raw: GithubRelease[]): GithubRelease[] {
+	return raw
+		.filter((rel) => !rel.draft && !rel.prerelease && releaseVersion(rel.tag_name) && rel.assets.some((a) => a.name === 'nightly.json'))
+		.sort((a, b) => compareVersionsDesc(a.tag_name.slice(1), b.tag_name.slice(1)));
+}
+
+// The published releases of Calcite, the newest version first; none before v1.0.0 is out. One whose
+// metadata can't be read, or is another build's, is left out.
+export async function fetchReleases(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<Release[]> {
+	const raw = await fetchGithubReleases();
+	if (!raw) {
+		const latest = await fetchMetadata(LATEST_METADATA);
+		const release = latest?.tag ? asRelease(latest.tag, latest, latest.built, formatDate) : null;
+		return release ? [release] : [];
+	}
+	const listed = stable(raw).slice(0, MAX_RELEASES);
+	const releases = await Promise.all(
+		listed.map((rel) => readRelease(rel, formatDate)),
+	);
+	return releases.filter((release) => release !== null);
+}
+
+async function readRelease(rel: GithubRelease, formatDate: (iso: string) => string): Promise<Release | null> {
+	const release = asRelease(rel.tag_name, await fetchNightlyJson(rel.tag_name), rel.published_at ?? rel.created_at, formatDate);
+	return release && { ...release, assets: rel.assets.map((a) => a.name) };
+}
+
+function asRelease(tag: string, meta: Nightly | null, publishedAt: string, formatDate: (iso: string) => string): Release | null {
+	const version = releaseVersion(tag);
+	if (!version || meta?.tag !== tag || !meta.minecraft || !Array.isArray(meta.assets)) return null;
+	return {
+		version,
+		tag,
+		title: `Calcite ${version}`,
+		minecraft: meta.minecraft,
+		kind: 'release',
+		publishedAt,
+		committedDate: formatDate(meta.committed ?? publishedAt),
+		htmlUrl: releasePageUrl(tag),
+		nightly: meta,
+	};
+}
+
 export async function fetchReleaseCatalog(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<VersionLine[]> {
 	const raw = await fetchGithubReleases();
 
@@ -113,9 +208,7 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 		return fallbackCatalog(formatDate);
 	}
 
-	const valid = raw
-		.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
-		.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+	const valid = nightlies(raw);
 
 	if (valid.length === 0) {
 		return [];
@@ -180,19 +273,77 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 	return lines;
 }
 
+// The tag to serve archives of: `latest` and `nightly` are the newest nightly, `release` the newest
+// stable release, and any other tag is itself. Null is no such release, undefined that GitHub
+// didn't say.
 export async function resolveReleaseTag(tagOrAlias: string, options?: { fresh?: boolean }): Promise<string | null | undefined> {
+	if (tagOrAlias === 'release') {
+		const raw = await fetchGithubReleases(options?.fresh);
+		if (raw) return stable(raw)[0]?.tag_name ?? null;
+		const latest = (await fetchMetadata(LATEST_METADATA, options?.fresh))?.tag;
+		return latest && releaseVersion(latest) ? latest : undefined;
+	}
 	if (tagOrAlias === 'latest' || tagOrAlias === 'nightly') {
 		const raw = await fetchGithubReleases(options?.fresh);
 		if (!raw) return undefined;
 		if (raw.length > 0) {
-			const valid = raw
-				.filter((rel) => !rel.draft && isValidReleaseTag(rel.tag_name))
-				.sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at));
+			const valid = nightlies(raw);
 			const nightly = valid.find((rel) => isNightlyTag(rel.tag_name)) ?? valid[0];
 			if (nightly) return nightly.tag_name;
 		}
 		return null;
 	}
-	if (!isValidReleaseTag(tagOrAlias)) return null;
+	if (!isValidReleaseTag(tagOrAlias) && !releaseVersion(tagOrAlias)) return null;
 	return tagOrAlias;
+}
+
+/** A stable release of Calcite, whose metadata may be missing. */
+export type StableBuild = ReleaseBuild & { version: string };
+
+/** A Minecraft version Calcite has builds for, with a page of its own. */
+export interface MinecraftVersion {
+	version: string;
+	/** The newest nightly or, for a version that only gets fixes, the newest maintenance build. */
+	nightly: ReleaseBuild | null;
+	/** The stable releases for it, the newest first. */
+	stable: StableBuild[];
+	/** Whether the newest of them is Calcite's newest stable release. */
+	newestStable: boolean;
+}
+
+/** Every Minecraft version with a page that GitHub has a build for, the newest first, and whether
+ *  that's all of them. Null when GitHub doesn't say. */
+export async function fetchMinecraftVersions(formatDate: (iso: string) => string = (iso) => iso.slice(0, 10)): Promise<{ versions: MinecraftVersion[]; complete: boolean } | null> {
+	const list = await fetchGithubList();
+	if (!list) return null;
+
+	// The newest stable releases, and the last one for each older version those have pushed off.
+	const named = stable(list.all).map((rel) => ({ rel, minecraft: parseVersionFromRelease('', rel.name ?? '', null) }));
+	const picked = named.filter(({ minecraft }, i) => i < MAX_RELEASES || (minecraft && named.findIndex((other) => other.minecraft === minecraft) === i));
+	const [lines, read] = await Promise.all([
+		fetchReleaseCatalog(formatDate),
+		Promise.all(
+			picked.map(async ({ rel, minecraft }): Promise<StableBuild | null> => {
+				const release = await readRelease(rel, formatDate);
+				if (release || !minecraft) return release;
+				// Its metadata can't be read, and its title says enough.
+				const publishedAt = rel.published_at ?? rel.created_at;
+				const version = rel.tag_name.slice(1);
+				return { version, tag: rel.tag_name, title: `Calcite ${version}`, minecraft, kind: 'release', publishedAt, committedDate: formatDate(publishedAt), htmlUrl: releasePageUrl(rel.tag_name), nightly: null, assets: rel.assets.map((a) => a.name) };
+			}),
+		),
+	]);
+	const releases = read.filter((release) => release !== null);
+
+	const found = new Set([...lines.filter((line) => line.builds.length > 0).map((line) => line.version), ...releases.map((release) => release.minecraft)]);
+	const versions = [...found]
+		.filter(hasVersionPage)
+		.sort(compareVersionsDesc)
+		.map((version) => ({
+			version,
+			nightly: lines.find((line) => line.version === version)?.builds[0] ?? null,
+			stable: releases.filter((release) => release.minecraft === version),
+			newestStable: releases[0]?.minecraft === version,
+		}));
+	return { versions, complete: list.complete };
 }

@@ -6,16 +6,21 @@
 /// functions, stored records come back through their versions, `@was` names and `@migrate`, the
 /// targets a call is matched by are read once (CAL-2132), and the command specs it sends read as
 /// the host reads them (`plugin.commands`). `@override` limits a claim to the ops the host can
-/// (CAL-2717).
+/// (CAL-2717). A plugin built for a newer server keeps an `optional` handler of an event this one
+/// doesn't have from stopping its load (CAL-3404).
 module test.plugin_sdk
 
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_PATHFINDING, PROVIDER_SPAWNING, PROVIDER_TRADES, PROVIDER_WORLDGEN}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES, PROVIDER_LOOT, PROVIDER_PATHFINDING, PROVIDER_SPAWNING, PROVIDER_TRADES, PROVIDER_WORLDGEN}
+import plugin.abi_v1.{ABI_MINOR, STATUS_BAD_ARGUMENT, event_info}
+import plugin.bundle.{native_ext}
 import plugin.commands.{CommandSpec}
 import plugin.host.{CLAIM_OPS, named_claim_ops}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import std.env.{os, script, variable}
-import std.fs.{current_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, current_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.path
-import std.process.{Command, Output, which}
+import std.process.{Command, Output, current_exe}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -42,15 +47,6 @@ fn repo_root() -> String {
     }
 }
 
-fn calx_path() -> String? {
-    if let given = variable("CALX") {
-        if not given.is_empty() {
-            return some(given)
-        }
-    }
-    return which("calx")
-}
-
 fn run(calx: String, args: List<String>, dir: String) -> Output {
     return match Command.new(calx).args(args).dir(dir).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output() {
         ok(o) => o,
@@ -61,8 +57,10 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 // The plugin, using every attribute.
 fn plugin_source() -> String {
     return String(#"
-import calcite.{AbiError, Connection, EntitySnapshot, GOAL_PHASE_CAN_USE, GOAL_PHASE_TICK, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, Connection, EntitySnapshot, GOAL_PHASE_CAN_USE, GOAL_PHASE_TICK, GlobalCtx, NetCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
 import calcite.attrs.{Access, Owner, Priority, block, command, config, entity, every, event, export_service, goal, io, item, message, migrate, nbt, on, override, permission, plugin, save, session, task}
+import calcite.{Aabb, BlockPos, FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH, FACE_UP, FACE_WEST, Location, Vec3}
+import calcite.geometry
 import calcite.kit.{Argument, Delivery, Event, IoResult, PackSource, Place, Source, Text, To, packs, publish_pack, reply, tell, to_bytes, udp_messages, udp_reply}
 import std.nbt.{Tag}
 
@@ -81,6 +79,11 @@ pub struct HomesPlugin {
     also_move: AlsoMove
     on_lit: OnLit
     on_unlit: OnUnlit
+    each_region: EachRegion
+    once_a_tick: OnceATick
+    every_end: EveryEnd
+    configuring: Configuring
+    playing: Playing
     tick: Tick
     warmup: Warmup
     got: Got
@@ -190,7 +193,7 @@ pub fn sethome(ctx: RegionCtx, src: Source, name: String = "home") ! Text {
     try tell(ctx, p, Text.parse("<green>Home <white>{name}</white> set."))
 }
 
-@command("home", aliases: "h")
+@command("home", aliases: "h, homes visit", help: "Visit a home.")
 pub fn home(ctx: GlobalCtx, which: HomeName, times: i32 = 1) -> Text {
     _ = ctx
     return Text.parse("going to {which.name} x{times}")
@@ -203,7 +206,7 @@ pub fn list_homes(ctx: RegionCtx, src: Source) -> Text ! Text {
     return Text.parse("{data.homes.len()} homes")
 }
 
-@command("homecount")
+@command("homecount", aliases: "home count")
 pub fn homecount(ctx: GlobalCtx) -> Text {
     _ = ctx
     return Text.parse(String("counted with no arguments"))
@@ -232,6 +235,32 @@ pub fn on_lit(ctx: RegionCtx, e: Event) ! AbiError {
 @on("beacon:unlit")
 pub fn on_unlit(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(2, "unlit {e.id}")
+}
+
+// Fired in two scopes: a context gets its own scope's calls, and `u64` both.
+@on("tick_end")
+pub fn each_region(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "each region")
+}
+
+@on("tick_end")
+pub fn once_a_tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "once a tick")
+}
+
+@on("tick_end")
+pub fn every_end(token: u64, _e: Event) ! AbiError {
+    try GlobalCtx { token: token }.log(2, "every end")
+}
+
+@on("resource_pack_status")
+pub fn configuring(ctx: NetCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "configuring")
+}
+
+@on("resource_pack_status")
+pub fn playing(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "playing")
 }
 
 @every(ticks: 20)
@@ -381,6 +410,126 @@ pub fn marker_tag() -> Tag {
 
 pub fn marker_back(tag: Tag) -> Marker ! String {
     return try Marker.from_nbt(tag)
+}
+
+// Build these in both plugin targets. The runner calls them before it binds a host.
+fn walk(start: Vec3, end: Vec3, want: List<(i32, i32, i32)>) {
+    let count = u32.wrap(want.len())
+    assert(geometry.block_path(start, end, count - 1) == none)
+    var path = geometry.block_path(start, end, count)!
+    var left = count
+    for (x, y, z) in want {
+        assert(path.remaining() == left)
+        let at = path.next()!
+        assert(at.x == x and at.y == y and at.z == z)
+        left -= 1
+    }
+    assert(path.remaining() == 0 and path.next() == none and path.next() == none)
+    var seen = List<(i32, i32, i32)>()
+    for at in geometry.block_path(start, end, count)! { seen.push((at.x, at.y, at.z)) }
+    assert(seen == want)
+}
+
+fn block_paths() {
+    let p = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    walk(p, p, [(0, 0, 0)])
+    walk(Vec3 {}, Vec3 { x: -1.0 }, [(0, 0, 0), (-1, 0, 0)])
+    walk(Vec3 { x: -1.0 }, Vec3 {}, [(-1, 0, 0), (0, 0, 0)])
+    walk(p, Vec3 { x: 1.0, y: 1.0, z: 1.0 }, [(0, 0, 0), (0, 0, 1), (0, 1, 1), (1, 1, 1)])
+    // Its third tie comes after enough crossings for a running sum to miss it.
+    walk(p, Vec3 { x: 6.5, y: 2.5, z: 0.5 }, [(0, 0, 0), (1, 0, 0), (1, 1, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0), (4, 2, 0), (5, 2, 0), (6, 2, 0)])
+    walk(Vec3 { x: -0.5, z: -0.5 }, Vec3 { x: -2.5, z: -1.5 }, [(-1, 0, -1), (-2, 0, -1), (-2, 0, -2), (-3, 0, -2)])
+    walk(Vec3 { y: -f64.from_bits(1) }, Vec3 { y: f64.from_bits(1) }, [(0, -1, 0), (0, 0, 0)])
+    walk(Vec3 { x: 2147483646.0 }, Vec3 { x: 2147483647.5 }, [(2147483646, 0, 0), (i32.MAX, 0, 0)])
+    walk(Vec3 { y: -2147483647.0 }, Vec3 { y: -2147483648.0 }, [(0, -2147483647, 0), (0, i32.MIN, 0)])
+    let low = Vec3 { x: -2147483648.0 }
+    assert(geometry.block_path(low, Vec3 { x: 2147483647.0 }, u32.MAX) == none)
+    var long = geometry.block_path(low, Vec3 { x: 2147483646.0 }, u32.MAX)!
+    assert(long.remaining() == u32.MAX and long.next()!.x == i32.MIN and long.next()!.x == -2147483647)
+    assert(geometry.block_path(p, Vec3 { z: 2147483648.0 }, 20) == none)
+    assert(geometry.block_path(Vec3 { x: f64.NAN }, p, 20) == none)
+    assert(geometry.block_path(p, Vec3 { y: f64.NEG_INFINITY }, 20) == none)
+}
+
+pub fn geometry_checks() {
+    block_paths()
+    let zero = Vec3 {}
+    let x = Vec3 { x: 1.0 }
+    let y = Vec3 { y: 1.0 }
+    let z = Vec3 { z: 1.0 }
+    let v = Vec3 { x: 3.0, y: -4.0 }
+    assert(geometry.length(v) == 5.0 and geometry.distance_squared(v, x) == 20.0)
+    assert(geometry.dot(v, x) == 3.0 and geometry.cross(x, y).z == 1.0)
+    let by = Vec3 { x: -2.0, y: 4.0, z: 0.5 }
+    assert(geometry.distance(geometry.divide(geometry.multiply(v, by), by)!, v) == 0.0)
+    assert(geometry.divide(v, x) == none)
+    assert(geometry.in_sphere(v, zero, 5.0) and not geometry.in_sphere(v, zero, -5.0))
+    assert(geometry.normalize(zero) == none and geometry.angle(x, zero) == none)
+    assert(geometry.normalize(Vec3 { x: f64.INFINITY }) == none)
+    assert(geometry.normalize(Vec3 { y: f64.from_bits(1) })!.y == 1.0)
+    assert(geometry.is_normalized(geometry.normalize(Vec3 { x: f64.MAX, y: f64.MAX })!))
+    let turn = geometry.angle(x, z)!
+    assert((turn - 1.5707963267948966).abs() < 1.0e-12)
+    assert(geometry.distance(geometry.rotate_x(y, turn), z) < 1.0e-12)
+    assert(geometry.distance(geometry.rotate_y(z, turn), x) < 1.0e-12)
+    assert(geometry.distance(geometry.rotate_z(x, turn), y) < 1.0e-12)
+    let axis = geometry.scale(z, 3.0)
+    assert(geometry.distance(geometry.rotate(x, axis, turn)!, y) < 1.0e-12)
+    assert(geometry.rotate(x, zero, turn) == none and geometry.rotate_raw(x, axis, turn).y == 3.0)
+
+    let at = Location { world: 7, x: -0.25, y: 64.0, z: -2.0, yaw: 90.0f32 }
+    let pos = geometry.block_at(geometry.position(at))!
+    assert(pos.x == -1 and pos.y == 64 and pos.z == -2 and geometry.block_center(pos).x == -0.5)
+    assert(geometry.block_at(Vec3 { x: 2147483648.0 }) == none and geometry.block_at(Vec3 { z: f64.NAN }) == none)
+    let next = geometry.offset(at, v)
+    assert(next.world == at.world and next.yaw == at.yaw and at.x == -0.25)
+    assert(geometry.location_distance(at, next)! == 5.0 and geometry.location_distance_squared(at, next)! == 25.0)
+    assert(geometry.location_distance(at, Location {}) == none and geometry.location_distance_squared(at, Location {}) == none)
+    assert(geometry.normalize_yaw(-540.0f32) == -180.0f32 and geometry.normalize_pitch(101.0f32) == 90.0f32)
+    assert(geometry.direction(at).x == -1.0 and geometry.facing(at, zero) == none)
+    let up = geometry.facing(at, y)!
+    assert(up.yaw == at.yaw and up.pitch == -90.0f32)
+    assert(geometry.distance(geometry.direction(geometry.facing(at, by)!), geometry.normalize(by)!) < 1.0e-6)
+
+    let box = geometry.block_bounds(BlockPos {})
+    let top = geometry.high(box)
+    let mid = geometry.center(box)
+    assert(geometry.volume(geometry.bounds(top, zero)) == 1.0 and geometry.size(box).x == 1.0)
+    assert(geometry.contains(box, zero) and not geometry.contains(box, top) and geometry.in_box(top, zero, top))
+    let beside = geometry.shift(box, x)
+    assert(geometry.contains(beside, x) and not geometry.overlaps(box, beside) and geometry.intersection(box, beside) == none)
+    let both = geometry.union(box, beside)
+    assert(geometry.encloses(both, box) and geometry.encloses(both, beside) and geometry.volume(both) == 2.0)
+    assert(geometry.volume(geometry.intersection(box, geometry.shift(box, mid))!) == 0.125)
+    let shrunk = geometry.expand(box, geometry.scale(top, -2.0))
+    assert(shrunk.min_x == 0.5 and shrunk.max_x == 0.5 and geometry.overlaps(box, shrunk) and geometry.overlaps(shrunk, box))
+    for (height, inside) in [(0.0, false), (0.5, true), (1.0, false)] {
+        let sheet = Aabb { min_x: -1.0, min_y: height, min_z: -1.0, max_x: 2.0, max_y: height, max_z: 2.0 }
+        assert(geometry.overlaps(box, sheet) == inside and (geometry.intersection(box, sheet) != none) == inside)
+    }
+    let moved = geometry.expand_toward(box, by)
+    assert(moved.min_x == -2.0 and moved.max_y == 5.0 and moved.max_z == 1.5)
+    assert(geometry.expand_toward(box, by, -1.0).min_x == 1.0)
+
+    for (outward, face) in [(x, FACE_EAST), (y, FACE_UP), (z, FACE_SOUTH), (geometry.scale(x, -1.0), FACE_WEST), (geometry.scale(y, -1.0), FACE_DOWN), (geometry.scale(z, -1.0), FACE_NORTH)] {
+        let start = geometry.add(mid, outward)
+        let ray = geometry.scale(outward, -4.0)
+        let hit = geometry.ray_trace(box, start, ray, 0.5)!
+        assert(hit.face == face and hit.distance == 0.5)
+        let exit = geometry.ray_trace(box, mid, outward, 0.5)!
+        assert(exit.face == face and geometry.distance(exit.point, hit.point) == 0.0)
+        assert(geometry.ray_trace(box, start, ray, 0.49) == none and geometry.ray_trace(box, mid, outward, 0.49) == none)
+        assert(geometry.ray_trace(box, start, outward, 3.0) == none)
+    }
+    assert(geometry.ray_trace(box, x, x, 0.0)!.face == FACE_EAST)
+    assert(geometry.ray_trace(box, Vec3 { x: -1.0, y: 1.0 }, x, 1.0)!.point.x == 0.0)
+    assert(geometry.ray_trace(box, Vec3 { x: -1.0, y: 1.1 }, x, 1.0) == none)
+    assert(geometry.ray_trace(box, geometry.scale(top, -1.0), top, 2.0)!.face == FACE_WEST)
+    assert(geometry.ray_trace(box, mid, zero, 9.0) == none and geometry.ray_trace(box, mid, x, -1.0) == none)
+    assert(geometry.ray_trace(box, Vec3 { x: -3.0, y: 0.5, z: 0.5 }, x, f64.INFINITY)!.distance == 3.0)
+    assert(geometry.ray_trace(box, x, geometry.scale(x, -1.0), 0.0)!.face == FACE_EAST)
+    assert(geometry.ray_trace(box, mid, x, f64.NAN) == none and geometry.ray_trace(box, mid, Vec3 { x: f64.INFINITY }, 3.0) == none)
+    assert(geometry.ray_trace(Aabb { min_y: 1.0 }, zero, y, 2.0) == none)
 }
 "#)
 }
@@ -587,6 +736,8 @@ void test_host_bind(void) {
     table.plugin_id = h_plugin_id;
     table.invocation_input = h_input;
     table.invocation_output = h_output;
+    table.handshake_read = h_input;
+    table.handshake_replace = h_output;
     table.scratch_read = h_scratch;
     table.event_fire = h_fire;
     table.text_parse = h_text_parse;
@@ -624,8 +775,12 @@ size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap 
 // The program that runs the plugin's generated code against the C host, printing what happens.
 fn runner_source() -> String {
     return String(#"
-import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
-import calcite.kit.{Configured, Nbt, Part, decode_record, encode_record, publish_targets}
+import calcite.kit.{CommandInput, arg_parsed, pattern_arg}
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, EVENT_RESOURCE_PACK_STATUS, EVENT_TICK_END, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
+import calcite.kit.{Configured, Nbt, Part, Request, SqlValue, bytes_of, decode_record, encode_record, from_bytes, publish_targets, signed}
+import calcite.{STATUS_BAD_LAYOUT}
+import calcite.handshake.{server_hostname, set_server_hostname}
+import calcite.population.{Populator, population_config, window}
 import std.nbt.{decode_any}
 
 extern "C" fn test_host_bind()
@@ -640,6 +795,7 @@ extern "C" fn test_host_output(out: *u8, cap: usize) -> usize
 const REGION: u64 = 0x0100000000000001
 const GLOBAL: u64 = 0x0200000000000001
 const WORLDGEN: u64 = 0x0300000000000001
+const NET: u64 = 0x0400000000000001
 const LOAD: u64 = 0x1200000000000001
 const STEVE: u64 = 0x0100000100000001
 const PROVIDER_HANDLE: u64 = 0x0f00000100000007
@@ -659,11 +815,73 @@ fn goal_input(phase: u32, health: f32) -> List<u8> {
 }
 
 // What the plugin last wrote as its output, as bytes.
-fn answer() -> List<u8> {
-    var buf: List<u8> = [0u8; 16]
+fn answer(capacity: usize = 16) -> List<u8> {
+    var buf: List<u8> = [0u8; capacity]
     let n = unsafe { test_host_output(buf.as_mut_ptr(), buf.len()) }
     buf.truncate(n)
     return buf
+}
+
+// Keep the original VarInt bytes even for a client that used a longer encoding.
+fn hostname_packet(length: List<u8>, field: String) -> List<u8> {
+    var body: List<u8> = [139, 134, 0]
+    body.extend(length.copy())
+    body.extend(field.to_bytes())
+    body.extend([0x12u8, 0x34, 0x83, 0])
+    return body
+}
+
+fn handshake_names() {
+    let ctx = NetCtx { token: NET }
+    let malformed: List<List<u8>> = [
+        [], [128], [128, 128, 128, 128, 16, 0, 0, 0, 2], [1, 128], [1, 255, 255, 255, 255, 15, 0, 0, 2],
+        [1, 3, 97, 0, 0, 2], [1, 1, 97, 0, 0], [1, 1, 255, 0, 0, 2], [1, 0, 0, 0, 0],
+        [1, 0, 0, 0, 4], [1, 0, 0, 0, 2, 0], [1, 0, 0, 0, 128],
+        hostname_packet([129, 8], "a".repeat(1025)), hostname_packet([129, 24], "x".repeat(3073)),
+    ]
+    for data in malformed {
+        give(data.copy())
+        let err(read) = server_hostname(ctx) else panic("read a malformed handshake")
+        let err(write) = set_server_hostname(ctx, "new") else panic("changed a malformed handshake")
+        assert(read.code == STATUS_BAD_LAYOUT and write.code == STATUS_BAD_LAYOUT)
+    }
+    let tail = "?a=b\u{0}m\u{0}\u{0}"
+    give(hostname_packet([139, 0], "old{tail}"))
+    assert(server_hostname(ctx)! == "old")
+    for bad in [String(), String("a?b"), String("a\u{0}b"), String("a:4"), String("a%00"), String("x\t"), String("x&y"), String("x/y"), String("a b"), "a".repeat(1017), "\u{10400}".repeat(509)] {
+        let err(e) = set_server_hostname(ctx, bad.copy()) else panic("accepted a bad host")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    assert(grab(0).is_empty(), "invalid names do not queue a write")
+    set_server_hostname(ctx, "new")!
+    assert(answer(4096) == hostname_packet([139, 0], "new{tail}"))
+    // The first name again undoes the change before it.
+    set_server_hostname(ctx, "old")!
+    assert(answer(4096) == hostname_packet([139, 0], "old{tail}"))
+    let wide = "界".repeat(1016)
+    set_server_hostname(ctx, wide)!
+    assert(answer(4096) == hostname_packet([240, 23], "{wide}{tail}"))
+    let astral = "\u{10400}".repeat(508)
+    set_server_hostname(ctx, astral)!
+    assert(answer(4096) == hostname_packet([248, 15], "{astral}{tail}"))
+    let full = "界".repeat(1024)
+    give(hostname_packet([128, 24], full))
+    assert(server_hostname(ctx)! == full)
+    set_server_hostname(ctx, "A-b.c_4")!
+    assert(answer(4096) == hostname_packet([7], "A-b.c_4"))
+    give(hostname_packet([6], "old\u{0}?x"))
+    assert(server_hostname(ctx)! == "old")
+    set_server_hostname(ctx, "x")!
+    assert(answer(4096) == hostname_packet([4], "x\u{0}?x"))
+    let suffix = "?\u{10400}\u{0}"
+    give(hostname_packet([7], "a{suffix}"))
+    let err(long) = set_server_hostname(ctx, "h".repeat(1021)) else panic("ignored UTF-16 suffix length")
+    assert(long.code == STATUS_BAD_ARGUMENT)
+    let exact = "b".repeat(1020)
+    set_server_hostname(ctx, exact)!
+    assert(answer(4096) == hostname_packet([130, 8], "{exact}{suffix}"))
+    _ = grab(0)
+    give([])
 }
 
 fn grab(which: i32) -> String {
@@ -680,9 +898,12 @@ fn grab(which: i32) -> String {
     return String.from_utf8(buf) ?? String("<not utf-8>")
 }
 
-fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, str)?) -> List<u8> {
+fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, str)?, second: str = "") -> List<u8> {
     var m = LinkedMap<String, Tag>()
     m.insert(String("command"), Tag.String(String(name)))
+    if not String(second).is_empty() {
+        m.insert("path", Tag.List([Tag.String(String(name)), Tag.String(String(second))]))
+    }
     m.insert(String("sender"), Tag.String(String(sender)))
     m.insert(String("player"), Tag.Long(i64.wrap(STEVE)))
     var a = LinkedMap<String, Tag>()
@@ -697,6 +918,24 @@ fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, 
         m.insert(String("suggest"), Tag.Compound(s))
     }
     return to_bytes(Tag.Compound(m))
+}
+
+fn pattern_args() {
+    let pattern = "[a-z]\{1,8\}"
+    let Tag.Compound(arg) = pattern_arg("which", pattern, some(Text.parse("<red>Pick a name")), true) else panic("pattern spec")
+    assert(arg["name"] == Tag.String("which") and arg["parser"] == Tag.String("pattern") and arg["suggest"] == Tag.String("ask_server"))
+    let Tag.Compound(props) = arg["props"] else panic("pattern props")
+    assert(props["pattern"] == Tag.String(String(pattern)) and props["error"] == Tag.String("<red>Pick a name"))
+    let Tag.Compound(plain) = pattern_arg("which", pattern, none) else panic("plain pattern spec")
+    let Tag.Compound(defaults) = plain["props"] else panic("plain pattern props")
+    assert(not defaults.contains("error") and not plain.contains("suggest"))
+    let good = CommandInput.read(command_input("home", "player", [("which", Tag.String("base"))], none))!
+    let ok(value) = arg_parsed<HomeName>(good, "which") else panic("valid home")
+    let chosen_home = value else panic("missing home")
+    assert(chosen_home.name == "base")
+    let bad = CommandInput.read(command_input("home", "player", [("which", Tag.String("bad"))], none))!
+    let err(reason) = arg_parsed<HomeName>(bad, "which") else panic("invalid home")
+    assert(reason.markup == "a home can't be called bad")
 }
 
 fn call(token: u64, kind: u32, target: u64, input: List<u8>) -> i32 {
@@ -714,8 +953,164 @@ fn deliver(expected: Tag) -> i32 {
     return call(GLOBAL, CALL_KIND_MESSAGE, u64(unsafe { test_host_channel() }), bytes)
 }
 
+// What an operation came to in `m`, whose `key` holds `want`: read as the kit reads it, and byte
+// by byte out of its tag.
+fn same_bytes(m: LinkedMap<String, Tag>, key: str, want: List<u8>) -> IoResult {
+    let raw = to_bytes(Tag.Compound(m.copy()))
+    let Tag.Compound(back) = from_bytes(raw)! else panic("a result that isn't a compound")
+    let Tag.ByteArray(a) = back[String(key)] else panic("{key} isn't a byte array")
+    var slow = List<u8>()
+    for x in a { slow.push(u8.wrap(x)) }
+    let r = IoResult.read(raw)!
+    assert(slow == want and r.data == want, "{want.len()} bytes of {key} came out as {r.data.len()}")
+    return r
+}
+
+fn refused(bytes: List<u8>, why: str) {
+    match IoResult.read(bytes) {
+        ok(_) => panic("{bytes} was read"),
+        err(e) => assert(e == why, "{bytes}: {e}"),
+    }
+}
+
+// A compound's field: its kind, its name and what it holds, as bytes.
+fn field_bytes(kind: u8, name: str, holds: List<u8>) -> List<u8> {
+    var out: List<u8> = [kind, 0, u8.wrap(name.len())]
+    for i in 0..name.len() { out.push(name.byte_at(i)) }
+    out.extend(holds)
+    return out
+}
+
+fn result_of(fields: List<List<u8>>) -> List<u8> {
+    var out: List<u8> = [10u8]
+    for f in fields { out.extend(f) }
+    out.push(0)
+    return out
+}
+
+fn result_bytes() {
+    let worked = (String("ok"), Tag.Byte(1))
+    for n in [0usize, 1, 3, 255, 256, 257, 70000, 1048579] {
+        var bytes = List<u8>()
+        for i in 0..n { bytes.push(u8.wrap(i * 7 + i / 256)) }
+        assert(bytes_of(Tag.ByteArray(signed(bytes)))! == bytes, "{n} bytes through a tag")
+        // A file's, with its fields either way round.
+        let data = (String("data"), Tag.ByteArray(signed(bytes)))
+        for pairs in [[worked.copy(), data.copy()], [data.copy(), worked.copy()]] {
+            var file = LinkedMap<String, Tag>()
+            for (k, v) in pairs { file.insert(k.copy(), v.copy()) }
+            let r = same_bytes(file, "data", bytes)
+            assert(r.ok and r.error.is_empty() and r.headers.is_empty() and r.pack == none)
+        }
+        // An HTTP response's, between other fields, one of which has a `data` of its own.
+        var header = LinkedMap<String, Tag>()
+        header.insert(String("name"), Tag.String(String("body")))
+        header.insert(String("value"), Tag.String(String("data")))
+        var inner = LinkedMap<String, Tag>()
+        inner.insert(String("data"), Tag.ByteArray([1i8]))
+        var http = LinkedMap<String, Tag>()
+        http.insert(String("ok"), Tag.Byte(1))
+        http.insert(String("status"), Tag.Int(404))
+        http.insert(String("inner"), Tag.Compound(inner))
+        http.insert(String("headers"), Tag.List([Tag.Compound(header)]))
+        http.insert(String("body"), Tag.ByteArray(signed(bytes)))
+        http.insert(String("name"), Tag.String(String("last")))
+        let r = same_bytes(http, "body", bytes)
+        assert(r.ok and r.status == 404 and r.pack_name == "last" and r.headers == [(String("body"), String("data"))])
+        // A query's blob, and what a request sends.
+        let blob = SqlValue.Blob(bytes.copy())
+        let SqlValue.Blob(cell) = SqlValue.from_nbt(blob.to_nbt())! else panic("the blob is something else")
+        assert(cell == bytes, "{n} bytes of a blob")
+        let Tag.Compound(sent) = Request.post(String("u"), bytes.copy()).to_nbt() else panic("the request isn't a compound")
+        assert(bytes_of(sent[String("body")])! == bytes, "{n} bytes of a request")
+    }
+    // A failed operation, and one that worked and has no bytes.
+    var failed = LinkedMap<String, Tag>()
+    failed.insert(String("ok"), Tag.Byte(0))
+    failed.insert(String("error"), Tag.String(String("no such file")))
+    let f = IoResult.read(to_bytes(Tag.Compound(failed)))!
+    assert(not f.ok and f.error == "no such file" and f.data.is_empty())
+    let bare = IoResult.read([10u8, 1, 0, 2, 111, 107, 1, 0])!
+    assert(bare.ok and bare.data.is_empty())
+    // `data` goes before `body`, whichever comes first, and the last of a field that's there twice
+    // counts, whatever the one before it is.
+    for (name, other) in [("data", "body"), ("body", "data")] {
+        let one = field_bytes(7, name, [0, 0, 0, 1, 5])
+        let two = field_bytes(7, other, [0, 0, 0, 1, 6])
+        let first: u8 = if name == "data" { 5 } else { 6 }
+        assert(IoResult.read(result_of([one.copy(), two]))!.data == [first], "{name} and then {other}")
+        let not_bytes = field_bytes(1, name, [1])
+        assert(IoResult.read(result_of([not_bytes.copy(), one.copy()]))!.data == [5u8], "a second {name}")
+        assert(IoResult.read(result_of([field_bytes(7, name, [0, 0, 0, 1, 9]), one.copy()]))!.data == [5u8], "two of {name}")
+        refused(result_of([one, not_bytes]), "BYTE where a byte array was expected")
+    }
+    // What isn't a result, whole or cut short anywhere in its bytes, is refused as before.
+    let whole: List<u8> = [10u8, 7, 0, 4, 100, 97, 116, 97, 0, 0, 0, 2, 5, 250, 0]
+    assert(IoResult.read(whole)!.data == [5u8, 250])
+    for n in 0..whole.len() {
+        let err(_) = IoResult.read(whole[..n].copy()) else panic("the first {n} bytes of a result were read")
+    }
+    let broken = "the result isn't NBT (bad_layout)"
+    refused([10, 7, 0, 4, 100, 97, 116, 97, 255, 255, 255, 255, 0], broken)
+    refused([10, 99, 0, 0, 0], broken)
+    refused([99], broken)
+    refused([1, 1], "BYTE where a compound was expected")
+    refused([10, 1, 0, 4, 100, 97, 116, 97, 1, 0], "BYTE where a byte array was expected")
+    println("result bytes match")
+}
+
+// Each origin reads the previous write and advances one shared stream.
+struct Pass {
+    blocks: [i32; 3] = [0; 3]
+    draw: i32 = 0
+}
+
+impl Populator for Pass {
+    fn populate(mut self, x: i32, z: i32) ! AbiError {
+        if z != -1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.draw += 1
+        let i = usize.wrap(x + 3)
+        self.blocks[i + 1] = self.blocks[i] + self.draw
+    }
+}
+
+fn population_order() {
+    let kept = population_config(0, -1, 2, 1, [(-1, 0), (0, 0)])!
+    // Request the last output first, then rebuild the window for its neighbor and a retry.
+    for x in [-1, -2, -1] {
+        let w = window(kept, x, -1)!
+        assert(w.x == -2 and w.z == -1, "wrong window")
+        let pass = w.run(Pass {})!
+        assert(pass.blocks == [0, 1, 3], "lost a neighbor write or restarted the stream")
+    }
+    let other = population_config(0, -1, 2, 1, [(0, 0), (-1, 0)])!
+    assert(window(other, -1, -1)!.run(Pass {})!.blocks == [0, 2, 1], "reordered the origins")
+    let bad_row = population_config(0, -1, 2, 1, [(-1, 0), (0, 1)])!
+    if let ok(_) = window(bad_row, -1, -1)!.run(Pass {}) { panic("returned a partial pass") }
+
+    var broken = kept.copy()
+    broken.push(0)
+    if let ok(_) = window(broken, 0, 0) { panic("truncated origin") }
+    broken = kept.copy()
+    broken[9] = 0
+    if let ok(_) = window(broken, 0, 0) { panic("empty window") }
+    if let ok(_) = window(kept, 2147483647, 0) { panic("wrapped the outer ring") }
+    if let ok(_) = window(kept, -2147483648, 0) { panic("wrapped the lower ring") }
+    if let ok(_) = window([], 0, 0) { panic("no plan") }
+    if let ok(_) = window(kept[..11].copy(), 0, 0) { panic("no origins") }
+    let wide = window(population_config(-3, 5, 254, 254, [(-1, -1), (254, 254)])!, -4, 4)!
+    assert(wide.x == -257 and wide.z == -249 and wide.width == 254 and wide.depth == 254, "wrong wide window")
+    if let ok(_) = population_config(0, 0, 2, 1, [(0, 0), (0, 0)]) { panic("duplicate origin") }
+    if let ok(_) = population_config(0, 0, 2, 1, [(0, 2)]) { panic("origin outside the ring") }
+}
+
 fn main() {
+    geometry_checks()
+    println("geometry checks passed")
+    population_order()
+    result_bytes()
     unsafe { test_host_bind() }
+    handshake_names()
     println("load {calcite_v1_on_load(LOAD)}")
     println(grab(0))
     println("SPECS")
@@ -751,6 +1146,7 @@ fn main() {
     }
     print(Config.config_default_text())
     println("manifest {HomesPlugin.manifest().replace("\n", "|")}")
+    pattern_args()
     // A command from Steve: his record, read, changed and stored, then told.
     println("sethome {call(REGION, CALL_KIND_COMMAND, 7, command_input("sethome", "player", [("name", Tag.String(String("base")))], none))}")
     println(grab(0))
@@ -769,6 +1165,11 @@ fn main() {
     println("homecount {call(GLOBAL, CALL_KIND_COMMAND, 10, command_input("homecount", "console", [], none))}")
     println(grab(0))
     println("suggest {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("home", "player", [], some(("which", "ba"))))}")
+    println("root suggestions {grab(2)}")
+    _ = grab(0)
+    println("nested {call(GLOBAL, CALL_KIND_COMMAND, 10, command_input("home", "console", [], none, "count"))}")
+    assert(grab(0).trim().ends_with("reply 0 counted with no arguments"), "the nested alias must reply itself")
+    println("path suggest {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("homes", "player", [], some(("which", "ca")), "visit"))}")
     println("suggested {grab(2)}")
     _ = grab(0)
     var moved = LinkedMap<String, Tag>()
@@ -821,10 +1222,13 @@ fn main() {
         let reads = unsafe { test_host_target_reads() }
         println("{label} {status} read its targets {reads} times, {grab(0).trim()}")
     }
+    for (label, token, fired) in [("global end", GLOBAL, EVENT_TICK_END), ("region end", REGION, EVENT_TICK_END), ("net pack", NET, EVENT_RESOURCE_PACK_STATUS), ("region pack", REGION, EVENT_RESOURCE_PACK_STATUS)] {
+        println("{label} {call(token, CALL_KIND_EVENT, u64(fired), [])}: {grab(0).trim().replace("\n", ", ")}")
+    }
     unsafe { test_host_persistence(0) }
     println("load_nopersist {calcite_v1_on_load(LOAD)}")
     _ = grab(0)
-    for scope in [WORLDGEN, 0x0400000000000001u64, REGION] {
+    for scope in [WORLDGEN, NET, REGION] {
         // A service call carries the caller's ID, "x", after the function index.
         let provider_in: List<u8> = [0u8, 0, 0, 0, 4, 3]
         let service_in: List<u8> = [0u8, 0, 0, 0, 1, 120, 4, 3]
@@ -874,6 +1278,10 @@ fn sdk_package(dir: String, sdk: String, name: str, c: bool) -> String {
 }
 
 fn builds(calx: String, sdk: String, scratch: String) {
+    for file in ["transfer", "energy", "permissions", "item_records", "blocks", "placed_blocks", "sounds", "item_names", "payloads"] {
+        let tested = run(calx.copy(), [String("test"), "plugins/sdk/{file}.calx"], repo_root())
+        check(tested.status.success(), "the tests of calcite.{file}:\n{tested.text()}{tested.error_text()}")
+    }
     let example = sdk_package(scratch.copy(), sdk, "example", false)
     let design = read_text(path.join(repo_root(), "docs/plugins/DESIGN.md"))! ?? panic("missing design doc")
     let sample = design.split("### 4.3 Example plugin")[1].split("```calx")[1].split("```")[0].copy()
@@ -885,11 +1293,9 @@ fn builds(calx: String, sdk: String, scratch: String) {
     let lib = if os() == "windows" { "out/homes.dll" } else if os() == "macos" { "out/libhomes.dylib" } else { "out/libhomes.so" }
     let native = run(calx.copy(), [String("build"), String("--plugin"), String("homes.calx"), String("-o"), String(lib)], p.copy())
     check(native.status.success() and is_file(path.join(p.copy(), lib)), "a plugin using every attribute builds as a native --plugin:\n{native.text()}{native.error_text()}")
-    if which("wasm-ld") != none {
+    if has_wasm_ld() {
         let wasm = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("homes.calx"), String("-o"), String("out/homes.wasm")], p.copy())
         check(wasm.status.success() and is_file(path.join(p.copy(), "out/homes.wasm")), "and for wasm32:\n{wasm.text()}{wasm.error_text()}")
-    } else {
-        println("no wasm-ld, so the wasm32 build is left out")
     }
     let expanded = run(calx.copy(), [String("expand"), String("homes.calx")], p.copy())
     let shown = expanded.text()
@@ -899,7 +1305,7 @@ fn builds(calx: String, sdk: String, scratch: String) {
 // `@override` takes every op the host can limit a claim of each kind to, and no other. A
 // `worldgen` claim's are its `stages`.
 fn claim_ops(calx: String, p: String) {
-    let kinds = [("combat", PROVIDER_COMBAT), ("block_rules", PROVIDER_BLOCK_RULES), ("fluid_rules", PROVIDER_FLUID_RULES), ("spawning", PROVIDER_SPAWNING), ("trades", PROVIDER_TRADES), ("pathfinding", PROVIDER_PATHFINDING)]
+    let kinds = [("combat", PROVIDER_COMBAT), ("block_rules", PROVIDER_BLOCK_RULES), ("fluid_rules", PROVIDER_FLUID_RULES), ("spawning", PROVIDER_SPAWNING), ("trades", PROVIDER_TRADES), ("loot", PROVIDER_LOOT), ("pathfinding", PROVIDER_PATHFINDING)]
     for (kind, _) in CLAIM_OPS {
         check(kind == PROVIDER_WORLDGEN or kinds.any(|k| k.1 == kind), "provider kind {kind} has ops the host can limit, so `@override` and this test need them")
     }
@@ -997,7 +1403,7 @@ fn refusals(calx: String, sdk: String, scratch: String) {
     let p = sdk_package(scratch.copy(), sdk, "wrong", false)
     claim_ops(calx.copy(), p.copy())
     names_in_use(calx.copy(), p.copy())
-    let head = String("import calcite.[[AbiError, EntitySnapshot, GlobalCtx, RegionCtx, WorldgenCtx]]\nimport calcite.attrs.[[Access, block, command, config, entity, event, every, export_fn, export_service, generator, goal, io, item, migrate, on, on_reload, override, permission, plugin, rpc_method, save, service_fn, task]]\nimport calcite.kit.[[Event, IoResult, Text]]\nimport std.nbt.[[Tag]]\n\n")
+    let head = String("import calcite.[[AbiError, EntitySnapshot, GlobalCtx, RegionCtx, WorldgenCtx]]\nimport calcite.attrs.[[Access, Priority, block, command, config, entity, event, every, export_fn, export_service, generator, goal, io, item, migrate, on, on_reload, override, permission, plugin, rpc_method, save, service_fn, task]]\nimport calcite.kit.[[Event, IoResult, Text]]\nimport std.nbt.[[Tag]]\n\n")
     let cases: List<(str, str)> = [
         ("@save\npub struct S [[\n    pub a: i32\n]]\n", "so `a` needs one"),
         ("@config\npub struct C [[\n    pub when: Tag = Tag.End\n]]\n", "mark it `@derived`"),
@@ -1011,7 +1417,32 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@event(\"a..b\")\npub struct E [[\n    pub n: i32 = 0\n]]\n", "each `.` between two parts"),
         ("@event(\".start\")\npub struct E [[\n    pub n: i32 = 0\n]]\n", "each `.` between two parts"),
         ("@on(\"1owner:moved\")\npub fn h(ctx: GlobalCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "its plugin's ID, `:` and the event's name"),
+        // A built-in event's handler takes the context of a scope it's fired in.
+        ("@on(\"tick_start\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `tick_start` in the global phase only, so `h` takes `GlobalCtx`, not `RegionCtx`"),
+        ("@on(\"player_join\")\npub fn h(ctx: GlobalCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `player_join` in a region only, so `h` takes `RegionCtx`, not `GlobalCtx`"),
+        ("@on(\"status_ping\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `status_ping` in the net scope only, so `h` takes `NetCtx`, not `RegionCtx`"),
+        ("@on(\"tick_end\")\npub fn h(ctx: NetCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `tick_end` in a region and in the global phase, so `h` takes `RegionCtx`, `GlobalCtx` or `u64`, not `NetCtx`"),
+        ("@on(\"command_preprocess\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "the server fires `command_preprocess` in a region and in the global phase, and it can be cancelled, so a handler must not miss any call: `h` takes `u64`, which gets them all, not `RegionCtx`; `player` is missing for the console's commands"),
+        ("@on(\"player_joined\")\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "there's no built-in event `player_joined`"),
+        ("@on(\"player_brake_check\", required: false)\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "there's no built-in event `player_brake_check`"),
+        // Only a handler that can stop a break can say that breaks go on without it.
+        ("@on(\"block_break\", required: false)\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "`required: false` is for a `player_break_check` handler that can cancel, not `h`"),
+        ("@on(\"player_break_check\", priority: Priority.Observe, required: false)\npub fn h(ctx: RegionCtx, e: Event) ! AbiError [[\n    _ = ctx\n    _ = e\n]]\n", "`required: false` is for a `player_break_check` handler that can cancel, not `h`"),
         ("@command(\"go\")\npub fn go(ctx: RegionCtx, a: i32 = 1, b: i32) ! Text [[\n    _ = ctx\n    _ = a\n    _ = b\n]]\n", "comes after an optional one"),
+        ("@command(\"go\", help: \"a\\tb\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "contains a control character"),
+        ("@command(\"go\", help: \"a\\u[[85]]b\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "contains a control character"),
+        ("@command(\"go\", help: \"a\\u[[a7]]b\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "or section sign"),
+        ("@command(\"go\", help: \"a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "exceeds eight lines"),
+        ("@command(\"go\", help: \"@TOO_MUCH_HELP@\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "exceeds eight lines"),
+        ("@command(\"go\", parsers: \"n=time\")\npub fn go(ctx: RegionCtx, n: String) [[\n    _ = ctx\n    _ = n\n]]\n", "needs `n` to have type `i32`"),
+        ("@command(\"go\", parsers: \"n=duration\")\npub fn go(ctx: RegionCtx, n: i32) [[\n    _ = ctx\n    _ = n\n]]\n", "no parser named `duration`"),
+        ("@command(\"go\", parsers: \"x=time\")\npub fn go(ctx: RegionCtx, n: i32) [[\n    _ = ctx\n    _ = n\n]]\n", "no argument named `x`"),
+        ("@command(\"go\", parsers: \"n=time,n=team_color\")\npub fn go(ctx: RegionCtx, n: i32) [[\n    _ = ctx\n    _ = n\n]]\n", "names two parsers for `n`"),
+        ("@command(\"go\", parsers: \"n:time\")\npub fn go(ctx: RegionCtx, n: i32) [[\n    _ = ctx\n    _ = n\n]]\n", "need argument=parser pairs"),
+        ("@command(\"go\", parsers: \"ctx=time\")\npub fn go(ctx: RegionCtx, n: i32) [[\n    _ = ctx\n    _ = n\n]]\n", "no argument named `ctx`"),
+        ("@command(\"go  home\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "1 to 64 characters per word"),
+        ("@command(\"go\", aliases: \"go /back\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "cannot use"),
+        ("@command(\"a b c d e f g h i\")\npub fn go(ctx: RegionCtx) [[\n    _ = ctx\n]]\n", "one to eight words"),
         ("@command(\"go\")\npub fn go(n: i32) [[\n    _ = n\n]]\n", "a context"),
         ("@command(\"go\")\npub fn go(ctx: GlobalCtx) -> i32 [[\n    _ = ctx\n    return 1\n]]\n", "returns nothing or `Text`"),
         ("@migrate\nfn m(x: String) [[\n    _ = x\n]]\n", "goes on `fn m(from: i32"),
@@ -1019,14 +1450,13 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@goal(\"minecraft:zombie\", priority: 1)\npub fn g(ctx: GlobalCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "`@goal` goes on `fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`"),
         ("@goal(\"minecraft:zombie\", priority: -1)\npub fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "`@goal`'s priority is 0 or more, not -1"),
         ("@goal(\"minecraft:zombie\", priority: 1, flags: 16)\npub fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "added together, not 16"),
-        ("@override(\"mob_ai\", target: \"minecraft:zombie\", ops: 1)\npub fn z(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, not a `mob_ai` one"),
+        ("@override(\"mob_ai\", target: \"minecraft:zombie\", ops: 1)\npub fn z(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `loot`, `spawning`, `trades` or `pathfinding` claim, not a `mob_ai` one"),
         ("@override(\"block_rules\", target: \"minecraft:stone\", ops: 8)\npub fn z(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`ops` in `@override` is `1 << op` for each of `block_rules`'s ops 0 to 2, added together, not 8"),
 
         // A mask naming no op is refused, not taken for every op as leaving `ops` out is.
         ("@override(\"combat\", ops: 0)\npub fn z(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`ops` in `@override` is `1 << op` for each of `combat`'s ops 0 to 5, added together, not 0"),
-        ("@generator(target: \"*\", version: \"1\", stages: 4)\npub fn land(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`@generator` goes on `fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`"),
-        ("@generator(target: \"*\", version: \"1\", stages: 128)\npub fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`stages` in `@generator` must name at least one chunk stage, not 128"),
-        ("@generator(target: \"*\", version: \"\", stages: 4)\npub fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`version` in `@generator` has 1 to 64 bytes"),
+        ("@generator(target: \"*\", stages: 4)\npub fn land(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`@generator` goes on `fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`"),
+        ("@generator(target: \"*\", stages: 128)\npub fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`stages` in `@generator` must name at least one chunk stage, not 128"),
         ("@block(\"a:b\")\npub struct B [[\n    pub n: i32 = 1\n]]\n", "needs its values as `@range(min, max)`"),
         ("@block(\"a:b\")\npub struct B [[\n    @range(0, 3)\n    pub n: i32 = 5\n]]\n", "outside `@range(0, 3)`"),
         ("@block(\"a:b\")\npub struct B [[\n    @values(\"x\")\n    pub s: String = \"y\"\n]]\n", "isn't one of its `@values`"),
@@ -1103,7 +1533,7 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@on_reload\npub fn reloaded(ctx: GlobalCtx, previous: String) [[\n    _ = ctx\n    _ = previous\n]]\n", "`reloaded` is an `@on_reload` handler that no `@plugin` struct lists, so it never runs: add `reloaded: Reloaded`"),
         ("@io\npub fn done(ctx: GlobalCtx, r: IoResult) [[\n    _ = ctx\n    _ = r\n]]\n", "`done` is an `@io` handler that no `@plugin` struct lists, so it never runs: add `done: Done`"),
         ("@override(\"mob_ai\")\npub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`zombies` is an `@override` provider that no `@plugin` struct lists, so it never runs: add `zombies: Zombies`"),
-        ("@generator(target: \"*\", version: \"1\", stages: 4)\npub fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`land` is a `@generator` that no `@plugin` struct lists, so it never runs: add `land: Land`"),
+        ("@generator(target: \"*\", stages: 4)\npub fn land(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    _ = op\n    return input.copy()\n]]\n", "`land` is a `@generator` that no `@plugin` struct lists, so it never runs: add `land: Land`"),
         ("@goal(\"minecraft:zombie\", priority: 1)\npub fn guard(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "`guard` is an `@goal` that no `@plugin` struct lists, so it never runs: add `guard: Guard`"),
         ("@export_service(\"homes.count\")\npub fn count(ctx: GlobalCtx, input: List<u8>) -> List<u8> [[\n    _ = ctx\n    return input.copy()\n]]\n", "`count` is an `@export_service` that no `@plugin` struct lists, so a lookup of it answers not_found: add `count: Count`"),
         ("@rpc_method(\"status\")\npub fn status(ctx: GlobalCtx, params: String) -> String [[\n    _ = ctx\n    _ = params\n    return String()\n]]\n", "`status` is an `@rpc_method` that no `@plugin` struct lists, so it never runs: add `status: Status`"),
@@ -1132,8 +1562,9 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@service_fn(service: \"s\", version: \"1.0.0\", index: 0, answer: \"i32\")\npub struct A [[]]\n\n@export_fn\npub fn serve(ctx: GlobalCtx, a: A) [[\n    _ = ctx\n    _ = a\n]]\n", "`A` has no function `answers_nothing`"),
     ]
     // The cases are written with `[[` and `]]` for braces, which a string here would read.
+    let long_help = "\u{a0}".repeat(1025)
     for (written, want) in cases {
-        let body = String(written).replace("[[", "\{").replace("]]", "\}")
+        let body = String(written).replace("[[", "\{").replace("]]", "\}").replace("@TOO_MUCH_HELP@", long_help.copy())
         write_text(path.join(p.copy(), "wrong.calx"), "{head.replace("[[", "\{").replace("]]", "\}")}{body}")!
         let out = run(calx.copy(), [String("check"), String("--plugin"), String("wrong.calx")], p.copy())
         let said = "{out.text()}{out.error_text()}"
@@ -1157,6 +1588,8 @@ fn runs(calx: String, sdk: String, scratch: String) {
     for want in [
         // The load: every part registered, in field order.
         "datagram round trip",
+        "geometry checks passed",
+        "result bytes match",
         "load 0",
         "config ",
         "permission homes.use 0",
@@ -1194,7 +1627,10 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "reply 0 going to base x2",
         "reply 1 a home can't be called bad",
         "reply 1 missing argument which",
-        "suggested [\"bahome\",\"babase\"]",
+        "suggested [\"cahome\",\"cabase\"]",
+        "root suggestions [\"bahome\",\"babase\"]",
+        "nested 0",
+        "path suggest 0",
         // Commands with no arguments, from a player and the console.
         "homes 0",
         "reply 0 2 homes",
@@ -1235,6 +1671,11 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "provider 0 read its targets 1 times, ",
         "service 0 read its targets 1 times, ",
         "task 0 read its targets 0 times, ",
+        // Where an event is fired in two scopes, each handler gets the calls its context fits.
+        "global end 0: log 2 once a tick, log 2 every end\n",
+        "region end 0: log 2 each region, log 2 every end\n",
+        "net pack 0: log 2 configuring\n",
+        "region pack 0: log 2 playing\n",
         "load_nopersist 0",
         "fire 65536",
         "provider_nopersist 0\noutput 2",
@@ -1265,6 +1706,14 @@ fn runs(calx: String, sdk: String, scratch: String) {
                 if s.path[0] == "sethome" {
                     check(s.args.len() == 1 and s.args[0].parser == "word" and s.optional_from == 0 and s.permission == "homes.use" and not s.global, String("sethome's spec"))
                 }
+                if s.path.len() == 2 {
+                    if s.path[0] == "homes" {
+                        check(s.path[1] == "visit" and s.help == "Visit a home." and s.args[0].ask_server, "nested alias and help")
+                    } else {
+                        check(s.path[0] == "home" and s.path[1] == "count" and s.help.is_empty(), "nested command with no help")
+                    }
+                    continue
+                }
                 if s.path[0] == "homes" {
                     check(s.args.is_empty() and not s.global, String("homes' spec"))
                 }
@@ -1278,7 +1727,73 @@ fn runs(calx: String, sdk: String, scratch: String) {
             err(e) => panic("a spec the SDK sent doesn't read: {e}"),
         }
     }
-    check(n == 5, "five specs: sethome, home and its alias h, homes and homecount: {n}")
+    check(n == 7, "four commands and three aliases: {n}")
+}
+
+// The folder of the plugins `older_server` built, for the child process that loads them.
+const OLDER: str = "CALCITE_TEST_OLDER_SERVER_DIR"
+
+// Two plugins built with the SDK of a newer server, which has an event `next_event` that this one
+// doesn't: `asks` handles it with `optional`, `needs` without.
+fn older_server(calx: String, sdk: String, scratch: String) {
+    let next = path.join(scratch.copy(), "next_sdk").replace("\\", "/")
+    copy_dir_all(sdk, next.copy())!
+    var id = 0u32
+    while event_info(id) != none { id += 1 }
+    let edits: List<(str, str, String)> = [
+        ("event_scopes.calx", "        \"status_ping\" => ", String("        \"next_event\" => some(EventScopes \{ contexts: [\"GlobalCtx\"], cancellable: false \}),\n")),
+        ("calcite.calx", "pub const EVENT_STATUS_PING: u32 = 0\n", "pub const EVENT_NEXT_EVENT: u32 = {id}\n"),
+    ]
+    for (file, before, added) in edits {
+        let at = path.join(next.copy(), file)
+        let parts = (read_text(at.copy())! ?? panic("not text")).split(before)
+        check(parts.len() == 2, "one place for the new event in {file}")
+        write_text(at, "{parts[0]}{added}{before}{parts[1]}")!
+    }
+    let dir = path.join(scratch.copy(), "older")
+    make_dir_all(path.join(dir.copy(), "plugins"))!
+    for (name, optional) in [("asks", ", optional: true"), ("needs", "")] {
+        let p = sdk_package(scratch.copy(), next.copy(), name, false)
+        write_text(path.join(p.copy(), "{name}.calx"), String(#"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@on("next_event"OPTIONAL)
+pub fn on_next(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "next")
+}
+
+@on("tick_end")
+pub fn on_end(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try ctx.log(2, "end")
+}
+
+@plugin(id: "NAME")
+pub struct Newest {
+    on_next: OnNext
+    on_end: OnEnd
+}
+"#).replace("OPTIONAL", optional).replace("NAME", name))!
+        let lib = path.join(dir.copy(), "plugins/{name}.{native_ext()}")
+        let built = run(calx.copy(), [String("build"), String("--plugin"), "{name}.calx", String("-o"), lib], p)
+        check(built.status.success(), "{name} builds with the newer SDK:\n{built.text()}{built.error_text()}")
+        write_text(path.join(dir.copy(), "plugins/{name}.toml"), "id = \"{name}\"\nversion = \"1.0.0\"\napi_version = \"1.{ABI_MINOR + 1}\"\ncapabilities = [\"events\"]\n")!
+    }
+    // Windows keeps a library mapped till the process that loaded it exits.
+    let child = Command.new(current_exe()).arg("plugin_sdk").env(OLDER, dir).output()!
+    check(child.status.success(), "{child.text()}{child.error_text()}")
+}
+
+fn on_older_server(dir: String) {
+    let s = Settings { dir: path.join(dir.copy(), "plugins"), cache: path.join(dir.copy(), "cache"), reports: path.join(dir.copy(), "reports"), trusted: ["asks", "needs"] }
+    var host = PluginHost.start(s, [])
+    var refused = List<(String, Problem)>()
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { refused.push((id.copy(), problem.copy())) }
+    }
+    check(host.load_order == [String("asks")], "the plugin that can do without the event loads: {host.load_order}")
+    check(refused == [(String("needs"), Problem.Newer(ABI_MINOR + 1, Box(Problem.OnLoad(STATUS_BAD_ARGUMENT))))], "the one that can't is refused, with the version it's made for")
 }
 
 // Checks the noise module from a program that uses it, and pins what a seed gives.
@@ -1357,17 +1872,20 @@ fn noise(calx: String, sdk: String, scratch: String) {
 }
 
 pub fn main() {
-    if let calx = calx_path() {
+    if let dir = variable(OLDER) {
+        on_older_server(dir)
+        return
+    }
+    if let calx = test_calx() {
         let root = repo_root()
         let sdk = path.join(root.copy(), "plugins/sdk").replace("\\", "/")
         let scratch = temp_dir()!
         builds(calx.copy(), sdk.copy(), scratch.copy())
         refusals(calx.copy(), sdk.copy(), scratch.copy())
+        older_server(calx.copy(), sdk.copy(), scratch.copy())
         runs(calx.copy(), sdk.copy(), scratch.copy())
         noise(calx, sdk, scratch.copy())
         remove_dir_all(scratch)!
-    } else {
-        println("no calx, so the SDK checks are skipped")
     }
     println("ok")
 }

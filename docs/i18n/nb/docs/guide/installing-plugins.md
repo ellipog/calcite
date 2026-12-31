@@ -11,10 +11,10 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 
 | Kommando | Hva den gjør |
 | --- | --- |
-| `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke butikken har trukket tilbake, og hva som venter på omstart |
+| `/plugin list` eller `/plugin` | Viser de installerte pluginene: versjonene, hvilke som har en oppdatering, hvilke som ikke lenger er i butikken, og hva som venter på omstart |
 | `/plugin browse [<page>]` | Viser pluginene i butikken |
 | `/plugin search <words>` | Søker i butikken. Skriv `--page 2` til slutt for neste side |
-| `/plugin info <id>` | Viser versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
+| `/plugin info <id>` | Viser utvikleren og versjonene av en plugin, hva den virker med, hva den trenger og hva den ber om |
 | `/plugin install <id>[@<version>]` | Installerer en plugin i nyeste versjon for serveren din, med mindre du velger en annen |
 | `/plugin update check` | Viser hvilke oppdateringer som finnes |
 | `/plugin update <id>`, `/plugin update all` | Oppdaterer én plugin eller alle |
@@ -22,7 +22,7 @@ description: Finn, installer, oppdater, fjern og angre plugins med /plugin.
 | `/plugin rollback` | Forteller hva som skjer hvis du angrer siste endring. `/plugin rollback confirm` gjør det |
 | `/plugin reload <id>`, `/plugin reload all` | Laster inn filen til en plugin på nytt mens serveren kjører ([Laste inn på nytt](../plugins/reloading.md)) |
 
-I chatten åpner navnet på en plugin siden den har i butikken, og knappene etter navnet tar deg til neste steg. En knapp som endrer serveren, setter bare kommandoen inn i chatfeltet. Ingenting skjer før du sender den.
+I chatten viser navnet på en plugin mer om den, og tittelen på det svaret åpner siden den har i butikken. Knappen til høyre tar deg til neste steg. En knapp som endrer serveren, setter bare kommandoen inn i chatfeltet. Ingenting skjer før du sender den.
 
 Bruker du RCON, kommer svarene i serverloggen. RCON kan bare installere, oppdatere, fjerne eller tilbakestille plugins med `restart-into-from-rcon=true`.
 
@@ -39,11 +39,14 @@ Bare en rollback starter serveren på nytt av seg selv. Ellers bruker du `/resta
 
 ## Før du installerer {#before-you-install}
 
-- **Andre plugins den trenger**, installeres sammen med den og nevnes først. Har ikke butikken en versjon som passer serveren din, installeres ingenting.
+- **Andre plugins den trenger**, installeres sammen med den, i versjoner som fungerer sammen, og nevnes først. Finnes det ingen versjoner som passer både serveren din og hverandre, installeres ingenting.
 - **Hva den ber om**, får du vite før filen legges inn. Ved en oppdatering nevnes bare det versjonen du har, ikke ba om.
+- **En versjon som trenger en nyere Calcite**, installeres ikke. Serveren sier fra, og bruker den nyeste versjonen din Calcite støtter, hvis det finnes en. Bruk `/update` for å få en nyere Calcite.
 - **Med `require-trusted-plugins=true`** sier serveren fra hvis pluginen ikke lastes inn før du legger den til i `trusted-plugins`, eller hvilke rettigheter du må gi den. Se [Plugins](configuration.md#plugins).
 
 Alt kommer fra den offisielle butikken. Serveren sjekker signaturen til butikken og SHA-256 for filen før den legger inn en plugin, og sjekken kan ikke hoppes over. Har du satt opp en egen [pluginkatalog](configuration.md#the-plugin-directory), installerer ikke `/plugin` fra den. Bruk `/update --plugins` i stedet.
+
+Tar nedlastingen tid, viser konsollen hvor langt den er kommet hvert 10. sekund, og spilleren som kjørte kommandoen, ser det over hotbaren. Bruker du `/restart` imens, sier serveren at den venter på pluginen, og starter på nytt når endringen er ferdig.
 
 ## Fjerne en plugin {#removing-a-plugin}
 
@@ -60,6 +63,8 @@ Før hver installasjon, oppdatering og fjerning kopierer serveren `plugins/` og 
 `/plugin rollback confirm` setter begge mappene tilbake slik de var før siste endring. Data pluginene har lagret siden, settes også tilbake. Det som lå der, blir tatt vare på i `backups/plugins-replaced-<time>/`. Bare den siste endringen kan angres på denne måten. `/update rollback` gjør det samme hvis det siste du gjorde, var å endre plugins, og lar Calcite-versjonen være som den er. Har du bare oppdatert Calcite etterpå, setter den Calcite tilbake og lar pluginene være.
 
 Hvis en plugin ikke lastes inn etter en omstart, starter serveren uten den, og loggen sier hvorfor. Bruk `/plugin rollback` for å få tilbake den gamle versjonen.
+
+Hvis en plugin genererer en del av verdenen din, starter ikke serveren uten den, eller med en versjon som ikke fortsetter fra den gamle. Loggen sier hvordan du går videre. Se [Verdensgenerering](../plugins/worldgen.md).
 
 Serveren sletter ikke gamle sikkerhetskopier.
 

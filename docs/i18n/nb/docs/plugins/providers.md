@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-Sett `@override("name", target:, replace:, priority:, ops:, stages:)` på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`. Funksjonen kan også returnere en feil av typen `AbiError`. `op` er ID-en til operasjonen fra tabellen nedenfor, og `input` er resten av inndataene. `target` angir hva registreringen gjelder, for eksempel `minecraft:overworld`. Standardverdien `*` betyr alt. Med `replace: true` erstatter du systemet. Uten dette blir pluginen et lag som kjører før systemet og sender hver operasjon videre med `provider_call_next`. `"permissions"` og `"auth"` støtter ikke slike lag, og `"worldgen"` støtter dem bare for chunktrinnene du oppgir i `stages:`. Se [Verdensgenerering](worldgen.md). Forsøker du å legge et lag som ikke er tillatt, blir registreringen avvist og pluginen lastes ikke inn. `ops:` begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-registrering til enkelte operasjoner. Se [Kamp](#combat).
+Sett `@override("name", target:, replace:, priority:, ops:, stages:)` på `fn(ctx, op: u32, input: List<u8>) -> List<u8>`. Funksjonen kan også returnere en feil av typen `AbiError`. `op` er ID-en til operasjonen fra tabellen nedenfor, og `input` er resten av inndataene. `target` angir hva registreringen gjelder, for eksempel `minecraft:overworld`. Standardverdien `*` betyr alt. Med `replace: true` erstatter du systemet. Uten dette blir pluginen et lag som kjører før systemet og sender hver operasjon videre med `provider_call_next`. `"permissions"` og `"auth"` støtter ikke slike lag, og `"worldgen"` støtter dem bare for chunktrinnene du oppgir i `stages:`. Se [Verdensgenerering](worldgen.md). Forsøker du å legge et lag som ikke er tillatt, blir registreringen avvist og pluginen lastes ikke inn. `ops:` begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`- eller `"trades"`-registrering til enkelte operasjoner. Se [Kamp](#combat).
 
 For å registrere en leverandør trenger du rettigheten `providers`. Med `require-trusted-plugins=true` må operatøren legge pluginen i `trusted-plugins` eller gi den rettigheten.
 
@@ -50,17 +50,19 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget.
+Et eksplisitt valg for en dimensjon går foran valget for `*`. Hvis du velger en plugin som ikke har registrert seg, logges og ignoreres valget. Det er ett unntak. Hvis `permissions` angir en gyldig ID og ingen plugin tar ansvar for tillatelsene, bruker Calcite de samme begrensningene som når leverandøren er deaktivert. Hvis dette skjer ved oppstart, skriver Calcite en advarsel i loggen. Start serveren på nytt etter at du har rettet valget. Hvis andre melder seg, avgjør prioriteten fortsatt. Calcite sjekker valget ved oppstart og når en plugin overtar, beholder eller gir fra seg ansvaret ved ny innlasting.
+
+En `"worldgen"`-registrering som alt har erstattet en del av chunkene i en verden, går foran en med høyere prioritet. Velger `plugins/overrides.toml` en annen der, starter ikke serveren før verdenens liste over generatorer er tømt. Se [Verdensgenerering](worldgen.md).
 
 ## Kall {#calls}
 
 | Kall | Returnerer | Mulige feil |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"pathfinding"`- eller `"physics"`-registrering for `*` eller en type som ikke er en mob, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, en `"block_rules"`-registrering for `*`, eller en `"spawning"`-, `"fluid_rules"`- eller `"trades"`-registrering for et mål som ikke er nevnt i avsnittet om leverandøren. `denied` for `"auth"` uten rettigheten `auth`, eller for `local:identity` fra en plugin operatøren ikke har satt opp for det. `bad_argument` for et lag rundt `"permissions"`, `"auth"` eller `"worldgen"`, et `"permissions"`-mål som ikke dekker alt, et `"auth"`-mål som verken dekker alt eller er `local:identity`, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`-, `"pathfinding"`-, `"physics"`- eller `"block_rules"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål, eller for `"auth"` når en plugin allerede har den. `wrong_phase` etter innlasting. |
+| `provider_claim(provider, target, mode, priority)` | Registreringen. `@override` oppretter den for deg når pluginen lastes inn. | `missing_capability` uten `providers`. `unsupported` for en leverandør hosten ikke ruter, `"worldgen"` uten funksjonen `worldgen`, `"feature"` uten funksjonen `feature_types`, en `"feature"`-registrering for en av typene i vanilla, en `"mob_ai"`-registrering for `*` eller en type uten målvelger eller hjerne, en `"pathfinding"`- eller `"physics"`-registrering for `*` eller en type som ikke er en mob, en `"combat"`-registrering for noe annet enn `*`, `minecraft:player` eller en mobtype, en `"block_rules"`-registrering for `*`, en `"loot"`-registrering for `*` eller for en tabell serveren aldri spør om, eller en `"spawning"`-, `"fluid_rules"`- eller `"trades"`-registrering for et mål som ikke er nevnt i avsnittet om leverandøren. `denied` for `"auth"` uten rettigheten `auth`, eller for `local:identity` fra en plugin operatøren ikke har satt opp for det. `bad_argument` for et lag rundt `"permissions"`, `"auth"`, `"worldgen"` eller `"feature"`, et `"feature"`-mål uten ID med navnerom, et `"permissions"`-mål som ikke dekker alt, et `"auth"`-mål som verken dekker alt eller er `local:identity`, et `"worldgen"`- eller `"combat"`-mål som verken er `*` eller en ID med navnerom, eller et `"mob_ai"`-, `"pathfinding"`-, `"physics"`-, `"block_rules"`- eller `"loot"`-mål uten ID med navnerom. `conflict` ved ny registrering for samme mål, eller for `"auth"` når en plugin allerede har den. `wrong_phase` etter innlasting. |
 | `worldgen_claim(target, mode, priority, stages)` | Registreringen. Legger et lag rundt eller erstatter trinnene i verdensgenereringen som er angitt i masken `stages`. `stages:` på `@override` oppretter den for deg. | Se [Verdensgenerering](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, i et `goal`-kall for `"mob_ai"` eller ved et nytt kall i samme operasjon. I operasjonene for `"mob_ai"` og `"block_rules"` kan `provider_call_next` og `provider_call_vanilla` kjøre én gang hver. I operasjonene for de andre leverandørene kan bare én av de to kjøre, og bare én gang. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` for en `"permissions"`-, `"auth"`- eller lagringsregistrering. `bad_layout` hvis inndataene ikke er komplette for operasjonen. `"pathfinding"`, `"spawning"`, `"trades"` og `"worldgen"` godtar bare operasjonens egne inndata, uendret. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
+| `provider_call_next(provider, input)` | Resultatet fra neste lag for gjeldende operasjon, kjørt med `input`. `provider` er registreringen som mottok kallet. Se [Lag](#wraps). | `wrong_phase` utenfor registreringens egne kall, i et `goal`-kall for `"mob_ai"` eller ved et nytt kall i samme operasjon. I operasjonene for `"mob_ai"` og `"block_rules"` kan `provider_call_next` og `provider_call_vanilla` kjøre én gang hver. I operasjonene for de andre leverandørene kan bare én av de to kjøre, og bare én gang. `stale_handle` i et kall for en annen registrering enn lagets egen, eller hvis pluginen til neste lag ble deaktivert. `unsupported` for en `"permissions"`-, `"auth"`- eller lagringsregistrering. `bad_layout` hvis inndataene ikke er komplette for operasjonen. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` og `"worldgen"` godtar bare operasjonens egne inndata, uendret. `denied` når dybdegrensen er overskredet. `budget_exceeded` eller `service_failed` som beskrevet i [Lag](#wraps), og eventuelle feil fra neste lag. |
 | `provider_call_vanilla(provider, input)` | Resultatet fra vanilla for gjeldende operasjon. Hopper over resten av kjeden. | Som `provider_call_next`, uten feil fra neste lag. |
-| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). `ops:` på `@override` gjør kallet for deg, unntatt for `"worldgen"`, der du må gjøre det selv. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
+| `provider_claim_ops(provider, ops)` | Ingenting. Begrenser en `"combat"`-, `"block_rules"`-, `"fluid_rules"`-, `"loot"`-, `"pathfinding"`-, `"spawning"`-, `"trades"`- eller `"worldgen"`-registrering til operasjonene angitt i `ops`, med `1 << op` for hver av dem. Se [Kamp](#combat). `ops:` på `@override` gjør kallet for deg, unntatt for `"worldgen"`, der du må gjøre det selv. | `unsupported` for registreringen til en annen leverandør. `bad_handle` for et handle som ikke viser til en registrering. `bad_argument` for 0 eller en bit som viser til en operasjon leverandøren ikke har. `stale_handle` for registreringen til en annen plugin. `wrong_phase` etter innlasting. |
 | `permission_invalidate()` | Ingenting. Alle mellomlagrede svar på tilgangssjekker utløper. Påloggede spillere får nye kommandotrær. Kall funksjonen når en spiller bytter rang. | `denied` hvis denne pluginen ikke er den aktive tilgangsleverandøren, eller hvis du kaller funksjonen under en tilgangssjekk. |
 | `goal_remove(target, selector, goal, priority)` | Ingenting. Fjerner et mål fra målene til en mobtype. Se [Mål for mobs](#mob-goals). | `missing_capability` uten `providers`. `not_found` for et navn som ingen mål i vanilla har. `unsupported` for en type som ikke er en målstyrt mob, for eksempel en villager. `bad_argument` når velgeren er noe annet enn 0 eller 1, ved `*` eller et mål uten ID med navnerom, eller når prioriteten er lavere enn -1. `conflict` hvis en tidligere endring allerede dekker målet. `wrong_phase` etter innlasting. |
 | `goal_move(target, selector, goal, priority, to)` | Ingenting. Gir målet prioriteten `to`. | Som `goal_remove`, i tillegg til `bad_argument` for en `to` under 0. |
@@ -90,7 +92,7 @@ Bare en autentisert lokal bro uten Java-chatøkt kan sende ikke-blank ren UTF-8-
 
 En `"permissions"`-leverandør svarer på alle `permission_check` fra både plugins og kommandoene i vanilla. Operasjon 0, `check`, mottar først spillerens handle som en `u64` i little-endian-rekkefølge og deretter noden i UTF-8. Den returnerer én byte. 1 gir tilgang, 0 gir avslag, og 2 betyr at leverandøren ikke tar stilling, slik at standardverdien for noden gjelder.
 
-Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien.
+Under sjekken kan leverandøren bare lese data om spilleren som sjekkes. `player_location` og `player_game_mode` svarer for denne spilleren, mens andre spilleres handles gir `stale_handle`. Regionen mellomlagrer resultatet ut ticken. Hvis leverandøren har brukt 90 % av tickbudsjettet sitt, eller sjekken feiler, avslås noden i stedet for å følge standardverdien. Hvis leverandøren slås av eller en gyldig ID er angitt uten at noen har meldt seg, beholder bare operatører på nivå 4 de tilgjengelige nodene til serveren starter på nytt eller en annen plugin tar over. Med `plugin-permission-fallback=true` i `calcite.properties` gjelder standardverdien for hver node. Ingen får en node med standardverdien `nobody`.
 
 ## Mob-AI {#mob-ai}
 
@@ -146,6 +148,8 @@ Alle ordrene gjelder selve moben.
 | `entity_add_effect` eller `entity_remove_effect` | Gir moben en effekt som `/effect give`, eller fjerner en effekt. Hver effekt regnes som en egen type. | Når kallet returnerer. |
 
 Ordrer som utføres når kallet returnerer, kjøres i rekkefølgen de sist ble kalt. Hvis en ordre dreper moben, faller resten bort. Målet eller angriperen er en mob eller spiller i regionen. En i en annen region gir `out_of_region`, en som er borte gir `stale_handle`, og moben selv som mål gir `bad_argument`. Ingen spiller får æren for skade en plugin gjør eller et slag den bestiller. En angriper som er en spiller eller et tamt dyr eller en hest med eier, gir `bad_argument`. Når en plugin erstatter typen til en tam ulv, får ikke eieren æren for skaden ulven gjør. Hvis typen bare har lag, gjelder dette bare slag lagene gir ordre om. En mob som en spiller har skadet i løpet av de siste 100 tickene, regnes fortsatt som drept av spilleren, som med `/damage` i vanilla.
+
+Hendelser, oppgaver og kommandoer kan også gi `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` og `mob_attack` til en mob selv om en plugin erstatter AI-en. Hvis begge gir en ordre av samme type, gjelder leverandørens ordre. Se [Ordrer til mobs](entities.md#mob-orders).
 
 Når ingen plugin lenger erstatter en type, eller en annen plugin overtar den, slipper mobene angrepsmålet pluginen ga dem ved starten av neste tick. Inntil da beholder en plugin som deaktiveres i løpet av ticken, registreringen uten å gi ordrer. En endring bare i lagene til typen fjerner ingenting, siden målene fortsatt kjører. Effekter en plugin har gitt, blir værende slik `/effect give` etterlater dem.
 
@@ -422,23 +426,26 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De eldre lagringsoperasjonene for hele chunker. Du kan ikke registrere deg for dem. En plugin bruker i stedet `storage_claim` for å tilby lagring av en verden. Lagerfilene støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. `storage_current_handle` returnerer lagerhandlet i alle lagringskall. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | AI-en til en mobtype, med én fase som bare leser og én som kan endre, samt mål lagt til av plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Stisøk og nodekostnader for mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturlig spawning og spesielle spawnere. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturlig spawning og spesielle spawnere. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Skade, rustning, enchantments, knockback, sveip, skjold og ventetid mellom skader. Se [Kamp](#combat). |
 | `"physics"` | `providers` | 0 `move` | Bevegelse før kollisjon for serverstyrte mobs med registrert leverandør. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Oppførselen til både egendefinerte blokker og blokker i vanilla. Se [Blokkregler](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Planlagt spredning av vann og lava. Se [Væskeregler](#fluid-rules). |
-| `"loot"` | `providers` | 0 `roll` | Trekninger fra loot tables. |
+| `"loot"` | `providers` | 0 `roll` | Trekninger fra loot tables. Se [Loot](#loot). |
 | `"recipes"` | `providers` | 0 `match` | Søk etter passende oppskrifter og resultatene de gir. |
 | `"trades"` | `providers` | 0 `offers` | Handelstilbud fra villagers og vandrende handelsmenn. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Direkte innlogginger i offline-modus og klarerte lokale identiteter](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Tilgangssjekker. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Hva som sendes til hver spiller, for spillertilpassede blokker og forkledninger. |
+| `"feature"` | `feature_types` | 0 `place` | En feature-type fra pluginen, til features i datapacks. Se [Feature-typer](worldgen.md#feature-types). |
 
 I [referansen for leverandører](api/providers.md) finner du bytene hver operasjon tar imot og returnerer.
 
-Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
+Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
 
-Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Minecarts og spawning under generering av chunker rutes ikke.
+Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Spawning under generering av chunker rutes ikke.
+
+Registrer `minecraft:spawner_minecart` separat for `spawner_minecart` (operasjon 6, API 1.126). Serveren spør én gang før de `SpawnCount` forsøkene i hver syklus som står for tur. Bruk `cart` til å skille vognene under kallet, selv når de står i samme blokk. Handlet gir ingen tilgang til entiteten. Ikke lagre det. `world` angir dimensjonen og `pos` blokken vognen er i. Returner byte `0` for å bruke `spawn_data`, byte `1` for å hoppe over alle forsøkene uten å starte ventetiden på nytt, eller en ny SpawnData-compound for denne syklusen. Ved ugyldig svar, ukjent entitetstype eller spillertype brukes de opprinnelige dataene.
 
 Registrer `minecraft:raid` for `raid_wave`. Serveren kaller operasjonen én gang etter at den har valgt blokken for bølgen, men før den trekker hvilke mobs som blir med. Delegering returnerer markøren for vanilla uten å returnere mobene som trekkes. Hvis du hopper over bølgen, går telleren fram én bølge og den vanlige nedtellingen fortsetter. Serveren kontrollerer hele erstatningen mot grensene i vanilla for hver type, vanskelighetsgrad, bølge og bonusstatus. Kontrollen inkluderer de vanlige rytterne som serveren legger til og setter på ridedyr. Posisjonene holder seg innenfor den valgte blokken i samme høyde som i vanilla. Hosten styrer fortsatt tilstanden til raidet, bossbaren, varsler, kapteiner, sporing av angripere og telling av bølger.
 
@@ -446,10 +453,118 @@ Ved erstatning av en patrulje leder den første godkjente pillageren patruljen. 
 
 `"physics"` kjører `move` før kollisjon under bevegelsen til en serverstyrt mob med registrert leverandør. Registrer en bestemt mobtype fra vanilla. Lagene kjører etter prioritet og deretter innlastingsrekkefølge, fulgt av erstatningen som vinner. Kallet kan bare lese og får et øyeblikksbilde av mobens nåværende tilstand og ønsket forskyvning. Returner en vektor med endelige verdier på opptil 10 blokker langs hver akse, eller send den opprinnelige bevegelsen videre uendret. Ved ugyldig svar brukes vanilla. Kollisjon, fallskade, blokkeffekter og bevegelse for spillere, kjøretøy og prosjektiler følger fortsatt vanilla.
 
+## Loot {#loot}
+
+Leverandør 8, operasjon 0 (`roll`), kjører etter at serveren har trukket fra en loot table som en plugin har registrert seg for. Registrer én tabell med hele ID-en, for eksempel `minecraft:gameplay/piglin_bartering` eller `minecraft:entities/blaze`. Lagene kjører i synkende prioritetsrekkefølge og deretter i innlastingsrekkefølge, fulgt av erstatningen som vinner.
+
+Serveren trekker før den spør, så en registrering endrer aldri trekningene i vanilla. Deleger én gang med de opprinnelige inndataene. `provider_call_next` går til neste lag eller til vanilla, og `provider_call_vanilla` returnerer stablene som allerede er trukket.
+
+Etter `import calcite.loot_roll.{LootRoll}` bruker du `try LootRoll.read(op, input)` i en `@override`-behandler eller `try LootRoll.from_input(input)` for hele bufferen fra `invocation_input`. Både det lagrede verktøyet `tool` og hver entitetsrolle er valgfrie i øyeblikksbildet. For eksempel kan `attacking_player` mangle, og profilen `player` kan også mangle. Ukjente felt blir ignorert. Feil operasjon, ugyldige felt eller ekstra byte på slutten gir `bad_layout`. Send de opprinnelige bytene uendret videre.
+
+Inndataene er operasjons-ID-en som en `u32` i little-endian-rekkefølge, fulgt av en navnløs NBT-compound. Felter som trekningen ikke har, er utelatt.
+
+| Felt | Type | Hva det er |
+| --- | --- | --- |
+| `table` | streng | ID-en til tabellen. |
+| `seed` | long | Trekningens eget seed, eller 0 hvis den bruker tabellens tilfeldige sekvens eller verdenens tilfeldighet. |
+| `world` | long | Handle for verdenen. |
+| `luck` | float | Flaksen som ble brukt i trekningen. |
+| `origin` | liste med tre doubles | Hvor trekningen skjer. |
+| `tool` | compound | Verktøyet, som en lagret itemstabel. |
+| `state` | int | ID-en til blokktilstanden, slik `block_get` gir den. |
+| `damage_type` | streng | Hva som drepte entiteten, for eksempel `minecraft:player_attack`. |
+| `this`, `attacker`, `direct_attacker`, `attacking_player`, `interacting_entity`, `target_entity` | compound | Entitetene, med navnene de har i vanilla. |
+
+Hver entitet har strengen `type` og, når de er kjent, `pos` (tre doubles) og `entity`, som er handlen som en long. En spiller har også `player`, handlen som en long, og strengene `uuid` og `name`. Når en mob dør, er `this` moben og `attacking_player` spilleren som får æren for drapet.
+
+Returner en navnløs NBT-liste med lagrede itemstabler (`id`, `count`, `components`). En tom liste gir ingen ting. Serveren bruker stablene fra vanilla hvis kallet feiler, hvis en stabel ikke kan leses eller er større enn itemet tillater, eller hvis listen har over 1024 stabler. Kall kan ikke endre verdenen, og inndataene er alt de får lese om trekningen. Bruk handlene til å kjenne igjen entiteter og spillere fra hendelser, eller ta vare på dem til et senere kall. `random_u64` trekker fra pluginens egen strøm.
+
+Serveren spør når mobs, spillere og armor stands dør, og ved byttehandel med pigliner, fiske, klipping, børsting, plukking av bær, utskjæring av gresskar, bearbeiding av jord med hakke, gaver og ting mobs legger igjen, utstyr til mobs, trial spawners, vaults, belønninger for advancements og `/loot` med en navngitt tabell.
+
+Den spør ikke om disse trekningene:
+
+- Det blokker slipper, også med `/loot mine`. Endre det med `drops` i hendelsen `block_break`.
+- Kister, andre beholdere og kjøretøy med kiste.
+- Det en dispenser får ved å bruke et item på en blokk, for eksempel når den klipper en bikube.
+- En tabell inne i en annen tabell. Registrer den ytterste.
+- En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
+- Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
+
+Bruk [`loot_table_add`](registries.md#loot-tables) for å legge puljer til en tabell, også disse.
+
+Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
+
 ## Handel {#trades}
 
 Leverandør 10, operasjon 0 (`offers`), kjører bare når serveren trekker nye tilbud. Registrer `minecraft:villager` eller `minecraft:wandering_trader`. Lagene kjører i synkende prioritetsrekkefølge og deretter i innlastingsrekkefølge, fulgt av erstatningen som vinner. Deleger én gang med de opprinnelige inndataene. `provider_call_next` går til neste lag eller til vanilla. `provider_call_vanilla` returnerer de samme tilbudene fra vanilla uten ny trekning.
 
 Først kommer operasjons-ID-en som en `u32` i little-endian-rekkefølge. Deretter kommer en NBT-compound uten navn i overføringen, med strengene `trader` og `profession` og heltallet `level`. Vandrende handelsmenn bruker `minecraft:none` og nivå 1. Returner en navnløs NBT-liste med lagrede tilbud som compounds. Ta med `buy`, `sell`, eventuelt `buyB` og de lagrede feltene for pris, beholdning og XP. En tom liste fjerner hele utvalget. Ved feil eller ugyldig liste brukes vanilla. Serveren håndterer fortsatt påfyll, priser, betaling og XP.
+
+I en `@override` sender du `op` og `input` til `TradeDraw.read`. Ved direkte kall bruker du `TradeDraw.from_input` med operasjons-ID-en inkludert. Denne funksjonen tar imot svaret fra `call_next` og føyer en bok til tilbudene fra en bibliotekar på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
+
+Her betaler kunden fire smaragder for et kompass med eget navn og fortryllelsesglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalingen må samsvare med hver komponent du har angitt uttrykkelig, selv om verdien er den samme som gjenstandens standardverdi. Bruk `reset` for å utelate komponenten fra prisen. Bruk `item.edit(ctx)` for å få betalingen eller resultatet tilbake som en `ItemEdit`. Det feiler for en kostnad med et antall over stabelgrensen. En kostnad kan ikke fjerne komponenter. Etter `remove_data` må du også kalle `reset("custom_data")`. Konverteringene avviser `calcite:inactive_enchantments` på rotnivå og ekstra felt i de lagrede dataene.
+
+`TradeCosts.new()` starter med en tom liste. `offer.costs()` henter kostnadene fra et tilbud. `add` legger til en kostnad til slutt, og `replace` erstatter listen. `items()` gir en kopi i samme rekkefølge. `remove(0)` tar ut den første kostnaden og gir den tilbake. `costs.offer(sell)` og `offer.with_costs(costs)` krever én eller to kostnader.
+
+`offer.adjust_item(ctx, item)` kopierer en gyldig stabel og endrer bare antallet ut fra de lagrede vilkårene i tilbudet og grensen for den stabelen. Lager og kundedata forblir uendret. Kallet bruker `trade_price` fra API 1.140.
+
+Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
+
+Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også.
+
+Før du stoler på `keep_special_price` eller `trade_price`, må du sjekke at `ctx.abi_version()` returnerer minst `0x1008c` (API `1.140`). Eldre servere godtar en `api_version` med samme hovedversjon. De forkaster flagget allerede når de trekker tilbudet, slik at neste kunde kan endre spesialprisen uten varsel. Vanilla ignorerer også flagget.
+
+For å beregne en pris i en region sender du `i64`-verdien fra `weighted()` direkte til `villager_buy`. Eksemplet forutsetter at kunden ikke har effekten Landsbyens helt. Hvis det mangler sladder eller en oppføring for kunden, blir omdømmet null. Lesefeil sendes videre.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

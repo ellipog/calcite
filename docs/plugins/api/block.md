@@ -1,6 +1,6 @@
 ---
 title: Blocks and chunks
-description: The calcite_v1 functions in the block group.
+description: Read and set blocks one at a time or in bulk, change block entities such as chests, and break blocks as a player would.
 ---
 
 # Blocks and chunks
@@ -15,7 +15,7 @@ The block state at a position, from the world as it is while the call runs. In `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | none | `core` | version-resilient |
+| 58 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Sets the block state at a position, as vanilla's `setBlock` does with `flags`, w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Every block state in a box, in one call, each block as `block_get` reads it. A b
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | none | `core` | version-resilient |
+| 60 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Sets every block state in a box, in one call, each as `block_set` sets it, in Y,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ A block entity's NBT, as `/data get block` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | none | `core` | version-resilient |
+| 62 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Merges NBT into a block entity, as `/data merge block` does, and syncs it to cli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ A whole chunk section's block states and biomes.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | none | `core` | version-resilient |
+| 64 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Replaces a whole chunk section's block states and biomes, relighting it and rese
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ The chunk at chunk coordinates, for chunk data and chunk tasks.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | none | `core` | version-resilient |
+| 66 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ A chunk's uncompressed Anvil NBT in file format, in a scratch buffer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | none | `core` | version-resilient |
+| 67 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Sets the unrolled loot table and seed of a loaded block container in this region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ Returns 0 on success.
 
 ## try_break_as_player
 
-Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions. Follow-up breaks never move the center or renew the time limit.
+Queue one block for a later tick. Subscribe to `player_mined` and `player_break_result` first. The last successful direct survival break authorizes requests for up to 200 ticks. The server checks the live player, world, region, reach, block and tool again before mining. A rejected request never mines the block. With `mine_from_origin`, a target outside normal reach is also eligible at most 16 blocks from the original harvest in three dimensions, or as far as the operator set for the plugin. Follow-up breaks never move the center or renew the time limit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | version-resilient |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Reads one block in a published world's full chunk, including outside the calling
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | none | `core` | version-resilient |
+| 224 | 1.5 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ Result: `u32`. The runtime block-state ID.
 
 ## blocks_transform
 
-Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement. Custom states keep their IDs. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
+Mirror a box of block states, then turn it. Positions and states follow vanilla structure placement, which has no upside down. Turned over, a state swaps top and bottom, floor and ceiling, and up and down where the block has both, and others stay as they are. A plugin's blocks turn as their definitions say, or stay as they are. No blocks are read or written. The buffer carries no block entity data or entities. Returns `wrong_phase` without the region's live registry and `bad_argument` for an invalid box, buffer length, state ID, mirror or rotation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | none | `core` | version-resilient |
+| 239 | 1.6 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | The reflection to apply first. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | The turn after reflection. |
 
-Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. Y stays the same.
+Result: `bytes`. The same layout for `blocks_write`, starting at the new minimum corner. A quarter turn swaps X and Z lengths. The Y length stays the same.
 
 ## break_blocks_as_player
 
@@ -299,7 +299,7 @@ Queue 1 to 1024 distinct blocks in order after a direct survival harvest. Subscr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | version-resilient |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Starting next tick, read up to 64 settled results in order. Advance by the numbe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | version-resilient |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -333,3 +333,236 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | Zero-based starting index. Outside 0 through `count` returns `bad_argument`. At or beyond the settled prefix the page is empty. |
 
 Result: `bytes`. An unnamed NBT compound with `origin:Long`, `count:Int`, `offset:Int` and `results:List<Compound>`. Each entry has `pos:IntArray`, `op:Long` and `reason:String`. Reasons match `player_break_result` plus `blocked` for a failed parent and `tool_reserve` for the durability floor.
+
+## block_decay_leaves
+
+Queues a natural tick for nonpersistent leaves at distance 7. Uses the checks, write budget and ordering of `block_set`. A successful call only queues the request. At execution, a changed state, other blocks, supported or persistent leaves and guarded positions are skipped. Normal tick rules and drops apply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `state` | `u32` | The expected runtime block-state ID. |
+
+Returns 0 on success.
+
+## block_info
+
+What a block state is like, vanilla's or a plugin's: its block, hardness, light, fluid, how it burns and more. It needs no world, and the answer for a state is the same for as long as the server runs. Returns `bad_argument` for a number that isn't a state, and `wrong_phase` while loading, when the custom blocks aren't all there yet, and in a storage call or a worldgen provider's `init` or `shutdown`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: [`layout:BlockInfo`](types.md#blockinfo). What it's like.
+
+## block_shape
+
+The boxes that make up a block state's shape, with no entity in mind and before any shift by its place. It can differ in the world: flowers, bamboo, pointed dripstone and a few others stand a little off center, scaffolding and powder snow go by who asks, and an open shulker box and a moving piston by their block entity. Returns `bad_argument` for a number that isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
+
+Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## block_fluid_current
+
+Calculates which way a state's fluid flows at a place, from the committed blocks in the four columns beside it. A block set earlier in the same call doesn't count. The result is a direction and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The center block and its four sides must be in loaded chunks in this region. |
+| `state` | `u32` | The runtime state to try at the center. |
+
+Result: [`layout:Vec3`](types.md#vec3). A unit direction or zero for a dry block or still fluid.
+
+## block_poi
+
+The point of interest for this block state, with the same availability as `block_info`. Reads no chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an invalid state and `wrong_phase` during loading or without registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks). Later versions can add keys, and types you don't know.
+
+## chunk_structure_starts
+
+Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no longer full and `budget_exceeded` above 65536 bytes, with no partial result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region, from `chunk_at` or the current `chunk_load` event. |
+
+Result: `bytes`. Little-endian chunk X and Z as `i32`, then starts to the end. Each start and each piece begins with its payload length as `u32`, excluding the length itself. A start has the UTF-8 ID length as `u32`, the reference count as `i32`, the piece count as `u32`, the ID and the pieces in saved order. Each piece has the UTF-8 kind length as `u32`, an inclusive `BlockBox` and the kind, empty if unknown. Skip any trailing bytes within a record.
+
+## block_conditions
+
+Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the calling region and `conflict` for a pending block write visible to a server call. A permission vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An invalid world handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world to read. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position in that world. |
+
+Result: [`layout:BlockConditions`](types.md#blockconditions). The conditions at this block.
+
+## block_traits
+
+What `block_info` leaves out about a block state: its sounds, what else its faces hold up, and what the block tells a piston. Reads no world. The sounds come from the packs loaded at server startup. Returns `bad_argument` for a number that isn't a state and `wrong_phase` where `block_info` does or before the data packs are read. Face support describes the shape alone. Placement rules such as `unstable_bottom_center` still apply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound. `push` is what the block asks of a piston: `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`. `BlockInfo.push` is what a piston then does. `occludes` (Byte) is 1 if it can hide the faces of blocks beside it. `center` and `rigid` (Int) have a bit for each face that holds up a lantern or a rail, numbered as in `BlockInfo.sturdy`. `sounds` is its sound set, written as in a data pack. `sound_set` is that set's key, left out for the game's silent one. Later versions can add keys, and reactions you don't know.
+
+## block_shape_at
+
+The boxes of a state's shape as they are at a position, with no entity in mind. Flowers and bamboo are off center, a shulker box is as open as the one there, and a moving piston is where its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk. Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk isn't full or is being unloaded, `out_of_region` beyond the calling region and `wrong_phase` in a permission vote or a `mob_ai` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+| `state` | `u32` | The runtime block-state ID, such as the one from `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
+
+Result: `bytes`. Boxes as `block_shape` gives them, in blocks from the block's least corner. Nothing for an empty shape.
+
+## block_ray
+
+What a line meets of the block at one position, wherever else it goes. Blocks in between don't stop it. If it hits both the block and its fluid, gives both, nearer first, and the block first on a tie. Never loads a chunk. Returns `bad_argument` for a point or a height outside the world, `conflict` for a block write of this server call still waiting there, and otherwise what `block_shape_at` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The one block to test. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where the line starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of the block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. A miss or a zero-length line gives an empty list.
+
+## block_signals
+
+The redstone signals at a position. Dust points where the blocks around it let it, so every chunk within 3 blocks has to be full, not on its way out and, in a region call, in the region: `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know, `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a `mob_ai` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+
+Result: [`layout:BlockSignals`](types.md#blocksignals). The signals on its six sides.
+
+## block_check
+
+Whether a block state could stay at a position, and whether it would suffocate someone there. Places nothing. Every chunk within 1 block has to be full and, in a region call, in the region. Writes waiting from the same call don't count yet. Returns `unsupported` for a block whose rule the server doesn't know, and otherwise what `block_shape_at` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+| `state` | `u32` | The runtime block-state ID to try. |
+
+Result: `u32`. `BlockCheck` bits.

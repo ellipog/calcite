@@ -1,6 +1,6 @@
 ---
 title: Blokker og chunker
-description: Funksjonene i gruppen block i calcite_v1.
+description: Les og sett blokker én om gangen eller mange samtidig, endre blokkentiteter som kister, og knus blokker slik en spiller gjør.
 ---
 
 # Blokker og chunker
@@ -15,7 +15,7 @@ Blokktilstanden på en posisjon slik verdenen er under kallet. I `sense` for `mo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 58 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ Leser alle blokktilstandene i et område med ett kall, slik `block_get` leser hv
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 60 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ Setter alle blokktilstandene i et område med ett kall, slik `block_set` setter 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ Blokkentitetens NBT slik `/data get block` viser den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 62 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ Fletter NBT inn i en blokkentitet slik `/data merge block` gjør, og synkroniser
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ Blokktilstander og biomer i en hel chunkseksjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 64 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ Erstatter blokktilstandene og biomene i en hel chunkseksjon, beregner lyset på 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ Chunken på de angitte chunkkoordinatene, for chunkdata og oppgaver knyttet til 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 66 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ Chunkens ukomprimerte Anvil-NBT i filformat, i en midlertidig buffer.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | ingen | `core` | versjonsuavhengig |
+| 67 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ Angir loot table og seed for en innlastet blokkbeholder i regionen, uten å trek
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | versjonsuavhengig |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ Returnerer 0 når kallet lykkes.
 
 ## try_break_as_player
 
-Legger én blokk i kø til en senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i survival, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner. Flere brudd flytter ikke sentrum eller forlenger fristen.
+Legger én blokk i kø til en senere tick. Abonner først på `player_mined` og `player_break_result`. Den siste blokken spilleren selv utvant i survival, gir adgang til å sende forespørsler i opptil 200 tick. Før blokken utvinnes, kontrollerer serveren spilleren, verdenen, regionen, rekkevidden, blokken og verktøyet på nytt. En avvist forespørsel kan ikke ødelegge blokken. Med `mine_from_origin` godtas også mål utenfor vanlig rekkevidde inntil 16 blokker fra den opprinnelige blokken målt i tre dimensjoner, eller så langt servereieren har satt for pluginen. Flere brudd flytter ikke sentrum eller forlenger fristen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | versjonsuavhengig |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ Leser en blokk i en ferdig chunk i en publisert verden, også utenfor regionen t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | ingen | `core` | versjonsuavhengig |
+| 224 | 1.5 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ Resultat: `u32`. Blokktilstandens ID ved kjøring.
 
 ## blocks_transform
 
-Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla. Egendefinerte tilstander beholder ID-ene sine. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
+Speilvender et område med blokktilstander og roterer det deretter. Posisjoner og tilstander følger reglene for plassering av strukturer i vanilla, som ikke har noe opp ned. Når den snus, bytter en tilstand topp og bunn, gulv og tak, og opp og ned der blokken har begge, og andre forblir som de er. Blokkene til en plugin roteres slik definisjonene deres sier, eller blir som de er. Ingen blokker leses eller skrives. Bufferen inneholder verken data om blokkentiteter eller entiteter. Gir `wrong_phase` hvis regionens aktive register er utilgjengelig og `bad_argument` ved ugyldig område, bufferlengde, tilstands-ID, speilvending eller rotasjon.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | ingen | `core` | versjonsuavhengig |
+| 239 | 1.6 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Speilvendingen som utføres først. |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Rotasjonen etter speilvendingen. |
 
-Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Y er uendret.
+Resultat: `bytes`. Samme format for `blocks_write`, fra det nye hjørnet med lavest koordinater. En kvart omdreining bytter lengdene langs X og Z. Lengden i Y er uendret.
 
 ## break_blocks_as_player
 
@@ -299,7 +299,7 @@ Legg 1 til 1024 ulike blokker i kø i angitt rekkefølge etter at spilleren selv
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | versjonsuavhengig |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ Fra neste tick kan du lese opptil 64 ferdige resultater i rekkefølge. Gå fram 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | versjonsuavhengig |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -332,4 +332,237 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `ticket` | `i64` | ID-en fra `break_blocks_as_player`. |
 | `offset` | `i32` | Startindeks regnet fra null. Negative verdier eller verdier over `count` gir `bad_argument`. Siden er tom ved eller forbi slutten av de ferdige resultatene. |
 
-Resultat: `bytes`. En navnløs NBT-forbindelse med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
+Resultat: `bytes`. En navnløs NBT-compound med `origin:Long`, `count:Int`, `offset:Int` og `results:List<Compound>`. Hver post har `pos:IntArray`, `op:Long` og `reason:String`. I tillegg til årsakene fra `player_break_result` brukes `blocked` når en overordnet blokk mislyktes, og `tool_reserve` for å bevare minste holdbarhet.
+
+## block_decay_leaves
+
+Ber om en naturlig tick for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tick-regler gjelder, og items droppes som vanlig.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Returnerer 0 når kallet lykkes.
+
+## block_info
+
+Hvordan en blokktilstand er, enten den er vanillas eller en plugins: blokken, hardheten, lyset, væsken, hvordan den brenner og mer. Kallet trenger ingen verden, og svaret for en tilstand er det samme så lenge serveren kjører. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` ved innlasting, før alle egendefinerte blokker er på plass, og i et lagringskall eller i `init` eller `shutdown` hos en leverandør for verdensgenerering.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: [`layout:BlockInfo`](types.md#blockinfo). Hvordan den er.
+
+## block_shape
+
+Boksene som utgjør formen til en blokktilstand, uten tanke på noen entitet og før den forskyves etter plasseringen. I verdenen kan den være annerledes: blomster, bambus, spiss dryppstein og noen få andre står litt ute av midten, stillaser og puddersnø avhenger av hvem som spør, og en åpen shulkerboks og et stempel i bevegelse av blokkentiteten. Gir `bad_argument` for et tall som ikke er en tilstand eller en `BlockShapeKind`, og `wrong_phase` der `block_info` gjør det.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_fluid_current
+
+Beregner hvilken vei væsken i en tilstand strømmer på et sted, ut fra de utførte blokkene i de fire nabosøylene. En blokk satt tidligere i samme kall teller ikke. Resultatet er en retning og sier ingenting om hvor hardt væsken skyver. Gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Midtblokken og de fire naboene må ligge i innlastede chunker i denne regionen. |
+| `state` | `u32` | Tilstands-ID-en som skal prøves i midten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller null for en tørr blokk eller stillestående væske.
+
+## block_poi
+
+Interessepunktet for denne blokktilstanden. Kallet er tilgjengelig på samme vilkår som `block_info` og leser ingen chunk. Det gir `not_found` for en gyldig tilstand uten interessepunkt, `bad_argument` for en ugyldig tilstand og `wrong_phase` under innlasting eller når registrene mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med `type` (streng med navnerom), `max_tickets` (Int, kapasiteten til typen) og `valid_range` (Int, hvor nær en mob må komme i blokker). Senere versjoner kan legge til nøkler, og typer du ikke kjenner.
+
+## chunk_structure_starts
+
+Kopierer de indekserte strukturstartene som hører til en fullt innlastet chunk, i lagret rekkefølge. Hopper over starter uten avgrensningsbokser for delene, følger ingen referanser og laster ingen chunker. Gir `not_found` hvis chunken ikke lenger er fullt innlastet og `budget_exceeded` over 65536 byte, uten delresultater.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i denne regionen fra `chunk_at` eller den gjeldende `chunk_load`-hendelsen. |
+
+Resultat: `bytes`. Chunkens X og Z som `i32` i little-endian, deretter starter fram til slutten. Hver start og hver del begynner med lengden på nyttelasten som `u32`, uten å regne med selve lengdefeltet. En start inneholder lengden på ID-en i UTF-8 som `u32`, antall referanser som `i32`, antall deler som `u32`, ID-en og delene i lagret rekkefølge. Hver del inneholder lengden på typen i UTF-8 som `u32`, en `BlockBox` der yttergrensene er med, og typen, som er tom hvis den er ukjent. Hopp over eventuelle gjenværende byte på slutten av hver post.
+
+## block_conditions
+
+Leser en helt innlastet chunk uten å laste inn eller generere terreng. Gir `bad_argument` utenfor byggehøyden, `not_found` når blokk-, biom- eller klimadata mangler, `out_of_region` utenfor regionen som kaller, og `conflict` når serverkallet ser en ventende blokkendring. En tilgangssjekk eller et `mob_ai`-kall får `wrong_phase`. Kall uten tilgang til verdener får `unsupported`. Et ugyldig verdenshandle gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som skal leses. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkens posisjon i denne verdenen. |
+
+Resultat: [`layout:BlockConditions`](types.md#blockconditions). Forholdene ved denne blokken.
+
+## block_traits
+
+Det `block_info` utelater om en blokktilstand: lydene, hva annet sidene holder oppe, og hva blokken ber et stempel om. Leser ingen verden. Lydene kommer fra pakkene som ble lastet inn da serveren startet. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` der `block_info` gjør det, eller før datapakkene er lest. Støtten på en side gjelder bare formen. Plasseringsregler som `unstable_bottom_center` gjelder fortsatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. Et NBT-compound uten navn. `push` er det blokken ber et stempel om: `push_pull`, `push`, `popped`, `immoveable` eller `ignore_entity`. `BlockInfo.push` er det et stempel så gjør. `occludes` (Byte) er 1 hvis den kan skjule sidene på blokkene ved siden av. `center` og `rigid` (Int) har en bit for hver side som holder oppe en lykt eller en skinne, nummerert som i `BlockInfo.sturdy`. `sounds` er lydsettet, skrevet som i en datapakke. `sound_set` er nøkkelen til settet og er utelatt for spillets stille sett. Senere versjoner kan legge til nøkler og reaksjoner du ikke kjenner.
+
+## block_shape_at
+
+Boksene i formen til en tilstand slik de er på en posisjon, uten tanke på noen entitet. Blomster og bambus står ute av midten, en shulkerboks er like åpen som den som står der, og et stempel i bevegelse er der blokkentiteten har det. Alle tilstander kan prøves, uansett hva som står der. Laster aldri inn en chunk. Gir `bad_argument` for en tilstand, en type eller en høyde som ikke finnes, `not_found` når chunken ikke er helt innlastet eller er på vei ut, `out_of_region` utenfor regionen som kaller, og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID, for eksempel den fra `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. Bokser slik `block_shape` gir dem, i blokker fra blokkens minste hjørne. Ingenting for en tom form.
+
+## block_ray
+
+Hva en linje treffer av blokken på en posisjon, uansett hvor den ellers går. Blokker imellom stopper den ikke. Treffer den både blokken og væsken i den, får du begge, den nærmeste først og blokken først ved lik avstand. Laster aldri inn en chunk. Gir `bad_argument` for et punkt eller en høyde utenfor verdenen, `conflict` når en blokkendring fra dette serverkallet fortsatt venter der, og ellers det samme som `block_shape_at`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Den ene blokken som testes. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Hvor linjen starter. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Hvor den slutter. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken av blokkens former som teller. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). Én `LiveRayHit` per treff. En bom eller en linje uten lengde gir en tom liste.
+
+## block_signals
+
+Redstone-signalene på en posisjon. Redstonepulver peker dit blokkene rundt lar det, så alle chunker innen 3 blokker må være helt innlastet, ikke på vei ut og, i et regionkall, høre til regionen. Ellers får du `not_found` eller `out_of_region`, aldri en gjetning. Ventende endringer fra samme kall teller ikke ennå. Gir `conflict` hvis `block_rules` i en plugin bestemmer styrken til denne blokken eller en som er opptil 2 blokker unna, `unsupported` for en blokk med et signal serveren ikke kjenner, `bad_argument` for en høyde utenfor verdenen og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+
+Resultat: [`layout:BlockSignals`](types.md#blocksignals). Signalene på de seks sidene.
+
+## block_check
+
+Om en blokktilstand kunne blitt stående på en posisjon, og om den ville kvalt noen der. Plasserer ingenting. Alle chunker innen 1 blokk må være helt innlastet og, i et regionkall, høre til regionen. Ventende endringer fra samme kall teller ikke ennå. Gir `unsupported` for en blokk med en regel serveren ikke kjenner, og ellers det samme som `block_shape_at`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+| `state` | `u32` | Kjøretids-ID-en til blokktilstanden som prøves. |
+
+Resultat: `u32`. Bitene i `BlockCheck`.

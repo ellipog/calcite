@@ -3,7 +3,9 @@ import { Bricolage_Grotesque, DM_Mono } from 'next/font/google';
 import { notFound } from 'next/navigation';
 import { LocaleProvider } from '@/components/locale-provider';
 import { SiteFooter } from '@/components/site/footer';
+import { LanguagePicker } from '@/components/site/lang-switcher';
 import { SiteHeader } from '@/components/site/header';
+import { ThemeScript } from '@/components/theme';
 import { FocusRing } from '@/components/ui/focus-ring';
 import { MarchWatch } from '@/components/ui/march-watch';
 import { Toaster } from '@/components/ui/overlay';
@@ -39,7 +41,7 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	};
 }
 
-export const viewport: Viewport = { themeColor: '#F8F8F5', colorScheme: 'light' };
+export const viewport: Viewport = { colorScheme: 'light' };
 
 export default async function LocaleLayout({ children, params }: { children: React.ReactNode; params: Promise<{ locale: string }> }) {
 	const { locale } = await params;
@@ -47,16 +49,20 @@ export default async function LocaleLayout({ children, params }: { children: Rea
 	const serverDict = getServerDict(locale);
 	const clientDict = getClientDict(locale);
 	return (
-		<html lang={HTML_LANG[locale]} className={`${bricolage.variable} ${dmMono.variable}`}>
+		<html lang={HTML_LANG[locale]} className={`${bricolage.variable} ${dmMono.variable}`} suppressHydrationWarning>
+			<head>
+				<ThemeScript />
+			</head>
 			<body>
 				<LocaleProvider locale={locale} dict={clientDict}>
 					<Toaster>
 						<a href="#main" className="sr-only z-50 bg-ink px-4 py-3 font-mono text-sm text-paper focus:not-sr-only focus:fixed focus:top-2 focus:left-2">
 							{serverDict.site.skipToPage}
-						</a>
-						<SiteHeader />
-						<main id="main">{children}</main>
-						<SiteFooter locale={locale} />
+						</a>{' '}
+						<LanguagePicker>
+							<SiteHeader /> <main id="main">{children}</main>{' '}
+							<SiteFooter locale={locale} />{' '}
+						</LanguagePicker>
 					</Toaster>
 					<FocusRing />
 					<MarchWatch />

@@ -8,6 +8,7 @@
 module test.flat_gen
 
 import json.tree.{Json, parse}
+import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
@@ -15,6 +16,7 @@ import rig.registries.{load_vanilla}
 import server.flat_settings.{FlatSettings}
 import server.play.{block_states}
 import storage.world_gen.{WorldGenSettings}
+import registry.registries.{Registries}
 import registry.registry.{Registry}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{AIR_STATE, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
@@ -49,6 +51,49 @@ fn at(c: Chunk, x: i32, y: i32, z: i32) -> u32 {
     return c.block(x & 15, y, z & 15)
 }
 
+// What the codec says is wrong with `generator-settings`, by `JsonOps` and Gson's
+// `JsonElement.toString`, and with the same in a saved world, by `NbtOps`, which quotes it as SNBT
+// (CAL-3108), each error joined as `DataResult.appendMessages` joins them. Vanilla 26.4.1 logged the
+// first; the rest are from its code.
+fn wording(blocks: Registry, biomes: Registry, registries: Registries) {
+    let of_json: List<(str, str)> = [
+        ("\{\}", "No key layers in MapLike[\{\}]"),
+        (#"{"biome":"minecraft:desert","lakes":true}"#, #"No key layers in MapLike[{"biome":"minecraft:desert","lakes":true}]"#),
+        (#"{"features":"yes"}"#, #"No key layers in MapLike[{"features":"yes"}]; Not a boolean: "yes""#),
+        (#"{"layers":[{"block":"stone"}]}"#, #"No key height in MapLike[{"block":"stone"}]"#),
+        (#"{"layers":[{"height":2}]}"#, #"No key block in MapLike[{"height":2}]"#),
+        (#"{"layers":[{}]}"#, #"No key height in MapLike[{}]; No key block in MapLike[{}]"#),
+        (#"{"layers":[{"block":["stone"],"height":"tall"}]}"#, #"Not a number: "tall"; Not a string: ["stone"]"#),
+        (#"{"layers":[5]}"#, "Not a JSON object: 5"),
+        (#"{"layers":{"a":1}}"#, #"Not a json array: {"a":1}"#),
+        (#"[1]"#, "Not a JSON object: [1]"),
+    ]
+    for (text, wanted) in of_json {
+        let said = FlatSettings.read(json(text), blocks, biomes).errors.join("; ")
+        assert(said == wanted, "{text}: {said}, not {wanted}")
+    }
+    // A number is quoted as the kind it's saved as: a height is an int, a flag a byte.
+    let of_nbt: List<(str, str)> = [
+        ("\{\}", "No key layers in MapLike[\{\}]"),
+        (#"{biome:"minecraft:desert",lakes:1b}"#, #"No key layers in MapLike[{biome:"minecraft:desert",lakes:1b}]"#),
+        (#"{features:"yes"}"#, #"No key layers in MapLike[{features:"yes"}]; Not a number"#),
+        (#"{layers:[{block:"stone"}]}"#, #"No key height in MapLike[{block:"stone"}]"#),
+        (#"{layers:[{height:2}]}"#, #"No key block in MapLike[{height:2}]"#),
+        (#"{layers:[{block:"stone",height:2},{height:3b}]}"#, #"No key block in MapLike[{height:3b}]"#),
+        (#"{layers:[{}]}"#, #"No key height in MapLike[{}]; No key block in MapLike[{}]"#),
+        (#"{layers:[{block:["stone"],height:"tall"}]}"#, "Not a number; Not a string"),
+        (#"{layers:[5]}"#, "Not a map: 5"),
+        (#"{layers:[I;5]}"#, "Not a map: 5"),
+        (#"{layers:{a:1}}"#, #"Not a list: {a:1}"#),
+        (#"[1]"#, "Not a map: [1]"),
+    ]
+    for (text, wanted) in of_nbt {
+        let tag = parse_snbt(String(text))!
+        let said = FlatSettings.read_saved(tag, registries).errors.join("; ")
+        assert(said == wanted, "{text} saved: {said}, not {wanted}")
+    }
+}
+
 pub fn main() {
     let loaded = load_vanilla()!
     let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
@@ -68,6 +113,7 @@ pub fn main() {
     // `{}`, server.properties' default, has no layers, so no settings.
     let empty = FlatSettings.read(json("\{\}"), blocks, biomes)
     check(empty.settings == none and empty.errors[0].starts_with("No key layers"), "`\{\}` has no settings")
+    wording(blocks, biomes, loaded.registries)
     // A layer of a block there's none of is left out, the rest kept; a biome there's none of is
     // plains; and a layer too tall is an error, the settings kept.
     let partial = FlatSettings.read(json("\{\"biome\":\"minecraft:nope\",\"layers\":[\{\"block\":\"minecraft:nope\",\"height\":1\},\{\"block\":\"stone\",\"height\":2\}]\}"), blocks, biomes)
@@ -80,7 +126,7 @@ pub fn main() {
     let all_flat = WorldGenSettings.new_world(SEED, true, String("flat_all_dimensions")).flat_settings()
     check(all_flat.len() == 3, "flat_all_dimensions has three flat dimensions")
     for (name, written_settings) in all_flat {
-        let r = FlatSettings.read(written_settings.to_json(), blocks, biomes)
+        let r = FlatSettings.read_saved(written_settings, loaded.registries)
         check(r.settings != none and r.errors.is_empty() and not r.unknown_biome, "{name}'s flat settings read")
     }
     // Written back: one structure set alone, as a string; flags always.

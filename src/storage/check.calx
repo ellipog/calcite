@@ -13,15 +13,15 @@
 /// - Each advancement and stats file, `players/advancements/*.json` and `players/stats/*.json`.
 ///
 /// The temporary files a save leaves when it's killed part-way, `*.tmp` and a player's
-/// `<uuid>-<n>.dat`, are counted apart: nothing reads them, so they aren't problems. `datapacks/`
-/// isn't looked in.
+/// `<uuid>-<n>.dat`, are counted apart: nothing reads them, so they aren't problems. `datapacks/` and `repair-backups/` aren't looked in.
 module storage.check
 
 import json.tree.{parse as parse_json}
 import nbt.tag.{Accounter, Tag}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_file, read, read_text, walk}
+import std.fs.{FsError, Kind, read, read_text, walk}
 import std.path
+import std.thread.{Task, set_name}
 import storage.region.{External, show, stored_in}
 import storage.regions.{unpack_root}
 import storage.saved.{read_tag_bytes}
@@ -32,10 +32,22 @@ import world.pos.{ChunkPos}
 const HEADER: usize = 8192
 const SECTOR: usize = 4096
 
+/// The folder `--repair-world` keeps its dated copies of original files in. Neither it nor the
+/// repair command looks in it.
+pub const REPAIR_BACKUPS: str = "repair-backups"
+
 /// A file that doesn't read, by its path in the world's folder, and why.
 pub struct Problem {
     pub path: String
     pub what: String
+    /// The chunk of a region file it's with, if it's with one.
+    pub chunk: ChunkPos? = none
+    /// Whether it's only that a file couldn't be read now, as another program may have it.
+    pub unread: bool = false
+    /// Whether it's only that the chunk shares sectors with another. It may read well all the same.
+    pub shares: bool = false
+    /// Whether it's only that the file of its own, which a chunk of over 255 sectors has, can't be read.
+    pub own_file: bool = false
 }
 
 /// What a check found.
@@ -87,6 +99,14 @@ impl Checked {
     fn problem(mut self, file: String, what: String) {
         self.problems.push(Problem { path: file.copy(), what: what.copy() })
     }
+
+    fn unread(mut self, file: String, e: FsError) {
+        self.problems.push(Problem { path: file.copy(), what: "can't be read: {fs_text(e)}", unread: true })
+    }
+
+    fn chunk_problem(mut self, file: String, pos: ChunkPos, what: String) {
+        self.problems.push(Problem { path: file.copy(), what: "chunk {show(pos)}: {what}", chunk: some(pos) })
+    }
 }
 
 /// Which kind of region file, by its folder.
@@ -114,7 +134,8 @@ pub fn check_world(folder: String) -> Checked {
             continue
         }
         let rel = relative(folder, e.path)
-        if rel.starts_with("datapacks/") {
+        let backups = "{REPAIR_BACKUPS}/"
+        if rel.starts_with("datapacks/") or rel.starts_with(backups.copy()) {
             continue
         }
         let name = path.file_name(rel.copy()) ?? rel.copy()
@@ -130,8 +151,9 @@ pub fn check_world(folder: String) -> Checked {
         }
         if name.ends_with(".dat") or name.ends_with(".dat_old") {
             // A player's file is `<uuid>.dat`; `<uuid>-<n>.dat` is one a save wrote and hadn't
-            // moved into place yet.
-            if rel.starts_with("players/data/") and name.ends_with(".dat") and name.len() != 40 {
+            // moved into place yet. Other files there, such as vanilla's `<uuid>_corrupted_<date>.dat`
+            // backup, are checked like any other NBT.
+            if rel.starts_with("players/data/") and name.ends_with(".dat") and is_save_temp(name.copy()) {
                 out.leftovers.push(rel)
                 continue
             }
@@ -152,7 +174,7 @@ pub fn check_nbt(file: String, rel: String, out: mut Checked) {
     let bytes = match read(file.copy()) {
         ok(b) => b,
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -186,7 +208,7 @@ pub fn check_json(file: String, rel: String, out: mut Checked) {
             return
         },
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -196,13 +218,13 @@ pub fn check_json(file: String, rel: String, out: mut Checked) {
 }
 
 /// Reads a region file and every chunk in it, as the module's top says. `rel` is the path the
-/// problems are given under.
-pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checked) {
+/// problems are given under. A chunk's own file is looked for beside it, or in `owned`.
+pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checked, owned: String? = none) {
     out.files += 1
     let bytes = match read(file.copy()) {
         ok(b) => b,
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -217,7 +239,7 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         out.problem(rel, String("isn't named r.X.Z.mca"))
         return
     }
-    let folder = path.parent_dir(file.copy()) ?? String(".")
+    let folder = owned.copy() ?? path.parent_dir(file.copy()) ?? String(".")
     let sectors = (bytes.len() + SECTOR - 1) / SECTOR
     // Which chunk has each sector, by its index, or -1.
     var owner: List<i32> = [-1; sectors]
@@ -230,15 +252,15 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         let sector = usize.wrap((offset >> 8) & 0xFFFFFF)
         let count = usize.wrap(offset & 0xFF)
         if sector < 2 {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is in the header")
+            out.chunk_problem(rel, pos, "its place, sector {sector}, is in the header")
             continue
         }
         if count == 0 {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place has no sectors")
+            out.chunk_problem(rel, pos, String("its place has no sectors"))
             continue
         }
         if sector * SECTOR > bytes.len() {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is past the file's end")
+            out.chunk_problem(rel, pos, "its place, sector {sector}, is past the file's end")
             continue
         }
         var shared: i32 = -1
@@ -257,11 +279,107 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         if shared >= 0 {
             let k = usize.wrap(shared)
             let other = ChunkPos { x: region.x * 32 + i32.wrap(k % 32), z: region.z * 32 + i32.wrap(k / 32) }
-            out.problem(rel.copy(), "chunk {show(pos)}: shares sectors with chunk {show(other)}")
+            out.problems.push(Problem { path: rel.copy(), what: "chunk {show(pos)}: shares sectors with chunk {show(other)}", chunk: some(pos), shares: true })
         }
         check_chunk(bytes, i, pos, folder, rel, kind, mut out)
     }
 }
+
+/// A region file to check, as `check_region` takes it.
+pub struct RegionToCheck {
+    pub file: String
+    pub rel: String
+    pub kind: RegionKind
+}
+
+/// Region files checked on threads of their own, several at once. What's found doesn't depend on which is done
+/// first: it's as if `check_region` had read each in their order (CAL-3290).
+pub struct RegionChecks {
+    files: List<RegionToCheck>
+    // How many are given to a thread, and what's found in each that's done.
+    given: usize = 0
+    found: Map<usize, Checked> = Map<usize, Checked>()
+    // Where each thread takes its next file from. With none, each is read by who asks.
+    threads: List<Sender<(usize, RegionToCheck)>> = []
+    done: Receiver<(usize, usize, Checked)>
+}
+
+impl RegionChecks {
+    /// Starts checking `files` on `threads` threads, or with fewer than 2 on the caller's own as it asks for the next.
+    pub fn start(files: List<RegionToCheck>, threads: usize) -> RegionChecks {
+        var out = RegionChecks { files: files.copy(), done: Receiver<(usize, usize, Checked)>() }
+        let several = threads.min(files.len())
+        if several < 2 { return out }
+        for i in 0..several {
+            let asks = Receiver<(usize, RegionToCheck)>()
+            out.threads.push(asks.sender())
+            _ = unsafe { Thread.spawn(RegionChecker { number: i, asks: asks, done: out.done.sender() }) }
+            out.give(i)
+        }
+        return out
+    }
+
+    // Gives the thread `to` the next file, if there's one left.
+    fn give(mut self, to: usize) {
+        if self.given == self.files.len() { return }
+        self.threads[to].send((self.given, self.files[self.given].copy()))
+        self.given += 1
+    }
+
+    /// Waits for one more file to be done: which one, or none once all are.
+    pub fn next(mut self) -> usize? {
+        let at = self.found.len()
+        if at == self.files.len() { return none }
+        if self.threads.is_empty() {
+            var one = Checked.new()
+            let f = self.files[at].copy()
+            check_region(f.file, f.rel, f.kind, mut one)
+            self.found.insert(at, one)
+            return some(at)
+        }
+        let (thread, which, one) = self.done.wait() ?? panic("a thread that checks region files is gone")
+        self.found.insert(which, one)
+        self.give(thread)
+        return some(which)
+    }
+
+    /// Adds what's found in each file to `out`, in their order, and waits for those that aren't done.
+    pub fn finish(own self, out: mut Checked) {
+        var me = self
+        while me.next() != none {}
+        for i in 0..me.files.len() {
+            let one = me.found[i].copy()
+            out.files += one.files
+            out.chunks += one.chunks
+            out.problems.extend(one.problems)
+        }
+    }
+}
+
+// Checks one region file after another, till nobody asks for more.
+struct RegionChecker {
+    number: usize
+    asks: Receiver<(usize, RegionToCheck)>
+    done: Sender<(usize, usize, Checked)>
+}
+
+impl Task for RegionChecker {
+    fn run(own self) {
+        set_name("World check")
+        var me = self
+        while let (which, f) = me.asks.wait() {
+            var one = Checked.new()
+            check_region(f.file, f.rel, f.kind, mut one)
+            me.done.send((me.number, which, one))
+        }
+        release_thread_mem()
+    }
+}
+
+// This thread is over, so what it had for itself goes back. Not `std.memory.trim`, as other threads run (CLX-607).
+fn release_thread_mem() { unsafe { cx_alloc_idle() } }
+
+extern "C" fn cx_alloc_idle()
 
 // Reads the chunk at `index` of the region file `bytes`, with its own file in `folder` if it has one.
 fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel: String, kind: RegionKind, out: mut Checked) {
@@ -270,16 +388,13 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
     match stored.external {
         External.Missing(_) => {
             let own_file = path.join(folder.copy(), "c.{pos.x}.{pos.z}.mcc")
-            if is_file(own_file.copy()) {
-                match read(own_file.copy()) {
-                    ok(b) => stored.external = External.Bytes(b),
-                    err(e) => {
-                        out.problem(rel, "chunk {show(pos)}: its own file can't be read: {fs_text(e)}")
-                        return
-                    },
-                }
-            } else {
-                stored.external = External.Missing(own_file)
+            match read(own_file.copy()) {
+                ok(b) => stored.external = External.Bytes(b),
+                err(FsError.NotFound) => stored.external = External.Missing(own_file),
+                err(e) => {
+                    out.problems.push(Problem { path: rel.copy(), what: "chunk {show(pos)}: its own file can't be read: {fs_text(e)}", chunk: some(pos), unread: true, own_file: true })
+                    return
+                },
             }
         },
         _ => {},
@@ -288,18 +403,18 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
     let root = match unpack_root(pos, stored, mut lines) {
         ok(r) => r,
         err(e) => {
-            out.problem(rel, "chunk {show(pos)}: {e.exception}: {e.message}")
+            out.chunk_problem(rel, pos, "{e.exception}: {e.message}")
             return
         },
     }
     for l in lines {
-        out.problem(rel.copy(), "chunk {show(pos)}: {l.message}")
+        out.chunk_problem(rel, pos, l.message)
     }
     let found = root else return
     let m = match found {
         Tag.Compound(m) => m,
         _ => {
-            out.problem(rel, "chunk {show(pos)}: isn't a compound")
+            out.chunk_problem(rel, pos, String("isn't a compound"))
             return
         },
     }
@@ -308,9 +423,9 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
             let x = int_in(m, "xPos")
             let z = int_in(m, "zPos")
             if x == none or z == none {
-                out.problem(rel, "chunk {show(pos)}: has no xPos and zPos")
+                out.chunk_problem(rel, pos, String("has no xPos and zPos"))
             } else if x != some(pos.x) or z != some(pos.z) {
-                out.problem(rel, "chunk {show(pos)}: says it's [{x ?? 0}, {z ?? 0}]")
+                out.chunk_problem(rel, pos, "says it's [{x ?? 0}, {z ?? 0}]")
             }
         },
         RegionKind.Entities => {
@@ -321,12 +436,12 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
             match said {
                 some(a) => {
                     if a.len() != 2 {
-                        out.problem(rel, "chunk {show(pos)}: its Position has {a.len()} ints")
+                        out.chunk_problem(rel, pos, "its Position has {a.len()} ints")
                     } else if a[0] != pos.x or a[1] != pos.z {
-                        out.problem(rel, "chunk {show(pos)}: says it's [{a[0]}, {a[1]}]")
+                        out.chunk_problem(rel, pos, "says it's [{a[0]}, {a[1]}]")
                     }
                 },
-                none => out.problem(rel, "chunk {show(pos)}: has no Position"),
+                none => out.chunk_problem(rel, pos, String("has no Position")),
             }
         },
         RegionKind.Poi => {},
@@ -352,6 +467,36 @@ fn region_of_name(name: String) -> ChunkPos? {
     let x = i32.parse(parts[1].copy()) else return none
     let z = i32.parse(parts[2].copy()) else return none
     return some(ChunkPos { x: x, z: z })
+}
+
+// A player file a save wrote and hadn't moved into place: a UUID, `-` and a random number,
+// then `.dat`, as `Files.createTempFile` names it.
+fn is_save_temp(name: String) -> bool {
+    let stem = name[..name.len() - 4]
+    if stem.len() <= 37 {
+        return false
+    }
+    for i in 0..36usize {
+        let b = stem.byte_at(i)
+        let hyphen = i == 8 or i == 13 or i == 18 or i == 23
+        if hyphen {
+            if b != 45 {
+                return false
+            }
+        } else if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)) {
+            return false
+        }
+    }
+    if stem.byte_at(36) != 45 {
+        return false
+    }
+    for i in 37..stem.len() {
+        let b = stem.byte_at(i)
+        if b < 48 or b > 57 {
+            return false
+        }
+    }
+    return true
 }
 
 // `full`'s path in `folder`, with `/` between its names.

@@ -1,0 +1,267 @@
+// Keeper: one guarded box, a log of what changed in its world, and one queued edit you can undo.
+//
+// Build with `calx build --plugin keeper.calx` or `calx build --target wasm32 keeper.calx`.
+// Install the resulting library or keeper.wasm beside keeper.toml in the server's plugins folder,
+// and set the box in `plugins/keeper/config.toml` (see README.md in this folder).
+//
+// The three host calls this sample is built around, through the typed SDK in
+// `plugins/sdk/world_tools.calx`:
+//   - `set_guards` over `world_guards_set`: the server refuses the causes a box denies by itself,
+//     with no plugin call per action, and the boxes are saved with the world.
+//   - `watch_changes` and `read_changes` over `world_changes_watch` and `world_changes_read`:
+//     every change of a block (and what containers and block entities hold) in the watched world,
+//     in the order it happened, drained here to the server log every 20 ticks.
+//   - `Edit.queue` and `read_edit` over `world_edit` and `world_edit_read`: `/keeper demo`
+//     queues a one-block edit at the box's low corner, and `/keeper undo` queues its undo rows.
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, STATUS_NOT_FOUND, Uuid, World}
+import calcite.attrs.{Access, Owner, command, config, every, on, on_reload, permission, plugin, save}
+import calcite.kit.{Event, Source, Text, log}
+import calcite.world_tools.{EDIT_DONE, EDIT_STOPPED, Edit, Guard, MISSED_UNKNOWN, all_explosions, all_fire, all_fluids, all_player_acts, mask_of, queue_rows, read_changes, read_edit, set_guards, unwatch_changes, watch_changes, CAUSE_PISTON}
+
+@plugin(id: "keeper", name: "Keeper", version: "0.1.0")
+pub struct Keeper {
+    config: Config
+    admin: Admin
+    state: Cursor
+    started: Started
+    reloaded: Reloaded
+    poll: Poll
+    keeper: Run
+}
+
+@config
+pub struct Config {
+    /// The world whose box is guarded and whose changes are logged, by dimension ID.
+    pub world: String = "minecraft:overworld"
+    /// The guarded box, both corners inside it. `min` above `max` is read low to high.
+    pub min_x: i32 = -8
+    pub min_y: i32 = -64
+    pub min_z: i32 = -8
+    pub max_x: i32 = 8
+    pub max_y: i32 = 128
+    pub max_z: i32 = 8
+    /// Shown above the hotbar to a refused player.
+    pub message: String = "This place is kept. Ask an operator for help."
+}
+
+@permission("keeper.admin", default: Access.Op)
+pub struct Admin {}
+
+/// Where the change log was read to, and the edit `/keeper demo` last queued (0 for none), with
+/// whether its finishing was already logged. Kept across a reload; after a restart the log hands
+/// back an unknown count missed and reading carries on from the oldest change kept.
+@save(per: Owner.Global)
+pub struct Cursor {
+    /// The world these are about, whose box is up.
+    pub world: String = ""
+    /// Whether the box is up as the config has it now, which a reload may have changed.
+    pub up: bool = false
+    pub next: i64 = 0
+    pub edit: i64 = 0
+    pub reported: bool = false
+}
+
+/// The changes one poll logs. A call may write 128 lines to the log and fails past that, before
+/// the cursor is saved, so a page has to fit in one.
+const PAGE: i32 = 100
+
+/// A UUID as the game writes it.
+fn uuid_text(who: Uuid) -> String {
+    let digits = "{who.most:016x}{who.least:016x}"
+    return "{digits[0..8]}-{digits[8..12]}-{digits[12..16]}-{digits[16..20]}-{digits[20..]}"
+}
+
+fn box_of(cfg: Config) -> (BlockPos, BlockPos) {
+    let lo = BlockPos { x: cfg.min_x.min(cfg.max_x), y: cfg.min_y.min(cfg.max_y), z: cfg.min_z.min(cfg.max_z) }
+    let hi = BlockPos { x: cfg.min_x.max(cfg.max_x), y: cfg.min_y.max(cfg.max_y), z: cfg.min_z.max(cfg.max_z) }
+    return (lo, hi)
+}
+
+fn guard(cfg: Config) -> Guard {
+    let (lo, hi) = box_of(cfg)
+    return Guard {
+        min: lo,
+        max: hi,
+        // What players do, refused to everyone (this sample names no members), plus explosions
+        // and fire, which no one may do in the box. Fluids and pistons are refused only where
+        // they come from outside it, so what is already inside may move.
+        deny: all_player_acts() | all_explosions() | all_fire(),
+        deny_from_outside: all_fluids() | mask_of([CAUSE_PISTON]),
+        message: cfg.message.copy(),
+    }
+}
+
+fn world_named(ctx: GlobalCtx, name: String) -> World? ! AbiError {
+    let world = match ctx.world_by_name(name.copy()) {
+        ok(world) => world,
+        err(e) => {
+            if e.code == STATUS_NOT_FOUND { return none }
+            fail e
+        },
+    }
+    return some(world)
+}
+
+/// Puts the box up and starts watching. The guards hold from the next tick, and are saved with
+/// the world, so after a restart they hold before the first tick even before this runs again.
+/// Where the config names another world than before, the old world's box is taken down first, as
+/// it would stay up there for good. A world that isn't loaded yet is `poll`'s to come back to.
+fn apply(ctx: GlobalCtx) ! AbiError {
+    let cfg = try Config.get(ctx)
+    let state = try Cursor.of(ctx)
+    if state.world != "" and state.world != cfg.world {
+        if let old = try world_named(ctx, state.world) {
+            try set_guards(ctx, old, [])
+            try unwatch_changes(ctx, old)
+        }
+    }
+    let found = try world_named(ctx, cfg.world)
+    let world = found else {
+        let waiting = Cursor {}
+        try waiting.put(ctx)
+        try log(ctx, LOG_LEVEL_WARN, "keeper: world {cfg.world} is not loaded, its box goes up once it is")
+        return
+    }
+    // The change log and the edits have numbers of their own in each world.
+    var now = if state.world == cfg.world { state } else { Cursor { world: cfg.world.copy() } }
+    now.up = true
+    try now.put(ctx)
+    try watch_changes(ctx, world, true, false, true)
+    try set_guards(ctx, world, [guard(cfg)])
+    try log(ctx, LOG_LEVEL_INFO, "keeper: guarding {cfg.world} and watching its changes")
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try apply(ctx)
+}
+
+/// A plugin reaches no world while it's reloaded, so the next `poll` puts the box up again.
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    var state = try Cursor.of(ctx)
+    state.up = false
+    try state.put(ctx)
+}
+
+/// Every 20 ticks: write what changed to the server log, and report a finished demo edit once. A
+/// cursor from before a restart gives `MISSED_UNKNOWN` missed and a page from the oldest change
+/// kept, and that is logged too.
+@every(ticks: 20)
+pub fn poll(ctx: GlobalCtx) ! AbiError {
+    let cfg = try Config.get(ctx)
+    var state = try Cursor.of(ctx)
+    // Reloaded since, or the world wasn't loaded before and may be by now.
+    if not state.up or state.world != cfg.world {
+        let moved = state.world != "" and state.world != cfg.world
+        if moved or try world_named(ctx, cfg.world) != none { try apply(ctx) }
+        return
+    }
+    let found = try world_named(ctx, cfg.world)
+    let world = found else return
+    let page_found = match read_changes(ctx, world, state.next, most: PAGE) {
+        ok(page) => some(page),
+        err(e) => if e.code == STATUS_NOT_FOUND { try watch_changes(ctx, world, true, false, true); none } else { fail e },
+    }
+    let page = page_found else return
+    if page.missed != 0 {
+        let count = if page.missed == MISSED_UNKNOWN { String("an unknown number of") } else { "{page.missed}" }
+        try log(ctx, LOG_LEVEL_WARN, "keeper: missed {count} changes before this page, reading on from {page.first}")
+    }
+    for change in page.changes {
+        let cause = page.causes[change.cause].copy()
+        var line = "keeper change {change.time} {change.pos.x},{change.pos.y},{change.pos.z} kind {change.kind} cause {cause.kind}"
+        if cause.plugin != "" { line = "{line} plugin {cause.plugin}" }
+        if cause.entity != "" { line = "{line} entity {cause.entity}" }
+        if let actor = cause.actor { line = "{line} actor {uuid_text(actor)}" }
+        try log(ctx, LOG_LEVEL_INFO, "{line}")
+    }
+    state.next = page.next
+    if state.edit != 0 and not state.reported {
+        if let ok(progress) = read_edit(ctx, world, state.edit) {
+            if progress.phase == EDIT_DONE or progress.phase == EDIT_STOPPED {
+                let how = if progress.phase == EDIT_DONE { "done" } else { "stopped" }
+                try log(ctx, LOG_LEVEL_INFO, "keeper edit {state.edit} {how}: changed {progress.changed}, conflicts {progress.conflicts}, failed {progress.failed}")
+                state.reported = true
+            }
+        } else {
+            // The edit is gone (ended and forgotten): stop asking after it.
+            state.edit = 0
+            state.reported = false
+        }
+    }
+    try state.put(ctx)
+}
+
+/// Who the change log names for an edit: the player who asked, or nobody for the console.
+fn asker(ctx: GlobalCtx, src: Source) -> Uuid? ! AbiError {
+    let p = src.player() else return none
+    return some(try ctx.player_uuid(p))
+}
+
+// The commands run in the global instance, as the box may be in a region or a world that the
+// player isn't in, and as only one call at a time has the cursor there.
+fn demo(ctx: GlobalCtx, src: Source) -> String ! AbiError {
+    let cfg = try Config.get(ctx)
+    let found = try world_named(ctx, cfg.world)
+    let world = found else return "World {cfg.world} is not loaded."
+    let (lo, _) = box_of(cfg)
+    let gold = try ctx.block_state_resolve("minecraft:gold_block")
+    var edit = Edit.new()
+    edit.set(lo, gold)
+    let numbers = try edit.queue(ctx, world, actor: try asker(ctx, src))
+    var state = try Cursor.of(ctx)
+    state.edit = numbers[0]
+    state.reported = false
+    try state.put(ctx)
+    return "Queued edit {numbers[0]}: gold block at {lo.x}, {lo.y}, {lo.z}. Undo with /keeper undo."
+}
+
+fn undo(ctx: GlobalCtx, src: Source) -> String ! AbiError {
+    let cfg = try Config.get(ctx)
+    let found = try world_named(ctx, cfg.world)
+    let world = found else return "World {cfg.world} is not loaded."
+    var state = try Cursor.of(ctx)
+    if state.edit == 0 { return "No keeper edit to undo." }
+    let progress = match read_edit(ctx, world, state.edit, 0, 65536) {
+        ok(progress) => progress,
+        err(e) => {
+            // Queued this very tick, or so long ago that its rows are gone.
+            if e.code == STATUS_NOT_FOUND { return "Edit {state.edit} can't be undone now." }
+            fail e
+        },
+    }
+    if progress.phase != EDIT_DONE and progress.phase != EDIT_STOPPED { return "Edit {state.edit} is still running." }
+    if progress.undo.is_empty() { return "Edit {state.edit} changed nothing." }
+    let number = try queue_rows(ctx, world, progress.undo, actor: try asker(ctx, src))
+    // Keep the number, forget the old edit; its undo is queued as a new edit of its own.
+    let old = state.edit
+    state.edit = 0
+    state.reported = false
+    try state.put(ctx)
+    return "Undoing edit {old} as edit {number}."
+}
+
+fn status(ctx: GlobalCtx) -> Text ! AbiError {
+    let cfg = try Config.get(ctx)
+    let (lo, hi) = box_of(cfg)
+    let state = try Cursor.of(ctx)
+    let edit = if state.edit == 0 { String("none") } else { "{state.edit}" }
+    return Text.parse("<aqua>World: <green>{cfg.world}<gray> | <aqua>Box: <green>{lo.x},{lo.y},{lo.z} to {hi.x},{hi.y},{hi.z}<gray> | <aqua>Log Cursor: <green>{state.next}<gray> | <aqua>Demo Edit: <green>{edit}")
+}
+
+@command("keeper", requires: "keeper.admin")
+pub fn run(ctx: GlobalCtx, src: Source, action: own String?) -> Text ! Text {
+    let what = (action ?? String("status")).to_lower_root()
+    if what == "" or what == "status" {
+        if let ok(text) = status(ctx) { return text }
+        fail Text.plain("Keeper status failed.")
+    }
+    if what == "demo" {
+        return Text.plain(match demo(ctx, src) { ok(s) => s, err(e) => "Keeper demo failed ({e.code})." })
+    }
+    if what == "undo" {
+        return Text.plain(match undo(ctx, src) { ok(s) => s, err(e) => "Keeper undo failed ({e.code})." })
+    }
+    fail Text.plain("Use /keeper, /keeper demo or /keeper undo.")
+}

@@ -1,0 +1,628 @@
+/// What a crash report says of a server that's stuck (CAL-2903): the calls its thread was in and
+/// what it was working on, the calls every other thread was in, and what the server had to do. The
+/// watchdog (`server.watchdog`) reports it, and the hang guard's responder there tells it to the
+/// supervisor, each on a thread of its own, as the server's is the one that's stuck.
+///
+/// - **The server thread first.** What stopped the server may stop the report too, so its stack is
+///   read, named and handed over before anything else is asked for.
+/// - **Fit to be posted.** An owner posts a crash report in public. It has no address of a player's,
+///   no path outside the server's folder, and no command somebody typed beyond its name, as what
+///   follows may be a password or a message.
+/// - **Nothing is quarantined for it.** A panic's frames of context name what crashed, and the next
+///   start keeps that out of the world (`server.quarantine`). A slow tick's only name whose turn
+///   it was, so here they're written in words `server.crash.frames_in` doesn't read.
+module server.stuck
+
+import server.build_info.{BUILD_TAG, build_label, current_target, short_commit}
+import server.crash.{CrashReport, Ran, command_shown, culprit_of, frame_kind, what_ran}
+import server.crash_keeper.{Flush, Keep, Kept}
+import server.entity_io.{EntityIoDiag}
+import server.light_service.{LightDiag}
+import std.build.{build_id}
+import std.env.{os}
+import std.fs.{read_text}
+import std.panic.{Context}
+import std.process.{memory, memory_limit}
+import std.stacks.{Stack, look, look_at, traces}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+/// How many times the server thread is looked at: calls that stay from one look to the next are
+/// what it's stuck in, and those that don't, what it does there.
+pub const LOOKS: usize = 3
+
+/// How long after one look at the server thread the next is, in milliseconds.
+pub const LOOK_GAP_MS: u64 = 100
+
+/// What `Looked` has where the thread has ended, as each part says it.
+const ENDED: str = "the thread has ended"
+
+/// The server thread, looked at a few times, and every other thread, looked at once.
+pub struct Looked {
+    pub server: List<Stack> = List<Stack>()
+    pub others: List<Stack> = List<Stack>()
+    /// The time from the first look at the server thread to the last, in nanoseconds.
+    pub between_ns: u64 = 0
+    began: Instant? = none
+}
+
+impl Looked {
+    /// Looks at every thread but this one, the one numbered `server` among them, all of them within
+    /// `within_ms` milliseconds.
+    pub fn now(server: u64, within_ms: u64) -> Looked {
+        var out = Looked()
+        if server == 0 {
+            return out
+        }
+        for s in unsafe { look(within_ms * 1000000) } {
+            if s.id == server {
+                out.server.push(s.copy())
+            } else {
+                out.others.push(s.copy())
+            }
+        }
+        out.began = some(unsafe { Instant.now() })
+        return out
+    }
+
+    /// Looks at the server thread again, `LOOK_GAP_MS` after the last look, within `within_ms`.
+    pub fn again(mut self, within_ms: u64) {
+        let from = self.began else return
+        if self.server.is_empty() {
+            return
+        }
+        let id = self.server[0].id
+        unsafe {
+            let due = u64(self.server.len()) * LOOK_GAP_MS * 1000000
+            let spent = Instant.now().nanos_since(from)
+            if spent < due {
+                sleep(due - spent)
+            }
+            if let s = look_at(id, within_ms * 1000000) {
+                self.server.push(s)
+                self.between_ns = Instant.now().nanos_since(from)
+            }
+        }
+    }
+
+    /// How many threads there are, the one that looked among them.
+    pub fn threads(self) -> usize {
+        return self.others.len() + self.server.len().min(1) + 1
+    }
+
+    /// The server thread's calls in each look, a line each, innermost first.
+    pub fn server_traces(self) -> List<String> {
+        var out = List<String>()
+        for t in traces(self.server) {
+            out.push(public_trace(t))
+        }
+        return out
+    }
+
+    // The look that says where the server thread was: the first that read its calls, or the first
+    // of all where none did.
+    fn best(self) -> usize {
+        return self.server.position(|s| s.read) ?? 0
+    }
+
+    /// The server thread's calls, for after the exception: those of `named`, which is
+    /// `server_traces`, from the first look that read any.
+    pub fn server_trace(self, named: List<String>) -> String {
+        return if named.is_empty() { String() } else { named[self.best()].copy() }
+    }
+
+    /// The same calls as places in the files they're in, which takes no time to say, where naming
+    /// them reads the build's line tables. They're of use with the build's ID beside them.
+    pub fn server_places(self) -> String {
+        return if self.server.is_empty() { String() } else { public_trace(self.server[self.best()].places()) }
+    }
+
+    /// What the server thread was working on, as `panic_report` says it, with the keeper's levels
+    /// and functions.
+    pub fn ran(self, kept: Kept) -> Ran {
+        if self.server.is_empty() {
+            return Ran()
+        }
+        return what_ran(culprit_of(self.server[self.best()].context), kept.levels, kept.functions, false)
+    }
+
+    /// The "Server thread" part, without what takes the names: what it was working on, and whether
+    /// it was running or waiting.
+    pub fn server_details(self) -> List<(String, String)> {
+        if self.server.is_empty() {
+            return [(String("Looks"), String(ENDED))]
+        }
+        var out = List<(String, String)>()
+        let at = self.server[self.best()].copy()
+        if not at.context.is_empty() {
+            out.push((String("Working on"), doing(at.context)))
+        }
+        if not at.read {
+            out.push((String("Looks"), "{self.server.len()}, and it answered none: {at.state}"))
+            return out
+        }
+        let used = self.server[self.server.len() - 1].cpu_ns.saturating_sub(self.server[0].cpu_ns) / 1000000
+        out.push((String("Looks"), "{self.server.len()} in {self.between_ns / 1000000} ms, in which it used {used} ms of processor time"))
+        return out
+    }
+
+    /// The rest of that part, by `named`, which is `server_traces`: the calls that stayed the same
+    /// from look to look, and those of a look that found others.
+    pub fn server_looks(self, named: List<String>) -> List<(String, String)> {
+        var out = List<(String, String)>()
+        var read = List<String>()
+        for i in 0..named.len() {
+            if self.server[i].read {
+                read.push(named[i].copy())
+            }
+        }
+        if read.len() < 2 {
+            return out
+        }
+        let (at, led) = shared_call(read)
+        let same = read.all(|t| t == read[0])
+        let title = if read.len() == named.len() { "In every look" } else { "In each look it answered" }
+        out.push((String(title), if same { String("the same calls") } else if at.is_empty() { String("no call") } else if led == 0 { at.copy() } else { "{at}, and the {led} calls that led to it" }))
+        for i in 0..named.len() {
+            if not self.server[i].read {
+                out.push(("Look {i + 1}", self.server[i].state.copy()))
+            } else if named[i] != read[0] {
+                out.push(("Look {i + 1}", "\n{named[i].trim_end()}"))
+            }
+        }
+        return out
+    }
+
+    /// Each entry of the "Thread Dump" part, the server thread's first: `"NAME" Id=NUMBER`, as
+    /// Java's has it, for each thread with the same calls and context, then what they were working
+    /// on and their calls. `first` is the server thread's first trace.
+    pub fn dump(self, first: String) -> List<String> {
+        var heads = List<String>()
+        var bodies = List<String>()
+        if not self.server.is_empty() {
+            heads.push(head_of(self.server[0]))
+            bodies.push(body_of(self.server[0], first))
+        }
+        let named = traces(self.others)
+        for i in 0..self.others.len() {
+            let body = body_of(self.others[i], public_trace(named[i]))
+            var found = false
+            // The server thread's entry stays its own.
+            for j in 1..bodies.len() {
+                if bodies[j] == body {
+                    heads[j] = "{heads[j]}, {head_of(self.others[i])}"
+                    found = true
+                    break
+                }
+            }
+            if not found {
+                heads.push(head_of(self.others[i]))
+                bodies.push(body)
+            }
+        }
+        var out = List<String>()
+        for i in 0..heads.len() {
+            out.push("{heads[i]}{bodies[i]}")
+        }
+        return out
+    }
+}
+
+fn head_of(s: Stack) -> String {
+    return "\"{s.name}\" Id={s.id}"
+}
+
+fn body_of(s: Stack, trace: String) -> String {
+    var out = if s.read { String() } else { " {s.state}" }
+    if not s.context.is_empty() {
+        out.push_str("\n\tworking on {doing(s.context)}")
+    }
+    if not trace.is_empty() {
+        out.push_str("\n{trace.trim_end()}")
+    }
+    return out
+}
+
+// The innermost call that's in every one of the traces `named`, with all that led to it, and how
+// many those are.
+fn shared_call(named: List<String>) -> (String, usize) {
+    var shared: usize = 0
+    let first = named[0].trim_end().split("\n")
+    var every = List<List<String>>()
+    var least = first.len()
+    for t in named {
+        let lines = t.trim_end().split("\n")
+        least = least.min(lines.len())
+        every.push(lines)
+    }
+    for back in 1..=least {
+        let line = first[first.len() - back].copy()
+        var same = not line.is_empty()
+        for lines in every {
+            same = same and lines[lines.len() - back] == line
+        }
+        if not same {
+            break
+        }
+        shared = back
+    }
+    if shared == 0 {
+        return (String(), 0)
+    }
+    return (first[first.len() - shared].trim().copy(), shared - 1)
+}
+
+/// The frames of context `context`, innermost first, in words: `entity 1 2 3 4 in level 0`. A
+/// command somebody typed is only its name.
+pub fn doing(context: List<Context>) -> String {
+    var out = List<String>()
+    for c in context {
+        let (kind, text) = frame_kind(c.what)
+        if kind == "command" and not text.is_empty() {
+            out.push("command {command_shown(if c.values.is_empty() { 0 } else { c.values[0] }, text)}")
+        } else {
+            out.push("{c}")
+        }
+    }
+    return out.join(" in ")
+}
+
+/// The longest a call's line may be, in bytes, as C++'s names can be thousands long. A longer one is
+/// cut after the letter that reaches it, and ends with `...`.
+pub const LINE_MOST: usize = 400
+
+/// `trace`, a stack's lines as `std.stacks` gives them, with each path outside the server's folder
+/// cut to what's from its last `src` folder on, or to the file's name.
+pub fn public_trace(trace: String) -> String {
+    var out = String()
+    for line in trace.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        var shown = public_line(line)
+        if shown.len() > LINE_MOST {
+            var kept = String()
+            for c in shown.runes() {
+                if kept.len() >= LINE_MOST {
+                    break
+                }
+                kept.push(c)
+            }
+            shown = "{kept}..."
+        }
+        out.push_str("{shown}\n")
+    }
+    return out
+}
+
+fn public_line(line: String) -> String {
+    // A call's file is in the parentheses its line ends with, and one of these begins a path that
+    // isn't in the server's folder. The first is taken, as a folder's name may have a parenthesis.
+    var at: usize? = none
+    for i in 0..line.len() {
+        if line.byte_at(i) != b'(' {
+            continue
+        }
+        let rest = line[i + 1..]
+        if rest.starts_with("/") or rest.starts_with("\\") or rest.starts_with("..") or (rest.len() > 2 and rest.byte_at(1) == b':' and (rest.byte_at(2) == b'\\' or rest.byte_at(2) == b'/')) {
+            at = some(i + 1)
+            break
+        }
+    }
+    let from = at else return line.copy()
+    let parts = line[from..].replace("\\", "/").split("/")
+    var start = parts.len() - 1
+    for i in 0..parts.len() {
+        if parts[i] == "src" and i + 1 < parts.len() {
+            start = i
+        }
+    }
+    return "{line[..from]}{parts[start..].join("/")}"
+}
+
+/// What the crash keeper was last told by the server's thread, or nothing where it doesn't answer
+/// within `within_ms`.
+pub fn kept_now(notes: Sender<Keep>?, within_ms: u64) -> Kept {
+    let held = notes else return Kept()
+    var to = held.copy()
+    var answer = Receiver<Kept>()
+    to.send(Keep.Give(answer.sender()))
+    return unsafe { answer.wait_for(within_ms * 1000000) } ?? Kept()
+}
+
+/// The light, entity and point of interest threads of each level, asked how much they have left to
+/// do all at once, and waited for together.
+pub struct QueueAsks {
+    levels: List<String>
+    light: List<List<Receiver<LightDiag>>>
+    entities: List<Receiver<EntityIoDiag>?>
+    pois: List<Receiver<EntityIoDiag>?>
+    began: Instant
+}
+
+impl QueueAsks {
+    /// Asks each of the threads `kept` has, without waiting.
+    pub fn new(kept: Kept) -> QueueAsks {
+        var out = QueueAsks { levels: [], light: [], entities: [], pois: [], began: unsafe { Instant.now() } }
+        for i in 0..kept.levels.len() {
+            // A world that's been unloaded keeps its place, and its threads have ended.
+            if i < kept.load.levels.len() and kept.load.levels[i].0.is_empty() {
+                continue
+            }
+            let level = kept.levels[i].copy()
+            out.levels.push(level.name.copy())
+            var light = List<Receiver<LightDiag>>()
+            for (name, probe) in kept.lights {
+                if name == level.name {
+                    light = probe.ask()
+                }
+            }
+            out.light.push(light)
+            var entities: Receiver<EntityIoDiag>? = none
+            var pois: Receiver<EntityIoDiag>? = none
+            for (name, f) in kept.flushers {
+                if let Flush.Entities(e) = f {
+                    var one = e.copy()
+                    if name == "entities of {level.name}" {
+                        entities = some(one.ask_diag())
+                    } else if name == "points of interest of {level.name}" {
+                        pois = some(one.ask_diag())
+                    }
+                }
+            }
+            out.entities.push(entities)
+            out.pois.push(pois)
+        }
+        return out
+    }
+
+    /// Each level that has such a thread, with what they answered within `within_ms` of being
+    /// asked.
+    pub fn details(mut self, within_ms: u64) -> List<(String, String)> {
+        var out = List<(String, String)>()
+        for i in 0..self.levels.len() {
+            var said = List<String>()
+            if not self.light[i].is_empty() {
+                var all = LightDiag()
+                var silent = 0usize
+                for j in 0..self.light[i].len() {
+                    if let d = answered(mut self.light[i][j], self.began, within_ms) {
+                        all.asks += d.asks
+                        all.lighting = all.lighting or d.lighting
+                    } else {
+                        silent += 1
+                    }
+                }
+                let of = self.light[i].len()
+                said.push(if silent == of { "light={silence(self.began, within_ms)}" } else if silent == 0 { "light=(asks={all.asks}, lighting={all.lighting})" } else { "light=(asks={all.asks}, lighting={all.lighting}, no answer from {silent} of {of} threads in {within_ms} ms)" })
+            }
+            if let r = mut self.entities[i] {
+                let got = answered(mut r, self.began, within_ms)
+                said.push("entities={io_said(got) ?? silence(self.began, within_ms)}")
+            }
+            if let r = mut self.pois[i] {
+                let got = answered(mut r, self.began, within_ms)
+                said.push("poi={io_said(got) ?? silence(self.began, within_ms)}")
+            }
+            if not said.is_empty() {
+                out.push((self.levels[i].copy(), said.join(", ")))
+            }
+        }
+        return out
+    }
+}
+
+fn answered<T: Send>(r: mut Receiver<T>, began: Instant, within_ms: u64) -> T? {
+    let spent = unsafe { Instant.now() }.nanos_since(began)
+    let left = (within_ms * 1000000).saturating_sub(spent)
+    return if left > 0 { unsafe { r.wait_for(left) } } else { r.next() }
+}
+
+// Why a thread asked at `began` said nothing: a wait that ends early does so because the thread's
+// end of the question is gone.
+fn silence(began: Instant, within_ms: u64) -> String {
+    let over = unsafe { Instant.now() }.nanos_since(began) >= within_ms * 1000000
+    return if over { "no answer in {within_ms} ms" } else { String("its thread has ended") }
+}
+
+fn io_said(d: EntityIoDiag?) -> String? {
+    let io = d else return none
+    return some("(queued={io.queued}, reads={io.reads}, writes={io.writes}, held={io.held}, sealed={io.sealed})")
+}
+
+/// The "Calcite" part: the build, what the server had loaded and who played where, as its thread
+/// told the keeper up to a second before the tick it's stuck in, and the process's memory and
+/// threads now. `looked` is how many threads a look found, for where the system doesn't say.
+pub fn calcite_details(kept: Kept, looked: usize) -> List<(String, String)> {
+    let tag = if BUILD_TAG.is_empty() { String("development build") } else { build_label(String(BUILD_TAG)) }
+    let commit = if kept.built.commit.len() >= 7 { kept.built.commit[..7].copy() } else { short_commit() }
+    let changed = if kept.built.changed { " with changes" } else { "" }
+    var out: List<(String, String)> = [
+        (String("Version"), "{tag} ({commit}{changed}), {current_target() ?? String("unknown target")}"),
+        (String("Build ID"), build_id()),
+    ]
+    let status = if os() == "linux" { small_file(String("/proc/self/status")) } else { String() }
+    var used = "{unsafe { memory() } / 1048576} MiB in use"
+    if let most = kib_in(status, "VmHWM:") {
+        used.push_str(", {most / 1024} MiB at most")
+    }
+    let limit = unsafe { memory_limit() }
+    if limit > 0 {
+        used.push_str(", of {limit / 1048576} MiB")
+    }
+    out.push((String("Memory"), used))
+    out.push((String("Threads"), "{kib_in(status, "Threads:") ?? u64(looked)}"))
+    let load = kept.load.copy()
+    var settings = List<String>()
+    for facts in [kept.settings.copy(), load.settings.copy()] {
+        for f in facts {
+            settings.push("{f.name}={f.said()}")
+        }
+    }
+    if not settings.is_empty() {
+        out.push((String("Settings"), settings.join(", ")))
+    }
+    // Told once the server ticks.
+    if load.levels.is_empty() {
+        return out
+    }
+    out.push((String("View distance"), "{load.view_distance}"))
+    out.push((String("Simulation distance"), "{load.simulation_distance}"))
+    var unsaved = List<String>()
+    for (name, n) in load.levels {
+        if not name.is_empty() {
+            unsaved.push("{name} {n}")
+        }
+    }
+    out.push((String("Changed chunks not handed over to be saved"), unsaved.join(", ")))
+    var players = List<String>()
+    for (name, level, x, z) in load.players {
+        let place = if level < load.levels.len() { load.levels[level].0.copy() } else { String("an unknown level") }
+        players.push("{name} in {place} at chunk {x}, {z}")
+    }
+    out.push((String("Players"), if players.is_empty() { String("none") } else { players.join("; ") }))
+    out.push((String("Plugins"), if load.plugins.is_empty() { String("none") } else { load.plugins.join(", ") }))
+    return out
+}
+
+fn small_file(path: String) -> String {
+    return match read_text(path) {
+        ok(t) => t ?? String(),
+        err(_) => String(),
+    }
+}
+
+// The number after `name` in `status`, Linux's `/proc/self/status`.
+fn kib_in(status: String, name: str) -> u64? {
+    for line in status.split("\n") {
+        if line.starts_with(name) {
+            return u64.parse(line[name.len()..].trim().split(" ")[0].copy())
+        }
+    }
+    return none
+}
+
+/// What the responder told the supervisor of a stuck server, a line at a time, for the hang guard's
+/// report. The kinds of lines, each followed by the probe's number and then its fields:
+///
+/// - `places`: the build's ID and the server thread's calls as places in its files;
+/// - `trace`: the same calls by name, which come later;
+/// - `part`: a part's title, then each detail's name and value. More of the same part may come later;
+/// - `thread`: an entry of the "Thread Dump" part.
+pub struct HangAnswer {
+    pub build: String = String()
+    pub places: String = String()
+    pub trace: String = String()
+    pub parts: List<(String, List<(String, String)>)> = List<(String, List<(String, String)>)>()
+    pub threads: List<String> = List<String>()
+}
+
+// What stands for a line break in a field, and what's between fields.
+const BREAK: str = "\u{1E}"
+const FIELD: str = "\u{1F}"
+
+/// A line of the kind `kind` for the probe `id`, with the fields `fields`.
+pub fn said_line(kind: str, id: String, fields: List<String>) -> String {
+    var out = "{kind} {id}"
+    for f in fields {
+        out.push_str(FIELD)
+        out.push_str(f.replace(FIELD, " ").replace("\n", BREAK))
+    }
+    out.push('\n')
+    return out
+}
+
+/// The line for a part titled `title`.
+pub fn part_line(id: String, title: String, details: List<(String, String)>) -> String {
+    var fields: List<String> = [title.copy()]
+    for (k, v) in details {
+        fields.push(k.copy())
+        fields.push(v.copy())
+    }
+    return said_line("part", id, fields)
+}
+
+impl HangAnswer {
+    /// Takes in a line of the kind `kind`, `fields` what's in it from its first field on. A kind
+    /// that isn't known is passed over, as a newer server's may be.
+    pub fn take(mut self, kind: String, fields: List<String>) {
+        var f = List<String>()
+        for one in fields {
+            f.push(one.replace(BREAK, "\n"))
+        }
+        if kind == "places" and f.len() == 2 {
+            self.build = f[0].copy()
+            self.places = f[1].copy()
+        } else if kind == "trace" and f.len() == 1 {
+            self.trace = f[0].copy()
+        } else if kind == "part" and f.len() % 2 == 1 and self.parts.len() < 32 {
+            var details = List<(String, String)>()
+            var i = 1usize
+            while i < f.len() {
+                details.push((f[i].copy(), f[i + 1].copy()))
+                i += 2
+            }
+            if let at = self.parts.position(|p| p.0 == f[0]) {
+                self.parts[at].1.extend(details)
+            } else {
+                self.parts.push((f[0].copy(), details))
+            }
+        } else if kind == "thread" and f.len() == 1 and self.threads.len() < 1024 {
+            self.threads.push(f[0].copy())
+        }
+    }
+
+    /// The server thread's calls, a line each, for after the exception's first line: by name, or
+    /// as places where the names didn't come in time. Empty where neither did.
+    pub fn calls(self) -> String {
+        let text = if self.trace.is_empty() { self.places.copy() } else { self.trace.copy() }
+        return if text.is_empty() { String() } else { "\n{text.trim_end()}" }
+    }
+
+    /// Adds the parts to `report`, all but the threads'. What the server had to do is last, as in the
+    /// watchdog's report, though it came first.
+    pub fn add_parts(self, report: mut CrashReport) {
+        for last in [false, true] {
+            for (title, details) in self.parts {
+                if (title == QUEUES or title == FACTS) == last {
+                    report.add_category(title.copy(), details.copy())
+                }
+            }
+        }
+        if self.trace.is_empty() and not self.places.is_empty() {
+            let (title, details) = places_part(self.build.copy())
+            report.add_category(title, details)
+        }
+    }
+
+    /// Adds the "Thread Dump" part to `report`, where the server says what its threads do. `all`
+    /// where the whole answer came.
+    pub fn add_threads(self, report: mut CrashReport, all: bool) {
+        var details = List<(String, String)>()
+        if not self.threads.is_empty() {
+            details.push((String("Threads"), self.threads.join("\n\n")))
+        }
+        if not all and not self.places.is_empty() {
+            details.push((String("Answer"), String("not all of it came before the server was killed")))
+        }
+        if not details.is_empty() {
+            report.add_category(String(THREAD_DUMP), details)
+        }
+    }
+}
+
+/// The part of a report whose calls are only places in the files of the build with the ID `build`.
+pub fn places_part(build: own String) -> (String, List<(String, String)>) {
+    return (String("Places"), [(String("Build ID"), build), (String("Calls"), String("places in the build's files, as their names didn't come in time"))])
+}
+
+/// The part that says what the server's thread was working on.
+pub const SERVER_THREAD: str = "Server thread"
+
+/// The titles of the parts that say what the server had to do, `QueueAsks.details` and
+/// `calcite_details`.
+pub const QUEUES: str = "Light and entities"
+pub const FACTS: str = "Calcite"
+
+/// The part vanilla's watchdog lists every thread in.
+pub const THREAD_DUMP: str = "Thread Dump"

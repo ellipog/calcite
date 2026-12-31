@@ -1,0 +1,419 @@
+/// Checks what a plugin's blocks are told of what's done to them, on a live server (CAL-2676), each
+/// where vanilla calls the block's own method: an entity in a block, moving on it, stepping on it
+/// and falling on it, a player's fall and a mob's stopped by an answer and one the block takes half of; a
+/// projectile's hit, with who shot it; a minecart on a rail; where the change beside a block was,
+/// and a container beside it; and a block a player breaks, told before it goes, where it may stay,
+/// and what it drops, to a player, a command and an explosion.
+module test.plugin_block_acts
+
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.isolation.{Fault}
+import plugin.loader.{Notice}
+import plugin.registries.{Def}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.live_probe.{probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const ID: str = "acts"
+
+const ACTS: str = #"
+import calcite.{AbiError, BLOCK_CALLBACK_BEFORE_BREAK, BLOCK_CALLBACK_BREAK, BLOCK_CALLBACK_DROPS, BLOCK_CALLBACK_FALL_ON, BLOCK_CALLBACK_INSIDE, BLOCK_CALLBACK_LAND, BLOCK_CALLBACK_MINECART, BLOCK_CALLBACK_NEIGHBOR, BLOCK_CALLBACK_NEIGHBOR_CHANGED_ENTITY, BLOCK_CALLBACK_PROJECTILE, BLOCK_CALLBACK_REMOVE, BLOCK_CALLBACK_STEP_ON, BLOCK_ENTITY_CALL_SIZE, BLOCK_NEIGHBOR_CALL_SIZE, BLOCK_POS_SIZE, BlockBreakCall, BlockEntityCall, BlockNeighborCall, BlockPlaceCall, BlockPos, CALL_KIND_CALLBACK, Entity, GlobalCtx, LOG_LEVEL_INFO, LiveCtx, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, World}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    let low = "collision:[[0.0d,0.0d,0.0d,16.0d,8.0d,16.0d]],outline:[[0.0d,0.0d,0.0d,16.0d,8.0d,16.0d]]"
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "pad", nbt("\{template:'minecraft:stone',{low},callbacks:['inside','land','step_on','fall_on']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "seat", nbt("\{template:'minecraft:stone',{low},fall_damage:0.5f,landing_particles:0b\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "bell", nbt("\{template:'minecraft:stone',callbacks:['projectile']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "packager", nbt("\{template:'minecraft:stone',callbacks:['neighbor','neighbor_changed_entity']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "rail", nbt("\{template:'minecraft:rail',callbacks:['minecart'],properties:\{shape:['north_south','east_west'],waterlogged:['false','true']\},default:\{shape:'north_south',waterlogged:'false'\}\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "case", nbt("\{blocks:['acts:case']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "case", nbt("\{template:'minecraft:slime_block',block_entity:'acts:case',callbacks:['before_break','drops','break','remove']\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Acts {}
+}
+
+struct Acts {
+    said: List<String> = List<String>()
+}
+
+impl abi.LiveInstance for Acts {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        _ = target
+        if kind != CALL_KIND_CALLBACK { return 0 }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        return match self.block(LiveCtx { token: ctx }, input) {
+            ok(answer) => {
+                if not answer.is_empty() { _ = abi.invocation_output(ctx, answer) }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+impl Acts {
+    // Said once for each thing, as many of these come each tick.
+    fn once(mut self, ctx: LiveCtx, line: String) ! AbiError {
+        if self.said.contains(line) { return }
+        self.said.push(line.copy())
+        try ctx.log(LOG_LEVEL_INFO, line)
+    }
+
+    fn block(mut self, ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
+        let bit = u32_le(input, 0)
+        if bit == BLOCK_CALLBACK_NEIGHBOR or bit == BLOCK_CALLBACK_NEIGHBOR_CHANGED_ENTITY {
+            let c = BlockNeighborCall.read(input, 4)
+            assert(input.len() == 4 + BLOCK_NEIGHBOR_CALL_SIZE + BLOCK_POS_SIZE)
+            let from = BlockPos.read(input, 4 + BLOCK_NEIGHBOR_CALL_SIZE)
+            let what = if bit == BLOCK_CALLBACK_NEIGHBOR { "neighbor" } else { "container" }
+            try ctx.log(LOG_LEVEL_INFO, "{what} {c.x} {c.y} {c.z} from {from.x} {from.y} {from.z}")
+            return []
+        }
+        if bit == BLOCK_CALLBACK_REMOVE {
+            let c = BlockPlaceCall.read(input, 4)
+            try ctx.log(LOG_LEVEL_INFO, "remove {c.x}")
+            return []
+        }
+        if bit == BLOCK_CALLBACK_BEFORE_BREAK or bit == BLOCK_CALLBACK_BREAK {
+            let c = BlockBreakCall.read(input, 4)
+            let there = try ctx.live_block_get(World { raw: c.world }, c.x, c.y, c.z) == c.state
+            let who = try ctx.live_player(Player { raw: c.player })
+            try ctx.log(LOG_LEVEL_INFO, "{if bit == BLOCK_CALLBACK_BREAK { "break" } else { "before" }} {c.x} there {there} by {who.player == c.player}")
+            return if bit == BLOCK_CALLBACK_BEFORE_BREAK and c.x == 2 { [1u8] } else { [] }
+        }
+        let c = BlockEntityCall.read(input, 4)
+        let world = World { raw: c.world }
+        if bit == BLOCK_CALLBACK_DROPS {
+            let there = try ctx.live_block_get(world, c.x, c.y, c.z) == c.state
+            var saved = false
+            if there { saved = not (try ctx.live_block_entity_read(world, c.x, c.y, c.z)).is_empty() }
+            let tool = input[4 + BLOCK_ENTITY_CALL_SIZE..].len()
+            try ctx.log(LOG_LEVEL_INFO, "drops {c.x} there {there} saved {saved} by {c.entity != 0} blast {c.amount} tool {tool}")
+            // Two diamonds and a stick.
+            var out = List<u8>()
+            for (name, count) in [("minecraft:diamond", 2u32), ("minecraft:stick", 1u32)] {
+                put_u32_le(mut out, 8)
+                put_u32_le(mut out, u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, name)).raw))
+                put_u32_le(mut out, count)
+            }
+            return out
+        }
+        if bit == BLOCK_CALLBACK_PROJECTILE {
+            try ctx.log(LOG_LEVEL_INFO, "hit {c.x} side {c.side} at {c.at_z} by {c.by != 0}")
+            return []
+        }
+        let e = try ctx.live_entity(Entity { raw: c.entity })
+        let who = if e.entity == c.entity { "it" } else { "another" }
+        if bit == BLOCK_CALLBACK_FALL_ON {
+            try ctx.log(LOG_LEVEL_INFO, "fell {c.x} {c.amount} {who}")
+            return if c.x == 2 { [1u8] } else { [] }
+        }
+        let name = if bit == BLOCK_CALLBACK_INSIDE { "inside" } else if bit == BLOCK_CALLBACK_LAND { "land" } else if bit == BLOCK_CALLBACK_STEP_ON { "step" } else { assert(bit == BLOCK_CALLBACK_MINECART); "minecart" }
+        try self.once(ctx, "{name} {c.x} {c.y} {c.z} {who}{if c.by == 0 { "" } else { " played" }}")
+        return []
+    }
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn said(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    var faults = List<Fault>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { faults.push(f.copy()) }
+    }
+    check(faults.is_empty(), "faults: {faults.map(|f| "{f.handler} {f.message}").join("; ")}, said {out.join("; ")}")
+    return out
+}
+
+fn lines(rig: mut Rig, what: str, want: List<str>) {
+    let got = said(mut rig)
+    check(got.join("; ") == want.join("; "), "{what}: said [{got.join("; ")}], not [{want.join("; ")}]")
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("passed"), "{test}: {told}")
+}
+
+fn state_of(server: Network, name: str) -> u32 {
+    let d = server.driver.value else panic("no plugins")
+    let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    return b.first_state + b.default_offset
+}
+
+fn put(rig: mut Rig, x: i32, z: i32, name: str) -> u32 {
+    let state = state_of(rig.server, name)
+    check(rig.server.set_block_for_test(0, x, -60, z, state), "{name} wasn't set at {x} {z}")
+    return state
+}
+
+fn health(rig: mut Rig) -> String {
+    let told = answer(mut rig, String("data get entity Steve Health"))
+    let at = told.find_last(": ") else panic(told)
+    return told[at + 2..].copy()
+}
+
+// Steve falls from `high` over the pad or seat at `x`, whose top is half a block up.
+fn fall(rig: mut Rig, steve: usize, x: i32, high: f64) {
+    rig.console("tp Steve {x}.5 {-59.5 + high} 0.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: f64(x) + 0.5, y: -59.5, z: 0.5, flags: 1u8 }, State.Play))
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+}
+
+fn dig(rig: mut Rig, steve: usize, x: i32, z: i32, sequence: i32) {
+    rig.console("tp Steve {x}.5 -60 {z - 2}.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: z }, direction: 1u8, sequence: sequence }, State.Play))
+    rig.tick_n(2)
+}
+
+fn count(rig: mut Rig, item: str, n: i32) -> bool {
+    return answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{n}\}\}]").contains("passed")
+}
+
+fn clear(rig: mut Rig) {
+    rig.console(String("kill @e[type=item]"))
+    rig.tick_n(2)
+}
+
+fn blocks_are_told_of_what_is_done_to_them() {
+    if variable("CALCITE_BLOCK_ACTS") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, ACTS, "\"live\", \"modded_clients\", \"registries\", \"world_write\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_block_acts", "CALCITE_BLOCK_ACTS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_BLOCK_ACTS")!
+    // A cart goes only along what's in `#rails`.
+    let tags = join(dir.copy(), "plugins/{ID}/data/minecraft/tags/block")
+    make_dir_all(tags.copy())!
+    write_text(join(tags, "rails.json"), "\{\"values\":[\"acts:rail\"]\}")!
+    var rig = probe_server(dir, ID)
+    rig.console(String("gamerule natural_health_regeneration false"))
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    lines(mut rig, "at the start", [])
+
+    // An armor stand falls a block and a half onto a pad half a block high: vanilla's `move` has
+    // `updateEntityMovementAfterFallOn`, and `applyEffectsFromBlocks` `stepOn`, `entityInside` and
+    // then `fallOn`. It moves over it, within its reach, before it lands.
+    _ = put(mut rig, 0, 0, "acts:pad")
+    rig.console(String("summon minecraft:armor_stand 0.5 -58 0.5"))
+    rig.tick_n(20)
+    let stood = said(mut rig)
+    let first = stood.filter(|l| l.starts_with("fell"))
+    check(first.len() == 1 and first[0].starts_with("fell 0 1.5") and first[0].ends_with(" it"), "the stand's fall: {stood.join("; ")}")
+    for want in ["inside 0 -60 0 it", "land 0 -60 0 it", "step 0 -60 0 it"] {
+        check(stood.contains(String(want)), "the stand, {want}: {stood.join("; ")}")
+    }
+    let (step, fell) = (stood.position(|l| l == "step 0 -60 0 it")!, stood.position(|l| l.starts_with("fell"))!)
+    check(step < fell, "it fell before it stepped: {stood.join("; ")}")
+    rig.console(String("kill @e[type=armor_stand]"))
+    rig.tick_n(30)
+    _ = said(mut rig)
+
+    // An item isn't alive, so it lands in `Body.land` (CAL-3046): its fall is told once too, after
+    // the step and what it's inside of in that tick. Until it next moves, up to 3 ticks later, each
+    // tick counts its last move again, `applyEffectsFromBlocksForLastMovements`, as in vanilla.
+    _ = put(mut rig, 0, -4, "acts:pad")
+    rig.console(String("summon minecraft:item 0.5 -58 -3.5 \{Item:\{id:\"minecraft:stick\",count:1\}\}"))
+    rig.tick_n(20)
+    let lay = said(mut rig)
+    let once = lay.filter(|l| l.starts_with("fell"))
+    check(once.len() >= 1 and once[0].starts_with("fell 0 1.5") and once[0].ends_with(" it"), "the item's fall: {lay.join("; ")}")
+    let again = once.filter(|l| not l.starts_with("fell 0 1.5"))
+    check(again.len() + 1 == once.len() and again.len() <= 3 and again.all(|l| l.starts_with("fell 0 0.125")), "the item's fall, told again: {lay.join("; ")}")
+    for want in ["inside 0 -60 -4 it", "land 0 -60 -4 it", "step 0 -60 -4 it"] {
+        let at = lay.position(|l| l == want) ?? lay.len()
+        check(at < lay.position(|l| l.starts_with("fell"))!, "the item, {want} before its fall: {lay.join("; ")}")
+    }
+    rig.console(String("kill @e[type=item]"))
+    rig.tick_n(5)
+    _ = said(mut rig)
+
+    // Cows fall 6, alone and in a minecart, onto a pad whose plugin leaves the fall alone, which
+    // hurts them 3 as `Block.fallOn` does, and onto one whose plugin takes it. A minecart lands
+    // twice, `AbstractMinecart.move`: from what it fell before the tick, which hurts the cow 2, and
+    // from what it fell in it.
+    _ = put(mut rig, 2, 0, "acts:pad")
+    for x in [0, 2] {
+        for (summoned, asked, hurt) in [("cow", 1usize, "7.0f"), ("minecart", 2usize, "8.0f")] {
+            let left = if x == 0 { hurt } else { "10.0f" }
+            rig.console(if summoned == "cow" { "summon minecraft:cow {x}.5 -53.5 0.5" } else { "summon minecraft:minecart {x}.5 -53.5 0.5 \{Passengers:[\{id:\"minecraft:cow\"\}]\}" })
+            rig.tick_n(25)
+            let of_cow = said(mut rig).filter(|l| l.starts_with("fell {x} "))
+            check(of_cow.len() == asked, "a cow's fall by {summoned} at {x}: {of_cow.join("; ")}")
+            let now = answer(mut rig, String("data get entity @e[type=minecraft:cow,limit=1] Health"))
+            check(now.ends_with(": {left}"), "a cow's health after a fall by {summoned} at {x}: {now}")
+            rig.console(String("kill @e[type=!minecraft:player]"))
+            rig.tick_n(30)
+            clear(mut rig)
+            _ = said(mut rig)
+        }
+    }
+
+    // Steve falls 6, and is hurt 3; onto one whose plugin takes the fall, and isn't; and 9 onto a
+    // seat, which halves it.
+    _ = put(mut rig, 4, 0, "acts:seat")
+    check(health(mut rig) == "20.0f", "Steve's health is {health(mut rig)}")
+    fall(mut rig, steve, 0, 6.0)
+    let landed = said(mut rig)
+    check(landed.contains(String("fell 0 6 it")) or landed.contains(String("fell 0 6.0 it")), "Steve's fall: {landed.join("; ")}")
+    check(health(mut rig) == "17.0f", "Steve's health after a fall is {health(mut rig)}")
+    fall(mut rig, steve, 2, 6.0)
+    let kept = said(mut rig)
+    check(kept.filter(|l| l.starts_with("fell 2 6")).len() == 1, "Steve's second fall: {kept.join("; ")}")
+    for want in ["inside 2 -60 0 it played", "land 2 -60 0 it played", "step 2 -60 0 it played"] {
+        check(kept.contains(String(want)), "Steve on the pad, {want}: {kept.join("; ")}")
+    }
+    check(health(mut rig) == "17.0f", "Steve's health after a fall the plugin took is {health(mut rig)}")
+    rig.tick_n(20)
+    fall(mut rig, steve, 4, 9.0)
+    check(health(mut rig) == "16.0f", "Steve's health after a fall on a seat is {health(mut rig)}")
+    lines(mut rig, "the seat", [])
+
+    // An arrow of Steve's hits a bell's north side.
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    _ = put(mut rig, 0, 6, "acts:bell")
+    let uuid = answer(mut rig, String("data get entity Steve UUID"))
+    let from = uuid.find("[I;") else panic(uuid)
+    rig.console("summon minecraft:arrow 0.5 -59.5 4.5 \{Motion:[0.0d,0.0d,1.0d],Owner:{uuid[from..]}\}")
+    rig.tick_n(4)
+    let struck = said(mut rig)
+    check(struck.len() == 1 and struck[0].starts_with("hit 0 side 2 at 6") and struck[0].ends_with(" by true"), "the arrow: {struck.join("; ")}")
+    rig.console(String("kill @e[type=arrow]"))
+    // One at stone leaves it and stays in it, and one at a chorus flower breaks it, as without
+    // the plugin.
+    rig.console(String("setblock 2 -60 6 minecraft:stone"))
+    rig.console(String("setblock 4 -61 6 minecraft:end_stone"))
+    rig.console(String("setblock 4 -60 6 minecraft:chorus_flower"))
+    for x in [2, 4] {
+        rig.console("summon minecraft:arrow {x}.5 -59.5 4.5 \{Motion:[0.0d,0.0d,1.0d],Owner:{uuid[from..]}\}")
+    }
+    rig.tick_n(4)
+    lines(mut rig, "arrows at vanilla's blocks", [])
+    passes(mut rig, String("block 2 -60 6 minecraft:stone"))
+    passes(mut rig, String("block 4 -60 6 minecraft:air"))
+    passes(mut rig, String("entity @e[type=arrow,x=2,y=-60,z=5,dx=0,dy=1,dz=1]"))
+    clear(mut rig)
+    rig.console(String("kill @e[type=arrow]"))
+
+    // A change beside a packager, and what's put in the chest there.
+    _ = put(mut rig, 0, 10, "acts:packager")
+    _ = said(mut rig)
+    rig.console(String("setblock 1 -60 10 minecraft:chest"))
+    // `Level.setBlock` has `updateNeighbourForOutputSignal` too for what a comparator reads.
+    lines(mut rig, "the chest", ["neighbor 0 -60 10 from 1 -60 10", "container 0 -60 10 from 1 -60 10"])
+    rig.console(String("item replace block 1 -60 10 container.0 with minecraft:stone"))
+    lines(mut rig, "the chest's stone", ["container 0 -60 10 from 1 -60 10"])
+
+    // A minecart going along a rail.
+    _ = put(mut rig, 0, 18, "acts:rail")
+    rig.console(String("setblock 0 -60 19 minecraft:rail"))
+    _ = said(mut rig)
+    rig.console(String("summon minecraft:minecart 0.5 -59.9 18.2 \{Motion:[0.0d,0.0d,0.1d]\}"))
+    rig.tick_n(3)
+    lines(mut rig, "the minecart", ["minecart 0 -60 18 it"])
+    rig.console(String("kill @e[type=minecart]"))
+    clear(mut rig)
+
+    // Broken by Steve: told before it goes, and asked what it drops, both with its block entity;
+    // one whose plugin says so stays.
+    let case_ = put(mut rig, 0, 14, "acts:case")
+    dig(mut rig, steve, 0, 14, 1)
+    let broken = said(mut rig)
+    check(broken.join("; ") == "before 0 there true by true; drops 0 there true saved true by true blast 0 tool 0; break 0 there false by true; remove 0" or broken.join("; ") == "before 0 there true by true; drops 0 there true saved true by true blast 0.0 tool 0; break 0 there false by true; remove 0", "Steve breaks it: {broken.join("; ")}")
+    check(count(mut rig, "diamond", 2) and count(mut rig, "stick", 1), String("what it drops didn't"))
+    clear(mut rig)
+    _ = put(mut rig, 2, 14, "acts:case")
+    dig(mut rig, steve, 2, 14, 2)
+    lines(mut rig, "one that stays", ["before 2 there true by true"])
+    check(rig.server.block_state_for_test(0, 2, -60, 14) == case_, String("it's gone"))
+    check(not count(mut rig, "diamond", 2), String("one that stays dropped"))
+    rig.console(String("gamemode creative Steve"))
+    _ = put(mut rig, 4, 14, "acts:case")
+    dig(mut rig, steve, 4, 14, 3)
+    lines(mut rig, "in creative", ["before 4 there true by true", "remove 4"])
+    check(not count(mut rig, "diamond", 2), String("one broken in creative dropped"))
+
+    // By a command and an explosion, as the step ends.
+    _ = put(mut rig, 6, 14, "acts:case")
+    rig.console(String("setblock 6 -60 14 minecraft:air destroy"))
+    let commanded = said(mut rig)
+    check(commanded.len() == 2 and commanded[0].starts_with("drops 6 there false saved false by false blast 0") and commanded[1] == "remove 6", "by a command: {commanded.join("; ")}")
+    rig.tick_n(1)
+    check(count(mut rig, "diamond", 2) and count(mut rig, "stick", 1), String("what a command broke didn't drop"))
+    clear(mut rig)
+    _ = put(mut rig, 8, 14, "acts:case")
+    rig.console(String("tp Steve 40.5 -60 40.5"))
+    rig.accept_pending(steve)
+    rig.console(String("summon minecraft:tnt 8.5 -59 12.5 \{fuse:1\}"))
+    rig.tick_n(3)
+    let blown = said(mut rig).filter(|l| not l.starts_with("neighbor") and not l.starts_with("container"))
+    check(blown.len() == 2 and blown[0].starts_with("drops 8 there false saved false by true blast 4") and blown[1] == "remove 8", "blown up: {blown.join("; ")}")
+    check(count(mut rig, "diamond", 2), String("what an explosion broke didn't drop"))
+    stopped(mut rig)
+    println("ok")
+}
+
+pub fn main() {
+    blocks_are_told_of_what_is_done_to_them()
+}

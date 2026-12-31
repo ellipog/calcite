@@ -10,33 +10,175 @@ import java.number.{parse_int, parse_long}
 import nbt.snbt.{SyntaxError, from_units, units_of}
 import resources.identifier.{Identifier}
 
+// Exact powers of 10 in IEEE-754 f64 (10^0..10^22 are all exact).
+const POW10_F64: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+// Exact powers of 10 in IEEE-754 f32 (10^0..10^10 are all exact).
+const POW10_F32: [f32; 11] = [
+    1.0f32, 1e1f32, 1e2f32, 1e3f32, 1e4f32, 1e5f32, 1e6f32, 1e7f32, 1e8f32, 1e9f32, 1e10f32,
+]
+
+/// Zero-allocation length wrapper keeping `reader.units.value.len()` compatible with external callers.
+pub struct UnitsLen {
+    n: usize
+}
+
+impl UnitsLen {
+    /// The length in UTF-16 code units.
+    pub fn len(self) -> usize {
+        return self.n
+    }
+}
+
+/// Zero-allocation view wrapper for `Reader.units`.
+pub struct UnitsView {
+    pub value: UnitsLen
+}
+
 /// Text, and where in it reading has got to.
 pub struct Reader {
-    pub units: List<char>
-    pub text: String
+    pub units: UnitsView
+    units_cache: Shared<List<char>>? = none
+    pub text: Shared<String>
     pub at: usize
+    pub ascii: bool = false
 }
 
 impl Reader {
     /// A reader at the start of `text`.
     pub fn new(text: String) -> Reader {
-        return Reader { units: units_of(text), text: text.copy(), at: 0 }
+        let n = text.len()
+        var or_bits: u8 = 0u8
+        var i: usize = 0
+        while i < n {
+            or_bits = or_bits | text.byte_at(i)
+            i += 1
+        }
+        if or_bits < 128u8 {
+            return Reader { units: UnitsView { value: UnitsLen { n: n } }, units_cache: none, text: Shared(text.copy()), at: 0, ascii: true }
+        }
+        let u = units_of(text)
+        let ulen = u.len()
+        return Reader { units: UnitsView { value: UnitsLen { n: ulen } }, units_cache: some(Shared(u)), text: Shared(text.copy()), at: 0, ascii: false }
+    }
+
+    /// The total length in UTF-16 code units.
+    pub fn len(self) -> usize {
+        return self.units.value.n
+    }
+
+    /// The UTF-16 unit at index `i`.
+    pub fn unit_at(self, i: usize) -> char {
+        if self.ascii {
+            return char(self.text.value.byte_at(i))
+        }
+        return self.units_cache!.value[i]
+    }
+
+    /// Lazily builds and returns the shared UTF-16 unit list (for SNBT/NBT-path parsers).
+    pub fn ensure_units(mut self) -> Shared<List<char>> {
+        if let u = self.units_cache {
+            return u.copy()
+        }
+        let u = Shared(units_of(self.text.value))
+        self.units_cache = some(u.copy())
+        return u
+    }
+
+    /// The text from UTF-16 index `from` to `to`.
+    pub fn slice(self, from: usize, to: usize) -> String {
+        if self.ascii {
+            return self.text.value[from..to]
+        }
+        return from_units(self.units_cache!.value, from, to)
+    }
+
+    /// Zero-alloc equality of `[from..to]` against `target`.
+    pub fn eq_str(self, from: usize, to: usize, target: String) -> bool {
+        if self.ascii {
+            let n = to - from
+            if n != target.len() {
+                return false
+            }
+            var i: usize = 0
+            while i < n {
+                if self.text.value.byte_at(from + i) != target.byte_at(i) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        return from_units(self.units_cache!.value, from, to) == target
+    }
+
+    /// Zero-alloc equality of `[from..to]` against a `str` literal.
+    pub fn eq_lit(self, from: usize, to: usize, target: str) -> bool {
+        if self.ascii {
+            let n = to - from
+            if n != target.len() {
+                return false
+            }
+            var i: usize = 0
+            while i < n {
+                if self.text.value.byte_at(from + i) != target.byte_at(i) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        return from_units(self.units_cache!.value, from, to) == target
+    }
+
+    /// FNV-1a hash of the UTF-8 bytes of `[from..to]` (zero-alloc for ASCII).
+    pub fn hash_slice(self, from: usize, to: usize) -> usize {
+        if self.ascii {
+            var h: u64 = 0xcbf29ce484222325u64
+            var i = from
+            while i < to {
+                h = (h ^ u64(self.text.value.byte_at(i))).wrapping_mul(0x100000001b3u64)
+                i += 1
+            }
+            return usize.wrap(h)
+        }
+        let s = from_units(self.units_cache!.value, from, to)
+        var h: u64 = 0xcbf29ce484222325u64
+        var i: usize = 0
+        while i < s.len() {
+            h = (h ^ u64(s.byte_at(i))).wrapping_mul(0x100000001b3u64)
+            i += 1
+        }
+        return usize.wrap(h)
     }
 
     /// Whether there's a unit left to read.
     pub fn can_read(self) -> bool {
-        return self.at < self.units.len()
+        return self.at < self.len()
     }
 
     /// The unit at the reader's place, which must be there.
     pub fn peek(self) -> char {
-        return self.units[self.at]
+        if self.ascii {
+            return char(self.text.value.byte_at(self.at))
+        }
+        return self.units_cache!.value[self.at]
     }
 
     /// The unit `n` past the reader's place, `none` past the end: `peek(n)` where `canRead(n + 1)`.
     pub fn peek_at(self, n: usize) -> char? {
-        if self.at + n < self.units.len() {
-            return some(self.units[self.at + n])
+        let idx = self.at + n
+        if self.ascii {
+            if idx < self.text.value.len() {
+                return some(char(self.text.value.byte_at(idx)))
+            }
+            return none
+        }
+        if idx < self.units_cache!.value.len() {
+            return some(self.units_cache!.value[idx])
         }
         return none
     }
@@ -48,15 +190,51 @@ impl Reader {
 
     /// `skipWhitespace`: past the units Java's `Character.isWhitespace` takes.
     pub fn skip_whitespace(mut self) {
-        while self.can_read() and is_whitespace(self.peek()) {
-            self.at += 1
+        if self.ascii {
+            let n = self.text.value.len()
+            var p = self.at
+            while p < n {
+                let b = self.text.value.byte_at(p)
+                if b == 32u8 or (b >= 9u8 and b <= 13u8) or (b >= 28u8 and b <= 31u8) {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            self.at = p
+            return
         }
+        let n = self.units_cache!.value.len()
+        var p = self.at
+        while p < n {
+            let c = self.units_cache!.value[p]
+            let u = u32(c)
+            if u < 128 {
+                if u == 32 or (u >= 9 and u <= 13) or (u >= 28 and u <= 31) {
+                    p += 1
+                } else {
+                    break
+                }
+            } else if is_whitespace(c) {
+                p += 1
+            } else {
+                break
+            }
+        }
+        self.at = p
     }
 
     /// `expect`: past `c`, which must be next, else `parsing.expected` here.
     pub fn expect(mut self, c: char) ! SyntaxError {
         if not self.can_read() or self.peek() != c {
-            fail self.error_here("parsing.expected", [Component.literal(from_units([c], 0, 1))])
+            let s = if u32(c) < 128 {
+                var out = String()
+                out.push(rune(u8.wrap(u32(c))))
+                out
+            } else {
+                from_units([c], 0, 1)
+            }
+            fail self.error_here("parsing.expected", [Component.literal(s)])
         }
         self.at += 1
     }
@@ -64,10 +242,43 @@ impl Reader {
     /// `readUnquotedString`: the letters, digits and `_-.+` from here.
     pub fn read_unquoted(mut self) -> String {
         let start = self.at
-        while self.can_read() and is_unquoted_unit(self.peek()) {
-            self.at += 1
+        if self.ascii {
+            let n = self.text.value.len()
+            var p = start
+            while p < n and is_unquoted_byte(self.text.value.byte_at(p)) {
+                p += 1
+            }
+            self.at = p
+            return self.text.value[start..p]
         }
-        return from_units(self.units, start, self.at)
+        let n = self.units_cache!.value.len()
+        var p = start
+        while p < n and is_unquoted_unit(self.units_cache!.value[p]) {
+            p += 1
+        }
+        self.at = p
+        return from_units(self.units_cache!.value, start, p)
+    }
+
+    /// Scans an unquoted word span `(start, end)` without allocating a `String`.
+    pub fn scan_unquoted_span(mut self) -> (usize, usize) {
+        let start = self.at
+        if self.ascii {
+            let n = self.text.value.len()
+            var p = start
+            while p < n and is_unquoted_byte(self.text.value.byte_at(p)) {
+                p += 1
+            }
+            self.at = p
+            return (start, p)
+        }
+        let n = self.units_cache!.value.len()
+        var p = start
+        while p < n and is_unquoted_unit(self.units_cache!.value[p]) {
+            p += 1
+        }
+        self.at = p
+        return (start, p)
     }
 
     /// `readString`: a string in double or single quotes, as `read_until` reads it, or an
@@ -88,6 +299,56 @@ impl Reader {
     /// `end` or a `\` in them. Another unit after a `\` is `parsing.quote.escape` at it, and no
     /// `end` is `parsing.quote.expected.end` at the end.
     pub fn read_until(mut self, end: char) -> String ! SyntaxError {
+        if self.ascii and u32(end) < 128 and end != '\\' {
+            let eb = u8.wrap(u32(end))
+            let n = self.text.value.len()
+            let start = self.at
+            var p = start
+            // Fast path: no backslash before closing quote.
+            while p < n {
+                let b = self.text.value.byte_at(p)
+                if b == eb {
+                    self.at = p + 1
+                    return self.text.value[start..p]
+                }
+                if b == 92u8 {
+                    break
+                }
+                p += 1
+            }
+            if p == n {
+                self.at = n
+                fail self.error_here("parsing.quote.expected.end", [])
+            }
+            var out = String()
+            out.reserve(p - start + 16)
+            if p > start {
+                out.push_str(self.text.value[start..p])
+            }
+            var escaped = false
+            while p < n {
+                let b = self.text.value.byte_at(p)
+                p += 1
+                if escaped {
+                    if b == eb or b == 92u8 {
+                        out.push(rune(b))
+                        escaped = false
+                    } else {
+                        self.at = p - 1
+                        fail self.error_here("parsing.quote.escape", [Component.literal(self.text.value[self.at..self.at + 1])])
+                    }
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == eb {
+                    self.at = p
+                    return out
+                } else {
+                    out.push(rune(b))
+                }
+            }
+            self.at = n
+            fail self.error_here("parsing.quote.expected.end", [])
+        }
         var out = List<char>()
         var escaped = false
         while self.can_read() {
@@ -99,7 +360,7 @@ impl Reader {
                     escaped = false
                 } else {
                     self.at -= 1
-                    fail self.error_here("parsing.quote.escape", [Component.literal(from_units(self.units, self.at, self.at + 1))])
+                    fail self.error_here("parsing.quote.escape", [Component.literal(self.slice(self.at, self.at + 1))])
                 }
             } else if c == '\\' {
                 escaped = true
@@ -117,6 +378,24 @@ impl Reader {
     /// where it starts.
     pub fn read_boolean(mut self) -> bool ! SyntaxError {
         let start = self.at
+        if self.can_read() {
+            let c = self.peek()
+            if c != '"' and c != '\'' {
+                let (s, e) = self.scan_unquoted_span()
+                if s == e {
+                    fail self.error_here("parsing.bool.expected", [])
+                }
+                if self.eq_lit(s, e, "true") {
+                    return true
+                }
+                if self.eq_lit(s, e, "false") {
+                    return false
+                }
+                let bad = self.slice(s, e)
+                self.at = start
+                fail self.error_here("parsing.bool.invalid", [Component.literal(bad)])
+            }
+        }
         let value = try self.read_string()
         if value.is_empty() {
             fail self.error_here("parsing.bool.expected", [])
@@ -135,31 +414,315 @@ impl Reader {
     /// `argument.id.invalid` at their start where they aren't one. Nothing is `minecraft:`.
     pub fn read_identifier(mut self) -> Identifier ! SyntaxError {
         let start = self.at
-        while self.can_read() and is_identifier_unit(self.peek()) {
-            self.at += 1
-        }
-        match Identifier.parse(from_units(self.units, start, self.at)) {
-            ok(id) => return id,
-            err(_) => {
+        var colon: usize? = none
+        var slash_before_colon = false
+        var second_colon = false
+        if self.ascii {
+            let n = self.text.value.len()
+            var p = start
+            while p < n {
+                let b = self.text.value.byte_at(p)
+                if not is_identifier_byte(b) {
+                    break
+                }
+                if b == 58u8 {
+                    if colon == none {
+                        colon = some(p)
+                    } else {
+                        second_colon = true
+                    }
+                } else if b == 47u8 and colon == none {
+                    slash_before_colon = true
+                }
+                p += 1
+            }
+            self.at = p
+            if second_colon or (colon != none and slash_before_colon) {
                 self.at = start
                 fail self.error_here("argument.id.invalid", [])
-            },
+            }
+            if let c = colon {
+                if c == start {
+                    return Identifier { namespace: String("minecraft"), path: self.text.value[c + 1..p] }
+                }
+                if c - start == 2 and self.text.value.byte_at(start) == 46u8 and self.text.value.byte_at(start + 1) == 46u8 {
+                    self.at = start
+                    fail self.error_here("argument.id.invalid", [])
+                }
+                return Identifier { namespace: self.text.value[start..c], path: self.text.value[c + 1..p] }
+            }
+            return Identifier { namespace: String("minecraft"), path: self.text.value[start..p] }
         }
+        let n = self.units_cache!.value.len()
+        var p = start
+        while p < n {
+            let c = self.units_cache!.value[p]
+            if not is_identifier_unit(c) {
+                break
+            }
+            if c == ':' {
+                if colon == none {
+                    colon = some(p)
+                } else {
+                    second_colon = true
+                }
+            } else if c == '/' and colon == none {
+                slash_before_colon = true
+            }
+            p += 1
+        }
+        self.at = p
+        if second_colon or (colon != none and slash_before_colon) {
+            self.at = start
+            fail self.error_here("argument.id.invalid", [])
+        }
+        if let c = colon {
+            if c == start {
+                return Identifier { namespace: String("minecraft"), path: from_units(self.units_cache!.value, c + 1, p) }
+            }
+            if c - start == 2 and self.units_cache!.value[start] == '.' and self.units_cache!.value[start + 1] == '.' {
+                self.at = start
+                fail self.error_here("argument.id.invalid", [])
+            }
+            return Identifier { namespace: from_units(self.units_cache!.value, start, c), path: from_units(self.units_cache!.value, c + 1, p) }
+        }
+        return Identifier { namespace: String("minecraft"), path: from_units(self.units_cache!.value, start, p) }
     }
 
     /// A syntax error at the reader's place, as `createWithContext` makes one: the translation
     /// of `key` with `args`.
     pub fn error_here(self, key: String, args: own List<Component>) -> SyntaxError {
-        return SyntaxError { message: Component.translatable(key, args), input: self.text.copy(), cursor: self.at }
+        return SyntaxError { message: Component.translatable(key, args), input: self.text.value.copy(), cursor: self.at }
+    }
+
+    /// Parses a base-10 signed 32-bit integer directly from `[from..to]`, matching Java `Integer.parseInt`.
+    pub fn parse_span_int(self, from: usize, to: usize) -> i32? {
+        if from >= to {
+            return none
+        }
+        var p = from
+        var neg = false
+        let first = self.unit_at(p)
+        if first == '-' {
+            neg = true
+            p += 1
+        } else if first == '+' {
+            p += 1
+        }
+        if p >= to {
+            return none
+        }
+        var acc: u64 = 0u64
+        let limit: u64 = if neg { 2147483648u64 } else { 2147483647u64 }
+        while p < to {
+            let c = self.unit_at(p)
+            if c < '0' or c > '9' {
+                return none
+            }
+            let d = u64(u32(c) - 48u32)
+            if acc > (limit - d) / 10u64 {
+                return none
+            }
+            acc = acc * 10u64 + d
+            p += 1
+        }
+        if neg {
+            return some(i32.wrap(0u64.wrapping_sub(acc)))
+        }
+        return some(i32.wrap(acc))
+    }
+
+    /// Parses a base-10 signed 64-bit integer directly from `[from..to]`, matching Java `Long.parseLong`.
+    pub fn parse_span_long(self, from: usize, to: usize) -> i64? {
+        if from >= to {
+            return none
+        }
+        var p = from
+        var neg = false
+        let first = self.unit_at(p)
+        if first == '-' {
+            neg = true
+            p += 1
+        } else if first == '+' {
+            p += 1
+        }
+        if p >= to {
+            return none
+        }
+        var acc: u64 = 0u64
+        let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+        while p < to {
+            let c = self.unit_at(p)
+            if c < '0' or c > '9' {
+                return none
+            }
+            let d = u64(u32(c) - 48u32)
+            if acc > (limit - d) / 10u64 {
+                return none
+            }
+            acc = acc * 10u64 + d
+            p += 1
+        }
+        if neg {
+            return some(i64.wrap(0u64.wrapping_sub(acc)))
+        }
+        return some(i64.wrap(acc))
+    }
+
+    /// Parses a Java decimal (`[0-9.-]`) directly from `[from..to]` as `f64`, returning `(val, saw_dot)`.
+    pub fn parse_span_double_tracked(self, from: usize, to: usize) -> (f64, bool)? {
+        if from >= to {
+            return none
+        }
+        var p = from
+        var neg = false
+        if self.unit_at(p) == '-' {
+            neg = true
+            p += 1
+        }
+        var mant: u64 = 0u64
+        var sig_digits: i32 = 0
+        var total_digits: i32 = 0
+        var frac_digits: i32 = 0
+        var points: i32 = 0
+        var seen_nonzero = false
+        while p < to {
+            let c = self.unit_at(p)
+            if c >= '0' and c <= '9' {
+                let d = u64(u32(c) - 48u32)
+                total_digits += 1
+                if points > 0 {
+                    frac_digits += 1
+                }
+                if d != 0u64 {
+                    seen_nonzero = true
+                }
+                if seen_nonzero {
+                    sig_digits += 1
+                    if sig_digits <= 15 {
+                        mant = mant * 10u64 + d
+                    }
+                }
+            } else if c == '.' {
+                points += 1
+                if points > 1 {
+                    return none
+                }
+            } else {
+                return none
+            }
+            p += 1
+        }
+        if total_digits == 0 {
+            return none
+        }
+        let saw_dot = points > 0
+        // IEEE-754 exact theorem: mant < 10^15 < 2^53 and 10^k (0 <= k <= 22) are both exact in f64,
+        // so a single IEEE-754 division is guaranteed 0-ULP bit-exact.
+        if sig_digits == 0 {
+            return some((if neg { -0.0 } else { 0.0 }, saw_dot))
+        }
+        if sig_digits <= 15 and frac_digits <= 22 {
+            let val = if frac_digits == 0 { f64.nearest(mant) } else { f64.nearest(mant) / POW10_F64[usize.wrap(frac_digits)] }
+            return some((if neg { -val } else { val }, saw_dot))
+        }
+        let v = java_double(self.slice(from, to)) else return none
+        return some((v, saw_dot))
+    }
+
+    /// Parses a Java decimal (`[0-9.-]`) directly from `[from..to]` as `f32`.
+    pub fn parse_span_float(self, from: usize, to: usize) -> f32? {
+        if from >= to {
+            return none
+        }
+        var p = from
+        var neg = false
+        if self.unit_at(p) == '-' {
+            neg = true
+            p += 1
+        }
+        var mant: u32 = 0u32
+        var sig_digits: i32 = 0
+        var total_digits: i32 = 0
+        var frac_digits: i32 = 0
+        var points: i32 = 0
+        var seen_nonzero = false
+        while p < to {
+            let c = self.unit_at(p)
+            if c >= '0' and c <= '9' {
+                let d = u32(c) - 48u32
+                total_digits += 1
+                if points > 0 {
+                    frac_digits += 1
+                }
+                if d != 0u32 {
+                    seen_nonzero = true
+                }
+                if seen_nonzero {
+                    sig_digits += 1
+                    if sig_digits <= 7 {
+                        mant = mant * 10u32 + d
+                    }
+                }
+            } else if c == '.' {
+                points += 1
+                if points > 1 {
+                    return none
+                }
+            } else {
+                return none
+            }
+            p += 1
+        }
+        if total_digits == 0 {
+            return none
+        }
+        if sig_digits == 0 {
+            return some(if neg { -0.0f32 } else { 0.0f32 })
+        }
+        if sig_digits <= 7 and frac_digits <= 10 {
+            let val = if frac_digits == 0 { f32.nearest(mant) } else { f32.nearest(mant) / POW10_F32[usize.wrap(frac_digits)] }
+            return some(if neg { -val } else { val })
+        }
+        return java_float(self.slice(from, to))
+    }
+
+    // Scans `[0-9.-]` span `(start, end)` without allocating a `String`.
+    fn scan_number_span(mut self) -> (usize, usize) {
+        let start = self.at
+        if self.ascii {
+            let n = self.text.value.len()
+            var p = start
+            while p < n {
+                let b = self.text.value.byte_at(p)
+                if (b >= 48u8 and b <= 57u8) or b == 46u8 or b == 45u8 {
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            self.at = p
+            return (start, p)
+        }
+        let n = self.units_cache!.value.len()
+        var p = start
+        while p < n and is_number_unit(self.units_cache!.value[p]) {
+            p += 1
+        }
+        self.at = p
+        return (start, p)
     }
 
     /// `readInt`: the digits, `.`s and `-`s from here, as `Integer.parseInt` reads them.
     pub fn read_int(mut self) -> i32 ! SyntaxError {
-        let start = self.at
-        let number = self.number()
-        if number.is_empty() {
+        let (start, end) = self.scan_number_span()
+        if start == end {
             fail self.error_here("parsing.int.expected", List<Component>())
         }
+        if let value = self.parse_span_int(start, end) {
+            return value
+        }
+        let number = self.slice(start, end)
         match parse_int(number, 10) {
             ok(value) => return value,
             err(_) => {
@@ -169,41 +732,50 @@ impl Reader {
         }
     }
 
-    /// `readDouble`: the digits, `.`s and `-`s from here, as `Double.parseDouble` reads them.
-    pub fn read_double(mut self) -> f64 ! SyntaxError {
-        let start = self.at
-        let number = self.number()
-        if number.is_empty() {
+    /// `readDouble` returning `(value, saw_dot)` in a single pass.
+    pub fn read_double_tracked(mut self) -> (f64, bool) ! SyntaxError {
+        let (start, end) = self.scan_number_span()
+        if start == end {
             fail self.error_here("parsing.double.expected", List<Component>())
         }
-        let value = java_double(number) else {
-            self.at = start
-            fail self.error_here("parsing.double.invalid", [Component.literal(number)])
+        if let got = self.parse_span_double_tracked(start, end) {
+            return got
         }
-        return value
+        let number = self.slice(start, end)
+        self.at = start
+        fail self.error_here("parsing.double.invalid", [Component.literal(number)])
+    }
+
+    /// `readDouble`: the digits, `.`s and `-`s from here, as `Double.parseDouble` reads them.
+    pub fn read_double(mut self) -> f64 ! SyntaxError {
+        let (v, _) = try self.read_double_tracked()
+        return v
     }
 
     /// `readFloat`: the digits, `.`s and `-`s from here, as `Float.parseFloat` reads them.
     pub fn read_float(mut self) -> f32 ! SyntaxError {
-        let start = self.at
-        let number = self.number()
-        if number.is_empty() {
+        let (start, end) = self.scan_number_span()
+        if start == end {
             fail self.error_here("parsing.float.expected", List<Component>())
         }
-        let value = java_float(number) else {
-            self.at = start
-            fail self.error_here("parsing.float.invalid", [Component.literal(number)])
+        if let value = self.parse_span_float(start, end) {
+            return value
         }
-        return value
+        let number = self.slice(start, end)
+        self.at = start
+        fail self.error_here("parsing.float.invalid", [Component.literal(number)])
     }
 
     /// `readLong`: the digits, `.`s and `-`s from here, as `Long.parseLong` reads them.
     pub fn read_long(mut self) -> i64 ! SyntaxError {
-        let start = self.at
-        let number = self.number()
-        if number.is_empty() {
+        let (start, end) = self.scan_number_span()
+        if start == end {
             fail self.error_here("parsing.long.expected", List<Component>())
         }
+        if let value = self.parse_span_long(start, end) {
+            return value
+        }
+        let number = self.slice(start, end)
         match parse_long(number, 10) {
             ok(value) => return value,
             err(_) => {
@@ -215,24 +787,23 @@ impl Reader {
 
     /// `getRemaining`: the text from here to the end.
     pub fn remaining(self) -> String {
-        return from_units(self.units, self.at, self.units.len())
-    }
-
-    // The units from here that `isAllowedNumber` allows.
-    fn number(mut self) -> String {
-        let start = self.at
-        while self.can_read() and is_number_unit(self.peek()) {
-            self.at += 1
-        }
-        return from_units(self.units, start, self.at)
+        return self.slice(self.at, self.len())
     }
 
     /// What `CompilableString.CommandParserHelper` says where a parser read only part of the
     /// text: `command.trailing_data` in `lang` with what was read and, in brackets, what wasn't.
     pub fn trailing_data(self, lang: Language) -> String {
-        let shown = "{from_units(self.units, 0, self.at)}[{from_units(self.units, self.at, self.units.len())}]"
+        let shown = "{self.slice(0, self.at)}[{self.slice(self.at, self.len())}]"
         return Component.translatable("command.trailing_data", [Component.literal(shown)]).get_string(lang)
     }
+}
+
+fn is_unquoted_byte(b: u8) -> bool {
+    return (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8 or b == 45u8 or b == 46u8 or b == 43u8
+}
+
+fn is_identifier_byte(b: u8) -> bool {
+    return (b >= 48u8 and b <= 57u8) or (b >= 97u8 and b <= 122u8) or b == 95u8 or b == 58u8 or b == 47u8 or b == 46u8 or b == 45u8
 }
 
 /// `StringReader.isAllowedNumber`: a digit, `.` or `-`.
@@ -267,13 +838,14 @@ pub fn java_float(text: String) -> f32? {
 fn java_decimal(text: String) -> String? {
     var digits = 0
     var points = 0
-    for i in 0..text.len() {
+    let n = text.len()
+    for i in 0..n {
         let b = text.byte_at(i)
-        if b == 45 {
+        if b == 45u8 {
             if i != 0 {
                 return none
             }
-        } else if b == 46 {
+        } else if b == 46u8 {
             points += 1
         } else {
             digits += 1
@@ -282,18 +854,24 @@ fn java_decimal(text: String) -> String? {
     if digits == 0 or points > 1 {
         return none
     }
+    let lead_dot = (text.byte_at(0) == 46u8) or (text.byte_at(0) == 45u8 and n > 1 and text.byte_at(1) == 46u8)
+    let trail_dot = text.byte_at(n - 1) == 46u8
+    if not lead_dot and not trail_dot {
+        return some(text.copy())
+    }
     // Java reads `.5` and `5.`, which are written out in full here.
     var full = String()
+    full.reserve(n + 2)
     var i: usize = 0
-    if text.starts_with("-") {
+    if text.byte_at(0) == 45u8 {
         full.push('-')
         i = 1
     }
-    if text.byte_at(i) == 46 {
+    if text.byte_at(i) == 46u8 {
         full.push('0')
     }
     full.push_str(text[i..])
-    if text.ends_with(".") {
+    if trail_dot {
         full.push('0')
     }
     return some(full)

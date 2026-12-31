@@ -18,7 +18,7 @@ import worldgen.codec.{bool_of, field, float_range_field, int_of, int_range_fiel
 import worldgen.facts.{BlockSet, DOWN, EAST, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, clockwise, direction_name, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.predicates.{Readers, list_of, read_blocks, read_direction}
-import worldgen.providers.{IntProvider, int_provider_field, next_below}
+import worldgen.providers.{IntProvider, int_provider_field, next_below, read_int_range}
 import worldgen.region.{Region}
 import worldgen.shapes.{Shape, set_live_block, update_edges}
 import worldgen.state_providers.{Providers, get_state, optional_state}
@@ -46,7 +46,7 @@ impl JavaHash for Pos {
 
 /// A trunk placer's kind and what it reads beyond the heights.
 pub enum TrunkKind {
-    Straight
+    Straight { width: IntProvider }
     Forking
     Giant
     MegaJungle
@@ -263,9 +263,14 @@ fn read_trunk(facts: Facts, rd: Readers, value: Json) -> TrunkPlacer ! String {
     let base = try int_range_field(m, "base_height", 0, 32)
     let rand_a = try int_range_field(m, "height_rand_a", 0, 24)
     let rand_b = try int_range_field(m, "height_rand_b", 0, 24)
-    var k = TrunkKind.Straight
+    var k = TrunkKind.Straight { width: IntProvider.Constant(1) }
     if kind == "minecraft:straight_trunk_placer" {
-        k = TrunkKind.Straight
+        // `IntProviders.POSITIVE_CODEC.optionalFieldOf("trunk_width", ConstantInt(1))`.
+        var width = IntProvider.Constant(1)
+        if let wv = field(m, "trunk_width") {
+            width = try read_int_range(wv, 1, 2147483647)
+        }
+        k = TrunkKind.Straight { width: width }
     } else if kind == "minecraft:forking_trunk_placer" {
         k = TrunkKind.Forking
     } else if kind == "minecraft:giant_trunk_placer" {
@@ -504,28 +509,24 @@ fn read_decorator(ps: mut Providers, zip: Data, facts: Facts, rd: Readers, value
 // Placing: what the setters and checks of `TreeFeature` and the placers do.
 
 // `TreeFeature.validTreePos`: air, or a block trees replace.
-fn valid_tree_pos(f: Facts, r: Region, t: Tree, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    let s = try r.state(f, x, y, z)
-    return f.is_air(s) or f.in_set(s, t.tags.replaceable)
+fn valid_tree_state(f: Facts, t: Tree, state: u32) -> bool {
+    return f.is_air(state) or f.in_set(state, t.tags.replaceable)
 }
 
 // The trunk placer's `validTreePos`: an upwards branching one also grows through its blocks.
-fn trunk_valid_pos(f: Facts, r: Region, t: Tree, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    if try valid_tree_pos(f, r, t, x, y, z) {
+fn trunk_valid_state(f: Facts, t: Tree, state: u32) -> bool {
+    if valid_tree_state(f, t, state) {
         return true
     }
     match t.trunk.kind {
-        TrunkKind.Upwards { through, .. } => return f.in_set(try r.state(f, x, y, z), through),
+        TrunkKind.Upwards { through, .. } => return f.in_set(state, through),
         _ => return false,
     }
 }
 
 // `TrunkPlacer.isFree`: valid for the trunk, or a log.
-fn is_free(f: Facts, r: Region, t: Tree, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    if try trunk_valid_pos(f, r, t, x, y, z) {
-        return true
-    }
-    return f.in_set(try r.state(f, x, y, z), t.tags.logs)
+fn is_free(f: Facts, t: Tree, state: u32) -> bool {
+    return trunk_valid_state(f, t, state) or f.in_set(state, t.tags.logs)
 }
 
 fn record_trunk<T: RandomSource>(e: Env, r: mut Region, rand: mut T, g: mut Grow, x: i32, y: i32, z: i32, state: u32) ! Thrown {
@@ -608,11 +609,42 @@ pub fn axis_of(d: i32) -> i32 {
     return 2
 }
 
+// Fast concrete `Region` state lookup via `c_fast9` with imposter guard.
+@inline
+fn tree_fast_state(f: Facts, r: Region, px: i32, py: i32, pz: i32) -> u32 ! Thrown {
+    if r.c_fast9 and r.chunk_reach == 1 {
+        let cdx = u32.wrap((px >> 4) - r.cx + 1)
+        let cdz = u32.wrap((pz >> 4) - r.cz + 1)
+        if cdx < 3u32 and cdz < 3u32 {
+            let c = usize(cdz * 3u32 + cdx)
+            if unsafe { r.c_imposters.as_ptr().add(c).read() } == 0u8 {
+                let ry = py - r.min_y
+                if u32.wrap(ry) < u32.wrap(r.height) {
+                    let sec = usize.wrap(ry >> 4)
+                    if sec < 64usize {
+                        if (unsafe { r.c_non_air_masks.as_ptr().add(c).read() } & (1u64 << u64(sec))) == 0u64 {
+                            return f.ids.air_state
+                        }
+                        let idx = usize.wrap((ry << 8) | ((pz & 15) << 4) | (px & 15))
+                        if idx < unsafe { r.c_states_lens.as_ptr().add(c).read() } {
+                            return unsafe { u32(r.c_states_ptrs.as_ptr().add(c).read().to_ptr<u16>().read_at(idx)) }
+                        }
+                        return f.ids.air_state
+                    }
+                } else {
+                    return f.ids.void_air_state
+                }
+            }
+        }
+    }
+    return try r.state(f, px, py, pz)
+}
+
 // `TrunkPlacer.placeLog`: the trunk provider's state, turned to `axis` if it's 0 or more and has
 // an axis, where the trunk may grow.
 fn place_log<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32, axis: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
-    if not try trunk_valid_pos(f, r, t, x, y, z) {
+    if not trunk_valid_state(f, t, try tree_fast_state(f, r, x, y, z)) {
         return false
     }
     var s = try get_state(e, ps, r, mut rand, t.trunk_provider, x, y, z)
@@ -634,7 +666,7 @@ fn place_below_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand
 // no persistent leaves are and a tree may grow.
 fn try_place_leaf<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32) -> bool ! Thrown {
     let Env { facts: f, .. } = e
-    let here = try r.state(f, x, y, z)
+    let here = try tree_fast_state(f, r, x, y, z)
     if f.state_persistent(here) {
         return false
     }
@@ -740,10 +772,11 @@ fn max_free_height(f: Facts, r: Region, t: Tree, tree_height: i32, x: i32, y: i3
                 let px = x + dx
                 let py = y + yy
                 let pz = z + dz
-                if not try is_free(f, r, t, px, py, pz) {
+                let state = try tree_fast_state(f, r, px, py, pz)
+                if not is_free(f, t, state) {
                     return yy - 2
                 }
-                if not t.ignore_vines and f.is(try r.state(f, px, py, pz), f.ids.vine) {
+                if not t.ignore_vines and f.is(state, f.ids.vine) {
                     return yy - 2
                 }
             }
@@ -769,10 +802,8 @@ fn size_at(s: FeatureSize, tree_height: i32, yo: i32) -> i32 {
 
 // `MangroveRootPlacer.canPlaceRoot`.
 fn can_place_root(f: Facts, r: Region, t: Tree, root: RootPlacer, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    if try valid_tree_pos(f, r, t, x, y, z) {
-        return true
-    }
-    return f.in_set(try r.state(f, x, y, z), root.through)
+    let state = try r.state(f, x, y, z)
+    return valid_tree_state(f, t, state) or f.in_set(state, root.through)
 }
 
 // `RootPlacer.getPotentiallyWaterloggedState`: waterlogged where there's water.
@@ -882,12 +913,34 @@ fn place_root<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T
 
 fn place_trunk<T: RandomSource>(e: Env, ps: Providers, sin_table: SinTable, r: mut Region, rand: mut T, t: Tree, g: mut Grow, height: i32, x: i32, y: i32, z: i32) -> List<Attachment> ! Thrown {
     match t.trunk.kind {
-        TrunkKind.Straight => {
-            try place_below_trunk(e, ps, mut r, mut rand, t, mut g, x, y - 1, z)
-            for i in 0..height {
-                _ = try place_log(e, ps, mut r, mut rand, t, mut g, x, y + i, z, -1)
+        TrunkKind.Straight { width } => {
+            // `StraightTrunkPlacer.placeTrunk`: a square of `width` columns from `start` minus
+            // `(width - 1) / 2` to `start` plus `width / 2`, the below-trunk blocks then the logs
+            // at each height walked by `BlockPos.betweenClosed` (x fastest, then z), the count
+            // wrapping as Java's int product does. Its one attachment is at the square's lower
+            // corner, a double trunk only for a width of 2.
+            let w = try width.sample(mut rand)
+            let min = (w - 1) / 2
+            let lo_x = x - min
+            let lo_z = z - min
+            let end = w.wrapping_mul(w)
+            var index = 0
+            while index != end {
+                let dx = index % w
+                let dz = index / w
+                try place_below_trunk(e, ps, mut r, mut rand, t, mut g, lo_x + dx, y - 1, lo_z + dz)
+                index = index.wrapping_add(1)
             }
-            return [attach(x, y + height, z, 0, false)]
+            for iy in 0..height {
+                var log_index = 0
+                while log_index != end {
+                    let dx = log_index % w
+                    let dz = log_index / w
+                    _ = try place_log(e, ps, mut r, mut rand, t, mut g, lo_x + dx, y + iy, lo_z + dz, -1)
+                    log_index = log_index.wrapping_add(1)
+                }
+            }
+            return [attach(lo_x, y + height, lo_z, 0, w == 2)]
         },
         TrunkKind.Forking => return try forking_trunk(e, ps, mut r, mut rand, t, mut g, height, x, y, z),
         TrunkKind.Giant => return try giant_trunk(e, ps, mut r, mut rand, t, mut g, height, x, y, z),
@@ -970,8 +1023,11 @@ fn forking_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mu
 
 // `TrunkPlacer.placeLogIfFree`.
 fn place_log_if_free<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T, t: Tree, g: mut Grow, x: i32, y: i32, z: i32) ! Thrown {
-    if try is_free(e.facts, r, t, x, y, z) {
-        _ = try place_log(e, ps, mut r, mut rand, t, mut g, x, y, z, -1)
+    let Env { facts: f, .. } = e
+    let here = try tree_fast_state(f, r, x, y, z)
+    if is_free(f, t, here) and trunk_valid_state(f, t, here) {
+        let s = try get_state(e, ps, r, mut rand, t.trunk_provider, x, y, z)
+        try record_trunk(e, mut r, mut rand, mut g, x, y, z, s)
     }
 }
 
@@ -1145,7 +1201,7 @@ fn make_limb<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mut T,
                 axis = if xdiff == maxdiff { 0 } else { 2 }
             }
             _ = try place_log(e, ps, mut r, mut rand, t, mut g, px, py, pz, axis)
-        } else if not try is_free(e.facts, r, t, px, py, pz) {
+        } else if not is_free(e.facts, t, try r.state(e.facts, px, py, pz)) {
             return false
         }
     }
@@ -1167,7 +1223,7 @@ fn bending_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mu
             px += step_x(d)
             pz += step_z(d)
         }
-        if try valid_tree_pos(f, r, t, px, py, pz) {
+        if valid_tree_state(f, t, try r.state(f, px, py, pz)) {
             _ = try place_log(e, ps, mut r, mut rand, t, mut g, px, py, pz, -1)
         }
         if i >= min_leaves {
@@ -1177,7 +1233,7 @@ fn bending_trunk<T: RandomSource>(e: Env, ps: Providers, r: mut Region, rand: mu
     }
     let length = try bend.sample(mut rand)
     for _ in 0..length + 1 {
-        if try valid_tree_pos(f, r, t, px, py, pz) {
+        if valid_tree_state(f, t, try r.state(f, px, py, pz)) {
             _ = try place_log(e, ps, mut r, mut rand, t, mut g, px, py, pz, -1)
         }
         out.push(attach(px, py, pz, 0, false))
@@ -2160,7 +2216,7 @@ fn expand_leaf_pos<T: RandomSource>(
         if shape.full[shape.index(nx, ny, nz)] {
             continue
         }
-        let cs = try r.state(f, nx, ny, nz)
+        let cs = try tree_fast_state(f, r, nx, ny, nz)
         if let existing = optional_distance(f, t, cs) {
             if existing >= neighbor_distance {
                 _ = try set_live_block(e, mut r, mut rand, nx, ny, nz, try f.leaf_with_distance(cs, neighbor_distance), TREE_FLAGS)

@@ -43,16 +43,35 @@ else
     systemctl enable --now docker
 fi
 . "$repo/deploy/store/calx-release.env"
-if [ ! -x /opt/calcite-store-calx/bin/calx ]; then
-    archive=$(mktemp /opt/calcite-store-calx.XXXXXXXX.tar.gz)
-    curl -fsSL "$CALX_URL" -o "$archive"
-    printf '%s  %s\n' "$CALX_SHA256" "$archive" | sha256sum -c
-    install -d -m 0755 /opt/calcite-store-calx
-    tar -xzf "$archive" -C /opt/calcite-store-calx --strip-components=1
-    printf 'unlink %s\n' "$archive"
-    unlink "$archive"
+# A new pin replaces the installed Calx only once it's downloaded, checked, unpacked and run, so
+# until then the old one stays and works. Nothing records which Calx an older bootstrap installed,
+# so that one is replaced too.
+calx_home=/opt/calcite-store-calx
+if [ ! -x "$calx_home/bin/calx" ] || [ "$(cat "$calx_home/release.sha256" 2>/dev/null)" != "$CALX_SHA256" ]; then
+    fresh=$(mktemp -d "$calx_home.XXXXXXXX")
+    trap 'rm -rf -- "$fresh"' EXIT
+    trap 'exit 1' HUP INT TERM
+    curl -fsSL "$CALX_URL" -o "$fresh/calx.tar.gz"
+    printf '%s  %s\n' "$CALX_SHA256" "$fresh/calx.tar.gz" | sha256sum -c
+    install -d -m 0755 "$fresh/new"
+    tar -xzf "$fresh/calx.tar.gz" -C "$fresh/new" --strip-components=1
+    "$fresh/new/bin/calx" --version
+    printf '%s\n' "$CALX_SHA256" > "$fresh/new/release.sha256"
+    # Nothing stops it between the two moves.
+    trap '' HUP INT TERM
+    if [ -e "$calx_home" ]; then
+        mv -T "$calx_home" "$fresh/old"
+    fi
+    if ! mv -T "$fresh/new" "$calx_home"; then
+        if [ -e "$fresh/old" ]; then
+            mv -T "$fresh/old" "$calx_home"
+        fi
+        exit 1
+    fi
+    rm -rf -- "$fresh"
+    trap - EXIT HUP INT TERM
 fi
-export PATH=/opt/calcite-store-calx/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH="$calx_home/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 if [ ! -f "$state/.env" ]; then
     set -- init
 else

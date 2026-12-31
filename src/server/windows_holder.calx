@@ -1,0 +1,206 @@
+/// The holder on Windows (CAL-3089, D2655): the process that was started, which runs the server as a
+/// process of its own and stays till the last server has ended. Windows can't put another program in
+/// a process's place, and what started the server, a service, a panel or a terminal, takes that
+/// process's end for the server's. So this one starts the server again where the server asks for it,
+/// and ends with the status that the last one ended with, a crash's too, which it starts nothing after.
+/// It loads no world, opens no log and never reads the console, which is the server's.
+module server.windows_holder
+
+import server.i18n.{log_restart_start_failed}
+import server.log.{Level, Log, Look}
+import server.options.{parse}
+import server.restart.{HELD_BY, held_by}
+import server.supervisor.{settings, supervisor_locale}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{read_text, remove_file, write_text}
+import std.process.{Child, Command, exit}
+import std.signal.{Signal, handle, wait}
+import std.thread.{Task, set_name as thread_name, sleep}
+
+// The file in the server's folder in which a server that has let go of its world names the program
+// that the holder with the process ID `holder` starts next.
+fn next_file(holder: u64) -> String {
+    return "calcite-restart-{holder}.next"
+}
+
+/// How long this process outlives the news that its window was closed, the user logged off or the
+/// machine shuts down. Windows ends each program 5 seconds after it tells it, and as this one was
+/// ended so, the server would be too, in the middle of its save.
+const LEAVE_NS: u64 = 4000000000
+
+/// Whether this start is the holder's: on Windows, with `crash-guard` on in calcite.properties, which
+/// a server that has none has on, and a server that starts, not a replay or one a holder started.
+/// `calcite` holds Calcite's own options, and `vanilla` the rest.
+pub fn holds(calcite: List<String>, vanilla: List<String>) -> bool {
+    if os() != "windows" {
+        return false
+    }
+    if calcite.contains("--replay") or held_by(calcite) != none {
+        return false
+    }
+    let ok(options) = parse(vanilla) else return false
+    return not options.has("help") and not options.has("initSettings") and settings().crash_guard
+}
+
+/// Runs `program` with the command line `given` this program was started with, whose process has the
+/// ID `pid`, then each program a server names as it ends. It returns only where the first can't be
+/// started, and this process then has to be the server itself.
+pub fn hold_server(program: String, given: List<String>, pid: u64) {
+    // Each of these reaches the server too, which stops for it.
+    handle()
+    // One that held a server before this isn't passed on.
+    var all = List<String>()
+    for a in given {
+        if not a.starts_with(HELD_BY) { all.push(a.copy()) }
+    }
+    let first = start(program, all, pid) else return
+    end_after_the_server()
+    let heard = Receiver<Signal>()
+    _ = unsafe { Thread.spawn(Signals { to: heard.sender() }) }
+    var signals = heard
+    var server = first
+    loop {
+        let code = server.wait().status.code ?? 1
+        let next = named(pid)
+        forget(pid)
+        if code != 0 or signals.next() != none {
+            end(code)
+        }
+        let again = next else end(code)
+        let started = start(again, all, pid) else exit(1)
+        if signals.next() != none {
+            // It came before the new server could hear it, which has only just begun.
+            started.kill()
+            exit(0)
+        }
+        server = started
+    }
+}
+
+/// Has the holder with the process ID `holder` start `program` once this server's process has ended.
+pub fn name_next(holder: u64, program: String) -> bool ! String {
+    match write_text(next_file(holder), program) {
+        ok => return true,
+        err(e) => fail "{next_file(holder)}: {e}",
+    }
+}
+
+fn start(program: String, all: List<String>, pid: u64) -> Child? {
+    // One that a server left behind as it was killed isn't this one's.
+    forget(pid)
+    match Command.new(program).arg("{HELD_BY}{pid}").args(all).spawn() {
+        ok(server) => {
+            give_priority(server.id())
+            return some(server)
+        },
+        err(e) => {
+            let (loc, _) = supervisor_locale(settings())
+            var out = Log.console()
+            out.set_locale(loc)
+            out.write(String("Server thread"), Level.Error, log_restart_start_failed(loc, "{e}"), Look.Plain)
+            out.close()
+            return none
+        },
+    }
+}
+
+// Gives the process `pid` this one's priority class, as `start /high` sets it: Windows has a process
+// inherit only one that's below normal.
+fn give_priority(pid: u32) {
+    let ok(lib) = unsafe { CLibrary.open(String("kernel32.dll")) } else return
+    for name in ["GetPriorityClass", "SetPriorityClass", "OpenProcess", "CloseHandle"] {
+        if not lib.has(String(name)) {
+            return
+        }
+    }
+    unsafe {
+        let class_of = lib.symbol(String("GetPriorityClass")).to_fn<extern "C" fn(i64) -> u32>()
+        let set_class = lib.symbol(String("SetPriorityClass")).to_fn<extern "C" fn(i64, u32) -> i32>()
+        let open = lib.symbol(String("OpenProcess")).to_fn<extern "C" fn(u32, i32, u32) -> i64>()
+        let close = lib.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>()
+        // -1 is this process, and 0x20 the normal class.
+        let ours = class_of(-1)
+        if ours == 0 or ours == 0x20 {
+            return
+        }
+        // PROCESS_SET_INFORMATION
+        let server = open(0x200, 0, pid)
+        if server != 0 {
+            _ = set_class(server, ours)
+            _ = close(server)
+        }
+    }
+}
+
+fn named(pid: u64) -> String? {
+    return match read_text(next_file(pid)) {
+        ok(text) => text,
+        err(_) => none,
+    }
+}
+
+fn forget(pid: u64) {
+    match remove_file(next_file(pid)) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+// Ends with `code`, all 32 bits of it, as a crash on Windows has them.
+fn end(code: i32) -> never {
+    if let small = u8.try_from(code) {
+        exit(small)
+    }
+    if let ok(lib) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+        if lib.has(String("ExitProcess")) {
+            let exit_process = unsafe { lib.symbol(String("ExitProcess")).to_fn<extern "C" fn(u32)>() }
+            unsafe { exit_process(u32.wrap(code)) }
+        }
+    }
+    exit(1)
+}
+
+// Has a shutdown and a log off tell the server before this process: a program's level is 0x280 to
+// begin with, and the higher ones hear first.
+fn end_after_the_server() {
+    let ok(lib) = unsafe { CLibrary.open(String("kernel32.dll")) } else return
+    if lib.has(String("SetProcessShutdownParameters")) {
+        let set = unsafe { lib.symbol(String("SetProcessShutdownParameters")).to_fn<extern "C" fn(u32, u32) -> i32>() }
+        _ = unsafe { set(0x200, 0) }
+    }
+}
+
+// Whether the user is logging off or the machine shuts down, which `std.signal` gives as Ctrl+Break is
+// given. Only asked once one of them came: a program that has loaded user32.dll is told of neither.
+fn session_ends() -> bool {
+    let ok(lib) = unsafe { CLibrary.open(String("user32.dll")) } else return false
+    if not lib.has(String("GetSystemMetrics")) {
+        return false
+    }
+    let metric = unsafe { lib.symbol(String("GetSystemMetrics")).to_fn<extern "C" fn(i32) -> i32>() }
+    // SM_SHUTTINGDOWN
+    return unsafe { metric(0x2000) } != 0
+}
+
+/// Takes what asks the server to stop: Ctrl+C and Ctrl+Break, which this process waits for the server
+/// through, and what Windows allows only so long for.
+struct Signals {
+    to: Sender<Signal>
+}
+
+impl Task for Signals {
+    fn run(own self) {
+        thread_name("Holder signals")
+        var to = self.to
+        loop {
+            let came = wait() else continue
+            to.send(came)
+            if came == Signal.Hangup or (came == Signal.Terminate and session_ends()) {
+                // Ending by itself lets the server run on, as being ended wouldn't.
+                unsafe { sleep(LEAVE_NS) }
+                exit(0)
+            }
+        }
+    }
+}

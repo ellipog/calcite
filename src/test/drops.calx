@@ -33,7 +33,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.digging.{enchanted_value, value_effect}
 import world.dispenser.{worn_by}
-import world.drops.{get_drops, loot_table_of, spill_stack}
+import world.drops.{get_drops, loot_table_of, set_stack_component, spill_stack}
 import world.menu.{count_of, with_count}
 import world.mob.{charge_duration, charging_sounds, projectile_count, projectile_count_asks}
 import worldgen.providers.{FloatProvider, GenContext}
@@ -45,6 +45,7 @@ import resources.identifier.{Identifier}
 import world.living.{after_absorb, after_magic_absorb, armor_share}
 import world.loot.{Attacked, EffectCursor, LentAttribute, LentEntity, LentEnvironment, Loot, LootEntity, LootLoan, LootParams, PostAttack, context_float, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, item_filtered_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
 import world.lent_world.{LentWorld}
+import world.scoreboard.{Objective, Scoreboard}
 import server.lent.{Sequences}
 import world.random_sequences.{RandomSequences}
 import worldgen.facts.{Facts}
@@ -324,7 +325,8 @@ fn queued(level: mut Level) -> String {
             Dropped.Cut(id) => " cut({id})",
             Dropped.Chest(id) => " chest({id})",
             Dropped.Bucketed(kind, _, _, _, _) => " bucketed({kind})",
-            Dropped.ReserveFalling => "",
+            Dropped.ReserveFalling(_) => "",
+            Dropped.Built(_, _) => "",
             Dropped.Falling(x, y, z, state, _) => " falling({x}, {y}, {z}, {state})",
             Dropped.Swallow(id, _) => " swallow({id})",
             Dropped.Prime(id) => " prime({id})",
@@ -815,10 +817,26 @@ fn container_spills() {
     assert(drops.is_empty() and level.drop_stack_heard().is_empty())
 }
 
+// `set` over a removal marker of the component takes the marker out, keeping only the value, or
+// neither where the value is the item's own, as `PatchedDataComponentMap.set` does.
+fn component_markers(items: ItemCodecs) {
+    let marked = parse(#"{id:"minecraft:iron_pickaxe",count:1,components:{"!minecraft:damage":{}}}"#)!
+    let set = set_stack_component(items, marked.copy(), String("minecraft:damage"), Tag.Int(5))
+    if set.to_snbt() != "\{components:\{\"minecraft:damage\":5\},count:1,id:\"minecraft:iron_pickaxe\"\}" {
+        panic("set over a removal marker gave {set.to_snbt()}")
+    }
+    let plain = set_stack_component(items, marked.copy(), String("minecraft:damage"), Tag.Int(0))
+    if plain.to_snbt() != "\{count:1,id:\"minecraft:iron_pickaxe\"\}" {
+        panic("set to the item's own over a removal marker gave {plain.to_snbt()}")
+    }
+    println("components: set over a removal marker leaves only its value")
+}
+
 pub fn main() {
     container_spills()
     let loaded = load_vanilla()!
     let r = loaded.registries.copy()
+    component_markers(loaded.items.value.copy())
     let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
     let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
     let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1)) {
@@ -1118,11 +1136,13 @@ fn lent(f: Facts, given: own Registries) {
     storage.insert(String("v"), Tag.Int(7))
     var rig = JavaHashMap<String, Tag>()
     rig.insert(String("lp"), Tag.Compound(storage))
-    var zed = JavaHashMap<String, i32>()
-    zed.insert(String("lp"), 3)
-    zed.insert(String("zz"), 11)
-    var world = LentWorld { storages: [(String("rig"), Shared(rig))], looked: [String("rig"), String("other")] }
-    world.scores.insert(String("Zed"), zed)
+    var board = Scoreboard()
+    for (name, value) in [("lp", 3), ("zz", 11)] {
+        board.create(Objective { name: String(name), criteria: String("dummy"), display_name: Tag.Str(String(name)) })
+        _ = board.touch(String("Zed"), String(name))
+        _ = board.set_value(String("Zed"), String(name), value, none, false)
+    }
+    let world = LentWorld { board: board.lend(none, 0), storages: [(String("rig"), Shared(rig))], looked: [String("rig"), String("other")] }
     level.loot_loan = some(LootLoan { world: some(Shared(world)), attributes: [LentAttribute { dimension: Reading { name: String("minecraft:gameplay/water_evaporates"), kind: Kind.Boolean, value: Value { flag: true }, data: Tag.End }, positional: true, biomes: [Reading { name: String("minecraft:gameplay/water_evaporates"), kind: Kind.Boolean, value: Value { flag: false }, data: Tag.End }] }], entities: [LentEntity { entity: broke, texts: [(selector, Tag.Str(String("Zed")))] }] })
     let left = " isn't in Calcite yet, so it's left out"
     let want_all = "minecraft:diamond minecraft:emerald minecraft:iron_ingot minecraft:gold_ingot minecraft:paper[\"Zed\"]"
@@ -1232,6 +1252,12 @@ fn resumed(f: Facts, level: Level, given: own Registries) {
     let spawned = "\"minecraft:projectile_spawned\":[\{effect:\{type:\"minecraft:all_of\",effects:[\{type:\"minecraft:ignite\",duration:5.0f\},\{type:\"minecraft:run_function\",function:\"rig:shot\"\}]\}\},\{{sure},effect:\{type:\"minecraft:ignite\",duration:6.0f\}\}]"
     let (items, loot) = mended_as(given, "{attacks},{hits},{spawned}")
     let mended = sword(items, "\"minecraft:mending\":1")
+    resumed_on(f, level, loot, mended)
+    // The same among enchantments with none of these effects, which the places kept don't count.
+    resumed_on(f, level, loot, sword(items, "\"minecraft:sharpness\":1,\"minecraft:looting\":1,\"minecraft:mending\":1,\"minecraft:unbreaking\":1,\"minecraft:knockback\":1"))
+}
+
+fn resumed_on(f: Facts, level: Level, loot: Loot, mended: Tag) {
     let params = LootParams { origin: some((0.5, -60.0, 0.5)), this_entity: true, this: some(LootEntity { kind: String("minecraft:cow") }) }
     var random = TapedRandom.new(0)
     random.tape(String("t"))

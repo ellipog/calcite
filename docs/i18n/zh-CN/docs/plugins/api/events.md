@@ -1,6 +1,6 @@
 ---
 title: 事件
-description: calcite_v1 的所有事件，以及其处理器运行的作用域和事件字段。
+description: 插件可以处理的所有事件，例如玩家加入或方块被破坏，以及各事件的字段和是否可以取消。
 ---
 
 # 事件
@@ -83,6 +83,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | 否 | 本次会话结束的原因。自 1.99 起可用。 |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | 否 | 初始的相对标志。`to` 中始终使用绝对坐标。 |
 
 ## player_change_world
 
@@ -182,7 +184,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 发出命令的玩家；由控制台发出时省略。 可选。 |
-| `command` | `str` | 是 | 命令，不含开头的 `/`。 |
+| `command` | `str` | 是 | 命令，不含玩家输入的开头 `/`。如果改成以 `/` 开头，只有某个插件的命令正好叫这个名称（例如 `//set`）时才会运行，否则会被丢弃。 |
 
 ## player_interact_block
 
@@ -199,6 +201,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+| `use_block` | `bool` | 是 | 允许被点击的方块响应，例如打开菜单。默认为 `true`。如果点击继续，实时实例仍可处理它并打开自己的菜单。 |
+| `use_item` | `bool` | 是 | 允许方块使用手中的物品，也允许物品生效或被放置。默认为 `true`。 |
 
 ## player_interact_entity
 
@@ -213,6 +217,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `drop_leads` | `bool` | 是 | 本次点击解开的拴绳是否会作为物品掉落。默认为 `true`。设为 `false` 可阻止掉落，同时保留点击操作。自 1.110 起可用。 |
 
 ## block_break
 
@@ -272,6 +277,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
 | `item` | `item` | 否 | 其物品堆叠。 |
+| `remaining` | `i32` | 否 | 按首个处理器运行前的物品栏状态，预计会留在地上的物品数量。自 1.108 起可用。 |
+| `show_pickup` | `bool` | 是 | 拾取整堆物品时，是否向追踪该物品的玩家发送拾取动画。初始值为 true。客户端会同时播放拾取音效。自 1.108 起可用。 |
 
 ## item_consumed
 
@@ -302,6 +309,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
+| `reserved_view` | `i64` | 否 | 预留菜单的视图编号。自 1.62 版起提供。 可选。 |
+| `reserved_by` | `str` | 否 | 拥有此预留视图的插件。自 1.62 版起提供。 可选。 |
+| `loot_prepare` | `bool` | 否 | 在第二次调用时为 `true`。其他检查均通过后，只有预留插件会收到此次调用。自 1.62 版起提供。 可选。 |
+| `loot_approve` | `bool` | 是 | 只有预留插件可以批准点击。两次调用都必须设为 `true`，改回 `false` 即可撤回批准。自 1.62 版起提供。 可选。 |
 
 ## container_open
 
@@ -316,6 +327,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
 | `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+| `reserved_by` | `str` | 否 | 预留了这个尚未开启的容器的插件。自 1.62 版起提供。 可选。 |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | 是 | 只有预留插件可以请求 `roll`（抽取战利品）或 `resume`（恢复已保存的视图）。将值改回 `none` 即可撤回请求。自 1.62 版起提供。 可选。 |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | 否 | 只有预留插件会收到结果。值为 `resume` 时物品栏为空，值为 `roll` 时物品栏中有新抽取的战利品。自 1.62 版起提供。 可选。 |
 
 ## container_close
 
@@ -351,7 +365,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_spawn
 
-实体即将生成。取消会阻止生成。服务器目前还不会触发此事件。
+实体即将进入世界，不论由什么引起。取消后它就不会出现。此时它还不在世界中：只有此事件的处理器能读取它，处理器请求的操作会在它进入之后执行。随已保存的区块或玩家一起回来的实体、穿过传送门的实体以及玩家本身都不会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -361,10 +375,12 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
+| `parent` | [`handle:entity`](README.md#handles) | 否 | 潜影贝复制自身时设置，指向已经传送的原潜影贝。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。以后的版本可能会为其他生成设置它，因此请检查实体的类型。 可选。 |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | 否 | 若已知，表示这个新经验球来自何种奖励。自 1.114 起可用。以后的版本可能会为其他经验球设置它，因此缺失时请视为来源未知。 可选。 |
 
 ## entity_remove
 
-实体已被移除，可能是被杀死、被丢弃或自然消失。服务器目前还不会触发此事件。
+实体已永久消失：被杀死、被丢弃或自然消失。此事件在该刻所有生物的回合结束后触发，只有它的处理器还能读取该实体消失时的状态。随区块或玩家一起卸载的实体、穿过传送门的实体以及玩家都不会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -373,11 +389,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
-| `reason` | `str` | 否 | 原版移除原因，例如 `killed` 或 `discarded`。 |
+| `reason` | `str` | 否 | 原版移除原因：被杀死（包括 `/kill`）为 `killed`，其他情况均为 `discarded`。 |
 
 ## entity_damage
 
-实体即将受到伤害。服务器目前还不会触发此事件。
+玩家或生物即将受到伤害。取消后就像这次攻击从未发生。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -388,8 +404,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `amount` | `f32` | 是 | 护甲减免前的伤害。 |
-| `knockback` | `f64` | 是 | 击退强度。 |
+| `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
+| `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
+| `context_owner` | `str` | 否 | 提供上下文的插件 ID。 可选。 |
+| `context` | `nbt` | 否 | 该插件为此次命中提供的复合标签。 可选。 |
 
 ## entity_death
 
@@ -412,7 +430,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_heal
 
-玩家即将恢复生命值。其他实体目前还不会触发。
+玩家或生物即将恢复生命值。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -423,6 +441,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `amount` | `f32` | 是 | 生命值点数，须为不小于 0 的有限值。 |
 | `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic` 或 `wither`。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | 否 | 使生命值恢复的具体原因。自 1.111 起提供。旧版宿主仅通过 `reason` 表明原因。 可选。 |
 
 ## effect_apply
 
@@ -451,7 +470,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## projectile_hit
 
-弹射物击中了实体或方块。取消会让弹射物穿过目标。服务器目前还不会触发此事件。
+弹射物即将命中实体或方块。取消对实体的命中会让它越过该实体继续飞行。取消对方块的命中会让方块保持原样，弹射物也不会在那里产生效果。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -484,7 +503,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_target
 
-生物正在选择新目标。服务器目前还不会触发此事件。
+生物正在选择新目标。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -497,7 +516,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## portal_use
 
-玩家即将穿过传送门，此时出口尚未建造。其他实体目前还不会触发。
+玩家或其他实体即将穿过传送门，此时出口尚未建造。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -507,7 +526,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 否 | 玩家前往的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
+| `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。自 1.115 起可用。 |
+| `gateway_exact` | `bool` | 否 | 仅末地折跃门提供。表示是否直接使用链接指定的方块。 可选。 |
+| `gateway_link` | `block_pos` | 否 | 已保存的出口方块（如有）。实际搜索到的落点可能不同。 可选。 |
+| `gateway_destination` | `vec3` | 是 | 仅本次行程使用的同一世界内的精确落点。需要 `world_write`。 可选。 |
 
 ## chunk_load
 
@@ -599,11 +622,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## tick_start
 
-一个游戏刻即将开始。区域处理程序可以订阅，但服务器目前只在全局阶段触发此事件。
+一个游戏刻即将开始。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region, global | 否 | `core` |
+| 39 | 1.0 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -796,11 +819,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_swing
 
-客户端请求挥手，服务器尚未处理。数据包不指定手，服务器使用主手。
+客户端请求挥动主手。取消后，其他玩家看不到挥手动画。攻击强度仍会重置。自 1.113 起可取消。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | 否 | `core` |
+| 54 | 1.1 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -931,7 +954,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 可选。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 可选。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。`click` 时先是菜单的槽位，然后是玩家的槽位。`closed` 时只有菜单自己的槽位，且仅当玩家可以在菜单中移动物品时才有。 可选。 |
 
 ## block_break_check
 
@@ -1035,8 +1058,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 物品堆叠。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
-| `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
-| `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
+| `handled` | `bool` | 是 | 设为 true 可替代正常使用。请求的冷却时间应用于原物品。除非 `after_use` 或事务改变物品，否则物品会留在手中。 |
+| `cooldown_ticks` | `i32` | 是 | 1 到 72000 表示为物品的原冷却组开始相应游戏刻数的冷却，无论是否替代使用。冷却从使用开始时计算，并取代物品自身的冷却。0 表示不开始冷却，正常使用仍保留物品自身的冷却。 |
+| `after_use` | `item` | 是 | 提议留在手中的物品堆。需要 `world_write`。空复合标签会清空手中的物品，空字节序列会撤回提议。物品堆无效、无法保存、数量增加、物品 ID 或实际生效的 `use_cooldown` 改变时，都会返回 `bad_argument`。同一次使用中已暂存事务时返回 `conflict`。处理函数返回时，若 `handled` 为 false，则丢弃提议。`Observe` 看到的是生效前的提议。若使用被取消或手中物品发生变化，修改和冷却都不会生效。 可选。 |
 
 ## player_crafted
 
@@ -1125,6 +1149,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `slot` | `str` | 否 | 修复物品所在的装备栏位。 可选。 |
 | `amount` | `i32` | 否 | 本次修复恢复的耐久点数。 可选。 |
 | `block` | `block_pos` | 否 | 目标方块（如有）。 可选。 |
+| `mend_slot` | `i32` | 否 | 修补时物品所在的物品栏索引，若在物品栏之外则为 -1。仅用于 `mending`。 可选。 |
+| `xp_spent` | `i32` | 否 | 本次 `mending` 消耗的经验。免费修补时为零。 可选。 |
+| `xp_left` | `i32` | 否 | 本次 `mending` 完成后、下次修补或获得经验事件之前剩余的经验。 可选。 |
+| `xp_source` | `str` | 否 | 用于 `mending` 的经验来源，为 `orb` 或 `mining`。 可选。 |
 
 ## block_placed
 
@@ -1189,3 +1217,771 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 玩家现在所在的世界，进入的区域框就在其中。 |
 | `change` | `nbt` | 否 | 包含两个标签整数数组的复合标签：`entered` 为进入的，`left` 为离开的。离开的区域框可能属于之前所在的世界。 |
+
+## player_experience_gain
+
+玩家即将从经验球或通过 `instant_xp` 收取的采掘中获得经验，此时经验修补已取走其份额。取消后玩家得不到经验，但经验球仍会消耗。命令、进度和插件给予的经验不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 78 | 1.15 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `amount` | `i32` | 是 | 经验值点数，不小于 0。 |
+| `reason` | `str` | 否 | 来源：`orb` 或 `mining`。 |
+
+## player_level_change
+
+玩家的等级与插件上次得知的不同，无论原因是经验、附魔、铁砧、命令、插件还是重生时失去等级。在下一次插件屏障处送达，期间的多次变化合并为一次。加入服务器不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 79 | 1.15 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `old_level` | `i32` | 否 | 之前的等级。 |
+| `new_level` | `i32` | 否 | 现在的等级。 |
+
+## world_state_change
+
+世界的时间被改动，时钟开始或停止，或其天气、难度、PvP 或生物生成与之前不同，无论原因为何。时间流逝不会触发。在下一个插件屏障处按更改发生的顺序送达，每个世界的每个字段一个事件，期间的多次更改合并为一个。`weather_change` 可以事先拒绝天气变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 80 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `what` | [`enum:WorldStateField`](types.md#worldstatefield) | 否 | 改变的内容。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `i64` | 否 | 之前的值，含义由 `what` 决定。 |
+| `after` | `i64` | 否 | 改变后的值。走动中的时钟此后可能已继续前进。 |
+
+## game_rule_change
+
+某条游戏规则有了新值。在下一个插件屏障处送达，与 `world_state_change` 一起按顺序排列，期间的多次更改合并为一个。将规则设为其已有的值不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 81 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `rule` | `str` | 否 | 规则的 ID，例如 `minecraft:keep_inventory`。 |
+| `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
+| `before` | `str` | 否 | 之前的值：`true`、`false` 或整数。 |
+| `after` | `str` | 否 | 现在的值。 |
+
+## player_advancement_awarded
+
+此事件会告知是哪项条件使玩家完成了进度。事件在发放奖励和发布公告之前触发，奖励和公告都可能延迟。撤销进度后再次完成会再次收到通知。重复授予同一条件没有效果。在插件实时调用期间完成进度不会触发此事件，包括通过 `live_player_grant` 授予条件的情况。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 82 | 1.27 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 完成进度的玩家。 |
+| `advancement` | `str` | 否 | 进度的注册表 ID，例如 `minecraft:story/root`。 |
+| `criterion` | `str` | 否 | 授予后使玩家完成该进度的条件。 |
+
+## projectile_launch
+
+玩家发射箭、用弩发射烟花火箭、投掷药水、末影珍珠、雪球、冰球、鸡蛋、附魔之瓶或风弹，或抛出鱼钩前会触发此事件。每一发都可以单独取消。取消后，弹射物不会生成，生成时的附魔效果也不会触发。物品仍算作已使用，物品消耗和武器磨损照常结算。只有 `velocity` 可以修改。实体进入世界之前，`projectile` 句柄没有对应的快照。鱼钩没有 `item` 字段。投掷三叉戟不会触发此事件，物品栏和弹射物的行为照常。生物或发射器发射弹射物、手持使用烟花火箭、召唤实体、转移或加载实体也不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 83 | 1.27 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 发射弹射物的玩家。 |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 即将发射的弹射物。它的句柄在进入世界前就已分配。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 发射弹射物的玩家的实体句柄。 |
+| `item` | `str` | 否 | 弹射物所用物品或其来源物品堆的注册表 ID，例如 `minecraft:arrow`。鱼钩没有此字段。 可选。 |
+| `pos` | `vec3` | 否 | 发射位置，以方块为单位。 |
+| `velocity` | `vec3` | 是 | 初速度，以方块每刻为单位。 修改后的每个分量都必须是有限值，范围为 -10 到 10（含两端）。 |
+| `fishing_max_distance` | `f64` | 是 | 仅在抛竿时提供。鱼钩最远可以离持有者多少格，初始值为 32。处理器可将其设为大于 0 且不超过 512 的值，不能清除。 可选。 |
+
+## recipe_book_place
+
+玩家在配方书中选择了一个配方，服务器即将把其物品移入打开的合成栏或熔炉。即使物品不足、只会显示缺少的部分，也会触发此事件。取消后不会移动任何物品。此操作不会触发 `inventory_click`。当玩家拥有所需物品且它们能组成配方时，`crafting_transfer` 也会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 84 | 1.30 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 打开的物品栏。 |
+| `recipe` | `str` | 否 | 配方的 ID。 |
+| `all` | `bool` | 否 | 是否通过 Shift 点击要求放入尽可能多的物品。 |
+
+## player_attack_block
+
+玩家用左键点击了方块：开始挖掘它，或在创造模式下或一击即碎时立即将其破坏。询问发生在方块出现任何变化之前，即音符盒发声、红石矿石发亮或工具的攻击效果运行之前，也在 `player_break_check` 之前。取消后方块保持原样，挖掘也随之结束，因此按住按键也不会将其破坏。方块及其内容（例如告示牌的文字）会重新发送给玩家。以下情况不会询问：触及不到的方块、位于出生点保护范围内或世界边界之外的方块、保护区域框不允许玩家破坏的方块、对玩家隐藏的方块，以及冒险模式不允许玩家破坏的方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 85 | 1.41 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
+| `state` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `item` | `item` | 否 | 主手中的物品；为空时省略。 可选。 |
+
+## projectile_prepare
+
+在玩家给弩装填、齐射、投掷物品、抛竿、掷出末影之眼或使用烟花火箭之前触发一次。取消可保留弹药、已装填的投射物和耐久度。装填和发射是两次独立的使用操作。收竿和使用激流不会触发此事件。跳过询问时也会拒绝本次使用。末影之眼在搜索要塞前询问。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 使用物品的玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所用的手。 |
+| `item` | `item` | 否 | 使用前手中完整的物品堆叠，包含所有已装填的投射物。 |
+| `ammo` | `item` | 否 | 取用前选中的弹药堆叠，或用弩发射时已装填的第一枚投射物。不需要单独弹药时省略。 可选。 |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | 否 | 玩家是在装填还是发射。 |
+| `power` | `f32` | 否 | 拉弓力度，取值为 0.1 到 1。其他物品没有此字段。 可选。 |
+
+## projectile_fired
+
+玩家发射的每枚投射物被世界接纳后触发一次，包括掷出的三叉戟、手动使用的烟花火箭和末影之眼。取消发射或拒绝生成时不会触发。此事件先于生成时的附魔效果执行。玩家的预算用尽或事件过大时可能跳过通知。请勿据此统计弹药。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 使用物品的玩家。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 所用的手。 |
+| `item` | `item` | 否 | 使用前手中完整的物品堆叠，包含所有已装填的投射物。 |
+| `ammo` | `item` | 否 | 武器实际发射的箭或烟花火箭。不需要单独弹药时省略。 可选。 |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 世界已接纳的投射物。在 `projectile_hit` 中用此句柄匹配。 |
+| `shot` | `i64` | 否 | 玩家当前连接内的正整数发射编号。同一轮齐射的所有投射物共享此编号。 |
+| `index` | `i32` | 否 | 投射物在本轮齐射中从 0 开始的位置，单发时为 0。被取消、拒绝或跳过的投射物会导致跳号。 |
+
+## item_damage
+
+玩家使用或穿戴的物品即将损失耐久度。取消事件可以避免损耗，原动作仍会执行。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
+| `amount` | `i32` | 是 | 附魔生效后的耐久度损耗。设为零可避免损耗。 |
+| `asked` | `i32` | 否 | 附魔生效前的耐久度消耗。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 使用或穿戴该物品的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `left` | `i32` | 否 | 更改前剩余的耐久度。 |
+| `max` | `i32` | 否 | 最大耐久度。 |
+| `can_break` | `bool` | 否 | 本次使用是否可能损坏物品。 |
+
+## mob_item_damage
+
+生物的装备即将损失耐久度。取消事件可以避免损耗。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 使用或穿戴该物品的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `amount` | `i32` | 是 | 附魔生效后的耐久度损耗。设为零可避免损耗。 |
+| `asked` | `i32` | 否 | 附魔生效前的耐久度消耗。 |
+| `left` | `i32` | 否 | 更改前剩余的耐久度。 |
+| `max` | `i32` | 否 | 最大耐久度。 |
+
+## item_mend
+
+即将使用经验修补物品。取消事件会让物品保持原状，剩余经验归玩家所有。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 更改前的物品堆叠。 |
+| `slot` | `i32` | 否 | 原物品栏槽位。光标上的物品和其他物品栏外的物品为 -1。 |
+| `orb` | [`handle:entity`](README.md#handles) | 否 | 经验球。采矿经验没有此字段。 可选。 |
+| `points` | `i32` | 否 | 剩余的可用经验。 |
+| `amount` | `i32` | 是 | 要恢复的耐久度。可以超过 worth，但不能超过目标缺失的耐久度。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 实体所在的世界。 |
+| `equipment` | `str` | 否 | 装备槽位，例如 mainhand 或 chest。 |
+| `target` | `i32` | 是 | 要修补的槽位。可设为 0 到 40 的物品栏索引。 |
+| `worth` | `i32` | 否 | 可用经验能恢复的耐久度。 |
+| `left` | `i32` | 是 | 保留的经验，范围为零到 points。默认消耗向下取整，可以为零。 可选。 |
+
+## anvil_prepare
+
+铁砧中的任一物品堆或名称改变后，铁砧计算产物时触发。第一个槽位为空时不会触发。处理函数最后留下的内容就是菜单显示的内容、取出产物得到的物品和它的花费。取消后没有产物可取。取出产物会清空第一个槽位，消耗第二个槽位中的 `materials` 个物品和 `cost` 级经验，并可能损坏铁砧。创造模式的玩家无需付出任何代价，也不受 `limit` 限制。如果事件容纳不下这些物品堆，服务器会记录警告并使用原版产物。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 铁砧的位置；不通过方块打开时省略。 可选。 |
+| `first` | `item` | 否 | 第一个槽位中的物品堆。 |
+| `second` | `item` | 否 | 第二个槽位中的物品堆；为空时省略。 可选。 |
+| `name` | `str` | 否 | 输入的名称，最多 50 个字符，没有时为空。客户端每按一次键就发送一次。 |
+| `result` | `item` | 是 | 产物；没有产物时省略。即使因过于昂贵而不提供，这里也会给出。设置它可以做出原版做不出的物品。 可选。 |
+| `cost` | `i32` | 是 | 花费的经验等级，0 到 32767。为 0 时免费。 |
+| `materials` | `i32` | 是 | 使用第二个物品堆中的多少个，最多为现有数量。 |
+| `limit` | `i32` | 是 | 达到此花费即过于昂贵，原版为 40，最小为 1。仅改名永远不会过于昂贵。无论此值是多少，客户端都从 40 起显示“过于昂贵！”，但产物仍可取出。 |
+| `uncapped` | `item` | 否 | 不把任何魔咒限制在最高等级时的产物；没有区别时省略。 可选。 |
+| `uncapped_cost` | `i32` | 否 | `uncapped` 的花费，可能超过 32767。处理函数最多可将 `cost` 设为 32767。 可选。 |
+
+## grindstone_prepare
+
+砂轮中的任一物品堆改变后，砂轮计算产物时触发。两个槽位都为空时不会触发。处理函数最后留下的内容就是菜单显示的内容和取出产物得到的物品。取消后没有产物可取。取出产物会清空两个槽位。两个输入槽仍然只接受原版允许放入的物品，即会损耗耐久度或带有魔咒的物品。如果事件容纳不下这些物品堆，服务器会记录警告并使用原版产物。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 砂轮的位置；不通过方块打开时省略。 可选。 |
+| `first` | `item` | 否 | 上方槽位中的物品堆；为空时省略。 可选。 |
+| `second` | `item` | 否 | 下方槽位中的物品堆；为空时省略。 可选。 |
+| `result` | `item` | 是 | 产物；没有产物时省略。设置它可以做出原版做不出的物品。 可选。 |
+| `xp_min` | `i32` | 是 | 掉落经验的最小值，0 到 1000000。 |
+| `xp_max` | `i32` | 是 | 掉落经验的最大值，0 到 1000000。取出产物时在两者之间抽取。小于 `xp_min` 时按 `xp_min` 计算。 |
+
+## enchanting_prepare
+
+附魔台中的物品或青金石改变后，附魔台计算三个选项时触发。任何物品都会触发，没有物品时不会触发。处理函数最后留下的内容就是菜单显示的内容和每个按钮给出的魔咒。取消后没有选项。种子保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 附魔台的位置；不通过方块打开时省略。 可选。 |
+| `item` | `item` | 否 | 物品。 |
+| `enchantable` | `bool` | 否 | 原版是否能在附魔台上为该物品附魔。原版不会为不能附魔的物品生成选项，但处理函数可以。 |
+| `shelves` | `i32` | 否 | 能影响附魔台的书架数量，0 到 32。原版最多计算 15 个。 |
+| `lapis` | `i32` | 否 | 附魔台中的青金石数量。 |
+| `seed` | `i32` | 否 | 生成选项所用的种子。 |
+| `offers` | `list:nbt` | 是 | 从上到下的三个选项，每个都是一个复合标签：`required_level` 是所需等级，0 到 32767，0 表示没有选项；`enchantments` 是它给出的全部魔咒，以 ID 对应 1 到 255 的等级；`clue` 和 `clue_level` 是向玩家显示的那一个。缺少 `clue` 时由服务器从该选项给出的魔咒中选取，为空字符串时不显示。第一个消耗 1 级经验和 1 个青金石，第二个消耗 2，第三个消耗 3。更改选项给出的魔咒时，提示会移到它仍会给出的魔咒上，除非同时更改了提示。 |
+
+## enchanting_apply
+
+玩家即将在附魔台上为物品附魔时触发。除创造模式外，玩家拥有该选项所需的等级和青金石。取消后不消耗任何东西，选项和种子保持原样。不给出任何魔咒的选项不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 附魔台的位置；不通过方块打开时省略。 可选。 |
+| `button` | `i32` | 否 | 选项，从上到下为 0 到 2。 |
+| `item` | `item` | 是 | 附魔前的物品。设置它可以改为给另一个物品附魔。书随后会变成附魔书。 |
+| `enchantments` | `nbt` | 是 | 即将获得的魔咒，以 ID 对应 1 到 255 的等级。物品已有更高等级的同一魔咒时保持原等级。空的复合标签不添加魔咒，但其余步骤照常进行。 |
+| `clue` | `str` | 否 | 向玩家显示的魔咒；没有时省略。 可选。 |
+| `clue_level` | `i32` | 否 | `clue` 的等级。 可选。 |
+| `required_level` | `i32` | 否 | 该选项所需的等级。 |
+| `levels` | `i32` | 是 | 消耗的等级，原版为 1 到 3，最小为 0。创造模式的玩家也会消耗。其他玩家的等级不足时什么都不会发生。 |
+| `lapis` | `i32` | 是 | 消耗的青金石数量，原版为 1 到 3，最小为 0。创造模式的玩家不消耗。附魔台中的数量不足时什么都不会发生。 |
+
+## smithing_prepare
+
+锻造台已根据当前输入匹配到产物。处理器可修改产物、模板和附加材料的消耗数量。每次取出必定消耗一个基础物品。取消时没有可取的产物。即使输入为堆叠物品，每个新产物也需重新确认。如果事件容纳不下这些物品堆，服务器会记录警告并使用原版产物。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 锻造台的位置，未通过方块打开时省略。 可选。 |
+| `recipe` | `str` | 否 | 匹配到的配方 ID，可省略。目前只在配方匹配时触发此事件。 可选。 |
+| `template` | `item` | 否 | 模板物品堆，为空时省略。 可选。 |
+| `base` | `item` | 否 | 基础物品堆。 |
+| `addition` | `item` | 否 | 附加材料物品堆，为空时省略。 可选。 |
+| `result` | `item` | 是 | 玩家将得到的产物，没有时省略。设为空字节序列可清空产物。 可选。 |
+| `template_cost` | `i32` | 是 | 消耗的模板数量，从零到该槽位内的数量。 |
+| `addition_cost` | `i32` | 是 | 消耗的附加材料数量，从零到该槽位内的数量。 |
+
+## projectile_enter_liquid
+
+弹射物在移动途中每次进入水或熔岩时都会触发，包括进入含水方块。起点在液体中或一直停留在液体中均不算进入。服务器对每段移动路径最多检查 256 格。此事件无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。与 `projectile_fired` 中的弹射物匹配，即可查到发射所用的物品。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 弹射物所在的世界。 |
+| `pos` | `block_pos` | 否 | 弹射物进入这段连续液体时经过的第一个方块。 |
+| `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |
+
+## jukebox_playlist_advance
+
+唱片机即将与上方的容器交换唱片。取消后两个物品堆都留在原处，游标停在所选槽位。如果原本应重播旧唱片，就会继续重播。空唱片机可以在下一刻重试。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 唱片机。 |
+| `playlist` | `block_pos` | 否 | 上方的容器。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 播放列表的只读快照，仅在当前处理器中有效。对于大箱子，只包含唱片机上方的那一半。 |
+| `slot` | `i32` | 否 | 所选槽位，从零开始计数。 |
+| `next_disc` | `item` | 否 | 该槽位中的唱片。 |
+| `current_disc` | `item` | 否 | 唱片机中的唱片，空时省略。 可选。 |
+
+## experience_orb_rules
+
+设置所有世界在本游戏刻内合并和拾取经验球的规则。每个游戏刻开始时都会恢复原版默认值。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | 是 | 经验球从碰撞箱各面向外寻找可合并对象的距离，以格为单位，范围为 0 到 8，默认为 0.5。 |
+| `combine_values` | `bool` | 是 | 是否将任意面值的经验球合并为一个面值等于总和的经验球，最多 32,767 点经验。默认为 false，只合并原版会合并的经验球。 |
+| `pickup_limit` | `i32` | 是 | 玩家一次拾取的经验球数量，范围为 1 到 1,024，默认为 1。等待时间为 0 时可以来自多叠，否则只能来自第一叠。 |
+| `pickup_delay` | `i32` | 是 | 再次拾取前等待的游戏刻数，范围为 0 到 20，默认为 2。 |
+
+## player_client_tick_end
+
+服务器正在处理 `client_tick_end` 数据包，尚未清除玩家的移动标记。客户端在一个服务器刻内可以发送多个此类数据包，也可以一个都不发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## player_sign_command
+
+玩家点击允许执行命令的告示牌时，在处理该面上的每条命令前触发。取消会阻止当前命令及本次点击的后续操作。只有具备 `console` 权限的插件才能修改命令。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 点击告示牌的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 告示牌所在的世界。 |
+| `pos` | `block_pos` | 否 | 告示牌的方块位置。 |
+| `front` | `bool` | 否 | 正面为真，背面为假。 |
+| `command` | `str` | 是 | 命令文本。若以 `/` 开头，则移除第一个 `/`。 |
+
+## player_natural_spawning
+
+在自然生成之前，为每名非旁观者玩家每个游戏刻最多调用一次，且仅在有某类生物未达到数量上限时调用。正在断开连接的玩家不会触发调用，并按默认半径计算。取消事件会在当前刻排除该玩家提供的范围。其他玩家仍可允许同一区块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，包括创造模式的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
+| `radius` | `i32` | 是 | 以区块为单位的半径，初始值为 8。接受 0 到 8 的整数。值为 0 时不提供任何区块。生物群只能从符合条件且中心与玩家的水平距离严格小于半径乘以 16 个方块的区块开始生成。 |
+
+## fishing_hook_state
+
+鱼钩即将改变状态。此变化无法取消。抛出或移除鱼钩时不会触发此通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 当前状态。 |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 下一个状态。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## entity_land
+
+玩家或生物落在方块上。取消可跳过方块的摔落反应和伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 着地的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 实体脚下的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+| `distance` | `f64` | 是 | 以方块为单位的摔落距离，必须是非负有限值。 |
+
+## player_teleport_result
+
+只有发出 `player_teleport_request` 请求的插件实例能收到结果。需要 `world_write`。仅在传送成功时包含目标位置。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 调用返回的编号。 |
+| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家已离开、死亡或正在重生，或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 传送后的世界。 可选。 |
+| `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
+| `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
+| `pitch` | `f32` | 否 | 最终俯仰角，单位为度。 可选。 |
+
+## phantom_spawn
+
+服务器已为玩家失眠引来的幻翼群找到位置。在生成整群幻翼前，服务器会逐只询问。取消可跳过其中一只。每只实际生成的幻翼仍会触发 entity_spawn。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 因长时间没有休息而引来这群幻翼的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 整群幻翼共用的预定生成方块。 |
+| `index` | `i32` | 否 | 这只幻翼在原始群体中的序号，从零开始。 |
+| `count` | `i32` | 否 | 取消任何一次尝试之前随机选出的幻翼数量。 |
+| `abort_group` | `bool` | 是 | 设为 true 并取消事件可跳过这名玩家这群幻翼的其余成员。默认为 false。其他玩家仍会轮到各自的生成尝试。 |
+
+## entity_effect_tick
+
+一个生效中的状态效果即将起作用。取消只会跳过本次作用，计时仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受影响的玩家、生物或盔甲架。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 当前生效的状态效果。 |
+| `duration` | `i32` | 否 | 本次作用前的剩余刻数，-1 表示无限。 |
+| `amplifier` | `i32` | 否 | 效果等级减一。 |
+| `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## fishing_hook_progress
+
+鱼开始靠近、咬钩或脱钩。此通知无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | 否 | 鱼钩处刚刚发生的变化。 |
+| `ticks` | `i32` | 否 | 鱼靠近或咬钩时的计时器初值。鱼脱钩时为零。降雨和上方的遮挡会影响鱼靠近的速度。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## player_block_contact
+
+玩家接触到事件指南中列出的某种内置方块，例如火或蜘蛛网。后续版本可能会增加更多方块。取消只会跳过该方块对本次接触的反应。同一方块可能在下一刻再次触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 玩家接触的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+
+## player_spin_contact
+
+在旋转中的玩家即将击中其他玩家、生物或盔甲架时触发。取消会跳过这个目标，旋转仍可在同一刻击中下一个目标。允许击中则照常结束旋转并使玩家反向移动。客户端仍可能预测回弹。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+
+## thrown_egg_hatch
+
+投出的鸡蛋已命中。取消后此蛋不会孵出任何生物。海龟蛋等以方块形式孵化的蛋不在此列。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 命中时的鸡蛋。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鸡蛋命中时所在的世界。 |
+| `item` | `item` | 否 | 鸡蛋携带的物品堆。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 若投掷者是此世界中仍可访问的生物，则提供该实体。 可选。 |
+| `rolled` | `i32` | 否 | 鸡蛋随机得到的鸡的数量，范围为 0 到 4。更改 `count` 不会影响它。 |
+| `count` | `i32` | 是 | 尝试孵出的生物数量，范围为 0 到 4。修改需要 `world_write`。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 是 | 可召唤的生物类型，初始为 `minecraft:chicken`。修改需要 `world_write`。 |
+
+## entity_construct
+
+完整的方块图案即将变为傀儡或凋灵。取消后图案会保留。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 即将生成的实体。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 图案所在的世界。 |
+| `blocks` | `list:block_pos` | 否 | 按清除顺序排列的匹配位置，包括必须为空气的位置。 |
+| `states` | `nbt` | 否 | 方块状态运行时 ID 的整型数组，顺序与 `blocks` 相同。 |
+
+## sulfur_cube_swallow
+
+硫磺怪即将吞下玩家手中的方块。取消后，两组物品均留在原处。更改拟吞下的物品需要 `world_write`，更改后玩家的物品堆保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 硫磺怪。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `old` | `item` | 否 | 硫磺怪将吐出的方块，若没有则省略。 可选。 |
+| `item` | `item` | 是 | 要吞下的一个方块。最终的方块必须可吞下，且类型与之前的方块不同。 |
+
+## sulfur_launch
+
+强效硫磺的喷泉给实体增加了向上的速度。每次实际施加推力时都会通知，包括对玩家施加的推力。过滤器选择被喷起的实体。如果插件在该刻已没有剩余时间，则跳过此次调用。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 强效硫磺方块。 |
+| `source` | `block_pos` | 否 | 喷泉在水面上方的出口。 |
+| `velocity` | `vec3` | 否 | 此次喷发增加的速度，单位为格/刻。 |
+| `motion` | `vec3` | 否 | 施加推力后瞬间的速度，单位为格/刻。 |
+
+## dragon_cloud
+
+末影龙的龙息或末影龙火球即将生成效果云。取消可阻止效果云生成，若为火球，还会阻止溅射特效。之后的 `entity_spawn` 仍可拒绝生成效果云。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 尚未生成的效果云。用 `entity_snapshot` 读取中心位置。 |
+| `source` | [`handle:entity`](README.md#handles) | 否 | 末影龙或火球。即使火球已经消失，也可以用此值匹配 `projectile_hit` 中的 `projectile`。 |
+| `cause` | `str` | 否 | `breath` 表示停栖的末影龙喷吐龙息，`fireball` 表示火球命中。 |
+| `radius` | `f32` | 否 | 初始半径，单位为格。 |
+| `wait_ticks` | `i32` | 否 | 效果云开始施加效果前等待的游戏刻数。 |
+| `duration` | `i32` | 否 | 等待结束后的有效游戏刻数。效果云可能提前消失。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | 否 | 仅火球提供。按搜索顺序列出最多 1024 个用于确定中心的候选实体。列表可以为空，列出的实体也不一定会受到影响。 可选。 |
+| `more` | `bool` | 否 | 仅火球提供。若有候选实体未列出，则为真。 可选。 |
+
+## player_change_server
+
+玩家即将被 `player_change_server` 送往群组服中的另一台服务器。取消会让玩家留在此处。群组服将玩家送回入口服务器时（例如被踢出后）不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `server` | `str` | 是 | 另一台服务器的 ID。若不是群组服中的另一台服务器，则保留原值。 |
+
+## mob_block_contact
+
+生物接触了可能对其产生影响的方块。取消可在这次检查中跳过该方块的效果。其他方块和流体仍然生效。过滤器按生物筛选。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 接触方块的生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 生物接触的方块。 |
+| `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |
+
+## structure_placed
+
+`/place structure` 命令在所有区块中成功完成放置后，在指定位置所属的区域触发一次。不包括自然生成和其他放置命令。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 执行命令的世界。 |
+| `structure` | `str` | 否 | 带命名空间的结构 ID。 |
+| `pos` | `block_pos` | 否 | 指定的方块位置。 |
+| `min` | `block_pos` | 否 | 放置后所有部件的最小坐标，包含边界。 |
+| `max` | `block_pos` | 否 | 放置后所有部件的最大坐标，包含边界。 |
+| `piece_count` | `i32` | 否 | 最终结构起点中的部件数。 |
+
+## plugin_broadcast
+
+插件的系统消息即将在屏障处发送。需要 `broadcast_filter`。取消后，玩家和控制台都不会收到消息。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 发送公告的插件 ID。插件也会收到自己发送的公告。 |
+| `message` | `text` | 是 | 要发送的文本组件。 |
+| `permission` | `str` | 否 | 原始权限节点，空字符串表示所有人。 |
+| `players` | [`list:handle:player`](README.md#handles) | 否 | 按加入顺序排列的有权接收消息的在线玩家。处理器不能添加玩家。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 跳过这些玩家。新列表会替换此前的排除列表。未知或重复的句柄无效。 可选。 |
+| `console` | `bool` | 是 | 是否向控制台发送副本。初始值为 true。 |
+
+## service_change
+
+另一个插件开始或停止导出某项服务。需要 `events` 和 `messaging`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | 否 | `services` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 导出服务的插件 ID。 |
+| `name` | `str` | 否 | 服务的公开名称，不含 `live:` 前缀。 |
+| `version` | `str` | 否 | 导出的版本号，不含构建元数据。 |
+| `reason` | `str` | 否 | `export` 表示注册服务。`reload`、`unload`、`faults` 或 `budget` 表示注销服务。 |
+
+## terrain_result
+
+只向发出请求的插件实例发送结果。每一行记录的是检查时的状态，使用区块前请再次检查。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | `terrain_request_batch` 返回的正数编号。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 请求的世界。其句柄可能已失效。 |
+| `chunks` | `nbt` | 否 | 按请求顺序排列，保留重复项。每个复合标签包含区块坐标 `x` 和 `z`、服务器 `tick` 和 `status`。状态值为 `ready`、`expired` 或 `closed`。`tick` 是检查的时刻，与 `server_tick` 的值一致。以后的版本可能增加新的状态。 |
+
+## player_profile_result
+
+仅向发起查询的插件实例发送结果。需要 `net_http`。重载或禁用插件会停止投递结果。已发出的服务请求仍会占用名额，直到服务器收取响应。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 查询返回的正数编号。如果命令返回错误，服务器会丢弃该命令加入队列的查询。 |
+| `cached` | `bool` | 否 | 表示在容量有限的共享档案缓存中命中结果。已缓存的未找到结果也算命中。 |
+| `status` | `i32` | 否 | 找到档案时为 `ok`，没有匹配的账户或仅查缓存而未找到时为 `not_found`，账户服务出错或因出错而暂停查询时为 `io_error`，档案过大时为 `budget_exceeded`。 |
+| `profile` | `nbt` | 否 | UUID、名称、属性以及可选的签名。服务器组装事件时可能会按名称对属性分组。 可选。 |
+
+## portal_exit
+
+服务器确定落点和速度后，即将穿过传送门的主体实体会触发一次此事件。此时 `portal_use` 已结束，`player_teleport` 的修改也已生效。过滤器筛选该实体。传送仍可能失败。设置或清除 `velocity` 需要 `world_write`。此事件无法取消。要阻止传送，请取消 `portal_use`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 出发世界中要传送的实体。除玩家外，请用 `entity_snapshot` 读取。此时无法读取它的 NBT；前往其他世界时，其余调用会返回 `stale_handle`。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 修改后的目标世界。 |
+| `portal` | `str` | 否 | 最初的传送途径，取值为 `nether`、`end` 或 `gateway`。 |
+| `destination` | `vec3` | 否 | 在 `to` 中的最终落点坐标。 |
+| `before` | `vec3` | 否 | 计算出口速度时使用的运动向量。对玩家使用服务器最后获知的移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。 |
+| `proposed` | `vec3` | 否 | 经过传送门正常的转向或重置后得到的绝对速度，单位为格每刻。它可能超出 `velocity` 允许的范围。 |
+| `velocity` | `vec3` | 是 | 本次传送的绝对速度，初始时没有此字段。每个分量都必须是 -10 到 10 之间的有限数，含两端，单位为格每刻。即使设为 `proposed`，也会使用绝对速度。清除此字段可保留原有的相对标志。 可选。 |
+
+## player_drop_result
+
+暂存的丢出请求的结果。需要 `world_write`。只有发出请求的插件实例能收到结果，且该实例和玩家会话都必须仍然有效。命令失败时丢弃请求。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 执行了该命令的玩家。 |
+| `request` | `i64` | 否 | 调用时传入的编号。 |
+| `slot` | `i32` | 否 | 来源槽位。若物品堆由插件提供，则为 -1。 |
+| `removed` | `i32` | 否 | 从物品栏取出的数量。请求被拒绝或物品堆由插件提供时为零。 |
+| `emitted` | `i32` | 否 | 经过修改后实际出现在世界中的数量。请求被拒绝时为零。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 新生成的物品实体，仅在成功时提供。 可选。 |
+| `reason` | `str` | 否 | 成功时为 `dropped`，丢出请求被拒绝时为 `denied`，前提条件不再满足时为 `changed`。 |

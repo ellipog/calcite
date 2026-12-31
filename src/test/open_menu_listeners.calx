@@ -1,0 +1,278 @@
+/// What a player's slots and block uses set off, read once and kept, is still read as vanilla
+/// reads it:
+/// - A reward function run by one slot's `inventory_changed` puts a stack in a later slot, whose
+///   own criterion is met in the same pass over the slots, `triggerSlotListeners`: as a tick
+///   broadcasts an open chest's menu, and as one opens, after `/advancement revoke`.
+/// - A criterion of using a block is met by that block alone, by each player for themself, again
+///   once it's revoked.
+/// - Criteria a `/reload` adds are met by an item and a block that met none before it.
+/// - A chest left open still shows what's put in it and in the inventory, and a stack that only
+///   changes its components.
+module test.open_menu_listeners
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, one_player, stopped, use_on}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+
+const MCMETA: str = #"{"pack":{"description":"menus","min_format":129,"max_format":129}}"#
+
+fn put(dir: String, name: String, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+fn holding(item: str, reward: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":\{\"items\":[\{\"items\":\"minecraft:{item}\"\}]\}\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"menus:{reward}\"\}\}"
+}
+
+fn using(block: str, reward: str) -> String {
+    return "\{\"criteria\":\{\"go\":\{\"trigger\":\"minecraft:any_block_use\",\"conditions\":\{\"location\":\{\"type\":\"minecraft:location_check\",\"predicate\":\{\"block\":\{\"blocks\":\"minecraft:{block}\"\}\}\}\}\}\},\"requirements\":[[\"go\"]],\"rewards\":\{\"function\":\"menus:{reward}\"\}\}"
+}
+
+fn write_pack(packs: String, name: str, advancements: List<(str, String)>) {
+    let root = join(packs, name)
+    put(root.copy(), String("pack.mcmeta"), String(MCMETA))
+    for (path, json) in advancements {
+        put(join(root.copy(), "data/menus/advancement"), "{path}.json", json.copy())
+    }
+}
+
+fn write_packs(packs: String) {
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    write_pack(packs.copy(), "on", [("first", holding("emerald", "first")), ("second", holding("diamond", "second")), ("lever", using("lever", "lever"))])
+    let functions = join(packs.copy(), "on/data/menus/function")
+    put(functions.copy(), String("first.mcfunction"), String("execute store result score @s first run time query gametime\nitem replace entity @s hotbar.4 with minecraft:diamond\n"))
+    put(functions.copy(), String("second.mcfunction"), String("execute store result score @s second run time query gametime\n"))
+    for name in ["lever", "stick", "button"] {
+        put(functions.copy(), "{name}.mcfunction", "scoreboard players add @s {name} 1\n")
+    }
+    write_pack(packs, "late", [("stick", holding("stick", "stick")), ("button", using("stone_button", "button"))])
+}
+
+// `base` with its data packs in `packs`.
+fn with_packs(base: Vanilla, packs: String) -> Vanilla {
+    var v = base.copy()
+    v.world.packs_setup = some(PackSetup {
+        datapacks: packs.copy(),
+        make: false,
+        safe: false,
+        init: true,
+        features: VANILLA_FEATURES,
+        config: DataPacks { enabled: [String("vanilla")], disabled: [] },
+    })
+    v.world.allow = some(AllowList.nothing())
+    return v
+}
+
+fn score(rig: mut Rig, who: str, name: str) -> i32 {
+    let got = answer(mut rig, "scoreboard players get {who} {name}")
+    let at = got.find(" has ") ?? panic("no score for {who}: {got}")
+    let rest = got[at + 5..]
+    let end = rest.find(" ") ?? rest.len()
+    return i32.parse(rest[..end]) ?? panic("could not parse a score from {got}")
+}
+
+fn expect(rig: mut Rig, who: str, name: str, want: i32, what: str) {
+    let got = score(mut rig, who, name)
+    assert(got == want, "{what}: {who}'s {name} is {got}, want {want}")
+}
+
+fn use_block(rig: mut Rig, c: usize, x: i32, sequence: i32) {
+    rig.send(c, use_on(BlockPos { x: x, y: -60, z: 10 }, sequence))
+    rig.tick_n(2)
+}
+
+// How many packets named `name` the client `c` has had.
+fn had(rig: Rig, c: usize, name: str) -> usize {
+    var n = 0usize
+    for h in rig.clients[c].heard {
+        if h == name {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The console's `command`, then a tick: the client `c` told of `slots` slots.
+fn told(rig: mut Rig, c: usize, command: str, slots: usize) {
+    let before = had(rig, c, "container_set_slot")
+    rig.console(String(command))
+    rig.tick_n(3)
+    let sent = had(rig, c, "container_set_slot") - before
+    assert(sent == slots, "{command}: {sent} slots sent, want {slots}")
+}
+
+// `ticks` ticks with A's menu left open: the slots, data values and whole menus A is told of in
+// each, as `tick:slots/data/menus`, those with none left out.
+fn watched(rig: mut Rig, what: String, ticks: i32) -> String {
+    var out = String("")
+    for t in 0..ticks {
+        let (s, d, m) = (had(rig, 0, "container_set_slot"), had(rig, 0, "container_set_data"), had(rig, 0, "container_set_content"))
+        rig.tick()
+        rig.settle()
+        let (s2, d2, m2) = (had(rig, 0, "container_set_slot") - s, had(rig, 0, "container_set_data") - d, had(rig, 0, "container_set_content") - m)
+        if s2 + d2 + m2 > 0 {
+            out = "{out} {t}:{s2}/{d2}/{m2}"
+        }
+    }
+    println("watched {what}:{out}")
+    return out
+}
+
+// What changes an open container but a command: a furnace's smelting, a hopper into a chest and
+// a crafter, and another player's clicks. A is told as it happens.
+fn others(rig: mut Rig) {
+    rig.console(String("clear @a"))
+    rig.console(String("setblock 8 -60 10 minecraft:air"))
+    rig.console(String("setblock 8 -60 10 minecraft:furnace"))
+    rig.console(String("item replace block 8 -60 10 container.0 with minecraft:raw_iron 2"))
+    rig.console(String("item replace block 8 -60 10 container.1 with minecraft:coal 2"))
+    use_block(mut rig, 0, 8, 20)
+    let smelt = watched(mut rig, String("furnace"), 420)
+    let made = answer(mut rig, String("data get block 8 -60 10 Items"))
+    assert(made.contains("iron_ingot"), "nothing smelted: {made}")
+    assert(smelt.contains("/1/0") or smelt.contains("/2/0"), "the furnace's progress never shown:{smelt}")
+
+    for (block, slots) in [("chest", 27), ("crafter", 9), ("chest[type=left]", 54)] {
+        rig.console(String("setblock 8 -59 10 minecraft:air"))
+        for x in 7..10 {
+            rig.console("setblock {x} -60 10 minecraft:air")
+        }
+        if slots == 54 {
+            rig.console(String("setblock 8 -60 10 minecraft:chest[type=left,facing=north]"))
+            rig.console(String("setblock 9 -60 10 minecraft:chest[type=right,facing=north]"))
+        } else {
+            rig.console("setblock 8 -60 10 minecraft:{block}")
+        }
+        rig.tick_n(3)
+        let opened = had(rig, 0, "open_screen")
+        use_block(mut rig, 0, 8, 21)
+        assert(had(rig, 0, "open_screen") == opened + 1, "{block}: A never opened it")
+        rig.console(String("setblock 7 -60 10 minecraft:hopper[facing=east]"))
+        rig.console(String("item replace block 7 -60 10 container.0 with minecraft:dirt 6"))
+        let moved = watched(mut rig, "hopper into {block}", 70)
+        var n = 0
+        for part in moved.split(" ") {
+            if part.contains(":1/") or part.contains(":2/") {
+                n += 1
+            }
+        }
+        assert(n >= 6, "{block}: 6 dirt moved in, but A was told {n} times:{moved}")
+        // B takes it from the first slot, and puts it in the last.
+        use_block(mut rig, 1, 8, 22)
+        let menu = rig.clients[1].container
+        for slot in [0, slots - 1] {
+            let state = rig.clients[1].state_id
+            rig.send(1, click_slot(menu, state, i16.wrap(slot), 0i8, 0))
+            let seen = watched(mut rig, "B's click on {slot} of {block}", 4)
+            assert(seen.contains("1/"), "{block}: B's click on {slot} never shown to A:{seen}")
+        }
+    }
+}
+
+pub fn main() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-open-menu-packs")
+    write_packs(packs.copy())
+    let v = with_packs(load_vanilla_data(), packs.copy())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("open-menu-listeners"), String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("menus"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [String("file/late")] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("menus"), String("calcite"))
+    rig.server.find_packs_at_start()
+    _ = rig.join(String("B"))
+    rig.console(String("reload"))
+    let on = answer(mut rig, String("datapack list enabled"))
+    assert(on.contains("file/on") and not on.contains("file/late"), on)
+    for name in ["first", "second", "lever", "stick", "button"] {
+        rig.console("scoreboard objectives add {name} dummy")
+        rig.console("scoreboard players set A {name} 0")
+        rig.console("scoreboard players set B {name} 0")
+    }
+    rig.console(String("gamemode creative @a"))
+    for (x, block) in [(7, "stone"), (8, "chest"), (9, "lever[face=floor]"), (10, "stone_button[face=floor]")] {
+        rig.console("setblock {x} -60 10 minecraft:{block}")
+    }
+    rig.console(String("tp @a 8.5 -60 8.5"))
+    rig.tick_n(4)
+    for c in 0usize..2 {
+        rig.accept_pending(c)
+        rig.clients[c].listening = true
+    }
+
+    // A chest left open, its slots and the player's: each change told once, nothing told of none.
+    use_block(mut rig, 0, 8, 1)
+    assert(had(rig, 0, "open_screen") == 1, "the chest never opened")
+    told(mut rig, 0, "time query gametime", 0)
+    told(mut rig, 0, "item replace block 8 -60 10 container.13 with minecraft:diamond_sword", 1)
+    told(mut rig, 0, "time query gametime", 0)
+    told(mut rig, 0, "item replace block 8 -60 10 container.13 with minecraft:diamond_sword[damage=3]", 1)
+    told(mut rig, 0, "item replace block 8 -60 10 container.13 with minecraft:diamond_sword[damage=3]", 0)
+    told(mut rig, 0, "item replace block 8 -60 10 container.13 with minecraft:air", 1)
+    told(mut rig, 0, "item replace entity A inventory.3 with minecraft:shulker_box[container=[\{slot:0,item:\{id:stone,count:1\}\}]]", 1)
+    told(mut rig, 0, "item replace entity A inventory.3 with minecraft:shulker_box[container=[\{slot:0,item:\{id:stone,count:2\}\}]]", 1)
+    told(mut rig, 0, "time query gametime", 0)
+
+    // The chest still open, an emerald's reward's diamond is heard in the same pass.
+    rig.console(String("item replace entity A hotbar.0 with minecraft:emerald"))
+    rig.tick_n(3)
+    let at = score(mut rig, "A", "first")
+    assert(at > 0, "an emerald's criterion wasn't met")
+    expect(mut rig, "A", "second", at, "the later slot was read before the reward changed it")
+    expect(mut rig, "B", "first", 0, "another player's emerald")
+
+    // Again as a menu opens, each slot new to it, by listeners changed since by a revoke.
+    use_block(mut rig, 0, 7, 2)
+    rig.console(String("execute as A run setblock 8 -60 10 minecraft:air"))
+    rig.tick_n(2)
+    rig.console(String("setblock 8 -60 10 minecraft:chest"))
+    rig.console(String("item replace entity A hotbar.4 with minecraft:air"))
+    rig.tick_n(2)
+    rig.console(String("advancement revoke A only menus:first"))
+    rig.console(String("advancement revoke A only menus:second"))
+    use_block(mut rig, 0, 8, 3)
+    let again = score(mut rig, "A", "first")
+    assert(again > at, "the opened menu never told of the emerald")
+    expect(mut rig, "A", "second", again, "the later slot was read before the reward changed it as the menu opened")
+
+    // Using blocks: the lever's alone, once each, and again once revoked.
+    use_block(mut rig, 1, 7, 1)
+    expect(mut rig, "B", "lever", 0, "stone used")
+    use_block(mut rig, 1, 9, 2)
+    expect(mut rig, "B", "lever", 1, "the lever used")
+    expect(mut rig, "A", "lever", 0, "the lever used by the other")
+    use_block(mut rig, 1, 9, 3)
+    expect(mut rig, "B", "lever", 1, "the lever used again")
+    use_block(mut rig, 0, 9, 4)
+    expect(mut rig, "A", "lever", 1, "the lever used by A")
+    rig.console(String("advancement revoke B only menus:lever"))
+    use_block(mut rig, 1, 9, 4)
+    expect(mut rig, "B", "lever", 2, "the lever used once revoked")
+
+    // An item and a block no criterion wanted, then wanted by one a reload adds.
+    rig.console(String("item replace entity B hotbar.1 with minecraft:stick"))
+    use_block(mut rig, 1, 10, 5)
+    expect(mut rig, "B", "stick", 0, "a stick before the reload")
+    expect(mut rig, "B", "button", 0, "a button before the reload")
+    rig.console(String("item replace entity B hotbar.1 with minecraft:air"))
+    rig.tick_n(2)
+    rig.console(String("datapack enable \"file/late\""))
+    rig.tick_n(2)
+    rig.console(String("item replace entity B hotbar.1 with minecraft:stick"))
+    use_block(mut rig, 1, 10, 6)
+    expect(mut rig, "B", "stick", 1, "a stick after the reload")
+    expect(mut rig, "B", "button", 1, "a button after the reload")
+    others(mut rig)
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("ok")
+}

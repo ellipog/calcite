@@ -11,15 +11,20 @@ import type { StoreDict } from '@/lib/i18n/store-en';
 import { ApiError, session as loadSession, type Account, type Session } from '@/lib/store/admin';
 import { ADMIN, STUDIO } from '@/lib/store/config';
 import {
+	draft as loadDraft,
 	drafts as loadDrafts,
 	emptyProfile,
 	profile as loadProfile,
 	projectsOf,
-	removeDraft as deleteDraft,
+	publisherName,
+	removeProject as deleteProject,
+	takeOut as takeOutOfStore,
 	saveDraft as putDraft,
 	saveProfile as putProfile,
 	uploads as loadUploads,
+	withdrawUpload,
 	type Draft,
+	type ListedDraft,
 	type Profile,
 	type StudioProject,
 	type Upload,
@@ -28,9 +33,12 @@ import { useStore } from '../context';
 import { Problems } from '../admin/shell';
 import { Gate, Workspace, WorkNav } from '../workspace';
 
+/** `line`, with why the service refused when it said. */
+export const because = (line: string, e: unknown) => (e instanceof ApiError && e.reason ? `${line}: ${e.reason}` : line);
+
 function errorLines(d: StoreDict, e: unknown): string[] {
 	if (e instanceof Problems) return e.lines;
-	if (e instanceof ApiError) return [e.message || d.admin.failed];
+	if (e instanceof ApiError) return [because(e.message || d.admin.failed, e)];
 	if (e instanceof TypeError) return [d.admin.offline];
 	return [d.admin.failed];
 }
@@ -38,12 +46,21 @@ function errorLines(d: StoreDict, e: unknown): string[] {
 interface StudioValue {
 	token: string;
 	account: Account;
+	/** What the store calls them: their profile's name, else their login, or empty with neither. */
+	publisher: string;
 	verified: boolean;
 	uploads: Upload[] | null;
 	projects: StudioProject[];
-	drafts: Draft[];
+	drafts: ListedDraft[];
+	/** The drafts opened or saved here by ID, whole. */
+	opened: ReadonlyMap<string, Draft>;
+	openDraft: (id: string) => Promise<void>;
 	saveDraft: (d: Draft) => Promise<Draft>;
-	removeDraft: (id: string) => Promise<void>;
+	/** Answers `draft` when a release is approved, so only the draft went. */
+	removeProject: (id: string) => Promise<true | 'draft'>;
+	withdraw: (u: Upload) => Promise<void>;
+	/** Takes a release out of the store, or without one the whole plugin, and says whether the store's index shows it. */
+	takeOut: (id: string, sha256?: string) => Promise<boolean>;
 	profile: Profile;
 	saveProfile: (p: Profile) => Promise<void>;
 	reload: () => Promise<void>;
@@ -71,7 +88,8 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	const [state, setState] = useState<State>({ kind: 'loading' });
 	const [version, setVersion] = useState(0);
 	const [list, setList] = useState<Upload[] | null>(null);
-	const [drafts, setDrafts] = useState<Draft[]>([]);
+	const [drafts, setDrafts] = useState<ListedDraft[]>([]);
+	const [opened, setOpened] = useState<ReadonlyMap<string, Draft>>(() => new Map());
 	const [profile, setProfile] = useState<Profile>(emptyProfile);
 	const [status, setStatus] = useState<{ ok: boolean; lines: string[] } | null>(null);
 	const [statusPath, setStatusPath] = useState(path);
@@ -147,20 +165,62 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	);
 
 	const token = state.kind === 'in' ? state.session.form_token : '';
+	const openDraft = useCallback(async (id: string) => {
+		const d = await loadDraft(id);
+		setOpened((xs) => new Map(xs).set(d.id, d));
+		// it may have been saved elsewhere since the list was read
+		setDrafts((xs) => xs.map((x) => (x.id === d.id ? d : x)));
+	}, []);
 	const saveDraft = useCallback(
 		async (d: Draft) => {
 			const saved = await putDraft(token, d);
+			setOpened((xs) => new Map(xs).set(saved.id, saved));
 			setDrafts((xs) => [saved, ...xs.filter((x) => x.id !== saved.id)]);
 			return saved;
 		},
 		[token],
 	);
-	const removeDraft = useCallback(
+	/** Both lists again after a change, which an admin's decision can also have come before. When
+	 *  they can't be read, what the change itself did still shows. */
+	const reloadBoth = useCallback(async () => {
+		const read = await Promise.all([loadUploads(), loadDrafts()]).catch(() => null);
+		if (!read) return;
+		setList(read[0]);
+		setDrafts(read[1]);
+	}, []);
+	const removeProject = useCallback(
 		async (id: string) => {
-			await deleteDraft(token, id);
-			setDrafts((xs) => xs.filter((x) => x.id !== id));
+			try {
+				const removed = await deleteProject(token, id);
+				setDrafts((xs) => xs.filter((x) => x.id !== id));
+				if (removed === true) setList((xs) => xs && xs.filter((x) => x.id !== id));
+				return removed;
+			} finally {
+				await reloadBoth();
+			}
 		},
-		[token],
+		[token, reloadBoth],
+	);
+	const withdraw = useCallback(
+		async (u: Upload) => {
+			try {
+				await withdrawUpload(token, u.sha256);
+				setList((xs) => xs && xs.filter((x) => x.sha256 !== u.sha256));
+			} finally {
+				await reloadBoth();
+			}
+		},
+		[token, reloadBoth],
+	);
+	const takeOut = useCallback(
+		async (id: string, sha256?: string) => {
+			try {
+				return (await takeOutOfStore(token, id, sha256)).served !== false;
+			} finally {
+				await reloadBoth();
+			}
+		},
+		[token, reloadBoth],
 	);
 	const saveProfile = useCallback(async (p: Profile) => setProfile(await putProfile(token, p)), [token]);
 
@@ -184,7 +244,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 			outcomeRef={statusRef}
 		>
 			<StudioContext.Provider
-				value={{ token, account: state.session.account, verified: state.session.verified === true, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
+				value={{ token, account: state.session.account, publisher: publisherName(profile.name, state.session.login), verified: state.session.verified === true, uploads: list, projects, drafts, opened, openDraft, saveDraft, removeProject, withdraw, takeOut, profile, saveProfile, reload, version, run, fail, busy }}
 			>
 				{children}
 			</StudioContext.Provider>

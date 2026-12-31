@@ -1,0 +1,550 @@
+/// Checks that nothing of a world that's opened again is written before its `level.dat`, which the saver
+/// writes while the start goes on (CAL-3152, D2670).
+///
+/// The file is held back till a test lets it go, as a slow disk would hold it, and each kill is a copy of
+/// what's on the disk just then, which is recovered as the next start does it.
+///
+/// - `nothing_before`: a player's file, saved data, the journal, and the chunks, entities and POIs that
+///   other threads write wait for it, and a kill till then leaves the world as it was. After it the journal
+///   names the file that was written, and a kill loses nothing.
+/// - `killed_between`: so does one once it's written, before the journal is there.
+/// - `fails`: one that can't be written logs what a start that writes it itself logs, with nothing written
+///   before it, and leaves the old one, which the journal then names, so what changes after it isn't lost.
+/// - `logs`: an entity thread's own log has no batch before it, or a kill would have the next start set the
+///   log aside.
+/// - `stops`: a stop straight after it's handed over ends once it's written.
+/// - `boxes`: a file of protected boxes that can't be read is kept only once it's written.
+/// - `versions`: only a world of this version has it written by the saver.
+/// - `serves`: a server that's ready before it's written, whose blocks, entities and `save-all` write
+///   nothing till then. A player whose file can't be read, and is copied, joins once it's written.
+/// - `start_fails`: a start that fails further on still gives what the saver logged of one that can't be
+///   written.
+module test.cal_3152
+
+import auth.profile.{GameProfile}
+import auth.services.{Services}
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import protocol.ids.{DATA_VERSION}
+import resources.identifier.{Identifier}
+import server.entity_io.{EntityJobs}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry, Level}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.saved_guards.{read_saved_guards}
+import server.saving.{Save, Saving}
+import server.status.{ServerStatus}
+import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, remove_dir_all, set_mode, temp_dir, write}
+import std.net.{Net}
+import std.path.{parent_dir}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import storage.entities.{write_entities}
+import storage.filefix.{is_current}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{encode_tag}
+import storage.rescue.{JournalSetup, Recovery, file_hash, journal_files, read_journal, recover}
+import storage.saved.{SavedFiles}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, StoreOwners}
+import storage.world.{FirstLevel, gzipped, read_compressed, save_level_in}
+import test.disconnect_journal_save.{stop_server}
+import test.support.hostile.{Rig, Vanilla, answer_fast, load_vanilla_data}
+import world.guards.{guards_id}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+
+const ALEX: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+const PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat"
+const LEVEL: str = "level.dat"
+const OLD_LEVEL: str = "level.dat_old"
+const SCORES: str = "data/minecraft/scoreboard.dat"
+const OVERWORLD: str = "dimensions/minecraft/overworld"
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn numbered(n: i32) -> Tag { return compound([("n", Tag.Int(n))]) }
+
+fn level(n: i32) -> Tag {
+    return compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))])
+}
+
+fn player(n: i32) -> Save {
+    let uuid = Uuid.parse(String(ALEX)) ?? panic("cal_3152: the player's ID")
+    return Save.Player(uuid, String("Player"), Shared(compound([("UUID", Tag.IntArray(uuid.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))])))
+}
+
+fn scores(n: i32) -> Save { return Save.Data(Identifier { namespace: "minecraft", path: "scoreboard" }, numbered(n)) }
+
+// The number `n` anywhere in the file at `path`, or none where there's no file.
+fn number_in(path: String) -> i32? {
+    if not exists(path) { return none }
+    var accounter = Accounter.unlimited()
+    let root = read_compressed(path, mut accounter)!
+    if let Tag.Int(n) = root.find("n") { return some(n) }
+    for key in ["Data", "data"] {
+        if let Tag.Compound(inner) = root.find(key) {
+            if let Tag.Int(n) = inner.find("n") { return some(n) }
+        }
+    }
+    panic("cal_3152: {path} has no number")
+}
+
+fn collect(root: String, within: String, out: mut Map<String, List<u8>>) {
+    for name in list("{root}{within}")! {
+        let at = "{within}/{name}"
+        if is_dir("{root}{at}") { collect(root, at, mut out) } else { out.insert(at.copy(), read("{root}{at}")!) }
+    }
+}
+
+// Every file in `folder` by its path from there, with what's in it.
+fn files_of(folder: String) -> Map<String, List<u8>> {
+    var out = Map<String, List<u8>>()
+    if is_dir(folder) { collect(folder, String(), mut out) }
+    return out
+}
+
+// Fails if a file in `folder` isn't as in `before`, naming those that aren't.
+fn untouched(folder: String, before: Map<String, List<u8>>, when: String) {
+    let now = files_of(folder)
+    var other = List<String>()
+    for (path, bytes) in now {
+        if let old = before.find(path) {
+            if old == bytes { continue }
+        }
+        other.push(path.copy())
+    }
+    for (path, _) in before {
+        if not now.contains(path) { other.push(path.copy()) }
+    }
+    assert(other.is_empty(), "cal_3152: {when} {other} changed")
+}
+
+// Lets `go` go after `ms`, with the files in `folder` as they were till then.
+struct Later {
+    go: Sender<bool>
+    folder: String
+    before: Map<String, List<u8>>
+    ms: u64
+    when: String
+}
+
+impl Task for Later {
+    fn run(own self) {
+        var me = self
+        unsafe { sleep(me.ms * 1000000) }
+        untouched(me.folder, me.before, me.when)
+        me.go.send(true)
+    }
+}
+
+fn later(go: own Sender<bool>, folder: String, ms: u64, when: String) -> Thread {
+    return unsafe { Thread.spawn(Later { go: go, folder: folder.copy(), before: files_of(folder), ms: ms, when: when.copy() }) }
+}
+
+// Writes the chunk at 1 2 to a store, as the threads that have one do.
+struct Writes {
+    store: RecordStore
+}
+
+impl Task for Writes {
+    fn run(own self) {
+        var me = self
+        var lines = List<Entry>()
+        assert(me.store.write([(ChunkPos { x: 1, z: 2 }, some(encode_tag(numbered(1), Compression.Deflate)))], 1700000000, mut lines).all_written(), "cal_3152: a chunk wasn't written")
+        assert(me.store.close() == none and lines.is_empty(), "cal_3152: a store wasn't closed, or logged {lines.map(|e| e.message.copy())}")
+    }
+}
+
+// The line `e` as the log has it, where `caller` logs it.
+fn shown(e: Entry, caller: str) -> String {
+    let word = match e.level {
+        Level.Info => "INFO",
+        Level.Warn => "WARN",
+        Level.Error => "ERROR",
+    }
+    return "[{e.thread_or(String(caller))}/{word}]: {e.message}"
+}
+
+// Whether a folder can be kept from having files made in it, as it can't for root, or on Windows.
+fn denies(probe: String) -> bool {
+    make_dir_all(probe.copy())!
+    set_mode(probe.copy(), 0o555)!
+    let denied = match write("{probe}/file", [1u8]) {
+        ok => false,
+        err(_) => true,
+    }
+    set_mode(probe, 0o755)!
+    return denied
+}
+
+struct World {
+    dir: String
+    saving: Saving
+    net: Net
+    tick: u64 = 0
+    said: List<String> = []
+}
+
+impl World {
+    // One saved at 0 before, whose saver has been handed nothing yet.
+    fn saved(dir: String) -> World {
+        let world = "{dir}/world"
+        make_dir_all("{world}/players/data")!
+        make_dir_all("{world}/data/minecraft")!
+        write("{world}/{LEVEL}", gzipped(compound([("Data", level(0))])))!
+        write("{world}/{PLAYER}", gzipped(numbered(0)))!
+        write("{world}/{SCORES}", gzipped(compound([("data", numbered(0))])))!
+        let net = Net.new()!
+        let saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world, net.waker()!)
+        return World { dir: dir.copy(), saving: saving, net: net }
+    }
+
+    fn first(self, n: i32) -> FirstLevel { return FirstLevel.new("{self.dir}/world", level(n)) }
+
+    fn open_journal(mut self) {
+        self.saving.open_journal(JournalSetup { folder: "{self.dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 })
+    }
+
+    fn snapshot(mut self, saves: own List<Save>) {
+        self.tick += 20
+        self.saving.snapshot(self.tick, saves, batch_seq: self.tick)
+    }
+
+    // Its three region files' stores, which wait for `first`, each written to by a thread.
+    fn write_regions(self, owners: mut StoreOwners, first: FirstLevel) -> List<Thread> {
+        var stores = owners.open_anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, "{self.dir}/world/{OVERWORLD}", false)!
+        stores.write_after(first)
+        var threads = List<Thread>()
+        for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+            let store = stores.take(kind) ?? panic("cal_3152: no store")
+            threads.push(unsafe { Thread.spawn(Writes { store: store }) })
+        }
+        return threads
+    }
+
+    // Waits for all that was handed over. What the saver logged is in `said`.
+    fn done(mut self) {
+        self.saving.wait()
+        for lines in self.saving.take_done() {
+            for e in lines { self.said.push(shown(e, "Server thread")) }
+        }
+    }
+
+    fn quiet(self) { assert(self.said.is_empty(), "cal_3152: {self.dir}: the saver logged {self.said}") }
+
+    // The hash of the `level.dat` that the journal's files name, all the same.
+    fn named(self) -> String {
+        var out: String? = none
+        for (_, file) in journal_files("{self.dir}/rescue", String("journal")) {
+            let header = read_journal(read(file)!).header ?? panic("cal_3152: {file} has no header")
+            assert(out == none or out == some(header.level_hash.copy()), "cal_3152: {self.dir}: the journal's files name more than one level.dat")
+            out = some(header.level_hash.copy())
+        }
+        return out ?? panic("cal_3152: {self.dir}: no journal")
+    }
+
+    // What the next start has after a kill now: the player, `level.dat` and the scoreboard.
+    fn killed(self) -> List<i32?> {
+        let world = next_start(self.dir)
+        let out = numbers(world)
+        remove_dir_all("{self.dir}/killed")!
+        return out
+    }
+}
+
+// The folder of the world that the next start has after a kill now, with the journal in `dir` recovered.
+fn next_start(dir: String) -> String {
+    let case = "{dir}/killed"
+    copy_dir_all("{dir}/world", "{case}/world")!
+    if is_dir("{dir}/rescue") {
+        make_dir_all("{case}/rescue")!
+        // An entity thread that has just started may be making its log, as a `.tmp` that goes meanwhile.
+        for name in list("{dir}/rescue")! {
+            if not name.ends_with(".tmp") { copy("{dir}/rescue/{name}", "{case}/rescue/{name}")! }
+        }
+    }
+    var lines = List<Entry>()
+    match recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-24_13-00-00"), none, mut lines) {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+        Recovery.Refused(why) => panic("cal_3152: {dir}: refused after a kill: {why}"),
+        Recovery.Retry(why) => panic("cal_3152: {dir}: retry after a kill: {why}"),
+    }
+    return "{case}/world"
+}
+
+fn numbers(world: String) -> List<i32?> {
+    return [number_in("{world}/{PLAYER}"), number_in("{world}/{LEVEL}"), number_in("{world}/{SCORES}")]
+}
+
+fn nothing_before(dir: String) {
+    var w = World.saved(dir)
+    let world = "{dir}/world"
+    let before = files_of(world)
+    var level_1 = w.first(1)
+    var go = level_1.hold_for_test()
+    var owners = StoreOwners.new()
+    var threads = w.write_regions(mut owners, level_1)
+    w.saving.first(level_1)
+    // One save before the journal is asked for, as a start may have, then one after it, and a batch.
+    w.saving.save(player(2))
+    w.open_journal()
+    w.saving.save(scores(2))
+    w.snapshot([player(3)])
+    unsafe { sleep(300000000) }
+    untouched(world, before, "{dir}: before level.dat was written")
+    assert(files_of("{dir}/rescue").is_empty(), "cal_3152: {dir}: the journal was there before level.dat was written")
+    assert(w.killed() == [some(0), some(0), some(0)], "cal_3152: {dir}: a kill before it was written left {w.killed()}")
+    go.send(true)
+    while let t = threads.pop() { t.join() }
+    w.done()
+    w.quiet()
+    assert(numbers(world) == [some(2), some(1), some(2)] and number_in("{world}/{OLD_LEVEL}") == some(0), "cal_3152: {dir}: the world has {numbers(world)}, and {number_in("{world}/{OLD_LEVEL}")} in level.dat_old")
+    assert(w.named() == file_hash("{world}/{LEVEL}"), "cal_3152: {dir}: the journal names another level.dat")
+    for kind in ["region", "entities", "poi"] { assert(exists("{world}/{OVERWORLD}/{kind}/r.0.0.mca"), "cal_3152: {dir}: no {kind} file") }
+    assert(w.killed() == [some(3), some(1), some(2)], "cal_3152: {dir}: a kill after it was written left {w.killed()}")
+}
+
+fn killed_between(dir: String) {
+    var w = World.saved(dir)
+    w.saving.first(w.first(1))
+    w.done()
+    assert(not exists("{dir}/rescue") and w.killed() == [some(0), some(1), some(0)], "cal_3152: {dir}: a kill before the journal left {w.killed()}")
+    w.open_journal()
+    w.snapshot([player(2)])
+    w.done()
+    w.quiet()
+    assert(w.killed() == [some(2), some(1), some(0)], "cal_3152: {dir}: a kill after it left {w.killed()}")
+}
+
+// With `denied` no file can be made in the world's folder, only in those within it. Else a folder that can't be
+// removed is where the old `level.dat` goes.
+fn fails(dir: String, denied: bool) {
+    var w = World.saved(dir)
+    let world = "{dir}/world"
+    make_dir_all("{world}/{OVERWORLD}")!
+    if denied { set_mode(world.copy(), 0o555)! } else { make_dir_all("{world}/{OLD_LEVEL}/kept")! }
+    // What a start that writes it itself logs.
+    var lines = List<Entry>()
+    save_level_in(world, level(1), mut lines)
+    let expected = lines.map(|e| shown(e, "ServerMain"))
+    assert(not expected.is_empty(), "cal_3152: {dir}: level.dat could be written")
+    let before = files_of(world)
+    var level_1 = w.first(1)
+    var go = level_1.hold_for_test()
+    var owners = StoreOwners.new()
+    var threads = w.write_regions(mut owners, level_1)
+    w.saving.first(level_1)
+    w.open_journal()
+    w.saving.save(scores(2))
+    w.snapshot([player(2)])
+    unsafe { sleep(100000000) }
+    untouched(world, before, "{dir}: before level.dat couldn't be written")
+    go.send(true)
+    while let t = threads.pop() { t.join() }
+    w.done()
+    if denied { set_mode(world.copy(), 0o755)! }
+    assert(w.said == expected, "cal_3152: {dir}: a level.dat that can't be written logged {w.said}, not {expected}")
+    assert(numbers(world) == [some(0), some(0), some(2)] and w.named() == file_hash("{world}/{LEVEL}"), "cal_3152: {dir}: the world has {numbers(world)}, or the journal names another level.dat")
+    assert(w.killed() == [some(2), some(0), some(2)], "cal_3152: {dir}: a kill left {w.killed()}")
+    // The next save of it can be written.
+    if not denied { remove_dir_all("{world}/{OLD_LEVEL}")! }
+    w.said = []
+    w.saving.save(Save.Level(level(3)))
+    w.done()
+    w.quiet()
+    assert(w.killed() == [some(2), some(3), some(2)], "cal_3152: {dir}: a kill after the next save left {w.killed()}")
+}
+
+fn logs(dir: String) {
+    var w = World.saved(dir)
+    var level_1 = w.first(1)
+    var go = level_1.hold_for_test()
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, "{dir}/world/{OVERWORLD}", false)!
+    stores.write_after(level_1)
+    var jobs = EntityJobs.entities_with_store(stores.take(RecordKind.Entities) ?? panic("cal_3152: no store"), Compression.Deflate, w.net.waker()!, false)
+    jobs.journal(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("entities-overworld") }, "{OVERWORLD}/entities")
+    _ = jobs.gate()
+    // As a pregen's are, it's held for no batch of the saver's.
+    let pos = ChunkPos { x: 1, z: 2 }
+    jobs.write_at(pos, write_entities(pos, some([compound([("id", Tag.Str(String("minecraft:pig")))])])), 1)
+    var flushed = jobs.flush_probe() ?? panic("cal_3152: no probe")
+    unsafe { sleep(300000000) }
+    for (_, file) in journal_files("{dir}/rescue", String("entities-overworld")) {
+        assert(read_journal(read(file)!).batches.is_empty(), "cal_3152: {dir}: an entity thread logged a batch before level.dat was written")
+    }
+    assert(w.killed() == [some(0), some(0), some(0)], "cal_3152: {dir}: a kill before it was written left {w.killed()}")
+    w.saving.first(level_1)
+    go.send(true)
+    assert(flushed.wait() == some(true) and exists("{dir}/world/{OVERWORLD}/entities/r.0.0.mca"), "cal_3152: {dir}: the entities weren't written after level.dat")
+    w.done()
+    w.quiet()
+    jobs.close()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        unsafe { sleep(1000000) }
+    }
+}
+
+fn stops(dir: String) {
+    var w = World.saved(dir)
+    var level_1 = w.first(1)
+    let thread = later(level_1.hold_for_test(), "{dir}/world", 100, "{dir}: before level.dat was written")
+    w.saving.first(level_1)
+    w.open_journal()
+    w.saving.clean()
+    w.done()
+    w.quiet()
+    assert(numbers("{dir}/world") == [some(0), some(1), some(0)], "cal_3152: {dir}: a stop ended with {numbers("{dir}/world")}")
+    assert(journal_files("{dir}/rescue", String("journal")).is_empty(), "cal_3152: {dir}: a clean stop left a journal")
+    thread.join()
+}
+
+fn boxes(dir: String) {
+    let world = "{dir}/world"
+    let files = SavedFiles.at("{world}/{OVERWORLD}/data")
+    let path = files.file(guards_id())!
+    make_dir_all(parent_dir(path)!)!
+    write(path, [7u8])!
+    write("{world}/{LEVEL}", gzipped(compound([("Data", level(0))])))!
+    var level_1 = FirstLevel.new(world.copy(), level(1))
+    let thread = later(level_1.hold_for_test(), world, 100, "{dir}: before level.dat was written")
+    var pending: FirstLevel? = some(level_1)
+    var link = Link.record(Net.new()!)
+    var lines = List<Entry>()
+    let found = read_saved_guards(some(files), String("minecraft:overworld"), Locale.En, mut link, mut lines, mut pending)
+    thread.join()
+    assert(found.is_empty() and pending == none and exists("{path}_old") and number_in("{world}/{LEVEL}") == some(1), "cal_3152: {dir}: the boxes were read as {found.len()}, with {lines.map(|e| e.message.copy())}")
+}
+
+fn versions() {
+    for (version, same) in [(some(DATA_VERSION), true), (some(DATA_VERSION - 1), false), (some(DATA_VERSION + 1), false), (none, false)] {
+        var data = JavaHashMap<String, Tag>()
+        if let v = version { data.insert("DataVersion", Tag.Int(v)) }
+        assert(is_current(data) == same, "cal_3152: a world of version {version} is taken as {is_current(data)}")
+    }
+}
+
+// A server for the world in `dir`, started as `calcite.calx` starts one, with its `level.dat` handed over.
+fn started(v: Vanilla, net: Net, owners: mut StoreOwners, dir: String, first: own FirstLevel) -> Rig {
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let names = world.dims.map(|d| d.id.path.copy())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    let players = PlayerFiles { folder: "{dir}/world/players/data" }
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(players.copy()))
+    var stores = List<DimensionStores>()
+    var folders: List<List<String>> = [[], [], []]
+    for name in names {
+        let folder = "{dir}/world/dimensions/minecraft/{name}"
+        var opened = owners.open_anvil(StoreId { world: String("world"), dimension: "minecraft:{name}" }, folder, false)!
+        opened.write_after(first)
+        stores.push(opened)
+        for (i, kind) in ["region", "entities", "poi"].enumerate() { folders[i].push("{folder}/{kind}") }
+    }
+    server.open_saving(players, "{dir}/world")
+    server.save_first(first)
+    server.use_stores(stores)
+    server.open_world(folders[0])
+    server.open_entities(folders[1])
+    server.open_pois(folders[2])
+    server.open_journal(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("3152"), started_ms: 1, prefix: String("journal") }, 5)
+    server.prepare_levels()
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Ticks without waiting for the threads, some of which wait for `level.dat`.
+fn ticks(rig: mut Rig, count: i32) {
+    for _ in 0..count {
+        rig.now += 50000000
+        rig.server.tick(rig.now)
+        rig.drain()
+        unsafe { sleep(2000000) }
+    }
+}
+
+// Ticks till the server's ready and `command` passes, which it must before `level.dat` is written.
+fn ticks_until(rig: mut Rig, command: str) {
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() or not answer_fast(mut rig, String(command)).contains("passed") {
+        assert(unsafe { Instant.now() }.secs_since(start) < 120.0, "cal_3152: before level.dat is written {command} doesn't pass, with the server ready: {rig.server.ready()}")
+        ticks(mut rig, 1)
+    }
+}
+
+fn serves(v: Vanilla, dir: String) {
+    let world = "{dir}/world"
+    let sam = GameProfile.offline(String("Sam")).id.to_string()
+    make_dir_all("{world}/players/data")!
+    write("{world}/{LEVEL}", gzipped(compound([("Data", level(0))])))!
+    write("{world}/players/data/{sam}.dat", [7u8])!
+    let before = files_of(world)
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var first = FirstLevel.new(world.copy(), level(1))
+    let go = first.hold_for_test()
+    var rig = started(v, net, mut owners, dir, first)
+    ticks_until(mut rig, "execute if dimension minecraft:overworld")
+    _ = answer_fast(mut rig, String("forceload add 0 0"))
+    ticks_until(mut rig, "execute if loaded 0 0 0")
+    for command in ["setblock 0 -55 0 minecraft:gold_block", "setblock 1 -55 0 minecraft:lectern", "summon minecraft:armor_stand 2 -55 0"] {
+        let said = answer_fast(mut rig, String(command))
+        assert(said.contains("Changed the block") or said.contains("Summoned"), "cal_3152: {command} said {said}")
+    }
+    ticks(mut rig, 40)
+    _ = answer_fast(mut rig, String("save-all"))
+    ticks(mut rig, 40)
+    untouched(world, before, "{dir}: before level.dat was written")
+    untouched(next_start(dir), before, "{dir}: after a kill before it was written")
+    remove_dir_all("{dir}/killed")!
+    let thread = later(go, world, 1000, "{dir}: before a player who joins had level.dat written")
+    _ = rig.join(String("Sam"))
+    thread.join()
+    assert(number_in("{world}/{LEVEL}") == some(1) and number_in("{world}/{OLD_LEVEL}") == some(0), "cal_3152: {dir}: level.dat wasn't written before a player's file was copied")
+    assert(list("{world}/players/data")!.any(|name| name.starts_with("{sam}_corrupted_")), "cal_3152: {dir}: the player's file wasn't copied")
+    stop_server(mut rig)
+    for kind in ["region", "entities", "poi"] { assert(exists("{world}/{OVERWORLD}/{kind}/r.0.0.mca"), "cal_3152: {dir}: no {kind} file") }
+    assert(files_of("{dir}/rescue").is_empty(), "cal_3152: {dir}: a clean stop left a journal")
+}
+
+fn start_fails(v: Vanilla, dir: String) {
+    let world = "{dir}/world"
+    make_dir_all("{world}/{OLD_LEVEL}/kept")!
+    write("{world}/{LEVEL}", gzipped(compound([("Data", level(0))])))!
+    var lines = List<Entry>()
+    save_level_in(world, level(1), mut lines)
+    let expected = lines.map(|e| shown(e, "ServerMain"))
+    var owners = StoreOwners.new()
+    var rig = started(v, Net.new()!, mut owners, dir, FirstLevel.new(world, level(1)))
+    let said = rig.server.first_level_lines().map(|e| shown(e, "Server thread"))
+    assert(not expected.is_empty() and said == expected, "cal_3152: {dir}: a start that fails logged {said}, not {expected}")
+    stop_server(mut rig)
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    nothing_before("{dir}/before")
+    killed_between("{dir}/between")
+    fails("{dir}/fails", false)
+    if denies("{dir}/probe") { fails("{dir}/denied", true) }
+    logs("{dir}/logs")
+    stops("{dir}/stops")
+    boxes("{dir}/boxes")
+    versions()
+    let v = load_vanilla_data()
+    serves(v, "{dir}/server")
+    start_fails(v, "{dir}/start-fails")
+    remove_dir_all(dir)!
+    println("ok")
+}

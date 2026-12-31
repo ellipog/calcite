@@ -1,0 +1,312 @@
+/// Takes each uploaded image in in a process of its own (CAL-2995, D2608).
+///
+/// The service starts its own program again with `TAKE_ARG` and the image's kind. That process
+/// reads the file from its standard input, takes it in as `take_image` does with the limits the
+/// service has (`MediaLimits {}`), writes what came of it to its standard output and ends
+/// (`take_if_asked`). It gets none of the service's environment, leaves no core dump, and on Linux
+/// is confined (`Jail`). What it writes is one line of JSON, then the bytes of the image it made:
+///
+/// - `{"type":"png","width":512,"height":512,"pixels":null,"sha256":"..."}` for an image it took;
+/// - `{"refused":"sides"}` for one it didn't, by `refusal_name`, with `why` for `unreadable`.
+///
+/// The service checks that the bytes are the ones the line names, and an image of that type and
+/// size. A process that ends any other way, writes anything else or more, or runs longer than
+/// `TAKE_MS` has taken nothing: the image is refused as one that can't be read, and the service's
+/// log says how the process ended. What the process prints to standard error goes to the service's.
+///
+/// A trailer is checked and not decoded, so it needs no process.
+module directory.media_process
+
+import directory.blobs.{MediaType}
+import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, header_size, take_image, take_trailer}
+import std.bytes.{hex}
+import std.c.{CLibrary}
+import std.crypto.{random_bytes}
+import std.env.{args, os, variable}
+import std.fs.{remove_dir}
+import std.hash.{sha256}
+import std.io
+import std.json
+import std.json.{Json}
+import std.process.{Command, Confine, Stdio, confine_supported, current_exe, exit}
+
+/// The argument that starts this program to take one image in, before the image's kind.
+pub const TAKE_ARG: str = "--take-image"
+
+/// How long taking an image in may take, in milliseconds. The service waits for it as it stops.
+pub const TAKE_MS: u64 = 30000
+
+// What stands in the kind's place to start this program and have it do nothing (`Jail.find`), and
+// how long that may take, in milliseconds.
+const TRY: str = "try"
+const TRY_MS: u64 = 10000
+
+// The longest the line before the image may be. Every one there is is far shorter.
+const LINE_MAX: usize = 4096
+
+/// Why an image or trailer isn't taken in.
+pub enum TakeProblem {
+    /// It's refused, as `take_image` or `take_trailer` says.
+    Refused(MediaRefusal)
+    /// Its process didn't come to an answer: how it ended, in English for the log.
+    Ended(String)
+    /// Its process couldn't be started, which says nothing of the image: why, in English.
+    NotStarted(String)
+}
+
+/// The confinement of the processes that take images in (CAL-3009, D2618). On Linux they open no
+/// files but the system's, their own program and those in a temporary folder of their own, and
+/// make no ordinary TCP connection. As `Jail {}` they aren't confined.
+pub struct Jail {
+    confine: Confine? = none
+    // Its temporary folder.
+    temp: String = ""
+    /// What's wrong with it, in English for the log: what the processes can reach that they
+    /// shouldn't, or why they don't start. Empty when it's as it should be.
+    pub trouble: String = ""
+}
+
+impl Jail {
+    /// The closest confinement this system has. That goes by the kernel alone: a process that an
+    /// image took over can keep the next from starting in it, now or once the service starts again,
+    /// and that one then isn't started at all. It's tried once, to say so in the log. A test's
+    /// `name` is what its name starts with.
+    pub fn find(name: String = "calcite-image") -> Jail {
+        // A program that never calls `take_if_asked` would start itself again and again.
+        let given = args()
+        if os() != "linux" or (not given.is_empty() and given[0] == TAKE_ARG) {
+            return Jail {}
+        }
+        if not confine_supported() {
+            return Jail { trouble: String("the process that takes an image in can reach this user's files and the network: this Linux has no Landlock") }
+        }
+        let version = landlock_version()
+        let files_only = version >= 1 and version < LANDLOCK_TCP
+        // Its folder goes by its name, so this one is new.
+        let confine = Confine.new("{name}-{hex(random_bytes(8))}").read(current_exe()).internet(files_only)
+        let failed = match Command.new(current_exe()).args([String(TAKE_ARG), String(TRY)]).env_clear().confine(confine).timeout(TRY_MS).output() {
+            ok(out) => {
+                if out.status.success() {
+                    let trouble = if files_only { "the process that takes an image in can reach the network: keeping it off needs Linux 6.7" } else { "" }
+                    return Jail { confine: some(confine), temp: out.text(), trouble: String(trouble) }
+                }
+                "confined, this program {out.status}"
+            },
+            err(e) => "{e}",
+        }
+        return Jail { confine: some(confine), trouble: "the process that takes an image in didn't start: {failed}" }
+    }
+
+    /// Removes its temporary folder, unless a process left something there.
+    pub fn close(self) {
+        if self.temp.is_empty() {
+            return
+        }
+        match remove_dir(self.temp.copy()) {
+            ok => {},
+            err(_) => {},
+        }
+    }
+}
+
+/// The file in `bytes`, uploaded as `kind`: an image as `take_image` takes it, in a process of its
+/// own in `jail`, and a trailer as `take_trailer` does. A test's `start` is what this program is
+/// started with, before the image's kind, instead of `TAKE_ARG`.
+pub fn take_upload(kind: MediaKind, bytes: List<u8>, limits: MediaLimits, jail: Jail, start: List<String> = []) -> Intake ! TakeProblem {
+    if kind == MediaKind.Trailer {
+        return match take_trailer(bytes, limits) {
+            ok(trailer) => trailer,
+            err(why) => fail TakeProblem.Refused(why),
+        }
+    }
+    // A program that never calls `take_if_asked` would start itself again and again.
+    let given = args()
+    if not given.is_empty() and given[0] == TAKE_ARG {
+        fail TakeProblem.NotStarted(String("this program doesn't call take_if_asked"))
+    }
+    let program = Command.new(current_exe())
+    var command = if start.is_empty() { program.arg(String(TAKE_ARG)) } else { program.args(start) }
+    if let confine = jail.confine {
+        command = command.confine(confine)
+    }
+    return try taken_by(command.arg(String(kind.name())), kind, bytes, limits, TAKE_MS)
+}
+
+/// What the process `command` starts makes of the image in `bytes`, if it's done within `ms`
+/// milliseconds. Its environment is empty, whatever `command` set, but for the `TMPDIR` of a
+/// confined one. For tests of `take_upload`.
+pub fn taken_by(command: own Command, kind: MediaKind, bytes: List<u8>, limits: MediaLimits, ms: u64) -> Intake ! TakeProblem {
+    let max = limits.bytes_for(kind)
+    if u64(bytes.len()) > max {
+        fail TakeProblem.Refused(MediaRefusal.TooLarge(max))
+    }
+    var child = match command.env_clear().input(bytes).stdout(Stdio.Pipe).stderr(Stdio.Inherit).timeout(ms).spawn() {
+        ok(c) => c,
+        err(e) => fail TakeProblem.NotStarted("the process that takes an image in didn't start: {e}"),
+    }
+    child.close_input()
+    let most = LINE_MAX + usize.wrap(limits.output_bytes)
+    var said = List<u8>()
+    while said.len() <= most and not child.ended() {
+        said.extend(child.read(ms))
+    }
+    if said.len() > most {
+        child.kill()
+        _ = child.wait()
+        fail TakeProblem.Ended(String("the process that takes an image in wrote more than an image may have, and was killed"))
+    }
+    let status = child.wait().status
+    if not status.success() {
+        fail TakeProblem.Ended("the process that takes an image in {status}")
+    }
+    return match answer_in(said, kind, bytes, limits) {
+        ok(some(intake)) => intake,
+        ok(none) => fail TakeProblem.Ended(String("the process that takes an image in gave no answer that can be read")),
+        err(why) => fail TakeProblem.Refused(why),
+    }
+}
+
+/// Takes in the image on standard input and ends this process, if it was started for that. A
+/// program that runs the service calls this before anything else.
+pub fn take_if_asked() {
+    let given = args()
+    if given.len() != 2 or given[0] != TAKE_ARG {
+        return
+    }
+    if given[1] == TRY {
+        print(variable("TMPDIR") ?? String())
+        io.flush()
+        exit(0)
+    }
+    let kind = MediaKind.of_name(given[1].copy()) else exit(2)
+    leave_no_dump()
+    let limits = MediaLimits {}
+    let max = usize.wrap(limits.bytes_for(kind))
+    var bytes = List<u8>()
+    // One byte past the limit is enough to refuse it.
+    while bytes.len() <= max and io.read(mut bytes, 65536) > 0 {}
+    match take_image(kind, bytes, limits) {
+        ok(i) => {
+            let pixels = if let p = i.pixels { "{p}" } else { "null" }
+            println(#"{"type":"#{i.ty.ext()}","width":#{i.width},"height":#{i.height},"pixels":#{pixels},"sha256":"#{i.sha256}"}"#)
+            io.write(i.bytes)
+        },
+        err(MediaRefusal.Unreadable(why)) => println(#"{"refused":"unreadable","why":#{Json.Str(why)}}"#),
+        err(why) => println(#"{"refused":"#{refusal_name(why)}"}"#),
+    }
+    io.flush()
+    exit(0)
+}
+
+// The version of Landlock from which it covers TCP: Linux 6.7's.
+const LANDLOCK_TCP: i64 = 4
+
+// The version of Landlock this Linux has, or under 1 if it can't be told.
+fn landlock_version() -> i64 {
+    let libc = match unsafe { CLibrary.open(String("libc.so.6")) } {
+        ok(l) => l,
+        err(_) => return 0,
+    }
+    if not libc.has(String("syscall")) {
+        return 0
+    }
+    let syscall = unsafe { libc.symbol(String("syscall")).to_fn<extern "C" fn(i64, u64, u64, u64) -> i64>() }
+    // landlock_create_ruleset with LANDLOCK_CREATE_RULESET_VERSION, which only gives the version.
+    return unsafe { syscall(444, 0, 0, 1) }
+}
+
+// Has Linux write no core dump of this process, whatever ends it, since a dump has the upload in
+// it. A size limit of 0 doesn't stop one that goes to another program.
+fn leave_no_dump() {
+    if os() != "linux" {
+        return
+    }
+    let libc = match unsafe { CLibrary.open(String("libc.so.6")) } {
+        ok(l) => l,
+        err(_) => return,
+    }
+    if libc.has(String("prctl")) {
+        let prctl = unsafe { libc.symbol(String("prctl")).to_fn<extern "C" fn(i32, u64, u64, u64, u64) -> i32>() }
+        // PR_SET_DUMPABLE.
+        _ = unsafe { prctl(4, 0, 0, 0, 0) }
+    }
+}
+
+// The name an image's refusal goes by between the two processes. The numbers in it are the limits,
+// which both have.
+fn refusal_name(why: MediaRefusal) -> str {
+    return match why {
+        MediaRefusal.TooLarge(_) => "too_large",
+        MediaRefusal.NotImage => "not_image",
+        MediaRefusal.NotSquare => "not_square",
+        MediaRefusal.Sides(_, _) => "sides",
+        MediaRefusal.Pixels(_) => "pixels",
+        MediaRefusal.Aspect => "aspect",
+        MediaRefusal.Output(_) => "output",
+        _ => "unreadable",
+    }
+}
+
+fn refusal_named(name: String, why: String, kind: MediaKind, limits: MediaLimits) -> MediaRefusal? {
+    return match name {
+        "too_large" => some(MediaRefusal.TooLarge(limits.bytes_for(kind))),
+        "not_image" => some(MediaRefusal.NotImage),
+        "not_square" => some(MediaRefusal.NotSquare),
+        "sides" => some(if kind == MediaKind.Icon { MediaRefusal.Sides(limits.icon_min, limits.icon_max) } else { MediaRefusal.Sides(limits.gallery_min, limits.gallery_max) }),
+        "pixels" => some(MediaRefusal.Pixels(limits.gallery_pixels)),
+        "aspect" => some(MediaRefusal.Aspect),
+        "output" => some(MediaRefusal.Output(limits.output_bytes)),
+        "unreadable" => some(MediaRefusal.Unreadable(why.copy())),
+        _ => none,
+    }
+}
+
+// The image `said` gives for the upload `bytes`, or why it's refused. None if `said` isn't an
+// answer, or its image isn't what its line says, whole, or one a `kind` can become.
+fn answer_in(said: List<u8>, kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Intake? ! MediaRefusal {
+    var end: usize = 0
+    while end < said.len() and end < LINE_MAX and said[end] != b'\n' {
+        end += 1
+    }
+    if end == said.len() or said[end] != b'\n' {
+        return none
+    }
+    let line = String.from_utf8(said[..end].copy()) else return none
+    let doc = match json.parse(line) {
+        ok(d) => d,
+        err(_) => return none,
+    }
+    if let name = doc.get(String("refused"))?.as_str() {
+        let why = refusal_named(name, doc.get(String("why"))?.as_str() ?? String(), kind, limits) else return none
+        fail why
+    }
+    let made = said[end + 1..].copy()
+    let digest = hex(sha256(made))
+    if doc.get(String("sha256"))?.as_str() != some(digest.copy()) {
+        return none
+    }
+    let ty = MediaType.of_ext(doc.get(String("type"))?.as_str() ?? String()) else return none
+    let width = size_in(doc, "width") else return none
+    let height = size_in(doc, "height") else return none
+    let given = match header_size(made) {
+        ok(some(found)) => found,
+        _ => return none,
+    }
+    if given != (ty, width, height) or (kind == MediaKind.Icon and ty != MediaType.Png) or u64(made.len()) > limits.output_bytes {
+        return none
+    }
+    return some(Intake {
+        ty: ty,
+        sha256: digest,
+        input_sha256: hex(sha256(bytes)),
+        width: width,
+        height: height,
+        pixels: size_in(doc, "pixels"),
+        bytes: made,
+    })
+}
+
+fn size_in(doc: Json, name: str) -> usize? {
+    let n = doc.get(String(name))?.as_u64() else return none
+    return some(usize.wrap(n))
+}

@@ -1,0 +1,229 @@
+/// `agent-tools` with a real server (CAL-3518): off, nothing listens and `/agents` says how to turn it
+/// on. On, a key from `/agents add` opens the tools, never shows in the console or a log, still works
+/// after a restart, and opens nothing once it's removed. On an address that others can reach, the server
+/// runs on without it.
+module test.agents_live
+
+import calcite.{main as server_main}
+import server.agent_kit.{KIT_FOLDERS}
+import server.agent_plugins.{bundled_linker}
+import std.env.{variable}
+import std.fs.{absolute, copy_dir_all, is_dir, make_dir_all, read_text, temp_dir, write_text}
+import std.http.{Header, post}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit, which}
+import std.time.{Instant}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx, wasmtime_library}
+import test.support.server_console.{Console, clear_folder, free_port, give_program, give_settings, give_vanilla}
+
+const ON: str = "AI agents with a key can connect at"
+const STATUS: str = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_status"}}"#
+
+fn start(startup: String, on: bool, host: str, port: u16) -> Console {
+    give_settings(startup, "agent-tools={on}\ncrash-guard=true\n")
+    let path = join(startup.copy(), "server.properties")
+    write_text(path.copy(), "{read_text(path)!!}management-server-host={host}\nmanagement-server-port={port}\n")!
+    var command = Command.new(give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    if let lib = wasmtime_library() { command = command.env("CALCITE_WASMTIME", absolute(lib)!) }
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// The status a request with `key` gets, 0 where nothing listens, and its answer.
+fn ask(port: u16, key: String, body: String = STATUS) -> (i32, String) {
+    let headers: List<Header> = [Header { name: "Authorization", value: "Bearer {key}" }, Header { name: "Content-Type", value: "application/json" }]
+    var pending = post("http://127.0.0.1:{port}/mcp", headers, body.to_bytes(), 20000, 1048576, redirects: 0)
+    return match pending.wait() {
+        ok(r) => (i32.wrap(r.status), String.from_utf8(r.body) ?? String()),
+        err(e) => (0, "{e}"),
+    }
+}
+
+// Whether what the servers said so far holds `text`.
+fn said(console: Console, text: String) -> bool {
+    for line in console.lines {
+        if line.contains(text) { return true }
+    }
+    return false
+}
+
+fn asks_for(console: Console, port: u16, key: String, want: i32) {
+    let (status, body) = ask(port, key)
+    if status != want { console.give_up("a request got {status} and not {want}: {body}") }
+    if want == 200 {
+        let ready = parse(body.copy())!.pointer("/result/structuredContent/ready")
+        if ready == none { console.give_up("server_status answered {body}") }
+    }
+}
+
+fn turned_off(startup: String) {
+    let port = free_port()
+    var console = start(startup, false, "localhost", port)
+    asks_for(console, port, "", 0)
+    console.enter("agents add claude look")
+    console.hear(0, "Set agent-tools=true in calcite.properties")
+    if is_dir(join(startup.copy(), "agents")) or console.heard(0, ON) { console.give_up("agents are on") }
+    console.stop()
+}
+
+// An agent with the level `full` runs a command, a setting and ticks, and one with `look`, `looks`, can't.
+fn changes_it(console: mut Console, startup: String, port: u16, looks: String) {
+    let from = console.lines.len()
+    console.enter("agents add builder full")
+    console.hear(from, "Added the agent builder (full)")
+    let key = read_text(join(startup.copy(), "agents/builder.key"))!!.trim().copy()
+    let asks: List<(str, str)> = [
+        (#"{"name":"run_command","arguments":{"command":"say built"}}"#, #""succeeded":1,"failed":0"#),
+        (#"{"name":"run_command","arguments":{"command":"agents add second full"}}"#, "Only a person can use /agents"),
+        (#"{"name":"change_setting","arguments":{"setting":"motd","value":"Changed by an agent"}}"#, #""value":"Changed by an agent""#),
+        (#"{"name":"run_ticks","arguments":{"ticks":10}}"#, #""ran":10"#),
+        (#"{"name":"run_command","arguments":{"command":"tick unfreeze"}}"#, #""succeeded":1,"failed":0"#),
+    ]
+    for (call, want) in asks {
+        let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":#{call}}"#
+        let (status, got) = ask(port, key, body)
+        if not got.contains(want) { console.give_up("{call} answered {status}: {got}") }
+        let (code, refused) = ask(port, looks, body)
+        if not refused.contains("needs the level full") { console.give_up("an agent that looks got {code}: {refused}") }
+    }
+    console.hear(from, "[Agent builder] built")
+    if not read_text(join(startup.copy(), "server.properties"))!!.contains("motd=Changed by an agent") { console.give_up("the setting isn't in the file") }
+    console.enter("agents remove builder")
+    console.hear(from, "Removed the agent builder")
+}
+
+// The tool `name` asked for by the agent with `key`: its data, or the test ends.
+fn uses(console: Console, port: u16, key: String, name: str, arguments: String) -> Json {
+    let (_, got) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{name}","arguments":#{arguments}}}"#)
+    let doc = match parse(got.copy()) {
+        ok(d) => d,
+        err(_) => console.give_up("{name} answered {got}"),
+    }
+    return doc.pointer("/result/structuredContent") ?? console.give_up("{name} answered {got}")
+}
+
+// An agent writes a plugin, builds it and puts it on the server, which starts it at the next restart.
+// Gives the agent's key, or none where there's nothing to build with.
+fn writes_a_plugin(console: mut Console, startup: String, port: u16) -> String? {
+    if not can_build() { return none }
+    let from = console.lines.len()
+    console.enter("agents add maker full")
+    console.hear(from, "Added the agent maker (full)")
+    let key = read_text(join(startup.copy(), "agents/maker.key"))!!.trim().copy()
+    _ = uses(console, port, key, "create_plugin", #"{"plugin":"mine"}"#)
+    _ = uses(console, port, key, "build_plugin", #"{"plugin":"mine"}"#)
+    let began = unsafe { Instant.now() }
+    loop {
+        let r = uses(console, port, key, "build_result", #"{"plugin":"mine"}"#)
+        let state = (r.get(String("state")) ?? Json.Null).as_str() ?? String()
+        if state == "built" { break }
+        if state != "building" or unsafe { Instant.now() }.secs_since(began) > 300.0 { console.give_up("the build: {r}") }
+    }
+    let loaded = uses(console, port, key, "load_plugin", #"{"plugin":"mine"}"#)
+    if not "{loaded}".contains("next restart") { console.give_up("load_plugin answered {loaded}") }
+    return some(key)
+}
+
+// Whether there's all an agent's plugin takes.
+fn can_build() -> bool {
+    let calx = test_calx() else return false
+    let found = which(calx) else return false
+    return (bundled_linker(found) != none or has_wasm_ld()) and wasmtime_library() != none
+}
+
+fn turned_on(startup: String) {
+    // A released server has the SDK in its program. This one finds it beside its settings, as in a checkout.
+    for folder in KIT_FOLDERS {
+        make_dir_all(join(startup.copy(), folder))!
+        copy_dir_all(folder, join(startup.copy(), folder))!
+    }
+    let port = free_port()
+    var console = start(startup, true, "localhost", port)
+    console.hear(0, ON)
+    if not said(console, "{ON} http://localhost:{port}/mcp") { console.give_up("the address isn't the one that's set") }
+    console.enter("agents")
+    console.hear(0, "There are no agents")
+    console.enter("agents add claude look")
+    console.hear(0, "Added the agent claude (look). Its key is in agents/claude.key")
+    let key = read_text(join(startup.copy(), "agents/claude.key"))!!.trim().copy()
+    asks_for(console, port, key, 200)
+    asks_for(console, port, "{key}x", 401)
+    // The numbers a real server's ticks leave, and its own log and settings.
+    let (_, times) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tick_times"}}"#)
+    let ticks = parse(times.copy())!.pointer("/result/structuredContent/windows/0/ticks") ?? Json.Null
+    if (ticks.as_i64() ?? 0) < 1 { console.give_up("tick_times answered {times}") }
+    let (_, log) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_log","arguments":{"contains":"added the agent claude"}}}"#)
+    if not log.contains("Added the agent claude") { console.give_up("search_log answered {log}") }
+    let (_, settings) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_settings"}}"#)
+    if parse(settings.copy())!.pointer("/result/structuredContent/calcite.properties/agent-tools") != some(Json.Str(String("true"))) { console.give_up("server_settings answered {settings}") }
+    let from = console.lines.len()
+    console.enter("agents add claude full")
+    console.hear(from, "There's already an agent named claude")
+    console.enter("agents list")
+    console.hear(from, "claude: look")
+    changes_it(mut console, startup, port, key)
+    let maker = writes_a_plugin(mut console, startup, port)
+
+    let again = console.lines.len()
+    console.enter("restart")
+    console.hear(again, "Done (")
+    console.hear(again, ON)
+    // On Linux the new server listens a moment after it says it's done.
+    let began = unsafe { Instant.now() }
+    while ask(port, key).0 != 200 {
+        if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("the key doesn't work after a restart") }
+    }
+    if let m = maker {
+        // It answers before its loop runs, that it's still starting.
+        while ask(port, m).1.contains("still starting") {
+            if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("the server is still starting") }
+        }
+        let said_of_it = uses(console, port, m, "plugin_errors", #"{"plugin":"mine"}"#)
+        if (said_of_it.get(String("state")) ?? Json.Null).as_str() != some(String("running")) or not "{said_of_it}".contains("Loaded plugin mine") { console.give_up("plugin_errors answered {said_of_it}") }
+        let ran = uses(console, port, m, "run_command", #"{"command":"mine"}"#)
+        if not "{ran}".contains("Hello from mine!") { console.give_up("the plugin's command: {ran}") }
+    }
+    console.enter("agents remove claude")
+    console.hear(again, "Removed the agent claude")
+    // Nothing runs from now on. A request that's let in before the thread that serves agents has heard
+    // of it is refused by the server's own, and then the key is a wrong one.
+    let removed = unsafe { Instant.now() }
+    loop {
+        let (status, body) = ask(port, key)
+        if status == 401 { break }
+        if status != 200 or not body.contains("This agent's key was removed") { console.give_up("a removed key got {status}: {body}") }
+        if unsafe { Instant.now() }.secs_since(removed) > 20.0 { console.give_up("a removed key is still let in") }
+    }
+    console.stop()
+    if said(console, key) { console.give_up("the console shows the key") }
+    for file in ["logs/latest.log", "logs/agents/claude.log", "agents/keys.json"] {
+        if read_text(join(startup.copy(), file))!!.contains(key) { console.give_up("{file} has the key") }
+    }
+}
+
+fn open_to_others(startup: String) {
+    let port = free_port()
+    var console = start(startup, true, "0.0.0.0", port)
+    console.hear(0, "so it needs TLS")
+    asks_for(console, port, "", 0)
+    console.stop()
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let startup = temp_dir()!
+    give_vanilla(startup)
+    turned_off(startup)
+    turned_on(startup)
+    open_to_others(startup)
+    clear_folder(startup)
+    println("ok")
+}

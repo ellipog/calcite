@@ -1,0 +1,143 @@
+/// `world.synced_slots`' counts against the game's own classes (CAL-2676): each entity type's class,
+/// by the signature of its field in `EntityTypes`, and the `EntityDataAccessor`s it and its parents
+/// define.
+module test.synced_slots
+
+import pack.vanilla.{vanilla_jar}
+import registry.builtin.{builtin_entries}
+import std.zip.{Zip}
+import world.synced_slots.{synced_slots}
+
+const ENTITY_TYPES: usize = 7
+const ACCESSOR: str = "Lnet/minecraft/network/syncher/EntityDataAccessor;"
+const TYPE_OF: str = "Lnet/minecraft/world/entity/EntityType<L"
+
+struct ClassField {
+    name: String
+    descriptor: String
+    signature: String
+    fixed: bool
+}
+
+struct ClassFile {
+    parent: String
+    fields: List<ClassField>
+}
+
+struct ClassReader {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl ClassReader {
+    fn u8(mut self) -> usize {
+        self.at += 1
+        return usize(self.bytes[self.at - 1])
+    }
+
+    fn u16(mut self) -> usize {
+        let high = self.u8()
+        return high << 8 | self.u8()
+    }
+
+    fn u32(mut self) -> usize {
+        let high = self.u16()
+        return high << 16 | self.u16()
+    }
+}
+
+fn read_class(bytes: own List<u8>) -> ClassFile {
+    var r = ClassReader { bytes: bytes }
+    assert(r.u32() == 0xCAFE_BABE)
+    r.at += 4
+    let count = r.u16()
+    var texts = List<String>()
+    var names = List<usize>()
+    for _ in 0..count {
+        texts.push(String())
+        names.push(0)
+    }
+    var i = 1usize
+    while i < count {
+        let tag = r.u8()
+        if tag == 1 {
+            let n = r.u16()
+            texts[i] = String.from_utf8(r.bytes[r.at..r.at + n].copy()) ?? String()
+            r.at += n
+        } else if tag == 7 {
+            names[i] = r.u16()
+        } else if tag == 8 or tag == 16 or tag == 19 or tag == 20 {
+            r.at += 2
+        } else if tag == 15 {
+            r.at += 3
+        } else if tag == 5 or tag == 6 {
+            // A long or a double takes two entries.
+            r.at += 8
+            i += 1
+        } else {
+            r.at += 4
+        }
+        i += 1
+    }
+    r.at += 4
+    let parent = texts[names[r.u16()]].copy()
+    let interfaces = r.u16()
+    r.at += interfaces * 2
+    var fields = List<ClassField>()
+    for _ in 0..r.u16() {
+        let flags = r.u16()
+        let name = texts[r.u16()].copy()
+        let descriptor = texts[r.u16()].copy()
+        var signature = String()
+        for _ in 0..r.u16() {
+            let what = texts[r.u16()].copy()
+            let size = r.u32()
+            let next = r.at + size
+            if what == "Signature" { signature = texts[r.u16()].copy() }
+            r.at = next
+        }
+        fields.push(ClassField { name: name, descriptor: descriptor, signature: signature, fixed: flags & 8 != 0 })
+    }
+    return ClassFile { parent: parent, fields: fields }
+}
+
+fn class_of(jar: Zip, name: String) -> ClassFile {
+    return read_class(jar.read_named("{name}.class")!)
+}
+
+// How many values the entity class `name` and its parents define.
+fn defined_by(jar: Zip, name: String, known: mut Map<String, i32>) -> i32 {
+    if not name.starts_with("net/minecraft/") { return 0 }
+    if let n = known.get(name) { return n }
+    let c = class_of(jar, name)
+    var n = defined_by(jar, c.parent, mut known)
+    for f in c.fields {
+        if f.fixed and f.descriptor == ACCESSOR { n += 1 }
+    }
+    known.insert(name.copy(), n)
+    return n
+}
+
+pub fn main() {
+    let jar = vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!
+    let types = builtin_entries(ENTITY_TYPES)
+    var classes = Map<String, String>()
+    for f in class_of(jar, String("net/minecraft/world/entity/EntityTypes")).fields {
+        if not f.fixed or not f.signature.starts_with(TYPE_OF) { continue }
+        let rest = f.signature[TYPE_OF.len()..].copy()
+        classes.insert(f.name.to_lower_root(), rest[..rest.find(";") ?? 0].copy())
+    }
+    var known = Map<String, i32>()
+    var wrong = 0
+    for id in 0..types.len() {
+        let of = classes.find(types[id]) else panic("no class for {types[id]}")
+        let there = defined_by(jar, of.copy(), mut known)
+        if synced_slots(u32.wrap(id)) != some(there) {
+            println("{id} {types[id]}: {synced_slots(u32.wrap(id)) ?? -1}, and {of} has {there}")
+            wrong += 1
+        }
+    }
+    assert(types.len() == 163 and synced_slots(163) == none)
+    if wrong > 0 { panic("{wrong} of the {types.len()} types' counts are wrong") }
+    println("ok")
+}

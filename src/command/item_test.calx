@@ -21,7 +21,7 @@ pub const ITEM_IN: i32 = 1
 pub const VALUE_IS: i32 = 2
 /// The stack has the component `name`, its own or its item's.
 pub const HAS: i32 = 3
-/// The predicate `name` holds of the stack, `value` as written.
+/// The predicate `name` holds of the stack, `value` as its codec writes it.
 pub const HOLDS: i32 = 4
 /// The stack's count is within `value`, `MinMaxBounds.Ints` as written, the `count` pseudo
 /// component's and predicate's.
@@ -50,29 +50,120 @@ impl ItemTest {
     }
 }
 
+// Deferred error payload so speculative packrat branches do not allocate `SyntaxError`/`Component`
+// or copy the command string until an overall parse actually fails.
+enum DeferredError {
+    None
+    Mark(usize, char)
+    IdInvalid(usize)
+    Named(usize, str, String)
+    Built(SyntaxError)
+}
+
 // `ErrorCollector.LongestOnly`, of which only the first error where reading got furthest is
-// thrown, as `Grammar.parseForCommands` throws the first `CommandSyntaxException`.
+// thrown, as `Grammar.parseForCommands` throws the first `CommandSyntaxException`, with what
+// each error there suggests in place of what's typed from it.
 struct Longest {
     at: i64 = -1
-    first: SyntaxError? = none
+    first: DeferredError? = none
+    collect_wants: bool = false
+    wants: List<Want> = List<Want>()
 }
 
 impl Longest {
-    fn store(mut self, cursor: usize, e: own SyntaxError) {
+    fn has_first(self) -> bool {
+        return self.first != none
+    }
+
+    fn store_built(mut self, cursor: usize, e: own SyntaxError) {
+        self.reach(cursor)
+        if i64.wrap(cursor) == self.at and not self.has_first() {
+            self.first = some(DeferredError.Built(e))
+        }
+    }
+
+    fn store_mark(mut self, cursor: usize, c: char) {
+        self.reach(cursor)
+        if i64.wrap(cursor) == self.at {
+            if self.collect_wants {
+                self.wants.push(Want.Mark(c))
+            }
+            if not self.has_first() {
+                self.first = some(DeferredError.Mark(cursor, c))
+            }
+        }
+    }
+
+    fn store_id_invalid(mut self, cursor: usize, want: own Want) {
+        self.reach(cursor)
+        if i64.wrap(cursor) == self.at {
+            if self.collect_wants {
+                self.wants.push(want)
+            }
+            if not self.has_first() {
+                self.first = some(DeferredError.IdInvalid(cursor))
+            }
+        }
+    }
+
+    fn store_named_wanting(mut self, at_cursor: usize, err_cursor: usize, key: str, name: String, want: own Want) {
+        self.reach(at_cursor)
+        if i64.wrap(at_cursor) == self.at {
+            if self.collect_wants {
+                self.wants.push(want)
+            }
+            if not self.has_first() {
+                self.first = some(DeferredError.Named(err_cursor, key, name.copy()))
+            }
+        }
+    }
+
+    // `discardErrorsFromShorterParse`.
+    fn reach(mut self, cursor: usize) {
         let c = i64.wrap(cursor)
         if c > self.at {
             self.at = c
-            self.first = some(e)
-        } else if c == self.at and self.first == none {
-            self.first = some(e)
+            self.first = none
+            if self.collect_wants and not self.wants.is_empty() {
+                self.wants.clear()
+            }
         }
     }
+
+    fn materialize(self, r: Reader, fallback_cursor: usize) -> SyntaxError {
+        let f = self.first else return error_at(r, fallback_cursor, "argument.id.invalid", [])
+        return match f {
+            DeferredError.None => error_at(r, fallback_cursor, "argument.id.invalid", []),
+            DeferredError.Mark(cur, c) => {
+                let s = if u32(c) < 128 {
+                    var out = String()
+                    out.push(rune(u8.wrap(u32(c))))
+                    out
+                } else {
+                    from_units([c], 0, 1)
+                }
+                error_at(r, cur, "argument.literal.incorrect", [Component.literal(s)])
+            },
+            DeferredError.IdInvalid(cur) => error_at(r, cur, "argument.id.invalid", []),
+            DeferredError.Named(cur, key, name) => error_at(r, cur, key, [Component.literal(name)]),
+            DeferredError.Built(e) => e.copy(),
+        }
+    }
+}
+
+/// What an `item_predicate` could have next: an item; an item tag's ID, after its `#`; a
+/// component or a predicate; or a character.
+pub enum Want {
+    Item
+    ItemTag
+    Test
+    Mark(char)
 }
 
 // An error made at `cursor` of `r`'s text, as `createWithContext` or a `DelayedException` makes
 // it there.
 fn error_at(r: Reader, cursor: usize, key: str, args: own List<Component>) -> SyntaxError {
-    return SyntaxError { message: Component.translatable(String(key), args), input: r.text.copy(), cursor: cursor }
+    return SyntaxError { message: Component.translatable(String(key), args), input: r.text.value.copy(), cursor: cursor }
 }
 
 // `StringReaderTerms.character`: past whitespace, `c`, else `argument.literal.incorrect` there.
@@ -83,13 +174,13 @@ fn character(r: mut Reader, c: char, errors: mut Longest) -> bool {
         r.skip()
         return true
     }
-    errors.store(at, error_at(r, at, "argument.literal.incorrect", [Component.literal(from_units([c], 0, 1))]))
+    errors.store_mark(at, c)
     return false
 }
 
 // `IdentifierParseRule` within `ResourceLookupRule`: past whitespace, an identifier, not empty,
-// else `argument.id.invalid` where it starts. With where it starts.
-fn identifier(r: mut Reader, errors: mut Longest) -> (Identifier, usize)? {
+// else `argument.id.invalid` where it starts, suggesting `want`. With where it starts.
+fn identifier(r: mut Reader, want: own Want, errors: mut Longest) -> (Identifier, usize)? {
     r.skip_whitespace()
     let at = r.at
     let read = match r.read_identifier() {
@@ -100,14 +191,33 @@ fn identifier(r: mut Reader, errors: mut Longest) -> (Identifier, usize)? {
         return some((id, at))
     }
     r.at = at
-    errors.store(at, error_at(r, at, "argument.id.invalid", []))
+    errors.store_id_invalid(at, want)
     return none
 }
 
 /// `ItemPredicateArgument.parse` from the reader's place, with the items, item tags, components
 /// and predicate types of `items`' registries; or the error where it doesn't read.
 pub fn read_item_test(r: mut Reader, items: ItemCodecs) -> ItemTest ! SyntaxError {
-    var errors = Longest()
+    var errors = Longest { collect_wants: false }
+    let start = r.at
+    if let read = item_test(mut r, items, mut errors) {
+        return read
+    }
+    fail errors.materialize(r, start)
+}
+
+/// What `ItemPredicateArgument` suggests for what's typed from the reader's place,
+/// `Grammar.parseForSuggestions`: where the suggestions start, and what each error where reading
+/// got furthest suggests; nothing where it read further than any.
+pub fn item_test_wants(r: mut Reader, items: ItemCodecs) -> (usize, List<Want>) {
+    var errors = Longest { collect_wants: true }
+    _ = item_test(mut r, items, mut errors)
+    errors.reach(r.at)
+    return (usize.wrap(errors.at), errors.wants)
+}
+
+// `top` from the reader's place, which it's back at where it doesn't read, with the errors.
+fn item_test(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> ItemTest? {
     let start = r.at
     // `type`, `[`, a cut, conditions or none, `]`; else, from the start, `type` alone.
     if let first = item_type(mut r, items, mut errors) {
@@ -118,46 +228,67 @@ pub fn read_item_test(r: mut Reader, items: ItemCodecs) -> ItemTest ! SyntaxErro
         let typed = r.at
         if character(mut r, '[', mut errors) {
             let before = r.at
-            match conditions(mut r, items, mut errors) {
-                some(more) => {
-                    for each in more {
-                        all.push(each.copy())
-                    }
-                },
-                none => r.at = before,
+            if not conditions_into(mut r, items, mut errors, mut all) {
+                r.at = before
             }
             if character(mut r, ']', mut errors) {
-                return ItemTest { all: all }
+                return some(ItemTest { all: all })
             }
         } else {
             r.at = typed
-            return ItemTest { all: all }
+            return some(ItemTest { all: all })
         }
     }
     r.at = start
-    let e = errors.first else fail error_at(r, start, "argument.id.invalid", [])
-    fail e.copy()
+    return none
 }
 
 // `type`: an item, `#` and, past a cut, an item tag, or `*`, which tests nothing, as a list of
 // the one term or none.
 fn item_type(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> List<ItemTerm>? {
     let mark = r.at
-    if let (id, at) = identifier(mut r, mut errors) {
+    r.skip_whitespace()
+    if r.can_read() {
+        let next = r.peek()
+        if next == '*' {
+            r.skip()
+            return some(List<ItemTerm>())
+        }
+        if next == '#' {
+            r.skip()
+            let (id, at) = identifier(mut r, Want.ItemTag, mut errors) else {
+                r.at = mark
+                return none
+            }
+            let name = id.to_string()
+            if items.has_tag("item", name) {
+                return some([ItemTerm { kind: ITEM_IN, name: name, value: Tag.End }])
+            }
+            errors.store_named_wanting(at, r.at, "arguments.item.tag.unknown", name, Want.ItemTag)
+            r.at = mark
+            return none
+        }
+    }
+    r.at = mark
+    if let (id, at) = identifier(mut r, Want.Item, mut errors) {
         let name = id.to_string()
-        if items.builtin_id("item", name.copy()) != none {
+        if items.builtin_id("item", name) != none {
             return some([ItemTerm { kind: ITEM_IS, name: name, value: Tag.End }])
         }
-        errors.store(at, error_at(r, r.at, "argument.item.id.invalid", [Component.literal(name)]))
+        errors.store_named_wanting(at, r.at, "argument.item.id.invalid", name, Want.Item)
     }
     r.at = mark
     if character(mut r, '#', mut errors) {
-        let (id, at) = identifier(mut r, mut errors) else return none
+        let (id, at) = identifier(mut r, Want.ItemTag, mut errors) else {
+            r.at = mark
+            return none
+        }
         let name = id.to_string()
-        if items.has_tag("item", name.copy()) {
+        if items.has_tag("item", name) {
             return some([ItemTerm { kind: ITEM_IN, name: name, value: Tag.End }])
         }
-        errors.store(at, error_at(r, r.at, "arguments.item.tag.unknown", [Component.literal(name)]))
+        errors.store_named_wanting(at, r.at, "arguments.item.tag.unknown", name, Want.ItemTag)
+        r.at = mark
         return none
     }
     r.at = mark
@@ -168,43 +299,57 @@ fn item_type(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> List<Item
     return none
 }
 
-// `conditions`: alternatives, then, where it reads, `,` and more conditions.
-fn conditions(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> List<List<ItemTerm>>? {
-    let first = alternatives(mut r, items, mut errors) else return none
-    var out: List<List<ItemTerm>> = [first]
-    let mark = r.at
-    if character(mut r, ',', mut errors) {
-        if let rest = conditions(mut r, items, mut errors) {
-            for each in rest {
-                out.push(each.copy())
-            }
-            return some(out)
+// Iterative `conditions`: alternatives, then, where it reads, `,` and more alternatives.
+fn conditions_into(r: mut Reader, items: ItemCodecs, errors: mut Longest, all: mut List<List<ItemTerm>>) -> bool {
+    let first = alternatives(mut r, items, mut errors) else return false
+    all.push(first)
+    loop {
+        let mark = r.at
+        if not character(mut r, ',', mut errors) {
+            r.at = mark
+            return true
         }
+        let next = alternatives(mut r, items, mut errors) else {
+            r.at = mark
+            return true
+        }
+        all.push(next)
     }
-    r.at = mark
-    return some(out)
 }
 
-// `alternatives`: a term, then, where it reads, `|` and more alternatives.
+// Iterative `alternatives`: a term, then, where it reads, `|` and more terms.
 fn alternatives(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> List<ItemTerm>? {
     let first = term(mut r, items, mut errors) else return none
     var out: List<ItemTerm> = [first]
-    let mark = r.at
-    if character(mut r, '|', mut errors) {
-        if let rest = alternatives(mut r, items, mut errors) {
-            for each in rest {
-                out.push(each.copy())
-            }
+    loop {
+        let mark = r.at
+        if not character(mut r, '|', mut errors) {
+            r.at = mark
             return some(out)
         }
+        let next = term(mut r, items, mut errors) else {
+            r.at = mark
+            return some(out)
+        }
+        out.push(next)
     }
-    r.at = mark
-    return some(out)
 }
 
 // `term`: a test, or `!` and a test, negated.
 fn term(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> ItemTerm? {
     let mark = r.at
+    r.skip_whitespace()
+    if r.can_read() and r.peek() == '!' {
+        r.skip()
+        if let found = test(mut r, items, mut errors) {
+            var t = found
+            t.negated = true
+            return some(t)
+        }
+        r.at = mark
+        return none
+    }
+    r.at = mark
     if let t = test(mut r, items, mut errors) {
         return some(t)
     }
@@ -221,54 +366,77 @@ fn term(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> ItemTerm? {
 }
 
 // `test`: a component, `=`, a cut and its value; a predicate, `~`, a cut and its value; or a
-// component the stack must have.
+// component the stack must have. Parses the identifier once while preserving exact error/want order.
 fn test(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> ItemTerm? {
     let mark = r.at
-    if let name = component_type(mut r, items, mut errors) {
-        if character(mut r, '=', mut errors) {
-            let (value, _) = tag(mut r, mut errors) else return none
-            return component_test(r, name, value, items, mut errors)
+    let (id, at) = identifier(mut r, Want.Test, mut errors) else {
+        if errors.collect_wants {
+            // `identifier` leaves `r.at` at the post-whitespace start where it stored the error.
+            let err_at = r.at
+            errors.store_id_invalid(err_at, Want.Test)
+            errors.store_id_invalid(err_at, Want.Test)
         }
+        r.at = mark
+        return none
     }
-    r.at = mark
-    if let name = predicate_type(mut r, items, mut errors) {
-        if character(mut r, '~', mut errors) {
-            let (value, _) = tag(mut r, mut errors) else return none
-            return predicate_test(r, name, value, items, mut errors)
+    let id_end = r.at
+    let name = id.to_string()
+    let is_count = name == "minecraft:count"
+    let is_comp = is_count or items.saved_component(name)
+    r.skip_whitespace()
+    let ws_at = r.at
+    let next_is_eq = r.can_read() and r.peek() == '='
+    let next_is_tilde = r.can_read() and r.peek() == '~'
+
+    // Branch 1: component_type '=' tag
+    if is_comp {
+        if next_is_eq {
+            r.skip()
+            let (value, _) = tag(mut r, mut errors) else {
+                r.at = mark
+                return none
+            }
+            let got = component_test(r, name, value, items, mut errors)
+            if got == none {
+                r.at = mark
+            }
+            return got
         }
+        errors.store_mark(ws_at, '=')
+    } else {
+        errors.store_named_wanting(at, id_end, "arguments.item.component.unknown", name, Want.Test)
     }
-    r.at = mark
-    if let name = component_type(mut r, items, mut errors) {
-        if name == "minecraft:count" {
+
+    // Branch 2: predicate_type '~' tag
+    let is_pred = is_count or items.builtin_id("data_component_predicate_type", name) != none or items.builtin_id("data_component_type", name) != none
+    if is_pred {
+        if next_is_tilde {
+            r.skip()
+            let (value, _) = tag(mut r, mut errors) else {
+                r.at = mark
+                return none
+            }
+            let got = predicate_test(r, name, value, items, mut errors)
+            if got == none {
+                r.at = mark
+            }
+            return got
+        }
+        errors.store_mark(ws_at, '~')
+    } else {
+        errors.store_named_wanting(at, id_end, "arguments.item.predicate.unknown", name, Want.Test)
+    }
+
+    // Branch 3: component_type (presence)
+    if is_comp {
+        r.at = id_end
+        if is_count {
             return some(ItemTerm { kind: ALWAYS, name: name, value: Tag.End })
         }
         return some(ItemTerm { kind: HAS, name: name, value: Tag.End })
     }
+    errors.store_named_wanting(at, id_end, "arguments.item.component.unknown", name, Want.Test)
     r.at = mark
-    return none
-}
-
-// `component_type`: a component a stack can be given, with a codec, or the pseudo component
-// `count`, else `arguments.item.component.unknown`.
-fn component_type(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> String? {
-    let (id, at) = identifier(mut r, mut errors) else return none
-    let name = id.to_string()
-    if name == "minecraft:count" or items.saved_component(name.copy()) {
-        return some(name)
-    }
-    errors.store(at, error_at(r, r.at, "arguments.item.component.unknown", [Component.literal(name)]))
-    return none
-}
-
-// `predicate_type`: the pseudo predicate `count`, a `DataComponentPredicate.Type`, or else any
-// component, whose test is that the stack has it, else `arguments.item.predicate.unknown`.
-fn predicate_type(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> String? {
-    let (id, at) = identifier(mut r, mut errors) else return none
-    let name = id.to_string()
-    if name == "minecraft:count" or items.builtin_id("data_component_predicate_type", name.copy()) != none or items.builtin_id("data_component_type", name.copy()) != none {
-        return some(name)
-    }
-    errors.store(at, error_at(r, r.at, "arguments.item.predicate.unknown", [Component.literal(name)]))
     return none
 }
 
@@ -276,13 +444,13 @@ fn predicate_type(r: mut Reader, items: ItemCodecs, errors: mut Longest) -> Stri
 fn tag(r: mut Reader, errors: mut Longest) -> (Tag, usize)? {
     r.skip_whitespace()
     let at = r.at
-    match tag_at(r.units, r.text, r.at) {
+    match tag_at(r.ensure_units(), r.text.value, r.at) {
         ok((t, end)) => {
             r.at = end
             return some((t, at))
         },
         err(e) => {
-            errors.store(at, e)
+            errors.store_built(at, e)
             return none
         },
     }
@@ -294,31 +462,35 @@ fn component_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors
     if name == "minecraft:count" {
         return count_test(r, name, value, "arguments.item.component.malformed", mut errors)
     }
-    match items.read_component(name.copy(), value) {
+    match items.read_component(name, value) {
         ok(v) => return some(ItemTerm { kind: VALUE_IS, name: name.copy(), value: v }),
         err(why) => {
-            errors.store(r.at, error_at(r, r.at, "arguments.item.component.malformed", [Component.literal(name), Component.literal(why)]))
+            errors.store_built(r.at, error_at(r, r.at, "arguments.item.component.malformed", [Component.literal(name), Component.literal(why)]))
             return none
         },
     }
 }
 
-// `createPredicateTest` of `value`: `count`'s bounds; a predicate's value, kept as written for
-// `world.loot` to test, where its codec reads it, else `arguments.item.predicate.malformed`
-// where reading got to, with the codec's first error, `ItemCodecs.predicate_error` (CAL-471);
-// or, for a component that isn't a predicate type, that the stack has it, whatever the value,
-// `Unit.CODEC`.
+// `createPredicateTest` of `value`: `count`'s bounds; a predicate's value as its codec reads it,
+// each ID whole, as `world.loot` tests one, else `arguments.item.predicate.malformed` where
+// reading got to, with the codec's first error (CAL-471); or, for a component that isn't a
+// predicate type, that the stack has it. `Unit.CODEC` takes any compound and ignores its fields.
 fn predicate_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors: mut Longest) -> ItemTerm? {
     if name == "minecraft:count" {
         return count_test(r, name, value, "arguments.item.predicate.malformed", mut errors)
     }
-    if items.builtin_id("data_component_predicate_type", name.copy()) == none {
+    if items.builtin_id("data_component_predicate_type", name) == none {
+        let Tag.Compound(_) = value else {
+            let why = "Not a map: {value.to_snbt()}"
+            errors.store_built(r.at, error_at(r, r.at, "arguments.item.predicate.malformed", [Component.literal(name), Component.literal(why)]))
+            return none
+        }
         return some(ItemTerm { kind: HAS, name: name.copy(), value: Tag.End })
     }
-    match items.predicate_error(name.copy(), value) {
-        none => return some(ItemTerm { kind: HOLDS, name: name.copy(), value: value.copy() }),
-        some(why) => {
-            errors.store(r.at, error_at(r, r.at, "arguments.item.predicate.malformed", [Component.literal(name), Component.literal(why)]))
+    match items.read_predicate(name, value) {
+        ok(v) => return some(ItemTerm { kind: HOLDS, name: name.copy(), value: v }),
+        err(why) => {
+            errors.store_built(r.at, error_at(r, r.at, "arguments.item.predicate.malformed", [Component.literal(name), Component.literal(why)]))
             return none
         },
     }
@@ -329,7 +501,7 @@ fn predicate_test(r: Reader, name: String, value: Tag, items: ItemCodecs, errors
 // `Failed to parse either` with both its errors, `NbtOps`' (CAL-367).
 fn count_test(r: Reader, name: String, value: Tag, key: str, errors: mut Longest) -> ItemTerm? {
     if let w = bounds_error(value) {
-        errors.store(r.at, error_at(r, r.at, key, [Component.literal(name), Component.literal(w)]))
+        errors.store_built(r.at, error_at(r, r.at, key, [Component.literal(name), Component.literal(w)]))
         return none
     }
     return some(ItemTerm { kind: COUNT_IN, name: name.copy(), value: value.copy() })
@@ -340,17 +512,24 @@ fn bounds_error(value: Tag) -> String? {
     var why: String? = none
     match value {
         Tag.Compound(m) => {
-            var bounds = List<i32>()
-            for k in ["min", "max"] {
-                if m.contains(k) {
-                    match m[k].number_int() {
-                        some(n) => bounds.push(n),
-                        none => why = some(String("Failed to parse either. First: Not a number; Second: Not a number")),
-                    }
+            var has_min = false
+            var min_val: i32 = 0
+            if let v = m.find("min") {
+                match v.number_int() {
+                    some(n) => { has_min = true; min_val = n },
+                    none => why = some(String("Failed to parse either. First: Not a number; Second: Not a number")),
                 }
             }
-            if why == none and m.contains("min") and m.contains("max") and bounds.len() == 2 and bounds[0] > bounds[1] {
-                why = some("Swapped bounds in range: Optional[{bounds[0]}] is higher than Optional[{bounds[1]}]")
+            var has_max = false
+            var max_val: i32 = 0
+            if let v = m.find("max") {
+                match v.number_int() {
+                    some(n) => { has_max = true; max_val = n },
+                    none => why = some(String("Failed to parse either. First: Not a number; Second: Not a number")),
+                }
+            }
+            if why == none and has_min and has_max and min_val > max_val {
+                why = some("Swapped bounds in range: Optional[{min_val}] is higher than Optional[{max_val}]")
             }
         },
         other => if other.number_int() == none {

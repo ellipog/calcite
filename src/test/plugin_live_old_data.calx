@@ -1,0 +1,124 @@
+/// Checks what a plugin that puts down schematics asks the server for (CAL-2676): old data brought
+/// up to date by the server's data fixers, and what a block does once it's placed, though nobody
+/// placed it.
+module test.plugin_live_old_data
+
+import std.env.{variable}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox"
+
+const CODE: str = #"
+struct Probe {
+    asked: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = ctx
+}
+
+fn block(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let bytes = try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z })
+    return try ctx.block_state_name(u32_le(bytes, 0))
+}
+
+// Puts `state` down as a schematic is, with no updates, then does what its placing does.
+fn put(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, state: str) ! AbiError {
+    _ = try ctx.live_block_set(world, x, y, z, try ctx.block_state_resolve(String(state)), 18)
+    try ctx.live_block_placed(world, x, y, z, [])
+}
+
+fn fixed(ctx: LiveCtx, kind: str, data: List<u8>, version: i32) {
+    match ctx.live_data_fix(String(kind), data, version) {
+        ok(out) => say(ctx, "{kind} {text(out)}"),
+        err(e) => say(ctx, "{kind} {e.name()}"),
+    }
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        _ = (ctx, what, input.len())
+        self.asked += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.asked += 1
+        _ = player
+        if n == 0 {
+            // From 1.20.1 and 1.21.1.
+            fixed(ctx, "block_state", nbt("\{Name:'minecraft:grass'\}"), 3465)
+            fixed(ctx, "text_component", nbt("'\{\"text\":\"Hopper\",\"color\":\"gold\"\}'"), 3465)
+            fixed(ctx, "structure", nbt("\{size:[1,1,1],palette:[\{Name:'minecraft:chain',Properties:\{axis:'x'\}\}],blocks:[\{pos:[0,0,0],state:0\}],entities:[]\}"), 3955)
+            fixed(ctx, "block_state", nbt("\{id:'minecraft:stone'\}"), 1000000)
+            fixed(ctx, "item_stack", nbt("\{id:'minecraft:grass',Count:3b\}"), 3465)
+            fixed(ctx, "item_stack", nbt("\{id:'minecraft:iron_sword',Count:1b,tag:\{Damage:7\}\}"), 3465)
+            fixed(ctx, "item_stack", nbt("\{id:'minecraft:chain',count:2\}"), 3955)
+            fixed(ctx, "item_stack", nbt("\{id:'probe:thing',count:2,components:\{'probe:kept':1b\}\}"), 3955)
+        } else if n == 1 {
+            fixed(ctx, "chunk", nbt("\{\}"), 3465)
+            fixed(ctx, "block_state", [99, 1], 3465)
+            fixed(ctx, "structure", nbt("'stone'"), 3465)
+        } else if n == 2 {
+            try put(ctx, world, 10, -60, 10, "red_bed[facing=east,part=foot]")
+            try put(ctx, world, 10, -60, 12, "oak_door[facing=north,half=lower]")
+            try put(ctx, world, 10, -60, 14, "stone")
+            say(ctx, "{try block(ctx, world, 11, -60, 10)}; {try block(ctx, world, 10, -59, 12)}; {try block(ctx, world, 10, -59, 14)}")
+        } else if n == 3 {
+            // The last skull of a wither, whose others and soul sand were put down without this.
+            let sand = try ctx.block_state_resolve(String("soul_sand"))
+            let skull = try ctx.block_state_resolve(String("wither_skeleton_skull"))
+            for (x, y) in [(20, -60), (19, -59), (20, -59), (21, -59)] { _ = try ctx.live_block_set(world, x, y, 10, sand, 18) }
+            for x in 19..21 { _ = try ctx.live_block_set(world, x, -58, 10, skull, 18) }
+            _ = try ctx.live_block_set(world, 21, -58, 10, skull, 18)
+            say(ctx, "before {try block(ctx, world, 20, -59, 10)}")
+            try ctx.live_block_placed(world, 21, -58, 10, [])
+            say(ctx, "after {try block(ctx, world, 20, -59, 10)}")
+        } else if n == 4 {
+            let near = try ctx.live_entities(world, Aabb { min_x: 15.0, min_y: -64.0, min_z: 5.0, max_x: 25.0, max_y: -50.0, max_z: 15.0 }, 31)
+            say(ctx, "{near.len()} there")
+        } else if n == 5 {
+            match ctx.live_block_placed(world, 100000, -60, 100000, []) {
+                ok => say(ctx, "placed far away"),
+                err(e) => say(ctx, "far away {e.name()}"),
+            }
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_OLD_DATA") == none {
+        let built = live_fixture("old_data", ID, probe(IMPORTS, CODE), "\"live\"") else return
+        run_child("plugin_live_old_data", "CALCITE_LIVE_OLD_DATA", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_OLD_DATA")!
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    var got = List<String>()
+    for n in 0..6 { got.extend(step(mut rig, steve, n)) }
+    got.extend(lines(mut rig))
+    went(got, [
+        "block_state \{id:\"minecraft:short_grass\"\}",
+        "text_component \{color:\"gold\",text:\"Hopper\"\}",
+        "structure \{blocks:[\{pos:[0,0,0],state:0\}],entities:[],palette:[\{id:\"minecraft:iron_chain\",properties:\{axis:\"x\"\}\}],size:[1,1,1]\}",
+        "block_state \{id:\"minecraft:stone\"\}",
+        "item_stack \{count:3,id:\"minecraft:short_grass\"\}",
+        "item_stack \{components:\{\"minecraft:damage\":7\},count:1,id:\"minecraft:iron_sword\"\}",
+        "item_stack \{count:2,id:\"minecraft:iron_chain\"\}",
+        "item_stack \{components:\{\"probe:kept\":1b\},count:2,id:\"probe:thing\"\}",
+        "chunk not_found",
+        "block_state bad_layout",
+        "structure bad_argument",
+        "minecraft:red_bed[facing=east,occupied=false,part=head]; minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]; minecraft:air",
+        "before minecraft:soul_sand",
+        "after minecraft:air",
+        "1 there",
+        "far away not_found",
+    ])
+}

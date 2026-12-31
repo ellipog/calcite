@@ -1,0 +1,250 @@
+/// A real server whose own world a storage plugin keeps, restarted and updated (CAL-2902). Each time
+/// it stops first and comes back by itself, with everything in the world that was there. Its last starts
+/// are one that's refused, and one where the plugin's journal can't be started.
+module test.support.kept_world
+
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
+import plugin.loader.{PluginHost, Settings}
+import plugin.storage_instance.{StorageFactory}
+import std.bytes.{hex}
+import std.fs.{Kind, copy_dir_all, is_file, make_dir_all, remove_dir_all, walk, write_text}
+import std.http.server.{Server}
+import std.path.{join}
+import std.process.{Command, Stdio}
+import std.time.{Instant}
+import storage.pin.{pin_first}
+import storage.store.{WorldId}
+import test.cal_2890.{open_kept, stop}
+import test.support.hostile.{Rig, load_vanilla_data}
+import test.support.plugin_fixture.{build_plugin}
+import test.support.server_console.{Console, give_program, give_settings, give_vanilla}
+
+// Keeps each region's records in a file, a save after the last, and in another where each chunk's
+// newest one is and how long.
+const KEEPER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, STATUS_NOT_FOUND}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+
+fn read_or_missing(status: i32) -> bool { return status >= 0 or status == STATUS_NOT_FOUND }
+
+// The answer to `input`, none where the store's files fail.
+fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
+    var store = 0u64
+    if abi.storage_current_handle(ctx, mut store) != 0 { return none }
+    let op = u32_le(input, 4)
+    var out: List<u8> = [0]
+    if op == 5 {
+        if abi.storage_file_remove(ctx, store, "hang-once") == 0 {
+            if abi.storage_file_write_at(ctx, store, "hanging", 0, [0]) != 0 { return none }
+            while abi.storage_file_sync(ctx, store, "hanging") == 0 {}
+        }
+        out.extend(input[8..16].copy())
+    }
+    if op == 7 { put_u32_le(mut out, 0) }
+    if op != 2 and op != 3 and op != 4 and op != 6 { return some(out) }
+    let kind = input[8]
+    let x = i32_le(input, 9)
+    let z = i32_le(input, 13)
+    var entry = List<u8>()
+    if op == 6 {
+        if not read_or_missing(abi.storage_file_read(ctx, store, "{kind}.{x}.{z}.index", mut entry)) { return none }
+        for _ in 0..128 { out.push(0) }
+        for i in 0..entry.len() / 12 {
+            if u32_le(entry, i * 12 + 8) != 0 { out[1 + i / 8] |= u8.wrap(1u32 << u32.wrap(i % 8)) }
+        }
+        return some(out)
+    }
+    let region = "{kind}.{x >> 5}.{z >> 5}"
+    let index = "{region}.index"
+    let slot = u64.wrap((x & 31) + (z & 31) * 32) * 12
+    if not read_or_missing(abi.storage_file_read_at(ctx, store, index.copy(), slot, 12, mut entry)) { return none }
+    let size = if entry.len() == 12 { u32_le(entry, 8) } else { 0 }
+    var old = List<u8>()
+    if size != 0 and abi.storage_file_read_at(ctx, store, region.copy(), u64_le(entry, 0), size, mut old) != i32.wrap(size) { return none }
+    if op == 2 {
+        if size == 0 { return some([1]) }
+        out.extend(old)
+        return some(out)
+    }
+    let at: usize = if input[25] == 0 { 26 } else { 42 }
+    let next = input[at..at + 16].copy()
+    out.extend(next.copy())
+    if size != 0 and old[..16] == next { return some(out) }
+    if (size != 0) != (at == 42) or (size != 0 and old[..16] != input[26..42]) { return some([4]) }
+    var record = next
+    record.extend(if op == 3 { input[at + 16..].copy() } else { [0, 0, 0, 0] })
+    var end = 0u64
+    if not read_or_missing(abi.storage_file_size(ctx, store, region.copy(), mut end)) { return none }
+    entry.clear()
+    put_u64_le(mut entry, end)
+    put_u32_le(mut entry, u32.wrap(record.len()))
+    if abi.storage_file_write_at(ctx, store, region, end, record) != 0 or abi.storage_file_write_at(ctx, store, index, slot, entry) != 0 { return none }
+    return some(out)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.storage_claim(ctx, "keeper:store", 1, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) != i32.wrap(len) { return -1 }
+    let out = answer(ctx, input) else return -2
+    return abi.invocation_output(ctx, out)
+}
+"#
+
+/// Builds the storage plugin into `dir`'s `plugins` folder, allowed to keep worlds.
+pub fn build_keeper(dir: String) {
+    assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"providers\", \"dynamic_worlds\"", api: "1.7"), "the keeper fixture needs calx")
+    write_text(join(dir, "plugins/capabilities.toml"), "[plugins.keeper]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+}
+
+/// The plugin in `plugins`, loaded here, and what makes its instances for the Overworld in `dir`, whose disk
+/// fails or waits as the files in the folder `faults` there say.
+pub fn load_keeper(dir: String, plugins: String) -> (PluginHost, StorageFactory) {
+    var settings = Settings { dir: plugins.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["keeper"] }
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    var host = PluginHost.before_packs(settings)
+    let made = match host.pinned_storage_factory("keeper", 1) {
+        ok(factory) => factory,
+        err(why) => panic("the keeper fixture: {why}, {host.take_notices()}"),
+    }
+    var factory = made.in_dimension(join(dir.copy(), "world"), "minecraft:overworld")!
+    let faults = join(dir.copy(), "faults")
+    make_dir_all(faults.copy())!
+    factory.faults = some(faults)
+    return (host, factory)
+}
+
+// Loads the chunk at 0 0, and ticks on till a command can place a block there.
+fn load_chunk(rig: mut Rig) {
+    rig.console("forceload add 0 0")
+    let began = unsafe { Instant.now() }
+    while not rig.server.chunk_full_for_test(0, 0, 0) {
+        assert(unsafe { Instant.now() }.secs_since(began) < 300.0, "the chunk was never loaded")
+        rig.tick()
+    }
+    for _ in 0..20 { rig.tick() }
+}
+
+/// A server in this process whose Overworld the plugin in `plugins` keeps, on a disk that hangs once in a
+/// `save-all flush`, for which the tick thread waits (CAL-3188). That call is stopped, whether the flush
+/// then says it saved everything or not, the server goes on and the next flush works. A block placed before
+/// the hang and one placed after it are there once the server has started again.
+pub fn flushed_through_a_hang(dir: String, plugins: String) {
+    let v = load_vanilla_data()
+    let id = WorldId.mint()
+    let faults = join(dir.copy(), "faults")
+    var (host, factory) = load_keeper(dir, plugins)
+    // Four times the budget is 2 seconds.
+    factory.clock_ns = 3000000000
+    let hang = join(factory.root.copy(), "hang-once")
+    var rig = open_kept(v, dir, factory.copy(), id)
+    load_chunk(mut rig)
+    rig.console("setblock 0 100 0 minecraft:stone")
+    let stone = rig.server.block_state_for_test(0, 0, 100, 0)
+    write_text(join(faults.copy(), "slow-hanging"), "50")!
+    write_text(join(faults, "stays"), "")!
+    write_text(hang.copy(), "")!
+    let began = unsafe { Instant.now() }
+    rig.server.rcon("save-all flush")
+    let said = rig.server.rcon_reply()
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(not is_file(hang) and took >= 3.0 and took < 20.0, "a flush that hangs took {took} seconds: {said}")
+    for _ in 0..20 { rig.tick() }
+    rig.server.rcon("save-all flush")
+    let then = rig.server.rcon_reply()
+    assert(then.contains("Saved the game"), "the flush after one that hung said: {then}")
+    rig.console("setblock 1 100 0 minecraft:stone")
+    assert(stone != 0 and rig.server.block_state_for_test(0, 1, 100, 0) == stone, "the blocks weren't placed")
+    stop(mut rig, "a flush that hung")
+    rig = open_kept(v, dir, factory, id)
+    load_chunk(mut rig)
+    for x in 0..2 { assert(rig.server.block_state_for_test(0, x, 100, 0) == stone, "the block at {x} 100 0 is gone") }
+    stop(mut rig, "the start after it")
+    host.shutdown()
+}
+
+/// Runs `program` in `startup` on a world that the plugin in `plugins` keeps. A block placed just
+/// before `restart` is there after it, and one placed just before an update, with the first, after
+/// that. With `guarded` the server has a supervisor, or on Windows a holder. Either way the process
+/// started here stays till the last server has stopped. Unguarded, a start that's refused and one without the
+/// plugin's journals come after.
+pub fn kept_world_restarts(startup: String, plugins: String, guarded: bool, program: String) {
+    let world = join(startup.copy(), "world")
+    make_dir_all(world.copy())!
+    _ = pin_first(world.copy(), "keeper", 1)!
+    copy_dir_all(plugins, join(startup.copy(), "plugins"))!
+    give_vanilla(startup)
+    give_settings(startup, "crash-guard={guarded}\ntrusted-plugins=keeper\nplugin-tick-budget-ms=500\n")
+    let exe = give_program(startup, program)
+    var web = Server.listen(0)!
+    // The server asks `web` for updates, which it does for a test only with `--hot-test`.
+    let command = Command.new(exe).args(["--hot-test", "files"]).dir(startup.copy()).env("CALCITE_CI_ROLE", "server").env("CALCITE_UPDATER_TEST_PORT", "{web.port}")
+    let began = unsafe { Instant.now() }
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    let started = unsafe { Instant.now() }.secs_since(began)
+    console.enter(String("forceload add 0 0"))
+    console.place("0 100 0")
+
+    let from = console.lines.len()
+    console.enter(String("restart"))
+    console.hear(from, "A storage provider keeps this world, so the server stops and then starts again")
+    console.hear(from, "Done (")
+    console.holds("0 100 0")
+    console.place("1 100 0")
+
+    console.update(mut web, program)
+    console.holds("0 100 0")
+    console.holds("1 100 0")
+
+    console.stop()
+    web.shutdown(1000)
+    assert(is_file(join(world.copy(), "dimensions/minecraft/overworld/storage/keeper/0.0.0")), "the plugin has no record of the chunk")
+    for entry in walk(startup)! {
+        assert(entry.kind != Kind.File or not entry.path.ends_with(".mca"), "the plugin's world has a region file: {entry.path}")
+        assert(entry.kind != Kind.File or not entry.path.contains("entities-provider-"), "a journal stayed behind: {entry.path}")
+    }
+    if not guarded {
+        starts_refused(startup, exe, started)
+        starts_without_a_journal(startup, exe)
+    }
+}
+
+fn start_again(startup: String, exe: String, arguments: List<String>) -> Console {
+    let command = Command.new(exe).args(arguments).dir(startup).env("CALCITE_CI_ROLE", "server")
+    return Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+}
+
+// A start that's given up once the plugin's stores are open, while the saver has yet to be given
+// `level.dat`, which their journals wait for (D2757). It ends at once, and doesn't wait for each store the
+// 30 seconds that its close may take. A start of this world took `started` seconds.
+fn starts_refused(startup: String, exe: String, started: f64) {
+    let began = unsafe { Instant.now() }
+    var console = start_again(startup, exe, ["--rng-reseed", "nonsense"])
+    let ended = console.end()
+    let took = unsafe { Instant.now() }.secs_since(began)
+    if ended.success() or not console.heard(0, "--rng-reseed takes a game time, not nonsense") { console.give_up("the start wasn't refused") }
+    if took > started + 20.0 { console.give_up("the refused start took {took} seconds, where one that runs took {started}") }
+}
+
+// The Overworld's journal can't be started, as a folder is where its file goes: the server runs, and its log
+// names the file.
+fn starts_without_a_journal(startup: String, exe: String) {
+    let file = "entities-provider-{hex("minecraft:overworld".to_bytes())}-1.bin"
+    let blocked = join(startup.copy(), "rescue/world/{file}.tmp")
+    make_dir_all(join(blocked.copy(), "held"))!
+    var console = start_again(startup, exe, [])
+    console.hear(0, "Done (")
+    console.hear(0, "Couldn't start the rescue journal")
+    if not console.lines.any(|line| line.contains("{file}: ")) { console.give_up("the log doesn't name {file}") }
+    remove_dir_all(blocked)!
+    console.stop()
+}

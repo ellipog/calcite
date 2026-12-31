@@ -28,6 +28,10 @@ export const activity = (days: number) => api<{ activity: ActivityDay[] }>('GET'
 const DAY = 86400;
 const dayOf = (seconds: number) => Math.floor(seconds / DAY);
 
+/** The publisher's own uploads, of every project or only `project`: after a hand-over, the list
+ *  also has what the owner before published. */
+export const ownUploads = (list: Upload[], project = '') => list.filter((u) => u.own_upload && (!project || u.id === project));
+
 /** The times each metric counts in an upload, in Unix seconds. */
 export function timesOf(metric: UploadMetric, list: Upload[]): number[] {
 	const out: number[] = [];

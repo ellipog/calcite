@@ -1,0 +1,371 @@
+/// Tests for three small differences from vanilla.
+///
+/// Whether a box is free, `noBlockCollision`, reads no block past the first that's in the way (CAL-2897),
+/// so the server's chunk cache isn't asked for the chunks beyond it. Held against `BlockCollisions`' own
+/// loop, a block at a time, over the corners of chunks.
+///
+/// A parrot goes after the mob it follows, `FollowMobGoal`, where it is now, however far off that is
+/// (CAL-2898).
+///
+/// A villager hurt by a player who then leaves goes on running from where they left, till its sensor finds
+/// them gone (CAL-2899).
+///
+/// An animal goes on after the partner it breeds with, `BreedGoal`, however far off that is taken, and
+/// breeds with it once it's back (CAL-2888).
+module test.cal_2897
+
+import random.legacy.{LegacyRandom}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import std.crypto.{RsaKey}
+import test.cal_2849.{OneByOne, ask_before, asked, kinds, make_level, seen}
+import test.support.hostile.{Rig, Vanilla, leave_heard, load_vanilla_data, one_player, stopped}
+import world.brain.{MEMORY_HURT_BY_ENTITY}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.goals.{Goal}
+import world.level_writer.{UPDATE_ALL}
+import world.movement.{Colliders, MovementStates, Mover, meets}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2897: {what}")
+    }
+}
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+// What `BlockCollisions` asks the chunk cache for the blocks about `b`, x fastest, then y, then z, none
+// past `last`.
+fn ask_to(one: OneByOne, b: Aabb, last: (i32, i32, i32)?) {
+    let (x0, y0, z0) = (floor(b.min_x - 1.0e-7) - 1, floor(b.min_y - 1.0e-7) - 1, floor(b.min_z - 1.0e-7) - 1)
+    let (x1, y1, z1) = (floor(b.max_x + 1.0e-7) + 1, floor(b.max_y + 1.0e-7) + 1, floor(b.max_z + 1.0e-7) + 1)
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let edges = (if x == x0 or x == x1 { 1 } else { 0 }) + (if y == y0 or y == y1 { 1 } else { 0 }) + (if z == z0 or z == z1 { 1 } else { 0 })
+                if edges == 3 {
+                    continue
+                }
+                _ = one.level.value.swept_state(x, y, z)
+                if last == some((x, y, z)) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+// The block of the first of the shapes `near` that's clear of `was`.
+fn first_anew(near: Colliders, was: Aabb) -> (i32, i32, i32)? {
+    var start = 0usize
+    for (i, end) in near.ends.enumerate() {
+        var held = false
+        for k in start..end {
+            if meets(near.boxes[k], was) {
+                held = true
+            }
+        }
+        if not held {
+            return some(near.at[i])
+        }
+        start = end
+    }
+    return none
+}
+
+fn boxes(f: Facts, r: Registries) {
+    let m = MovementStates.new(f)
+    let blocks = kinds(f)
+    var free = 0
+    var met = 0
+    // Of those met, how many vanilla asks for fewer chunks than the box is in.
+    var short = 0
+    // Moves that meet something new, those that meet only what they were in, and those of the first
+    // kind vanilla asks for fewer chunks than the box is in.
+    var anew = 0
+    var stuck = 0
+    var short_anew = 0
+    for seed in 0i64..24 {
+        var random = LegacyRandom.new(seed + 2897)
+        var level = make_level(f, r, seed, false)
+        for _ in 0..[30, 200, 900][usize.wrap(random.next_int_below(3))] {
+            let (x, z) = (random.next_int_below(28) - 6, random.next_int_below(28) - 6)
+            _ = level.set_block(x, -60 + random.next_int_below(6), z, blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))], UPDATE_ALL)
+        }
+        let one = seen(level, i32.wrap(seed % 3))
+        for ask in 0i64..150 {
+            let wide = [0.25, 0.5, 0.6, 1.375, 3.0][usize.wrap(random.next_int_below(5))]
+            // One as thin as `Shapes.create` makes nothing of, too.
+            let tall = [0.0, 0.25, 0.5, 1.8, 2.7][usize.wrap(random.next_int_below(5))]
+            // By the corner of four chunks.
+            let (x, z) = (14.0 + random.next_double() * 4.0, 14.0 + random.next_double() * 4.0)
+            let y = -61.0 + random.next_double() * 6.0
+            let b = Aabb.of(x - wide / 2.0, y, z - wide / 2.0, x + wide / 2.0, y + tall, z + wide / 2.0).deflate(1.0e-7)
+            let who = random.next_int_below(6)
+            let mover = Mover { y: y, fall: if who == 0 { 3.0 } else { 0.0 }, descending: who == 1, walks_on_snow: who == 2, stands_on_lava: who == 3 }
+            let near = m.colliders(f, one, b, mover)
+            let last: (i32, i32, i32)? = if near.is_empty() { none } else { some(near.at[0]) }
+            let hit = not near.is_empty()
+            let start = seed * 1000 + ask
+            ask_before(one.level.value, start)
+            ask_to(one, b, none)
+            let all = asked(one.level.value)
+            ask_before(one.level.value, start)
+            let same = m.colliders(f, one.level.value, b, mover)
+            check(same.at == near.at and asked(one.level.value) == all, "a box {wide} wide and {tall} high at {x}, {y}, {z} gathers otherwise than vanilla")
+            ask_before(one.level.value, start)
+            ask_to(one, b, last)
+            let want = asked(one.level.value)
+            let what = "seed {seed}, ask {ask}: a box {wide} wide and {tall} high at {x}, {y}, {z}, meeting {last}"
+            ask_before(one.level.value, start)
+            check(m.has_collider(f, one, b, mover) == hit, "{what}: is told otherwise block by block")
+            check(asked(one.level.value) == want, "{what}: block by block, asked for other chunks than vanilla:\n{asked(one.level.value)}\n{want}")
+            ask_before(one.level.value, start)
+            check(m.has_collider(f, one.level.value, b, mover) == hit, "{what}: is told otherwise")
+            check(asked(one.level.value) == want, "{what}: asked for other chunks than vanilla:\n{asked(one.level.value)}\n{want}")
+            // A move to there from up to a block off, `isEntityCollidingWithAnythingNew`.
+            let (dx, dy, dz) = (random.next_double() * 2.0 - 1.0, random.next_double() - 0.5, random.next_double() * 2.0 - 1.0)
+            let was = Aabb { min_x: b.min_x + dx, min_y: b.min_y + dy, min_z: b.min_z + dz, max_x: b.max_x + dx, max_y: b.max_y + dy, max_z: b.max_z + dz }
+            let first = first_anew(near, was)
+            ask_before(one.level.value, start)
+            ask_to(one, b, first)
+            let want_anew = asked(one.level.value)
+            ask_before(one.level.value, start)
+            check(m.collides_anew(f, one, b, mover, was) == (first != none), "{what}: from {dx}, {dy}, {dz} away, is told otherwise block by block")
+            check(asked(one.level.value) == want_anew, "{what}: from {dx}, {dy}, {dz} away, block by block, asked for other chunks than vanilla:\n{asked(one.level.value)}\n{want_anew}")
+            ask_before(one.level.value, start)
+            check(m.collides_anew(f, one.level.value, b, mover, was) == (first != none), "{what}: from {dx}, {dy}, {dz} away, is told otherwise")
+            check(asked(one.level.value) == want_anew, "{what}: from {dx}, {dy}, {dz} away, asked for other chunks than vanilla:\n{asked(one.level.value)}\n{want_anew}")
+            if first != none {
+                anew += 1
+                if want_anew != all {
+                    short_anew += 1
+                }
+            } else if hit {
+                stuck += 1
+            }
+            if not hit {
+                free += 1
+            } else {
+                met += 1
+                if want != all {
+                    short += 1
+                }
+            }
+        }
+    }
+    println("boxes: {free} free, {met} not, {short} of those with chunks past the first block met; {anew} moves met something new, {short_anew} of those with chunks past it, {stuck} only what they were in")
+    check(free > 300 and met > 1000 and short > 200 and anew > 300 and short_anew > 50 and stuck > 100, "too few boxes of one kind")
+    println("ok boxes")
+}
+
+// A server with Alice in it, creative, by day, and nothing else that lives.
+fn yard(v: Vanilla, folder: str) -> Rig {
+    let (made, _) = one_player(v, RsaKey.generate(1024), String(folder), String("Alice"))
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_griefing false"] {
+        rig.console("gamerule {rule}")
+    }
+    rig.console(String("difficulty normal"))
+    rig.console(String("time set 6000"))
+    rig.console(String("gamemode creative Alice"))
+    rig.console(String("tp Alice 0 -60 0"))
+    return rig
+}
+
+// The mobs summoned by `command`.
+fn summoned(rig: mut Rig, commands: List<String>) -> List<i32> {
+    let known = rig.server.mob_ids_for_test(0)
+    for c in commands {
+        rig.console(c.copy())
+    }
+    var ids = rig.server.mob_ids_for_test(0).filter(|id| not known.contains(id))
+    ids.sort()
+    return ids
+}
+
+// Where the parrot `id` takes the mob it follows to be, where its goal runs.
+fn follows_to(rig: mut Rig, id: i32) -> (f64, f64)? {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    let entries = goals.entries_for_test()
+    for i in 0..entries.len() {
+        let g = entries[i].2 else continue
+        if let Goal.FollowMob(f) = g {
+            if goals.running(i) and f.following != none {
+                return some((f.x, f.z))
+            }
+        }
+    }
+    return none
+}
+
+fn parrots(v: Vanilla) {
+    var rig = yard(v, "cal2897-parrots")
+    let cow = summoned(mut rig, [String("summon minecraft:cow 0 -60 6 \{NoAI:1b\}")])
+    check(cow.len() == 1, "{cow.len()} cows")
+    // Farther off than they look at her from.
+    rig.console(String("tp Alice 0 -60 -24"))
+    var all = List<String>()
+    for k in 0..12 {
+        all.push("summon minecraft:parrot {k % 4 * 2 - 3} -60 {k / 4 * 2 - 3}")
+    }
+    let flock = summoned(mut rig, all)
+    var told = 0
+    let (x, z) = (36.5, -26.5)
+    for _ in 0..30 {
+        rig.console(String("tp @e[type=minecraft:cow,limit=1] 0.5 -60 6.5"))
+        rig.console(String("execute as @e[type=minecraft:parrot] run tp @s 0.5 -60 1.5"))
+        // Till some follow it, then it's elsewhere, 45 blocks across.
+        var after = List<i32>()
+        for _ in 0..400 {
+            rig.tick()
+            after.clear()
+            for id in flock {
+                if follows_to(mut rig, id) != none {
+                    after.push(id)
+                }
+            }
+            if not after.is_empty() {
+                break
+            }
+        }
+        check(not after.is_empty(), String("no parrot follows the cow"))
+        rig.console("tp @e[type=minecraft:cow,limit=1] {x} -60 {z}")
+        // A goal's told its tick only every other one.
+        rig.tick_n(2)
+        for id in after {
+            if let at = follows_to(mut rig, id) {
+                check(at == (x, z), "the parrot {id} follows a cow at {at.0}, {at.1}, and it's at {x}, {z}")
+                told += 1
+            }
+        }
+    }
+    check(told > 20, "only {told} parrots still followed the cow once it was elsewhere")
+    stopped(mut rig)
+    println("ok parrots: {told} followed the cow where it went")
+}
+
+fn leavers(v: Vanilla) {
+    var rig = yard(v, "cal2897-leavers")
+    var held = 0
+    for round in 0..6 {
+        let bob = rig.join("Bob{round}")
+        rig.console("gamemode survival Bob{round}")
+        rig.console("tp Bob{round} 6.5 -60 {round}.5")
+        rig.accept_pending(bob)
+        let villager = summoned(mut rig, ["summon minecraft:villager 8.5 -60 {round}.5"])
+        check(villager.len() == 1, "{villager.len()} villagers")
+        rig.tick_n(2 + round)
+        rig.console("damage @e[type=minecraft:villager,limit=1] 1 minecraft:player_attack by Bob{round}")
+        // Till its sensor has seen who did, which it asks once in 20 ticks.
+        var seen_at: (f64, f64, f64)? = none
+        for _ in 0..22 {
+            rig.tick()
+            if let (_, x, y, z) = rig.server.mob_holds_for_test(0, villager[0], MEMORY_HURT_BY_ENTITY) {
+                seen_at = some((x, y, z))
+                break
+            }
+        }
+        let at = seen_at else panic("cal_2897: the villager of round {round} doesn't know who hurt it")
+        // It's held in the tick they leave in and for as long after as its sensor doesn't look again.
+        _ = leave_heard(mut rig, 0, bob)
+        var ticks = 1
+        loop {
+            let kept = rig.server.mob_holds_for_test(0, villager[0], MEMORY_HURT_BY_ENTITY) else break
+            check((kept.1, kept.2, kept.3) == at, "round {round}, {ticks} ticks after they left, what hurt the villager is at {kept.1}, {kept.2}, {kept.3}, not at {at.0}, {at.1}, {at.2}")
+            held += 1
+            rig.tick()
+            ticks += 1
+            check(ticks <= 21, "round {round}: the villager still knows who hurt it {ticks} ticks after they left")
+        }
+        rig.console(String("kill @e[type=minecraft:villager]"))
+        rig.tick_n(25)
+    }
+    check(held > 60, "only {held} ticks with who hurt it held")
+    stopped(mut rig)
+    println("ok leavers: who hurt it held for {held} ticks after they left")
+}
+
+// The partner the animal `id` breeds with and how far it is along, where its goal runs.
+fn breeds_with(rig: mut Rig, id: i32) -> (i32, i32)? {
+    let (goals, _, _) = rig.server.mob_goals_for_test(0, id)
+    let entries = goals.entries_for_test()
+    for i in 0..entries.len() {
+        let g = entries[i].2 else continue
+        if let Goal.Breed(b) = g {
+            if goals.running(i) {
+                if let p = b.partner {
+                    return some((p, b.love_time))
+                }
+            }
+        }
+    }
+    return none
+}
+
+fn partners(v: Vanilla) {
+    var rig = yard(v, "cal2897-partners")
+    var far = 0
+    var young = 0
+    for round in 0..4 {
+        for kind in ["cow", "sheep", "horse"] {
+            let tame = if kind == "horse" { ",Tame:1b" } else { "" }
+            let pair = summoned(mut rig, [
+                "summon minecraft:{kind} 5.5 -60 {round}.5 \{InLove:600{tame}\}",
+                "summon minecraft:{kind} 9.5 -60 {round}.5 \{InLove:600{tame},Tags:[\"goes\"]\}",
+            ])
+            check(pair.len() == 2, "{pair.len()} of {kind}")
+            let (stays, goes) = (pair[0], pair[1])
+            var ticks = 0
+            while breeds_with(mut rig, stays) == none or breeds_with(mut rig, goes) == none {
+                rig.tick()
+                ticks += 1
+                check(ticks < 40, "the {kind} of round {round} don't breed")
+            }
+            // Taken 45 blocks off, then back.
+            rig.console(String("tp @e[tag=goes,limit=1] 40.5 -60 -30.5"))
+            for t in 1..=30 {
+                rig.tick()
+                let (with, _) = breeds_with(mut rig, stays) ?? panic("cal_2897: the {kind} of round {round} gave its partner up {t} ticks after it went")
+                let (back, _) = breeds_with(mut rig, goes) ?? panic("cal_2897: the {kind} taken off in round {round} gave its partner up after {t} ticks")
+                check(with == goes and back == stays, "the {kind} of round {round} have other partners")
+                far += 1
+            }
+            let known = rig.server.mob_ids_for_test(0)
+            rig.console(String("execute at @e[tag=!goes,type=!player,sort=nearest,limit=1,x=5.5,y=-60,z=0.5] run tp @e[tag=goes,limit=1] ~1 ~ ~"))
+            for _ in 0..90 {
+                rig.tick()
+                if rig.server.mob_ids_for_test(0).len() > known.len() {
+                    young += 1
+                    break
+                }
+            }
+            rig.console(String("kill @e[type=!player]"))
+            rig.tick_n(25)
+        }
+    }
+    check(young == 12, "{young} of 12 pairs bred once they were together again")
+    stopped(mut rig)
+    println("ok partners: {far} ticks with one far off, {young} young")
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let block_registry = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluid_registry = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[block_registry].copy(), r.builtin[fluid_registry].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("facts: {e}"),
+    }
+    boxes(f, r)
+    let v = load_vanilla_data()
+    parrots(v)
+    leavers(v)
+    partners(v)
+    println("ok")
+}

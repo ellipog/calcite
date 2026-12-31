@@ -1,0 +1,873 @@
+module rig.long_run
+
+// Runs a server for hours with bots that join, leave, die, change dimension and cross regions, and
+// says whether it held up (CAL-2804). It starts the server program in a folder of its own and types
+// into its console. Most of the bots are in survival on the ground near one of `--places` places 1,024
+// blocks apart, or at one of two in the Nether or in the End, where mobs kill some of them. The
+// others, about one in seven, fly in creative mode from place to place, so regions join and part all
+// the time. Each bot leaves after some minutes and comes back a little later. They also chat and use
+// the commands of the sample plugins, if those are in the folder. The first bots, `--explorers`, stay
+// and only fly on over land no one has been to, each on a line of its own (CAL-2692).
+//
+//     calx run --release src/rig/long_run.calx -- --server PATH --dir DIR --minutes 240
+//
+// Once a minute it writes a line to DIR/minutes.tsv, with the machine's load, the server's memory, open
+// files and threads, and what the bots did. Every few minutes, `--report`, it writes one to
+// DIR/reports.tsv with the load, how long the ticks since the last one took and how many of them went
+// by region. A fifth of the way
+// through, it restarts the server in place with the players kept. A quarter of the way through, it
+// stops the server and starts it again, so that the rest is one long life of the server to see its
+// memory over. At the end it stops the server, starts it again on the same world and stops it once
+// more.
+//
+// It exits with 1 if:
+// - the server's process ended or changed other than by those restarts, or wrote a panic or an error,
+// - a tick took over 5 seconds, no report came, or a bot got nothing for 30 seconds,
+// - one that explores got no new land for 30 seconds,
+// - a bot was disconnected other than by the stop,
+// - fewer than half of the ticks went by region, or few regions came and went,
+// - the memory, open files or threads kept growing after the last server's first hour,
+// - the world didn't load again with what was put in it.
+
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
+import protocol.chat.{LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ClientboundForgetLevelChunk, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundConfigurationAcknowledged, ServerboundMovePlayerPos, ServerboundPlayerLoaded}
+import protocol.state.{State, Bound}
+import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
+import std.cli.{cli}
+import std.fs.{append_text, exists, list, make_dir_all, read_text, write_text}
+import std.io.{flush}
+import std.math.{cos, sin}
+import std.net.{Net, Conn, Event}
+import std.process.{Child, Command, Stdio, exit}
+import std.random.{Random}
+import std.time.{Instant}
+
+const TICK_NS: u64 = 50000000
+const APART: i64 = 1024
+const ON_GROUND: u8 = 1
+// The longest a tick may take, in milliseconds.
+const STALL_MS: f64 = 5000.0
+// What memory, open files and threads may grow by over the quarters of the samples.
+const MAY_GROW: f64 = 1.1
+
+@cli(name: "long_run")
+struct Args {
+    /// The server program.
+    server: String
+    /// The server's folder, made if it isn't there.
+    dir: String
+    /// How long the bots play.
+    minutes: i64 = 240
+    /// How many bots there are.
+    bots: usize = 40
+    /// The server's port.
+    port: usize = 25711
+    /// What the bots' choices start from.
+    seed: u64 = 1
+    /// The server's view and simulation distance.
+    view: i64 = 8
+    /// Lines added to a new calcite.properties, with `;` between.
+    settings: String = ""
+    /// The seconds between two reports of the tick times.
+    report: i64 = 300
+    /// How many of a hundred things a bot does are flights to another place. With 10 of them about 6 of
+    /// 40 bots are in the air at a time, and with 32 about 17, which keeps four processors busy with
+    /// chunks alone.
+    flights: u64 = 10
+    /// How many places in the Overworld the bots are near. The mobs about each of them take most of the
+    /// tick.
+    places: i64 = 8
+    /// How many of the bots only fly on over new land.
+    explorers: usize = 2
+}
+
+struct Counts {
+    joins: i64 = 0
+    leaves: i64 = 0
+    kicks: i64 = 0
+    closed: i64 = 0
+    deaths: i64 = 0
+    respawns: i64 = 0
+    dimensions: i64 = 0
+    moves: i64 = 0
+    flights: i64 = 0
+    commands: i64 = 0
+    chunks: i64 = 0
+    // A bot in play that got nothing for 30 seconds.
+    silent: i64 = 0
+    // One that explores got no new land for 30 seconds.
+    stuck: i64 = 0
+    // The blocks those have flown together.
+    explored: i64 = 0
+    // How often a bot was sent back to the configuration and into play again, over one connection.
+    again: i64 = 0
+    reasons: List<(String, i64)> = []
+}
+
+struct Bot {
+    index: usize
+    conn: Conn? = none
+    codec: Codec
+    state: State = State.Login
+    compression: i32 = -1
+    // What to answer once the first chunks are in.
+    held: List<List<u8>> = []
+    placed: bool = false
+    loaded: bool = false
+    // It has been in play over this connection.
+    played: bool = false
+    chunks: i64 = 0
+    // The chunks it was sent and not told to forget. It doesn't go where it has none, as a player's
+    // game doesn't, or the server would wait for each chunk it flies into.
+    has: Set<(i32, i32)> = Set()
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    dx: f64 = 0.0
+    dz: f64 = 0.0
+    flies: bool = false
+    // Where it flies to.
+    to: f64 = 0.0
+    // It only flies on over new land, and when it last did.
+    explores: bool = false
+    went_at: i64 = 0
+    // The ticks, of the bots' own clock, at which it joins, leaves, does something else, respawns,
+    // chats, and last got something.
+    joins_at: i64 = 0
+    leaves_at: i64 = 0
+    acts_at: i64 = 0
+    respawns_at: i64? = none
+    chats_at: i64 = 0
+    heard_at: i64 = 0
+    turns_at: i64 = 0
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+// The reason a disconnect gives, as its JSON.
+fn reason_of(r: mut Reader) -> String {
+    return match ClientboundDisconnect.read(mut r) {
+        ok(d) => d.reason.to_json(),
+        err(_) => String("an unreadable reason"),
+    }
+}
+
+fn minutes_from(random: mut Random, least: i64, most: i64) -> i64 {
+    return random.range(least * 1200, most * 1200)
+}
+
+impl Bot {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if let conn = self.conn { net.write(conn, self.codec.encode(p)!) }
+    }
+
+    fn join(mut self, net: Net, port: u16, now: i64, random: mut Random) {
+        self.conn = some(net.connect("127.0.0.1", port)!)
+        self.codec = Codec.new()
+        self.state = State.Login
+        self.compression = -1
+        self.held.clear()
+        self.placed = false
+        self.loaded = false
+        self.played = false
+        self.chunks = 0
+        self.has.clear()
+        self.respawns_at = none
+        self.heard_at = now
+        self.leaves_at = now + minutes_from(mut random, 2, 20)
+        self.acts_at = now + 200
+        self.chats_at = now + random.range(200, 1200)
+        self.went_at = now
+        if self.explores {
+            self.leaves_at = i64.MAX
+            // Not the plugins' commands, which could take it elsewhere.
+            self.chats_at = i64.MAX
+            if self.flies { self.acts_at = i64.MAX }
+        }
+        self.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
+        let hello = packet(ServerboundHello { name: "bot{self.index}", profile_id: Uuid.new(0, 0) }, State.Login)
+        self.send(net, hello)
+    }
+
+    // It's gone, and comes back in a while.
+    fn gone(mut self, now: i64, random: mut Random) {
+        self.conn = none
+        self.placed = false
+        self.loaded = false
+        self.joins_at = now + random.range(100, 1200)
+    }
+
+    fn kicked(self, reason: String, counts: mut Counts) {
+        counts.kicks += 1
+        println("bot{self.index} was kicked: {reason}")
+        for seen in mut counts.reasons {
+            if seen.0 == reason {
+                seen.1 += 1
+                return
+            }
+        }
+        counts.reasons.push((reason.copy(), 1))
+    }
+
+    fn turn(mut self, random: mut Random) {
+        let angle = random.uniform(0.0, 6.283185307179586)
+        self.dx = 0.2 * cos(angle)
+        self.dz = 0.2 * sin(angle)
+    }
+
+    fn handle(mut self, net: Net, now: i64, counts: mut Counts, random: mut Random) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(_) => {
+                    self.kicked(String("a packet that didn't decode"), mut counts)
+                    if let conn = self.conn { net.close(conn) }
+                    self.gone(now, mut random)
+                    return
+                },
+            }
+            self.heard_at = now
+            var r = Reader.new(body)
+            let name = packet_names(self.state, Bound.Clientbound)[usize.wrap(r.varint()!)].copy()
+            match self.state {
+                State.Login => {
+                    if name == "setup_compression" {
+                        self.compression = r.varint()!
+                    } else if name == "login_finished" {
+                        let fin = ClientboundLoginFinished.read(mut r)!
+                        self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                        if (fin.options & FLAG_COMPRESSION) != 0 and self.compression >= 0 {
+                            self.codec.start_compression(self.compression)
+                        }
+                        self.state = State.Configuration
+                        let info = ClientInformation { language: "en_us", view_distance: 32, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+                        self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+                    } else if name == "login_disconnect" {
+                        self.kicked(String("turned away at login"), mut counts)
+                    }
+                },
+                State.Configuration => {
+                    if name == "select_known_packs" {
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+                    } else if name == "finish_configuration" {
+                        self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                        self.state = State.Play
+                        if self.played { counts.again += 1 } else { counts.joins += 1 }
+                        self.played = true
+                    } else if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Configuration))
+                    } else if name == "disconnect" {
+                        self.kicked(reason_of(mut r), mut counts)
+                    }
+                },
+                State.Play => {
+                    if name == "keep_alive" {
+                        self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play))
+                    } else if name == "player_position" {
+                        let teleport = r.varint()!
+                        let (x, y, z) = (r.f64()!, r.f64()!, r.f64()!)
+                        // Sent back a step: it ran into something, so it goes another way.
+                        if (x - self.x).abs() + (z - self.z).abs() < 8.0 and not self.flies { self.turn(mut random) }
+                        self.x = x
+                        self.y = y
+                        self.z = z
+                        let accept = packet(ServerboundAcceptTeleportation { teleport_id: teleport, x: x, y: y, z: z, y_rot: 0.0, x_rot: 0.0 }, State.Play)
+                        if self.chunks == 0 {
+                            self.held.push(accept)
+                        } else {
+                            self.send(net, accept)
+                            self.placed = true
+                        }
+                    } else if name == "level_chunk_with_light" {
+                        self.chunks += 1
+                        counts.chunks += 1
+                        let at = (r.i32()!, r.i32()!)
+                        self.has.insert(at)
+                    } else if name == "forget_level_chunk" {
+                        let gone = ClientboundForgetLevelChunk.read(mut r)!
+                        self.has.remove((gone.pos.x, gone.pos.z))
+                    } else if name == "chunk_batch_finished" {
+                        while not self.held.is_empty() {
+                            let answer = self.held.remove(0)
+                            self.send(net, answer)
+                            self.placed = true
+                        }
+                        self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0 }, State.Play))
+                    } else if name == "respawn" {
+                        // Another dimension, or back from the dead: the client says when it has loaded.
+                        self.loaded = false
+                        self.has.clear()
+                    } else if name == "start_configuration" {
+                        // Back to the configuration: it plays on once it's placed again.
+                        self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+                        self.state = State.Configuration
+                        self.placed = false
+                        self.loaded = false
+                        self.held.clear()
+                        self.chunks = 0
+                        self.has.clear()
+                    } else if name == "player_combat_kill" {
+                        counts.deaths += 1
+                        self.respawns_at = some(now + random.range(5, 100))
+                    } else if name == "disconnect" {
+                        self.kicked(reason_of(mut r), mut counts)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Whether it has the chunk at these blocks.
+    fn has_at(self, x: f64, z: f64) -> bool {
+        return self.has.contains((i32.saturate((x / 16.0).floor()), i32.saturate((z / 16.0).floor())))
+    }
+
+    // A tick of the client's.
+    fn tick(mut self, net: Net, now: i64, counts: mut Counts, random: mut Random) {
+        if self.conn == none or not self.placed {
+            self.went_at = now
+            return
+        }
+        match self.state {
+            State.Play => {},
+            _ => return,
+        }
+        if let at = self.respawns_at {
+            if now >= at {
+                self.respawns_at = none
+                self.placed = false
+                // Its new place comes with the chunks it has, or before the first of them.
+                counts.respawns += 1
+                self.send(net, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+                self.placed = true
+            }
+            self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+            return
+        }
+        if not self.loaded {
+            self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
+            self.loaded = true
+        }
+        if self.flies {
+            let step = (self.to - self.x).max(-1.0).min(1.0)
+            if self.has_at(self.x + step, self.z) {
+                self.x += step
+                self.went_at = now
+                if self.explores { counts.explored += 1 }
+            }
+        } else {
+            if now >= self.turns_at {
+                self.turns_at = now + random.range(60, 400)
+                self.turn(mut random)
+            }
+            if self.has_at(self.x + self.dx, self.z + self.dz) {
+                self.x += self.dx
+                self.z += self.dz
+            }
+        }
+        let step = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: if self.flies { 0 } else { ON_GROUND } }, State.Play)
+        self.send(net, step)
+        if now >= self.chats_at {
+            self.chats_at = now + random.range(200, 2400)
+            self.say(net, now, mut counts, mut random)
+        }
+        self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    // A line of chat, or a command of one of the sample plugins.
+    fn say(mut self, net: Net, now: i64, counts: mut Counts, random: mut Random) {
+        let said = match random.below(6) {
+            0 => String("sethome base"),
+            1 => String("home base"),
+            2 => "tpa bot{random.below(40)}",
+            3 => String("tpaccept"),
+            _ => String(),
+        }
+        if said.is_empty() {
+            let line = ServerboundChat { message: "hello from bot {self.index}", time_stamp: now * 50, salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }
+            self.send(net, packet(line, State.Play))
+            return
+        }
+        counts.commands += 1
+        self.send(net, packet(ServerboundChatCommand { command: said }, State.Play))
+    }
+}
+
+// Sends the bot to where it starts to explore, above the highest mountains.
+fn explore(bot: mut Bot, server: Child, now: i64) {
+    let me = "bot{bot.index}"
+    let i = i64.wrap(bot.index)
+    bot.flies = true
+    bot.to = 20000000.0
+    bot.went_at = now
+    bot.acts_at = i64.MAX
+    server.write_text("gamemode creative {me}\nexecute in minecraft:overworld run tp {me} {12000 + 1500 * i} 300 {6000 + 1500 * i}\n")!
+}
+
+// What the bot does next, typed into the console: to the ground near a place, to the Nether or the
+// End, up to fly to another place, or dead.
+fn act(bot: mut Bot, server: Child, now: i64, flights: u64, places: i64, counts: mut Counts, random: mut Random) {
+    let me = "bot{bot.index}"
+    let place = random.range(0, places)
+    let was_flying = bot.flies
+    let roll = random.below(100)
+    bot.acts_at = now + minutes_from(mut random, 1, 5)
+    var typed = List<String>()
+    if roll < 8 {
+        typed.push("kill {me}")
+    } else if roll < 8 + flights {
+        bot.flies = true
+        bot.to = f64.nearest(place * APART)
+        counts.flights += 1
+        typed.push("gamemode creative {me}")
+        // From where it is, or from another place if it isn't in the Overworld.
+        typed.push("execute in minecraft:overworld run tp {me} {random.range(0, places) * APART} 210 {random.range(-40, 41)}")
+        bot.acts_at = now + minutes_from(mut random, 2, 8)
+    } else if roll < 20 + flights {
+        bot.flies = false
+        counts.dimensions += 1
+        typed.push("execute in minecraft:the_nether run spreadplayers {random.range(0, 2) * APART} 0 0 24 under 110 false {me}")
+    } else if roll < 26 + flights {
+        bot.flies = false
+        counts.dimensions += 1
+        typed.push("execute in minecraft:the_end run spreadplayers 0 0 0 40 false {me}")
+    } else {
+        bot.flies = false
+        counts.moves += 1
+        typed.push("execute in minecraft:overworld run spreadplayers {place * APART} 0 0 40 false {me}")
+    }
+    if was_flying and not bot.flies { typed.push("gamemode survival {me}") }
+    for line in typed { server.write_text("{line}\n")! }
+}
+
+// How many bots are in play.
+fn playing(bots: List<Bot>) -> i64 {
+    var n: i64 = 0
+    for b in bots { if b.conn != none and b.placed { n += 1 } }
+    return n
+}
+
+fn prepare(args: Args) {
+    let dir = args.dir.copy()
+    make_dir_all(dir.copy())!
+    if exists("{dir}/server.properties") { return }
+    write_text("{dir}/eula.txt", "eula=true\n")!
+    let more = args.settings.replace(";", "\n")
+    write_text("{dir}/calcite.properties", "heartbeat=false\nauto-update=off\nconsole-dashboard=off\nprofile-upload=false\n{more}\n")!
+    write_text("{dir}/server.properties", "server-ip=127.0.0.1\nserver-port={args.port}\nonline-mode=false\nspawn-protection=0\nlevel-seed=20261207\nview-distance={args.view}\nsimulation-distance={args.view}\nmax-players={args.bots + 5}\nallow-flight=true\ndifficulty=normal\npause-when-empty-seconds=-1\nmax-tick-time=60000\n")!
+}
+
+fn start(args: Args) -> Child {
+    return Command.new(args.server.copy()).args(["--nogui"]).env("CALCITE_REGION_REPORT", "{args.report}").dir(args.dir.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this().spawn()!
+}
+
+// What the server wrote that a healthy one doesn't.
+fn is_bad(line: String) -> bool {
+    for word in ["panic", "PANIC", "/ERROR]", " ERROR", "/FATAL]", "Exception", "assert", "out of memory", "quarantin", "crash report", "after the crash"] {
+        if line.contains(word) { return true }
+    }
+    return false
+}
+
+struct Console {
+    file: String
+    bad: List<String> = []
+    // The region reports not looked at yet.
+    reports: List<String> = []
+    // How often the server said it can't keep up.
+    behind: i64 = 0
+    // Lines about a restart are shown.
+    shows_restart: bool = false
+}
+
+impl Console {
+    fn take(mut self, line: String) {
+        append_text(self.file.copy(), "{line}\n")!
+        if is_bad(line) {
+            self.bad.push(line.copy())
+            if self.bad.len() <= 200 { println("server: {line}") }
+        }
+        if line.contains("Region report: ") { self.reports.push(line.copy()) }
+        if line.contains("Can't keep up") { self.behind += 1 }
+        if self.shows_restart and line.to_lower_root().contains("restart") { println("server: {line}") }
+    }
+
+    // Reads until a line has `text`, or false if the server ended or `seconds` went by.
+    fn until(mut self, server: Child, text: str, seconds: f64) -> bool {
+        let began = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(began) < seconds {
+            if let line = server.read_line(250) {
+                self.take(line.copy())
+                if line.contains(text) { return true }
+            } else if server.ended() {
+                return false
+            }
+        }
+        return false
+    }
+
+    // Stops the server and reads the rest. False if it takes over ten minutes or fails.
+    fn stop(mut self, server: mut Child) -> bool {
+        server.write_text("stop\n")!
+        let began = unsafe { Instant.now() }
+        while not server.ended() {
+            if unsafe { Instant.now() }.secs_since(began) > 600.0 {
+                println("the server was still running ten minutes after stop")
+                server.kill()
+                return false
+            }
+            if let line = server.read_line(500) { self.take(line) }
+        }
+        let status = server.wait().status
+        if not status.success() { println("the server's exit status: {status}") }
+        return status.success()
+    }
+}
+
+// The value of `name` in /proc/PID/status, as a number.
+fn status_of(pid: u32, name: str) -> i64 {
+    let text = match read_text("/proc/{pid}/status") {
+        ok(some(t)) => t,
+        _ => return -1,
+    }
+    for line in text.lines() {
+        if line.starts_with(name) {
+            for word in line[name.len()..].split_whitespace() {
+                if let n = i64.parse(word.copy()) { return n }
+            }
+        }
+    }
+    return -1
+}
+
+// The machine's load over the last minute, all its programs' and not just the server's.
+fn load_now() -> String {
+    return match read_text("/proc/loadavg") {
+        ok(some(t)) => t.split(" ")[0].copy(),
+        _ => String("?"),
+    }
+}
+
+// How many files the process has open.
+fn files_of(pid: u32) -> i64 {
+    return match list("/proc/{pid}/fd") {
+        ok(all) => i64.wrap(all.len()),
+        err(_) => -1,
+    }
+}
+
+// The process that runs the server: with `crash-guard`, the child of the one started here, and
+// while the server restarts in place, the older of its children.
+fn server_pid(started: u32) -> u32 {
+    let text = match read_text("/proc/{started}/task/{started}/children") {
+        ok(some(t)) => t,
+        _ => return started,
+    }
+    for word in text.split_whitespace() {
+        if let pid = u32.parse(word.copy()) { return pid }
+    }
+    return started
+}
+
+// The number after `name` in `line`.
+fn number_after(line: String, name: str) -> f64 {
+    let at = line.find(name) else return -1.0
+    let rest = line[at + name.len()..].split(",")
+    return f64.parse(rest[0].split_whitespace()[0].copy()) ?? -1.0
+}
+
+// The CPU time the process has used, in seconds.
+fn cpu_of(pid: u32) -> f64 {
+    let text = match read_text("/proc/{pid}/stat") {
+        ok(some(t)) => t,
+        _ => return -1.0,
+    }
+    let at = text.find_last(")") else return -1.0
+    let words = text[at + 1..].split_whitespace()
+    if words.len() < 13 { return -1.0 }
+    return f64.nearest((i64.parse(words[11].copy()) ?? 0) + (i64.parse(words[12].copy()) ?? 0)) / 100.0
+}
+
+fn middle(values: List<i64>) -> i64 {
+    var sorted = values.copy()
+    sorted.sort()
+    return sorted[sorted.len() / 2]
+}
+
+// Whether what was measured each minute kept growing: the middle one of each quarter is over the
+// quarter's before it, and the last is over the first by more than `MAY_GROW`.
+fn keeps_growing(what: str, values: List<i64>) -> bool {
+    if values.len() < 20 {
+        println("{what}: {values.len()} minutes after the first hour, too few to tell if it grows")
+        return false
+    }
+    var quarters = List<i64>()
+    for q in 0..4usize { quarters.push(middle(values[values.len() * q / 4..values.len() * (q + 1) / 4])) }
+    println("{what} over the quarters of {values.len()} minutes: {quarters[0]}, {quarters[1]}, {quarters[2]}, {quarters[3]}")
+    return quarters[1] > quarters[0] and quarters[2] > quarters[1] and quarters[3] > quarters[2] and f64.nearest(quarters[3]) > f64.nearest(quarters[0]) * MAY_GROW
+}
+
+// What the last server used, a value a minute from an hour after it started.
+struct Used {
+    since: i64 = 0
+    memory: List<i64> = []
+    files: List<i64> = []
+    threads: List<i64> = []
+}
+
+// Asks the server if the block and the score put in the world are there still.
+fn has_marks(server: Child, console: mut Console) -> bool {
+    server.write_text("execute in minecraft:overworld if block 3 250 3 minecraft:gold_block run say the block is there\nexecute if score long minutes matches 60 run say the score is there\n")!
+    let block = console.until(server, "the block is there", 30.0)
+    let score = console.until(server, "the score is there", 30.0)
+    println("the block is there: {block}, the score is there: {score}")
+    return block and score
+}
+
+pub fn main() {
+    let args = Args.parse()
+    prepare(args)
+    var random = Random.new(args.seed)
+    var console = Console { file: "{args.dir}/console.txt" }
+    let table = "{args.dir}/minutes.tsv"
+    if not exists(table.copy()) { write_text(table.copy(), "minute\tload\tprocess\tmemory MB\tmost MB\tfiles\tthreads\tCPU s\tonline\tjoins\tagain\tleaves\tkicks\tclosed\tsilent\tdeaths\trespawns\tdimensions\tmoves\tflights\tcommands\tchunks\tbehind\texplored\tstuck\n")! }
+    let reports = "{args.dir}/reports.tsv"
+    write_text(reports.copy(), "minute\tload\tprocess\tmemory MB\tfiles\tthreads\tticks\tmedian ms\tp99 ms\tworst ms\tticks by region\n")!
+    var server = start(args)
+    if not console.until(server, "Done (", 300.0) {
+        println("the server didn't start")
+        exit(1)
+    }
+    var pid = server_pid(server.id())
+    println("the server is up, process {pid}, started by {server.id()}, and {args.explorers} of {args.bots} bots explore")
+    flush()
+    for line in ["gamerule respawn_radius 0", "gamerule send_command_feedback false", "time set noon", "forceload add 0 0", "setblock 3 250 3 minecraft:gold_block", "scoreboard objectives add minutes dummy", "scoreboard players set long minutes 60"] { server.write_text("{line}\n")! }
+    let net = Net.new()!
+    let port = u16.wrap(args.port)
+    var counts = Counts()
+    var bots = List<Bot>()
+    for i in 0..args.bots { bots.push(Bot { index: i, codec: Codec.new(), joins_at: 40 * i64.wrap(i), explores: i < args.explorers }) }
+    let began = unsafe { Instant.now() }
+    var now: i64 = 0
+    var next: u64 = 0
+    let end = args.minutes * 1200
+    let in_place = end / 5
+    let whole = end / 4
+    var fine = true
+    var problems = List<String>()
+    var used = Used()
+    // When the restart in place was asked for, and how many bots were in play then.
+    var asked: i64? = none
+    var asked_with: i64 = 0
+    // The ticks by region the process had counted at its last report, and which process that was.
+    var counted: f64 = 0.0
+    var counted_of = pid
+    var all_ticks: f64 = 0.0
+    var by_region: f64 = 0.0
+    // The most regions a process had seen come and go.
+    var came: f64 = 0.0
+    var went: f64 = 0.0
+    var report_at: i64 = 0
+    while now < end {
+        let elapsed = unsafe { Instant.now() }.nanos_since(began)
+        var events = List<Event>()
+        net.poll(if next > elapsed { i64.wrap((next - elapsed + 999999) / 1000000) } else { 0 }, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    for i in 0..bots.len() {
+                        if bots[i].conn == some(c) { _ = bots[i].codec.read_from(net, c) }
+                    }
+                },
+                Event.Closed(c) => {
+                    for i in 0..bots.len() {
+                        if bots[i].conn == some(c) {
+                            bots[i].handle(net, now, mut counts, mut random)
+                            counts.closed += 1
+                            bots[i].gone(now, mut random)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        for i in 0..bots.len() {
+            if bots[i].conn != none { bots[i].handle(net, now, mut counts, mut random) }
+        }
+        while let line = server.read_line(0) { console.take(line) }
+        if server.ended() {
+            problems.push("the server ended by itself in minute {now / 1200}")
+            fine = false
+            break
+        }
+        for line in console.reports {
+            if pid != counted_of {
+                counted = 0.0
+                counted_of = pid
+            }
+            let regional = number_after(line, "apart-ticks=")
+            // One of the process before, if it's more than this one has counted.
+            let more = if regional < counted { regional } else { regional - counted }
+            counted = regional
+            let ticks = number_after(line, "Region report: ")
+            let worst = number_after(line, "worst ")
+            all_ticks += ticks
+            came = came.max(number_after(line, "created="))
+            went = went.max(number_after(line, "retired="))
+            by_region += more
+            report_at = now
+            append_text(reports.copy(), "{now / 1200}\t{load_now()}\t{pid}\t{status_of(pid, "VmRSS:") / 1024}\t{files_of(pid)}\t{status_of(pid, "Threads:")}\t{ticks:.0}\t{number_after(line, "median "):.1}\t{number_after(line, "p99 "):.1}\t{worst:.1}\t{more:.0}\n")!
+            if worst > STALL_MS { problems.push("a tick took {worst:.0} ms before minute {now / 1200}, with the machine's load at {load_now()}") }
+        }
+        console.reports.clear()
+        let after = unsafe { Instant.now() }.nanos_since(began)
+        if after < next { continue }
+        next = if next + TICK_NS < after { after } else { next + TICK_NS }
+        now += 1
+        if now == in_place {
+            asked = some(now)
+            asked_with = playing(bots)
+            console.shows_restart = true
+            println("minute {now / 1200}: restart in place with {asked_with} bots in play, process {pid}")
+            server.write_text("restart\n")!
+        }
+        if now % 20 == 0 {
+            let is = server_pid(server.id())
+            if is != pid {
+                if let at = asked {
+                    println("the server is process {is} now, {(now - at) / 20} s after restart, with {playing(bots)} bots in play")
+                    asked = none
+                    report_at = now
+                } else {
+                    problems.push("the server's process changed from {pid} to {is} by itself in minute {now / 1200}")
+                }
+                pid = is
+            } else if let at = asked {
+                if now - at > 1200 {
+                    problems.push("the server was still process {pid} a minute after restart")
+                    asked = none
+                }
+            }
+        }
+        if now == whole {
+            println("minute {now / 1200}: stop and start with {playing(bots)} bots in play, process {pid}")
+            fine = console.stop(mut server)
+            for i in 0..bots.len() {
+                if let conn = bots[i].conn { net.close(conn) }
+                bots[i].gone(now, mut random)
+            }
+            if not fine {
+                problems.push("the server didn't stop")
+                break
+            }
+            server = start(args)
+            if not console.until(server, "Done (", 300.0) or not has_marks(server, mut console) {
+                problems.push("the world didn't load again")
+                fine = false
+                break
+            }
+            pid = server_pid(server.id())
+            used = Used { since: now }
+            report_at = now
+            println("the server is up again, process {pid}")
+            flush()
+        }
+        if now - report_at > args.report * 50 {
+            problems.push("no report came for {(now - report_at) / 20} s before minute {now / 1200}")
+            report_at = now
+        }
+        for i in 0..bots.len() {
+            if bots[i].conn == none {
+                if now >= bots[i].joins_at { bots[i].join(net, port, now, mut random) }
+                continue
+            }
+            if now >= bots[i].leaves_at {
+                counts.leaves += 1
+                if let conn = bots[i].conn { net.close(conn) }
+                bots[i].gone(now, mut random)
+                continue
+            }
+            if now - bots[i].heard_at > 600 {
+                counts.silent += 1
+                println("bot{i} got nothing for 30 s in minute {now / 1200}, with the machine's load at {load_now()}")
+                bots[i].heard_at = now
+            }
+            bots[i].tick(net, now, mut counts, mut random)
+            if bots[i].explores {
+                if bots[i].placed and bots[i].respawns_at == none and now >= bots[i].acts_at { explore(mut bots[i], server, now) }
+                if bots[i].flies and now - bots[i].went_at > 600 {
+                    counts.stuck += 1
+                    println("bot{i} got no new land for 30 s in minute {now / 1200}, at {bots[i].x:.0} {bots[i].z:.0}, with the machine's load at {load_now()}")
+                    bots[i].went_at = now
+                }
+                continue
+            }
+            if bots[i].placed and bots[i].respawns_at == none and now >= bots[i].acts_at { act(mut bots[i], server, now, args.flights, args.places, mut counts, mut random) }
+        }
+        // The weather and the time change on their own; a storm now and then, and night comes sooner.
+        if now % 24000 == 12000 { server.write_text("weather {["rain", "thunder", "clear"][random.index(3)]}\ntime set night\n")! }
+        if now % 1200 == 0 {
+            let memory = status_of(pid, "VmRSS:") / 1024
+            let files = files_of(pid)
+            let threads = status_of(pid, "Threads:")
+            if now - used.since > 72000 {
+                used.memory.push(memory)
+                used.files.push(files)
+                used.threads.push(threads)
+            }
+            append_text(table.copy(), "{now / 1200}\t{load_now()}\t{pid}\t{memory}\t{status_of(pid, "VmHWM:") / 1024}\t{files}\t{threads}\t{cpu_of(pid):.0}\t{playing(bots)}\t{counts.joins}\t{counts.again}\t{counts.leaves}\t{counts.kicks}\t{counts.closed}\t{counts.silent}\t{counts.deaths}\t{counts.respawns}\t{counts.dimensions}\t{counts.moves}\t{counts.flights}\t{counts.commands}\t{counts.chunks}\t{console.behind}\t{counts.explored}\t{counts.stuck}\n")!
+            flush()
+        }
+    }
+    if fine {
+        let stopped = console.stop(mut server)
+        println("stopped: {stopped}")
+        if stopped {
+            server = start(args)
+            let up = console.until(server, "Done (", 300.0) and has_marks(server, mut console)
+            println("the world loads again: {up}")
+            if not up { problems.push("the world didn't load again at the end") }
+            if not console.stop(mut server) { problems.push("the server didn't stop after it loaded the world again") }
+        } else {
+            problems.push("the server didn't stop at the end")
+        }
+    } else {
+        server.kill()
+        _ = server.wait()
+    }
+    println("joins {counts.joins}, sent back to configuration {counts.again}, leaves {counts.leaves}, kicks {counts.kicks}, closed {counts.closed}, silent {counts.silent}, deaths {counts.deaths}, respawns {counts.respawns}, dimension changes {counts.dimensions}, moves {counts.moves}, flights {counts.flights}, commands {counts.commands}, chunks {counts.chunks}, blocks explored {counts.explored}")
+    for (reason, n) in counts.reasons { println("kicked {n} times: {reason}") }
+    println("ticks {all_ticks:.0}, by region {by_region:.0}, regions that came {came:.0} and went {went:.0}, said it can't keep up {console.behind} times")
+    if by_region * 2.0 < all_ticks or all_ticks == 0.0 { problems.push("fewer than half of the ticks went by region") }
+    // The bots that explore are far enough apart for that without any of the others.
+    let least = f64.nearest((args.minutes / 10).max(1))
+    if came < least or went < least { problems.push("only {came:.0} regions came and {went:.0} went, of at least {least:.0}") }
+    if counts.kicks + counts.closed > 0 { problems.push("{counts.kicks + counts.closed} times a bot was disconnected") }
+    if counts.silent > 0 { problems.push("{counts.silent} times a bot got nothing for 30 s") }
+    if counts.stuck > 0 { problems.push("{counts.stuck} times one that explores got no new land for 30 s") }
+    if not console.bad.is_empty() { problems.push("the server wrote {console.bad.len()} lines a healthy one doesn't") }
+    if exists("{args.dir}/crash-reports") {
+        let crashes = list("{args.dir}/crash-reports")!
+        if not crashes.is_empty() { problems.push("there are {crashes.len()} crash reports") }
+    }
+    if keeps_growing("memory, MB", used.memory) { problems.push("the memory kept growing") }
+    if keeps_growing("open files", used.files) { problems.push("the open files kept growing") }
+    if keeps_growing("threads", used.threads) { problems.push("the threads kept growing") }
+    for p in problems { println("PROBLEM: {p}") }
+    if not problems.is_empty() { exit(1) }
+    println("ok")
+}

@@ -4,10 +4,11 @@ module test.directory_remote_blobs
 // machine: uploads land whole under a blob's name or not at all, a stored blob is never replaced,
 // the staged copy stays until the blob reads back whole, wrong bytes are never served or cached,
 // redirects aren't followed, and the directory store over the remote backend and its cache keeps
-// unapproved uploads private and publishes only through its publish step.
+// unapproved uploads private and publishes only through its publish step. Whether a blob is stored
+// is asked without reading it, and a name that something else takes up is noted (CAL-1960).
 
 import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{BlobBackend, BlobError}
+import directory.blobs.{BlobBackend, BlobError, BlobNote}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import plugin.directory_review.{Decision, Review}
@@ -15,6 +16,7 @@ import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
 import std.bytes.{base64, hex}
 import std.fs.{exists, list, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
 import std.hash.{sha256}
+import test.support.cached_media.{noted}
 import test.support.directory_uploads.{NOW, account, admin, stage_by, unlisted, upload}
 import test.support.fake_dav.{Fake, finish, requests, start}
 
@@ -49,7 +51,22 @@ fn got<B: BlobBackend>(b: B, d: String, limit: u64) -> String {
 
 fn took<B: BlobBackend>(b: B, d: String, from: String) -> String {
     return match b.take(d, from) {
-        ok => String("ok"),
+        ok(clean) => String(if clean { "ok" } else { "a part left" }),
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn is_there<B: BlobBackend>(b: B, d: String, size: u64) -> String {
+    return match b.is_stored(d, size) {
+        ok(there) => "{there}",
+        err(e) => "error {e.describe()}",
+    }
+}
+
+fn has_file<B: BlobBackend>(b: B, d: String) -> String {
+    return match b.has_file(d) {
+        ok(some(there)) => "{there}",
+        ok(none) => String("read it"),
         err(e) => "error {e.describe()}",
     }
 }
@@ -122,6 +139,18 @@ fn round_trip() {
     check(got(store, digest(blob(10, 9)), 1000) == "none", "absent")
     check(got(store, String("../x"), 1000) == "error {BlobError.BadDigest.describe()}", "only blob names")
 
+    // Only its length is asked for, and its bytes are read when that isn't right.
+    _ = requests(mut fake)
+    let asked = "HEAD /dav/blobs/{d}.calcite signed"
+    check(is_there(store, d, 500) == "true" and requests(mut fake) == [asked.copy()], "stored")
+    check(is_there(store, d, 499) == "error {BlobError.TooLarge.describe()}" and is_there(store, d, 501) == "true", "another length")
+    check(requests(mut fake) == [asked.copy(), "GET /dav/blobs/{d}.calcite signed", asked.copy(), "GET /dav/blobs/{d}.calcite signed"], "is read to tell")
+    check(is_there(store, digest(blob(10, 9)), 10) == "false" and is_there(store, String("../x"), 10) == "error {BlobError.BadDigest.describe()}", "not stored")
+    // For a file alone, one of any length will do.
+    _ = requests(mut fake)
+    check(has_file(store, d) == "true" and requests(mut fake) == [asked.copy()], "a file is there")
+    check(has_file(store, digest(blob(10, 9))) == "false" and has_file(store, String("../x")) == "error {BlobError.BadDigest.describe()}", "no file")
+
     // The same blob again counts as stored; other bytes under its name are never replaced.
     let again = source(dir, String("again.part"), a)
     check(took(store, d, again.copy()) == "ok" and not exists(again), "already stored")
@@ -192,8 +221,31 @@ fn misbehaving() {
     _ = finish(wrong)
 
     let failing = start("fail", String())
-    check(got(remote(failing), d, 1000) == status(500), "server error")
+    check(got(remote(failing), d, 1000) == status(500) and is_there(remote(failing), d, 400) == status(500) and has_file(remote(failing), d) == "read it", "server error")
     _ = finish(failing)
+
+    // A store that takes no HEAD is read instead.
+    let headless = start("no-head", String())
+    check(is_there(remote(headless), d, 400) == "false" and has_file(remote(headless), d) == "read it", "not stored without a HEAD")
+    make_dir("{headless.root}/blobs")!
+    write("{headless.root}/blobs/{d}.calcite", a.copy())!
+    check(is_there(remote(headless), d, 400) == "true" and has_file(remote(headless), d) == "read it", "stored without a HEAD")
+    write("{headless.root}/blobs/{d}.calcite", blob(400, 4))!
+    check(is_there(remote(headless), d, 400) == mismatch(), "other bytes without a HEAD")
+    // Nor can such a store tell whether a part is still there, so its DELETE is believed.
+    make_dir("{headless.root}/incoming")!
+    let part = "{headless.root}/incoming/{d}.calcite.part"
+    write(part.copy(), a.copy())!
+    check(remote(headless).remove_part("{d}.calcite")! and not exists(part), "a part removed without a HEAD")
+    for ext in ["png", "jpg", "webm"] {
+        let media = "{headless.root}/incoming/{d}.{ext}.part"
+        write(media.copy(), [1u8].to_list())!
+        check(remote(headless).remove_part("{d}.{ext}")! and not exists(media), "the part of a {ext} removed")
+    }
+    for name in ["../{d}.calcite", "{d}", "{d}.txt", "{d}.calcite.part", "x.calcite"] {
+        check(match remote(headless).remove_part(name.copy()) { err(BlobError.BadDigest) => true, _ => false }, "no file is named {name}")
+    }
+    _ = finish(headless)
 
     let redirect = start("redirect", String())
     check(got(remote(redirect), d, 1000) == status(302), "redirect not followed")
@@ -220,7 +272,9 @@ fn store_over_remote() {
     let dir = temp_dir()!
     let cache_dir = "{dir}/cache"
     let cache = CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!
-    let store = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(cache))!
+    var store = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(cache))!
+    var notes = Receiver<BlobNote>()
+    store.notes = some(notes.sender())
     let bytes = upload("sample", "1.0.0", "one")
     let key = uploaded(store, bytes)
     let sha = key.sha256.copy()
@@ -232,7 +286,7 @@ fn store_over_remote() {
     check(store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "pending isn't installable")
     check(not exists(public.copy()) and not exists(cached.copy()), "pending never reaches the remote or the cache")
     for line in requests(mut fake) {
-        check(line.starts_with("GET "), "only reads before approval: {line}")
+        check(line.starts_with("HEAD "), "nothing read or written before approval: {line}")
     }
 
     check(store.decide(key.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "approve")
@@ -241,6 +295,11 @@ fn store_over_remote() {
     check(served.bytes == bytes and served.release.matches(key) and exists(cached.copy()), "download through the cache")
     check(store.install_candidate(String("sample"), ReleasePin.Latest)!!.matches(key), "installable")
 
+    // Uploading or publishing it again reads nothing, whether or not the cache has it.
+    _ = requests(mut fake)
+    check(uploaded(store, bytes).matches(key) and store.publish(sha.copy(), signer, NOW)! and requests(mut fake).is_empty(), "known to be stored by the cache")
+    check(noted(mut notes) == "", "nothing to note")
+
     let next = uploaded(store, upload("sample", "2.0.0", "two"))
     check(not exists("{fake.root}/blobs/{next.sha256}.calcite") and not exists("{cache_dir}/blobs/{next.sha256}.calcite"), "a pending update stays private")
 
@@ -248,8 +307,13 @@ fn store_over_remote() {
     write(public.copy(), upload("sample", "1.0.0", "tampered"))!
     check(store.download(sha.copy())!!.bytes == bytes, "checked cache copy")
     write(cached.copy(), upload("sample", "1.0.0", "tampered"))!
-    check(store.download(sha.copy())! == none and store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "fail closed")
+    check(store.download(sha.copy())! == none and noted(mut notes) == "occupied blobs/{sha}.calcite", "fail closed, and noted")
+    check(store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "and not installable")
+    _ = noted(mut notes)
+    _ = requests(mut fake)
+    let seen = "HEAD /dav/blobs/{sha}.calcite signed"
     write(public.copy(), bytes.copy())!
+    check(uploaded(store, bytes).matches(key) and store.publish(sha.copy(), signer, NOW)! and requests(mut fake) == [seen.copy(), seen], "known to be stored by the remote store")
     check(store.download(sha.copy())!!.bytes == bytes and read(cached)! == bytes, "healed from the remote")
 
     // A publish that stopped once the blob was on the remote leaves the staged copy; publishing
@@ -258,6 +322,24 @@ fn store_over_remote() {
     write("{fake.root}/blobs/{next.sha256}.calcite", upload("sample", "2.0.0", "two"))!
     check(exists("{dir}/store/staging/{next.sha256}.calcite"), "staged before")
     check(store.publish(next.sha256.copy(), signer, NOW)! and not exists("{dir}/store/staging/{next.sha256}.calcite"), "a half-done publish finishes")
+
+    // Other bytes as long as the blob's pass for it until they're read, which is before the staged
+    // copy goes.
+    let third_bytes = upload("sample", "3.0.0", "three")
+    let third = uploaded(store, third_bytes)
+    check(store.decide(third.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "approve the third")
+    let third_public = "{fake.root}/blobs/{third.sha256}.calcite"
+    let third_staged = "{dir}/store/staging/{third.sha256}.calcite"
+    var damaged = third_bytes.copy()
+    damaged[0] = damaged[0] ^ 1u8
+    for (what, there) in [("damaged", damaged), ("shorter", blob(10, 1))] {
+        write(third_public, there)!
+        _ = noted(mut notes)
+        check(not store.publish(third.sha256.copy(), signer, NOW)! and exists(third_staged) and store.download(third.sha256.copy())! == none, "{what}: not published")
+        check(noted(mut notes) == "occupied blobs/{third.sha256}.calcite", "{what}: noted")
+    }
+    remove_file(third_public)!
+    check(store.publish(third.sha256.copy(), signer, NOW)! and store.download(third.sha256.copy())!!.bytes == third_bytes, "published once the name is free")
     store.close()!
 
     let again = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!))!
@@ -266,6 +348,19 @@ fn store_over_remote() {
     for line in finish(fake) {
         check(line.ends_with(" signed"), "unsigned request: {line}")
     }
+
+    // A HEAD where the store takes none reads the blob, once, as that fills the cache (CAL-2098).
+    var headless = start("no-head", signed_auth())
+    make_dir("{headless.root}/blobs")!
+    write("{headless.root}/blobs/{sha}.calcite", bytes.copy())!
+    let last = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(CachedBlobs.open("{dir}/other", 1 << 20, remote(headless))!))!
+    _ = requests(mut headless)
+    let info = some((i64.wrap(u64(bytes.len())), String("sample"), String("1.0.0")))
+    check(last.blob_head(sha.copy())! == info and requests(mut headless) == ["HEAD /dav/blobs/{sha}.calcite signed", "GET /dav/blobs/{sha}.calcite signed"], "read to tell")
+    check(last.blob_head(sha.copy())! == info and requests(mut headless).is_empty(), "and only once")
+    check(last.blob_head(third.sha256.copy())! == none, "none when its file is gone")
+    last.close()!
+    _ = finish(headless)
     remove_dir_all(dir)!
 }
 

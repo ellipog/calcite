@@ -5,11 +5,12 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { utc } from '@/lib/store/admin';
+import { formatTimestamp } from '@/lib/store/admin';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { labelOf, STATUSES, type ProjectStatus } from '@/lib/store/studio';
+import { labelOf, readsMedia, STATUSES, type ProjectStatus } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Gate, WorkHead } from '../workspace';
+import { Credits } from './credits';
 import { Mark, StatusMark } from './parts';
 import { useStudio } from './shell';
 
@@ -31,20 +32,23 @@ export function Dashboard() {
 			{s.newProject}
 		</Link>
 	);
-	if (uploads === null && !projects.length) return <WorkHead title={s.projects} />;
 	if (!projects.length) {
 		return (
 			<>
 				<WorkHead title={s.projects} />
-				<Gate as="h2" title={s.publishFirst}>
-					{create}
-				</Gate>
+				<Credits />
+				{uploads !== null && (
+					<Gate as="h2" title={s.publishFirst}>
+						{create}
+					</Gate>
+				)}
 			</>
 		);
 	}
 	return (
 		<>
 			<WorkHead title={s.projects}>{create}</WorkHead>
+			<Credits />
 			{filters.length > 2 && (
 				<div className="filter-row" role="group" aria-label={s.filter}>
 					{filters.map(([key, label, n]) => (
@@ -60,16 +64,16 @@ export function Dashboard() {
 					return (
 						<li key={p.id}>
 							<Link href={href(studioPath(p.id))}>
-								<Mark id={p.id} owned={p.releases.some((u) => u.state === 'approved')} />
+								<Mark id={p.id} owned={readsMedia(p)} />
 								<span className="what">
 									<b>{labelOf(p.id, projects)}</b>
 									<small>
 										{version && `v${version} `}
-										{p.port && d.tabs.ports}
+										{p.port && d.port.tag}
 									</small>
 								</span>
 								<StatusMark status={p.status} />
-								<small className="when">{utc(intl, p.touched)}</small>
+								<small className="when">{formatTimestamp(intl, p.touched)}</small>
 							</Link>
 						</li>
 					);

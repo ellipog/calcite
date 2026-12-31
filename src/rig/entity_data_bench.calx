@@ -1,0 +1,154 @@
+module rig.entity_data_bench
+
+// Times the server's tick as players in one crowd start and stop sneaking, which sends each one's entity
+// data to all the others. `none` has no plugin, `item` has one with a custom item, whose stacks clients
+// are shown as its base.
+//
+//     calx run --release src/rig/entity_data_bench.calx -- [--cases none,item] [--players 50,100,150] [--changing 25] [--rounds 100]
+//
+// Each case runs in a process of its own. The plugin is built with the `calx` on PATH, or `CALX`.
+
+import plugin.loader.{PluginHost, Settings}
+import protocol.play.{ServerboundPlayerInput}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, open_server, packet, stopped, with_registries}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+import calcite.attrs.{item, plugin}
+
+@plugin(id: "gems", api: "1.20")
+pub struct Gems { gem: Gem }
+
+@item("gems:gem", base: "minecraft:emerald")
+pub struct Gem {
+    pub max_stack: i32 = 16
+}
+"#
+
+// Takes what each client was sent, acknowledging its chunk batches, and counts the entity data.
+fn take_heard(rig: mut Rig) -> usize {
+    let net = rig.net
+    var changes = 0usize
+    for c in mut rig.clients {
+        let heard = c.heard.copy()
+        c.heard.clear()
+        for name in heard {
+            if name == "chunk_batch_finished" { c.send(net, chunks_received()) }
+            if name == "set_entity_data" { changes += 1 }
+        }
+    }
+    return changes
+}
+
+fn run(case: String, dir: String, players: usize, changing: usize, rounds: usize) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.max_players = 1000
+    var host: PluginHost? = none
+    if case != "none" {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\"]\n")!
+        let settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["gems"] }
+        var made = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+        assert(made.plugins.len() == 1, "the plugin wasn't loaded: {made.take_notices()}")
+        let extended = made.bindings.custom.value.with_items(vanilla.registries.copy())!
+        vanilla = with_registries(vanilla, extended.value.copy())
+        host = some(made)
+    }
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    if let h = host.take() { srv.install_plugins(h) }
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    for i in 0..players {
+        assert(rig.join("Crowd{i}") == i and not rig.clients[i].closed, "Crowd{i} was refused")
+        rig.console("tp Crowd{i} {i % 16 * 2}.5 -60 {i / 16 * 2}.5")
+        rig.tick()
+        rig.accept_pending(i)
+    }
+    for c in mut rig.clients { c.listening = true }
+    for _ in 0..40 {
+        rig.tick()
+        _ = take_heard(mut rig)
+        rig.settle()
+    }
+    var taken = List<f64>()
+    var sent = 0usize
+    for round in 0..rounds + 10 {
+        for j in 0..changing {
+            let i = (round / 2 * changing + j) % players
+            let flags = if round % 2 == 0 { 32u8 } else { 0u8 }
+            rig.clients[i].send(rig.net, packet(ServerboundPlayerInput { flags: flags }, State.Play))
+        }
+        rig.settle()
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let us = unsafe { Instant.now() }.secs_since(began) * 1000000.0
+        rig.settle()
+        let heard = take_heard(mut rig)
+        rig.settle()
+        if round >= 10 {
+            taken.push(us)
+            sent += heard
+        }
+    }
+    assert(rig.clients.all(|c| not c.closed), "a client was put off")
+    assert(sent >= rounds * changing * (players - 1), "{sent} entity data packets")
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{case},{players},{taken[taken.len() / 2]:.1},{taken[0]:.1},{sent / rounds}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+@cli(name: "entity-data")
+struct Args {
+    /// The cases to run.
+    cases: String = "none,item"
+    /// How many players there are, each count a run of its own.
+    players: String = "50,100,150"
+    /// How many start or stop sneaking each tick.
+    changing: i64 = 25
+    /// Ticks timed.
+    rounds: i64 = 100
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_DATA_BENCH_DIR") {
+        let spec = variable("CALCITE_DATA_BENCH_CASE")!.split(",")
+        run(spec[0].copy(), dir, usize.parse(spec[1])!, usize.parse(spec[2])!, usize.parse(spec[3])!)
+        return
+    }
+    let args = Args.parse()
+    println("case,players,median us a tick,best us a tick,entity data packets a tick")
+    for case in args.cases.split(",") {
+        for n in args.players.split(",") {
+            let dir = temp_dir()!
+            if case != "none" { assert(build_plugin(dir.copy(), "gems", String(PLUGIN), "\"registries\"", false, "1.20"), "building the plugin needs calx") }
+            let child = Command.new(current_exe()).env("CALCITE_DATA_BENCH_DIR", dir.copy()).env("CALCITE_DATA_BENCH_CASE", "{case},{n},{args.changing},{args.rounds}").output()!
+            if not child.status.success() {
+                println("{case} with {n}: {child.text()}{child.error_text()}")
+                exit(1)
+            }
+            print(child.text())
+            remove_dir_all(dir)!
+        }
+    }
+}

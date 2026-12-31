@@ -1,0 +1,460 @@
+/// What plugins can ask about a type of block, item or mob: how likely an item is to compost, what
+/// clients call it, how it burns, what an egg spawns and the color of leather (D3034). Vanilla's odds
+/// are held to the game's own rolls. A native and a Wasm guest give the same answers, replayed on 1
+/// and 4 workers. Then a data pack changes the odds, and changes them again with `/reload`.
+module test.plugin_type_facts
+
+import nbt.snbt.{parse}
+import plugin.block_info.{BlockTables}
+import plugin.compost.{compost_chance}
+import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries, block_translation_key, description_key}
+import random.legacy.{LegacyRandom}
+import rig.nbt.{load_language}
+import rig.registries.{load_vanilla}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.plugin_data_pack.{pack_server}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.block_use.{compost_layers}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.loot.{Loot}
+import world.states.{StateCodec}
+import worldgen.facts.{Facts}
+
+const ID: str = "assay"
+
+const ASSAY: str = ##"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.attrs.{command, entity, plugin}
+import calcite.blocks.{burns_away, catches_fire, lit_by_lava}
+import calcite.item_info.{compost_chance, shown_color, spawn_egg, spawned_type}
+import calcite.item_names.{ItemName, Rarity, block_name}
+import calcite.item_text.{parse_item}
+import calcite.kit.{Greedy, Part, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "assay", api: "1.176")
+pub struct Assay {
+    shelf: Shelf
+    brute: Brute
+    drudge: Drudge
+    ask: Ask
+}
+
+@entity("assay:brute")
+pub struct Brute {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+@entity("assay:drudge")
+pub struct Drudge {
+    pub mob: String = #"{base:'minecraft:zombie'}"#
+}
+
+pub struct Shelf {}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+
+fn chance_code(ctx: GlobalCtx, stack: List<u8>, state: u32) -> i32 {
+    return match ctx.item_compost_chance(stack, state) { ok(_) => 0, err(e) => e.code }
+}
+
+fn key_code(ctx: GlobalCtx, entry: RegistryEntry) -> i32 {
+    return match ctx.id_translation_key(entry) { ok(_) => 0, err(e) => e.code }
+}
+
+impl Part for Shelf {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for (name, definition) in [
+            ("deco/lamp", #"{template:'minecraft:redstone_lamp'}"#),
+            ("wall_torch", #"{template:'minecraft:wall_torch'}"#),
+            ("ember", #"{template:'minecraft:stone',ignite:60}"#),
+        ] {
+            let block = try ctx.registry_register(REGISTRY_BLOCK, String(name), try nbt(definition))
+            if key_code(ctx, block) != STATUS_WRONG_PHASE { fail AbiError { code: -1002 } }
+        }
+        // The retired one follows the cog, which finds it below.
+        for (name, definition) in [
+            ("tonic", #"{base:'minecraft:paper',components:{item_name:{translate:'assay.tonic'}}}"#),
+            ("relic", #"{base:'minecraft:paper',components:{item_name:'Old relic'}}"#),
+            ("mulch", #"{base:'minecraft:paper',components:{compostable:{layers:2}}}"#),
+            ("brute_spawn_egg", #"{base:'minecraft:pig_spawn_egg',components:{entity_data:{id:'assay:brute'}}}"#),
+            ("drudge_spawn_egg", #"{base:'minecraft:pig_spawn_egg',components:{entity_data:{id:'minecraft:cow'}}}"#),
+            ("parts/cog", #"{base:'minecraft:paper'}"#),
+            ("gone", #"{retired:1b}"#),
+        ] {
+            _ = try ctx.registry_register(REGISTRY_ITEM, String(name), try nbt(definition))
+        }
+        // Nothing is known while plugins load.
+        let apple = try nbt(#"{id:'minecraft:apple',count:1}"#)
+        if chance_code(ctx, apple, 0) != STATUS_WRONG_PHASE { fail AbiError { code: -1001 } }
+        // The ABI rejects a malformed handle before checking the phase.
+        if key_code(ctx, RegistryEntry { raw: 0 }) != STATUS_BAD_HANDLE { fail AbiError { code: -1003 } }
+    }
+}
+
+fn limits(ctx: GlobalCtx) -> String ! AbiError {
+    let apple = try nbt(#"{id:'minecraft:apple',count:1}"#)
+    let bin = try ctx.block_state_resolve("minecraft:composter[level=1]")
+    let air = try ctx.block_state_resolve("minecraft:air")
+    let stone = try ctx.block_state_resolve("minecraft:stone")
+    assert(chance_code(ctx, apple, 4294967295) == STATUS_BAD_ARGUMENT)
+    assert(chance_code(ctx, apple, air) == STATUS_BAD_ARGUMENT)
+    assert(chance_code(ctx, apple, stone) == STATUS_BAD_ARGUMENT)
+    assert(chance_code(ctx, apple, bin) == 0)
+    assert(chance_code(ctx, try nbt("5"), bin) == STATUS_BAD_ARGUMENT)
+    assert(chance_code(ctx, [10u8], bin) == STATUS_BAD_LAYOUT)
+    var trailing = apple.copy()
+    trailing.push(0u8)
+    assert(chance_code(ctx, trailing, bin) == STATUS_BAD_LAYOUT)
+    assert(chance_code(ctx, [], bin) == STATUS_NOT_FOUND)
+    assert(key_code(ctx, RegistryEntry { raw: 0 }) == STATUS_BAD_HANDLE)
+    let cog = try ctx.id_resolve(REGISTRY_ITEM, "assay:parts/cog")
+    assert(key_code(ctx, RegistryEntry { raw: cog.raw + 1 }) == STATUS_BAD_HANDLE)
+    assert(key_code(ctx, try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed")) == STATUS_UNSUPPORTED)
+    return String("held")
+}
+
+fn found(ctx: GlobalCtx, line: String) -> String ! AbiError {
+    let (verb, rest) = line.split_once(" ") ?? (line.copy(), String())
+    match verb {
+        "compost" => {
+            let (level, item) = rest.split_once(" ")!
+            let chance = try compost_chance(ctx, try parse_item(ctx, item), i32.parse(level)!) else return String("never")
+            return "{i32.saturate(chance * 1000.0 + 0.5)} in 1000"
+        },
+        "key" => {
+            let (kind, id) = rest.split_once(" ")!
+            let registry = if kind == "block" { REGISTRY_BLOCK } else if kind == "item" { REGISTRY_ITEM } else { REGISTRY_ENTITY_TYPE }
+            return try ctx.id_translation_key(try ctx.id_resolve(registry, id))
+        },
+        "name" => {
+            let text = try block_name(ctx, try ctx.block_state_resolve(rest))
+            let key = text.get("translate")!.as_str()!
+            let other = text.get("fallback") else return key
+            return "{key} or {other.as_str()!}"
+        },
+        "fire" => {
+            let info = try ctx.block_info(try ctx.block_state_resolve(rest))
+            return "catches {catches_fire(info)}, burns away {burns_away(info)}, lava {lit_by_lava(info)}"
+        },
+        "egg" => return (try spawn_egg(ctx, rest)) ?? String("none"),
+        "spawns" => return (try spawned_type(ctx, try parse_item(ctx, rest))) ?? String("none"),
+        "color" => {
+            let color = try shown_color(ctx, try parse_item(ctx, rest)) else return String("none")
+            return "{color}"
+        },
+        "item" => {
+            let item = try parse_item(ctx, rest)
+            let key = (try ItemName.read(ctx, item)).translation_key() ?? String("written out")
+            return "{key}, {(try Rarity.read(ctx, item)).color()}"
+        },
+        "limits" => return try limits(ctx),
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+}
+
+@command("assay")
+pub fn ask(ctx: GlobalCtx, line: Greedy) -> Text {
+    let said = match found(ctx, line.text) { ok(s) => s, err(e) => String(e.name()) }
+    ctx.log(LOG_LEVEL_INFO, "{line.text}: {said}")!
+    return Text.plain(said)
+}
+"##
+
+// What the plugin is asked, and its answers with vanilla's data.
+fn asked() -> List<(str, str)> {
+    return [
+        // An empty composter takes the first layer of anything, and a full one takes nothing.
+        ("compost 0 minecraft:wheat_seeds", "1000 in 1000"),
+        ("compost 1 minecraft:wheat_seeds", "300 in 1000"),
+        ("compost 6 minecraft:melon_slice", "500 in 1000"),
+        ("compost 1 minecraft:apple", "650 in 1000"),
+        ("compost 1 minecraft:bread", "850 in 1000"),
+        ("compost 6 minecraft:cake", "1000 in 1000"),
+        ("compost 7 minecraft:cake", "0 in 1000"),
+        ("compost 8 minecraft:cake", "0 in 1000"),
+        ("compost 9 minecraft:cake", "bad_argument"),
+        // No recipe isn't the same as no chance.
+        ("compost 1 minecraft:stone", "never"),
+        ("compost 1 minecraft:wheat_seeds[!compostable]", "never"),
+        (#"compost 1 minecraft:stick[compostable={layers:0}]"#, "0 in 1000"),
+        (#"compost 1 minecraft:stick[compostable={layers:-1}]"#, "0 in 1000"),
+        (#"compost 1 minecraft:stick[compostable={layers:3}]"#, "1000 in 1000"),
+        (#"compost 1 minecraft:stick[compostable={layers:"assay:missing"}]"#, "0 in 1000"),
+        ("compost 1 assay:mulch", "1000 in 1000"),
+        ("key block minecraft:stone", "block.minecraft.stone"),
+        ("key block minecraft:wall_torch", "block.minecraft.torch"),
+        ("key block minecraft:tube_coral_wall_fan", "block.minecraft.tube_coral_wall_fan"),
+        ("key block minecraft:redstone_wire", "block.minecraft.redstone_wire"),
+        ("key block assay:deco/lamp", "block.assay.deco.lamp"),
+        ("key block assay:wall_torch", "block.assay.wall_torch"),
+        ("key item minecraft:redstone", "item.minecraft.redstone"),
+        ("key item minecraft:torch", "block.minecraft.torch"),
+        ("key item minecraft:potion", "item.minecraft.potion"),
+        ("key item assay:tonic", "assay.tonic"),
+        ("key item assay:relic", "not_found"),
+        ("key item assay:parts/cog", "item.assay.parts.cog"),
+        ("key item assay:gone", "not_found"),
+        ("key entity minecraft:zombie", "entity.minecraft.zombie"),
+        ("key entity assay:brute", "entity.assay.brute"),
+        ("name minecraft:white_wall_banner", "block.minecraft.white_banner"),
+        ("name assay:deco/lamp", "block.assay.deco.lamp or Deco Lamp"),
+        ("fire minecraft:oak_planks", "catches true, burns away true, lava true"),
+        ("fire minecraft:chest", "catches false, burns away false, lava true"),
+        ("fire minecraft:hay_block", "catches true, burns away true, lava false"),
+        ("fire minecraft:oak_fence[waterlogged=true]", "catches false, burns away false, lava true"),
+        ("fire minecraft:stone", "catches false, burns away false, lava false"),
+        ("fire assay:ember", "catches true, burns away false, lava false"),
+        ("egg pig", "minecraft:pig_spawn_egg"),
+        ("egg minecraft:ender_dragon", "minecraft:ender_dragon_spawn_egg"),
+        ("egg minecraft:player", "none"),
+        ("egg minecraft:minecart", "none"),
+        ("egg assay:brute", "assay:brute_spawn_egg"),
+        // Its egg spawns a cow.
+        ("egg assay:drudge", "none"),
+        ("egg nobody:here", "none"),
+        ("spawns minecraft:pig_spawn_egg", "minecraft:pig"),
+        (#"spawns minecraft:pig_spawn_egg[entity_data={id:"assay:brute"}]"#, "assay:brute"),
+        ("spawns minecraft:pig_spawn_egg[!entity_data]", "none"),
+        ("spawns minecraft:minecart", "none"),
+        ("spawns assay:drudge_spawn_egg", "minecraft:cow"),
+        ("color minecraft:leather_boots", "10511680"),
+        ("color minecraft:leather_horse_armor", "10511680"),
+        ("color minecraft:leather_boots[dyed_color=255]", "255"),
+        ("color minecraft:wolf_armor", "none"),
+        ("color minecraft:wolf_armor[dyed_color=16711680]", "16711680"),
+        ("color minecraft:iron_boots", "none"),
+        ("item minecraft:nether_star", "item.minecraft.nether_star, aqua"),
+        ("item minecraft:stone[rarity=epic]", "block.minecraft.stone, light_purple"),
+        ("item minecraft:potion", "item.minecraft.potion.effect.empty, white"),
+        ("limits", "held"),
+    ]
+}
+
+// Vanilla's odds at every level, beside what the game rolls. Every block and mob has a key that the
+// game's language file knows.
+fn vanilla_facts() {
+    let loaded = load_vanilla()!
+    let packs = Shared(loaded.registries.copy())
+    let blocks = packs.value.builtin[packs.value.find_builtin(String("block"))!].copy()
+    let fluids = packs.value.builtin[packs.value.find_builtin(String("fluid"))!].copy()
+    let tables = Shared(BlockTables.new(packs.value, PluginRegistries.of(packs.value, STATE_COUNT), StateCodec.new(blocks.copy())))
+    let facts = Facts.new(blocks.copy(), fluids, BlockStates.new([], [], 1))!
+    let loot = Shared(Loot.new(packs.copy()))
+    let empty = facts.default_state(facts.block_named("minecraft:composter")!)
+    var random = LegacyRandom.new(2939i64)
+    for (kind, chance) in [("low", 0.3), ("low_medium", 0.5), ("medium", 0.65), ("medium_high", 0.85), ("always_add_one", 1.0)] {
+        let compost = parse("\{layers:'minecraft:compostable/{kind}'\}")!
+        for level in 0..9 {
+            let state = facts.with_int(empty, "level", level)!
+            let want = if level >= 7 { 0.0 } else if level == 0 { 1.0 } else { chance }
+            let got = compost_chance(packs, tables, compost, state)
+            assert(got == some(want), "{kind} at {level}: {got}")
+            if level >= 7 { continue }
+            var rose = 0
+            for _ in 0..4000 {
+                if compost_layers(some(loot.copy()), facts, compost, state, mut random)! > 0 { rose += 1 }
+            }
+            // Over six standard deviations.
+            assert((f64(rose) / 4000.0 - want).abs() < 0.05, "{kind} at {level} rose {rose} times in 4000")
+        }
+    }
+
+    // Block conditions put together, asked of a composter with one layer.
+    let one = facts.with_int(empty, "level", 1)!
+    let here = "\{type:'minecraft:match_block',blocks:'minecraft:composter',state:\{level:'1'\}\}"
+    let other = "\{type:'minecraft:match_block',blocks:'minecraft:barrel'\}"
+    let unknown = "\{type:'minecraft:random_chance',chance:0.5f\}"
+    let cases: List<(str, String, f64?)> = [
+        ("inverted", String(other), some(1.0)), ("inverted", String(here), some(0.0)), ("inverted", String(unknown), none),
+        ("any_of", "[{other},{here}]", some(1.0)), ("any_of", "[{other},{other}]", some(0.0)), ("any_of", String("[]"), some(0.0)),
+        ("all_of", "[{here},{here}]", some(1.0)), ("all_of", "[{here},{other}]", some(0.0)), ("all_of", String("[]"), some(1.0)),
+        ("any_of", "[{unknown},{here}]", some(1.0)), ("any_of", "[{unknown},{other}]", none),
+        ("all_of", "[{unknown},{other}]", some(0.0)), ("all_of", "[{unknown},{here}]", none),
+        ("all_of", "[{here},\{type:'minecraft:inverted',term:{other}\}]", some(1.0)),
+    ]
+    for (kind, terms, want) in cases {
+        let field = if kind == "inverted" { "term" } else { "terms" }
+        let compost = parse("\{layers:\{type:'minecraft:conditional',condition:\{type:'minecraft:{kind}',{field}:{terms}\},on_true:1,on_false:0\}\}")!
+        let got = compost_chance(packs, tables, compost, one)
+        assert(got == want, "{kind} {terms}: {got}")
+    }
+
+    let lang = load_language()!
+    var shared = 0
+    for block in blocks.entries {
+        let key = block_translation_key(block.to_string())
+        assert(not lang.get_or_default(key.copy(), "").is_empty(), "no text for {key}")
+        if key != description_key("block", block.to_string()) { shared += 1 }
+    }
+    assert(shared == 53, "{shared} blocks go by another's name")
+    for kind in packs.value.builtin[packs.value.find_builtin(String("entity_type"))!].entries {
+        let key = description_key("entity", kind.to_string())
+        assert(not lang.get_or_default(key.copy(), "").is_empty(), "no text for {key}")
+    }
+}
+
+// What the plugin logged since the last look. It mustn't have faulted.
+fn heard(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Faulted(f) = n { panic("{f.plugin} {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+    }
+    return out
+}
+
+fn says(rig: mut Rig, line: str, want: str, when: str = "") {
+    let got = answer(mut rig, "assay {line}")
+    if got == want { return }
+    if let d = mut rig.server.driver.value { _ = heard(d.host.take_notices()) }
+    panic("{when} {line}: {got}, not {want}")
+}
+
+fn record(dir: String) {
+    let (start, _) = recorded_with_data(dir.copy(), [String(ID)], join(dir.copy(), "world"), exists("{dir}/plugins/{ID}.wasm"), true)
+    var rig = start
+    _ = rig.join("Steve")
+    rig.tick_n(3)
+    for (line, want) in asked() { says(mut rig, line, want) }
+    let trace = if let d = mut rig.server.driver.value { heard(d.host.take_notices()) } else { panic("no plugin") }
+    write_text(join(dir.copy(), "told"), trace.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), [String(ID)], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/{ID}.wasm"), true)
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    let d = mut server.driver.value else panic("no plugin")
+    let got = heard(d.host.take_notices()).join("\n")
+    assert(got == read_text(join(dir, "told"))!!, "on {workers} workers: {got}")
+}
+
+// The plugin's data pack: what vanilla's `low` is, where that's given, how often `often` works, and
+// the block its own bins are.
+fn write_pack(plugins: String, low: str, often: str, bin: str) {
+    let data = join(plugins, "{ID}/data")
+    let ours = join(data.copy(), "{ID}/context_int_provider/compost")
+    let theirs = join(data.copy(), "minecraft/context_int_provider/compostable")
+    let tags = join(data, "{ID}/tags/block")
+    for folder in [ours.copy(), theirs.copy(), tags.copy()] { make_dir_all(folder)! }
+    let changed = join(theirs, "low.json")
+    if not low.is_empty() { write_text(changed, String(low))! } else if exists(changed) { remove_file(changed)! }
+    write_text(join(ours.copy(), "often.json"), String(often))!
+    write_text(join(ours.copy(), "binned.json"), String(##"{"type":"minecraft:number_dispatcher","cases":[{"condition":{"type":"minecraft:match_block","blocks":"#assay:bins"},"value":1}],"default":0}"##))!
+    write_text(join(ours, "kept.json"), String(#"{"type":"minecraft:storage","storage":"assay:odds","path":"layers"}"#))!
+    write_text(join(tags, "bins.json"), "\{\"values\":[\"{bin}\"]\}")!
+}
+
+// A hopper puts three seeds in a composter. Whether it rose.
+fn composted(rig: mut Rig, x: i32) -> bool {
+    rig.console("setblock {x} -60 4 minecraft:composter")
+    rig.console("setblock {x} -59 4 minecraft:hopper[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:wheat_seeds\",count:3\}]\}")
+    rig.tick_n(60)
+    let left = answer(mut rig, "data get block {x} -59 4 Items")
+    assert(not left.contains("wheat_seeds"), "the hopper still has {left}")
+    return not answer(mut rig, "execute if block {x} -60 4 minecraft:composter[level=0]").contains("Test passed")
+}
+
+fn repacked(dir: String) {
+    set_workers(case_workers())
+    let plugins = join(dir.copy(), "plugins")
+    // Nothing on any block but a barrel, said the long way round.
+    let nothing = #"{"type":"minecraft:conditional","condition":{"type":"minecraft:inverted","term":{"type":"minecraft:match_block","blocks":"minecraft:barrel"}},"on_true":0,"on_false":1}"#
+    write_pack(plugins.copy(), nothing, #"{"type":"minecraft:weighted_list","distribution":[{"data":2,"weight":3},{"data":0,"weight":1}]}"#, "minecraft:composter")
+    let (start, said) = pack_server(dir.copy(), [String(ID)], exists("{dir}/plugins/{ID}.wasm"))
+    assert(said.is_empty(), "loading the pack: {said}")
+    var rig = start
+    rig.console("forceload add 0 0")
+    rig.tick_n(3)
+
+    // The pack's odds count, for an empty composter too, and its composters do as it says.
+    let first = "as it started"
+    says(mut rig, "compost 1 minecraft:wheat_seeds", "0 in 1000", first)
+    says(mut rig, "compost 0 minecraft:wheat_seeds", "0 in 1000", first)
+    says(mut rig, "compost 1 minecraft:apple", "650 in 1000", first)
+    says(mut rig, #"compost 1 minecraft:stick[compostable={layers:"assay:compost/often"}]"#, "750 in 1000", first)
+    says(mut rig, #"compost 1 minecraft:stick[compostable={layers:"assay:compost/binned"}]"#, "1000 in 1000", first)
+    says(mut rig, #"compost 1 minecraft:stick[compostable={layers:"assay:compost/kept"}]"#, "unsupported", first)
+    says(mut rig, #"compost 7 minecraft:stick[compostable={layers:"assay:compost/kept"}]"#, "0 in 1000", first)
+    assert(not composted(mut rig, 2), "seeds rose with no chance to")
+
+    // One layer for a composter or a barrel, so here too the odds and a real composter have to agree.
+    let always = #"{"type":"minecraft:conditional","condition":{"type":"minecraft:any_of","terms":[{"type":"minecraft:match_block","blocks":"minecraft:barrel"},{"type":"minecraft:match_block","blocks":"minecraft:composter"}]},"on_true":1,"on_false":0}"#
+    write_pack(plugins.copy(), always, #"{"type":"minecraft:binomial","n":1,"p":0.25}"#, "minecraft:composter")
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    for e in rig.server.take_logs() { assert(not e.message.contains("Failed to execute reload"), e.message) }
+    rig.tick()
+    says(mut rig, "compost 1 minecraft:wheat_seeds", "1000 in 1000", "with conditions put together")
+    assert(composted(mut rig, 6), "seeds that always add a layer added none")
+
+    write_pack(plugins, "", #"{"type":"minecraft:binomial","n":1,"p":0.25}"#, "minecraft:barrel")
+    _ = rig.server.take_logs()
+    rig.console("reload")
+    for e in rig.server.take_logs() { assert(not e.message.contains("Failed to execute reload"), e.message) }
+    rig.tick()
+
+    let then = "after /reload"
+    says(mut rig, "compost 1 minecraft:wheat_seeds", "300 in 1000", then)
+    says(mut rig, "compost 0 minecraft:wheat_seeds", "1000 in 1000", then)
+    says(mut rig, #"compost 1 minecraft:stick[compostable={layers:"assay:compost/often"}]"#, "250 in 1000", then)
+    says(mut rig, #"compost 1 minecraft:stick[compostable={layers:"assay:compost/binned"}]"#, "0 in 1000", then)
+    assert(composted(mut rig, 4), "an empty composter turned down its first layer")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TYPE_FACTS_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_TYPE_FACTS_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_TYPE_FACTS_PACK") {
+        repacked(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_TYPE_FACTS_FIXTURES")
+    let publish = "CALCITE_BUILD_TYPE_FACTS_FIXTURES"
+    // CI builds the plugins where there's no vanilla jar.
+    if variable(publish) == none {
+        vanilla_facts()
+        println("vanilla's odds and names")
+    }
+    let name = "plugin_type_facts"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(ASSAY), "\"commands\", \"registries\", \"modded_clients\"", runtime == "wasm", "1.176"), "building assay needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        // It writes a data pack in its plugins folder, which the recording has none of.
+        let apart = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+        run_child_on(name, "CALCITE_TYPE_FACTS_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] { run_child_on(name, "CALCITE_TYPE_FACTS_REPLAY", dir.copy(), workers, true) }
+        remove_dir_all(dir)!
+        run_child_on(name, "CALCITE_TYPE_FACTS_PACK", apart, 4)
+        println("{runtime} type facts, 1 and 4 worker replay, a changed data pack")
+    }
+    println("ok")
+}

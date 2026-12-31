@@ -1,0 +1,88 @@
+/// Checks that region files read on several threads at once give what they do one after another (CAL-3290): the same
+/// problems in the same order, with as many files and chunks, whichever thread is done first.
+module test.cal_3290_checks
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
+import storage.check.{Checked, Problem, RegionChecks, RegionKind, RegionToCheck, check_region}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import world.pos.{ChunkPos}
+
+fn chunk(pos: ChunkPos, pad: usize) -> List<u8> {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("xPos"), Tag.Int(pos.x))
+    m.insert(String("zPos"), Tag.Int(pos.z))
+    m.insert(String("pad"), Tag.ByteArray([3i8; pad]))
+    return encode_tag(Tag.Compound(m), Compression.Stored)
+}
+
+// What a problem is, by all its fields.
+fn told(problems: List<Problem>) -> List<String> {
+    return problems.map(|p| "{p.path}: {p.what}, {p.chunk}, {p.unread} {p.shares} {p.own_file}")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let folder = "{dir}/region"
+    make_dir_all(folder.copy())!
+    var files = List<RegionToCheck>()
+    for x in 0..12 {
+        // The first ones are the largest, so with more threads the later ones are done before them.
+        var saved = List<(ChunkPos, List<u8>?)>()
+        for z in 0..24 - x * 2 {
+            let pos = ChunkPos { x: x * 32, z: z }
+            saved.push((pos, some(chunk(pos, 200000))))
+        }
+        var store = RegionStorage.new(folder.copy(), false)
+        var lines = List<Entry>()
+        store.write(saved, 100, mut lines)!
+        store.close()!
+        let name = "r.{x}.0.mca"
+        let file = "{folder}/{name}"
+        var bytes = read(file.copy())!
+        match x {
+            // Two chunks at one place.
+            1 => { for i in 0..4usize { bytes[128 + i] = bytes[i] } },
+            // A chunk that doesn't unpack, and one past the end.
+            3 => {
+                let at = ((usize(bytes[0]) << 16) | (usize(bytes[1]) << 8) | usize(bytes[2])) * 4096
+                bytes[at + 5] = 99
+                bytes[128] = 200
+            },
+            // A header that's cut off.
+            6 => bytes.truncate(5000),
+            _ => {},
+        }
+        write(file.copy(), bytes)!
+        files.push(RegionToCheck { file: file, rel: "region/{name}", kind: RegionKind.Blocks })
+    }
+    // One that isn't there, in the middle.
+    files.insert(8, RegionToCheck { file: "{folder}/r.40.0.mca", rel: String("region/r.40.0.mca"), kind: RegionKind.Blocks })
+    var want = Checked.new()
+    for f in files { check_region(f.file, f.rel, f.kind, mut want) }
+    assert(want.files == 13 and want.problems.len() >= 5, "cal_3290_checks: {want.files} files, {told(want.problems)}")
+    for threads in [0usize, 1usize, 2usize, 4usize, 4usize, 4usize, 20usize] {
+        var checks = RegionChecks.start(files, threads)
+        var seen = Set<usize>()
+        while let which = checks.next() {
+            assert(not seen.contains(which), "cal_3290_checks: {threads}: file {which} came twice")
+            seen.insert(which)
+        }
+        assert(seen.len() == files.len(), "cal_3290_checks: {threads}: {seen.len()} of {files.len()} files came")
+        var got = Checked.new()
+        checks.finish(mut got)
+        assert(got.files == want.files and got.chunks == want.chunks, "cal_3290_checks: {threads}: {got.files} files and {got.chunks} chunks, not {want.files} and {want.chunks}")
+        assert(told(got.problems) == told(want.problems), "cal_3290_checks: {threads}: {told(got.problems)}, not {told(want.problems)}")
+    }
+    // Without a wait for each before, and with none at all.
+    var all = Checked.new()
+    RegionChecks.start(files, 4).finish(mut all)
+    assert(told(all.problems) == told(want.problems), "cal_3290_checks: at once: {told(all.problems)}")
+    var nothing = Checked.new()
+    RegionChecks.start([], 4).finish(mut nothing)
+    assert(nothing.files == 0 and nothing.clean(), "cal_3290_checks: with no files: {nothing.lines()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

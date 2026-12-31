@@ -1,6 +1,6 @@
 ---
 title: IDs com namespace
-description: Funções de calcite_v1 do grupo id.
+description: Procure blocos, itens e outros elementos pelo nome, como minecraft:stone, para que um plugin continue funcionando quando os IDs numéricos do Minecraft mudarem.
 ---
 
 # IDs com namespace
@@ -15,7 +15,7 @@ Resolve um ID com namespace em um registro do jogo vanilla ou de um plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ Obtém o ID com namespace de uma entrada do registro.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultado: `str`. O ID com namespace.
 
 ## id_in_tag
 
-Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados. Ainda não está no host: retorna `unsupported`.
+Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados. Registros sem tabela de tags aqui (tabelas de saque e dimensões) retornam `unsupported`; uma tag que o registro não tem retorna `not_found`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Resolve um estado de bloco escrito com a sintaxe dos comandos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ Retorna o estado de bloco em texto, com o bloco e todas as suas propriedades.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage | nenhuma | `core` | independente da versão do protocolo |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -100,3 +100,96 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | O ID de execução do estado de bloco. |
 
 Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Lê o alcance e a frequência de vibração. Um evento registrado sem configurações de notificação retorna `unsupported`. Uma entrada desconhecida ou de outro registro retorna `bad_handle`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | Uma entrada do registro de eventos de jogo. |
+
+Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance e frequência do evento.
+
+## synced_entry_name
+
+Busca um nome em um registro sincronizado de pacotes de dados. Se o namespace for omitido ou estiver vazio, usa `minecraft`. Retorna `wrong_phase` durante o carregamento do plugin ou antes de vincular os registros, `bad_argument` para um ID inválido ou longo demais e `not_found` para uma entrada desconhecida ou um registro fora desse conjunto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | `str` | O registro sincronizado, por exemplo `minecraft:cat_variant`. |
+| `name` | `str` | A entrada a procurar, por exemplo `black`. |
+
+Resultado: `str`. O ID completo, por exemplo `minecraft:black`.
+
+## effect_info
+
+Consulta a definição do efeito e os modificadores de atributos na intensidade indicada. Uma entrada desconhecida retorna `bad_handle`. Um amplificador fora do intervalo de 0 a 255 retorna `bad_argument`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Uma entrada de `mob_effect` nativa ou registrada por um plugin. |
+| `amplifier` | `i32` | Amplificador de 0 a 255, com o primeiro nível em 0. |
+
+Resultado: `bytes`. Um composto NBT com `id` e `category` (strings), `color` (int), `instant` (byte) e a lista `modifiers`. Cada modificador é um composto com `id`, `attribute` e `operation` (strings) e `amount` (double). Se não houver modificadores, a lista fica vazia. Um efeito também pode ter `particle` (string) com `tinted` (byte) e `sound` (string). Versões futuras podem acrescentar chaves.
+
+## potion_effects
+
+Consulta em ordem os efeitos de uma poção base. Uma entrada desconhecida retorna `bad_handle`. Um nome registrado sem definição nativa retorna `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | Uma entrada de `potion`. |
+| `scale` | `f32` | Multiplicador de duração. Use 1 para manter a duração original. Um valor negativo, NaN ou infinito retorna `bad_argument`. Com 0, cada duração positiva cai para um tick. |
+
+Resultado: `bytes`. Um composto NBT com a lista `effects`, vazia para a água. Cada efeito tem um `id`. Sem `duration`, em ticks e com -1 para não terminar, ou sem `amplifier`, o valor é 0. Sem `ambient`, é false, sem `show_particles`, é true, e sem `show_icon`, é igual a `show_particles`. `amplifier` é um byte lido sem sinal, de 0 a 255. Versões futuras podem acrescentar chaves.
+
+## id_translation_key
+
+A chave de tradução do nome de um bloco, item ou tipo de entidade, como `block.minecraft.stone`. Uma tocha, uma placa, uma cabeça ou um estandarte em uma parede tem a chave do que fica de pé. A de um item vem do valor padrão de `item_name`. A entrada de um plugin tem uma no namespace do plugin, que um pacote de recursos pode traduzir. Retorna `not_found` para um item cujo nome é texto escrito, `unsupported` para outro registro, `bad_handle` para um handle que não nomeia nada e `wrong_phase` durante o carregamento.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | O bloco, o item ou o tipo de entidade. |
+
+Resultado: `str`. A chave.

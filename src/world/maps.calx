@@ -9,6 +9,8 @@
 /// still to be sent, and the decorations it shows: where each player who carries it is, those
 /// its stack's `map_decorations` name, the banners it's been used on, `MapBanner`, each gone as
 /// the map's drawn where it isn't there any more, and the item frames it was saved in, `MapFrame`.
+/// Plugins put marks of their own on it, each kept by its plugin's ID and a key, saved with the map
+/// under `calcite:marks` and shown while its plugin is loaded (CAL-2676).
 module world.maps
 
 import chat.component.{Component}
@@ -20,9 +22,9 @@ import server.log.{Entry}
 import storage.saved.{parse_failed}
 import world.block_facts.{state_map_colors}
 import world.block_level.{BlockLevel, legacy_block}
-import math.mth.{SinTable}
+import math.mth.{table_sin}
 import world.crafting.{dye_name}
-import world.placing.{component_of, stack_item}
+import world.placing.{component_of}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, UP, FULL}
 import worldgen.interval.{Thrown}
@@ -42,6 +44,9 @@ const COLOR_WATER: u32 = 12
 const LOW: u32 = 0
 const NORMAL: u32 = 1
 const HIGH: u32 = 2
+
+/// How many decoration types vanilla has, which the plugins' are numbered after.
+pub const DECORATION_TYPES: i32 = 40
 
 /// Whether a decoration of the type `kind` counts toward a map's tracked limit,
 /// `MapDecorationType.trackCount`: the players', on the map and off it, frames', markers' and
@@ -95,6 +100,23 @@ pub struct Decoration {
     pub y: i8
     pub rot: i8
     pub name: Tag? = none
+    /// Whether it counts toward the map's tracked limit, its type's `trackCount`.
+    pub counted: bool = false
+}
+
+// A plugin's mark: the plugin's ID and its key there, its decoration's type by name, the x and z it
+// was put with, its name, and the plugin's own bytes; whether the plugin is loaded, and the
+// type's ID and whether it counts toward the tracked limit, where it's one the server has.
+struct Mark {
+    plugin: String
+    key: String
+    kind: String
+    x: f64
+    z: f64
+    name: Tag?
+    data: List<u8>
+    here: bool = false
+    shows: (i32, bool)? = none
 }
 
 // A banner a map shows, `MapBanner`: where it is, its base color by `DyeColor`'s ID, and its
@@ -131,6 +153,55 @@ pub struct Carrier {
     pub y_rot: f32
     pub maps: List<(String, i32)>
     pub hidden: bool
+}
+
+/// Players in play as maps see them, each found by their entity's ID and life.
+pub struct Carriers {
+    pub players: Map<(i32, i64), Carrier> = Map<(i32, i64), Carrier>()
+}
+
+impl Carriers {
+    /// Those of `players`.
+    pub fn of(players: List<Carrier>) -> Carriers {
+        var out = Carriers()
+        for p in players {
+            out.add(p.copy())
+        }
+        return out
+    }
+
+    /// With `p` too.
+    pub fn add(mut self, p: own Carrier) {
+        self.players.insert((p.entity, p.serial), p)
+    }
+
+    // What a map sees of the player `entity`'s life `serial`, `Carrier.seen`, where they're one of
+    // them.
+    fn seen(self, entity: i32, serial: i64, item: String, map: i32, dimension: String) -> Seen? {
+        if let p = self.players.find((entity, serial)) {
+            return some(p.seen(item, map, dimension))
+        }
+        return none
+    }
+}
+
+// What a map sees of a player who carries it: whether they wear what hides them from maps, whether
+// it's in their inventory, whether they're in its level, and where they are.
+struct Seen {
+    hidden: bool
+    has_it: bool
+    here: bool
+    x: f64
+    z: f64
+    y_rot: f32
+}
+
+impl Carrier {
+    // What the map `map` of the level `dimension`, a stack of the item `item`, sees of them.
+    fn seen(self, item: String, map: i32, dimension: String) -> Seen {
+        let has_it = self.maps.any(|m| m.1 == map and m.0 == item)
+        return Seen { hidden: self.hidden, has_it: has_it, here: self.dimension == dimension, x: self.x, z: self.z, y_rot: self.y_rot }
+    }
 }
 
 /// What a player's sent of a map, `ClientboundMapItemDataPacket`: its scale, whether it's locked,
@@ -201,6 +272,10 @@ pub struct MapData {
     tracked: i32 = 0
     // Where a drawing stopped for chunks to be read, `update`'s.
     drawing: Drawing? = none
+    // The plugins' marks, in the order first put, and those a drawing came to since `take_asked`,
+    // each its plugin's ID and its key.
+    marks: List<Mark> = List<Mark>()
+    asked: List<(String, String)> = List<(String, String)>()
 }
 
 impl MapData {
@@ -216,12 +291,14 @@ impl MapData {
     }
 
     /// `locked`, a locked copy, with its banners, decorations, how many it tracks and its colors,
-    /// and no one carrying it, as a cartography table's glass pane makes it.
+    /// and no one carrying it, as a cartography table's glass pane makes it. The plugins' marks
+    /// go with their decorations.
     pub fn locked_copy(self) -> MapData {
         var d = MapData { dimension: self.dimension.copy(), center_x: self.center_x, center_z: self.center_z, scale: self.scale, colors: self.colors.copy(), tracking: self.tracking, unlimited: self.unlimited, locked: true }
         d.banners = self.banners.copy()
         d.decorations = self.decorations.copy()
         d.tracked = self.tracked
+        d.marks = self.marks.copy()
         return d
     }
 
@@ -244,10 +321,10 @@ impl MapData {
         }
         var whole = true
         var fields = List<String>()
-        let shown = Tag.Compound(m.copy()).to_snbt()
+        var shown_cache: String? = none
         var dimension = String()
-        if m.contains("dimension") {
-            match m["dimension"] {
+        if let dim_tag = m.find("dimension") {
+            match dim_tag {
                 Tag.Str(s) => match Identifier.parse(s.copy()) {
                     ok(i) => dimension = i.to_string(),
                     err(e) => {
@@ -261,29 +338,31 @@ impl MapData {
                 },
             }
         } else {
-            fields.push("No key dimension in MapLike[{shown}]")
+            fields.push("No key dimension in MapLike[{lazy_shown(m, mut shown_cache)}]")
             whole = false
         }
         let before = fields.len()
-        let cx = int_field(m, "xCenter", mut fields, shown.copy())
-        let cz = int_field(m, "zCenter", mut fields, shown.copy())
+        let cx = int_field_lazy(m, "xCenter", mut fields, mut shown_cache)
+        let cz = int_field_lazy(m, "zCenter", mut fields, mut shown_cache)
         if fields.len() != before {
             whole = false
         }
         // `Codec.BYTE`: the number's `byteValue`, a float or a double cut toward zero first.
         var scale = 0
-        if m.contains("scale") {
-            match m["scale"].number_int() {
+        if let sc_tag = m.find("scale") {
+            match sc_tag.number_int() {
                 some(n) => scale = i32(i8.wrap(n)),
                 none => fields.push(String("Not a number")),
             }
         }
-        var colors = blank()
-        if m.contains("colors") {
-            match read_colors(m["colors"].copy()) {
+        var colors = List<u8>()
+        var has_colors = false
+        if let ct = m.find("colors") {
+            match read_colors(ct) {
                 ok(bytes) => {
                     if bytes.len() == 16384 {
                         colors = bytes
+                        has_colors = true
                     }
                 },
                 err(e) => {
@@ -292,7 +371,7 @@ impl MapData {
                 },
             }
         } else {
-            fields.push("No key colors in MapLike[{shown}]")
+            fields.push("No key colors in MapLike[{lazy_shown(m, mut shown_cache)}]")
             whole = false
         }
         let tracking = flag(m, "trackingPosition", true, mut fields)
@@ -320,12 +399,23 @@ impl MapData {
         if let e = last_first(frame_errors) {
             fields.push(e)
         }
+        var marks = List<Mark>()
+        if let mk = m.find(MARKS) {
+            var mark_errors = List<String>()
+            marks = read_marks(mk.copy(), mut mark_errors)
+            if let e = last_first(mark_errors) {
+                fields.push(e)
+            }
+        }
         // A record's errors, and a list's, go the last first, as `DataResult.ap` joins them.
         if let e = last_first(fields) {
             errors.push(e)
         }
         if not whole {
             return none
+        }
+        if not has_colors {
+            colors = blank()
         }
         var d = MapData { dimension: dimension, center_x: cx, center_z: cz, scale: scale.max(0).min(4), colors: colors }
         d.tracking = tracking
@@ -341,6 +431,8 @@ impl MapData {
             d.frames.insert(frame_key(fr.x, fr.y, fr.z), fr)
             d.add_decoration(FRAME, false, 0, "frame-{fr.entity}", f64(fr.x), f64(fr.z), f64(fr.rotation), none)
         }
+        // Theirs are shown once it's known which plugins are loaded.
+        d.marks = marks
         return some(d)
     }
 
@@ -355,6 +447,7 @@ impl MapData {
             m.insert(String("scale"), Tag.Byte(i8.wrap(self.scale)))
         }
         var bytes = List<i8>()
+        bytes.reserve(self.colors.len())
         for c in self.colors {
             bytes.push(i8.wrap(c))
         }
@@ -394,11 +487,50 @@ impl MapData {
             }
             m.insert(String("frames"), Tag.List(out))
         }
+        if not self.marks.is_empty() {
+            m.insert(String(MARKS), self.pack_marks())
+        }
         return Tag.Compound(m)
     }
 
+    // The plugins' marks as they're saved, a list for each plugin's ID, those of plugins that
+    // aren't loaded too.
+    fn pack_marks(self) -> Tag {
+        var by_plugin = JavaHashMap<String, Tag>()
+        for mark in self.marks {
+            var t = JavaHashMap<String, Tag>()
+            t.insert(String("key"), Tag.Str(mark.key.copy()))
+            t.insert(String("type"), Tag.Str(mark.kind.copy()))
+            t.insert(String("x"), Tag.Double(mark.x))
+            t.insert(String("z"), Tag.Double(mark.z))
+            if let n = mark.name {
+                t.insert(String("name"), n.copy())
+            }
+            if not mark.data.is_empty() {
+                t.insert(String("data"), Tag.ByteArray(mark.data.map(|b| i8.wrap(b))))
+            }
+            var list = List<Tag>()
+            if let Tag.List(l) = by_plugin.find(mark.plugin) {
+                list = l.copy()
+            }
+            list.push(Tag.Compound(t))
+            by_plugin.insert(mark.plugin.copy(), Tag.List(list))
+        }
+        return Tag.Compound(by_plugin)
+    }
+
+    /// The players kept among those who carry it, each by their entity's ID and life.
+    pub fn carried_by(self) -> Set<(i32, i64)> {
+        var out = Set<(i32, i64)>()
+        for h in self.carried {
+            out.insert((h.entity, h.serial))
+        }
+        return out
+    }
+
     /// `tickCarriedBy` of the map `stack` by the player `ticking`, in no frame, with `players`
-    /// those in play and `time` the game time: the player kept among those who carry it; each of
+    /// the others in play, of whom only those who carry it are looked for, and `time` the game
+    /// time: the player kept among those who carry it; each of
     /// those, in turn, shown where they are where they're still in play, carry it and are in its
     /// level, and it tracks them, else let go, which skips the next as vanilla's loop does, and
     /// hidden from it where they wear what hides them and aren't `ticking`; then the
@@ -407,34 +539,48 @@ impl MapData {
     /// kept but not shown, and where it tracks, the frame's marker is: one of another frame on the
     /// same block gone, its own decoration, `frame-id`, and the frame kept, changed where it's
     /// different.
-    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: List<Carrier>, time: i64, frame: (i32, (i32, i32, i32), i32)?) {
+    ///
+    /// A frame's is ticked by one player after another, with the same `players`. Gives whether every
+    /// one who carries it is one of them and none is hidden, `settled` for the next: to look for
+    /// them again would change nothing.
+    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: Carriers, time: i64, frame: (i32, (i32, i32, i32), i32)?, settled: bool = false) -> bool {
         _ = self.holding(ticking)
-        let item = stack_item(some(stack.copy()))
-        if not ticking.maps.contains((item.copy(), map)) {
+        let item = item_of(stack)
+        let me = ticking.seen(item, map, self.dimension)
+        if not me.has_it {
             self.remove_decoration(ticking.name)
         }
-        var i: usize = 0
+        // One who's ticked by it but isn't in play, as the dead are, is let go by the next.
+        var still = not me.hidden and players.players.contains((ticking.entity, ticking.serial))
+        var i = if settled and frame != none { self.carried.len() } else { 0 }
         while i < self.carried.len() {
-            let h = self.carried[i].copy()
-            let found = carrier_of(players, h.entity, h.serial)
-            var hidden = h.hidden
+            let (entity, serial) = (self.carried[i].entity, self.carried[i].serial)
+            let is_ticking = entity == ticking.entity and serial == ticking.serial
+            var hidden = self.carried[i].hidden
             var gone = true
-            if let c = found {
+            if let c = if is_ticking { some(me) } else { players.seen(entity, serial, item, map, self.dimension) } {
                 hidden = c.hidden
                 self.carried[i].hidden = c.hidden
-                if frame != none or c.maps.contains((item.copy(), map)) {
+                if frame != none or c.has_it {
                     gone = false
-                    if frame == none and c.dimension == self.dimension and self.tracking {
-                        self.add_decoration(PLAYER, true, time, h.name, c.x, c.z, f64(c.y_rot), none)
+                    if frame == none and c.here and self.tracking {
+                        let name = self.carried[i].name.copy()
+                        self.add_decoration(PLAYER, true, time, name, c.x, c.z, f64(c.y_rot), none)
                     }
                 }
             }
-            if gone {
-                _ = self.carried.remove(i)
-                self.remove_decoration(h.name)
+            if gone or hidden {
+                still = false
             }
-            if not (h.entity == ticking.entity and h.serial == ticking.serial) and hidden {
-                self.remove_decoration(h.name)
+            if gone or (hidden and not is_ticking) {
+                let name = self.carried[i].name.copy()
+                if gone {
+                    _ = self.carried.remove(i)
+                    self.remove_decoration(name.copy())
+                }
+                if hidden and not is_ticking {
+                    self.remove_decoration(name)
+                }
             }
             i += 1
         }
@@ -442,19 +588,15 @@ impl MapData {
             if self.tracking {
                 let (fx, fy, fz) = at
                 let key = frame_key(fx, fy, fz)
-                if self.frames.contains(key.copy()) {
-                    let existing = self.frames[key.copy()]
+                var changed = true
+                if let existing = self.frames.find(key) {
                     if existing.entity != entity {
                         self.remove_decoration("frame-{existing.entity}")
                     }
+                    changed = not (existing.x == fx and existing.y == fy and existing.z == fz and existing.rotation == rotation and existing.entity == entity)
                 }
                 self.add_decoration(FRAME, true, time, "frame-{entity}", f64(fx), f64(fz), f64(rotation), none)
                 let made = Frame { x: fx, y: fy, z: fz, rotation: rotation, entity: entity }
-                var changed = true
-                if self.frames.contains(key.copy()) {
-                    let old = self.frames[key.copy()]
-                    changed = not (old.x == fx and old.y == fy and old.z == fz and old.rotation == rotation and old.entity == entity)
-                }
                 self.frames.insert(key, made)
                 if changed {
                     self.dirty = true
@@ -462,11 +604,20 @@ impl MapData {
             }
         }
         // The decorations the stack names, `MapDecorations`, those it hasn't added in their order.
-        let Tag.Compound(named) = component_of(some(stack.copy()), "minecraft:map_decorations") ?? Tag.End else return
+        self.add_named(stack, time)
+        return still
+    }
+
+    // The decorations `map_decorations` of `stack` names that it hasn't, added.
+    fn add_named(mut self, stack: Tag, time: i64) {
+        let Tag.Compound(m) = stack else return
+        let Tag.Compound(components) = m.find("components") else return
+        let Tag.Compound(named) = components.find("minecraft:map_decorations") else return
         var all = true
         for (key, _) in named {
             if not self.has_decoration(key) {
                 all = false
+                break
             }
         }
         if all {
@@ -478,9 +629,9 @@ impl MapData {
             }
             let Tag.Compound(e) = entry else continue
             let kind = decoration_kind(e) else continue
-            let x = if e.contains("x") { e["x"].number_double() ?? 0.0 } else { 0.0 }
-            let z = if e.contains("z") { e["z"].number_double() ?? 0.0 } else { 0.0 }
-            let rot = if e.contains("rotation") { f64(f32.nearest(e["rotation"].number_double() ?? 0.0)) } else { 0.0 }
+            let x = if let xt = e.find("x") { xt.number_double() ?? 0.0 } else { 0.0 }
+            let z = if let zt = e.find("z") { zt.number_double() ?? 0.0 } else { 0.0 }
+            let rot = if let rt = e.find("rotation") { f64(f32.nearest(rt.number_double() ?? 0.0)) } else { 0.0 }
             self.add_decoration(kind, true, time, key, x, z, rot, none)
         }
     }
@@ -522,25 +673,208 @@ impl MapData {
         }
         let step = self.carried[h].step
         let min_y = level.min_y()
-        let dirt = colors[usize(f.default_state(f.ids.dirt))]
-        let stone = colors[usize(f.default_state(f.ids.stone))]
-        let bedrock = f.default_state(f.ids.bedrock)
+        var any_dirty = false
+        var dirty_min_x = 128
+        var dirty_max_x = -1
+        var dirty_min_y = 128
+        var dirty_max_y = -1
+        match self.update_pixels(f, level, colors, ceiling, stuck, scale, cx, cz, px, py, radius, first, consecutive, step, min_y, mut any_dirty, mut dirty_min_x, mut dirty_max_x, mut dirty_min_y, mut dirty_max_y) {
+            ok(needed) => {
+                if any_dirty {
+                    self.mark_dirty_rect(dirty_min_x, dirty_min_y, dirty_max_x, dirty_max_y)
+                }
+                return needed
+            },
+            err(e) => {
+                if any_dirty {
+                    self.mark_dirty_rect(dirty_min_x, dirty_min_y, dirty_max_x, dirty_max_y)
+                }
+                fail e
+            },
+        }
+    }
+
+    fn update_pixels<L: BlockAccess + BlockLevel>(
+        mut self,
+        f: Facts,
+        level: L,
+        colors: List<u32>,
+        ceiling: bool,
+        stuck: bool,
+        scale: i32,
+        cx: i32,
+        cz: i32,
+        px: i32,
+        py: i32,
+        radius: i32,
+        first: i32,
+        start_consecutive: bool,
+        step: i32,
+        min_y: i32,
+        any_dirty: mut bool,
+        dirty_min_x: mut i32,
+        dirty_max_x: mut i32,
+        dirty_min_y: mut i32,
+        dirty_max_y: mut i32,
+    ) -> List<(i32, i32)> ! Thrown {
+        var consecutive = start_consecutive
+        let radius_sq = radius * radius
+        let dither_sq = (radius - 2) * (radius - 2)
+        let cx_base = cx / scale - 64
+        let cz_base = cz / scale - 64
+        let x_start = first.max(0)
+        let x_end = (px + radius).min(128)
+        let y_start = (py - radius - 1).max(-1)
+        let y_end = (py + radius).min(128)
         var missing = false
-        for img_x in first..(px + radius) {
+        if ceiling {
+            let dirt_px = u8.wrap((colors[usize(f.default_state(f.ids.dirt))] << 2) | NORMAL)
+            let stone_px = u8.wrap((colors[usize(f.default_state(f.ids.stone))] << 2) | NORMAL)
+            let dirt_first_px = u8.wrap((colors[usize(f.default_state(f.ids.dirt))] << 2) | HIGH)
+            let stone_first_px = u8.wrap((colors[usize(f.default_state(f.ids.stone))] << 2) | HIGH)
+            for img_x in x_start..x_end {
+                if (img_x & 15) != (step & 15) and not consecutive {
+                    continue
+                }
+                let ax = (cx_base + img_x) * scale
+                let chunk_x = ax >> 4
+                if not stuck {
+                    var needed = List<(i32, i32)>()
+                    var has_last = false
+                    var last_cz = 0
+                    for img_y in y_start..y_end {
+                        let az = (cz_base + img_y) * scale
+                        let chunk_z = az >> 4
+                        if has_last and chunk_z == last_cz {
+                            continue
+                        }
+                        has_last = true
+                        last_cz = chunk_z
+                        if not level.is_loaded(ax, min_y, az) {
+                            let chunk = (chunk_x, chunk_z)
+                            if not needed.contains(chunk) {
+                                needed.push(chunk)
+                            }
+                        }
+                    }
+                    if not needed.is_empty() {
+                        self.drawing = some(Drawing { img_x: img_x, consecutive: consecutive })
+                        return needed
+                    }
+                }
+                consecutive = false
+                let dx = img_x - px
+                let dx_sq = dx * dx
+                var has_last_loaded = false
+                var last_loaded_cz = 0
+                var last_loaded = true
+                var had_prev = false
+                for img_y in y_start..y_end {
+                    let az = (cz_base + img_y) * scale
+                    if stuck {
+                        let chunk_z = az >> 4
+                        if not has_last_loaded or chunk_z != last_loaded_cz {
+                            has_last_loaded = true
+                            last_loaded_cz = chunk_z
+                            last_loaded = level.is_loaded(ax, min_y, az)
+                        }
+                        if not last_loaded {
+                            missing = true
+                            continue
+                        }
+                    }
+                    let first_row = not had_prev
+                    had_prev = true
+                    let dy = img_y - py
+                    let distance = dx_sq + dy * dy
+                    let odd = (img_x + img_y) & 1
+                    if img_y >= 0 and distance < radius_sq and (distance <= dither_sq or odd != 0) {
+                        var noise = ax.wrapping_add(az.wrapping_mul(231871))
+                        noise = noise.wrapping_mul(noise).wrapping_mul(31287121).wrapping_add(noise.wrapping_mul(11))
+                        let is_dirt = ((noise >> 20) & 1) == 0
+                        let px_col = if first_row {
+                            if is_dirt { dirt_first_px } else { stone_first_px }
+                        } else {
+                            if is_dirt { dirt_px } else { stone_px }
+                        }
+                        let at = usize.wrap(img_x + img_y * 128)
+                        if self.colors[at] != px_col {
+                            self.colors[at] = px_col
+                            consecutive = true
+                            if not any_dirty {
+                                any_dirty = true
+                                dirty_min_x = img_x
+                                dirty_max_x = img_x
+                                dirty_min_y = img_y
+                                dirty_max_y = img_y
+                            } else {
+                                if img_x > dirty_max_x { dirty_max_x = img_x }
+                                if img_y < dirty_min_y { dirty_min_y = img_y }
+                                if img_y > dirty_max_y { dirty_max_y = img_y }
+                            }
+                        }
+                    }
+                }
+            }
+            if missing {
+                fail Thrown { exception: "Unimplemented", message: "A map drawing where the level isn't loaded" }
+            }
+            return List<(i32, i32)>()
+        }
+        let bedrock = f.default_state(f.ids.bedrock)
+        let bedrock_color = colors[usize(bedrock)]
+        // A draw can only remove banners. A clear bit rules out the column, while
+        // a hit still checks exact coordinates and all heights in the live map's order.
+        let has_banners = not self.banners.is_empty()
+        var banner_rows = List<u64>()
+        if has_banners {
+            banner_rows.reserve(1024)
+            for _ in 0..1024 {
+                banner_rows.push(0u64)
+            }
+            for (_, b) in self.banners {
+                let (word, bit) = banner_bit(b.x, b.z)
+                banner_rows[word] |= bit
+            }
+        }
+        let scale_sq = scale * scale
+        let use_miss_cache = scale <= 16
+        // Exact integer height-sum thresholds for `self.scale` in 1..=4 (scale = 2, 4, 8, 16),
+        // matching `(height - previous) * 4.0 / (scale + 4) + (odd - 0.5) * 0.4` in IEEE 754 double.
+        let land_low_o0 = match self.scale { 1 => -3, 2 => -13, 3 => -77, 4 => -512, _ => 0 }
+        let land_high_o0 = match self.scale { 1 => 5, 2 => 26, 3 => 154, 4 => 1024, _ => 0 }
+        let land_low_o1 = match self.scale { 1 => -5, 2 => -26, 3 => -154, 4 => -1024, _ => 0 }
+        let land_high_o1 = match self.scale { 1 => 3, 2 => 13, 3 => 77, 4 => 512, _ => 0 }
+        // Reuse the storage, keeping the order colors first appear in each pixel.
+        var freq: [i32; 64] = [0; 64]
+        var seen = List<u32>()
+        var counts = List<(u32, i32)>()
+        if scale > 1 {
+            seen.reserve(64)
+        }
+        for img_x in x_start..x_end {
             if (img_x & 15) != (step & 15) and not consecutive {
                 continue
             }
+            let ax = (cx_base + img_x) * scale
+            let chunk_x = ax >> 4
             if not stuck {
                 var needed = List<(i32, i32)>()
-                for img_y in (py - radius - 1)..(py + radius) {
-                    if img_x < 0 or img_y < -1 or img_x >= 128 or img_y >= 128 {
+                var has_last = false
+                var last_cz = 0
+                for img_y in y_start..y_end {
+                    let az = (cz_base + img_y) * scale
+                    let chunk_z = az >> 4
+                    if has_last and chunk_z == last_cz {
                         continue
                     }
-                    let ax = (cx / scale + img_x - 64) * scale
-                    let az = (cz / scale + img_y - 64) * scale
-                    let chunk = (ax >> 4, az >> 4)
-                    if not level.is_loaded(ax, min_y, az) and not needed.contains(chunk) {
-                        needed.push(chunk)
+                    has_last = true
+                    last_cz = chunk_z
+                    if not level.is_loaded(ax, min_y, az) {
+                        let chunk = (chunk_x, chunk_z)
+                        if not needed.contains(chunk) {
+                            needed.push(chunk)
+                        }
                     }
                 }
                 if not needed.is_empty() {
@@ -549,52 +883,210 @@ impl MapData {
                 }
             }
             consecutive = false
-            var previous = 0.0
-            for img_y in (py - radius - 1)..(py + radius) {
-                if img_x < 0 or img_y < -1 or img_x >= 128 or img_y >= 128 {
-                    continue
-                }
-                let dx = img_x - px
-                let dy = img_y - py
-                let distance = dx * dx + dy * dy
-                let dither = distance > (radius - 2) * (radius - 2)
-                let ax = (cx / scale + img_x - 64) * scale
-                let az = (cz / scale + img_y - 64) * scale
-                if not level.is_loaded(ax, min_y, az) {
-                    missing = true
-                    continue
-                }
-                var counts = List<(u32, i32)>()
-                var water_depth = 0
-                var height = 0.0
-                if ceiling {
-                    var noise = ax.wrapping_add(az.wrapping_mul(231871))
-                    noise = noise.wrapping_mul(noise).wrapping_mul(31287121).wrapping_add(noise.wrapping_mul(11))
-                    if ((noise >> 20) & 1) == 0 {
-                        add_count(mut counts, dirt, 10)
-                    } else {
-                        add_count(mut counts, stone, 100)
+            var prev_sum = 0
+            // The plugins' marks among this column's blocks.
+            let marked = if self.marks.is_empty() { List<usize>() } else { self.marks_across(ax, scale) }
+            let has_marked = not marked.is_empty()
+            let dx = img_x - px
+            let dx_sq = dx * dx
+            var has_last_loaded = false
+            var last_loaded_cz = 0
+            var last_loaded = true
+            var ray_k = 0i64
+            var ray_li = 0usize
+            var ray_has = false
+            var miss_k = 0i64
+            var has_miss = false
+            if scale == 1 {
+                for img_y in y_start..y_end {
+                    let az = cz_base + img_y
+                    let chunk_z = az >> 4
+                    if stuck {
+                        if not has_last_loaded or chunk_z != last_loaded_cz {
+                            has_last_loaded = true
+                            last_loaded_cz = chunk_z
+                            last_loaded = level.is_loaded(ax, min_y, az)
+                        }
+                        if not last_loaded {
+                            missing = true
+                            continue
+                        }
                     }
-                    height = 100.0
-                } else {
+                    let ck = (i64(chunk_x) << 32) | (i64(chunk_z) & 0xffffffffi64)
+                    var water_depth = 0
+                    var y = level.world_surface(ax, az)
+                    var state = bedrock
+                    var color = bedrock_color
+                    if y > min_y {
+                        y -= 1
+                        state = if has_miss and ck == miss_k {
+                            try level.state(f, ax, y, az)
+                        } else if let fast_st = level.ray_block_fast(ax, y, az, mut ray_k, mut ray_li, mut ray_has) {
+                            fast_st
+                        } else {
+                            has_miss = true
+                            miss_k = ck
+                            try level.state(f, ax, y, az)
+                        }
+                        color = colors[usize(state)]
+                        while color == COLOR_NONE and y > min_y {
+                            y -= 1
+                            state = if has_miss and ck == miss_k {
+                                try level.state(f, ax, y, az)
+                            } else if let fast_st = level.ray_block_fast(ax, y, az, mut ray_k, mut ray_li, mut ray_has) {
+                                fast_st
+                            } else {
+                                has_miss = true
+                                miss_k = ck
+                                try level.state(f, ax, y, az)
+                            }
+                            color = colors[usize(state)]
+                        }
+                        if y > min_y and f.fluid(state) != 0 {
+                            var solid = y - 1
+                            loop {
+                                let below = if has_miss and ck == miss_k {
+                                    try level.state(f, ax, solid, az)
+                                } else if let fast_st = level.ray_block_fast(ax, solid, az, mut ray_k, mut ray_li, mut ray_has) {
+                                    fast_st
+                                } else {
+                                    has_miss = true
+                                    miss_k = ck
+                                    try level.state(f, ax, solid, az)
+                                }
+                                solid -= 1
+                                water_depth += 1
+                                if not (solid > min_y and f.fluid(below) != 0) {
+                                    break
+                                }
+                            }
+                            if not f.sturdy(state, UP, FULL) {
+                                state = legacy_block(f, state)
+                                color = colors[usize(state)]
+                            }
+                        }
+                    }
+                    if has_banners {
+                        let (word, bit) = banner_bit(ax, az)
+                        if (banner_rows[word] & bit) != 0 {
+                            try self.check_banners(f, level, ax, az)
+                        }
+                    }
+                    if has_marked {
+                        for i in marked {
+                            if in_blocks(self.marks[i].z, az, 1) {
+                                self.asked.push((self.marks[i].plugin.copy(), self.marks[i].key.copy()))
+                            }
+                        }
+                    }
+                    let dy = img_y - py
+                    let distance = dx_sq + dy * dy
+                    let odd = (img_x + img_y) & 1
+                    var brightness = NORMAL
+                    if color == COLOR_WATER {
+                        if odd == 0 {
+                            if water_depth <= 4 { brightness = HIGH } else if water_depth >= 10 { brightness = LOW }
+                        } else {
+                            if water_depth <= 2 { brightness = HIGH } else if water_depth >= 7 { brightness = LOW }
+                        }
+                    } else if y > prev_sum {
+                        brightness = HIGH
+                    } else if y < prev_sum {
+                        brightness = LOW
+                    }
+                    prev_sum = y
+                    if img_y >= 0 and distance < radius_sq and (distance <= dither_sq or odd != 0) {
+                        let px_col = u8.wrap((color << 2) | brightness)
+                        let at = usize.wrap(img_x + img_y * 128)
+                        if self.colors[at] != px_col {
+                            self.colors[at] = px_col
+                            consecutive = true
+                            if not any_dirty {
+                                any_dirty = true
+                                dirty_min_x = img_x
+                                dirty_max_x = img_x
+                                dirty_min_y = img_y
+                                dirty_max_y = img_y
+                            } else {
+                                if img_x > dirty_max_x { dirty_max_x = img_x }
+                                if img_y < dirty_min_y { dirty_min_y = img_y }
+                                if img_y > dirty_max_y { dirty_max_y = img_y }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for img_y in y_start..y_end {
+                    let az = (cz_base + img_y) * scale
+                    let chunk_z = az >> 4
+                    if stuck {
+                        if not has_last_loaded or chunk_z != last_loaded_cz {
+                            has_last_loaded = true
+                            last_loaded_cz = chunk_z
+                            last_loaded = level.is_loaded(ax, min_y, az)
+                        }
+                        if not last_loaded {
+                            missing = true
+                            continue
+                        }
+                    }
+                    let ck = (i64(chunk_x) << 32) | (i64(chunk_z) & 0xffffffffi64)
+                    var water_depth = 0
+                    var height_sum = 0
+                    var single_color = COLOR_NONE
+                    var single_count = 0
+                    var has_freq = false
+                    var overflow = false
                     for ddx in 0..scale {
+                        let bx = ax + ddx
                         for ddz in 0..scale {
-                            let bx = ax + ddx
                             let bz = az + ddz
                             var y = level.world_surface(bx, bz)
                             var state = bedrock
+                            var c = bedrock_color
                             if y > min_y {
                                 y -= 1
-                                state = try level.state(f, bx, y, bz)
-                                while colors[usize(state)] == COLOR_NONE and y > min_y {
+                                state = if use_miss_cache and has_miss and ck == miss_k {
+                                    try level.state(f, bx, y, bz)
+                                } else if let fast_st = level.ray_block_fast(bx, y, bz, mut ray_k, mut ray_li, mut ray_has) {
+                                    fast_st
+                                } else {
+                                    if use_miss_cache {
+                                        has_miss = true
+                                        miss_k = ck
+                                    }
+                                    try level.state(f, bx, y, bz)
+                                }
+                                c = colors[usize(state)]
+                                while c == COLOR_NONE and y > min_y {
                                     y -= 1
-                                    state = try level.state(f, bx, y, bz)
+                                    state = if use_miss_cache and has_miss and ck == miss_k {
+                                        try level.state(f, bx, y, bz)
+                                    } else if let fast_st = level.ray_block_fast(bx, y, bz, mut ray_k, mut ray_li, mut ray_has) {
+                                        fast_st
+                                    } else {
+                                        if use_miss_cache {
+                                            has_miss = true
+                                            miss_k = ck
+                                        }
+                                        try level.state(f, bx, y, bz)
+                                    }
+                                    c = colors[usize(state)]
                                 }
                                 if y > min_y and f.fluid(state) != 0 {
                                     var solid = y - 1
-                                    var below = state
                                     loop {
-                                        below = try level.state(f, bx, solid, bz)
+                                        let below = if use_miss_cache and has_miss and ck == miss_k {
+                                            try level.state(f, bx, solid, bz)
+                                        } else if let fast_st = level.ray_block_fast(bx, solid, bz, mut ray_k, mut ray_li, mut ray_has) {
+                                            fast_st
+                                        } else {
+                                            if use_miss_cache {
+                                                has_miss = true
+                                                miss_k = ck
+                                            }
+                                            try level.state(f, bx, solid, bz)
+                                        }
                                         solid -= 1
                                         water_depth += 1
                                         if not (solid > min_y and f.fluid(below) != 0) {
@@ -603,40 +1095,131 @@ impl MapData {
                                     }
                                     if not f.sturdy(state, UP, FULL) {
                                         state = legacy_block(f, state)
+                                        c = colors[usize(state)]
                                     }
                                 }
                             }
-                            if not self.banners.is_empty() {
-                                try self.check_banners(f, level, bx, bz)
+                            if has_banners {
+                                let (word, bit) = banner_bit(bx, bz)
+                                if (banner_rows[word] & bit) != 0 {
+                                    try self.check_banners(f, level, bx, bz)
+                                }
                             }
-                            height += f64(y) / f64(scale * scale)
-                            add_count(mut counts, colors[usize(state)], 1)
+                            height_sum += y
+                            if not has_freq {
+                                if single_count == 0 {
+                                    single_color = c
+                                    single_count = 1
+                                } else if c == single_color {
+                                    single_count += 1
+                                } else {
+                                    has_freq = true
+                                    if single_color < 64u32 and c < 64u32 {
+                                        seen.push(single_color)
+                                        freq[usize(single_color)] = single_count
+                                        seen.push(c)
+                                        freq[usize(c)] = 1
+                                    } else {
+                                        overflow = true
+                                        counts.clear()
+                                        counts.push((single_color, single_count))
+                                        counts.push((c, 1))
+                                    }
+                                }
+                            } else if not overflow and c < 64u32 {
+                                let ci = usize(c)
+                                if freq[ci] == 0 {
+                                    seen.push(c)
+                                }
+                                freq[ci] += 1
+                            } else {
+                                if not overflow {
+                                    counts.clear()
+                                    for sc in seen {
+                                        let sci = usize(sc)
+                                        counts.push((sc, freq[sci]))
+                                        freq[sci] = 0
+                                    }
+                                    seen.clear()
+                                    overflow = true
+                                }
+                                add_count(mut counts, c, 1)
+                            }
                         }
                     }
-                }
-                water_depth /= scale * scale
-                let color = most_counted(counts)
-                let odd = (img_x + img_y) & 1
-                var brightness = NORMAL
-                if color == COLOR_WATER {
-                    let diff = f64(water_depth) * 0.1 + f64(odd) * 0.2
-                    if diff < 0.5 {
-                        brightness = HIGH
-                    } else if diff > 0.9 {
-                        brightness = LOW
+                    let color = if not has_freq {
+                        single_color
+                    } else if not overflow {
+                        var best = COLOR_NONE
+                        var most = 0
+                        for sc in seen {
+                            let sci = usize(sc)
+                            let n = freq[sci]
+                            freq[sci] = 0
+                            if n > most {
+                                best = sc
+                                most = n
+                            }
+                        }
+                        seen.clear()
+                        best
+                    } else {
+                        let best = most_counted(counts)
+                        counts.clear()
+                        best
                     }
-                } else {
-                    let diff = (height - previous) * 4.0 / f64(scale + 4) + (f64(odd) - 0.5) * 0.4
-                    if diff > 0.6 {
-                        brightness = HIGH
-                    } else if diff < -0.6 {
-                        brightness = LOW
+                    water_depth /= scale_sq
+                    if has_marked {
+                        for i in marked {
+                            if in_blocks(self.marks[i].z, az, scale) {
+                                self.asked.push((self.marks[i].plugin.copy(), self.marks[i].key.copy()))
+                            }
+                        }
                     }
-                }
-                previous = height
-                if img_y >= 0 and distance < radius * radius and (not dither or odd != 0) {
-                    if self.update_color(img_x, img_y, u8.wrap(color << 2 | brightness)) {
-                        consecutive = true
+                    let dy = img_y - py
+                    let distance = dx_sq + dy * dy
+                    let odd = (img_x + img_y) & 1
+                    var brightness = NORMAL
+                    if color == COLOR_WATER {
+                        if odd == 0 {
+                            if water_depth <= 4 { brightness = HIGH } else if water_depth >= 10 { brightness = LOW }
+                        } else {
+                            if water_depth <= 2 { brightness = HIGH } else if water_depth >= 7 { brightness = LOW }
+                        }
+                    } else if self.scale >= 1 and self.scale <= 4 {
+                        let dh = height_sum - prev_sum
+                        if odd == 0 {
+                            if dh >= land_high_o0 { brightness = HIGH } else if dh <= land_low_o0 { brightness = LOW }
+                        } else {
+                            if dh >= land_high_o1 { brightness = HIGH } else if dh <= land_low_o1 { brightness = LOW }
+                        }
+                    } else {
+                        let diff = (f64(height_sum - prev_sum) / f64(scale_sq)) * 4.0 / f64(scale + 4) + (f64(odd) - 0.5) * 0.4
+                        if diff > 0.6 {
+                            brightness = HIGH
+                        } else if diff < -0.6 {
+                            brightness = LOW
+                        }
+                    }
+                    prev_sum = height_sum
+                    if img_y >= 0 and distance < radius_sq and (distance <= dither_sq or odd != 0) {
+                        let px_col = u8.wrap((color << 2) | brightness)
+                        let at = usize.wrap(img_x + img_y * 128)
+                        if self.colors[at] != px_col {
+                            self.colors[at] = px_col
+                            consecutive = true
+                            if not any_dirty {
+                                any_dirty = true
+                                dirty_min_x = img_x
+                                dirty_max_x = img_x
+                                dirty_min_y = img_y
+                                dirty_max_y = img_y
+                            } else {
+                                if img_x > dirty_max_x { dirty_max_x = img_x }
+                                if img_y < dirty_min_y { dirty_min_y = img_y }
+                                if img_y > dirty_max_y { dirty_max_y = img_y }
+                            }
+                        }
                     }
                 }
             }
@@ -645,6 +1228,19 @@ impl MapData {
             fail Thrown { exception: "Unimplemented", message: "A map drawing where the level isn't loaded" }
         }
         return List<(i32, i32)>()
+    }
+
+    // What the player `entity`'s life `serial` was sent of it is all to be sent again.
+    fn send_again(mut self, entity: i32, serial: i64) {
+        for i in 0..self.carried.len() {
+            if self.carried[i].entity != entity or self.carried[i].serial != serial { continue }
+            self.carried[i].dirty_data = true
+            self.carried[i].min_x = 0
+            self.carried[i].min_y = 0
+            self.carried[i].max_x = 127
+            self.carried[i].max_y = 127
+            self.carried[i].dirty_decorations = true
+        }
     }
 
     /// `getUpdatePacket` for the player `entity`'s life `serial`: none where they don't carry it;
@@ -658,16 +1254,37 @@ impl MapData {
             var patch: MapPatch? = none
             if self.carried[i].dirty_data {
                 self.carried[i].dirty_data = false
-                let h = self.carried[i].copy()
-                let width = h.max_x + 1 - h.min_x
-                let height = h.max_y + 1 - h.min_y
+                let x = self.carried[i].min_x
+                let y = self.carried[i].min_y
+                let width = self.carried[i].max_x + 1 - x
+                let height = self.carried[i].max_y + 1 - y
+                let start = usize.wrap(x + y * 128)
+                let size = usize.wrap(width * height)
+                // Full rows and single rows are contiguous in the map's pixel array.
                 var bytes = List<u8>()
-                for y in 0..height {
-                    for x in 0..width {
-                        bytes.push(self.colors[usize.wrap(h.min_x + x + (h.min_y + y) * 128)])
+                if width == 128 or height == 1 {
+                    bytes = self.colors[start..start + size].copy()
+                } else {
+                    bytes.reserve(size)
+                    // Avoid a slice copy per row for narrow strips.
+                    if width == 1 {
+                        for row in 0..usize.wrap(height) {
+                            bytes.push(self.colors[start + row * 128])
+                        }
+                    } else if width == 2 {
+                        for row in 0..usize.wrap(height) {
+                            let at = start + row * 128
+                            bytes.push(self.colors[at])
+                            bytes.push(self.colors[at + 1])
+                        }
+                    } else {
+                        for row in 0..usize.wrap(height) {
+                            let at = start + row * 128
+                            bytes.extend(self.colors[at..at + usize.wrap(width)])
+                        }
                     }
                 }
-                patch = some(MapPatch { x: h.min_x, y: h.min_y, width: width, height: height, colors: bytes })
+                patch = some(MapPatch { x: x, y: y, width: width, height: height, colors: bytes })
             }
             var decorations: List<Decoration>? = none
             if self.carried[i].dirty_decorations {
@@ -675,11 +1292,7 @@ impl MapData {
                 self.carried[i].tick = t + 1
                 if t % 5 == 0 {
                     self.carried[i].dirty_decorations = false
-                    var shown = List<Decoration>()
-                    for (_, d) in self.decorations {
-                        shown.push(d.copy())
-                    }
-                    decorations = some(shown)
+                    decorations = some(self.shown())
                 }
             }
             if decorations == none and patch == none {
@@ -735,7 +1348,7 @@ impl MapData {
             if b.x != x or b.z != z {
                 continue
             }
-            let now = try banner_at(f, level, b.x, b.y, b.z)
+            let now = try banner_at(f, level, b.x, b.y, b.z, b.color)
             let same = match now {
                 some(n) => same_banner(b, n),
                 none => false,
@@ -749,6 +1362,141 @@ impl MapData {
             self.remove_decoration(key)
             self.dirty = true
         }
+    }
+
+    /// Whether a plugin put marks on it.
+    pub fn has_marks(self) -> bool {
+        return not self.marks.is_empty()
+    }
+
+    /// The decorations it shows, in the order first put.
+    pub fn shown(self) -> List<Decoration> {
+        var out = List<Decoration>()
+        for (_, d) in self.decorations {
+            out.push(d.copy())
+        }
+        return out
+    }
+
+    /// How many of its decorations count toward its tracked limit.
+    pub fn counted(self) -> i32 {
+        return self.tracked
+    }
+
+    /// The marks whose plugin came or went since they were last shown, with `loaded` those there
+    /// are now, or whose type the server hadn't: each one's place, whether its plugin is loaded and
+    /// its type's name, for `mark_follows`. Only plugin `only`'s where it's given.
+    pub fn marks_due(self, loaded: List<String>, only: String? = none) -> List<(usize, bool, String)> {
+        var out = List<(usize, bool, String)>()
+        for i in 0..self.marks.len() {
+            if let p = only {
+                if self.marks[i].plugin != p {
+                    continue
+                }
+            }
+            let here = loaded.contains(self.marks[i].plugin)
+            if here != self.marks[i].here or (here and self.marks[i].shows == none) {
+                out.push((i, here, self.marks[i].kind.copy()))
+            }
+        }
+        return out
+    }
+
+    /// The mark at the place `i`, whose plugin is loaded where `here` is, with its type's ID and
+    /// whether that counts toward the limit, shown or not by that. Nothing of it is to be saved.
+    pub fn mark_follows(mut self, i: usize, here: bool, shows: (i32, bool)?) {
+        if self.marks[i].here == here and self.marks[i].shows == shows {
+            return
+        }
+        self.marks[i].here = here
+        self.marks[i].shows = if here { shows } else { none }
+        _ = self.show_mark(i)
+    }
+
+    /// Puts the mark `key` of the loaded plugin `plugin` on it, in place of its own of that key,
+    /// with the decoration type named `kind`, its ID and whether it counts in `shows`, at x, z,
+    /// `name` and the plugin's `data`: whether it's shown, within 63 pixels of the middle. One
+    /// further out is kept all the same.
+    pub fn set_mark(mut self, plugin: String, key: String, kind: String, shows: (i32, bool), x: f64, z: f64, name: Tag?, data: List<u8>) -> bool {
+        let mark = Mark { plugin: plugin.copy(), key: key.copy(), kind: kind.copy(), x: x, z: z, name: name.copy(), data: data.copy(), here: true, shows: some(shows) }
+        if let i = self.mark_at(plugin, key) {
+            let was = self.marks[i].copy()
+            if was.kind != kind or was.x != x or was.z != z or was.data != data or not same_name(was.name, name) {
+                self.dirty = true
+            }
+            self.marks[i] = mark
+            return self.show_mark(i)
+        }
+        self.dirty = true
+        let last = self.marks.len()
+        self.marks.push(mark)
+        return self.show_mark(last)
+    }
+
+    /// Takes the mark `key` of the plugin `plugin` off it: whether there was one.
+    pub fn remove_mark(mut self, plugin: String, key: String) -> bool {
+        let i = self.mark_at(plugin, key) else return false
+        _ = self.marks.remove(i)
+        self.remove_decoration(mark_key(plugin, key))
+        self.dirty = true
+        return true
+    }
+
+    /// The plugin's own bytes of the mark `key` of the plugin `plugin`, none where there's no such
+    /// mark.
+    pub fn mark_data(self, plugin: String, key: String) -> List<u8>? {
+        let i = self.mark_at(plugin, key) else return none
+        return some(self.marks[i].data.copy())
+    }
+
+    /// The marks of loaded plugins whose column of blocks `update` drew since this was last asked,
+    /// each its plugin's ID and its key.
+    pub fn take_asked(mut self) -> List<(String, String)> {
+        if self.asked.is_empty() {
+            return List<(String, String)>()
+        }
+        let out = self.asked.copy()
+        self.asked.clear()
+        return out
+    }
+
+    fn mark_at(self, plugin: String, key: String) -> usize? {
+        for i in 0..self.marks.len() {
+            if self.marks[i].key == key and self.marks[i].plugin == plugin {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    // The loaded plugins' marks among the `scale` blocks from `ax` on, by their places.
+    fn marks_across(self, ax: i32, scale: i32) -> List<usize> {
+        var out = List<usize>()
+        for i in 0..self.marks.len() {
+            if self.marks[i].here and in_blocks(self.marks[i].x, ax, scale) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    // The mark's decoration put on, or taken off where its plugin isn't loaded, the server hasn't
+    // its type or it's more than 63 pixels from the middle, however far the map tracks: whether
+    // it's on.
+    fn show_mark(mut self, i: usize) -> bool {
+        let m = self.marks[i].copy()
+        let key = mark_key(m.plugin, m.key)
+        if let (kind, counted) = m.shows {
+            let scaling = f32.nearest(f64(1 << self.scale))
+            let dx = f32.nearest(m.x - f64(self.center_x)) / scaling
+            let dz = f32.nearest(m.z - f64(self.center_z)) / scaling
+            if inside_map(dx, dz) {
+                self.put_decoration(key, Decoration { kind: kind, x: mark_spot(dx), y: mark_spot(dz), rot: 0, name: m.name.copy(), counted: counted })
+                return true
+            }
+        }
+        self.remove_decoration(key)
+        return false
     }
 
     // `getHoldingPlayer`: where `p` is among those carrying it, made where they weren't.
@@ -797,7 +1545,7 @@ impl MapData {
         for i in 0..self.decorations.len() {
             if self.decorations[i].0 == key {
                 let (_, d) = self.decorations.remove(i)
-                if tracks(d.kind) {
+                if d.counted {
                     self.tracked -= 1
                 }
                 break
@@ -832,26 +1580,31 @@ impl MapData {
             return
         }
         let rot = self.rotation(in_level, time, y_rot)
-        let d = Decoration { kind: shown, x: clamp_coordinate(dx), y: clamp_coordinate(dz), rot: rot & 15, name: name.copy() }
+        self.put_decoration(key, Decoration { kind: shown, x: clamp_coordinate(dx), y: clamp_coordinate(dz), rot: rot & 15, name: name.copy(), counted: tracks(shown) })
+    }
+
+    // The decoration `d` kept as `key` in place of one there, `decorations.put`: changed only where
+    // it's different, those carrying it to be sent its decorations then.
+    fn put_decoration(mut self, key: String, d: Decoration) {
         for i in 0..self.decorations.len() {
             if self.decorations[i].0 == key {
                 let before = self.decorations[i].1.copy()
                 if same_decoration(before, d) {
                     return
                 }
-                self.decorations[i] = (key.copy(), d)
-                if tracks(before.kind) {
+                self.decorations[i] = (key.copy(), d.copy())
+                if before.counted {
                     self.tracked -= 1
                 }
-                if tracks(shown) {
+                if d.counted {
                     self.tracked += 1
                 }
                 self.decorations_dirty()
                 return
             }
         }
-        self.decorations.push((key.copy(), d))
-        if tracks(shown) {
+        self.decorations.push((key.copy(), d.copy()))
+        if d.counted {
             self.tracked += 1
         }
         self.decorations_dirty()
@@ -881,9 +1634,10 @@ impl MapData {
     /// `Mth.sin`, else bright by how many of them are; or, where any about it is, brown, normal
     /// where more than 3 are, else lowest.
     pub fn draw_preview(mut self, watery: List<bool>) {
-        let table = SinTable.new()
-        for mx in 1..127 {
-            for mz in 1..127 {
+        // The stripe shifts once per even row. Only 63 entries of the sine table are needed.
+        for mz in 1..127 {
+            let wave = if mz % 2 == 0 { i32.saturate(table_sin(f64(mz)) * 7.0f32) } else { 0 }
+            for mx in 1..127 {
                 var near = 0
                 for dx in -1..2 {
                     for dz in -1..2 {
@@ -899,7 +1653,6 @@ impl MapData {
                 if watery[usize.wrap(mz * 128 + mx)] {
                     color = 15
                     if near > 7 and mz % 2 == 0 {
-                        let wave = i32.saturate(table.sin(f64(f32.nearest(f64(mz)))) * 7.0f32)
                         let band = (mx + wave) / 8 % 5
                         if band == 0 or band == 4 {
                             brightness = 0
@@ -933,6 +1686,24 @@ impl MapData {
         return self.update_color(at % 128, at / 128, color)
     }
 
+    fn mark_dirty_rect(mut self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) {
+        self.dirty = true
+        for i in 0..self.carried.len() {
+            if self.carried[i].dirty_data {
+                self.carried[i].min_x = self.carried[i].min_x.min(min_x)
+                self.carried[i].min_y = self.carried[i].min_y.min(min_y)
+                self.carried[i].max_x = self.carried[i].max_x.max(max_x)
+                self.carried[i].max_y = self.carried[i].max_y.max(max_y)
+            } else {
+                self.carried[i].dirty_data = true
+                self.carried[i].min_x = min_x
+                self.carried[i].min_y = min_y
+                self.carried[i].max_x = max_x
+                self.carried[i].max_y = max_y
+            }
+        }
+    }
+
     // `updateColor`: the pixel at x, y set to `color` where it isn't already, the map changed and
     // the pixel to be sent to those carrying it, `markColorsDirty`. Whether it changed.
     fn update_color(mut self, x: i32, y: i32, color: u8) -> bool {
@@ -941,21 +1712,7 @@ impl MapData {
             return false
         }
         self.colors[at] = color
-        self.dirty = true
-        for i in 0..self.carried.len() {
-            if self.carried[i].dirty_data {
-                self.carried[i].min_x = self.carried[i].min_x.min(x)
-                self.carried[i].min_y = self.carried[i].min_y.min(y)
-                self.carried[i].max_x = self.carried[i].max_x.max(x)
-                self.carried[i].max_y = self.carried[i].max_y.max(y)
-            } else {
-                self.carried[i].dirty_data = true
-                self.carried[i].min_x = x
-                self.carried[i].min_y = y
-                self.carried[i].max_x = x
-                self.carried[i].max_y = y
-            }
-        }
+        self.mark_dirty_rect(x, y, x, y)
         return true
     }
 }
@@ -988,24 +1745,35 @@ pub fn next_map_id(maps: mut Maps, ids: mut Drawn, tag: u64) -> i32? {
     return some(id)
 }
 
+struct MapsHeld {
+    maps: Map<i32, MapData> = Map<i32, MapData>()
+    looked: Set<i32> = Set<i32>()
+}
+
 /// The maps, by ID, each read the first time it's asked for, and the last ID given, `MapIndex`,
 /// read the first time one's needed, with the map colors of the block states.
 pub struct Maps {
-    maps: Map<i32, MapData> = Map<i32, MapData>()
-    looked: Set<i32> = Set<i32>()
+    held: MapsHeld? = none
     /// The last ID given, -1 for none, and whether it's been read, and changed since it was saved.
     pub last: i32 = -1
     pub index_looked: bool = false
     pub index_dirty: bool = false
-    colors: List<u32> = List<u32>()
+    colors: Shared<List<u32>> = Shared(List<u32>())
 }
 
 impl Maps {
+    fn ensure_held(mut self) {
+        if self.held == none {
+            self.held = some(MapsHeld())
+        }
+    }
+
     /// Each map there's data for, by its ID, with its scale and whether it's locked, as a menu's
     /// told them (CAL-338).
     pub fn facts(self) -> List<(i32, i32, bool)> {
         var out = List<(i32, i32, bool)>()
-        for (id, d) in self.maps {
+        let h = self.held else return out
+        for (id, d) in h.maps {
             out.push((id, d.scale, d.locked))
         }
         return out
@@ -1013,14 +1781,18 @@ impl Maps {
 
     /// Whether the map `id`'s file has been looked for, found or not.
     pub fn looked_for(self, id: i32) -> bool {
-        return self.looked.contains(id)
+        let h = self.held else return false
+        return h.looked.contains(id)
     }
 
     /// Takes what was read of the map `id`'s file, its root, or `none` where there's none, as
     /// `SavedDataStorage.get` reads it, the codec's errors logged, and the map kept where they
     /// leave a partial.
     pub fn read(mut self, id: i32, root: JavaHashMap<String, Tag>?, lines: mut List<Entry>) {
-        self.looked.insert(id)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.looked.insert(id)
+        }
         let found = root else return
         if not found.contains("data") {
             lines.push(parse_failed(map_id(id), String("Not a map: END")))
@@ -1033,7 +1805,9 @@ impl Maps {
             lines.push(parse_failed(map_id(id), errors.join("; ")))
         }
         if let d = read {
-            self.maps.insert(id, d)
+            if let h = mut self.held {
+                h.maps.insert(id, d)
+            }
         }
     }
 
@@ -1063,57 +1837,93 @@ impl Maps {
     pub fn set(mut self, id: i32, data: own MapData) {
         var d = data
         d.dirty = true
-        self.looked.insert(id)
-        self.maps.insert(id, d)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.looked.insert(id)
+            h.maps.insert(id, d)
+        }
+    }
+
+    /// Whether there's data for the map `id`, to lend.
+    pub fn has(self, id: i32) -> bool {
+        let h = self.held else return false
+        return h.maps.contains(id)
     }
 
     /// The map `id`, where there's one, lent: it's to be given back with `give_back`.
     pub fn lend(mut self, id: i32) -> MapData? {
-        return self.maps.remove(id)
+        if let h = mut self.held {
+            return h.maps.remove(id)
+        }
+        return none
+    }
+
+    /// The client of the player `entity`'s life `serial` has started over: each map they carry is
+    /// sent to it whole again.
+    pub fn send_again(mut self, entity: i32, serial: i64) {
+        if let h = mut self.held {
+            for map in mut h.maps.values() { map.send_again(entity, serial) }
+        }
     }
 
     pub fn give_back(mut self, id: i32, data: own MapData) {
-        self.maps.insert(id, data)
+        self.ensure_held()
+        if let h = mut self.held {
+            h.maps.insert(id, data)
+        }
+    }
+
+    /// The plugin's own bytes of the mark `key` of the plugin `plugin` on the map `id`, none where
+    /// there's no such map or mark.
+    pub fn mark_data(self, id: i32, plugin: String, key: String) -> List<u8>? {
+        let h = self.held else return none
+        let d = h.maps.find(id) else return none
+        return d.mark_data(plugin, key)
     }
 
     /// The color of the pixel `at`, `x + y * 128`, of the map `id`, where there's data for it
     /// (D52, CAL-1582).
     pub fn pixel(self, id: i32, at: i32) -> u8? {
-        let d = self.maps.find(id) else return none
+        let h = self.held else return none
+        let d = h.maps.find(id) else return none
         return some(d.colors[usize.wrap(at)])
     }
 
     /// Every map moved out, with the index and what's been looked for, for a level's loan, each
     /// map's data moved and not copied, so it can be lent as often as a tick has parts that roll
-    /// loot (CAL-899). The colors stay. `restore` takes them back.
+    /// loot (CAL-899). The colors stay. `restore` takes them back. A map read before that comes from its
+    /// file again, so whoever may ask for one meanwhile suspends the loans first, `suspend_map_loans`.
     pub fn moved(mut self) -> Maps {
-        var ids = List<i32>()
-        for (id, _) in self.maps {
-            ids.push(id)
-        }
-        var out = Maps { looked: self.looked.copy(), last: self.last, index_looked: self.index_looked, index_dirty: self.index_dirty }
-        for id in ids {
-            if let d = self.maps.remove(id) {
-                out.maps.insert(id, d)
-            }
-        }
-        return out
+        return Maps { held: self.held.take(), last: self.last, index_looked: self.index_looked, index_dirty: self.index_dirty }
     }
 
     /// The maps `moved` lent back, with those made and what was looked for meanwhile.
     pub fn restore(mut self, from: own Maps) {
         var back = from
-        var ids = List<i32>()
-        for (id, _) in back.maps {
-            ids.push(id)
-        }
-        for id in ids {
-            if let d = back.maps.remove(id) {
-                self.maps.insert(id, d)
+        if let cur = self.held.take() {
+            if let b_in = back.held.take() {
+                var b = b_in
+                var mut_cur = cur
+                var extra = List<i32>()
+                for (id, _) in mut_cur.maps {
+                    if not b.maps.contains(id) {
+                        extra.push(id)
+                    }
+                }
+                for id in extra {
+                    if let d = mut_cur.maps.remove(id) {
+                        b.maps.insert(id, d)
+                    }
+                }
+                for id in mut_cur.looked {
+                    b.looked.insert(id)
+                }
+                self.held = some(b)
+            } else {
+                self.held = some(cur)
             }
-        }
-        for id in back.looked {
-            self.looked.insert(id)
+        } else {
+            self.held = back.held.take()
         }
         self.last = back.last
         self.index_looked = back.index_looked
@@ -1121,10 +1931,11 @@ impl Maps {
     }
 
     /// The block states' map colors, `state_map_colors`, read the first time they're needed.
-    pub fn map_colors(mut self, f: Facts) -> List<u32> {
-        if self.colors.len() != usize(f.table.len()) {
-            self.colors = state_map_colors()
-            f.table.extend_colors(mut self.colors)
+    pub fn map_colors(mut self, f: Facts) -> Shared<List<u32>> {
+        if self.colors.value.len() != usize(f.table.len()) {
+            var colors = state_map_colors()
+            f.table.extend_colors(mut colors)
+            self.colors = Shared(colors)
         }
         return self.colors.copy()
     }
@@ -1141,17 +1952,20 @@ impl Maps {
             }
             out.push((index_id(), Tag.Compound(m)))
         }
-        var ids = List<i32>()
-        for (id, d) in self.maps {
-            if d.dirty {
-                ids.push(id)
+        if let h = mut self.held {
+            var ids = List<i32>()
+            for (id, d) in h.maps {
+                if d.dirty {
+                    ids.push(id)
+                }
             }
-        }
-        for id in ids {
-            var d = self.maps.remove(id) ?? MapData.fresh(0.0, 0.0, 0, true, false, String())
-            d.dirty = false
-            out.push((map_id(id), d.pack()))
-            self.maps.insert(id, d)
+            for id in ids {
+                let removed = h.maps.remove(id) else continue
+                var d = removed
+                d.dirty = false
+                out.push((map_id(id), d.pack()))
+                h.maps.insert(id, d)
+            }
         }
         return out
     }
@@ -1166,7 +1980,8 @@ impl Maps {
             }
             out.push((index_id(), Tag.Compound(m)))
         }
-        for (id, d) in self.maps {
+        let h = self.held else return out
+        for (id, d) in h.maps {
             if d.dirty {
                 out.push((map_id(id), d.pack()))
             }
@@ -1186,62 +2001,40 @@ pub fn filled_map(id: i32) -> Tag {
     return Tag.Compound(m)
 }
 
-const FILLED_MAP_IDS: [str; 17] = [
-    "minecraft:filled_map",
-    "minecraft:ocean_monument_map",
-    "minecraft:woodland_mansion_map",
-    "minecraft:buried_trial_chambers_map",
-    "minecraft:jungle_pyramid_map",
-    "minecraft:swamp_hut_map",
-    "minecraft:desert_village_map",
-    "minecraft:plains_village_map",
-    "minecraft:savanna_village_map",
-    "minecraft:snowy_village_map",
-    "minecraft:taiga_village_map",
-    "minecraft:buried_treasure_map",
-    "minecraft:buried_ancient_city_map",
-    "minecraft:buried_mineshaft_map",
-    "minecraft:desert_pyramid_map",
-    "minecraft:abandoned_camp_map",
-    "minecraft:warm_ocean_ruins_map",
-]
-
-/// Whether the stack is a filled map, `instanceof MapItem`: a filled map or one of the explorer
-/// maps, each a `MapItem` of its own (CAL-167).
-pub fn is_filled_map(stack: Tag?) -> bool {
-    let s = stack else return false
-    let Tag.Compound(m) = s else return false
-    if not m.contains("id") {
-        return false
-    }
-    let Tag.Str(item) = m["id"] else return false
-    if not item.ends_with("_map") {
-        return false
-    }
-    for name in FILLED_MAP_IDS {
-        if item == name {
-            return true
-        }
-    }
-    return false
-}
-
 // 16,384 pixels of nothing.
 fn blank() -> List<u8> {
-    var out = List<u8>()
-    out.reserve(16384)
-    for _ in 0..16384 {
-        out.push(0u8)
+    return [0u8; 16384]
+}
+
+fn lazy_shown(m: JavaHashMap<String, Tag>, cache: mut String?) -> String {
+    if let s = cache {
+        return s.copy()
     }
-    return out
+    let s = Tag.Compound(m.copy()).to_snbt()
+    cache = some(s.copy())
+    return s
+}
+
+fn int_field_lazy(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>, cache: mut String?) -> i32 {
+    let val = m.find(key) else {
+        errors.push("No key {key} in MapLike[{lazy_shown(m, mut cache)}]")
+        return 0
+    }
+    match val.number_int() {
+        some(n) => return n,
+        none => {
+            errors.push(String("Not a number"))
+            return 0
+        },
+    }
 }
 
 fn int_field(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>, shown: String) -> i32 {
-    if not m.contains(key) {
+    let val = m.find(key) else {
         errors.push("No key {key} in MapLike[{shown}]")
         return 0
     }
-    match m[key].number_int() {
+    match val.number_int() {
         some(n) => return n,
         none => {
             errors.push(String("Not a number"))
@@ -1254,10 +2047,8 @@ fn int_field(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>, sh
 // `NbtOps.getBooleanValue`, its default where there's none, and its default, with the error,
 // where it isn't a number.
 fn flag(m: JavaHashMap<String, Tag>, key: str, default: bool, errors: mut List<String>) -> bool {
-    if not m.contains(key) {
-        return default
-    }
-    match m[key].number_bool() {
+    let val = m.find(key) else return default
+    match val.number_bool() {
         some(b) => return b,
         none => {
             errors.push(String("Not a number"))
@@ -1272,21 +2063,25 @@ fn read_colors(t: Tag) -> List<u8> ! String {
     var out = List<u8>()
     match t {
         Tag.ByteArray(a) => {
+            out.reserve(a.len())
             for b in a {
                 out.push(u8.wrap(b))
             }
         },
         Tag.IntArray(a) => {
+            out.reserve(a.len())
             for v in a {
                 out.push(u8.wrap(v))
             }
         },
         Tag.LongArray(a) => {
+            out.reserve(a.len())
             for v in a {
                 out.push(u8.wrap(v))
             }
         },
         Tag.List(l) => {
+            out.reserve(l.len())
             for e in l {
                 let n = e.number_int() else {
                     fail "Some elements are not bytes: {t.to_snbt()}"
@@ -1302,20 +2097,28 @@ fn read_colors(t: Tag) -> List<u8> ! String {
 // The list at `key`, an empty one where there's none, as `optionalFieldOf(key, List.of())`
 // reads it; one that isn't a list an error.
 fn list_field(m: JavaHashMap<String, Tag>, key: str, errors: mut List<String>) -> List<Tag> {
-    if not m.contains(key) {
-        return List<Tag>()
-    }
-    return match m[key] {
+    let val = m.find(key) else return List<Tag>()
+    return match val {
         Tag.List(l) => l.copy(),
         _ => {
-            errors.push("Not a list: {m[key].to_snbt()}")
+            errors.push("Not a list: {val.to_snbt()}")
             List<Tag>()
         },
     }
 }
 
+// What the plugins' marks are saved under.
+const MARKS: str = "calcite:marks"
+
 /// The first decoration type of a banner, `banner_white`, the rest after it by `DyeColor`.
 pub const BANNERS: i32 = 10
+
+// Fold onto a 256 by 256 block grid, about the area a draw can cover.
+// Blocks 256 apart share a bit and can only cause extra checks.
+fn banner_bit(x: i32, z: i32) -> (usize, u64) {
+    let index = (x & 255) * 256 + (z & 255)
+    return (usize.wrap(index >> 6), 1u64 << u32.wrap(index & 63))
+}
 
 fn banner_key(x: i32, y: i32, z: i32) -> String {
     return "banner-{x},{y},{z}"
@@ -1391,6 +2194,63 @@ fn read_frame(t: Tag, errors: mut List<String>) -> Frame? {
     return some(Frame { x: x, y: y, z: z, rotation: rotation, entity: entity })
 }
 
+// The plugins' marks as `pack_marks` writes them: one that can't be read is left out, with its
+// error, as a banner is.
+fn read_marks(t: Tag, errors: mut List<String>) -> List<Mark> {
+    var out = List<Mark>()
+    let Tag.Compound(by_plugin) = t else {
+        errors.push("Not a map: {t.to_snbt()}")
+        return out
+    }
+    for (plugin, list) in by_plugin {
+        let Tag.List(each) = list else {
+            errors.push("Not a list: {list.to_snbt()}")
+            continue
+        }
+        for e in each {
+            match read_mark(plugin, e) {
+                some(mark) => out.push(mark),
+                none => errors.push("Not a mark of {plugin}: {e.to_snbt()}"),
+            }
+        }
+    }
+    return out
+}
+
+fn read_mark(plugin: String, t: Tag) -> Mark? {
+    let Tag.Compound(m) = t else return none
+    let Tag.Str(key) = m.find("key") else return none
+    let Tag.Str(kind) = m.find("type") else return none
+    let xt = m.find("x") else return none
+    let zt = m.find("z") else return none
+    let x = xt.number_double() else return none
+    let z = zt.number_double() else return none
+    if not x.is_finite() or not z.is_finite() {
+        return none
+    }
+    var name: Tag? = none
+    if let n = m.find("name") {
+        name = lenient_name(n.copy())
+    }
+    var data = List<u8>()
+    if let Tag.ByteArray(bytes) = m.find("data") {
+        data = bytes.map(|b| u8.wrap(b))
+    }
+    return some(Mark { plugin: plugin.copy(), key: key.copy(), kind: kind.copy(), x: x, z: z, name: name, data: data })
+}
+
+// What a mark's decoration is kept by among the map's, apart from other plugins' and from players'
+// names, which have no `:`.
+fn mark_key(plugin: String, key: String) -> String {
+    return "{plugin}:{key}"
+}
+
+// Whether the block at the coordinate `at` is among the `scale` from `from` on.
+fn in_blocks(at: f64, from: i32, scale: i32) -> bool {
+    let block = at.floor()
+    return block >= f64(from) and block < f64(from) + f64(scale)
+}
+
 // `errors` joined the last first, as `DataResult.ap` joins a record's or a list's, or none.
 fn last_first(errors: List<String>) -> String? {
     if errors.is_empty() {
@@ -1417,16 +2277,21 @@ fn dye_index(name: String) -> i32? {
 
 // `MapBanner.fromWorld`: the banner at x, y, z, where there's one, its base color its block's
 // and its name its block entity's `CustomName`.
-fn banner_at<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32) -> Banner? ! Thrown {
+fn banner_at<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32, first_color: i32 = 0) -> Banner? ! Thrown {
     let state = try level.state(f, x, y, z)
     let block = f.block(state)
-    for i in 0..16 {
+    if not f.is_a_str(block, "AbstractBannerBlock") {
+        return none
+    }
+    // Try the saved color first. A replacement still reads its name as usual.
+    for offset in 0..16 {
+        let i = (first_color + offset) & 15
         let dye = dye_name(i)
         if some(block) == f.block_named("minecraft:{dye}_banner") or some(block) == f.block_named("minecraft:{dye}_wall_banner") {
             var name: Tag? = none
-            if let Tag.Compound(be) = level.block_entity_tag(x, y, z) ?? Tag.End {
-                if be.contains("CustomName") {
-                    name = lenient_name(be["CustomName"].copy())
+            if let Tag.Compound(be) = level.block_entity_tag(x, y, z) {
+                if let custom = be.find("CustomName") {
+                    name = lenient_name(custom.copy())
                 }
             }
             return some(Banner { x: x, y: y, z: z, color: i, name: name })
@@ -1450,12 +2315,16 @@ fn same_decoration(a: Decoration, b: Decoration) -> bool {
 fn same_name(a: Tag?, b: Tag?) -> bool {
     return match a {
         some(x) => match b {
-            some(y) => match Component.from_nbt(x.copy()) {
-                ok(p) => match Component.from_nbt(y.copy()) {
-                    ok(q) => p == q,
-                    err(_) => false,
-                },
-                err(_) => x.to_snbt() == y.to_snbt(),
+            some(y) => if x == y {
+                true
+            } else {
+                match Component.from_nbt(x.copy()) {
+                    ok(p) => match Component.from_nbt(y.copy()) {
+                        ok(q) => p == q,
+                        err(_) => false,
+                    },
+                    err(_) => x.to_snbt() == y.to_snbt(),
+                }
             },
             none => false,
         },
@@ -1463,22 +2332,21 @@ fn same_name(a: Tag?, b: Tag?) -> bool {
     }
 }
 
-// The player `entity`'s life `serial` among those in play, if they are.
-fn carrier_of(players: List<Carrier>, entity: i32, serial: i64) -> Carrier? {
-    for p in players {
-        if p.entity == entity and p.serial == serial {
-            return some(p.copy())
-        }
-    }
-    return none
+// The item `stack` is of, or nothing where it names none.
+fn item_of(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String()
+    let Tag.Str(id) = m.find("id") else return String()
+    return id.copy()
 }
 
 // The type of a `map_decorations` entry, by its ID in `map_decoration_type`.
 fn decoration_kind(e: JavaHashMap<String, Tag>) -> i32? {
-    if not e.contains("type") {
-        return none
-    }
-    let Tag.Str(name) = e["type"] else return none
+    let Tag.Str(name) = e.find("type") else return none
+    return decoration_type(name)
+}
+
+/// The ID of vanilla's decoration type `name` in `map_decoration_type`.
+pub fn decoration_type(name: String) -> i32? {
     let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
     let entries = builtin_entries(builtin_index("map_decoration_type") ?? 0)
     for i in 0..entries.len() {
@@ -1521,6 +2389,12 @@ fn clamp_coordinate(d: f32) -> i8 {
         return 127
     }
     return i8.wrap(java_cast(f64(d * 2.0f32) + 0.5))
+}
+
+// Where a mark's decoration goes, half pixels from the middle, `(byte) (int) (d * 2.0F + 0.5F)`:
+// all in floats, with no edge of its own as `clampMapCoordinate` has, so -126 to 126.
+fn mark_spot(d: f32) -> i8 {
+    return i8.wrap(java_cast(f64(d * 2.0f32 + 0.5f32)))
 }
 
 // One more `n` of the color `c`, a `LinkedHashMultiset`'s `add`, each color where first added.

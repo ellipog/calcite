@@ -13,13 +13,13 @@ bun run dev
 
 The site is then at http://localhost:3000. Under `next dev` it also serves two internal pages, which a production build leaves out:
 
-- `/brand`, the brand guide: the mark, colors, type, the Bayer patterns, motion and the charts;
+- `/brand-guide`, the brand guide: the mark, colors, type, the Bayer patterns, motion and the charts;
 - `/components`, every component the site is built from, in each of its states.
 
 | Command | What it does |
 |---|---|
 | `bun run dev` | The site and the internal pages, reloading as files change |
-| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Studio and Admin |
+| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Forums, Studio and Admin |
 | `bun run build:internal` | The same, with the internal pages in it |
 | `bun run start` | Serves the last build |
 | `bun run typecheck` | TypeScript, without building |
@@ -36,20 +36,61 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | Page | Source |
 |---|---|
 | `/` | `src/app/[locale]/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the compatibility search over the guide, the differences in `rig/differences/` and the protocol bot's scenarios in `src/rig/session.calx` (`compatibilityIndex()` in `src/lib/repo.ts`), the count of cases for each step of world generation from `cases/<probe>/*.json`, and the `/sethome` handler in `src/components/site/plugin-preview.tsx`, copied from `src/test/plugin_sdk.calx` |
-| `/benchmarks` | `src/lib/data.ts` |
+| `/benchmarks` | `src/lib/data.ts` and the SteelMC runs read by `src/lib/steelmc.ts` |
+| `/minecraft-server-software` | `src/lib/i18n/compare.ts` and its translations, with the speeds from `src/lib/data.ts`. What it says about the other servers is looked up by hand, on the day in `CHECKED` |
+| `/brand` | `src/lib/i18n/brand.ts`, with the files of the logo drawn by `src/lib/brand/logo.ts` and served from `/brand-files/` |
+| `/github` | `src/lib/i18n/github.ts`, with numbers counted in `src/lib/github.ts` from the pull requests and CI runs that `.github/workflows/github-stats.yml` lists once a day (`tools/github_stats.calx`) in `charts/other/github-stats/events.json` on the `media` branch. A webhook on the repo sends each new one to `/api/github`, `/api/github/changes` tells the open pages, and `/api/github/pulls` lists a model's pull requests for the models' chart (`src/lib/github-live.ts`). The key in the webhook's address has its SHA-256 there as `KEY_HASH`, so a new key needs a new hash |
 | `/docs` and `/docs/*` | `docs/guide/README.md` and the pages it lists, then `plugins/api/HOST_API.md` and the plugin guide pages it lists, then the plugin ABI reference in `docs/plugins/api/`, in the order its `README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
 | `/plugins` and `/plugins/*` | The plugin directory's `/api/v1` routes: the plugins and mod ports, the creators, the Studio and the Admin pages, from `src/components/store/` |
+| `/forums` and `/forums/<id>` | The [Forums](#forums) components in `src/components/store/forum*.tsx` call the directory's [`/api/v1/forum` and `/api/v1/forum/<id>` routes](../src/directory/routes.calx) |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
+| `/minecraft/<version>` | A page for each Minecraft version from 26.4.1 on that has a build, made from the same releases as `/download` ([Minecraft versions](#minecraft-versions)) |
+| `/minecraft-motd-editor`, `/server-properties-generator` and `/pregeneration-calculator` | The tools for people who run a server, any server: `src/components/site/tools/`, with their texts in `src/lib/i18n/tools.ts` and its translations. The first two are the parts of the download page's setup |
 
 ### Languages
 
-Every public page is in seven languages: English at its plain address, and `zh`, `ja`, `es`, `pt`, `nb` and `sv` under a prefix, such as `/ja/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
+The site serves English at its plain address. Other languages use `zh`, `ja`, `es`, `pt`, `nb`, `sv`, `de`, `pl` and `ru` as a prefix, such as `/ru/docs`. `next.config.ts` serves the plain addresses from `src/app/[locale]/` as `en`. The site's own text is in `src/lib/i18n/`: `server-*.ts` for what the server draws, `client-*.ts` for what runs in the browser, `store-*.ts` for the Store, and `profile.ts`, `profile-charts.ts` and `settings-docs.ts` with every language in one file. The `-en` files declare the types the others follow, so a key added there has to be added in every language. A docs page is read from its translation in `docs/i18n/` where there is one, and from the English file where there isn't.
+
+Russian covers the site, the README, the operator guides, the plugin overview and the settings reference. Detailed plugin guides fall back to English. Russian is a website language only. The server still has nine languages and `DIRECTORY_LOCALES` lists the nine languages accepted for Store submissions.
+
+The Store gives each plugin creator's own translations priority. If a field is missing, it uses the default text when that is in the reader's language, then the creator's English version, then the default. `sourceOf()` in `src/lib/store/listing.ts` estimates the language from characters and common words. It assumes English when the text is ambiguous.
+
+When the browser supports the Translator API for a language pair, it can translate summaries, descriptions and release notes locally. Choose the target language on a listing or browse page, or use the translation button to download a language. When a page has more than one source language, the status shows whether the translation is partial. Each extra language download needs a click. You can start one directly under **Releases** for untranslated notes. The Store remembers when a reader chooses to see originals. Search matches both the original and the translated summary. Search engines and link cards get the creator's text.
+
+`src/lib/store/translation.ts` keeps code, links, settings and known names intact. It uses the command list to identify subcommands and conservatively keeps likely arguments for unlisted commands. In Chinese and Japanese text it also keeps lists of options such as `toggle、on、off` intact. Put commands in backticks to make their boundaries clear. `src/components/store/translated.tsx` shows the translated text and status together, with a retry if translation fails or a download stalls for 30 seconds.
+
+### Forums
+
+Upgrade the directory with the forum off first. Older versions reject the entire `[forum]` section. Once the new version is running, enable the forum in the [directory settings](../src/directory/settings.calx) and restart the directory. Set `mode = "read_only"` to allow reading and searching while suspending all changes, including moderation.
+
+```toml
+[forum]
+mode = "on"
+```
+
+Open **Forums** next to **Plugins** and **Creators** to search threads and replies using at least three characters. Filter results by area, plugin, version or type. Guides link to `/forums?area=guide` and downloads to `/forums?area=release`. Under **Discussions** on a plugin or mod port page, a comment starts a thread for the selected release or all versions. All ten site languages share the same posts. The interface text lives in `src/lib/i18n/forum-*.ts`.
+
+Posts, GitHub logins and account IDs are public. Sign in through the Store to post, edit or delete your own messages, vote, save threads or report a post. Saving adds the thread to **Saved** without sending notifications. Whoever asked a question can mark a reply as the solution. When you delete the first post, any replies remain below a placeholder. Your post disappears from public views and search immediately. If someone reported it, admins retain the report, the text at the time and your account ID until they dismiss the report or erase the evidence.
+
+Admins can open **Moderation** on a post to lock the thread, hide or delete the post, block the author, hide all of their posts or erase their forum data. Hiding the first post hides the whole thread, including replies by other people. **Blocked accounts** also lets admins block or erase by GitHub account ID. **Reports** opens the reported post even on a withdrawn release. Admins can compare the current text with the latest 20 reports and their reasons. See [Store operations](../docs/store-operations.md#forum) for blocks, erasure and webhooks.
+
+When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. Titles allow 110 characters. Messages allow 4,000 characters across 100 lines, with at most two consecutive blank lines. Comments and replies have no title.
+
+For local development, use a separate store and keys. Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory.
+
+The Store, docs and downloads check forum status in the browser with a four-second timeout and a ten-second cache. Links stay hidden until the first successful check. If a refresh fails, the tab keeps the last known mode so an open editor stays available. A successful `off` response hides discussions. The directory enforces access on every request.
+
+Studio and Admin are prebuilt. Forum routes check status on the server with a 750 ms timeout. Thread pages also read the directory to set the page title and return HTTP 404 for missing or inaccessible threads. Use a trusted directory URL and keep these responses out of shared caches.
+
+To test sign-in, serve both processes behind one origin. Set the directory's `public_url` to that origin with a trailing slash. Route `/auth/callback/directory` to the directory and register its full URL in both `sign_in.redirect_url` and the GitHub OAuth app. See [Store operations](../docs/store-operations.md) for the proxy and admin settings.
 
 ### Benchmark numbers
 
-`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json`, `pumpkin-worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json`, `pumpkin-worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`, and the disk space a pregenerated chunk takes in `pregen-disk-linux.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+
+The SteelMC section uses separate paired runs for the release (`steelmc-worldgen-windows.json`) and the development build (`steelmc-26.4.1-worldgen-windows.json`). They stay separate from the warmed Linux curves and the time estimates in the pregeneration calculator. The benchmarks page reads both files from `bench/results` at build time and rejects missing passes, duplicate runs and incomplete squares.
 
 A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/client.calx --record`, etc.) shows on the site with the next build.
 
@@ -59,7 +100,7 @@ The pages in `docs/guide/` are plain Markdown and read fine on GitHub. On the si
 
 - A page's title and description come from its front matter. Without front matter, as in `docs/pregen.md`, the title is the first heading and the description is the first paragraph.
 - Links to another file in the repo go to that file's page on the site if it has one, and to GitHub if not.
-- A decision's id, such as D16, links to `docs/decisions.md` and shows the decision when pointed at.
+- A decision's id, such as D16, links to `docs/decisions.md`, or to the decision's own file in `docs/decisions/`, and shows what was decided when pointed at.
 - A line holding only an HTML comment is a directive that the page fills in. `<!-- calcite.properties -->` becomes a table of every setting in `calcite.properties`, read from `default_text()` in `src/server/config.calx`. `<!-- differences -->` becomes the list of deliberate differences from `rig/differences/`.
 
 To add a page, write it in `docs/guide/` with front matter and add it to the list under "Pages" in `docs/guide/README.md`.
@@ -67,6 +108,8 @@ To add a page, write it in `docs/guide/` with front matter and add it to the lis
 ### Text blues and code
 
 Everything drawn is cobalt on paper, with every lighter blue a Bayer pattern. Text alone has six more blues, solid, as `--text-color-*` in `src/app/globals.css`, so they make `text-*` utilities and no fills or borders. Cobalt stays the signature: the mark, the name, headings, links, labels, buttons, nav and numbers. Running text, which is `p`, `li`, `td`, `dd`, `blockquote` and `figcaption`, takes the deep blue (`--read`) by itself, and inside `text-paper` both go to paper. The brand guide's Colour section lists each blue, what it's for and its contrast on paper, all at least 4.5:1.
+
+The dark theme is the same two colours the other way up, a light cobalt on navy: `:root[data-theme='dark']` in `globals.css` sets them, and `scripts/tiles.ts` writes the tiles a second time in them. The site is light, whatever the system's setting, until someone picks dark with the button in the header, which is kept in the browser (`src/lib/theme.ts`). `ThemeScript` sets `data-theme` before the first paint. A canvas takes its ink from `live()` in `src/lib/dither/ink.ts`, never `INK`, which is the light theme's and what share pictures and downloads are made in. A change of theme recolours every canvas on the page where it is, and the drawings of blocks from `slab.ts` are drawn again: in the dark theme a face is as bright as it's lit, so caves and deep stone stay dark. Something that has to keep the light theme's colours on both, such as the store's picture viewer, has the class `light`.
 
 `CodeBlock` highlights code in those blues when its `lang` is one `src/lib/highlight.ts` reads: Calx, shell, PowerShell, `.properties`, TOML or JSON. It's a small tokenizer, a line at a time, with Calx's keywords taken from `calx/compiler/src/lexer.h`. Keywords and the keys of `.properties`, TOML and JSON are cobalt, names being called are 500, strings are toward ice, numbers and annotations azure, types indigo, punctuation soft and comments faint. Other languages, and `text`, are drawn plain.
 
@@ -86,6 +129,18 @@ Beside the steps, sticky on a wide screen, the server is drawn as the game's ser
 The download is the real release archive with the files added, put together in the browser by `src/lib/setup/archive.ts`. GitHub's release downloads send no CORS headers either, so `/download/archive/[...path]` (`src/app/download/archive/[...path]/route.ts`) passes the archives through (resolving `/download/archive/<file>` to the latest dated nightly), and nothing the setup sets is sent to it. The zip's entries are copied as they're compressed, renamed from `calcite/` to the server's folder, and the files are stored after them with a new central directory. The tar.gz is unzipped with the browser's `DecompressionStream`, its headers renamed and their checksums made again, the files appended as ustar entries and the whole zipped again with `CompressionStream`. The executable's mode stays as it was. "Download settings only" zips the files alone, for a server that's already set up.
 
 "Copy a link to this setup" puts what differs from vanilla's defaults in the address's fragment, which a browser never sends to a server, as base64url JSON; the icon stays out, being too big for an address. Opening such a link fills the setup in and scrolls to it, each value checked against its type and range as it's read.
+
+The MOTD editor and the `server.properties` generator are made of the same parts: `appearance.tsx` for the MOTD and the icon, and `options.tsx` for the settings. Everything in those two files is vanilla's. Calcite's own settings, the login throttle and the dashboard, are only in `setup.tsx`, and `files()` without Calcite's defaults leaves `calcite.properties` out. The generator opens and copies the same links as the setup, so it can hand its settings to the download page.
+
+The pregeneration calculator counts chunks as `/pregen` does (`src/lib/pregen.ts`) and takes its speeds from `DATA.worldgen` and its disk space from `DATA.pregenDisk`.
+
+### Minecraft versions
+
+`src/lib/versions.ts` makes a page for every Minecraft version from 26.4.1 on that a nightly or a stable release on GitHub is for. The first build of a new version brings its page, in every language, its sitemap entry and its link on `/download` within about five minutes, without a deploy. The pages are drawn on each visit, since the versions aren't known when the site is built. `fetchMinecraftVersions()` in `src/lib/releases.ts` finds them, and the pages' texts are in `src/lib/i18n/versions.ts`.
+
+What changed in Calcite for a version and what's missing can go in `docs/versions/<version>.md`, with its translations in `docs/i18n/`. Each second-level heading becomes a section of the page. Without the file the page leaves those sections out. The file alone doesn't make a page.
+
+An older version's page says which version is newest and links to it. Its nightlies are deleted after 30 days, and it stays while its last stable release is among the 120 newest builds on GitHub. After that its address leads to the newest version's page. When GitHub doesn't answer, only the page of the version in `DEFAULT_RELEASE_LINE` can be drawn, without its builds, and the others give an error instead of a 404.
 
 ### The home page's world
 
@@ -139,11 +194,11 @@ The site has no roadmap. `/roadmap` redirects to the home page (`next.config.ts`
 
 ### Search and link previews
 
-Each public page's title is its own name and then ` · calcite Minecraft server` in the page's language (`site.suffix` in `src/lib/i18n/server-*.ts`), the words people search with; the home page's is `site.title` there. Its description is cut to 160 characters, at a sentence's end where one ends late enough, so a search result shows all of it. The benchmarks, plugins, download and profiler pages have their titles and descriptions under `pages` in the same files, and `src/lib/pages.ts` repeats the English for their cards' alt text; the docs take theirs from each page's front matter, or its heading and first paragraph. `meta()` gives every page its canonical address and the same title and description for link previews.
+Each public page's title is its own name and then ` · calcite Minecraft server` in the page's language (`site.suffix` in `src/lib/i18n/server-*.ts`), the words people search with; the home page's is `site.title` there. Its description is cut to 160 characters, at a sentence's end where one ends late enough, so a search result shows all of it. The benchmarks, plugins, download and profiler pages have their titles and descriptions under `pages` in the same files; the docs take theirs from each page's front matter, or its heading and first paragraph. `meta()` gives every page its canonical address and the same title and description for link previews.
 
-Every page has its own card, the picture a link to it shows: the mark and the name, the section, the page's title and what it's about, over a strip of the world, from `src/lib/og-card.tsx`. Each page's `opengraph-image.tsx` sits beside it, since a page that sets its own preview text no longer inherits a card from above it; the docs' pages share one, `docs/[slug]/opengraph-image.tsx`, made for each page as the site builds. Its alt text is the same for every page: `generateImageMetadata` would name each, but with it Next leaves the slug to request time, and the card can't read the docs from outside `site/` once it's deployed (CAL-171). The home page's card, `src/app/opengraph-image.tsx`, has the name large instead, and `[locale]/opengraph-image.tsx` draws the same card in each language.
+Every page has its own card, the picture a link to it shows: the mark and the name, the section, the page's title and what it's about, over a strip of the world, from `src/lib/og-card.tsx`. A plugin or mod port with a gallery shows its first gallery image instead, cropped as its banner is, and one without a gallery has its icon on the card (`src/lib/store/og.tsx`). Each page's `opengraph-image.tsx` sits beside it, since a page that sets its own preview text no longer inherits a card from above it; the docs' pages share one, `docs/[slug]/opengraph-image.tsx`, made for each page as the site builds. `meta()` gives each card its alt text, the page's title and description in the page's language. `generateImageMetadata` could too, but with it Next moves the image to another address and leaves the slug to request time, and the card can't read the docs from outside `site/` once it's deployed (CAL-171). The home page's card, `src/app/opengraph-image.tsx`, has the name large instead, and `[locale]/opengraph-image.tsx` draws the same card in each language.
 
-Each page also says what it is in structured data, a JSON-LD script from `src/lib/ld.tsx`. The home page describes the site, Aaen Studios and Calcite itself, as software for Minecraft: Java Edition under the MIT License, linking the repository's LICENSE. Every other page gives its trail from the home page (`trail()`), and the docs' pages are articles about Calcite (`article()`), with the site and the studio again, as a search engine reads each page alone. A page of the docs is an article in link previews too, and it and the sitemap say when its file last changed in git (`changed()` in `src/lib/repo.ts`). In a shallow clone, as a host may build from, there's no date, since a file untouched since the clone's oldest commit would look as new as that commit.
+Each page also says what it is in structured data, a JSON-LD script from `src/lib/ld.tsx`. The home page describes the site, Aaen Studios and Calcite itself, as software for Minecraft: Java Edition under the MIT License, linking the repository's LICENSE. Every other page gives its trail from the home page (`trail()`), and the docs' pages are articles about Calcite (`article()`), with the site and the studio again, as a search engine reads each page alone. A page of the docs is an article in link previews too, and it and the sitemap say when its file last changed in git (`changed()` in `src/lib/repo.ts`). The Store's image has no git history, so a deploy writes the dates to `site/changed.json` from the operator's checkout while it builds. In a shallow clone, as a host may build from, there's no date, since a file untouched since the clone's oldest commit would look as new as that commit.
 
 `src/app/manifest.ts` tells a browser or a phone's home screen the site's name, icons and paper.
 
@@ -164,7 +219,7 @@ src/app/                 icons, the site's card, robots.txt, the sitemap and the
 src/components/ui/       the components, each drawn in the brand's dither
 src/components/site/     pieces of the public pages: the header, the footer and its ground, the strip of steps, the charts, the page and docs navs
 src/components/profile/  the profile viewer
-src/components/store/    the Store, Creator Studio and Admin
+src/components/store/    the Store, Forums, Creator Studio and Admin
 src/lib/                 the brand's math and tiles, the Markdown parser, what's read from the repo
 src/lib/i18n/            the site's text in each language
 scripts/                 data.ts, tiles.ts, banner.tsx, readme.tsx, chart.tsx and chart/, post.tsx and posts/
@@ -209,11 +264,11 @@ See [Store operations](../docs/store-operations.md) for the Store's directory se
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
-- **Environment:** `CALCITE_DIRECTORY_URL`: the plugin directory service's address. The store pages read its `/api/v1` routes on the server: the browse pages at most once a minute, a project page on each visit. Without it the store is empty. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. `GITHUB_TOKEN` (optional) is sent with the download page's calls to GitHub's releases API. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included. The studio's Publishing page gives this site's `/mcp` as the MCP endpoint, so the reverse proxy sends `/mcp` to the directory, as it does the studio's `/api/v1` calls. In `bun run dev` there's no proxy, so `next.config.ts` sends `/api/v1` to `CALCITE_DIRECTORY_URL` itself.
-- **When it deploys:** the site is the Store's `site` container. The Store's update timer checks main every 10 minutes and deploys it when something the Store is built from has changed since the live commit: `site/`, what the site reads of the rest of the repo (the table above's sources), or the directory. Automatic deploys start at least 10 minutes apart. `docs/decisions.md`, which nearly every commit adds to, isn't among those sources, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor is `src/rig/session.calx`: the home page's scenarios go out with the next change that counts. A deploy that fails, or whose site doesn't answer afterwards, is rolled back, and updates then wait for a deploy by hand. So does a change to `deploy/store/`, the directory's catalog format or the Store's `.env`. See [Automatic updates](../docs/store-operations.md#automatic-updates).
+- **Environment:** `CALCITE_DIRECTORY_URL`: the plugin directory service's address. Without this address the store is empty. The server caches listings and publisher profiles from `/api/v1` for 60 seconds. Plugin pages check credits on each visit and omit them if the directory is unavailable. Creator pages check profile visibility on each visit. A 404 hides the profile. If the check fails, only owners of listed plugins can appear from the profile cache. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. `GITHUB_TOKEN` (optional) is sent with the download page's calls to GitHub's releases API. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included. The studio's Publishing page gives this site's `/mcp` as the MCP endpoint, so the reverse proxy sends `/mcp` to the directory, as it does the studio's `/api/v1` calls. In `bun run dev` there's no proxy, so `next.config.ts` sends `/api/v1` to `CALCITE_DIRECTORY_URL` itself.
+- **When it deploys:** the site is the Store's `site` container. The Store's update timer checks main every 10 minutes and deploys it when something the Store is built from has changed since the live commit: `site/`, what the site reads of the rest of the repo (the table above's sources), or the directory. Automatic deploys start at least 10 minutes apart. `docs/decisions.md` isn't among those sources, since it only names the decisions a page cites, and a page that cites a new one changes itself. A decision's own file in `docs/decisions/` is, like the rest of `docs/`. Not among them either is `src/rig/session.calx`: the home page's scenarios go out with the next change that counts. A deploy that fails, or whose site doesn't answer afterwards, is rolled back, and updates then wait for a deploy by hand. So does a change to `deploy/store/`, the directory's catalog format or the Store's `.env`. See [Automatic updates](../docs/store-operations.md#automatic-updates).
 
 The Store deployment uses `STORE_BUILD=public` to include the Store without the brand and component pages. `STORE_PRIVATE=0` removes the staging password gate without enabling indexing.
 
-Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
+Until `STORE_INDEXABLE=1` is set and deployed, Store pages including `/forums` say `noindex, nofollow` and the sitemap leaves them out. Individual threads, Creator Studio and the admin pages stay `noindex` either way.
 
-Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/profile/[id]`, which is drawn on each visit.
+Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/github`, `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

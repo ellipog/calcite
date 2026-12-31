@@ -1,6 +1,6 @@
 ---
 title: Inventarier och föremål
-description: Funktionerna i calcite_v1 i gruppen inventory.
+description: Läs och ändra inventarier, skapa föremål och öppna menyer utan något block bakom.
 ---
 
 # Inventarier och föremål
@@ -11,11 +11,11 @@ Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT.
 
 ## inventory_size
 
-Hur många platser ett inventarium har.
+Hur många platser ett inventarium har. Ger `conflict` för redigeringen av en spårad meny efter att en skrivning till den har misslyckats, om pluginen anger API 1.174 eller senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | ingen | `core` | versionstålig |
+| 68 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -29,11 +29,11 @@ Returnerar antalet. Hur många platser det har.
 
 ## inventory_get
 
-Föremålsstacken på en plats.
+Föremålsstacken på en plats. Ger `conflict` för redigeringen av en spårad meny efter att en skrivning till den har misslyckats, om pluginen anger API 1.174 eller senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | ingen | `core` | versionstålig |
+| 69 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` i samma anrop.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | versionstålig |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Ställer en skärm för kista, städ eller tratt i kö utan ett underliggande bl
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | versionstålig |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Bygger en föremålsstack, och kontrollerar dess datakomponenter mot deras codec
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ En datakomponent i en föremålsstack, med föremålets standardvärde om stacke
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | ingen | `core` | versionstålig |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Följ en väntande virtuell meny en gång under anropet som öppnar den. Bara ä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Redigera en kopia av de visade platserna i din öppna meny. Ändringarna tilläm
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Ställ en stängning av din öppna meny i kö. Den börjar gälla efter ett lyck
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | versionstålig |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Förbered en ny titel på en ändring av en spårad virtuell kista. Titel och pl
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | versionstålig |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Läs den här pluginens senast bekräftade tilldelningsnummer för avsändaren a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | versionstålig |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Förbered en allt-eller-inget-tilldelning till avsändarens 36 platser i snabbf�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | versionstålig |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Ersätter den här pluginens visade beskrivning i en betraktares inventarium och
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | ingen | `core` | versionstålig |
+| 246 | 1.7 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -257,3 +257,279 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
 
 Returnerar 0 vid framgång.
+
+## inventory_set_virtual_interactive
+
+Låter spelare flytta föremål i en virtuell meny som följs, under anropet som öppnar den. `put` och `take` har en bit för varje plats, den lägsta för plats 0: en plats kan ta emot föremål, lämna ut dem, göra båda delarna eller förbli låst som en knapp, vid varje klick som en kista godtar. Utan någon bit är det en meny med knappar, som utan det här anropet. `inventory_click` kommer fortfarande före ett klick och kan avbryta det. Därefter skickar `virtual_menu` `click` när föremålen har flyttats, även för ett klick som inte flyttade något, och `closed` med det som låg i platserna. De föremålen är pluginens, så den bör spara dem vid varje klick: när menyn stängs ges bara det markören håller tillbaka. `conflict` för en meny som inte följs, `unsupported` för ett städ, `bad_argument` för en bit efter den sista platsen, och `denied` för en annan plugins meny eller en som redan är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som `inventory_open_virtual` returnerade. |
+| `put` | `u64` | Platserna som spelare får lägga föremål i. |
+| `take` | `u64` | Platserna som spelare får ta föremål ur. |
+
+Returnerar 0 vid framgång.
+
+## crafting_transfer
+
+Köar en atomär flytt till spelarens öppna arbetsbänk från en anpassad spelnyttolast. Endast de nio indatarutorna och de 36 huvudplatserna i spelarens förråd används. En fullständig placering uppdaterar förråden och beräknar om resultatet. Om en svarskanal som ägs av pluginen anges, avslutas svaret med 1 vid framgång eller 0 vid avslag. `recipe_book_place` kommer först, och avbryts den nekas flytten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 till 45 tripplar av byte: källplats (1 till 45), indataruta (1 till 9) och positivt antal per uppsättning. |
+| `use_max` | `bool` | Placera så många kompletta uppsättningar som möjligt. |
+| `reply` | `str` | Valfri svarskanal i spelfasen. |
+| `reply_prefix` | `bytes` | Högst 128 byte före resultatet. Tomt utan svarskanal. |
+
+Returnerar 0 vid framgång.
+
+## player_item_sequence
+
+Läs numret på den senaste slutförda föremålstransaktionen för det här insticksprogrammet och spelaren. Kontrollera det i ett senare anrop. Numret sparas med inventariet. Ett skadat kvitto ger bad_layout. När 1024 id:n för insticksprogram redan registrerats får ett nytt id budget_exceeded.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren vars inventarium anropet har åtkomst till. |
+
+Resultat: `i64`. Noll före den första transaktionen och därefter det senast bekräftade numret.
+
+## player_item_transaction
+
+Förbered byten och belöningar tillsammans i avsändarens regionkommando eller den första hanteraren för player_use_item som sätter handled till true. Andra anrop ger wrong_phase. Om den använda platsen saknas eller är oförändrad, eller om begäran är ogiltig, får du bad_argument. Bara platsbrist ger denied. En inaktuell stapel, fel nummer, en upprepad plats eller en konkurrerande skrivning som after_use ger conflict. Felaktig NBT eller ett skadat kvitto ger bad_layout. Om gränsen för kvitton eller effekter överskrids blir svaret budget_exceeded. Om kommandot misslyckas, användningen avbryts eller någon skriver till inventariet igen kan planen fortfarande förkastas utan besked. Kontrollera player_item_sequence senare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som skickar kommandot eller använder föremålet. |
+| `sequence` | `i64` | Nästa nummer med början på ett. Använd samma nummer vid ett nytt försök. |
+| `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte, inklusive både before och after. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int med namnet slot och de valfria staplarna before och after. En saknad stapel betyder tom plats. Den valfria listan give lägger till 1 till 36 staplar efter bytena. Ett kommando kan skicka enbart give. |
+
+Returnerar 0 vid framgång.
+
+## item_crafting_remainder
+
+Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## item_potion
+
+Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Tom byteföljd om komponenten saknas eller stapeln är tom.
+
+## trade_price
+
+Beräknar den första kostnaden enligt samma regler som handelsmenyn. Ändrar varken erbjudandet, lagret eller spelaren. Ger `wrong_phase` under inläsning eller innan föremålsregistren är klara och `bad_argument` vid ogiltigt erbjudande eller ogiltig kund.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offer` | `bytes` | En namnlös NBT-lista från en handelsleverantör med exakt ett erbjudande, högst 1 MiB. |
+| `villager` | `bool` | Räkna om specialpriset för en bybos kund. Med false används det sparade värdet. |
+| `reputation` | `i32` | Anseende hos den här bybon. Ange 0 för sparat pris. |
+| `hero` | `i32` | Förstärkare för Byns hjälte från 0 till 255 eller -1 utan effekt. Ange -1 för sparat pris. |
+
+Resultat: `i32`. Antal föremål för den första kostnaden från 1 till stapelgränsen.
+
+## enchantment_conflicts
+
+Om förtrollningarna är likadana eller om den ena utesluter den andra. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den första förtrollningen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andra förtrollningen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## enchantment_supports
+
+Om förtrollningen kan användas på den här föremålstypen enligt nuvarande regler. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Förtrollningen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+| `primary` | `bool` | Kräv också att föremålet är ett av de primära vid nivåbaserat urval. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## item_enchantment_preview
+
+Väljer förtrollningar utan att lägga till dem på föremålet eller använda spelarens frö. Bortser från befintliga nivåer. Returnerar `wrong_phase` under inläsning och `not_found` om taggen saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | En icke-tom föremålsstapel som NBT med eventuella ändringar i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer före slumpmässig justering, från 1 till 238609311. |
+| `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
+| `tag` | `str` | En förtrollningstagg utan `#` eller en tom sträng för alla förtrollningar. |
+
+Resultat: `bytes`. En NBT-lista i den ordning förtrollningarna valdes. Varje sammansättning innehåller strängen `id` och fältet `level` av typen Int. Listan är tom om ingen förtrollning uppfyller kraven.
+
+## item_defaults
+
+Föremålstypens registrerade standardvärden innan stacken ersätter eller tar bort värden. Returnerar `wrong_phase` i `on_load`, även när pluginen läses in på nytt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+
+Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga komponent-ID:n som nycklar.
+
+## player_drop_slot
+
+Köar ett kast från kommandosändarens inventarium. En tom plats ger `not_found`. Ett andra kast, en tilldelning, en föremålstransaktion eller en skrivning till avsändarens inventarium i samma anrop ger `conflict` oavsett ordning. Ger `denied` för alla utom kommandosändaren och för ett bundet föremål, `wrong_phase` när kommandot körs inuti ett annat kast eller en inventarieändring, `stale_handle` för en spelare som är på väg ut och `budget_exceeded` för en stapel som är för stor för anropet. Även om kommandot lyckas måste både `item_drop` och `entity_spawn` tillåta kastet. Det nekas med `changed` om avsändaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när kommandot självt gjorde det. Se `player_drop_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `slot` | `u32` | En plats i inventariet från 0 till 40, inklusive platserna för rustning och den andra handen. |
+| `amount` | `i32` | Antalet som ska tas ut. Ange minst ett. Högst så många som finns tillgängliga tas ut. Antalet påverkas inte av ändringar i föremålet som ska kastas. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.
+
+## player_drop_stack
+
+Köar ett kast där kommandosändaren kastar en ny stapel utan att något tas ur inventariet. Delar gräns och kontroller med `player_drop_slot`. Ett lyckat anrop lägger bara begäran i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `stack` | `bytes` | En namnlös sammansatt tagg för ett föremål på högst 262144 byte. Antalet måste rymmas inom stapelns gräns. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.
+
+## item_compost_chance
+
+Chansen, från 0 till 1, att ett föremål ur en stack lägger till ett lager i en kompost. Följer stackens komponent `compostable` och de inlästa datapaketen. En kompost med 7 lager eller fler tar inte emot något, så där är chansen 0. Returnerar `not_found` för en tom stack eller ett föremål som komposter inte tar emot, `unsupported` om ett datapaket låter chansen bero på mer än kompostens blocktillstånd, `bad_argument` för en ogiltig stack eller ett ogiltigt tillstånd och `wrong_phase` under inläsningen. Felaktigt formaterad NBT eller extra byte efter NBT-data ger `bad_layout`. Bara tillstånd för komposter är giltiga. Räkneoperationer och regler som kräver fler än 256 leverantörssteg ger också `unsupported`. Det gör även ett namngivet predikat, en `uniform` eller `binomial` vars gränser eller antal försök själva lottas, och en `binomial` vars `p` inte är ett vanligt tal.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Föremålsstacken som NBT. |
+| `state` | `u32` | Kompostens blocktillstånd. I vanilla får en tom alltid det första lagret. |
+
+Resultat: `f64`. Chansen. 0 betyder också ett föremål som komposter tar emot utan att någonsin få ett lager till.

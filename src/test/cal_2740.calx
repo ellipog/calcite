@@ -1,0 +1,220 @@
+module test.cal_2740
+
+// CAL-2740: a player who's removed, as one dead for a second is, isn't taken anywhere, as vanilla's
+// `ServerPlayer.teleport` returns at once for them, in their level and to another. They're out of
+// their chunk already, and going to another dimension took them out of it again, which stopped the
+// server. A spectator comes there by teleporting to an entity, being given one to watch, or watching
+// one who goes, and anyone does by `dimension`, one watching the End's credits too. Once they've
+// respawned they go as anyone does.
+
+import java.uuid.{Uuid}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundTeleportToEntity}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, one_player, packet, stopped}
+
+// What a client's sent as it's taken somewhere, into another level or within its own.
+const MOVES: [str; 2] = ["respawn", "player_position"]
+// The entity in the Nether and the one in the Overworld, by the last part of their UUIDs.
+const FAR: i64 = 1
+const NEAR: i64 = 2
+
+fn told(rig: mut Rig, command: String, wanted: str) {
+    let reply = answer(mut rig, command.copy())
+    assert(reply.contains(wanted), "{command}: {reply}")
+}
+
+fn says(rig: mut Rig, name: str, what: str) -> String {
+    return answer(mut rig, "data get entity {name} {what}")
+}
+
+// Where Watcher is.
+fn place(rig: mut Rig) -> String {
+    let dimension = says(mut rig, "Watcher", "Dimension")
+    let at = says(mut rig, "Watcher", "Pos")
+    return "{dimension} {at}"
+}
+
+// Ticks till the chunk at `cx`, 0 of the dimension at `d` is in.
+fn loaded(rig: mut Rig, d: usize, cx: i32) {
+    var ticks = 0
+    while not rig.server.chunk_full_for_test(d, cx, 0) {
+        assert(ticks < 400, "chunk {cx}, 0 of dimension {d} isn't loaded")
+        rig.tick()
+        ticks += 1
+    }
+}
+
+// Host in the Overworld and Watcher, a spectator with Host to watch where `watching`, dead for long
+// enough to be removed; an entity far off, in the Nether, and one near. Their places in `clients`.
+fn dead_spectator(v: Vanilla, rsa: RsaKey, folder: str, watching: bool) -> (Rig, usize, usize) {
+    let (made, host) = one_player(v, rsa, String(folder), String("Host"), true)
+    var rig = made
+    let watcher = rig.join(String("Watcher"))
+    rig.console(String("gamemode creative Host"))
+    rig.console(String("gamemode spectator Watcher"))
+    told(mut rig, String("tp Watcher 20.5 -50 20.5"), "Teleported Watcher")
+    rig.accept_pending(watcher)
+    told(mut rig, String("execute in minecraft:the_nether run forceload add 0 0"), "force loaded")
+    loaded(mut rig, 1, 0)
+    told(mut rig, "execute in minecraft:the_nether run summon armor_stand 8.5 100 8.5 \{NoGravity:1b,Tags:[\"far\"],UUID:[I;0,0,0,{FAR}]\}", "Summoned")
+    told(mut rig, "summon armor_stand 8.5 -60 8.5 \{NoGravity:1b,Tags:[\"near\"],UUID:[I;0,0,0,{NEAR}]\}", "Summoned")
+    rig.tick_n(2)
+    if watching { told(mut rig, String("spectate Host Watcher"), "Now spectating Host") }
+    told(mut rig, String("kill Watcher"), "Killed Watcher")
+    // Past the second in which one who's dead is taken out of their chunk.
+    rig.tick_n(25)
+    let health = says(mut rig, "Watcher", "Health")
+    assert(health.contains("0.0f"), "{folder}: Watcher isn't dead: {health}")
+    rig.clients[watcher].listening = true
+    rig.clients[watcher].heard.clear()
+    return (rig, host, watcher)
+}
+
+// Watcher where they were, `was`, and their client told of no other place. What it was told, which
+// starts again.
+fn stayed(rig: mut Rig, watcher: usize, was: String, what: String) -> List<String> {
+    rig.tick_n(3)
+    assert(not rig.clients[watcher].closed, "{what}: Watcher was disconnected")
+    let at = place(mut rig)
+    assert(at == was, "{what}: Watcher was moved from {was} to {at}")
+    let heard = rig.clients[watcher].heard.copy()
+    for move in MOVES {
+        assert(not heard.contains(String(move)), "{what}: Watcher's client was sent {move}: {heard}")
+    }
+    rig.clients[watcher].heard.clear()
+    return heard
+}
+
+fn respawned(rig: mut Rig, at: usize) {
+    rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(2)
+    rig.accept_pending(at)
+    rig.send(at, named(String("player_loaded"), Writer.new()))
+    rig.tick()
+    let health = says(mut rig, "Watcher", "Health")
+    assert(health.contains("20.0f"), "Watcher didn't respawn: {health}")
+}
+
+fn teleports_to(rig: mut Rig, watcher: usize, entity: i64) {
+    rig.send(watcher, packet(ServerboundTeleportToEntity { uuid: Uuid.new(0, entity) }, State.Play))
+}
+
+// A spectator's own teleport to an entity, `handleTeleportToEntityPacket`.
+fn to_an_entity(v: Vanilla, rsa: RsaKey) {
+    let (made, _, watcher) = dead_spectator(v, rsa, "cal2740-entity", false)
+    var rig = made
+    let was = place(mut rig)
+    teleports_to(mut rig, watcher, FAR)
+    _ = stayed(mut rig, watcher, was, String("to an entity in the Nether"))
+    teleports_to(mut rig, watcher, NEAR)
+    _ = stayed(mut rig, watcher, was, String("to an entity in their level"))
+    respawned(mut rig, watcher)
+    teleports_to(mut rig, watcher, NEAR)
+    rig.tick()
+    rig.accept_pending(watcher)
+    let near = says(mut rig, "Watcher", "Pos")
+    assert(near.contains("8.5d, -60.0d, 8.5d"), "respawned, Watcher didn't go to the entity: {near}")
+    teleports_to(mut rig, watcher, FAR)
+    rig.tick()
+    let dimension = says(mut rig, "Watcher", "Dimension")
+    assert(dimension.contains("minecraft:the_nether"), "respawned, Watcher didn't go to the Nether: {dimension}")
+    stopped(mut rig)
+    println("ok to an entity")
+}
+
+// `dimension` for Watcher, who's removed, and Host, whose player's taken there once the chunks about
+// the place are in: Host is, and Watcher isn't, nor after they've respawned.
+fn only_host_goes(rig: mut Rig, host: usize, watcher: usize) {
+    // Or everyone's told that Host got "We Need to Go Deeper".
+    rig.console(String("gamerule show_advancement_messages false"))
+    let was = place(mut rig)
+    rig.console(String("dimension minecraft:the_nether Watcher"))
+    rig.console(String("dimension minecraft:the_nether Host"))
+    var ticks = 0
+    while not says(mut rig, "Host", "Dimension").contains("minecraft:the_nether") {
+        assert(ticks < 1200, "Host never came to the Nether")
+        rig.tick()
+        ticks += 1
+    }
+    rig.accept_pending(host)
+    let heard = stayed(mut rig, watcher, was, String("on their way to the Nether"))
+    assert(not heard.contains("system_chat"), "Watcher was told they'd come: {heard}")
+    respawned(mut rig, watcher)
+    rig.tick_n(20)
+    let dimension = says(mut rig, "Watcher", "Dimension")
+    assert(dimension.contains("minecraft:overworld"), "Watcher went once they'd respawned: {dimension}")
+}
+
+fn on_their_way(v: Vanilla, rsa: RsaKey) {
+    let (made, host, watcher) = dead_spectator(v, rsa, "cal2740-way", false)
+    var rig = made
+    only_host_goes(mut rig, host, watcher)
+    stopped(mut rig)
+    println("ok on their way")
+}
+
+// One in the End's credits, who's removed with health left. Respawning takes them to the Overworld
+// as only the credits' end does.
+fn in_the_credits(v: Vanilla, rsa: RsaKey) {
+    let (made, host) = one_player(v, rsa, String("cal2740-credits"), String("Host"), true)
+    var rig = made
+    let watcher = rig.join(String("Watcher"))
+    rig.console(String("gamemode creative @a"))
+    told(mut rig, String("execute in minecraft:the_end run forceload add 100 0"), "force loaded")
+    loaded(mut rig, 2, 6)
+    told(mut rig, String("execute in minecraft:the_end run setblock 102 80 0 minecraft:end_portal"), "Changed the block")
+    told(mut rig, String("execute in minecraft:the_end run tp Watcher 102.5 80.5 0.5"), "Teleported Watcher")
+    rig.accept_pending(watcher)
+    rig.tick_n(2)
+    rig.clients[watcher].listening = true
+    rig.clients[watcher].heard.clear()
+    only_host_goes(mut rig, host, watcher)
+    stopped(mut rig)
+    println("ok in the credits")
+}
+
+// `spectate`, which gives them the camera all the same, and what takes it from them again.
+fn given_a_camera(v: Vanilla, rsa: RsaKey) {
+    let (made, _, watcher) = dead_spectator(v, rsa, "cal2740-camera", false)
+    var rig = made
+    let was = place(mut rig)
+    for tag in ["far", "near"] {
+        told(mut rig, "spectate @e[tag={tag},limit=1] Watcher", "Now spectating")
+        let heard = stayed(mut rig, watcher, was, "given the {tag} entity to watch")
+        assert(heard.contains("set_camera"), "Watcher's client wasn't given the {tag} entity: {heard}")
+    }
+    rig.console(String("gamemode creative Watcher"))
+    let heard = stayed(mut rig, watcher, was, String("out of spectator mode"))
+    assert(heard.contains("set_camera"), "Watcher's client wasn't given its own eyes back: {heard}")
+    stopped(mut rig)
+    println("ok given a camera")
+}
+
+// The one they watch goes to the Nether, `teleportSpectators`: a removed player isn't among their
+// level's players, so they aren't taken along, and their camera stays as it was.
+fn left_behind(v: Vanilla, rsa: RsaKey) {
+    let (made, host, watcher) = dead_spectator(v, rsa, "cal2740-behind", true)
+    var rig = made
+    let was = place(mut rig)
+    told(mut rig, String("execute in minecraft:the_nether run tp Host 8.5 100 8.5"), "Teleported Host")
+    rig.accept_pending(host)
+    let heard = stayed(mut rig, watcher, was, String("the one they watched gone"))
+    assert(not heard.contains("set_camera"), "Watcher's camera was changed: {heard}")
+    let dimension = says(mut rig, "Host", "Dimension")
+    assert(dimension.contains("minecraft:the_nether"), "Host didn't go to the Nether: {dimension}")
+    stopped(mut rig)
+    println("ok left behind")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    to_an_entity(v, rsa)
+    on_their_way(v, rsa)
+    in_the_credits(v, rsa)
+    given_a_camera(v, rsa)
+    left_behind(v, rsa)
+    println("ok")
+}

@@ -12,10 +12,11 @@ import world.chunk.{AIR_STATE, BlockStates, OCEAN_FLOOR, OCEAN_FLOOR_WG, Terrain
 import world.states.{StateCodec}
 import worldgen.beardifier.{Beardifier}
 import worldgen.density.{CompiledSampler, Functions, compiled_sampler}
+import worldgen.gpu_program.{AquiferFacts, FILL_AIR, FILL_FLUID, FILL_LAVA, FillFacts, FillLayout}
 import worldgen.interval.{Thrown}
 import worldgen.noise.{Volume}
 import worldgen.providers.{GenContext}
-import worldgen.sampler.{Boxes, Context, Program, bounds_over, bounds_over_into, cells_of, fill, fill_part, filled_whole_elsewhere, is_3d_cache_disjoint, is_aquifer_pure, is_find_top_const_upper, pre_sky_top, prep_pt_for_aquifer, reads_beardifier, sample, volume, zeros}
+import worldgen.sampler.{Boxes, Context, Program, bounds_over, bounds_over_into, cells_of, ensure_chunk_grids, fill, fill_part, filled_whole_elsewhere, is_3d_cache_disjoint, is_aquifer_pure, is_find_top_const_upper, pre_sky_top, prep_pt_for_aquifer, reads_beardifier, sample, volume, zeros}
 import worldgen.terrain_fast.{aquifer_fill_tile, aquifer_nearest12, aquifer_next12, build_skip_and_prewrite_tile, classify_tile_density, fill_column_fast, fill_tile_y_outer, reprime_wg_heightmaps as reprime_wg_heightmaps_fast}
 
 /// What `computeSubstance` gives for a block the density makes solid: `null`, the default block.
@@ -76,6 +77,10 @@ pub struct Shape {
     final_density_compiled: CompiledSampler? = none
     fd_transient_3d_ok: bool = false
     aquifers: AquiferFunctions?
+    aq_cached_ready: bool = false
+    aq_cached_samplers: AquiferSamplers = AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 }
+    aq_cached_pure: bool = false
+    aq_cached_surface_const_upper: bool = false
     /// `getOrCreateRandomFactory("minecraft:aquifer")`.
     random: AnyPositional
     /// Lava's default state, and whether the default fluid is lava, water or air.
@@ -118,9 +123,63 @@ pub fn precompile_shape(functions: mut Functions, s: mut Shape) {
         }
     }
     s.fd_transient_3d_ok = fd_ok
+    var aq_ready = false
+    var aq_samp = AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 }
+    var aq_pure = false
+    var aq_surf_upper = false
+    if let aq = s.aquifers {
+        if let b_s = ready(aq.barrier_compiled) {
+            if let fl_s = ready(aq.floodedness_compiled) {
+                if let sp_s = ready(aq.spread_compiled) {
+                    if let lv_s = ready(aq.lava_compiled) {
+                        if let ex_s = ready(aq.exclusion_compiled) {
+                            if let sf_s = ready(aq.surface_compiled) {
+                                aq_ready = true
+                                aq_samp = AquiferSamplers { barrier: b_s, floodedness: fl_s, spread: sp_s, lava: lv_s, exclusion: ex_s, surface: sf_s }
+                                aq_pure = is_aquifer_pure(functions.program, b_s) and is_aquifer_pure(functions.program, fl_s) and is_aquifer_pure(functions.program, sp_s) and is_aquifer_pure(functions.program, lv_s) and is_aquifer_pure(functions.program, ex_s) and is_aquifer_pure(functions.program, sf_s)
+                                aq_surf_upper = is_find_top_const_upper(functions.program, sf_s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.aq_cached_ready = aq_ready
+    s.aq_cached_samplers = aq_samp
+    s.aq_cached_pure = aq_pure
+    s.aq_cached_surface_const_upper = aq_surf_upper
+}
+
+fn ready(c: CompiledSampler?) -> usize? {
+    if let held = c {
+        if let CompiledSampler.Ready(s) = held {
+            return some(s)
+        }
+    }
+    return none
 }
 
 impl Shape {
+    /// Inert placeholder shape for non-fused `build_surface` calls where `has_aquifer` is false.
+    pub fn empty() -> Shape {
+        var r = AnyRandom.of(true, 0)
+        return Shape {
+            min_y: 0,
+            height: 0,
+            default_block: 0u32,
+            default_fluid: 0u32,
+            sea_level: 0,
+            final_density: 0usize,
+            aquifers: none,
+            random: r.fork_positional(),
+            lava: 0u32,
+            fluid_lava: false,
+            fluid_water: false,
+            fluid_air: true,
+        }
+    }
+
     /// The generator's global fluid picker: lava up to -54 below the sea, and the default fluid
     /// up to the sea level above it.
     @inline
@@ -129,6 +188,52 @@ impl Shape {
             return FluidStatus { level: -54, state: self.lava }
         }
         return FluidStatus { level: self.sea_level, state: self.default_fluid }
+    }
+
+    /// The compiled sampler of the final density, if `precompile_shape` could compile it.
+    pub fn density_root(self) -> usize? {
+        if let held = self.final_density_compiled {
+            if let CompiledSampler.Ready(root) = held {
+                return some(root)
+            }
+        }
+        return none
+    }
+
+    /// What the graphics card needs of it to fill a chunk's blocks, or none where one of the
+    /// aquifer's functions couldn't be compiled, or its blocks are past those a chunk holds in 16
+    /// bits (D2619).
+    pub fn fill_facts(self, states: BlockStates) -> FillFacts? {
+        if self.default_block > u32(u16.MAX) or self.default_fluid > u32(u16.MAX) {
+            return none
+        }
+        var aquifer: AquiferFacts? = none
+        if let a = self.aquifers {
+            let (xoroshiro, low, high) = self.random.xoro_seeds()
+            aquifer = some(AquiferFacts {
+                barrier: ready(a.barrier_compiled) ?? { return none },
+                floodedness: ready(a.floodedness_compiled) ?? { return none },
+                spread: ready(a.spread_compiled) ?? { return none },
+                lava: ready(a.lava_compiled) ?? { return none },
+                exclusion: ready(a.exclusion_compiled) ?? { return none },
+                surface: ready(a.surface_compiled) ?? { return none },
+                legacy: not xoroshiro,
+                low: if let AnyPositional.Legacy(f) = self.random { f.seed_raw() } else { low },
+                high: high,
+            })
+        }
+        let lava = if self.lava == AIR_STATE { FILL_AIR } else { FILL_LAVA }
+        return some(FillFacts {
+            sea_level: self.sea_level,
+            fluid: if self.default_fluid == AIR_STATE { FILL_AIR } else if self.default_fluid == self.lava { lava } else { FILL_FLUID },
+            lava: lava,
+            fluid_lava: self.fluid_lava,
+            fluid_water: self.fluid_water,
+            fluid_air: self.fluid_air,
+            fluid_flows: states.flags(self.default_fluid) & FLUID != 0,
+            lava_flows: states.flags(self.lava) & FLUID != 0,
+            aquifer: aquifer,
+        })
     }
 
     /// Appends all compiled sampler indices referenced by `self` into `out`.
@@ -153,6 +258,10 @@ impl Shape {
 
     pub fn is_fluid_water(self) -> bool {
         return self.fluid_water
+    }
+
+    pub fn is_fluid_lava(self) -> bool {
+        return self.fluid_lava
     }
 
     pub fn lava_state(self) -> u32 {
@@ -346,6 +455,7 @@ pub struct SurfaceLevels {
     fn_cell_kinds: List<u8>? = none
     fn_cell_levels: List<i32>? = none
     fn_cell_fluids: List<u32>? = none
+    fn_boxes: Boxes? = none
 }
 
 impl SurfaceLevels {
@@ -780,6 +890,190 @@ pub fn fill_noise_with_program(p: Program, s: Shape, states: BlockStates, ctx: m
     return try fill_noise_impl<NarrowStates>(p, s, states, mut ctx, cx, cz, level_min, level_height, levels, states_pool)
 }
 
+/// `fill_noise_with_program` of a chunk with no beardifier and nothing to blend, from the blocks
+/// the graphics card worked out, `values` as `at` says (D2619).
+pub fn fill_given(p: Program, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?, values: List<f32>, at: FillLayout) -> (Filled, Aquifer) ! Thrown {
+    var out = air_filled_from(level_min, level_height, states_pool)
+    let (low, height) = clamped(s, level_min, level_height)
+    out.noise_low = low
+    out.noise_height = height
+    out.col_max_y = [-1; 256]
+    let blocks: [u32; 4] = [AIR_STATE, s.default_block, s.default_fluid, s.lava]
+    let v = try volume(16, height, 16, cx << 4, low, cz << 4, 1, 1, 1)
+    var aquifer = try Aquifer.given(p, s, v, levels, values, at, blocks)
+    filled_whole_elsewhere(p, mut ctx, try compiled_sampler(s.final_density_compiled), v)
+    // Four blocks at a time, by what a byte of the words they're in says.
+    var fours: [u64; 256] = [0u64; 256]
+    for i in 0..256usize {
+        for k in 0..4usize {
+            fours[i] = fours[i] | (u64(blocks[(i >> (k * 2)) & 3usize]) << u64(k * 16))
+        }
+    }
+    let first = usize.wrap(low - level_min) << 8
+    let count = usize.wrap(height) * 16
+    if values.len() < at.cells + (if at.cell_count > 0 { at.cell_count * 2 + 1 } else { 0 }) or out.states.len() < first + count * 16 or at.mark_words * 32 < usize.wrap(height) {
+        panic("a filled chunk of {values.len()} words")
+    }
+    unsafe {
+        let words = values.as_ptr().addr().to_ptr<u32>()
+        let to = out.states.as_mut_ptr().add(first).addr().to_ptr<u64>()
+        for i in 0..count {
+            let w = words.add(at.states + i).read()
+            if w != 0 {
+                let q = to.add(i * 4)
+                q.write(fours[usize(w & 255)])
+                q.add(1).write(fours[usize((w >> 8) & 255)])
+                q.add(2).write(fours[usize((w >> 16) & 255)])
+                q.add(3).write(fours[usize(w >> 24)])
+            }
+        }
+        var floors: [bool; 4] = [false; 4]
+        var surfaces: [bool; 4] = [false; 4]
+        for k in 1..4usize {
+            floors[k] = blocks[k] != AIR_STATE and states.counts_in(OCEAN_FLOOR_WG, blocks[k])
+            surfaces[k] = blocks[k] != AIR_STATE and states.counts_in(WORLD_SURFACE_WG, blocks[k])
+        }
+        for i in 0..256usize {
+            let a = words.add(at.heights + i * 2).read()
+            let tops: [i32; 4] = [0, i32.wrap(a & 0xFFFF), i32.wrap(a >> 16), i32.wrap(words.add(at.heights + i * 2 + 1).read())]
+            var of = 0
+            var ws = 0
+            for k in 1..4usize {
+                if floors[k] and tops[k] > of {
+                    of = tops[k]
+                }
+                if surfaces[k] and tops[k] > ws {
+                    ws = tops[k]
+                }
+            }
+            if of > 0 {
+                out.ocean_floor[i] = low + of
+            }
+            if ws > 0 {
+                out.world_surface[i] = low + ws
+                out.col_max_y[i] = ws - 1
+            }
+        }
+        var marks = aquifer.surfaces.fn_marks.take() ?? List<u64>()
+        marks.clear()
+        for i in 0..256usize {
+            var k = at.mark_words
+            while k > 0 {
+                k -= 1
+                var w = words.add(at.marks + i * at.mark_words + k).read()
+                while w != 0 {
+                    let b = 31 - w.leading_zeros()
+                    w = w & ~(1u32 << u32.wrap(b))
+                    let y = i32.wrap(k) * 32 + b
+                    let by = low + y
+                    let packed = u64(i >> 4) | (u64.wrap(by & 15) << 4) | (u64(i & 15) << 8)
+                    marks.push((u64(i) << 32) | (u64.wrap(height - 1 - y) << 16) | packed)
+                    out.marked[usize.wrap((by - level_min) >> 4)].push(u16.wrap(packed))
+                }
+            }
+        }
+        if marks.is_empty() {
+            aquifer.surfaces.fn_marks = some(marks)
+        } else {
+            out.fluid_marks = marks
+        }
+    }
+    return (out, aquifer)
+}
+
+/// Whether what the graphics card gave of a chunk `height` blocks high is anything a chunk could
+/// be: every height and fluid mark in it, and its highest surface and each cell's fluid level no
+/// further off than a world goes. `fill_given` reads and writes by the first, and the aquifer adds
+/// and takes away the last, so a card that's failed mustn't have them reach past the chunk or what
+/// a number holds (D2619).
+pub fn could_be_given(values: List<f32>, at: FillLayout, height: i32) -> bool {
+    let most = u32.wrap(height)
+    let last = most & 31
+    for i in 0..256usize {
+        let a = values[at.heights + i * 2].to_bits()
+        if (a & 0xFFFF) > most or (a >> 16) > most or values[at.heights + i * 2 + 1].to_bits() > most {
+            return false
+        }
+        if last != 0 and values[at.marks + (i + 1) * at.mark_words - 1].to_bits() >> last != 0 {
+            return false
+        }
+    }
+    if at.cell_count == 0 {
+        return true
+    }
+    if not within_reach(values[at.cells]) {
+        return false
+    }
+    for i in 0..at.cell_count {
+        if not within_reach(values[at.cells + 1 + i * 2]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `word` holds a height a world could have.
+fn within_reach(word: f32) -> bool {
+    let y = i32.wrap(word.to_bits())
+    return y >= -FURTHEST and y <= FURTHEST
+}
+
+// Further up or down than any world's surface, and than an aquifer without fluid has its own.
+const FURTHEST: i32 = 1000000
+
+// Whether `values` could be given with one word of them spoilt.
+fn holds(values: List<f32>, at: FillLayout, word: usize, bits: u32) -> bool {
+    var spoilt = values.copy()
+    spoilt[word] = f32.from_bits(bits)
+    return could_be_given(spoilt, at, 40)
+}
+
+@test
+fn holds_what_a_card_gives() {
+    // 40 blocks high, so a column's marks are 2 words and the second has 8 of them.
+    let at = FillLayout { states: 0, marks: 0, mark_words: 2, heights: 512, cells: 1024, cell_count: 1 }
+    var values = List<f32>()
+    for _ in 0..1027usize {
+        values.push(0.0)
+    }
+    assert(could_be_given(values, at, 40))
+    // A column's heights: the default block's and the fluid's, then lava's.
+    assert(holds(values, at, 512, 40 | (40 << 16)))
+    assert(not holds(values, at, 512, 41))
+    assert(not holds(values, at, 1022, 41 << 16))
+    assert(holds(values, at, 1023, 40))
+    assert(not holds(values, at, 1023, 41))
+    // Its marks, up to its top.
+    assert(holds(values, at, 510, 0xFFFFFFFFu32))
+    assert(holds(values, at, 511, 0xFF))
+    assert(not holds(values, at, 511, 0x100))
+    assert(not holds(values, at, 1, 0x80000000u32))
+    // The highest surface, either way.
+    assert(holds(values, at, 1024, u32.wrap(-64)))
+    assert(not holds(values, at, 1024, 0x40000000))
+    assert(not holds(values, at, 1024, 0x80000000u32))
+    // A cell's level the same, down to that of a cell with no fluid. Which fluid it is takes any
+    // bits, as only two are read.
+    assert(holds(values, at, 1025, u32.wrap(WAY_BELOW_MIN_Y)))
+    assert(not holds(values, at, 1025, 0x7FFFFFFF))
+    assert(not holds(values, at, 1025, 0x80000000u32))
+    assert(holds(values, at, 1026, 0xFFFFFFFFu32))
+}
+
+/// Whether two fills of a chunk are the same, and the first's aquifer knows what the second's
+/// learnt.
+pub fn same_fill(a: Filled, given: Aquifer, b: Filled, learnt: Aquifer) -> bool {
+    if a.states != b.states or a.ocean_floor != b.ocean_floor or a.world_surface != b.world_surface or a.col_max_y != b.col_max_y or a.fluid_marks != b.fluid_marks or a.marked.len() != b.marked.len() or not b.wide_states.is_empty() {
+        return false
+    }
+    for i in 0..a.marked.len() {
+        if a.marked[i] != b.marked[i] {
+            return false
+        }
+    }
+    return given.knows(learnt)
+}
+
 fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx: mut Context, cx: i32, cz: i32, level_min: i32, level_height: i32, levels: own SurfaceLevels, states_pool: own List<u16>?) -> (Filled, Aquifer) ! Thrown {
     var out = air_filled_from(level_min, level_height, states_pool)
     if W.wide {
@@ -940,13 +1234,37 @@ fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx
         barrier_ok = bok
         barrier_ncells = bnc
     }
+    var proved_all = false
+    if active_layers > 0 and ctx.whole != none {
+        let prev_t3d_g = ctx.transient_3d_cache
+        if s.fd_transient_3d_ok {
+            ctx.transient_3d_cache = true
+        }
+        var all_grids = false
+        match ensure_chunk_grids(p, mut ctx, fd) {
+            ok(ag) => {
+                ctx.transient_3d_cache = prev_t3d_g
+                all_grids = ag
+            },
+            err(e) => {
+                ctx.transient_3d_cache = prev_t3d_g
+                fail e
+            },
+        }
+        if all_grids {
+            try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 0, across * across)
+            proved_all = true
+        } else if ctx.has_grids() {
+            try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 0, 1)
+        }
+    }
     for tz in 0..across {
         for tx in 0..across {
             let tile_index = tz * across + tx
-            if tile_index == 1 and active_layers > 0 {
+            if tile_index == 1 and active_layers > 0 and not proved_all {
                 // The first tile kept the corners of the interpolated samplers it filled, which
                 // bound the density over every other tile's unproven cells.
-                try prove(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers)
+                try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 1, across * across)
             }
             // Only the layers from the lowest to the highest not proven are filled.
             var first = -1
@@ -1237,9 +1555,11 @@ fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx
                             aq_cfg[7] = tv.min_y
                             aq_cfg[8] = tv.size_x
                             aq_cfg[9] = tv.size_y
-                            let (bok, bnc) = prep_pt_for_aquifer(p, mut ctx, aquifer.samplers.barrier)
-                            barrier_ok = bok
-                            barrier_ncells = bnc
+                            if not barrier_ok or ctx.c_cell_count() != usize(barrier_ncells) {
+                                let (bok, bnc) = prep_pt_for_aquifer(p, mut ctx, aquifer.samplers.barrier)
+                                barrier_ok = bok
+                                barrier_ncells = bnc
+                            }
                             var aq_st: [i32; 16] = [
                                 aquifer.safe_x, aquifer.safe_z, aquifer.safe_y_lo, aquifer.safe_y_hi,
                                 aquifer.safe_level, i32.wrap(aquifer.safe_fluid),
@@ -1513,9 +1833,9 @@ const PROOF_MARGIN: f64 = 0.0001
 /// The layers of every tile but the first proven, where the final density's bounds over them,
 /// from the corners the first tile kept, are above 0, or at most 0 above every aquifer or inside
 /// uniform aquifer bands where `substance` reads only the density's sign (D241).
-fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut Aquifer, s: Shape, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32, active_layers: i32) ! Thrown {
-    var boxes = Boxes.new(tile, tile)
-    for t in 1..across * across {
+fn prove_range(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut Aquifer, s: Shape, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32, active_layers: i32, t_start: i32, t_end: i32) ! Thrown {
+    var boxes = aquifer.surfaces.fn_boxes.take() ?? Boxes.new(tile, tile)
+    for t in t_start..t_end {
         let x = (cx << 4) + (t % across) * tile
         let z = (cz << 4) + (t / across) * tile
         for j in 0..active_layers {
@@ -1529,7 +1849,7 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
     var b_high = ctx.take_f64(n)
     bounds_over_into(p, mut ctx, fd, boxes, mut b_low, mut b_high)
     var k: usize = 0
-    for t in 1..across * across {
+    for t in t_start..t_end {
         let bx = (cx << 4) + (t % across) * tile
         let bz = (cz << 4) + (t / across) * tile
         for j in 0..active_layers {
@@ -1554,6 +1874,15 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
     }
     ctx.put_f64(b_low)
     ctx.put_f64(b_high)
+    // Keep the four columns for the next chunk. A tall custom world shouldn't
+    // leave more than 16 KiB of boxes on each worker.
+    if aquifer.surfaces.across and n <= 1024 {
+        boxes.x.clear()
+        boxes.y.clear()
+        boxes.z.clear()
+        boxes.sy.clear()
+        aquifer.surfaces.fn_boxes = some(boxes)
+    }
 }
 
 // The column at `x`, `z` of the chunk, from the top down, from its densities at `lx`, `lz` of
@@ -1933,6 +2262,12 @@ pub fn reprime_wg_heightmaps_below(f: mut Filled, states: BlockStates, max_y_hin
     }
 }
 
+// The highest block an aquifer has a say in, under a highest surface level.
+fn highest_kept(max_surface: i32) -> i32 {
+    let skip_grid_y = (max_surface + 8 + 12).floor_div(12) - -1
+    return skip_grid_y * 12 + 11 - 1
+}
+
 /// `NoiseBasedAquifer`, or the disabled aquifer of settings with none.
 pub struct Aquifer {
     enabled: bool
@@ -1981,6 +2316,7 @@ pub struct Aquifer {
     // Chunk-wide per-(xa, ya, za) band uniformity cache:
     // band_state: 0 = unchecked, 1 = non-uniform, 2 = uniform across all 12 near cells.
     pure_samplers: bool
+    surface_const_upper: bool = false
     band_state: List<u8>
     band_hits: List<u8>
     band_level: List<i32>
@@ -2087,18 +2423,70 @@ impl Aquifer {
 
     /// `NoiseChunk`'s aquifer for the volume: `Aquifer.Config.create`, or `createDisabled`.
     fn new_program(p: Program, s: Shape, ctx: mut Context, v: Volume, levels: own SurfaceLevels) -> Aquifer ! Thrown {
+        var a = try Aquifer.unasked(p, s, v, levels)
+        if a.enabled {
+            let min_x = a.min_gx << 4
+            let min_z = a.min_gz << 4
+            let max_x = ((a.min_gx + a.size_x - 1) << 4) + 9
+            let max_z = ((a.min_gz + a.size_z - 1) << 4) + 9
+            let max_surface = try a.max_surface_level(p, mut ctx, min_x, min_z, max_x, max_z)
+            a.skip_above = highest_kept(max_surface)
+        }
+        return a
+    }
+
+    /// The volume's aquifer as the graphics card worked it out: its highest surface level, then
+    /// each cell's fluid level and which fluid it is, one of `blocks` (D2619).
+    fn given(p: Program, s: Shape, v: Volume, levels: own SurfaceLevels, values: List<f32>, at: FillLayout, blocks: [u32; 4]) -> Aquifer ! Thrown {
+        var a = try Aquifer.unasked(p, s, v, levels)
+        if a.enabled {
+            if a.cell_status.len() < at.cell_count or usize.wrap(a.size_x * a.size_y * a.size_z) != at.cell_count {
+                panic("an aquifer of {a.size_x * a.size_y * a.size_z} cells given {at.cell_count}")
+            }
+            a.skip_above = highest_kept(i32.wrap(values[at.cells].to_bits()))
+            for i in 0..at.cell_count {
+                let level = values[at.cells + 1 + i * 2].to_bits()
+                let state = blocks[usize(values[at.cells + 2 + i * 2].to_bits() & 3)]
+                a.cell_status[i] = (1u64 << 63) | (u64(state) << 32) | u64(level)
+            }
+        }
+        return a
+    }
+
+    /// Whether what `other` learnt of its cells is what's held here.
+    pub fn knows(self, other: Aquifer) -> bool {
+        if self.enabled != other.enabled or self.skip_above != other.skip_above or self.cell_status.len() != other.cell_status.len() {
+            return false
+        }
+        for i in 0..other.cell_status.len() {
+            if other.cell_status[i] != 0 and other.cell_status[i] != self.cell_status[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    // The volume's aquifer before its surface is asked for.
+    fn unasked(p: Program, s: Shape, v: Volume, levels: own SurfaceLevels) -> Aquifer ! Thrown {
         var a = Aquifer.disabled(s, levels)
         let f = s.aquifers else return a
         a.enabled = true
-        a.samplers = AquiferSamplers {
-            barrier: try compiled_sampler(f.barrier_compiled),
-            floodedness: try compiled_sampler(f.floodedness_compiled),
-            spread: try compiled_sampler(f.spread_compiled),
-            lava: try compiled_sampler(f.lava_compiled),
-            exclusion: try compiled_sampler(f.exclusion_compiled),
-            surface: try compiled_sampler(f.surface_compiled),
+        if s.aq_cached_ready {
+            a.samplers = s.aq_cached_samplers
+            a.pure_samplers = s.aq_cached_pure
+            a.surface_const_upper = s.aq_cached_surface_const_upper
+        } else {
+            a.samplers = AquiferSamplers {
+                barrier: try compiled_sampler(f.barrier_compiled),
+                floodedness: try compiled_sampler(f.floodedness_compiled),
+                spread: try compiled_sampler(f.spread_compiled),
+                lava: try compiled_sampler(f.lava_compiled),
+                exclusion: try compiled_sampler(f.exclusion_compiled),
+                surface: try compiled_sampler(f.surface_compiled),
+            }
+            a.pure_samplers = is_aquifer_pure(p, a.samplers.barrier) and is_aquifer_pure(p, a.samplers.floodedness) and is_aquifer_pure(p, a.samplers.spread) and is_aquifer_pure(p, a.samplers.lava) and is_aquifer_pure(p, a.samplers.exclusion) and is_aquifer_pure(p, a.samplers.surface)
+            a.surface_const_upper = is_find_top_const_upper(p, a.samplers.surface)
         }
-        a.pure_samplers = is_aquifer_pure(p, a.samplers.barrier) and is_aquifer_pure(p, a.samplers.floodedness) and is_aquifer_pure(p, a.samplers.spread) and is_aquifer_pure(p, a.samplers.lava) and is_aquifer_pure(p, a.samplers.exclusion) and is_aquifer_pure(p, a.samplers.surface)
         a.min_gx = (v.min_x + -5) >> 4
         let max_gx = ((v.max_block_x() + -5) >> 4) + 1
         a.size_x = max_gx - a.min_gx + 1
@@ -2125,11 +2513,6 @@ impl Aquifer {
             a.band_level = take_i32_buf(a.surfaces.aq_band_level.take(), cells, 0)
             a.band_fluid = take_u32_buf(a.surfaces.aq_band_fluid.take(), cells, 0u32)
         }
-        let min_x = a.min_gx << 4
-        let min_z = a.min_gz << 4
-        let max_surface = try a.max_surface_level(p, mut ctx, min_x, min_z, (max_gx << 4) + 9, (max_gz << 4) + 9)
-        let skip_grid_y = (max_surface + 8 + 12).floor_div(12) - -1
-        a.skip_above = skip_grid_y * 12 + 11 - 1
         return a
     }
 
@@ -2176,7 +2559,7 @@ impl Aquifer {
                 high_z = out_buf[4]
                 let n_miss = out_buf[5]
                 let bbox_area = (high_x - low_x + 1) * (high_z - low_z + 1)
-                if n_miss > 0 and n_miss <= 256 and (n_miss < 4 or n_miss * 3 < bbox_area) and is_find_top_const_upper(p, self.samplers.surface) {
+                if n_miss > 0 and n_miss <= 256 and (n_miss < 4 or n_miss * 3 < bbox_area) and self.surface_const_upper {
                     for mi in 0..usize.wrap(n_miss) {
                         let bx = m_qx[mi] << 2
                         let bz = m_qz[mi] << 2
@@ -2300,6 +2683,71 @@ impl Aquifer {
 
     pub unsafe fn band_fluid_ptr(self) -> *const u32 {
         unsafe { return self.band_fluid.as_ptr() }
+    }
+
+    pub fn fast_carved_meta(self) -> (bool, i64, i64, usize) {
+        let (is_xoro, xlo, xhi) = self.random.xoro_seeds()
+        return (is_xoro, xlo, xhi, self.samplers.barrier)
+    }
+
+    pub fn fast_carved_ptrs(mut self) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+        unsafe {
+            let loc_p = if self.locations.is_empty() { 0usize } else { self.locations.as_mut_ptr().addr() }
+            let cs_p = if self.cell_status.is_empty() { 0usize } else { self.cell_status.as_ptr().addr() }
+            let bh_p = if self.band_hits.is_empty() { 0usize } else { self.band_hits.as_mut_ptr().addr() }
+            let ni_p = self.near_index.as_mut_ptr().addr()
+            let nr_p = self.near_raw.as_mut_ptr().addr()
+            let nx_p = self.near_x.as_mut_ptr().addr()
+            let ny_p = self.near_y.as_mut_ptr().addr()
+            let nz_p = self.near_z.as_mut_ptr().addr()
+            let nxz_p = self.near_xz2.as_mut_ptr().addr()
+            return (loc_p, self.locations.len(), cs_p, bh_p, ni_p, nr_p, nx_p, ny_p, nz_p, nxz_p)
+        }
+    }
+
+    pub fn load_carved_state(self, st: mut [i32; 14]) {
+        st[0] = self.safe_x
+        st[1] = self.safe_z
+        st[2] = self.safe_y_lo
+        st[3] = self.safe_y_hi
+        st[4] = self.safe_level
+        st[5] = i32.wrap(self.safe_fluid)
+        st[6] = self.near_xa
+        st[7] = self.near_ya
+        st[8] = self.near_za
+        st[9] = self.near_min_y
+        st[10] = self.xz_x
+        st[11] = self.xz_ya
+        st[12] = self.xz_z
+        st[13] = if self.schedule { 1 } else { 0 }
+    }
+
+    pub fn store_carved_state(mut self, st: [i32; 14]) {
+        self.safe_x = st[0]
+        self.safe_z = st[1]
+        self.safe_y_lo = st[2]
+        self.safe_y_hi = st[3]
+        self.safe_level = st[4]
+        self.safe_fluid = u32.wrap(st[5])
+        self.near_xa = st[6]
+        self.near_ya = st[7]
+        self.near_za = st[8]
+        self.near_min_y = st[9]
+        self.xz_x = st[10]
+        self.xz_ya = st[11]
+        self.xz_z = st[12]
+        self.schedule = (st[13] & 1) != 0
+    }
+
+    pub fn learn_for_carve(mut self, p: Program, ctx: mut Context, s: Shape, learn_idx: usize, near_slot: i32) ! Thrown {
+        let raw_v = try self.learn(p, mut ctx, s, learn_idx)
+        if near_slot >= 0 {
+            self.near_raw[usize.wrap(near_slot)] = raw_v
+        }
+    }
+
+    pub fn check_band_for_carve(mut self, p: Program, ctx: mut Context, s: Shape, xa: i32, ya: i32, za: i32, bidx: usize) ! Thrown {
+        _ = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx)
     }
 
     /// `computeSubstance`: the block at a point of the given density, `SOLID` for the default
@@ -2933,8 +3381,12 @@ impl Aquifer {
         let ya1 = (y1 + 1).floor_div(12)
         let za0 = (z0 + -5) >> 4
         let za1 = (z1 + -5) >> 4
+        // Cheap pre-pass: reject immediately if any overlapping band is out of bounds, already
+        // known non-uniform (bs == 1), or disagrees with another cached uniform band (bs == 2),
+        // before triggering expensive 12-cell `check_band_uniform` learns on unknown bands.
         var have = false
         var band_ok = true
+        var all_cached = true
         var st0 = FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE }
         for ya in ya0..ya1 + 1 {
             for za in za0..za1 + 1 {
@@ -2944,38 +3396,55 @@ impl Aquifer {
                     }
                     let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
                     let bs = self.band_state[bidx]
-                    var st = FluidStatus { level: WAY_BELOW_MIN_Y, state: AIR_STATE }
                     if bs == 1u8 {
                         band_ok = false
                         break
                     } else if bs == 2u8 {
-                        st = FluidStatus { level: self.band_level[bidx], state: self.band_fluid[bidx] }
+                        let st = FluidStatus { level: self.band_level[bidx], state: self.band_fluid[bidx] }
+                        if not have {
+                            st0 = st
+                            have = true
+                        } else if not st0.same(st) {
+                            band_ok = false
+                            break
+                        }
                     } else {
-                        if let found = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
-                            st = found
+                        all_cached = false
+                    }
+                }
+                if not band_ok { break }
+            }
+            if not band_ok { break }
+        }
+        if band_ok and all_cached and have {
+            return (2u8, st0.level, st0.state)
+        }
+        if band_ok {
+            for ya in ya0..ya1 + 1 {
+                for za in za0..za1 + 1 {
+                    for xa in xa0..xa1 + 1 {
+                        let bidx = usize.wrap(((ya - self.min_gy) * self.size_z + (za - self.min_gz)) * self.size_x + (xa - self.min_gx))
+                        if self.band_state[bidx] != 0u8 { continue }
+                        if let st = try self.check_band_uniform(p, mut ctx, s, xa, ya, za, bidx) {
+                            if not have {
+                                st0 = st
+                                have = true
+                            } else if not st0.same(st) {
+                                band_ok = false
+                                break
+                            }
                         } else {
                             band_ok = false
                             break
                         }
                     }
-                    if not have {
-                        st0 = st
-                        have = true
-                    } else if not st0.same(st) {
-                        band_ok = false
-                        break
-                    }
+                    if not band_ok { break }
                 }
-                if not band_ok {
-                    break
-                }
+                if not band_ok { break }
             }
-            if not band_ok {
-                break
+            if band_ok and have {
+                return (2u8, st0.level, st0.state)
             }
-        }
-        if band_ok and have {
-            return (2u8, st0.level, st0.state)
         }
         return try self.box_voronoi_pruned(p, mut ctx, s, x0, y0, z0, x1, y1, z1)
     }

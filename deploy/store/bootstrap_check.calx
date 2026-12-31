@@ -1,0 +1,161 @@
+module deploy.store.bootstrap_check
+
+// Runs bootstrap.sh's shared-host mode through its cases, as root in a user and mount namespace
+// with throwaway folders over /opt, /srv and /etc/os-release. The Calx releases it installs are
+// made here: each one's calx is a script that prints which release it is and what it was asked, so
+// nothing is built or deployed. Needs Linux with unprivileged user namespaces, curl and tar.
+//
+//     calx deploy/store/bootstrap_check.calx
+
+import std.bytes.{hex}
+import std.env.{script}
+import std.fs.{copy, is_file, list, make_dir_all, read, remove_dir_all, remove_file, set_mode, temp_dir, write_text}
+import std.hash.{sha256}
+import std.process.{Command, exit}
+
+struct Run {
+    code: i32
+    text: String
+}
+
+struct Tally {
+    failures: i64
+    passes: i64
+}
+
+fn put(file: String, text: String, mode: u32 = 0o644) {
+    if let err(e) = write_text(file.copy(), text) { panic("write {file}: {e}") }
+    if let err(e) = set_mode(file.copy(), mode) { panic("set the mode of {file}: {e}") }
+}
+
+fn folder(file: String) {
+    if let err(e) = make_dir_all(file.copy()) { panic("make {file}: {e}") }
+}
+
+fn drop(file: String) {
+    if let err(e) = remove_file(file.copy()) { panic("remove {file}: {e}") }
+}
+
+// A release whose calx is the given script, as an archive at ROOT/NAME.tar.gz.
+fn release(root: String, name: str, body: str) {
+    let dir = "{root}/make-{name}/calx-{name}"
+    folder("{dir}/bin")
+    put("{dir}/bin/calx", "#!/bin/sh\n{body}\n", 0o755)
+    put("{dir}/only-in-{name}", String("x\n"))
+    let packed = Command.new(String("tar")).args(["--owner=0", "--group=0", "-czf", "{root}/{name}.tar.gz", "-C", "{root}/make-{name}", "calx-{name}"])
+    if let err(e) = packed.run() { panic("pack {name}: {e}") }
+}
+
+fn sha_of(root: String, name: str) -> String {
+    return match read("{root}/{name}.tar.gz") { ok(b) => hex(sha256(b)), err(e) => panic("read {name}: {e}") }
+}
+
+fn source(root: String) -> String { return "{root}/host/srv/calcite/store-src/deploy/store" }
+
+// Pins the archive called name, which may not be there, by the SHA-256 given.
+fn pin(root: String, name: str, sha: String) {
+    put("{source(root.copy())}/calx-release.env", "CALX_URL=file://{root}/{name}.tar.gz\nCALX_SHA256={sha}\n")
+}
+
+fn bootstrap(root: String) -> Run {
+    let c = Command.new(String("unshare")).args([String("-r"), String("-m"), String("sh"), "{root}/enter.sh", root.copy()])
+    let out = match c.env(String("PATH"), "{root}/fakebin:/usr/bin:/bin").output() { ok(o) => o, err(e) => panic("run bootstrap.sh: {e}") }
+    return Run { code: out.status.code ?? -1, text: "{out.text()}{out.error_text()}".trim().copy() }
+}
+
+// What's in /opt, sorted, one name a line.
+fn installed(root: String) -> String {
+    var names = match list("{root}/host/opt") { ok(found) => found, err(e) => panic("list /opt: {e}") }
+    names.sort()
+    return names.join("\n")
+}
+
+fn whole(root: String, name: str) -> bool {
+    let home = "{root}/host/opt/calcite-store-calx"
+    return installed(root) == "calcite-store-calx" and is_file("{home}/only-in-{name}") and is_file("{home}/bin/calx")
+}
+
+fn check(t: mut Tally, passed: bool, label: str, r: Run, root: String) {
+    if passed {
+        t.passes += 1
+        println("ok   {label}")
+    } else {
+        t.failures += 1
+        println("FAIL {label}\n  exit {r.code}\n  output: {r.text}\n  /opt: {installed(root)}")
+    }
+}
+
+pub fn main() {
+    let me = script() else { panic("run it with calx deploy/store/bootstrap_check.calx") }
+    let end = "/bootstrap_check.calx"
+    if not me.ends_with(end) { panic("expected the script at {end}") }
+    let here = me[..me.len() - end.len()].copy()
+    let root = match temp_dir() { ok(d) => d, err(e) => panic("temp dir: {e}") }
+    for sub in ["host/opt", "host/srv/calcite/store-src/deploy/store", "host/srv/calcite/store-state", "fakebin"] { folder("{root}/{sub}") }
+    if let err(e) = copy("{here}/bootstrap.sh", "{source(root.copy())}/bootstrap.sh") { panic("copy bootstrap.sh: {e}") }
+    put("{source(root.copy())}/store.calx", String())
+    put("{root}/os-release", String("ID=ubuntu\nVERSION_ID=24.04\n"))
+    put("{root}/enter.sh", String(#"
+        set -eu
+        mount --bind "$1/host/opt" /opt
+        mount --bind "$1/host/srv" /srv
+        mount --bind "$1/os-release" /etc/os-release
+        exec sh /srv/calcite/store-src/deploy/store/bootstrap.sh --shared-host
+        "#))
+    put("{root}/fakebin/docker", String("#!/bin/sh\nif [ \"$1\" = info ]; then echo systemd; fi\n"), 0o755)
+    for name in ["age", "clang", "gcc", "git", "lld", "openssl", "rclone", "systemctl", "xz"] { put("{root}/fakebin/{name}", String("#!/bin/sh\n"), 0o755) }
+    release(root.copy(), "one", "echo \"calx one: $*\"")
+    release(root.copy(), "two", "echo \"calx two: $*\"")
+    release(root.copy(), "broken", "echo \"calx broken: $*\"; exit 1")
+    let missing = "0".repeat(64)
+    let asked = "/srv/calcite/store-src/deploy/store/store.calx /srv/calcite/store-src /srv/calcite/store-state"
+
+    var t = Tally { failures: 0, passes: 0 }
+    pin(root.copy(), "one", sha_of(root.copy(), "one"))
+    var r = bootstrap(root.copy())
+    check(mut t, r.code == 0 and whole(root.copy(), "one") and r.text.ends_with("calx one: {asked} init shared"), "the first run installs the pinned Calx and starts the setup", r, root.copy())
+
+    put("{root}/host/srv/calcite/store-state/.env", String())
+    pin(root.copy(), "gone", sha_of(root.copy(), "one"))
+    r = bootstrap(root.copy())
+    check(mut t, r.code == 0 and whole(root.copy(), "one") and r.text.ends_with("calx one: {asked} provision shared"), "a second run deploys with it, and downloads nothing", r, root.copy())
+
+    for (name, sha, label) in [
+        ("gone", missing.copy(), "a download that fails leaves the old Calx"), ("two", missing.copy(), "one with another SHA-256 leaves the old Calx"),
+        ("broken", sha_of(root.copy(), "broken"), "a Calx that doesn't run on the host leaves the old one"),
+    ] {
+        pin(root.copy(), name, sha)
+        r = bootstrap(root.copy())
+        check(mut t, r.code != 0 and whole(root.copy(), "one") and not r.text.contains("provision"), label, r, root.copy())
+    }
+    pin(root.copy(), "two", sha_of(root.copy(), "two"))
+    put("{root}/fakebin/curl", String("#!/bin/sh\nkill -TERM \"$PPID\"\nexec /usr/bin/curl \"$@\"\n"), 0o755)
+    r = bootstrap(root.copy())
+    check(mut t, r.code != 0 and whole(root.copy(), "one") and not r.text.contains("provision"), "one stopped during the download leaves the old Calx", r, root.copy())
+    drop("{root}/fakebin/curl")
+    pin(root.copy(), "gone", sha_of(root.copy(), "one"))
+    r = bootstrap(root.copy())
+    check(mut t, r.code == 0 and r.text.ends_with("calx one: {asked} provision shared"), "the old Calx still works after them", r, root.copy())
+
+    pin(root.copy(), "two", sha_of(root.copy(), "two"))
+    r = bootstrap(root.copy())
+    let moved = r.code == 0 and whole(root.copy(), "two") and not is_file("{root}/host/opt/calcite-store-calx/only-in-one") and r.text.ends_with("calx two: {asked} provision shared")
+    check(mut t, moved, "a new pin replaces the whole Calx", r, root.copy())
+
+    drop("{root}/host/opt/calcite-store-calx/release.sha256")
+    pin(root.copy(), "one", sha_of(root.copy(), "one"))
+    r = bootstrap(root.copy())
+    check(mut t, r.code == 0 and whole(root.copy(), "one") and not is_file("{root}/host/opt/calcite-store-calx/only-in-two"), "one with no SHA-256 recorded is replaced", r, root.copy())
+
+    drop("{root}/host/opt/calcite-store-calx/bin/calx")
+    r = bootstrap(root.copy())
+    check(mut t, r.code == 0 and whole(root.copy(), "one"), "one with its calx missing is installed again", r, root.copy())
+
+    if t.failures != 0 {
+        println("{t.failures} failed, {t.passes} passed; kept {root}")
+        exit(1)
+    }
+    if not root.starts_with("/") or root.len() < 6 { panic("odd temp dir {root}") }
+    if let err(e) = remove_dir_all(root.copy()) { panic("remove {root}: {e}") }
+    println("{t.passes} passed")
+}

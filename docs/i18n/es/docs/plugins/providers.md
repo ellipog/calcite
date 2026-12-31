@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:, ops:, stages:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Sin él, la reclamación es un envoltorio, que se ejecuta antes que el sistema y pasa cada operación adelante con `provider_call_next`. `"permissions"` y `"auth"` no aceptan envoltorios, y `"worldgen"` solo los acepta para las etapas de chunk indicadas en `stages:`, como dice [Generación de mundos](worldgen.md). Un envoltorio que no está permitido falla, así que el plugin no carga. `ops:` limita una reclamación de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"pathfinding"`, `"spawning"` o `"trades"` a algunas ops, como dice [Combate](#combat).
+`@override("name", target:, replace:, priority:, ops:, stages:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Sin él, la reclamación es un envoltorio, que se ejecuta antes que el sistema y pasa cada operación adelante con `provider_call_next`. `"permissions"` y `"auth"` no aceptan envoltorios, y `"worldgen"` solo los acepta para las etapas de chunk indicadas en `stages:`, como dice [Generación de mundos](worldgen.md). Un envoltorio que no está permitido falla, así que el plugin no carga. `ops:` limita una reclamación de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"spawning"` o `"trades"` a algunas ops, como dice [Combate](#combat).
 
 Reclamar un proveedor requiere la capacidad `providers`. Con `require-trusted-plugins=true`, el operador tiene que confiar en el plugin o concederla:
 
@@ -50,17 +50,19 @@ permissions = "ranks"
 "minecraft:overworld" = "alpine"
 ```
 
-La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fijación que nombra un plugin sin reclamación se registra en el log y se ignora.
+La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fijación que nombra un plugin sin reclamación se registra en el log y se ignora. Hay una excepción. Si el identificador de `permissions` es válido y ningún plugin se encarga de los permisos, Calcite aplica las mismas restricciones que si el proveedor estuviera desactivado. Si esto ocurre al arrancar, Calcite deja una advertencia en el log. Reinicia el servidor después de corregir el identificador. Si hay otros candidatos, se elige por prioridad. Calcite comprueba esta opción al arrancar y cuando el plugin que se recarga asume, mantiene o deja esa función.
+
+Una reclamación de `"worldgen"` que ya reemplazó parte de los chunks de un mundo sigue por delante de otra con mayor prioridad. Si una fijación elige otro plugin ahí, el servidor no arranca hasta que se borre la lista de generadores del mundo. Consulta [Generación de mundos](worldgen.md).
 
 ## Llamadas {#calls}
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, para `"worldgen"` sin la característica `worldgen`, para una reclamación de `"mob_ai"` sobre `*` o sobre un tipo sin selector de metas ni Brain, para una reclamación de `"pathfinding"` o `"physics"` sobre `*` o sobre un tipo que no sea un mob, para una reclamación de `"combat"` sobre un objetivo que no sea `*`, `minecraft:player` ni un tipo de mob, para una reclamación de `"block_rules"` sobre `*`, o para una reclamación de `"spawning"`, `"fluid_rules"` o `"trades"` sobre un objetivo que su sección no nombra. `denied` para `"auth"` sin la capacidad `auth`, o para `local:identity` de un plugin que el operador no ha configurado para ello. `bad_argument` para un envoltorio de `"permissions"`, `"auth"` o `"worldgen"`, un objetivo de `"permissions"` que no sea todo, un objetivo de `"auth"` que no sea todo ni `local:identity`, un objetivo de `"worldgen"` o `"combat"` que no sea `*` ni un ID con espacio de nombres, o un objetivo de `"mob_ai"`, `"pathfinding"`, `"physics"` o `"block_rules"` que no sea un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo, o para `"auth"` cuando ya lo tiene un plugin. `wrong_phase` después de la carga. |
+| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, para `"worldgen"` sin la característica `worldgen`, para `"feature"` sin la característica `feature_types`, para una reclamación de `"feature"` sobre uno de los tipos de vanilla, para una reclamación de `"mob_ai"` sobre `*` o sobre un tipo sin selector de metas ni Brain, para una reclamación de `"pathfinding"` o `"physics"` sobre `*` o sobre un tipo que no sea un mob, para una reclamación de `"combat"` sobre un objetivo que no sea `*`, `minecraft:player` ni un tipo de mob, para una reclamación de `"block_rules"` sobre `*`, para una reclamación de `"loot"` sobre `*` o sobre una tabla por la que el servidor nunca pregunta, o para una reclamación de `"spawning"`, `"fluid_rules"` o `"trades"` sobre un objetivo que su sección no nombra. `denied` para `"auth"` sin la capacidad `auth`, o para `local:identity` de un plugin que el operador no ha configurado para ello. `bad_argument` para un envoltorio de `"permissions"`, `"auth"`, `"worldgen"` o `"feature"`, un objetivo de `"feature"` que no sea un ID con espacio de nombres, un objetivo de `"permissions"` que no sea todo, un objetivo de `"auth"` que no sea todo ni `local:identity`, un objetivo de `"worldgen"` o `"combat"` que no sea `*` ni un ID con espacio de nombres, o un objetivo de `"mob_ai"`, `"pathfinding"`, `"physics"`, `"block_rules"` o `"loot"` que no sea un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo, o para `"auth"` cuando ya lo tiene un plugin. `wrong_phase` después de la carga. |
 | `worldgen_claim(target, mode, priority, stages)` | La reclamación. Envuelve o reemplaza las etapas de worldgen de la máscara `stages`. `stages:` en `@override` la hace por ti. | Consulta [Generación de mundos](worldgen.md#when-it-runs). |
-| `provider_call_next(provider, input)` | La salida de la siguiente capa para la operación actual, ejecutada con `input`. `provider` es la reclamación para la que llegó la llamada. Consulta [Envoltorios](#wraps). | `wrong_phase` fuera de las llamadas propias de la reclamación, en una llamada `goal` de `"mob_ai"`, o para una segunda llamada dentro de una op. En las ops de `"mob_ai"` y `"block_rules"`, `provider_call_next` y `provider_call_vanilla` se ejecutan una vez cada una. En las ops de los demás proveedores solo se ejecuta una de las dos, una vez. `stale_handle` en una llamada para cualquier reclamación que no sea la suya, o para una siguiente capa cuyo plugin se desactivó. `unsupported` para una reclamación de `"permissions"`, `"auth"` o de almacenamiento. `bad_layout` para una entrada que no sea una entrada entera de la op. `"pathfinding"`, `"spawning"`, `"trades"` y `"worldgen"` solo aceptan la entrada propia de la op, sin cambios. `denied` más allá del límite de profundidad. `budget_exceeded` o `service_failed` como dice [Envoltorios](#wraps), y el propio error de la siguiente capa. |
+| `provider_call_next(provider, input)` | La salida de la siguiente capa para la operación actual, ejecutada con `input`. `provider` es la reclamación para la que llegó la llamada. Consulta [Envoltorios](#wraps). | `wrong_phase` fuera de las llamadas propias de la reclamación, en una llamada `goal` de `"mob_ai"`, o para una segunda llamada dentro de una op. En las ops de `"mob_ai"` y `"block_rules"`, `provider_call_next` y `provider_call_vanilla` se ejecutan una vez cada una. En las ops de los demás proveedores solo se ejecuta una de las dos, una vez. `stale_handle` en una llamada para cualquier reclamación que no sea la suya, o para una siguiente capa cuyo plugin se desactivó. `unsupported` para una reclamación de `"permissions"`, `"auth"` o de almacenamiento. `bad_layout` para una entrada que no sea una entrada entera de la op. `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` y `"worldgen"` solo aceptan la entrada propia de la op, sin cambios. `denied` más allá del límite de profundidad. `budget_exceeded` o `service_failed` como dice [Envoltorios](#wraps), y el propio error de la siguiente capa. |
 | `provider_call_vanilla(provider, input)` | La salida de vanilla para la operación actual, saltándose el resto de la cadena. | Como `provider_call_next`, sin los errores de una siguiente capa. |
-| `provider_claim_ops(provider, ops)` | Nada. Limita una reclamación de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"pathfinding"`, `"spawning"`, `"trades"` o `"worldgen"` a las ops que nombra `ops`, `1 << op` por cada una, como dice [Combate](#combat). `ops:` en `@override` hace la llamada por ti, salvo para `"worldgen"`, donde la haces tú. | `unsupported` para la reclamación de otro proveedor. `bad_handle` para un handle que no sea una reclamación. `bad_argument` para 0 o para un bit de una op que el proveedor no tiene. `stale_handle` para la reclamación de otro plugin. `wrong_phase` después de la carga. |
+| `provider_claim_ops(provider, ops)` | Nada. Limita una reclamación de `"combat"`, `"block_rules"`, `"fluid_rules"`, `"loot"`, `"pathfinding"`, `"spawning"`, `"trades"` o `"worldgen"` a las ops que nombra `ops`, `1 << op` por cada una, como dice [Combate](#combat). `ops:` en `@override` hace la llamada por ti, salvo para `"worldgen"`, donde la haces tú. | `unsupported` para la reclamación de otro proveedor. `bad_handle` para un handle que no sea una reclamación. `bad_argument` para 0 o para un bit de una op que el proveedor no tiene. `stale_handle` para la reclamación de otro plugin. `wrong_phase` después de la carga. |
 | `permission_invalidate()` | Nada. Caducan todas las respuestas de permisos en caché y los jugadores conectados reciben árboles de comandos nuevos. Llámala después de que cambien los rangos de un jugador. | `denied` salvo que este plugin sea el proveedor de permisos en uso, o cuando se llama durante una comprobación de permisos. |
 | `goal_remove(target, selector, goal, priority)` | Nada. Quita una meta de las metas de un tipo de mob, como dice [Metas de mobs](#mob-goals). | `missing_capability` sin `providers`. `not_found` para un nombre que ninguna meta de vanilla tiene. `unsupported` para un tipo que no sea un mob guiado por metas, como un aldeano. `bad_argument` para un selector distinto de 0 o 1, `*` o un objetivo que no sea un ID con espacio de nombres, o una prioridad menor que -1. `conflict` para una meta que cubre un cambio anterior. `wrong_phase` después de la carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Da a la meta la prioridad `to`. | Como `goal_remove`, y `bad_argument` para un `to` menor que 0. |
@@ -90,7 +92,7 @@ Solo un puente local autenticado sin sesión de chat de Java puede enviar texto 
 
 Un proveedor `"permissions"` responde a cada `permission_check`, tanto de los plugins como de los comandos de vanilla. La op 0, `check`, recibe el handle del jugador como un `u64` little-endian y después el nodo en UTF-8. Devuelve un byte: 1 concedido, 0 denegado, 2 sin opinión, de modo que se aplica el valor predeterminado del nodo.
 
-Durante una comprobación, el proveedor solo puede leer al jugador que se comprueba: `player_location` y `player_game_mode` responden para ese jugador, y los handles de otros jugadores dan `stale_handle`. El resultado de una comprobación se guarda en caché en la región durante el resto del tick. Si el proveedor ya ha gastado el 90 % de su presupuesto del tick, o si su comprobación falla, el nodo se deniega en lugar de usar su valor predeterminado.
+Durante una comprobación, el proveedor solo puede leer al jugador que se comprueba: `player_location` y `player_game_mode` responden para ese jugador, y los handles de otros jugadores dan `stale_handle`. El resultado de una comprobación se guarda en caché en la región durante el resto del tick. Si el proveedor ya ha gastado el 90 % de su presupuesto del tick, o si su comprobación falla, el nodo se deniega en lugar de usar su valor predeterminado. Si se desactiva el proveedor o hay un ID válido sin candidatos, solo los operadores de nivel 4 conservan los permisos disponibles hasta que se reinicie el servidor u otro plugin se haga cargo. Con `plugin-permission-fallback=true` en `calcite.properties` se aplica el valor predeterminado de cada nodo. Nadie recibe un nodo cuyo valor predeterminado es `nobody`.
 
 ## IA de mobs {#mob-ai}
 
@@ -146,6 +148,8 @@ Las órdenes, todas sobre el propio mob:
 | `entity_add_effect` o `entity_remove_effect` | Le da un efecto como hace `/effect give`, o se lo quita. Cada efecto es un tipo propio. | Al volver la llamada. |
 
 Las órdenes que se aplican al volver la llamada van en el orden de sus últimas llamadas, y cuando una mata al mob, ninguna de sus otras órdenes se aplica. Un objetivo o atacante es un mob o jugador de la región: uno de otra región da `out_of_region`, uno que ya no está da `stale_handle`, y el propio mob como objetivo da `bad_argument`. A ningún jugador se le atribuye el daño de un plugin ni un golpe que ordene: un atacante que sea un jugador, o un animal domesticado o caballo con dueño, da `bad_argument`, y un lobo domesticado cuyo tipo reemplaza un plugin no le da nada a su dueño por lo que cause. Con solo envoltorios, únicamente los golpes que causan sus órdenes no le dan nada a su dueño. Un mob al que un jugador hirió en los últimos 100 ticks sigue contando como muerte de ese jugador, como con `/damage` en vanilla.
+
+Los eventos, las tareas y los comandos también pueden dar `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` y `mob_attack` a un mob aunque un plugin reemplace su IA. Si ambas órdenes son del mismo tipo, prevalece la del proveedor. Consulta [Órdenes a mobs](entities.md#mob-orders).
 
 Cuando ningún plugin reemplaza ya un tipo, u otro plugin se queda con él, sus mobs sueltan el objetivo que el plugin les dio al empezar el siguiente tick; hasta entonces, un plugin desactivado durante el tick conserva su reclamación, sin órdenes. Un cambio solo en los envoltorios de un tipo no suelta nada, porque sus metas siguen ejecutándose. Los efectos que dio un plugin persisten, como los deja `/effect give`.
 
@@ -422,23 +426,26 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Las ops antiguas de almacenamiento de chunks enteros, que no se pueden reclamar. En su lugar, un plugin ofrece el almacenamiento de un mundo con `storage_claim`. Los archivos de su almacén admiten `storage_file_read_at`, `storage_file_write_at` y `storage_file_size`. `storage_current_handle` devuelve el handle del almacén en cualquier llamada de almacenamiento. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica, y las metas que añaden los plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Los spawners naturales y especiales. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Desplazamiento antes de la colisión de las criaturas controladas por el servidor y reclamadas por el proveedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"fluid_rules"` | `providers` | 0 `scheduled_tick`, 1 `spread` | Propagación programada de agua y lava. Consulta [Reglas de fluidos](#fluid-rules). |
-| `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
+| `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. Consulta [Botín](#loot). |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
 | `"auth"` | `providers`, `auth` | 0 `login` | [Inicios de sesión directos en modo sin conexión e identidades locales de confianza](#authentication). |
 | `"permissions"` | `providers` | 0 `check` | Comprobaciones de permisos. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Lo que se envía a cada jugador, para bloques por jugador y disfraces. |
+| `"feature"` | `feature_types` | 0 `place` | Un tipo de característica del plugin, para las características de los paquetes de datos. Consulta [Tipos de característica](worldgen.md#feature-types). |
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. Se llama a todas las ops de estos proveedores. Una reclamación de `"worldgen"` hecha sin `stages:` solo cubre la etapa `terrain`.
+Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. Se llama a todas las ops de estos proveedores. Una reclamación de `"worldgen"` hecha sin `stages:` solo cubre la etapa `terrain`.
 
-Reclama una categoría como `minecraft:monster` para `natural`, o `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para vanilla. Usa `provider_claim_ops` para activar `caps` y cambiar los límites globales, regionales o locales de una categoría. Reclama `minecraft:spawner` o `minecraft:trial_spawner` para delegar, omitir o sustituir SpawnData en un ciclo o intento. Se excluyen las vagonetas y la generación al crear chunks.
+Reclama una categoría como `minecraft:monster` para `natural`, o `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para vanilla. Usa `provider_claim_ops` para activar `caps` y cambiar los límites globales, regionales o locales de una categoría. Reclama `minecraft:spawner` o `minecraft:trial_spawner` para delegar, omitir o sustituir SpawnData en un ciclo o intento. Se excluye la generación al crear chunks.
+
+Reclama `minecraft:spawner_minecart` por separado para `spawner_minecart` (operación 6, API 1.126). El servidor consulta una vez antes de los intentos de `SpawnCount` de cada ciclo que toca ejecutar. Usa `cart` para distinguir las vagonetas durante la llamada aunque compartan un bloque. El identificador no concede acceso a la entidad. No lo guardes. `world` indica la dimensión y `pos` el bloque que ocupa la vagoneta. Devuelve el byte `0` para usar `spawn_data`, el byte `1` para omitir todos los intentos sin reiniciar la espera o un compuesto SpawnData de reemplazo para este ciclo. Si la respuesta es incorrecta, el tipo es desconocido o se trata de un jugador, se usan los datos originales.
 
 Reclama `minecraft:raid` para `raid_wave`. Se llama una vez tras elegir el bloque y antes de sortear la composición. Delegar devuelve el marcador de vanilla, no las criaturas. Omitir cuenta una oleada y conserva la cuenta atrás normal. El servidor valida toda la lista con los máximos por tipo, dificultad, oleada y bonificación, incluidos los jinetes que añade y monta. Las posiciones quedan dentro del bloque a la altura de vanilla. El servidor conserva el estado, la barra, el presagio, los capitanes y el seguimiento de criaturas y oleadas.
 
@@ -446,10 +453,118 @@ Al reemplazar una patrulla, el primer saqueador aceptado la lidera y el servidor
 
 `"physics"` llama a `move` antes de la colisión durante el desplazamiento propio de una criatura controlada por el servidor cuyo tipo se haya reclamado. Reclama un tipo concreto de criatura de vanilla. Las capas se ejecutan por prioridad y orden de carga, seguidas por el reemplazo elegido. La llamada de solo lectura recibe el estado actual de la criatura y su desplazamiento previsto. Devuelve un vector finito de hasta 10 bloques por eje o delega sin cambiar el movimiento original. Las respuestas no válidas usan vanilla. Las colisiones, el daño por caída, los efectos de los bloques y el movimiento de jugadores, vehículos y proyectiles no cambian.
 
+## Botín {#loot}
+
+El proveedor 8, operación 0 (`roll`), se ejecuta después de que el servidor tire una tabla de botín reclamada por un plugin. Reclama una tabla por su ID completo, como `minecraft:gameplay/piglin_bartering` o `minecraft:entities/blaze`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido.
+
+El servidor tira la tabla antes de preguntar, así que una reclamación nunca cambia los sorteos de vanilla. Delega una sola vez con la entrada original. `provider_call_next` pasa a la siguiente capa o a vanilla, y `provider_call_vanilla` devuelve las pilas que ya salieron.
+
+Con `import calcite.loot_roll.{LootRoll}`, usa `try LootRoll.read(op, input)` en un manejador `@override` o `try LootRoll.from_input(input)` para el búfer completo de `invocation_input`. La instantánea puede omitir la herramienta guardada en `tool` y las entidades que intervienen en la tirada. Por ejemplo, puede faltar `attacking_player` y también su perfil `player`. Se ignoran los campos desconocidos. Una operación incorrecta, campos mal formados o bytes sobrantes al final producen `bad_layout`. Al delegar, conserva los bytes originales sin cambios.
+
+La entrada es el ID `u32` en little-endian y luego un compuesto NBT sin nombre. Los campos que la tirada no tiene se omiten.
+
+| Campo | Tipo | Qué es |
+| --- | --- | --- |
+| `table` | cadena | El ID de la tabla. |
+| `seed` | long | La semilla propia de la tirada, o 0 si usa la secuencia aleatoria de la tabla o el azar del mundo. |
+| `world` | long | El identificador del mundo. |
+| `luck` | float | La suerte usada en la tirada. |
+| `origin` | lista de tres doubles | Dónde ocurre la tirada. |
+| `tool` | compuesto | La herramienta, como pila de objetos guardada. |
+| `state` | int | El ID del estado del bloque, como lo da `block_get`. |
+| `damage_type` | cadena | Qué mató a la entidad, como `minecraft:player_attack`. |
+| `this`, `attacker`, `direct_attacker`, `attacking_player`, `interacting_entity`, `target_entity` | compuesto | Las entidades, con los nombres que les da vanilla. |
+
+Cada entidad tiene una cadena `type` y, si se conocen, `pos` (tres doubles) y `entity`, su identificador como long. Un jugador tiene además `player`, su identificador como long, y las cadenas `uuid` y `name`. Cuando muere un mob, `this` es el mob y `attacking_player` es el jugador al que se atribuye la muerte.
+
+Devuelve una lista NBT sin nombre de pilas de objetos guardadas (`id`, `count`, `components`). Una lista vacía no suelta nada. El servidor usa las pilas de vanilla si la llamada falla, si alguna pila no se puede leer o supera el máximo de su objeto, o si la lista tiene más de 1024 pilas. Las llamadas no pueden cambiar el mundo, y la entrada es todo lo que pueden leer de la tirada. Usa los identificadores para reconocer entidades y jugadores de los eventos, o guárdalos para una llamada posterior. `random_u64` usa una secuencia propia del plugin.
+
+El servidor pregunta por las muertes de mobs, jugadores y soportes para armaduras, el trueque con piglins, la pesca, el esquilado, el cepillado, la recogida de bayas, el tallado de calabazas, el arado, los regalos y objetos que dejan los mobs, el equipo de los mobs, los generadores de desafío, las bóvedas, las recompensas de progresos y `/loot` con una tabla con nombre.
+
+No pregunta por estas tiradas:
+
+- Lo que sueltan los bloques, incluido `/loot mine`. Cámbialo con `drops` en el evento `block_break`.
+- Los cofres, otros contenedores y los vehículos con cofre.
+- Lo que obtiene un dispensador al usar un objeto en un bloque, como esquilar una colmena.
+- Una tabla dentro de otra. Reclama la exterior.
+- Una tabla escrita en línea y el objeto que muestra una bóveda.
+- Lo que una [instancia live](live-instance.md) tira o mata en sus propias llamadas.
+
+Para añadir grupos a una tabla, incluidas estas, usa [`loot_table_add`](registries.md#loot-tables).
+
+Reclamar una tabla de vanilla de `blocks/`, `chests/`, `barrels/`, `dispensers/` o `pots/` falla con `unsupported`, salvo las recompensas de bóveda `minecraft:chests/trial_chambers/reward` y `minecraft:chests/trial_chambers/reward_ominous`. El servidor no puede saber dónde tira un paquete de datos sus propias tablas, así que una reclamación sobre una de ellas carga aunque nunca se pregunte por ella.
+
 ## Comercio {#trades}
 
 El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Reclama `minecraft:villager` o `minecraft:wandering_trader`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido. Delega una sola vez con la entrada original: `provider_call_next` llama a la siguiente capa o devuelve las ofertas de vanilla; `provider_call_vanilla` devuelve ese mismo lote sin volver a generarlo.
 
 Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
+
+En un `@override`, pasa `op` e `input` a `TradeDraw.read`. Para una llamada directa usa `TradeDraw.from_input` con el identificador de la operación incluido. Esta función añade un libro a las ofertas de un bibliotecario de nivel 2 a partir de la respuesta de `call_next`.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` devuelve copias independientes en el orden del sorteo. Cada `TradeItem` admite de 1 a 99 unidades. Los componentes indicados para el pago deben coincidir exactamente. Solo en el resultado puedes eliminar un componente con un compuesto vacío bajo una clave que empiece por `!`. `write_offers` comprueba los valores numéricos guardados y limita a 1 MiB tanto el tamaño codificado como la memoria contabilizada. El servidor valida los nombres de los objetos y componentes y calcula el precio para el cliente.
+
+En esta oferta, el cliente paga cuatro esmeraldas por una brújula con nombre propio y brillo de encantamiento.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+El coste exige que coincida el valor de cada componente que hayas fijado explícitamente, aunque sea el valor predeterminado del objeto. Usa `reset` para excluir ese componente del precio. Usa `item.edit(ctx)` para volver a obtener un `ItemEdit` del coste o del resultado. Falla si la cantidad de un coste supera el límite de la pila. Los costes no admiten eliminaciones de componentes. Después de `remove_data`, llama también a `reset("custom_data")`. Las conversiones rechazan `calcite:inactive_enchantments` en la raíz y los campos guardados adicionales.
+
+`TradeCosts.new()` empieza con una lista vacía. Usa `offer.costs()` para partir de los costes de una oferta. `add` añade un coste al final y `replace` sustituye la lista. `items()` devuelve una copia en el mismo orden. `remove(0)` quita el primero y lo devuelve. `costs.offer(sell)` y `offer.with_costs(costs)` necesitan uno o dos costes.
+
+`offer.adjust_item(ctx, item)` copia una pila válida y solo cambia la cantidad según las condiciones guardadas de la oferta y el límite de esa pila. Las existencias y los datos del cliente quedan intactos. Llama a `trade_price`, disponible desde la API 1.140.
+
+Usa `offer.adjusted_buy(ctx)` para el primer coste con el ajuste guardado o `offer.villager_buy(ctx, 10, some(0))` para un cliente con reputación 10 y Héroe de la aldea I. Omite el último argumento si no hay efecto. Ambos devuelven una copia con la demanda y el límite de la pila aplicados. No cambian el segundo coste, comprueban las existencias ni abren un menú. Ambos llaman a `trade_price` con una sola oferta.
+
+Con `offer.keep_special_price = true` se conserva `special_price` al cambiar de cliente y reponer existencias. Se omiten las bonificaciones y los recargos por reputación y Héroe de la aldea. La demanda aún puede cambiar el precio. Usa un multiplicador cero para ignorarla también.
+
+Antes de usar `keep_special_price` o `trade_price`, comprueba que `ctx.abi_version()` devuelva al menos `0x1008c` (API `1.140`). Los servidores anteriores aceptan un valor de `api_version` con la misma versión principal. Descartan la marca en el momento de sortear la oferta, por lo que el siguiente cliente puede cambiar el precio especial sin previo aviso. Vanilla también ignora la marca.
+
+Para consultar un precio en una región, pasa el valor `i64` de `weighted()` directamente a `villager_buy`. Este ejemplo supone que el cliente no tiene el efecto Héroe de la aldea. Si faltan los rumores o la entrada del cliente, la reputación es cero. Los errores de lectura se propagan.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

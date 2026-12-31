@@ -1,0 +1,153 @@
+/// Checks the particle a plugin gives `particle_show` as it's read (CAL-2852), without a server:
+/// every type that takes options, with them as vanilla's codec writes them back, and the status
+/// for each kind of particle that's refused.
+module test.plugin_particles
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import plugin.particles.{read_particle}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import resources.identifier.{Identifier}
+
+fn check(okay: bool, why: String) {
+    if not okay { panic(why) }
+}
+
+fn bytes_of(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+// The codecs, with a particle type of a plugin's own registered.
+fn codecs() -> ItemCodecs {
+    var builtin = builtin_registries()
+    for i in 0..builtin.len() {
+        if builtin[i].name.path == "particle_type" { builtin[i].add(Identifier { namespace: "glow", path: "spark" }, none) }
+    }
+    return ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin }))
+}
+
+fn reads(items: ItemCodecs) {
+    let block = "block_state:\{id:\"minecraft:oak_log\",properties:\{axis:\"x\"\}\}"
+    let rows: List<(str, str, str)> = [
+        ("block", block, block),
+        ("block_marker", "block_state:\"minecraft:barrier\"", "block_state:\"minecraft:barrier\""),
+        ("falling_dust", "block_state:\"sand\"", "block_state:\"minecraft:sand\""),
+        ("dust_pillar", "block_state:\{id:\"stone\"\}", "block_state:\"minecraft:stone\""),
+        ("block_crumble", block, block),
+        ("geyser", "water_blocks:3", "water_blocks:3"),
+        ("geyser_plume", "water_blocks:3", "water_blocks:3"),
+        ("geyser_base", "water_blocks:3,burst_impulse_base:0.5f", "water_blocks:3,burst_impulse_base:0.5f"),
+        ("geyser_poof", "water_blocks:3,burst_impulse_base:0.5f", "water_blocks:3,burst_impulse_base:0.5f"),
+        ("dragon_breath", "", "power:1.0f"),
+        ("dust", "color:[1.0,0.0,0.0],scale:2", "color:-65536,scale:2.0f"),
+        ("dust_color_transition", "from_color:255,to_color:65280,scale:1f", "from_color:255,to_color:65280,scale:1.0f"),
+        ("effect", "color:255,power:0.5f", "color:255,power:0.5f"),
+        ("instant_effect", "", ""),
+        ("entity_effect", "color:[1.0,0.0,0.0,0.5]", "color:2147418112"),
+        ("tinted_leaves", "color:-16711936", "color:-16711936"),
+        ("flash", "color:-1", "color:-1"),
+        ("item", "item:\"diamond\"", "item:\{id:\"minecraft:diamond\"\}"),
+        ("vibration", "destination:\{type:\"block\",pos:[I;1,2,3]\},arrival_in_ticks:20", "destination:\{type:\"minecraft:block\",pos:[I;1,2,3]\},arrival_in_ticks:20"),
+        ("trail", "target:[1.0,2.0,3.0],color:255,duration:20", "target:[1.0,2.0,3.0],color:255,duration:20"),
+        ("shriek", "delay:5", "delay:5"),
+        ("sculk_charge", "roll:0.5f", "roll:0.5f"),
+        ("current_down", "radius:0.5f", "radius:0.5f"),
+        ("bubble_column_up", "pop_chance:0.25f", "pop_chance:0.25f"),
+        ("flame", "color:255", ""),
+    ]
+    for (name, given, options) in rows {
+        // A type may leave `minecraft:` out, as in `/particle`.
+        for kind in ["{name}", "minecraft:{name}"] {
+            let bytes = bytes_of("\{type:\"{kind}\"{if given.is_empty() { "" } else { "," }}{given}\}")
+            let got = match read_particle(bytes, items) {
+                ok(p) => p,
+                err(status) => panic("{kind} with {given} gives {status}"),
+            }
+            let expected = parse("\{type:\"minecraft:{name}\"{if options.is_empty() { "" } else { "," }}{options}\}")!
+            check(got.name == "minecraft:{name}", "{kind} is read as {got.name}")
+            check(got.options.java_equals(expected), "{kind} reads {got.options.to_snbt()}, not {expected.to_snbt()}")
+            check(got.size >= bytes.len(), "{kind} counts {got.size} bytes of {bytes.len()}")
+        }
+    }
+}
+
+fn refused_with(bytes: List<u8>, status: i32, what: String, items: ItemCodecs) {
+    let got = match read_particle(bytes, items) {
+        ok(p) => panic("{what} reads as {p.options.to_snbt()}"),
+        err(s) => s,
+    }
+    check(got == status, "{what} gives {got}, not {status}")
+}
+
+fn refuses(items: ItemCodecs) {
+    let refused: List<(String, i32)> = [
+        ("\{\}", STATUS_BAD_ARGUMENT),
+        ("\{type:3\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"minecraft:nothing\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"Not an ID\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"other:spark\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"glow:spark\"\}", STATUS_UNSUPPORTED),
+        ("[1,2]", STATUS_BAD_ARGUMENT),
+        ("\{type:\"dust\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"dust\",color:255,scale:4.5f\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"dust\",color:\"red\",scale:1f\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"block\",block_state:\"minecraft:nothing\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"geyser\",water_blocks:0\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"current_down\",radius:-1f\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"bubble_column_up\",pop_chance:-0.5f\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"bubble_column_up\",pop_chance:2f\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"trail\",target:[1.0,2.0],color:255,duration:20\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"vibration\",destination:\{type:\"entity\",source_entity:[I;1,2,3,4]\},arrival_in_ticks:20\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"item\",item:\"air\"\}", STATUS_BAD_ARGUMENT),
+        ("\{type:\"item\",item:\{id:\"minecraft:stick\",count:100\}\}", STATUS_BAD_ARGUMENT),
+        // One no stack can have: damage on an item that stacks.
+        ("\{type:\"item\",item:\{id:\"minecraft:stick\",components:\{\"minecraft:max_damage\":5\}\}\}", STATUS_BAD_ARGUMENT),
+    ]
+    for (snbt, status) in refused {
+        refused_with(bytes_of(snbt), status, snbt, items)
+    }
+    // Text snbt can't spell: a float that isn't a number.
+    for (kind, option) in [("current_down", "radius"), ("bubble_column_up", "pop_chance")] {
+        var held = JavaHashMap<String, Tag>()
+        held.insert(String("type"), Tag.Str(String(kind)))
+        held.insert(String(option), Tag.Float(f32.NAN))
+        var odd = List<u8>()
+        Tag.Compound(held).write_any(mut odd)!
+        refused_with(odd, STATUS_BAD_ARGUMENT, "{kind} of NaN", items)
+    }
+    // The longest ID a client reads is 32,767 characters, and NBT holds one twice as long.
+    for (letters, sent) in [(32767usize, true), (32768usize, false)] {
+        let stack = bytes_of("\{type:\"item\",item:\{id:\"minecraft:stone\",components:\{\"minecraft:item_model\":\"minecraft:{"a".repeat(letters - 10)}\"\}\}\}")
+        if sent {
+            let got = match read_particle(stack, items) {
+                ok(p) => p,
+                err(status) => panic("an item with an ID of {letters} letters gives {status}"),
+            }
+            check(got.size >= stack.len(), "an item's bytes aren't counted")
+        } else {
+            refused_with(stack, STATUS_BAD_ARGUMENT, "an item with an ID of {letters} letters", items)
+        }
+    }
+    let dust = bytes_of("\{type:\"dust\",color:255,scale:1f\}")
+    var long = dust.copy()
+    long.push(0u8)
+    for (what, bytes) in [("nothing", List<u8>()), ("half a particle", dust[..dust.len() - 3].copy()), ("a byte too many", long)] {
+        refused_with(bytes, STATUS_BAD_LAYOUT, String(what), items)
+    }
+    let filler = "x".repeat(60000)
+    var names = List<String>()
+    for _ in 0..MAX_PAYLOAD / 60000 + 1 { names.push("\"{filler}\"") }
+    refused_with(bytes_of("\{type:\"flame\",more:[{names.join(",")}]\}"), STATUS_BAD_ARGUMENT, "a particle past the size limit", items)
+}
+
+pub fn main() {
+    let items = codecs()
+    reads(items)
+    refuses(items)
+    println("ok")
+}

@@ -1,0 +1,291 @@
+/// Explicit registry entries or one of their tags, as used in block and item predicates.
+/// Names survive a data pack reload. Resolve them in the invocation that will use them.
+module registry_sets
+
+import abi
+import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED}
+import calcite.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE}
+import calcite.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION, REGISTRY_DIMENSION_TYPE}
+import calcite.{REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM}
+import calcite.{REGISTRY_LOOT_TABLE, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE}
+import calcite.{REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE}
+import calcite.{REGISTRY_VILLAGER_PROFESSION}
+import kit.{Ctx, checked}
+import std.bytes.{u32_le}
+import std.nbt.{Tag}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn resolve<C: Ctx>(ctx: C, registry: u32, name: String) -> RegistryEntry ! AbiError {
+    var raw = 0u64
+    _ = try checked(abi.id_resolve(ctx.token_of(), registry, name, mut raw))
+    return RegistryEntry { raw: raw }
+}
+
+fn name_of<C: Ctx>(ctx: C, entry: RegistryEntry) -> String ! AbiError {
+    var bytes = List<u8>()
+    _ = try checked(abi.id_name(ctx.token_of(), entry.raw, mut bytes))
+    let name = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+    return name
+}
+
+/// Resolve a name in this registry and return its full ID without retaining a handle.
+pub fn canonical_name<C: Ctx>(ctx: C, registry: u32, name: String) -> String ! AbiError {
+    return try name_of(ctx, try resolve(ctx, registry, name))
+}
+
+// A block and an item can have the same name. Ask the host for the entry in this
+// registry. The upper half of a handle is its kind and registry. The lower half may
+// differ, as an entry of the plugin's own keeps the handle it had while loading.
+/// Returns the name only after checking that the handle belongs to this registry.
+pub fn checked_name<C: Ctx>(ctx: C, registry: u32, entry: RegistryEntry) -> String ! AbiError {
+    let name = try name_of(ctx, entry)
+    if (try resolve(ctx, registry, name)).raw >> 32 != entry.raw >> 32 { fail invalid() }
+    return name
+}
+
+fn tag_key(text: String) -> String ! AbiError {
+    let split = text.find(":")
+    let first = if let i = split { i + 1 } else { 0usize }
+    if first >= text.len() or text.starts_with("..:") { fail invalid() }
+    for i in 0..text.len() {
+        if split == some(i) { continue }
+        let c = text.byte_at(i)
+        if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') { continue }
+        if c == b'_' or c == b'-' or c == b'.' or (i >= first and c == b'/') { continue }
+        fail invalid()
+    }
+    return if first <= 1 { "minecraft:{text[first..]}" } else { text.copy() }
+}
+
+// live_tag takes the registry's pack key. Most keys match the ABI name,
+// but the three worldgen registries have a folder and two kinds have no IDs.
+fn tag_registry(kind: u32) -> String ! AbiError {
+    if kind == REGISTRY_BLOCK { return String("block") }
+    if kind == REGISTRY_ITEM { return String("item") }
+    if kind == REGISTRY_ENTITY_TYPE { return String("entity_type") }
+    if kind == REGISTRY_BLOCK_ENTITY_TYPE { return String("block_entity_type") }
+    if kind == REGISTRY_FLUID { return String("fluid") }
+    if kind == REGISTRY_BIOME { return String("worldgen/biome") }
+    if kind == REGISTRY_DIMENSION_TYPE { return String("dimension_type") }
+    if kind == REGISTRY_SOUND_EVENT { return String("sound_event") }
+    if kind == REGISTRY_PARTICLE_TYPE { return String("particle_type") }
+    if kind == REGISTRY_MOB_EFFECT { return String("mob_effect") }
+    if kind == REGISTRY_ENCHANTMENT { return String("enchantment") }
+    if kind == REGISTRY_DATA_COMPONENT_TYPE { return String("data_component_type") }
+    if kind == REGISTRY_MENU { return String("menu") }
+    if kind == REGISTRY_RECIPE_TYPE { return String("recipe_type") }
+    if kind == REGISTRY_RECIPE_SERIALIZER { return String("recipe_serializer") }
+    if kind == REGISTRY_COMMAND_ARGUMENT_TYPE { return String("command_argument_type") }
+    if kind == REGISTRY_DAMAGE_TYPE { return String("damage_type") }
+    if kind == REGISTRY_POTION { return String("potion") }
+    if kind == REGISTRY_ATTRIBUTE { return String("attribute") }
+    if kind == REGISTRY_GAME_EVENT { return String("game_event") }
+    if kind == REGISTRY_DENSITY_FUNCTION { return String("worldgen/density_function") }
+    if kind == REGISTRY_STRUCTURE { return String("worldgen/structure") }
+    if kind == REGISTRY_VILLAGER_PROFESSION { return String("villager_profession") }
+    if kind == REGISTRY_MAP_DECORATION_TYPE { return String("map_decoration_type") }
+    if kind == REGISTRY_LOOT_TABLE or kind == REGISTRY_DIMENSION { fail AbiError { code: STATUS_UNSUPPORTED } }
+    fail invalid()
+}
+
+/// A set of names in insertion order, or a reference to a tag in the current data packs.
+pub struct RegistrySet {
+    kind: u32
+    named: String? = none
+    keys: LinkedMap<String, bool> = LinkedMap<String, bool>()
+}
+
+impl RegistrySet {
+    /// Starts an explicit set using a `REGISTRY_*` constant.
+    pub fn empty(registry: u32) -> RegistrySet {
+        return RegistrySet { kind: registry }
+    }
+
+    /// Names a tag without the `#`. The host looks it up when the set is tested.
+    pub fn tag(registry: u32, name: String) -> RegistrySet ! AbiError {
+        return RegistrySet { kind: registry, named: some(try tag_key(name)) }
+    }
+
+    pub fn registry(self) -> u32 { return self.kind }
+
+    pub fn tag_name(self) -> String? { return self.named.copy() }
+
+    /// The explicit names, each once. A tag has no explicit list.
+    pub fn names(self) -> List<String>? {
+        if self.named != none { return none }
+        var out = List<String>()
+        for (key, _) in self.keys { out.push(key.copy()) }
+        return some(out)
+    }
+
+    fn insert(mut self, name: own String) -> bool {
+        if self.keys.contains(name) { return false }
+        self.keys.insert(name, true)
+        return true
+    }
+
+    /// Resolves the name. Returns false for an entry already in the set.
+    pub fn add<C: Ctx>(mut self, ctx: C, name: String) -> bool ! AbiError {
+        if self.named != none { fail invalid() }
+        let full = try canonical_name(ctx, self.kind, name)
+        return self.insert(full)
+    }
+
+    /// Accepts only an entry in this registry. A tag can't be edited.
+    pub fn add_entry<C: Ctx>(mut self, ctx: C, entry: RegistryEntry) -> bool ! AbiError {
+        if self.named != none { fail invalid() }
+        let name = try checked_name(ctx, self.kind, entry)
+        return self.insert(name)
+    }
+
+    /// Checks the entire explicit list in this call. Works in any scope, including
+    /// WebAssembly. Tags need a live instance to list their members.
+    pub fn explicit_snapshot<C: Ctx>(self, ctx: C) -> RegistrySnapshot ! AbiError {
+        if self.named != none { fail AbiError { code: STATUS_UNSUPPORTED } }
+        _ = try tag_registry(self.kind)
+        for (name, _) in self.keys { _ = try resolve(ctx, self.kind, name) }
+        return RegistrySnapshot { values: self.copy() }
+    }
+
+    /// Expands a tag in pack order, skipping retired items, or checks an explicit list.
+    /// The result owns only the names. Take a new snapshot after a data pack reload to see changes.
+    pub fn snapshot(self, ctx: LiveCtx) -> RegistrySnapshot ! AbiError {
+        let tag = self.named else return try self.explicit_snapshot(ctx)
+        let registry = try tag_registry(self.kind)
+        let ids = try ctx.live_tag(registry, tag)
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        if ids.len() % 4 != 0 { fail bad }
+        // Registry handles carry the registry plus one above the runtime ID.
+        // Bit 31 marks a provisional load handle and can't occur in a live tag.
+        let prefix = (u64(HANDLE_REGISTRY_ENTRY) << 56) | (u64(self.kind + 1) << 32)
+        var out = RegistrySet.empty(self.kind)
+        for i in 0..ids.len() / 4 {
+            let id = u32_le(ids, i * 4)
+            if id & 0x8000_0000 != 0 { fail bad }
+            let entry = RegistryEntry { raw: prefix | u64(id) }
+            let name = match ctx.id_name(entry) {
+                ok(value) => value,
+                err(e) => {
+                    if e.code == STATUS_BAD_HANDLE { continue }
+                    fail e
+                },
+            }
+            if (try ctx.id_resolve(self.kind, name)).raw != entry.raw { fail bad }
+            _ = out.insert(name)
+        }
+        return RegistrySnapshot { values: out }
+    }
+
+    /// Resolves the explicit names again, in insertion order. One that a reload took away
+    /// gives `not_found`. A tag gives `unsupported`. In a live instance use `snapshot` first.
+    pub fn entries<C: Ctx>(self, ctx: C) -> List<RegistryEntry> ! AbiError {
+        if self.named != none { fail AbiError { code: STATUS_UNSUPPORTED } }
+        var out = List<RegistryEntry>()
+        for (key, _) in self.keys { out.push(try resolve(ctx, self.kind, key)) }
+        return out
+    }
+
+    /// Tests a current entry. For tags this has the same phase and registry limits
+    /// as `id_in_tag`. An unknown tag is an error, but holds nothing in a "feature" callback.
+    pub fn contains<C: Ctx>(self, ctx: C, entry: RegistryEntry) -> bool ! AbiError {
+        let name = try checked_name(ctx, self.kind, entry)
+        if let tag = self.named {
+            return try checked(abi.id_in_tag(ctx.token_of(), entry.raw, tag)) != 0
+        }
+        return self.keys.contains(name)
+    }
+
+    /// Reads a name, a list of names, or a tag beginning with `#`. Explicit
+    /// names are resolved here. A malformed list never yields a partial set.
+    pub fn from_nbt<C: Ctx>(ctx: C, registry: u32, data: Tag) -> RegistrySet ! AbiError {
+        var out = RegistrySet.empty(registry)
+        match data {
+            Tag.String(s) => {
+                if s.starts_with("#") { return try RegistrySet.tag(registry, s[1..]) }
+                _ = try out.add(ctx, s)
+            },
+            Tag.List(values) => {
+                for v in values {
+                    let Tag.String(name) = v else fail invalid()
+                    if name.starts_with("#") { fail invalid() }
+                    _ = try out.add(ctx, name)
+                }
+            },
+            _ => fail invalid(),
+        }
+        return out
+    }
+
+    /// Writes names, never invocation handles, as block and item predicates have them: a
+    /// single entry as its name alone. Placed feature lists and ingredients differ.
+    pub fn to_nbt(self) -> Tag {
+        if let tag = self.named { return Tag.String("#{tag}") }
+        var out = List<Tag>()
+        for (key, _) in self.keys {
+            if self.keys.len() == 1 { return Tag.String(key.copy()) }
+            out.push(Tag.String(key.copy()))
+        }
+        return Tag.List(out)
+    }
+}
+
+/// The distinct names in one registry when a set was read. Combining snapshots
+/// works on names alone and never looks up a tag again.
+pub struct RegistrySnapshot {
+    values: RegistrySet
+}
+
+impl RegistrySnapshot {
+    pub fn registry(self) -> u32 { return self.values.registry() }
+
+    pub fn len(self) -> usize { return self.values.keys.len() }
+
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    /// A copy, in tag order or the order the names were added.
+    pub fn names(self) -> List<String> { return self.values.names()! }
+
+    /// Tests a name as it was when the snapshot was taken. An omitted namespace
+    /// means minecraft. No entry needs to be present in today's packs.
+    pub fn contains_name(self, name: String) -> bool ! AbiError {
+        return self.values.keys.contains(try tag_key(name))
+    }
+
+    /// Checks the handle in the current invocation, then looks for its name.
+    pub fn contains<C: Ctx>(self, ctx: C, entry: RegistryEntry) -> bool ! AbiError {
+        return try self.values.contains(ctx, entry)
+    }
+
+    /// Gets current handles for all the names or fails at the first missing entry.
+    pub fn entries<C: Ctx>(self, ctx: C) -> List<RegistryEntry> ! AbiError {
+        return try self.values.entries(ctx)
+    }
+
+    /// Appends names seen only on the right, in their order there.
+    pub fn union(self, other: RegistrySnapshot) -> RegistrySnapshot ! AbiError {
+        if self.registry() != other.registry() { fail invalid() }
+        var out = self.values.copy()
+        for (name, _) in other.values.keys { _ = out.insert(name.copy()) }
+        return RegistrySnapshot { values: out }
+    }
+
+    fn select(self, other: RegistrySnapshot, shared: bool) -> RegistrySnapshot ! AbiError {
+        if self.registry() != other.registry() { fail invalid() }
+        var out = RegistrySet.empty(self.registry())
+        for (name, _) in self.values.keys {
+            if other.values.keys.contains(name) == shared { _ = out.insert(name.copy()) }
+        }
+        return RegistrySnapshot { values: out }
+    }
+
+    /// The names in both snapshots, in the left one's order.
+    pub fn intersection(self, other: RegistrySnapshot) -> RegistrySnapshot ! AbiError {
+        return try self.select(other, true)
+    }
+
+    /// The names only on the left, in their original order.
+    pub fn difference(self, other: RegistrySnapshot) -> RegistrySnapshot ! AbiError {
+        return try self.select(other, false)
+    }
+}

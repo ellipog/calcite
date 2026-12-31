@@ -2,8 +2,8 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_SV: ServerDict = {
 	site: {
-		title: 'calcite · en Minecraft-server skriven i Calx',
-		description: 'Kör en server för Minecraft: Java Edition på Linux, macOS eller Windows. Konfigurera en nightly-version och jämför världsgenereringen med Pumpkin, vanilla, Paper och C2ME.',
+		title: 'Calcite: Minecraft Java-server med snabb världsgenerering',
+		description: 'En server för Minecraft: Java Edition på Windows, Linux och macOS. Konfigurera den och jämför världsgenereringen med Pumpkin, vanilla, Paper och C2ME.',
 		lead: 'En server för Minecraft: Java Edition, skriven från grunden i Calx.',
 		suffix: ' · Minecraft-servern calcite',
 		notMojang: 'Inte en officiell Minecraft-produkt. Inte godkänd av eller ansluten till Mojang eller Microsoft.',
@@ -11,10 +11,18 @@ export const SERVER_SV: ServerDict = {
 		softwareSubCategory: 'Minecraft-server',
 		softwareRequirements: 'Minecraft för att ansluta',
 	},
+	search: {
+		download: {
+			title: 'Ladda ner Calcite för Minecraft {version} (Windows, Linux, macOS)',
+			description: 'Calcite är en server för Minecraft: Java Edition {version}. Ladda ner den för Windows, Linux eller macOS och se hur du konfigurerar den och vad den kräver.',
+		},
+		reference: '{title} (API-referens)',
+		guide: '{title} (pluginguide)',
+	},
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Världsgenerering sida vid sida med Pumpkin, vanilla, Paper och C2ME, ljus sida vid sida med vanilla, och en riktig klient som loggar in och flyger.',
+			description: 'Jämför världsgenerering i Calcite, SteelMC, Pumpkin, vanilla, Paper och C2ME. Se tester av ljus, inloggning och flygning.',
 		},
 		plugins: {
 			title: 'Pluginer',
@@ -22,7 +30,7 @@ export const SERVER_SV: ServerDict = {
 		},
 		download: {
 			title: 'Ladda ner',
-			description: 'Nightly-versioner för Windows, Linux och macOS.',
+			description: 'Calcite för Windows, Linux och macOS.',
 		},
 		profile: {
 			title: 'Profilerare',
@@ -90,9 +98,10 @@ export const SERVER_SV: ServerDict = {
 		whatWorksToday: 'Vad som fungerar i dag',
 		setup: 'Konfigurera en server',
 		start: 'Installationsguide',
-		warning: 'Bara nightly-versioner än så länge. Säkerhetskopiera världen innan du öppnar den.',
+		warning: 'Säkerhetskopiera världen innan du öppnar den.',
+		activeServers: { words: { one: 'aktiv server', other: 'aktiva servrar' }, caption: 'Flest samtidigt, varje dag' },
 		worlds: { title: 'Flytta en vanilla-värld', text: 'Använd en kopia av världsmappen. Datapaketen, vitlistan och server.properties fungerar som de är, utan konvertering.' },
-		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Själva spelsimuleringen körs fortfarande på en tråd.' },
+		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Det gör även spawning, grödornas tillväxt och väder när spelarna är långt ifrån varandra. Entiteterna körs på en tråd.' },
 		plugins: { title: 'Stöd för pluginer', text: 'Calcite läser in native Calx-pluginer och WebAssembly-pluginer, inte Bukkit-pluginer. Prova ett spelarkommando med en behörighetskontroll.' },
 		uptime: {
 			lead: 'På Linux och macOS förblir spelarna anslutna genom omstarter och krascher. På Windows ansluter spelarna igen efter en omstart, men en krasch stoppar servern.',
@@ -111,8 +120,8 @@ export const SERVER_SV: ServerDict = {
 				started: 'startad igen, för hand',
 				gapRestart: '{ms} ms',
 				gapCrash: 'tillbaka efter {s} s, {lost} s speltid förlorad',
-				vanillaStop: 'alla kopplades från',
-				vanillaCrash: 'alla kopplades från, upp till {lost} s speltid förlorad',
+				vanillaStop: 'alla frånkopplade',
+				vanillaCrash: 'alla frånkopplade, upp till {lost} s speltid förlorad',
 				label: 'Två rader med serverns tickar, ritade i realtid. Efter en omstart eller en krasch fortsätter Calcite-raden med spelarna anslutna, medan raden som beter sig som vanilla förblir stoppad.',
 			},
 			statRestartLabel: 'Hot restart',
@@ -122,7 +131,7 @@ export const SERVER_SV: ServerDict = {
 			statLostLabel: 'Mest förlorad speltid',
 			statLostNote: 'mot {offRolled} när servern sparar som vanilla gör',
 			statDupLabel: 'Föremål förlorade eller duplicerade',
-			statDupNote: 'när servern sparar som vanilla gör duplicerades {offDuplicated} föremål',
+			statDupNote: 'när servern sparar som vanilla gör duplicerades {low} till {high} av {total} föremål',
 		},
 		performance: {
 			title: 'Världsgenerering',
@@ -133,7 +142,7 @@ export const SERVER_SV: ServerDict = {
 				done: 'alla {total} på {s} s',
 				again: 'Generera igen',
 				clock: '{s} s',
-				caption: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter på en {cpu} (median av {passes} körningar): Calcite och Pumpkin med Minecraft 26.4.1, Java-servrarna med 26.3.',
+				caption: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter på en {cpu} (median av {passes} körningar): Calcite med Minecraft 26.4.1, Pumpkin med 26.4, Java-servrarna med 26.3.',
 				captionPacks: 'Varje punkt är en av {total} chunkar. Kartorna spelar upp uppmätta hastigheter med Terralith och Terratonic på en {cpu} med Minecraft 26.3 (median av {passes} körningar).',
 				aria: '{name}: {v} chunkar per sekund med {threads}',
 			},
@@ -147,10 +156,21 @@ export const SERVER_SV: ServerDict = {
 	},
 	benchmarks: {
 		title: 'Benchmarks',
-		lead: 'Alla körningar använde release-versioner på samma {os}-dator: {cpu}, {cores} kärnor, {threads} trådar och {memory} GiB RAM.',
+		lead: 'Alla tester utom jämförelsen med SteelMC kördes med utgåveversioner på samma dator med {os}, {cpu}, {cores} kärnor, {threads} trådar och {memory} GiB RAM.',
 		onThisPage: 'På den här sidan',
 		recordedIn: 'Sparat i ',
 		atCommit: ' vid commit {commit}.',
+		steel: {
+			title: 'Calcite och SteelMC',
+			lead: 'Rique körde testerna på sin egen dator med {os} och {cpu}. Båda servrarna begärde samma {chunks} chunks runt origo i nya världar med samma frö. Servrarna turades om att starta först. Tiderna är medianen av {passes} körningar per inställning, med enbart processorn.',
+			server: 'Server',
+			workers: 'Arbetstrådar',
+			task: 'Generering',
+			total: 'Start till avslut',
+			note: 'Staplarna visar antalet chunks per sekund under själva uppgiften. Sista kolumnen omfattar även start, sparande och avstängning. Det första testet använder SteelMC 0.17.4 för Minecraft 26.3. Inga spelare var anslutna. SteelMC hoppade över vissa entiteter i strukturer.',
+			method: 'Så upprepar du testet',
+			port: 'Samma Minecraft-version · utvecklingsversion av SteelMC',
+		},
 		contents: {
 			client: 'Inloggning och flygning',
 			worldgen: 'Världsgenerering',
@@ -207,7 +227,7 @@ export const SERVER_SV: ServerDict = {
 			cols: ['trådar', 'Calcite', 'C2ME', 'Paper', 'vanilla', 'CPU för Calcite, s'],
 			memCol: 'Calcites minne, MiB',
 			pointsLeftVanilla: [
-				'Vanilla-terräng utan datapaket, på C2MEs seed, {seed} (Linux, median av {passes} roterande omgångar, en server åt gången). Calcite och Pumpkin körde på Minecraft 26.4.1, medan Java-siffrorna kommer från 26.3 på samma dator.',
+				'Vanilla-terräng utan datapaket, på C2MEs seed, {seed} (Linux, median av {passes} roterande omgångar, en server åt gången). Calcite körde på Minecraft 26.4.1 och Pumpkin på 26.4, medan Java-siffrorna kommer från 26.3 på samma dator.',
 				'Varje körning startar i en ny värld med en uppvärmning på {warmup} block runt origo och mäter sedan en radie på {radius} block runt koordinaterna 1 000 000, 1 000 000: {chunks} chunkar.',
 				'Java-servrarna körs på JDK 25 med C2MEs flaggor och en heap på 16 GiB som tas i bruk från start, så deras toppminne jämförs inte. Calcite nådde 761 till 1 307 MiB RSS och Pumpkin 668 till 1 079 MiB.',
 				'Under en lång körning fyller vanilla med Chunky upp sin heap. Därför får den vanillas egen save-all-flush var 120:e sekund, vilket kostar den runt 8 %. C2MEs benchmark ger vanilla en patchad Chunky som inte är publicerad.',
@@ -237,7 +257,7 @@ export const SERVER_SV: ServerDict = {
 			title: 'Ljus',
 			p1: 'Riggen kör sin ljusmätning på vanillas server och på Calcite, 15 gånger på varje efter uppvärmning, med tre olika arbetslaster. Den kontrollerar att de två motorerna ger varje block samma ljusnivå, från 0 till 15. Det gjorde de i varenda körning.',
 			p2Before: 'Hur riggen kontrollerar resten av vanilla, block för block och paket för paket, står i ',
-			p2Link: 'Världar och vanilla',
+			p2Link: 'Flytta från vanilla eller Paper',
 			p2After: '.',
 			p3: 'Ljuset i en platt värld kommer från himlen, en nivå åt gången, så det är lite arbete oavsett. Det är i terräng som skillnaden syns.',
 			figTitle: 'Millisekunder för att beräkna ljus, median av 15',
@@ -280,9 +300,9 @@ export const SERVER_SV: ServerDict = {
 		coversTitle: 'Vad API:t täcker',
 		coversLead: 'Varje del av API:t har en guidesida. Native pluginer och WASM-pluginer anropar samma funktioner.',
 		whereTitle: 'Var koden körs',
-		whereLead: 'API:t skiljer arbete i en region från uppgifter för hela servern. Simuleringen körs fortfarande på en tråd.',
-		samplesTitle: 'De fem exemplen',
-		samplesLead: 'De skissades först innan Calx eller API:t fanns, för att ta reda på vad båda skulle behöva. Alla fem byggs nu med SDK:t, som native bibliotek eller som WebAssembly, och Calcite testar båda byggena på en testserver.',
+		whereLead: 'API:t skiljer arbete i en region från uppgifter för hela servern. Entiteterna körs fortfarande på en tråd.',
+		samplesTitle: 'Exempel på pluginer',
+		samplesLead: 'De första skisserna bidrog till utformningen av Calx och API:t. Nu kan du bygga de här pluginerna med SDK:t som native-bibliotek eller WebAssembly-moduler. Calcite testar båda varianterna på en testserver.',
 		samplesTabLabel: 'Exempel på pluginer',
 		stressesLabel: 'Testar:',
 		settledTitle: 'Vad exemplen avgjorde',
@@ -292,7 +312,7 @@ export const SERVER_SV: ServerDict = {
 	},
 	download: {
 		title: 'Ladda ner',
-		devBefore: 'Nightly-version. Säkerhetskopiera världen innan du öppnar den.',
+		devBefore: 'Säkerhetskopiera världen innan du öppnar den.',
 		devLink: 'Vad som fungerar i dag',
 		licenseTitle: 'Licens',
 		licenseLead: 'Calcite är öppen källkod under MIT-licensen. Vem som helst kan köra eller erbjuda den, även kommersiella servrar och hostingföretag. Varje arkiv innehåller LICENSE och NOTICE.',

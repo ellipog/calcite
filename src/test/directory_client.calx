@@ -16,7 +16,7 @@ import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.config.{CalciteConfig}
 import server.build_info.{current_target}
-import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
+import server.i18n.{Locale, plugin_directory_rollback, store_needs_newer, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_taken_out, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
 import server.log.{Level}
 import server.plugin_set.{PluginPaths, restore_at_boot, restore_pending, rollback_point}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, plugin_state_beside, prev_binary_path}
@@ -31,6 +31,7 @@ import std.tar.{Writer as TarWriter}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import std.zip.{Writer}
+import std.zlib.{Format, compress}
 
 const NOW: i64 = 1797206400
 pub const DAY: i64 = 86400
@@ -43,7 +44,9 @@ fn check(good: bool, what: String) {
 }
 
 // A file server on this machine for a directory's files, as its CDN serves them. It logs each
-// path asked for.
+// path asked for. While its folder has a file `busy`, it answers 503 with what's in it as the
+// `Retry-After`, or none when it's empty. A file with a `.gz` beside it is sent as those bytes, as
+// gzip, to a client that asks for gzip.
 struct Files {
     root: String
     ready: Sender<u16>
@@ -64,7 +67,13 @@ impl Task for Files {
             if let req = server.next(20) {
                 task.log.send(req.path.copy())
                 let path = "{task.root}{req.path}"
-                if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
+                if is_file("{task.root}/busy") {
+                    let wait = String.from_utf8(read("{task.root}/busy")!) ?? String()
+                    let busy = Response.error(503)
+                    server.respond(req, if wait.is_empty() { busy } else { busy.with_header("Retry-After", wait) })
+                } else if req.method == "GET" and not req.path.contains("..") and is_file("{path}.gz") and req.header("Accept-Encoding") == some(String("gzip")) {
+                    server.respond(req, Response.new(200, String("application/json"), read("{path}.gz")!).with_header("Content-Encoding", "gzip"))
+                } else if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
                     server.respond(req, Response.new(200, String("application/octet-stream"), read(path)!))
                 } else {
                     server.respond(req, Response.error(404))
@@ -204,7 +213,7 @@ fn staged_download() {
     var oversized = bytes.copy()
     oversized.push(0)
     put(h, blob.copy(), oversized)
-    match stage_release(source(h), index, offered.copy(), part.copy()) {
+    match stage_release(source(h), index, offered.copy(), part.copy(), |_| true) {
         err(FetchProblem.TooLong(_, _)) => {},
         err(p) => panic("a staged download must enforce the signed byte limit: {p.describe()}"),
         ok(_) => panic("a staged download accepted more than the signed byte limit"),
@@ -212,7 +221,7 @@ fn staged_download() {
     check(read(part.copy())!.len() <= bytes.len(), "the staging file never exceeds the signed byte limit")
     remove_file(part.copy())!
     put(h, blob, bytes.copy())
-    let staged = stage_release(source(h), index, offered.copy(), part.copy())!
+    let staged = stage_release(source(h), index, offered.copy(), part.copy(), |_| true)!
     let (id, path, digest, size) = staged.parts()
     check(id == offered.id and path == part and digest == offered.sha256 and size == u64(bytes.len()), "staging keeps the signed identity and path")
     check(read(part)! == bytes, "verified download is on disk")
@@ -364,6 +373,16 @@ fn fetching() {
     check(checked(state.copy(), h, NOW, 0).starts_with("not trusted: "), "a broken index")
     check(INDEX_BYTES_MAX > KEYS_BYTES_MAX, "the index's cap is the larger")
 
+    // A busy directory says when to ask again. One that doesn't, or says never, is told as is.
+    for (wait, says) in [("7", "the directory is too busy for keys.json: try again in 7 s"), ("", "keys.json was answered with HTTP 503"), ("999999", "keys.json was answered with HTTP 503"), ("Fri, 01 Jan 2100 00:00:00 GMT", "keys.json was answered with HTTP 503")] {
+        put(h, String("busy"), String(wait).to_bytes())
+        let got = checked(state.copy(), h, NOW, 0)
+        check(got == says, "busy with '{wait}': {got}")
+    }
+    put(h, String("busy"), String("3").to_bytes())
+    check(fetched(h, index, r1.copy()) == "the directory is too busy for blobs/{r1.sha256}.calcite: try again in 3 s", "a busy directory's bundle")
+    remove_file("{h.root}/busy")!
+
     // A damaged saved state is refused, never read as nothing seen.
     publish(h, 12, [r1.copy()])
     write(path.copy(), String("\{").to_bytes())!
@@ -388,14 +407,92 @@ fn fetching() {
     remove_dir_all(gone)!
 }
 
+fn gzip(bytes: List<u8>) -> List<u8> {
+    return compress(bytes, Format.Gzip, 6)
+}
+
+// The documents sent with gzip (CAL-3924): taken when what they unpack to is signed, and never
+// unpacked past the caps they're read within.
+fn compressed() {
+    let h = host()
+    let state = temp_dir()!
+    let (r, bytes) = release(1, "1.0.0", "first")
+    let keys = keys_text(NOW - DAY, NOW + 365 * DAY)
+    let index = index_text(5, [r.copy()], NOW - DAY, NOW + 6 * DAY)
+    // What's sent without gzip is no document, so only the compressed ones can be taken.
+    put(h, String("keys.json"), String("plain").to_bytes())
+    put(h, String("index.json"), String("plain").to_bytes())
+    put(h, String("keys.json.gz"), gzip(keys.to_bytes()))
+    put(h, String("index.json.gz"), gzip(index.to_bytes()))
+    let took = check_directory(state.copy(), directory(), source(h), NOW, 0)!
+    check(took.sequence == 5, "both documents with gzip")
+
+    // Bundles are ZIP files already, and aren't asked for with gzip.
+    put(h, "blobs/{r.sha256}.calcite", bytes.copy())
+    put(h, "blobs/{r.sha256}.calcite.gz", gzip(bytes))
+    check(fetched(h, took, r.copy()) == "verified {bytes.len()}", "a bundle: {fetched(h, took, r.copy())}")
+
+    // One document with gzip and one without.
+    remove_file("{h.root}/keys.json.gz")!
+    put(h, String("keys.json"), keys.to_bytes())
+    check(checked(state.copy(), h, NOW, 0) == "index 5", "only the index with gzip")
+
+    // Text of exactly the cap is unpacked and read; a byte more isn't, however short it was sent.
+    let pad = String(" ").repeat(KEYS_BYTES_MAX - keys.len())
+    put(h, String("keys.json.gz"), gzip("{keys}{pad}".to_bytes()))
+    check(checked(state.copy(), h, NOW, 0) == "index 5", "a key list of the cap: {checked(state.copy(), h, NOW, 0)}")
+    let bomb = gzip("{keys}{pad} ".to_bytes())
+    check(bomb.len() < 4096, "sent short: {bomb.len()}")
+    put(h, String("keys.json.gz"), bomb)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "a key list that unpacks past the cap")
+    // The length gzip gives at its end isn't believed: here it says 1 byte.
+    var lying = bomb.copy()
+    let end = lying.len()
+    lying[end - 4] = 1
+    lying[end - 3] = 0
+    lying[end - 2] = 0
+    lying[end - 1] = 0
+    put(h, String("keys.json.gz"), lying)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "a key list that lies about its length")
+    // Members one after another count together.
+    var members = gzip("{keys}{pad}".to_bytes())
+    members.extend(gzip(String(" ").to_bytes()))
+    put(h, String("keys.json.gz"), members)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "members that unpack past the cap together")
+    remove_file("{h.root}/keys.json.gz")!
+    put(h, String("index.json.gz"), gzip("{index}{String(" ").repeat(INDEX_BYTES_MAX)}".to_bytes()))
+    check(checked(state.copy(), h, NOW, 0) == "index.json is longer than {INDEX_BYTES_MAX} bytes", "an index that unpacks past the cap")
+
+    // Broken gzip is refused, and so is text the signature isn't for.
+    let whole = gzip(index.to_bytes())
+    put(h, String("index.json.gz"), whole[..whole.len() - 9].copy())
+    check(checked(state.copy(), h, NOW, 0) == "can't fetch index.json: gzip: the data ends early", "cut short: {checked(state.copy(), h, NOW, 0)}")
+    put(h, String("index.json.gz"), index.to_bytes())
+    check(checked(state.copy(), h, NOW, 0) == "can't fetch index.json: gzip: corrupt data", "not gzip: {checked(state.copy(), h, NOW, 0)}")
+    put(h, String("index.json.gz"), gzip([0xFFu8, 0xFE, 0x7B]))
+    check(checked(state.copy(), h, NOW, 0) == "index.json isn't UTF-8 text", "gzip of what isn't text")
+    put(h, String("index.json.gz"), gzip(index.replace("\"sequence\":5", "\"sequence\":6").to_bytes()))
+    let changed = checked(state.copy(), h, NOW, 0)
+    check(changed.starts_with("not trusted: "), "gzip of a changed index: {changed}")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 // The updater's lines, until `n` have come or `polls` waits of 10 ms have passed.
 fn lines(up: mut Updater, n: usize, polls: u32) -> List<String> {
     var out = List<String>()
+    for (_, msg) in leveled(mut up, n, polls) { out.push(msg.copy()) }
+    return out
+}
+
+// The same, each with its level.
+fn leveled(up: mut Updater, n: usize, polls: u32) -> List<(Level, String)> {
+    var out = List<(Level, String)>()
     var waited: u32 = 0
     while out.len() < n and waited < polls {
         while let ev = up.next_event() {
             match ev {
-                UpdateEvent.Log(_, msg) => out.push(msg),
+                UpdateEvent.Log(level, msg) => out.push((level, msg)),
                 _ => {},
             }
         }
@@ -434,7 +531,6 @@ pub fn updater_setup(state: String, loc: Locale) -> UpdaterSetup {
         world_dir: "{state}/world",
         backups_dir: "{state}/backups",
         auto_update: String("off"),
-        auto_upgrade: false,
         initial_delay_ms: 600000,
         check_interval_ms: 600000,
         current_version: String("26.4"),
@@ -514,18 +610,57 @@ fn plugin_update() {
 
 // An installed release the directory has withdrawn since, by a revoke or a takedown (CAL-2284),
 // is reported to whoever runs `update --plugins`, in their language, and left in place: nothing
-// older replaces it, and nothing is downloaded.
+// older replaces it, and nothing is downloaded. One its creator took out is said another way (D2707).
 fn reports_withdrawn() {
     var h = host()
     let state = temp_dir()!
     let real = unsafe { Timestamp.now() }.unix_ms / 1000
     let (old, _) = release(1, "1.0.0", "first")
     let (gone, installed) = release(2, "1.1.0", "second")
+    let (theirs, kept) = release(3, "2.0.0", "third", id: "taken")
     let withdrawn = Withdrawn { order: gone.order, id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy() }
+    let taken = Withdrawn { order: theirs.order, id: theirs.id.copy(), version: theirs.version.copy(), sha256: theirs.sha256.copy(), by_creator: true }
     put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
-    let index = signed(index_document(5, real - DAY, real + 6 * DAY, [old.copy()], [withdrawn]), key(2), "online-1", DocType.Index)
+    let index = signed(index_document(5, real - DAY, real + 6 * DAY, [old.copy()], [withdrawn, taken]), key(2), "online-1", DocType.Index)
     put(h, String("index.json"), "{index}".to_bytes())
     var setup = updater_setup(state.copy(), Locale.Es)
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    make_dir(setup.plugins_dir.copy())!
+    let live = "{setup.plugins_dir}/sample.calcite"
+    write(live.copy(), installed.copy())!
+    let other = "{state}/plugins/taken.calcite"
+    write(other.copy(), kept.copy())!
+    var up = Updater.start_with(setup)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let said = leveled(mut up, 4, 1000)
+    let want: List<String> = [updater_plugins_checked(Locale.Es, String(DIR), 5, 1), updater_plugin_withdrawn(Locale.Es, String("sample"), String("1.1.0"), String(DIR)), updater_plugin_taken_out(Locale.Es, String("taken"), String("2.0.0"), String(DIR)), updater_no_target_archive(Locale.Es, false)]
+    check(said.len() == 4, "{said.len()} lines")
+    for i in 0usize..4 { check(said[i].1 == want[i], "a withdrawn release reported: {said[i].1}") }
+    check(said[1].0 == Level.Warn and said[2].0 == Level.Info, "only a withdrawal by the directory is a warning")
+    up.stop()
+    check(read(live)! == installed and read(other)! == kept and asked(mut h) == [String("/keys.json"), String("/index.json")], "left in place, and nothing downloaded")
+    remove_dir_all(state)!
+    finish(h)
+}
+
+// An update that asks for a capability this version doesn't know (CAL-2981) is named to whoever runs
+// `update --plugins`, in their language, and not downloaded.
+fn reports_newer() {
+    var h = host()
+    let state = temp_dir()!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let (old, installed) = release(1, "1.0.0", "first")
+    var (late, _) = release(2, "1.1.0", "second")
+    let asking = match json.parse("{late.entry}".replace(#""capabilities":[]"#, #""capabilities":[],"owner_granted_capabilities":["time_travel"]"#)) {
+        ok(d) => d,
+        err(e) => panic("entry: {e}"),
+    }
+    late.entry = signed(asking, key(2), "online-1", DocType.Entry)
+    put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
+    put(h, String("index.json"), index_text(5, [old, late], real - DAY, real + 6 * DAY).to_bytes())
+    var setup = updater_setup(state.copy(), Locale.Nb)
     setup.plugin_source = h.base.copy()
     setup.plugin_directory = some(directory())
     setup.plugins_dir = "{state}/plugins"
@@ -535,10 +670,10 @@ fn reports_withdrawn() {
     var up = Updater.start_with(setup)
     up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
     let said = lines(mut up, 3, 1000)
-    let want: List<String> = [updater_plugins_checked(Locale.Es, String(DIR), 5, 1), updater_plugin_withdrawn(Locale.Es, String("sample"), String("1.1.0"), String(DIR)), updater_no_target_archive(Locale.Es, false)]
-    check(said == want, "a withdrawn release reported: {said}")
+    let want: List<String> = [updater_plugins_checked(Locale.Nb, String(DIR), 5, 1), store_needs_newer(Locale.Nb, String("sample 1.1.0"), String("time_travel")), updater_no_target_archive(Locale.Nb, false)]
+    check(said == want, "an update that needs a newer Calcite: {said}")
     up.stop()
-    check(read(live)! == installed and asked(mut h) == [String("/keys.json"), String("/index.json")], "left in place, and nothing downloaded")
+    check(read(live)! == installed and asked(mut h) == [String("/keys.json"), String("/index.json")], "nothing downloaded")
     remove_dir_all(state)!
     finish(h)
 }
@@ -826,6 +961,8 @@ fn words() {
         FetchProblem.BadSource(String("why")),
         FetchProblem.Unreachable(String("keys.json"), String("why")),
         FetchProblem.Status(String("keys.json"), 503),
+        FetchProblem.Busy(String("keys.json"), 1),
+        FetchProblem.Busy(String("keys.json"), 10),
         FetchProblem.TooLong(String("keys.json"), 65536),
         FetchProblem.NotText(String("index.json")),
         FetchProblem.Refused(Refusal.Untrusted(IndexProblem.NoRoots)),
@@ -854,11 +991,13 @@ pub fn main() {
     clock()
     sources()
     fetching()
+    compressed()
     staged_download()
     plugin_update()
     installs_approved_updates()
     verify_all_before_install()
     reports_withdrawn()
+    reports_newer()
     configured()
     words()
     println("ok")

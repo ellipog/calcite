@@ -2,7 +2,7 @@
 
 export const SITE = {
 	name: 'calcite',
-	title: 'calcite · a Minecraft server written in Calx',
+	title: 'Calcite: Minecraft Java server with fast world generation',
 	description: 'A Minecraft: Java Edition server written from scratch in Calx. On Linux and macOS, players stay connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
@@ -24,6 +24,9 @@ export const SITE = {
 
 export const PLUGIN_DOCS = '/docs/plugins';
 export const PLUGIN_STORE = '/plugins';
+
+/** The tools for people who run a server, any server: their pages, by their name in lib/i18n/tools.ts. */
+export const TOOLS = { motd: '/minecraft-motd-editor', properties: '/server-properties-generator', pregen: '/pregeneration-calculator' } as const;
 
 /** Minecraft's usage guidelines ask for this on anything made for the game that isn't Mojang's. */
 export const NOT_MOJANG = 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.';

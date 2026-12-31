@@ -9,15 +9,17 @@
 module test.pack
 
 import json.tree.{Json}
+import pack.data.{Data}
 import pack.meta.{read_filter}
 import pack.resources.{Pack, Resources}
+import pack.stretch.{stretch_files, stretch_zip}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ITEM}
 import plugin.registries.{PluginRegistries}
 import protocol.configuration.{ClientboundRegistryData}
 import protocol.wire.{Reader, Writer}
 import std.zip.{Zip}
 import registry.components.{ItemCodecs}
-import registry.load.{load_registries, load_with_plugins, reload_registries}
+import registry.load.{load_registries, load_with_plugins, reload_registries, reload_with_plugins}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
@@ -26,12 +28,14 @@ import registry.tags.{TagFiles, read_tag_files, tag_entries_present}
 import resources.identifier.{Identifier}
 import server.configuration.{Configuration}
 import server.log.{Entry, Level}
-import std.fs.{list as list_dir, make_dir_all, make_link, remove_dir_all, separator, set_mode, temp_dir, write}
+import std.fs.{list as list_dir, make_dir_all, make_link, remove_dir_all, remove_file, separator, set_mode, temp_dir, write}
+import std.uuid.{Uuid}
 import std.zlib.{Format, compress, crc32}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_any}
 import random.legacy.{LegacyRandom}
 import server.level.{Level as ServerLevel}
+import test.support.enchantment.{plain_enchantment}
 import world.chunk.{BlockStates}
 import world.enchanting.{enchanting_of}
 import world.loot.{Loot, LootParams, context_float, context_int, resolvable_float, roll_table}
@@ -49,6 +53,10 @@ struct File {
     deflate: bool
     /// Its bytes where they aren't `text`'s, as a file's that aren't UTF-8.
     bytes: List<u8>? = none
+    /// Them deflated, where not as `compress` does it.
+    stored: List<u8>? = none
+    /// What its header has after its name.
+    extra: List<u8> = List<u8>()
 }
 
 fn file(name: str, contents: str) -> File {
@@ -143,7 +151,7 @@ fn stretch(files: List<File>, signature: bool) -> List<u8> {
     var out = List<u8>()
     for f in files {
         let data = f.bytes.copy() ?? f.text.to_bytes()
-        let stored = if f.deflate { compress(data, Format.Raw, 6) } else { data.copy() }
+        let stored = f.stored.copy() ?? if f.deflate { compress(data, Format.Raw, 6) } else { data.copy() }
         let name = f.name.to_bytes()
         push32(mut out, 0x04034b50)
         push16(mut out, 20)
@@ -155,10 +163,11 @@ fn stretch(files: List<File>, signature: bool) -> List<u8> {
             push32(mut out, if f.deflate { 0 } else { v })
         }
         push16(mut out, name.len())
-        push16(mut out, 0)
+        push16(mut out, f.extra.len())
         for b in name {
             out.push(b)
         }
+        out.extend(f.extra)
         for b in stored {
             out.push(b)
         }
@@ -245,6 +254,76 @@ fn walks() {
         ok(_) => panic("a stray byte after the last file read"),
         err(message) => check(message, "invalid LOC header (bad signature) at {stray}"),
     }
+}
+
+// What an archive says of its files, and what each holds.
+fn zip_files(z: Zip) -> String {
+    var out = String()
+    let entries = z.entries()
+    for i in 0..z.len() {
+        let e = entries[i].copy()
+        let holds = match z.read(i) {
+            ok(b) => "{crc32(b)}",
+            err(message) => message,
+        }
+        out.push_str("{e.name} {e.size} {e.compressed} {e.method} {e.crc} {e.offset} {e.mode} {holds}\n")
+    }
+    return out
+}
+
+// A stretch's files found by the records behind them are the ones `Zip.walk` finds by inflating them.
+fn stretches() {
+    var stored = file("dir/", "")
+    stored.deflate = false
+    var plain = file("dir/plain.txt", "stored text")
+    plain.deflate = false
+    plain.extra = [1, 0, 2, 0, 7, 7]
+    var timed = file("dir/b.txt", "more deflated text, more deflated text")
+    timed.extra = [0x55, 0x54, 5, 0, 1, 0, 0, 0, 0]
+    let files: List<File> = [file("a.txt", "deflated text"), stored, plain, file("empty", ""), timed]
+    let bytes = stretch(files, true)
+    let found = stretch_files(bytes) else panic("the stretch's files weren't found")
+    check(zip_files(stretch_zip(bytes.copy(), stretch_files(bytes))!), zip_files(Zip.walk(bytes.copy())!))
+    // From the disk, sorted, without the folder.
+    let path = "{temp_dir()!}/calcite-stretch-{Uuid.random().simple()}.data"
+    write(path.copy(), bytes)!
+    let data = Data.of_stretch(path, found)
+    check("{data.len()} {data.name(0)} {data.name(1)} {data.name(2)} {data.name(3)}", "4 a.txt dir/b.txt dir/plain.txt empty")
+    for (i, f) in [0usize, 4, 2, 3].enumerate() {
+        check(text(data.read(i)!), files[f].text)
+        check("{data.find(files[f].name) == some(i)}", "true")
+    }
+    remove_file(path)!
+
+    // Data that looks like such a record itself: one with another size, though a file's header seems to
+    // come after it, and one with the right size but no file after it. Both are passed over.
+    var inside: List<u8> = [1, 2, 3]
+    for size in [77u64, 28] {
+        push32(mut inside, 0x08074b50)
+        push32(mut inside, 0)
+        push32(mut inside, size)
+        push32(mut inside, 5)
+        if size == 77 { push32(mut inside, 0x04034b50) }
+    }
+    // Stored, in the one block of a deflated file: 5 bytes, then what it holds.
+    var block: List<u8> = [1]
+    push16(mut block, inside.len())
+    push16(mut block, 65535 - inside.len())
+    block.extend(inside)
+    let looks = stretch([File { name: "looks.bin", text: String(), deflate: true, bytes: some(inside.copy()), stored: some(block) }, file("z", "after it")], true)
+    let seen = stretch_files(looks) else panic("the file that looks like records wasn't found")
+    check("{seen.len()} {seen[0].compressed} {seen[0].size}", "2 {inside.len() + 5} {inside.len()}")
+    check(zip_files(stretch_zip(looks.copy(), stretch_files(looks))!), zip_files(Zip.walk(looks)!))
+
+    // Where an end isn't plain to see, it says so, and the walk takes over.
+    let without = stretch(files, false)
+    check("{stretch_files(without) == none}", "true")
+    check(zip_files(stretch_zip(without.copy(), none)!), zip_files(Zip.walk(without)!))
+    var trailing = bytes.copy()
+    trailing.push(0)
+    check("{stretch_files(trailing) == none}", "true")
+    for cut in [1usize, 12, 17, 40] { check("{stretch_files(bytes[..bytes.len() - cut].copy()) == none}", "true") }
+    check("{stretch_files(List<u8>())!.len()}", "0")
 }
 
 // What's in a pack to be: its files, the layers they're under, top first, and its pack.mcmeta.
@@ -627,6 +706,21 @@ fn tags() {
     check("{tag_of_present(files, "t4", present)} {tag_of_present(files, "c1", present)} {tag_of_present(files, "none", present)}", "none none none")
     _ = present.remove(String("minecraft:dirt"))
     check("{tag_of_present(files, "t1", present)} {tag_of_present(files, "t3", present)}", "none none")
+    // The two branches share a tag. Its entries come where the first branch lists
+    // them. In the cycle, b fails under a but succeeds when built from the root.
+    let nested = read_tag_files(opened([made("nested", [
+        file("data/minecraft/tags/recipe/shared.json", #"{"values":["stone","granite"]}"#),
+        file("data/minecraft/tags/recipe/left.json", ##"{"values":["#shared","dirt"]}"##),
+        file("data/minecraft/tags/recipe/right.json", ##"{"values":["dirt","#shared"]}"##),
+        file("data/minecraft/tags/recipe/root.json", ##"{"values":["#left","#right"]}"##),
+        file("data/minecraft/tags/recipe/a.json", ##"{"values":[{"id":"#b","required":false},"stone"]}"##),
+        file("data/minecraft/tags/recipe/b.json", ##"{"values":["#a","granite"]}"##),
+        file("data/minecraft/tags/recipe/cycle.json", ##"{"values":["#a","#b"]}"##),
+    ])]), String("tags/recipe"), mut read)!
+    check(tag_of_present(nested, "root", present), "none")
+    present.insert(String("minecraft:dirt"), 1)
+    check(tag_of_present(nested, "root", present), "[stone granite dirt]")
+    check(tag_of_present(nested, "cycle", present), "[stone granite]")
 }
 
 // A dimension type whose blocks that burn forever are `infiniburn`.
@@ -924,7 +1018,7 @@ fn synced_scores() {
 
 fn reload_enchantment() {
     var plugins = PluginRegistries.new([], 0)
-    let (status, _) = plugins.register(1, "rig", REGISTRY_ENCHANTMENT, "glow", [10, 0])
+    let (status, _) = plugins.register(1, "rig", REGISTRY_ENCHANTMENT, "glow", plain_enchantment())
     check("{status}", "0")
     let recipe = #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:diamond_sword","components":{"minecraft:enchantments":{"rig:glow":2}}}}"#
     let dialog = #"{"type":"minecraft:notice","title":"Glow","body":[{"type":"minecraft:item","item":{"id":"minecraft:diamond_sword","components":{"minecraft:enchantments":{"rig:glow":2}}}}]}"#
@@ -934,7 +1028,7 @@ fn reload_enchantment() {
     let again = reload_registries(packs, cold, none, mut logs) else panic(lines_of(logs))
     for r in [cold, again] {
         let at = r.find("enchantment")!
-        check("{r.synced[at].entries.len()}", "0")
+        check("{r.synced[at].entries.len()} {r.synced[at].added}", "1 1")
         check("{network_id(r, "enchantment", "rig:glow")!}", "0")
         check(entry_of(r, "enchantment", 0)!, "rig:glow")
         let dialogs = r.find("dialog")!
@@ -984,6 +1078,17 @@ fn reload_components(base: Registries) {
     check_label(cold)
     let loaded = reload_registries(valid, cold, none, mut logs) else panic("reload failed: {logs[0].message}")
     check_label(loaded)
+    // An item gets the dispenser's default behavior where the packs have it, and loads without it
+    // where they don't.
+    for has in [false, true] {
+        var files = variants()
+        if has { files.push(file("data/minecraft/dispense_behavior/default.json", "[\{\"type\":\"minecraft:drop_item\"\}]")) }
+        var set = opened([made("dispensing", files)])
+        let r = load_with_plugins(mut set, none, mut logs, custom) else panic("no items with a default behavior {has}: {logs[0].message}")
+        let Tag.Compound(defaults) = r.item_extensions!.value.defaults["rig:gear"].copy() else panic("the gear has no defaults")
+        check("{defaults.contains("minecraft:dispense_behavior")}", "{has}")
+        check("{defaults.contains("minecraft:enchantments")}", "true")
+    }
     for (label, count, score) in [("42", "42", "42"), ("\"hello\"", "1.5", "42"), ("\"hello\"", "2147483648", "42"), ("\"hello\"", "42", "-2147483649"), ("\"hello\"", "42", "42.000000000000001")] {
         var invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe(label, count, score))]))])
         check("{load_with_plugins(mut invalid, none, mut logs, custom) == none}", "true")
@@ -1185,6 +1290,139 @@ fn loot_validation() {
     var spun = List<Entry>()
     check("{load_registries(opened([made("spinning", spinning)]), none, mut spun) == none}", "true")
     check(lines_of(spun), "")
+    doubling()
+}
+
+// Elements that each name the next one twice are gone through once each, not once for each of the
+// 2^64 ways to the last: tables, conditions, which are also asked what they always come to, and
+// providers checked where they are. A problem is still said each time it's reached, and an element
+// that leads back to itself is still found after others passed.
+fn doubling() {
+    var files = variants()
+    for i in 0..64 {
+        let next = i + 1
+        files.push(File { name: "data/rig/loot_table/t{i}.json", text: "\{\"pools\":[\{\"rolls\":1,\"condition\":\"rig:c0\",\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:t{next}\"\},\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:t{next}\"\}]\}]\}", deflate: true })
+        files.push(File { name: "data/rig/predicate/c{i}.json", text: "\{\"type\":\"minecraft:any_of\",\"terms\":[\"rig:c{next}\",\"rig:c{next}\"]\}", deflate: true })
+        files.push(File { name: "data/rig/context_int_provider/p{i}.json", text: "\{\"type\":\"minecraft:weighted_list\",\"distribution\":[\{\"weight\":1,\"data\":\"rig:p{next}\"\},\{\"weight\":1,\"data\":\"rig:p{next}\"\}]\}", deflate: true })
+    }
+    files.push(file("data/rig/loot_table/t64.json", "\{\"pools\":[]\}"))
+    files.push(file("data/rig/predicate/c64.json", "\{\"type\":\"minecraft:weather_check\",\"raining\":true\}"))
+    files.push(file("data/rig/context_int_provider/p64.json", "\{\"type\":\"minecraft:constant\",\"value\":1\}"))
+    var quiet = List<Entry>()
+    check("{load_registries(opened([made("doubling", files)]), none, mut quiet) != none}", "true")
+    check(lines_of(quiet), "")
+
+    let twice = "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"A\"\},\{\"type\":\"minecraft:loot_table\",\"value\":\"B\"\}]\}]\}"
+    let mixed = plus(variants(), [
+        file("data/rig/loot_table/fine.json", "\{\"pools\":[]\}"),
+        file("data/rig/loot_table/warns.json", "\{\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:alternatives\",\"children\":[]\}]\}]\}"),
+        File { name: String("data/rig/loot_table/a.json"), text: twice.replace("A", "rig:warns").replace("B", "rig:warns"), deflate: true },
+        File { name: String("data/rig/loot_table/b.json"), text: twice.replace("A", "rig:fine").replace("B", "rig:b"), deflate: true },
+    ])
+    var said = List<Entry>()
+    check("{load_registries(opened([made("mixed", mixed)]), none, mut said) == none}", "true")
+    let told = lines_of(said)
+    check("{told.split("Empty children list").len() - 1}", "3")
+    check("{told.split("rig:b of type minecraft:loot_table is recursively called").len() - 1}", "1")
+}
+
+// The items the pools of the table `name` give, one for each, in order.
+fn pool_items(r: Registries, name: str) -> String {
+    let tables = r.reloadable[0].copy()
+    let at = tables.network_id(Identifier.parse(name)!) ?? panic("no table {name}")
+    var pos: usize = 0
+    var quota = Accounter.unlimited()
+    let Tag.Compound(table) = read_any(tables.contents[usize.wrap(at)], mut pos, mut quota)! else panic("{name} isn't a table")
+    let Tag.List(pools) = table["pools"] else panic("{name} has no pools")
+    var out = List<String>()
+    for pool in pools {
+        let Tag.Compound(p) = pool else continue
+        let Tag.List(entries) = p["entries"] else continue
+        let Tag.Compound(e) = entries[0] else continue
+        if let Tag.Str(item) = e.find("name") { out.push(item.replace("minecraft:", "")) } else { out.push(String("?")) }
+    }
+    return out.join(" ")
+}
+
+fn table_of(name: str, item: str) -> File {
+    return File { name: "data/rig/loot_table/{name}.json", text: "\{\"type\":\"minecraft:chest\",\"pools\":[{pool_of(item)}]\}", deflate: true }
+}
+
+fn pool_of(item: str) -> String {
+    return "\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:item\",\"name\":\"minecraft:{item}\"\}]\}"
+}
+
+fn declare(to: mut PluginRegistries, plugin: u32, table: str, pools: String, flags: u32) {
+    check("{to.loot.add(plugin, "p{plugin}", String(table), "\{\"pools\":[{pools}]\}", flags, false)}", "0")
+}
+
+// What plugins add to loot tables (`loot_table_add`) goes after the packs' own pools as they load and
+// as they reload, and one that can't be used is left out alone.
+fn loot_additions() {
+    let vanilla = made("vanilla", plus(variants(), [table_of("a", "stick"), table_of("b", "stick")]))
+    let world = made("file/world", [table_of("b", "dirt")])
+    var plugins = PluginRegistries.new([], 0)
+    declare(mut plugins, 1, "rig:a", "{pool_of("stone")},{pool_of("sand")}", 0)
+    declare(mut plugins, 1, "rig:b", pool_of("stone"), 0)
+    declare(mut plugins, 2, "rig:a", pool_of("clay"), 0)
+    declare(mut plugins, 2, "rig:b", pool_of("clay"), 1)
+    let good = plugins.loot.entries.copy()
+    var logs = List<Entry>()
+    var both = opened([vanilla.copy(), world.copy()])
+    let r = load_with_plugins(mut both, none, mut logs, some(Shared(plugins.copy()))) else panic(lines_of(logs))
+    check(lines_of(logs), "")
+    check(pool_items(r, "rig:a"), "stick stone sand clay")
+    // The world's own table has only what asks for those too.
+    check(pool_items(r, "rig:b"), "dirt clay")
+    // A reload starts from the packs' tables again.
+    let again = reload_with_plugins(opened([vanilla.copy()]), r, none, mut logs, good) else panic(lines_of(logs))
+    check(lines_of(logs), "")
+    check("{pool_items(again, "rig:a")}|{pool_items(again, "rig:b")}", "stick stone sand clay|stick stone clay")
+    let bare = reload_registries(opened([vanilla.copy()]), again, none, mut logs) else panic(lines_of(logs))
+    check("{pool_items(bare, "rig:a")}|{pool_items(bare, "rig:b")}", "stick|stick")
+
+    // A table that isn't there, an item and a table that aren't, and pools the codec can't read.
+    declare(mut plugins, 3, "rig:gone", pool_of("stone"), 0)
+    declare(mut plugins, 3, "rig:a", pool_of("no_such_item"), 0)
+    declare(mut plugins, 3, "rig:a", String("\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:missing\"\}]\}"), 0)
+    declare(mut plugins, 3, "rig:a", String("\{\"rolls\":1\}"), 0)
+    declare(mut plugins, 3, "rig:a", pool_of("gravel"), 0)
+    var odd = List<Entry>()
+    let left = reload_with_plugins(opened([vanilla.copy()]), r, none, mut odd, plugins.loot.entries) else panic(lines_of(odd))
+    check(pool_items(left, "rig:a"), "stick stone sand clay gravel")
+    check("{odd.len()}", "4")
+    check(odd[0].message, "Plugin p3 adds to the loot table rig:gone, which doesn't exist")
+    check("{odd[1].message.contains("no_such_item")}", "true")
+    check(odd[2].message, "Couldn't add plugin p3's pools to the loot table rig:a: rig:missing isn't in minecraft:loot_table")
+    check("{odd[3].message.starts_with("Couldn't add plugin p3's pools to the loot table rig:a: ")}", "true")
+
+    // Two tables that reach each other stop a load, so the plugin that made them do so has all of
+    // its additions left out, and the others keep theirs.
+    declare(mut plugins, 4, "rig:b", pool_of("ice"), 0)
+    declare(mut plugins, 4, "rig:a", String("\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:a\"\}]\}"), 0)
+    declare(mut plugins, 5, "rig:b", pool_of("snow"), 0)
+    var fatal = List<Entry>()
+    let kept = reload_with_plugins(opened([vanilla.copy()]), r, none, mut fatal, plugins.loot.entries) else panic(lines_of(fatal))
+    check("{pool_items(kept, "rig:a")}|{pool_items(kept, "rig:b")}", "stick stone sand clay gravel|stick stone clay snow")
+    check("{fatal.len()} {fatal[4].message.starts_with("Left out all of plugin p4's loot table additions: ")}", "5 true")
+
+    // A table can be 512 levels deep. A pool that would take it past that is left out alone, and the
+    // rest of the table stays.
+    var nested = PluginRegistries.new([], 0)
+    declare(mut nested, 1, "rig:a", deep_pool("sand", 505), 0)
+    declare(mut nested, 1, "rig:a", deep_pool("stone", 506), 0)
+    declare(mut nested, 2, "rig:a", pool_of("clay"), 0)
+    var deep = List<Entry>()
+    let fits = reload_with_plugins(opened([vanilla.copy()]), r, none, mut deep, nested.loot.entries) else panic(lines_of(deep))
+    check(pool_items(fits, "rig:a"), "stick sand clay")
+    check(lines_of(deep), "E Plugin p1's pools for the loot table rig:a are nested too deep, so they were left out|")
+}
+
+// A pool with one item whose custom data is `levels` compounds deep. They come after the seven levels the
+// components of its function have in the table.
+fn deep_pool(item: str, levels: usize) -> String {
+    let data = "{String("\{a:").repeat(levels - 1)}\{\}{String("\}").repeat(levels - 1)}"
+    return "\{\"rolls\":1,\"entries\":[\{\"type\":\"item\",\"name\":\"minecraft:{item}\",\"modifier\":\{\"type\":\"set_components\",\"components\":\{\"custom_data\":\"{data}\"\}\}\}]\}"
 }
 
 // The items the table `name` drops, by their IDs.
@@ -1211,6 +1449,7 @@ fn identifiers() {
 pub fn main() {
     zips()
     walks()
+    stretches()
     listing()
     overlays()
     duplicates()
@@ -1227,6 +1466,7 @@ pub fn main() {
     reloads()
     loot_holders()
     loot_validation()
+    loot_additions()
     identifiers()
     println("ok")
 }

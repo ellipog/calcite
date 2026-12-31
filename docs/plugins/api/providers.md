@@ -1,6 +1,6 @@
 ---
 title: Providers
-description: Every replaceable calcite_v1 game system and its ops.
+description: Every game system a plugin can replace, such as world generation, combat and loot, with the calls each one gets.
 ---
 
 # Providers
@@ -19,7 +19,7 @@ Chunk generation for a dimension, whole or by stage, on chunk worker threads. A 
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | For `structure_starts`, return an NBT list of saved-format start compounds with `invocation_output`. Invalid starts reject the entire result. Other stages return nothing: write sections, heightmaps, entities and block entities with the worldgen functions. |
+| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | For `structure_starts`, return an NBT list of saved-format start compounds with `invocation_output`. Invalid starts reject the entire result. For `complete`, return 16 little-endian u32 biome IDs in Z,X order (X fastest) for omitted air sections. Written sections use their own 64 IDs in Y,Z,X order. Each ID fills a 4 by 4 by 4 cube. Other stages return nothing. Write sections, heightmaps, entities and block entities with the worldgen functions. |
 | `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
 | `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure`, the ID or `#` tag that was asked for, `structures`, a list of the IDs it stands for, and `from` as an int array of X, Y and Z. | A `BlockPos`, or nothing if there's none in range. |
 | `init` | 3 | Opt in with `provider_claim_ops`. Runs on first use of the claim in a generation worker copy. For opted-in claims, stage input appends the cache bytes after the op ID. | The op ID, then the raw seed as an `i64`, minimum Y and height as `i32`s, all little-endian, then the UTF-8 world ID. | Up to 64 KiB of immutable cache bytes through `invocation_output`. |
@@ -78,12 +78,13 @@ Natural and special spawners: what spawns where and when.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `chunk` (X/Z int array), `category` (namespaced string), and `caps` (`count` and `limit` ints, `regional` and `local_eligible` bytes). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
+| `natural` | 0 | Picks a chunk's natural spawns for a tick. `regional` is 1 where `count` and `limit` are those of the chunk's own region: the category has a region limit from `caps`, and the level has several regions. Otherwise it's 0, and they're the level's. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `chunk` (X/Z int array), `category` (namespaced string), and `caps` (`count` and `limit` ints, `regional` and `local_eligible` bytes). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 | `special` | 1 | Runs a special spawner. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 | `spawner_block` | 2 | Runs once per due cycle for a `minecraft:spawner` block, not a minecart. A replacement applies to this cycle only. The server retains delays, nearby limits and effects; a skip counts as failed tries. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), and `spawn_data` (compound). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
 | `trial_spawner` | 3 | Runs once per due attempt for a `minecraft:trial_spawner` block. A replacement applies to this attempt only. The server retains effects, delays, and UUID tracking; a skip counts as a failed attempt. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `pos` (XYZ int array), `spawn_data` (compound), and `ominous` (byte). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
-| `caps` | 4 | Sets a claimed category's natural mob caps once per level tick before filtering chunks. Region limits apply only in a split level. Select this op explicitly with `provider_claim_ops`. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte). | Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla. |
+| `caps` | 4 | Sets a claimed category's natural mob caps once per level tick before filtering chunks. `regional` is 1 while the level has several regions. Only then does a region limit apply, to each region's own mobs of the category. Players far apart are in regions of their own, and so is an area that keeps ticking far from every player, such as one `/forceload` keeps loaded. Select this op explicitly with `provider_claim_ops`. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `category` (namespaced string), `count`, `global`, `region` and `local` (ints), and `regional` (byte). | Byte `0` for vanilla, or a nameless binary NBT compound of optional `global`, `region`, and `local` int limits in 0..1024. Omitted limits stay vanilla. |
 | `raid_wave` | 5 | Claim `minecraft:raid`. Called once after a wave picks its spawn block, before vanilla draws the composition. Delegation returns the vanilla marker; faults and invalid answers fall back to vanilla. A skip counts one wave and keeps the normal countdown. A replacement is validated in full against the wave's per-type limits, including the riders the server adds and mounts. The server keeps raid state, captains, and wave bookkeeping. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `raid`, `wave` (one-based), `difficulty` and `omen` (ints), `bonus` (byte), `pos` (XYZ int array), and `limits` (int array in vindicator, evoker, pillager, witch, ravager order, including riders). | Byte `0` for vanilla, byte `1` to skip, or byte `2` followed by one or more nine-byte records: one raider type index in limits order, then little-endian f32 X and Z offsets in [0, 1) relative to the spawn block. Y stays at the vanilla spawn height. |
+| `spawner_minecart` | 6 | Claim `minecraft:spawner_minecart` separately. Runs once per due cycle before the cart makes any attempts. Skipping leaves the cart due. A replacement applies only to this cycle. | The little-endian op ID followed by a nameless binary NBT compound containing `world` and `cart` (long handles), `pos` (block XYZ int array) and `spawn_data` (compound). | Byte `0` for vanilla, byte `1` to skip, or a nameless binary NBT SpawnData compound (at most 16384 bytes). |
 
 ## combat
 
@@ -130,7 +131,7 @@ Block behavior, for vanilla and custom blocks. A claim's target is one block's I
 
 ## loot
 
-Loot table rolls.
+Rolls of the loot table a claim names.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |
@@ -138,7 +139,7 @@ Loot table rolls.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Rolls a loot table. | The op ID, then an NBT compound: `table`, `seed` and the loot context. | An NBT list of item stacks. |
+| `roll` | 0 | Called after vanilla rolls the table. On failure the host uses vanilla's stacks. | The op ID, then a nameless binary NBT compound: `table` (string), `seed` and `world` (longs), `luck` (float) and, where the roll has them, `origin`, `tool`, `state`, `damage_type` and the entities of the loot context by their vanilla names. | A nameless binary NBT list of saved item stacks. An empty list drops nothing. |
 
 ## recipes
 
@@ -162,7 +163,7 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. An optional `calcite:keep_special_price` byte of 1 preserves the offer's `specialPrice` when a villager prices it for a customer. Demand still applies. |
 
 ## auth
 
@@ -213,3 +214,15 @@ Scheduled spreading of water and lava. Claim `minecraft:water` or `minecraft:lav
 | --- | --- | --- | --- | --- |
 | `scheduled_tick` | 0 | Runs after checking the live fluid and before any mutation or random draw. | The little-endian `u32` op ID followed by a `FluidTickCall`. | A `FluidTickAnswer`. Vanilla returns action 0 without running the tick inside the call. |
 | `spread` | 1 | Runs before a selected placement. Skipping it does not repeat the slope search. | The little-endian `u32` op ID followed by a `FluidSpreadCall`. | A little-endian `u32`: 0 place as vanilla, 1 skip this destination. |
+
+## feature
+
+A feature type of the plugin's. The claim's target is the type's ID, such as `create:layered_ore`, never one of vanilla's. The `worldgen/feature` files of data packs can have that `type` then, and `/place feature`, placed features and biomes place them. Runs on the thread that places the feature, several at once, and never in the plugin's live instance.
+
+| ID | Since | Scope | Feature | Exclusive |
+| --- | --- | --- | --- | --- |
+| 15 | 1.22 | worldgen | `feature_types` | yes |
+
+| Op | ID | Does | Input | Output |
+| --- | --- | --- | --- | --- |
+| `place` | 0 | Places one feature, `Feature.place`. It reads and writes the world with `worldgen_height`, `worldgen_blocks_read` and `worldgen_blocks_write`, and draws with `worldgen_random_next`. A call that fails places nothing more, and what it had put down stays. | The op ID, then the origin's X, Y and Z, the world's lowest Y and its height, all little-endian 4-byte numbers, then the feature's JSON in UTF-8 as its pack has it. | One byte, 1 where it placed anything. Nothing or 0 where it didn't. |

@@ -10,6 +10,8 @@
 ///   block's placed, till its journal lets go of that chunk, and is cut off by the process ending
 ///   there; recovery through the store finds the chunk as it was last handed to save. With every
 ///   flush failing, the journal keeps the chunk, and recovery puts it in the store.
+/// - `one_flush`: `save-all flush` has the instance flush once it has both the chunks and the entities, and
+///   says whether that worked.
 module test.cal_1877
 
 import auth.services.{Services}
@@ -29,14 +31,16 @@ import std.fs.{append_text, is_file, make_dir_all, read, read_text, remove_file,
 import std.net.{Event, Net}
 import std.path
 import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
 import test.support.crash_child.{crash_output, with_crash_dir}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression, External, Stored, unpack}
 import storage.regions.{encode_tag}
-import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_through, spatial_key}
+import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimension_of, recover_through, spatial_key}
 import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import test.support.hostile.{Rig, answer, load_vanilla_data}
+import test.support.journal_reads.{journal_batches}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
 
@@ -45,6 +49,8 @@ pub const KILLED: u8 = 77
 
 // The Overworld's region folder, as the journal's keys name it.
 pub const REGION: str = "dimensions/minecraft/overworld/region"
+// The seconds a wait on the saver or on the chunk and entity threads may take.
+const WAIT_SECS: f64 = 120.0
 
 fn check(holds: bool, what: String) {
     if not holds {
@@ -409,14 +415,10 @@ fn anvil_sync(dir: String) {
 // The newest record of `key` the journal in `rescue` holds, if any.
 pub fn journal_record(rescue: String, key: String) -> List<u8>? {
     var newest: List<u8>? = none
-    for (_, file) in journal_files(rescue, String("journal")) {
-        if let ok(bytes) = read(file.copy()) {
-            for b in read_journal(bytes).batches {
-                for rec in b.records {
-                    if rec.key == key {
-                        newest = some(rec.payload.copy())
-                    }
-                }
+    for b in journal_batches(rescue, String("journal")) {
+        for rec in b.records {
+            if rec.key == key {
+                newest = some(rec.payload.copy())
             }
         }
     }
@@ -430,39 +432,40 @@ pub fn journal_holds(rescue: String, key: String) -> bool {
 // Every key the journal in `rescue` holds, with its tick, for a failure's message.
 pub fn journal_keys(rescue: String) -> List<String> {
     var out = List<String>()
-    for (_, file) in journal_files(rescue, String("journal")) {
-        if let ok(bytes) = read(file.copy()) {
-            for b in read_journal(bytes).batches {
-                for rec in b.records {
-                    out.push("{rec.key}@{rec.tick}")
-                }
-            }
+    for b in journal_batches(rescue, String("journal")) {
+        for rec in b.records {
+            out.push("{rec.key}@{rec.tick}")
         }
     }
     return out
 }
 
-// Ticks till the server's handed on everything it saved, at most 2,000 waits.
+// Waits, without a tick, till the server's handed on everything it saved.
 fn saves_settled(rig: mut Rig) {
-    var waits = 0
-    while rig.server.saves_away() > 0 and waits < 2000 {
+    let start = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 {
+        check(unsafe { Instant.now() }.secs_since(start) < WAIT_SECS, "the saver still has {rig.server.saves_away()} saves after {WAIT_SECS} s")
         rig.wait_step()
-        waits += 1
     }
-    check(rig.server.saves_away() == 0, "the saver didn't settle: {rig.server.saves_away()} saves still away")
 }
 
-fn answered_save(rig: mut Rig, after: u64?) -> u64 {
-    for _ in 0..200 {
+/// Ticks till every thread asked about a full save, one of a tick past `after`, has said whether it's
+/// written it, and gives that save's tick. The next full save lets go of the journal's records of
+/// then. How many ticks it takes hangs on the machine, as a chunk thread answers only once it's
+/// encoded all it was handed before: over 90 where a new world's half-made chunks were in its way on
+/// a busy one (CAL-3032).
+pub fn answered_save(rig: mut Rig, after: u64?) -> u64 {
+    let start = unsafe { Instant.now() }
+    loop {
         if let (at, left) = rig.server.journal_probes_left() {
             if left == 0 and (after == none or at > (after ?? 0)) {
                 return at
             }
         }
+        check(unsafe { Instant.now() }.secs_since(start) < WAIT_SECS, "the threads didn't say whether they'd written the full save within {WAIT_SECS} s")
         rig.tick()
         saves_settled(mut rig)
     }
-    panic("the full save's probes didn't answer after {after}")
 }
 
 // The server of `cut_server`, in the child: started on the instance, a block placed with the
@@ -490,10 +493,10 @@ fn serve_child(case: String, fails: bool) {
         check(journal_holds(rescue.copy(), key.copy()), "the later full save released the failed save's chunk")
     }
     var let_go = false
+    var asked: u64? = none
     for _ in 0..5 {
         rig.console(String("save-all"))
-        rig.tick_n(12)
-        saves_settled(mut rig)
+        asked = some(answered_save(mut rig, asked))
         if not journal_holds(rescue.copy(), key.copy()) {
             let_go = true
             break
@@ -505,7 +508,7 @@ fn serve_child(case: String, fails: bool) {
 }
 
 /// A server for `case` whose Overworld's stores are a buffering `Kept` instance's, failing every
-/// flush where `fails`: started, the chunk at the origin forceloaded, its
+/// flush where `fails`: started, the chunk at the origin forceloaded, the one beside it saved, its
 /// rescue journal opened in `<case>/rescue` with a batch every 5 ticks, and a gold block placed
 /// in that chunk, ticked till the journal holds the chunk. With the owners of its stores. Where
 /// `frozen`, the game's time is frozen from the start, so it stays at 0 throughout.
@@ -560,6 +563,24 @@ pub fn journaled_server(case: String, fails: bool, frozen: bool = false) -> (Rig
         }
     }
     check(reply.contains("passed"), "the forceloaded chunk didn't load: {reply}")
+    // The chunk beside it changed and saved first. A level's first save builds the savers' tables on a
+    // saver's thread, which on a slow machine takes longer than the ticks the tests count (CAL-3720).
+    var placed = String()
+    for _ in 0..400 {
+        placed = answer(mut rig, String("setblock 16 -55 0 minecraft:stone"))
+        if placed.contains("Changed") {
+            break
+        }
+        rig.tick()
+    }
+    check(placed.contains("Changed"), "no block could be placed beside the forceloaded chunk: {placed}")
+    rig.server.save_everything()
+    let saving = unsafe { Instant.now() }
+    while not calls_in(case.copy()).contains("save region 1,0") {
+        check(unsafe { Instant.now() }.secs_since(saving) < WAIT_SECS, "the instance wasn't handed the chunk beside it within {WAIT_SECS} s")
+        rig.tick()
+    }
+    saves_settled(mut rig)
     // The journal opened, its world's level.dat one it knows, then the block placed.
     write("{folder}/level.dat", [1u8, 2u8, 3u8])!
     let rescue = "{case}/rescue"
@@ -591,6 +612,45 @@ pub fn recover_case(case: String, tag: String) {
     }
 }
 
+// The server of `one_flush`, in a child too, so that it needn't be stopped.
+fn flush_child(case: String, fails: bool) {
+    let (started, owners) = journaled_server(case.copy(), fails)
+    var rig = started
+    // The entities' own save lets the ticks' saves of them settle first.
+    _ = answer(mut rig, String("save-all flush"))
+    var asked: u64? = none
+    for name in ["first", "second"] {
+        // The journal asks whether the save before is written, for which the entity thread flushes by itself.
+        // Asked during the save counted here, that could come before the chunk (CAL-4057).
+        asked = some(answered_save(mut rig, asked))
+        check(answer(mut rig, "summon minecraft:marker 1 -50 1 \{Tags:[\"{name}\"]\}").contains("Summoned"), "no entity was made")
+        _ = answer(mut rig, "setblock 1 -55 0 minecraft:{if name == "first" { "stone" } else { "dirt" }}")
+        let before = calls_in(case.copy()).len()
+        let said = answer(mut rig, String("save-all flush"))
+        let calls = calls_in(case.copy())[before..].copy()
+        for save in ["save region 0,0", "save entities 0,0"] { check(calls.contains(save), "{name}: the instance wasn't told to {save}: {calls}") }
+        // The journal's base asks for another after it, with nothing new to flush.
+        var flushed = false
+        for call in calls {
+            check(not flushed or call.starts_with("flush "), "{name}: the instance was flushed before it had everything: {calls}")
+            if call.starts_with("flush ") { flushed = true }
+        }
+        check(flushed, "{name}: the instance wasn't flushed: {calls}")
+        check(said.contains("Saved the game") == not fails, "{name}: with {if fails { "every flush failing" } else { "a healthy instance" }}, a flush said {said}")
+    }
+    _ = owners
+    exit(KILLED)
+}
+
+fn one_flush(dir: String) {
+    for fails in [false, true] {
+        let case = "{dir}/one-flush-{fails}"
+        make_dir_all(case.copy())!
+        let out = crash_output(Command.new(current_exe()).arg("cal_1877").env("CAL_1877_CHILD", "flush").env("CAL_1877_CASE", case.copy()).env("CAL_1877_FAILS", if fails { String("1") } else { String("0") }), case.copy())
+        check(out.status.code == some(i32(KILLED)), "one flush, failing {fails}: {out.status}: {out.text()}{out.error_text()}")
+    }
+}
+
 fn cut_server(dir: String) {
     for fails in [false, true] {
         let tag = if fails { "every flush failing" } else { "a healthy instance" }
@@ -618,9 +678,10 @@ fn cut_server(dir: String) {
 
 pub fn main() {
     if let mode = variable("CAL_1877_CHILD") {
-        check(mode == "serve", "a child to {mode}")
+        check(mode == "serve" or mode == "flush", "a child to {mode}")
         let case = variable("CAL_1877_CASE") else panic("cal_1877: a child with no case")
-        serve_child(case, variable("CAL_1877_FAILS") == some(String("1")))
+        let fails = variable("CAL_1877_FAILS") == some(String("1"))
+        if mode == "flush" { flush_child(case, fails) } else { serve_child(case, fails) }
         return
     }
     with_crash_dir(|dir| {
@@ -629,6 +690,7 @@ pub fn main() {
         chunk_probe(dir.copy())
         anvil_sync(dir.copy())
         cut_server(dir.copy())
+        one_flush(dir.copy())
     })
     println("ok")
 }

@@ -12,6 +12,7 @@ import server.watchdog.{check_gen_diag_budget}
 import server.options.{split}
 import server.proxy.{Proxy}
 import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL, Restarter}
+import server.stuck.{HangAnswer, part_line, said_line}
 import server.supervisor.{Watched, watch_played}
 import std.env.{os}
 import std.net.{Conn, Event, Net}
@@ -42,6 +43,9 @@ enum Play {
     Late,
     IdleStop,
 }
+
+// How many threads the hung server says the calls of.
+const THREADS: usize = 300
 
 // How long the idle server takes to answer the probe the stop brings, in milliseconds.
 const IDLE_ANSWER_MS: u64 = 300
@@ -149,12 +153,21 @@ impl Task for Played {
                 e.say(e.errors, String("a worker is stuck\n"))
                 let client = net.connect(String("127.0.0.1"), self.gate_port)!
                 e.say(e.diag, String("gen 999\u{1F}minecraft:overworld\u{1F}someone else's\n"))
+                e.say(e.diag, said_line("trace", "999", ["\tat someone.elses(x.calx:1)\n"]))
+                e.say(e.diag, said_line("places", id, ["b1", "\tat calcite+0x1\n"]))
                 e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}oldest=(chunk=(1, 2), age=900ms), ")
                 e.pump(100)
                 e.say(e.diag, "asked=3\ngen {id}\u{1F}minecraft:the_nether\u{1F}oldest=none, asked=0\n")
                 e.pump(100)
+                e.say(e.diag, part_line(id, "Calcite", [("Players", "Steve")]))
+                e.say(e.diag, said_line("trace", id, ["\tat a.b(src/a.calx:1)\n\tat a.c(src/a.calx:2)\n"]))
+                // Longer than what's read at once, as a server with hundreds of threads says.
+                for i in 0..THREADS {
+                    e.say(e.diag, said_line("thread", id, ["\"worker {i}\" Id={i}\n{"\tat a.w(src/a.calx:3)\n".repeat(100)}"]))
+                }
                 e.say(e.diag, "end {id}\n")
                 e.say(e.diag, "gen {id}\u{1F}minecraft:the_end\u{1F}after the end\n")
+                e.say(e.diag, said_line("thread", id, ["after the end"]))
                 // Past the SIGQUIT and the SIGKILL after it, the channel closes, as the server's
                 // ending would close it.
                 e.pump(5000)
@@ -174,6 +187,7 @@ impl Task for Played {
                         // Ticks, then answers.
                         e.say(e.control, beat.copy())
                         e.pump(100)
+                        e.say(e.diag, said_line("places", id, ["b1", "\tat calcite+0x1\n"]))
                         e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}late\nend {id}\n")
                     } else if round == 1 {
                         // Answers in part, then ticks.
@@ -196,6 +210,7 @@ impl Task for Played {
                 let id = e.probe(5000)
                 seen.send("probe {id}")
                 e.pump(IDLE_ANSWER_MS)
+                e.say(e.diag, said_line("places", id, ["b1", "\tat calcite+0x1\n"]))
                 e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}idle\nend {id}\n")
                 e.pump(5000)
             },
@@ -305,6 +320,12 @@ pub fn main() {
     for i in 0..want.len() {
         check(gen[i].0 == want[i].0 and gen[i].1 == want[i].1, "the report's generator line {i}: {gen[i].0}: {gen[i].1}")
     }
+    // What it was doing (CAL-2903), whole, and nothing of another probe's or after the end.
+    let said = hung.said
+    check(said.build == "b1" and said.places == "\tat calcite+0x1\n", "the server's calls as places: {said.build}, {said.places}")
+    check(said.calls() == "\n\tat a.b(src/a.calx:1)\n\tat a.c(src/a.calx:2)", "the server's calls: {said.calls()}")
+    check(said.parts == [(String("Calcite"), [(String("Players"), String("Steve"))])], "{said.parts.len()} parts came")
+    check(said.threads.len() == THREADS and said.threads[THREADS - 1].starts_with("\"worker {THREADS - 1}\" Id=") and said.threads.all(|t| t.split("\n").len() == 102), "{said.threads.len()} threads' calls came")
     check(hung.status != none and hung.status!.signal == some(9), "the hung server wasn't ended by SIGKILL")
     println("hung: probed once, nothing lost, SIGQUIT {hung.quit_after_ms} ms after the last tick, the answer in the report")
 
@@ -323,6 +344,7 @@ pub fn main() {
     check(late_ids[0] == "1" and late_ids[1] == "2" and late_ids[2] == "3", "the probes' numbers: {late_ids[0]}, {late_ids[1]}, {late_ids[2]}")
     check(not late.hung, "the late server was sent SIGQUIT")
     check(late.generator.is_empty(), "the late server's report has generator lines")
+    check(late.said == HangAnswer(), "the late server's report says what it was doing")
     println("late: probed after each slow tick, never taken for hung")
 
     // A hung server no one plays on, a stop typed to it past the limit: the guard watches it only
@@ -333,6 +355,7 @@ pub fn main() {
     check(idle_ids.len() == 1 and idle.probes == 1, "the idle server was probed {idle_ids.len()} times, the supervisor says {idle.probes}")
     check(idle.hung and idle.stop_typed, "the idle server with a stop typed wasn't sent SIGQUIT")
     check(idle.generator.len() == 1 and idle.generator[0].0 == "minecraft:overworld" and idle.generator[0].1 == "idle", "the idle server's report has {idle.generator.len()} generator lines")
+    check(idle.said.calls() == "\n\tat calcite+0x1", "the idle server's calls, which it gave no names of: {idle.said.calls()}")
     check(idle.quit_after_probe_ms >= IDLE_ANSWER_MS and idle.quit_after_probe_ms < 1300, "the SIGQUIT went {idle.quit_after_probe_ms} ms after the probe the stop brought")
     println("idle stop: probed as the stop was typed, SIGQUIT {idle.quit_after_probe_ms} ms after, with the answer in the report")
     println("ok")

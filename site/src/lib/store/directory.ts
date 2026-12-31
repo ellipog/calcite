@@ -8,27 +8,49 @@ export type NativeBadge = Exclude<Badge, 'WASM Sandboxed'>;
 export const TARGETS = ['linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64', 'macos-x64', 'plugin.wasm'] as const;
 export type Target = (typeof TARGETS)[number];
 
-export type Capability =
-	| 'events'
-	| 'commands'
-	| 'world_write'
-	| 'player_admin'
-	| 'persistence'
-	| 'messaging'
-	| 'virtual'
-	| 'files'
-	| 'sqlite'
-	| 'registries'
-	| 'providers'
-	| 'dynamic_worlds'
-	| 'console'
-	| 'net_http'
-	| 'sockets'
-	| 'raw_packets'
-	| 'auth'
-	| 'modded_clients'
-	| 'session_op'
-	| 'management_rpc';
+/** Each capability a plugin may ask for, and who gets it with require-trusted-plugins on: whoever
+ *  asked, a trusted plugin, or only a plugin the server's owner grants it. tools/check_docs.calx
+ *  holds this list and the texts in every language to src/plugin/capabilities.calx. */
+export const CAPABILITIES = {
+	events: 'asked',
+	commands: 'asked',
+	world_write: 'asked',
+	player_admin: 'asked',
+	persistence: 'asked',
+	messaging: 'asked',
+	virtual: 'asked',
+	files: 'asked',
+	sqlite: 'asked',
+	registries: 'trusted',
+	providers: 'trusted',
+	dynamic_worlds: 'trusted',
+	console: 'trusted',
+	net_http: 'trusted',
+	sockets: 'trusted',
+	raw_packets: 'trusted',
+	auth: 'trusted',
+	modded_clients: 'trusted',
+	session_op: 'owner',
+	management_rpc: 'trusted',
+	moderation: 'trusted',
+	mine_as_player: 'owner',
+	protect_mining: 'owner',
+	action_audit: 'owner',
+	udp_listen: 'owner',
+	mine_from_origin: 'owner',
+	mining_observer: 'owner',
+	visibility_control: 'owner',
+	reserved_loot: 'owner',
+	whole_world: 'trusted',
+	data_folder: 'trusted',
+	hold_tick: 'trusted',
+	web: 'trusted',
+	live: 'trusted',
+	ore_settings: 'owner',
+	broadcast_filter: 'owner',
+	pause_hold: 'owner',
+} as const;
+export type Capability = keyof typeof CAPABILITIES;
 
 export interface ClientMod {
 	mod: string;
@@ -74,6 +96,8 @@ export interface Entry {
 	links?: { homepage?: string; source?: string; issues?: string };
 	/** The release's notes. */
 	notes?: string;
+	/** Who published it, as the directory knew them then. The pages show the publisher's name now instead. */
+	creator?: { provider: 'github'; account_id: string; login?: string; name?: string };
 	submission: 'manual' | 'byo_ci';
 	provenance_badge?: 'Verified CI Build';
 	api_version: string;
@@ -95,7 +119,7 @@ export interface DirectoryIndex {
 	issued: number;
 	expires: number;
 	releases: { order: number; entry: Entry }[];
-	withdrawn: { order: number; id: string; version: string; sha256: string }[];
+	withdrawn: { order: number; id: string; version: string; sha256: string; by?: 'creator' }[];
 	signature: Signature;
 }
 

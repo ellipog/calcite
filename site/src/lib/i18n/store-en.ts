@@ -7,9 +7,34 @@ import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
 export interface StoreDict {
-	meta: { title: string; description: string };
+	meta: { title: string; description: string; ports: string };
 	tabs: { plugins: string; ports: string; label: string };
 	creators: { empty: string; noProjects: string; title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string; verified: string; verify: string; unverify: string };
+	credits: {
+		publisher: string;
+		heading: string;
+		intro: string;
+		login: string;
+		invite: string;
+		pending: string;
+		accepted: string;
+		cancel: string;
+		remove: string;
+		inbox: string;
+		consent: string;
+		invitedBy: string;
+		accept: string;
+		decline: string;
+		leave: string;
+		sent: string;
+		saved: string;
+		unknown: string;
+		conflict: string;
+		limit: string;
+		self: string;
+		loadError: string;
+		credited: string;
+	};
 	search: { label: string; plugins: string; ports: string; pluginsOf: string; portsOf: string; one: string; many: string };
 	featured: { plugins: string; ports: string };
 	event: { browse: string; browseOne: string };
@@ -25,7 +50,7 @@ export interface StoreDict {
 		layout: string;
 		layouts: { list: string; grid: string };
 		all: string;
-		facets: { category: string; tag: string; mc: string; trust: string; target: string };
+		facets: { type: string; category: string; tag: string; mc: string; trust: string; target: string };
 		remove: string;
 		clear: string;
 		projects: string;
@@ -36,9 +61,11 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { downloads: string; updated: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	/** The line where the reader's browser translates the creators' texts. */
+	translation: { start: string; rest: string; notes: string; loading: string; translating: string; partial: string; done: string; original: string; again: string; failed: string };
 	clients: { vanilla: string };
-	port: { unofficial: string; confirmed: string };
+	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
 	byline: string;
 	badges: Record<Badge | 'Verified CI Build', string>;
@@ -64,6 +91,7 @@ export interface StoreDict {
 		dependencies: string;
 		noClientInstall: string;
 		original: string;
+		originalBy: string;
 		onHost: string;
 		authors: string;
 		maintainers: string;
@@ -92,6 +120,7 @@ export interface StoreDict {
 		capabilities: string;
 		grant: string;
 		ownerGrant: string;
+		alwaysGrant: string;
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
@@ -161,6 +190,7 @@ export interface AdminDict {
 	published: string;
 	revoked: string;
 	takenDown: string;
+	takenOut: string;
 	withdrawnBy: string;
 	anAdmin: string;
 	reason: string;
@@ -232,20 +262,20 @@ export interface AdminDict {
 	activity: string;
 	noEvents: string;
 	types: Record<EventType, string>;
+	shelves: string;
+	shelfTitle: string;
+	find: string;
+	findPlaceholder: string;
+	picked: string;
+	move: string;
+	notListed: string;
 	noShelves: string;
 	addShelf: string;
 	removeShelf: string;
-	shelfId: string;
 	ranked: string;
-	items: string;
-	itemPlaceholder: string;
-	add: string;
-	up: string;
-	down: string;
 	remove: string;
 	save: string;
-	shelvesSaved: string;
-	shelfN: string;
+	saved: string;
 	event: string;
 	addEvent: string;
 	removeEvent: string;
@@ -254,7 +284,7 @@ export interface AdminDict {
 	starts: string;
 	ends: string;
 	art: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
+	problems: { items: string; title: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -269,7 +299,7 @@ export interface StudioDict {
 	profile: string;
 	publishing: string;
 	statuses: Record<ProjectStatus, string>;
-	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string };
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string; taken_out: string };
 	mediaStates: { pending: string; approved: string; rejected: string };
 	all: string;
 	filter: string;
@@ -284,12 +314,29 @@ export interface StudioDict {
 	history: string;
 	releases: string;
 	noReleases: string;
+	withdraw: string;
+	withdrawPrompt: string;
+	withdrawn: string;
+	removeProject: string;
+	removePrompt: string;
+	draftRemoved: string;
+	takeOut: string;
+	takeOutPrompt: string;
+	takeOutKept: string;
+	takeOutUploads: string;
+	takeOutOffered: string;
+	takeOutNothing: string;
+	takeOutNeeded: string;
+	tookOut: string;
+	tookOutLate: string;
+	typeFromBundle: string;
 	build: string;
 	minecraft: string;
 	none: string;
 	storeCard: string;
 	viewInStore: string;
 	mediaAfterApproval: string;
+	anotherOwns: string;
 	icon: string;
 	gallery: string;
 	iconFile: string;
@@ -310,11 +357,10 @@ export interface StudioDict {
 	replace: string;
 	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
-	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
+	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string; link: string; license: string; hidden: string };
 	chooseCategory: string;
 	translations: string;
 	tagsPlaceholder: string;
-	authors: string;
 	description: string;
 	createDraft: string;
 	saveDraft: string;
@@ -374,9 +420,34 @@ export interface StudioDict {
 }
 
 export const STORE_EN: StoreDict = {
-	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
-	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
+	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.', ports: 'Minecraft mods remade to run on Calcite servers, with the original mod and its authors named on each page.' },
+	tabs: { plugins: 'Plugins', ports: 'Mod ports', label: 'Directory sections' },
 	creators: { empty: 'No published creators yet', noProjects: 'No published plugins yet', title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator', verified: 'Verified', verify: 'Verify', unverify: 'Remove verification' },
+	credits: {
+		publisher: 'Publisher',
+		heading: 'Co-creators',
+		intro: 'Only you can edit and publish.',
+		login: 'GitHub username',
+		invite: 'Invite',
+		pending: 'Pending',
+		accepted: 'Accepted',
+		cancel: 'Cancel invitation',
+		remove: 'Remove credit',
+		inbox: 'Co-creator invitations',
+		consent: 'If you accept, your profile will be public and your name on the plugin page will link to it. Only the publisher can edit and publish.',
+		invitedBy: 'Invited by {name}',
+		accept: 'Accept',
+		decline: 'Decline',
+		leave: 'Remove my credit',
+		sent: 'Invitation sent.',
+		saved: 'Credit updated.',
+		unknown: 'Check the GitHub username and ask the creator to sign in to Studio first.',
+		conflict: 'This invitation is no longer available or the creator is already listed.',
+		limit: 'This plugin or creator has reached the invitation limit.',
+		self: 'You are already the publisher.',
+		loadError: 'Could not load co-creator credits.',
+		credited: 'Your credits',
+	},
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', pluginsOf: 'Search {n} plugins', portsOf: 'Search {n} mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',
@@ -398,7 +469,7 @@ export const STORE_EN: StoreDict = {
 		layout: 'Layout',
 		layouts: { list: 'List', grid: 'Grid' },
 		all: 'All',
-		facets: { category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
+		facets: { type: 'Type', category: 'Category', tag: 'Tags', mc: 'Minecraft version', trust: 'Trust', target: 'Platform' },
 		remove: 'Remove {label}: {value}',
 		clear: 'Clear filters',
 		projects: 'Projects',
@@ -409,9 +480,10 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved mod ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { downloads: 'Downloads', updated: 'Updated {when}', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	translation: { start: 'Translate to English', rest: 'Translate the rest', notes: 'Translate release notes', loading: 'Getting the language ready: {n}', translating: 'Translating…', partial: 'Partly translated by your browser', done: 'Translated by your browser', original: 'Show original', again: 'Show translation', failed: 'The texts couldn’t be translated.' },
 	clients: { vanilla: 'Vanilla client' },
-	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
+	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
@@ -436,6 +508,7 @@ export const STORE_EN: StoreDict = {
 		dependencies: 'Dependencies: {list}',
 		noClientInstall: 'No client install',
 		original: 'Original project',
+		originalBy: 'Original mod: {name} by {authors}',
 		onHost: '{name} on {host}',
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
@@ -469,12 +542,13 @@ export const STORE_EN: StoreDict = {
 		capabilities: 'Capabilities',
 		grant: '(needs a grant with require-trusted-plugins on, unless the plugin is trusted)',
 		ownerGrant: '(needs a grant with require-trusted-plugins on)',
+		alwaysGrant: '(always needs an explicit grant from the server owner)',
 	},
 	capabilities: {
 		events: 'Reacts to game events',
 		commands: 'Adds commands',
 		world_write: 'Changes blocks and entities',
-		player_admin: 'Manages players (permissions, kicks, gamemode)',
+		player_admin: 'Manages players (kicks, transfers to other servers, game mode, abilities)',
 		persistence: 'Saves data with players, chunks and worlds',
 		messaging: 'Sends messages between regions',
 		virtual: 'Shows players blocks, entities or menus that only they see',
@@ -485,12 +559,29 @@ export const STORE_EN: StoreDict = {
 		dynamic_worlds: 'Creates and unloads worlds while running',
 		console: 'Runs console commands',
 		net_http: 'Makes web requests to the internet',
-		sockets: 'Opens network ports and connections',
+		sockets: 'Opens network connections to other machines',
 		raw_packets: 'Reads, changes and drops the packets players send and are sent',
 		auth: 'Handles player logins',
 		modded_clients: 'Talks to modded clients',
 		session_op: 'Grants operator access for a session',
 		management_rpc: 'Handles server management requests',
+		moderation: 'Reads, adds and lifts player bans',
+		mine_as_player: 'Mines more blocks for a player when they mine one',
+		protect_mining: 'Can stop players from mining blocks',
+		action_audit: 'Reads who changes blocks and items, with the contents of containers and inventories, and can stop players from mining',
+		udp_listen: 'Receives UDP messages on a network port and answers them',
+		mine_from_origin: 'Keeps mining for a player who has moved away, up to 16 blocks from the first block unless you set another distance',
+		mining_observer: 'Reads what players mine and what anti-xray shows them nearby',
+		visibility_control: 'Makes anti-xray stricter for a player for a while',
+		reserved_loot: 'Reserves unopened chests and barrels by loot table',
+		whole_world: 'Reaches every player, block and entity from any call',
+		data_folder: 'Reads and writes one folder in plugins, such as its old Java folder',
+		hold_tick: 'Can hold the server up for up to 5 seconds at a time',
+		web: 'Puts web pages from a program on this machine on the server’s address',
+		live: 'Reads and changes the world, its entities and players at once, from memory of its own',
+		ore_settings: 'Changes the server’s ore hiding settings for the next start',
+		broadcast_filter: 'Reads and filters plugin broadcasts and their recipients',
+		pause_hold: 'Keeps an empty server ticking',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
@@ -571,6 +662,7 @@ export const STORE_EN: StoreDict = {
 		published: 'Published',
 		revoked: 'Revoked',
 		takenDown: 'Taken down',
+		takenOut: 'Taken out',
 		withdrawnBy: 'Withdrawn by',
 		anAdmin: 'Admin',
 		reason: 'Reason',
@@ -650,20 +742,20 @@ export const STORE_EN: StoreDict = {
 			'review.approved': 'Approved',
 			'review.rejected': 'Rejected',
 		},
+		shelves: 'Shelves',
+		shelfTitle: 'Title',
+		find: 'Plugins and mod ports',
+		findPlaceholder: 'Name, creator or ID',
+		picked: 'Added',
+		move: 'Move {name}',
+		notListed: 'Not in the store',
 		noShelves: 'No shelves',
 		addShelf: 'Add shelf',
 		removeShelf: 'Remove shelf',
-		shelfId: 'Shelf ID',
 		ranked: 'Ranked',
-		items: 'Plugin IDs',
-		itemPlaceholder: 'plugin-id',
-		add: 'Add',
-		up: 'Move {id} up',
-		down: 'Move {id} down',
-		remove: 'Remove {id}',
-		save: 'Save shelves',
-		shelvesSaved: 'Shelves saved',
-		shelfN: 'Shelf {n}',
+		remove: 'Remove {name}',
+		save: 'Save',
+		saved: 'Saved',
 		event: 'Event',
 		addEvent: 'Add event',
 		removeEvent: 'Remove event',
@@ -673,14 +765,10 @@ export const STORE_EN: StoreDict = {
 		ends: 'Ends',
 		art: 'Art',
 		problems: {
-			shelves: 'At most {n} shelves',
-			items: '{shelf}: 1 to {n} plugins',
-			id: '{shelf}: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most {n} bytes',
-			duplicateId: 'Shelf ID {id} is used more than once',
-			title: '{shelf}: the {language} title needs 1 to {n} characters',
-			duplicateItem: '{shelf}: {item} is listed more than once',
-			dates: '{shelf}: give a start and an end on or after it',
-			art: '{shelf}: the art needs an https address',
+			items: 'Add 1 to {n} plugins or mod ports',
+			title: 'Give it a title',
+			dates: 'Give a start, and an end on or after it',
+			art: 'The art needs an https address',
 		},
 	},
 	studio: {
@@ -693,8 +781,8 @@ export const STORE_EN: StoreDict = {
 		performance: 'Performance',
 		profile: 'Profile',
 		publishing: 'Publishing & MCP',
-		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
-		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down' },
+		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', taken_out: 'Taken out', draft: 'Draft' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down', taken_out: 'Taken out' },
 		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
 		all: 'All',
 		filter: 'Filter by state',
@@ -709,12 +797,29 @@ export const STORE_EN: StoreDict = {
 		history: 'Release history',
 		releases: 'Releases',
 		noReleases: 'No releases',
+		withdraw: 'Withdraw',
+		withdrawPrompt: 'Withdraw {release} from review?',
+		withdrawn: '{release} withdrawn',
+		removeProject: 'Remove project',
+		removePrompt: 'Remove {name}? Its draft and its releases in review go with it.',
+		draftRemoved: 'A release is approved, so only the draft was removed.',
+		takeOut: 'Take out of the store',
+		takeOutPrompt: 'Take {what} out of the store?',
+		takeOutKept: 'Servers that have it can keep using it. This can’t be undone, but you can publish a higher version later.',
+		takeOutUploads: 'In review, and withdrawn too: {versions}.',
+		takeOutOffered: 'The store then offers {version}.',
+		takeOutNothing: 'The store then has no version of it.',
+		takeOutNeeded: 'These plugins need it: {names}.',
+		tookOut: '{what} is out of the store',
+		tookOutLate: '{what} is taken out, but the store’s list isn’t updated yet',
+		typeFromBundle: 'After changing the type or category, upload a bundle with the new plugin.toml.',
 		build: 'Latest build',
 		minecraft: 'Minecraft',
 		none: 'None',
 		storeCard: 'Store card',
 		viewInStore: 'View in store',
 		mediaAfterApproval: 'Media opens once a release of this ID is approved.',
+		anotherOwns: 'Another creator owns this plugin.',
 		icon: 'Icon',
 		gallery: 'Gallery',
 		iconFile: 'Icon image',
@@ -740,7 +845,7 @@ export const STORE_EN: StoreDict = {
 			frame: 'The video is larger than {w} × {h}',
 		},
 		fields: {
-			kind: 'Type',
+			kind: 'This is a port of a mod',
 			id: 'Plugin ID',
 			name: 'Name',
 			category: 'Category',
@@ -756,6 +861,8 @@ export const STORE_EN: StoreDict = {
 			permission: 'License or permission',
 			commands: 'Commands',
 			trailer: 'Video',
+			authors: 'Original authors',
+			maintainers: 'Port maintainers',
 			description: 'Description',
 		},
 		problems: {
@@ -765,11 +872,13 @@ export const STORE_EN: StoreDict = {
 			taken: '{field} is already one of your projects',
 			tags: 'At most {n} tags',
 			commands: 'At most {n} commands',
+			link: '{field} must be an https:// link to a page, with no ? or #',
+			license: '{field} must be an SPDX expression, such as MIT or Apache-2.0 OR MIT',
+			hidden: '{field} has a hidden character, such as the one in some emoji',
 		},
 		chooseCategory: 'Choose category',
 		translations: 'Translations',
 		tagsPlaceholder: 'Up to {n}, comma separated',
-		authors: 'Original authors',
 		description: 'Description',
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',

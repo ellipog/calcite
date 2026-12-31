@@ -9,8 +9,9 @@
 /// extracting or swapping the binary.
 module server.updater
 
-import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
+import plugin.bundle.{Artifact, discover, read_bundle, target as plugin_target, wasm_bytes}
 import plugin.capabilities.{CAPABILITIES_FILE, Policy}
+import plugin.db_copy.{CopyAsk, CopyAsks}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
 import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
@@ -20,16 +21,18 @@ import plugin.wasm.{wasmtime_version as pinned_wasmtime_version}
 import plugin.wasm_capi.{compile_probe}
 import plugin.wasm_sidecar.{library_name}
 import protocol.ids.{game_version}
-import server.build_info.{BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, current_target, is_legacy_target, is_release_build, short_commit}
+import server.build_info.{BUILD_BASE, BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, build_name, current_target, is_legacy_target, is_release_build, short_commit, tag_version}
+import server.config.{with_setting}
 import server.i18n.{
-    Locale, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
+    Locale, RestartWait, log_generators_unusable, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
     upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
     upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
-    updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
+    updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_channel_now, updater_channel_set,
+    updater_channel_unsaved, updater_check_failed, updater_minecraft_version, updater_going_back, updater_release_later, updater_release_unlisted, updater_release_older,
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
-    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
-    StoreButton, store_also_installing, store_asks_for, store_asks_for_more, store_data_waits, store_everything_new, store_install_failed, store_installed, store_needed_by,
+    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_taken_out, updater_plugin_withdrawn,
+    StoreButton, store_also_installing, store_asks_for, store_asks_for_more, store_data_waits, store_download_progress, store_downloaded, store_downloading, store_everything_new, store_install_failed, store_installed, store_needed_by,
     store_needs_grant, store_needs_trust, store_no_rollback, store_not_installed, store_remove_failed, store_removed, store_removed_data,
     store_removed_with_data, store_restart_to_start, store_rollback_asks, store_rollback_build, store_rollback_waiting, store_runs_on, store_unchecked,
     store_updated, updater_plugin_official_required,
@@ -43,21 +46,29 @@ import server.i18n.{
     updater_upgrade_check_failed, updater_upgrade_failed, updater_upgrade_wasm_refused, updater_upgrade_wasm_version,
 }
 import server.plugin_set.{BACKUPS, InstallProblem, PluginPaths, RemoveProblem, free_path, install_verified, mark_restore, note_build, note_newer_build, own_bundle, remove as remove_plugin, restore_pending, rollback_plugins_only, rollback_point, snapshot, unmark_restore, update_rollback_point}
+import server.card.{ChatCard, Tone}
 import server.commands.{PluginAsk}
-import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
+import server.i18n.{CardTitle, card_changes, card_dev_build, card_title}
+import chat.component.{Component, HoverEvent, Style}
+import chat.language.{Language}
+import server.plugin_store.{begun_line, command_button, done_line}
+import server.i18n.{store_button}
+import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, held_back, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
 import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
-import std.fs.{copy, is_dir, is_file, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts, write_text}
+import storage.generators.{CLEAR_FILE, GENERATORS_FILE, clear_asked, load_generators}
+import std.fs.{copy, is_dir, is_file, list as names_in, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts, write_text}
 import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
+import std.net.waker.{Waker}
 import std.path
 import std.process.{Command, current_exe}
 import std.tar.{Kind as TarKind, Tar}
 import std.thread
 import std.thread.{Task}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import std.zip.{Zip}
 
 /// Rate-limit-free release manifest endpoint (tag discovery only; never supplies download URLs).
@@ -77,6 +88,12 @@ pub const MAX_ARCHIVE_BYTES: usize = 134217728
 
 /// Maximum `releases.json` or `SHA256SUMS` response size (2 MiB).
 const MAX_META_BYTES: usize = 2097152
+// How often a player sees above their hotbar how far a plugin's download is.
+const BAR_NS: u64 = 1000000000
+/// The name a Windows release's program looks for its PDB by.
+const PROGRAM_PDB: str = "calcite.pdb"
+// How much of what went wrong with an update is told in chat, in bytes.
+const BRIEF_MAX: usize = 120
 
 /// One release entry listed under a Minecraft version line.
 pub struct BuildEntry {
@@ -103,10 +120,98 @@ pub struct VersionLine {
     pub builds: List<BuildEntry>
 }
 
+/// One release of Calcite from `releases.json`'s `releases`, such as `v1.0.0` (CAL-3272).
+pub struct ReleaseEntry {
+    /// It as the newest build of its Minecraft version, for what an update or upgrade does with one.
+    pub line: VersionLine
+    /// `BUILD_BASE` of its builds.
+    pub base: String
+}
+
 /// Parsed release manifest from `/api/releases.json`.
 pub struct ReleaseManifest {
     pub latest_version: String
+    /// Nightly and maintenance builds, by Minecraft version. Builds from before there were releases
+    /// read only these, so a release is never among them.
     pub lines: List<VersionLine>
+    /// The releases.
+    pub releases: List<ReleaseEntry> = List<ReleaseEntry>()
+}
+
+/// Which builds an update looks for.
+pub enum Channel {
+    Release
+    Nightly
+}
+
+/// The channel `update-channel`'s `setting` names, where `auto` goes by the build that runs, `tag`:
+/// releases for a release, nightlies for anything else.
+pub fn channel_of(setting: String, tag: String) -> Channel {
+    if setting == "release" {
+        return Channel.Release
+    }
+    if setting == "nightly" or tag_version(tag) == none {
+        return Channel.Nightly
+    }
+    return Channel.Release
+}
+
+impl ReleaseManifest {
+    /// The newest build in `channel` for each Minecraft version.
+    pub fn in_channel(self, channel: Channel) -> List<VersionLine> {
+        if channel == Channel.Nightly {
+            return self.lines.copy()
+        }
+        var newest = List<VersionLine>()
+        for r in self.releases {
+            var known = false
+            for i in 0..newest.len() {
+                if newest[i].version == r.line.version {
+                    known = true
+                    if compare_tags(r.line.tag.copy(), newest[i].tag.copy()) > 0 { newest[i] = r.line.copy() }
+                }
+            }
+            if not known { newest.push(r.line.copy()) }
+        }
+        return newest
+    }
+
+    /// The release `tag`, where it's listed.
+    pub fn release(self, tag: String) -> ReleaseEntry? {
+        for r in self.releases {
+            if r.line.tag == tag { return some(r.copy()) }
+        }
+        return none
+    }
+}
+
+// Whether `word` is a Minecraft version: one there are builds for, or one numbered by the year.
+fn names_minecraft(manifest: ReleaseManifest, word: String) -> bool {
+    if not is_mc_version(word.copy()) {
+        return false
+    }
+    for line in manifest.lines {
+        if line.version == word { return true }
+    }
+    return compare_mc_versions(word, String("26")) >= 0
+}
+
+// Two releases by their versions, as `compare_mc_versions` compares: 1 where `a` is the newer.
+fn compare_tags(a: String, b: String) -> i32 {
+    return compare_mc_versions(tag_version(a) ?? String(), tag_version(b) ?? String())
+}
+
+/// Whether the build `tag`, whose `BUILD_BASE` is `base`, has work in it that the build `other_tag`,
+/// whose base is `other_base`, hasn't, so going to that one goes back. Two releases go by their
+/// versions, and any others by the newest commit on main in each. Where that isn't known, it may
+/// have, so this says it does.
+pub fn is_ahead(tag: String, base: String, other_tag: String, other_base: String) -> bool {
+    if tag_version(tag.copy()) != none and tag_version(other_tag.copy()) != none {
+        return compare_tags(tag, other_tag) > 0
+    }
+    let mine = Timestamp.parse_iso(base) else return true
+    let theirs = Timestamp.parse_iso(other_base) else return true
+    return mine.unix_ms > theirs.unix_ms
 }
 
 /// Archive filename for a target triple (`linux-x64` -> `calcite-linux-x64.tar.gz`). The Legacy
@@ -189,10 +294,10 @@ fn is_mc_version(s: String) -> bool {
 }
 
 /// Validates a GitHub Release tag so untrusted manifest data can never inject path traversal,
-/// query strings, or arbitrary tags (`nightly`, `nightly-YYYY-MM-DD(.N)`, `nightly-<ver>`, or
-/// `<ver>-YYYY-MM-DD(.N)`).
+/// query strings, or arbitrary tags (`v1.0.0`, `nightly`, `nightly-YYYY-MM-DD(.N)`, `nightly-<ver>`,
+/// or `<ver>-YYYY-MM-DD(.N)`).
 pub fn valid_release_tag(tag: String) -> bool {
-    if tag == "nightly" {
+    if tag == "nightly" or tag_version(tag.copy()) != none {
         return true
     }
     if tag.starts_with("nightly-") {
@@ -291,7 +396,7 @@ pub fn parse_manifest(text: String) -> ReleaseManifest? {
         let Json.Object(lo) = item else continue
         let version = json_str(lo, "version")
         let tag = json_str(lo, "tag")
-        if version.is_empty() or not valid_release_tag(tag.copy()) {
+        if version.is_empty() or not valid_release_tag(tag.copy()) or tag_version(tag.copy()) != none {
             continue
         }
         var builds = List<BuildEntry>()
@@ -344,7 +449,38 @@ pub fn parse_manifest(text: String) -> ReleaseManifest? {
             builds: builds,
         })
     }
-    return some(ReleaseManifest { latest_version: latest_version, lines: lines })
+    return some(ReleaseManifest { latest_version: latest_version, lines: lines, releases: parse_releases(obj) })
+}
+
+// The manifest's `releases`, which it has none of till the first one is out. One whose tag, version
+// or Minecraft version isn't as it should be is left out.
+fn parse_releases(obj: LinkedMap<String, Json>) -> List<ReleaseEntry> {
+    var out = List<ReleaseEntry>()
+    let Json.Array(raw) = obj.find(String("releases")) else return out
+    for item in raw {
+        let Json.Object(r) = item else continue
+        let tag = json_str(r, "tag")
+        let minecraft = json_str(r, "minecraft")
+        if tag_version(tag.copy()) == none or not is_mc_version(minecraft.copy()) {
+            continue
+        }
+        out.push(ReleaseEntry {
+            line: VersionLine {
+                version: minecraft,
+                kind: String("release"),
+                tag: tag,
+                plugin_api: plugin_api(r),
+                protocol: protocol(r),
+                wasmtime_version: wasmtime_version(r),
+                commit: json_str(r, "commit"),
+                built: json_str(r, "built"),
+                changes: json_int(r, "changes"),
+                builds: List<BuildEntry>(),
+            },
+            base: json_str(r, "base"),
+        })
+    }
+    return out
 }
 
 fn is_hex_64(s: String) -> bool {
@@ -430,6 +566,25 @@ pub fn no_prev_library_path(exe_path: String) -> String {
     return "{library_path(exe_path)}.prev-none"
 }
 
+/// The program's PDB beside `exe_path`, where a Windows release puts it: the only place a trace
+/// there gets its names and lines from. Windows looks for it by this name whatever the program is
+/// called, and passes over one from another build (CAL-2670).
+pub fn symbols_path(exe_path: String) -> String {
+    let dir = path.parent_dir(exe_path) ?? String(".")
+    return path.join(dir, PROGRAM_PDB)
+}
+
+/// Where an update keeps the PDB of the program it replaced, for `rollback_binary`.
+pub fn prev_symbols_path(exe_path: String) -> String {
+    return "{symbols_path(exe_path)}.prev"
+}
+
+/// Where an update stages the release's PDB, and where it stays till the next start puts it in: the
+/// server running till then prints its traces from the one there.
+pub fn staging_symbols_path(exe_path: String) -> String {
+    return "{symbols_path(exe_path)}.new"
+}
+
 /// There while a swap runs, so a start after one that was cut short can finish or undo it.
 pub fn swap_journal_path(exe_path: String) -> String {
     return "{exe_path}.swapping"
@@ -484,15 +639,18 @@ fn is_program_name(name: String) -> bool {
     return name == "calcite" or name == "calcite.exe"
 }
 
-// The program from a release archive, and the Wasmtime library when the archive has one.
+// The program from a release archive, and the Wasmtime library and the program's PDB when the
+// archive has them.
 struct ReleaseFiles {
     program: List<u8>
     library: List<u8>?
+    symbols: List<u8>?
 }
 
 fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> ReleaseFiles ! String {
     var program: List<u8>? = none
     var lib: List<u8>? = none
+    var symbols: List<u8>? = none
     if is_zip {
         let z = match Zip.open(archive_bytes) {
             ok(v) => v,
@@ -506,13 +664,16 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
                 let name = base_name(e.name.copy())
                 let want_program = program == none and is_program_name(name.copy())
                 let want_library = lib == none and name == library
-                if want_program or want_library {
+                let want_symbols = symbols == none and name == PROGRAM_PDB
+                if want_program or want_library or want_symbols {
                     match z.read(i) {
                         ok(data) => {
                             if want_program {
                                 program = some(data)
-                            } else {
+                            } else if want_library {
                                 lib = some(data)
+                            } else {
+                                symbols = some(data)
                             }
                         },
                         err(err_msg) => fail ("can't read {e.name} from zip: {err_msg}"),
@@ -536,6 +697,8 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
                     program = some(t.read(i))
                 } else if lib == none and name == library {
                     lib = some(t.read(i))
+                } else if symbols == none and name == PROGRAM_PDB {
+                    symbols = some(t.read(i))
                 }
             }
             i += 1
@@ -550,7 +713,7 @@ fn read_release(archive_bytes: own List<u8>, is_zip: bool, library: str) -> Rele
             fail ("the release's {library} is empty")
         }
     }
-    return ReleaseFiles { program: data, library: lib }
+    return ReleaseFiles { program: data, library: lib, symbols: symbols }
 }
 
 // Writes `data` to `out_path` and returns once it's on the disk, so a rename of it after a power
@@ -586,34 +749,55 @@ pub fn extract_binary(archive_bytes: own List<u8>, is_zip: bool, out_path: Strin
 }
 
 /// Extracts a release archive's program to `staging_binary_path(exe_path)` and, when the archive
-/// has one, its Wasmtime library to `staging_library_path(exe_path)`. Returns whether it had the
-/// library.
+/// has them, its Wasmtime library to `staging_library_path(exe_path)` and its PDB to
+/// `staging_symbols_path(exe_path)`. Returns whether it had the library.
 pub fn extract_release(archive_bytes: own List<u8>, is_zip: bool, exe_path: String) -> bool ! String {
     let files = try read_release(archive_bytes, is_zip, library_name())
     return try stage_release(files, exe_path)
 }
 
 fn stage_release(files: own ReleaseFiles, exe_path: String) -> bool ! String {
-    let staged_exe = staging_binary_path(exe_path.copy())
     let staged_lib = staging_library_path(exe_path.copy())
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    // One waiting for a start that hasn't come is the PDB of the program this release replaces, so
+    // it goes in now, for the swap to keep.
+    place_symbols(exe_path.copy())
     _ = try drop_file(staged_lib.copy())
+    _ = try drop_file(staged_pdb.copy())
     let lib = files.library
-    _ = try write_staged(staged_exe.copy(), files.program, true)
-    let library = lib else return false
-    match write_staged(staged_lib.copy(), library, false) {
-        ok(_) => return true,
+    let symbols = files.symbols
+    // The program goes first: a staged PDB with no staged program is one whose program is in
+    // already (`place_symbols`).
+    _ = try write_staged(staging_binary_path(exe_path.copy()), files.program, true)
+    match stage_beside(lib, staged_lib, symbols, staged_pdb) {
+        ok(had_library) => return had_library,
         err(e) => {
-            match remove_file(staged_exe) {
-                ok => {},
-                err(_) => {},
-            }
-            match remove_file(staged_lib) {
-                ok => {},
-                err(_) => {},
-            }
+            forget_staged(exe_path)
             fail e
         },
     }
+}
+
+// Clears a release that was staged and won't go in. Its program stays when its PDB can't go, as
+// `place_symbols` would take that one for the PDB of the program there.
+fn forget_staged(exe_path: String) {
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    forget_file(staged_pdb.copy())
+    if not is_file(staged_pdb) { forget_file(staging_binary_path(exe_path.copy())) }
+    forget_file(staging_library_path(exe_path))
+}
+
+// Stages what goes in beside a release's program. Returns whether it had the library.
+fn stage_beside(library: own List<u8>?, staged_lib: String, symbols: own List<u8>?, staged_pdb: String) -> bool ! String {
+    var had_library = false
+    if let l = library {
+        _ = try write_staged(staged_lib, l, false)
+        had_library = true
+    }
+    if let s = symbols {
+        _ = try write_staged(staged_pdb, s, false)
+    }
+    return had_library
 }
 
 /// Checks whether the folder containing `exe_path` is writable before downloading an archive.
@@ -632,8 +816,12 @@ pub fn check_writable_dir(exe_path: String) -> bool ! String {
     }
 }
 
+// Where a file that Windows holds open is put aside. Two, as the holder and the server may each run
+// from one that updates have replaced since (D2655).
+const ASIDE: [str; 2] = [".old", ".old2"]
+
 // Removes `p` if it's there. A file Windows holds open, a running program or a loaded library,
-// can't be removed but can be renamed, so it goes to `{p}.old` instead.
+// can't be removed but can be renamed, so it's put aside instead.
 fn drop_file(p: String) -> bool ! String {
     if not is_file(p.copy()) {
         return true
@@ -641,16 +829,36 @@ fn drop_file(p: String) -> bool ! String {
     match remove_file(p.copy()) {
         ok => return true,
         err(e) => {
-            let older = "{p}.old"
-            match remove_file(older.copy()) {
+            for end in ASIDE {
+                let older = "{p}{end}"
+                match remove_file(older.copy()) {
+                    ok => {},
+                    err(_) => {},
+                }
+                match rename(p.copy(), older) {
+                    ok => return true,
+                    err(_) => {},
+                }
+            }
+            fail ("can't remove {p}: {e}")
+        },
+    }
+}
+
+// Removes what `drop_file` put aside for a program that still ran, as the holder does on Windows
+// through every update till the last server ends (D2655). What's still held stays for a later start.
+fn drop_aside(exe_path: String) {
+    if os() != "windows" {
+        return
+    }
+    let lib = library_path(exe_path.copy())
+    for p in [kept_path(exe_path.copy()), prev_binary_path(exe_path.copy()), kept_path(lib), prev_library_path(exe_path.copy())] {
+        for end in ASIDE {
+            match remove_file("{p}{end}") {
                 ok => {},
                 err(_) => {},
             }
-            match rename(p.copy(), older) {
-                ok => return true,
-                err(_) => fail ("can't remove {p}: {e}"),
-            }
-        },
+        }
     }
 }
 
@@ -778,8 +986,7 @@ fn run_swap(exe_path: String, mode: str, step: LibraryStep) -> String? ! String 
     match write_journal(exe_path.copy(), mode, step) {
         ok(_) => {},
         err(e) => {
-            forget_file(staging_binary_path(exe_path.copy()))
-            forget_file(staging_library_path(exe_path))
+            forget_staged(exe_path)
             fail e
         },
     }
@@ -821,6 +1028,41 @@ fn swap_steps(exe_path: String, step: LibraryStep) -> bool ! String {
         _ = try keep_live(exe_path.copy(), exe_kept, true)
     }
     return try move_file(staging_binary_path(exe_path.copy()), exe_path)
+}
+
+// Puts a staged PDB in once its program is, in place of the one there. A program that has that one
+// open can stop it, such as a debugger. Then it stays staged and the next start tries again. Nothing
+// but the names in a trace hangs on it, so an update, a rollback or a start never fails over it.
+fn place_symbols(exe_path: String) {
+    let staged = staging_symbols_path(exe_path.copy())
+    if not is_file(staged.copy()) or is_file(staging_binary_path(exe_path.copy())) {
+        return
+    }
+    let live = symbols_path(exe_path)
+    match drop_file(live.copy()) {
+        ok(_) => {},
+        err(_) => return,
+    }
+    match move_file(staged, live) {
+        ok(_) => {},
+        err(_) => {},
+    }
+}
+
+// Keeps the PDB of the program an update replaced, for a rollback. It's copied, as that one stays
+// where it is till the next start (`place_symbols`). Where the release had none, it stays for good,
+// so there's none to put back.
+fn keep_symbols(exe_path: String) {
+    let live = symbols_path(exe_path.copy())
+    let prev = prev_symbols_path(exe_path.copy())
+    if not is_file(staging_symbols_path(exe_path)) or not is_file(live.copy()) {
+        forget_file(prev)
+        return
+    }
+    match copy_file(live, prev.copy(), false) {
+        ok(_) => {},
+        err(_) => forget_file(prev),
+    }
 }
 
 // Puts `kept` back at `live` in place of what's there.
@@ -883,7 +1125,8 @@ pub fn swap_mixed(exe_path: String) -> bool {
 /// it was, but marks it at `update_undone_path` so a rollback doesn't go back past the program
 /// there; so does an `undo` from an older build, which may have been an update's. A swap that
 /// finishes clears that mark. Each step is skipped once done, so a settle cut short can run
-/// again. None when no swap was under way.
+/// again. The new program's PDB stays staged for `settle_update` (CAL-2670). None when no swap was
+/// under way.
 pub fn settle_swap(exe_path: String) -> Settled? ! String {
     let found = try read_journal(exe_path.copy())
     let (mode, step) = found else return none
@@ -910,6 +1153,8 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try drop_file(staged_lib.copy())
             _ = try drop_file(lib.copy())
         }
+        // The PDB there was never touched. One staged that can't go doesn't stop the undo.
+        forget_file(staging_symbols_path(exe_path.copy()))
         _ = try drop_file(staged_exe)
         if not is_file(exe_path.copy()) and is_file(exe_kept.copy()) {
             _ = try move_file(exe_kept.copy(), exe_path.copy())
@@ -954,6 +1199,7 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try drop_file(prev_lib)
             _ = try drop_file(none_before)
         }
+        keep_symbols(exe_path)
         // The `.prev` pair is now the one this update replaced.
         _ = try drop_file(undone_mark)
     }
@@ -966,7 +1212,9 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
 /// stop before it touches plugins. A cold start finishes or undoes an update's swap that was cut
 /// short (CAL-1915); one that fails but leaves the pair matching lets the server start. A hot
 /// restart's new process (`handed_over`) leaves the swap to the old server, whose updater may still
-/// be running, and stops where the pair may be mixed, so the old server runs on (CAL-1732).
+/// be running, and stops where the pair may be mixed, so the old server runs on (CAL-1732). Once
+/// settled, a cold start puts in the PDB the last update or rollback staged: Windows, the one
+/// system with one, has no hot restart (CAL-2670).
 pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) -> bool {
     if handed_over {
         if swap_mixed(exe.copy()) {
@@ -975,6 +1223,7 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
         }
         return true
     }
+    drop_aside(exe.copy())
     match settle_swap(exe.copy()) {
         ok(found) => {
             if let s = found {
@@ -983,6 +1232,7 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
                     Settled.Finished => out.write("Server thread", Level.Info, updater_swap_finished(loc, exe), Look.Plain),
                 }
             }
+            place_symbols(exe)
         },
         err(e) => {
             out.write("Server thread", Level.Error, updater_swap_settle_failed(loc, exe.copy(), e), Look.Plain)
@@ -1000,7 +1250,8 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
 /// library they replace as `.prev` for `rollback_binary`. A failure part way puts the old pair
 /// back. A running program and a loaded library keep running from the files they opened: on Linux
 /// and macOS the new files are renamed over them, and on Windows the old ones are renamed aside
-/// first (CAL-1915).
+/// first (CAL-1915). A PDB staged at `staging_symbols_path(exe_path)` stays there till the next
+/// start (CAL-2670).
 pub fn swap_in_release(exe_path: String, library: bool) -> Swapped ! String {
     let step = if not library {
         LibraryStep.Leave
@@ -1046,6 +1297,16 @@ pub fn rollback_binary(exe_path: String, past_undone: bool = false) -> String? !
             forget_file(staged_lib)
             fail e
         },
+    }
+    // One still staged is the PDB of the program going out.
+    let staged_pdb = staging_symbols_path(exe_path.copy())
+    forget_file(staged_pdb.copy())
+    let prev_pdb = prev_symbols_path(exe_path.copy())
+    if is_file(prev_pdb.copy()) {
+        match copy_file(prev_pdb, staged_pdb.copy(), false) {
+            ok(_) => {},
+            err(_) => forget_file(staged_pdb),
+        }
     }
     return try run_swap(exe_path, "rollback", step)
 }
@@ -1294,8 +1555,11 @@ pub enum RestartWay {
 
 /// How an update that's ready restarts the server. Windows always restarts cold. So does a
 /// plugin rollback waiting for the next boot (CAL-1732): during a hot restart the old process can
-/// take the server back and run on with the folders the rollback swapped under it.
-pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, restart_busy: bool, plugin_restore: bool) -> RestartWay {
+/// take the server back and run on with the folders the rollback swapped under it. And so does a
+/// server that any restart stops first, `stops_first`: one whose own world a storage provider keeps
+/// (D2645), that records its inputs, that still waits to recover a plugin's world (D2655), or that saved
+/// something that may not be on the disk (D2680).
+pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, restart_busy: bool, plugin_restore: bool, stops_first: bool) -> RestartWay {
     if auto_when_empty and players_on {
         return RestartWay.WaitEmpty
     }
@@ -1305,7 +1569,7 @@ pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, resta
     if restart_busy {
         return RestartWay.WaitRestart
     }
-    return if plugin_restore { RestartWay.Cold } else { RestartWay.Hot }
+    return if plugin_restore or stops_first { RestartWay.Cold } else { RestartWay.Hot }
 }
 
 /// Whether `way` is a hot restart.
@@ -1319,8 +1583,8 @@ pub fn is_hot(way: RestartWay) -> bool {
 }
 
 /// How an update that waited restarts once its wait is over: `Cold` or `Hot`.
-pub fn restart_after_wait(windows: bool, plugin_restore: bool) -> RestartWay {
-    return if windows or plugin_restore { RestartWay.Cold } else { RestartWay.Hot }
+pub fn restart_after_wait(windows: bool, plugin_restore: bool, stops_first: bool) -> RestartWay {
+    return if windows or plugin_restore or stops_first { RestartWay.Cold } else { RestartWay.Hot }
 }
 
 /// The server's plugin directory state: `plugin-directory/` beside `world_dir`, like
@@ -1408,8 +1672,8 @@ pub fn plugin_upgrade_lines(loc: Locale, manifests: List<Manifest>, target: Upgr
     return lines
 }
 
-fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
-    for line in manifest.lines {
+fn find_line(lines: List<VersionLine>, mc_version: String) -> VersionLine? {
+    for line in lines {
         if line.version == mc_version {
             return some(line.copy())
         }
@@ -1417,9 +1681,9 @@ fn find_line(manifest: ReleaseManifest, mc_version: String) -> VersionLine? {
     return none
 }
 
-fn find_newest_line(manifest: ReleaseManifest) -> VersionLine? {
+fn find_newest_line(lines: List<VersionLine>) -> VersionLine? {
     var best: VersionLine? = none
-    for line in manifest.lines {
+    for line in lines {
         var better = true
         if let cur = best {
             better = compare_mc_versions(line.version.copy(), cur.version.copy()) > 0
@@ -1435,17 +1699,19 @@ fn is_newer_same_version(line: VersionLine, current_commit: String, current_tag:
     if current_commit.is_empty() {
         return true
     }
-    if not line.commit.is_empty() and line.commit == current_commit {
-        return false
-    }
     if not current_tag.is_empty() and line.tag == current_tag {
         return false
     }
-    return true
+    if tag_version(line.tag.copy()) != none {
+        // A release is newer than an older release. Whether it may take a nightly's place is
+        // `is_ahead`'s to say, and one made from the same commit does.
+        return tag_version(current_tag.copy()) == none or compare_tags(line.tag.copy(), current_tag) > 0
+    }
+    return line.commit.is_empty() or line.commit != current_commit
 }
 
 fn matches_staged_line(line: VersionLine, staged_commit: String, staged_tag: String) -> bool {
-    if not staged_commit.is_empty() and not line.commit.is_empty() and line.commit == staged_commit {
+    if not staged_commit.is_empty() and not line.commit.is_empty() and line.commit == staged_commit and same_kind(line.tag.copy(), staged_tag.copy()) {
         return true
     }
     if not staged_tag.is_empty() and line.tag == staged_tag {
@@ -1463,12 +1729,18 @@ pub struct StagedUpdate {
     pub cold: bool = false
 }
 
+// Whether both tags are a release's, or neither is. A release and a nightly made from one commit are
+// two builds.
+fn same_kind(a: String, b: String) -> bool {
+    return (tag_version(a) == none) == (tag_version(b) == none)
+}
+
 /// Pure helper for `matches_running_build`, exposed for unit tests.
 pub fn matches_build_identity(running_tag: String, running_commit: String, staged_tag: String, staged_commit: String) -> bool {
     if running_commit.is_empty() or running_tag.is_empty() or staged_tag == "previous" {
         return false
     }
-    if not staged_commit.is_empty() and running_commit == staged_commit {
+    if not staged_commit.is_empty() and running_commit == staged_commit and same_kind(running_tag.copy(), staged_tag.copy()) {
         return true
     }
     if not staged_tag.is_empty() and running_tag == staged_tag {
@@ -1533,23 +1805,28 @@ pub enum UpdateMsg {
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
+    /// `update channel`: `release` or `nightly` from now on, or empty to say which it is.
+    Follow(String)
     RememberStaged { tag: String, commit: String }
     SetLocale(Locale)
     /// Sent just before the message a player asked for from chat, with `plugin_player`'s handle
-    /// for them: what that message logs comes back as `PluginLog` for them, so they're told too.
-    ReplyTo(u64)
+    /// for them and their language: what that message logs comes back as `PluginLog` for them, so
+    /// they're told too.
+    ReplyTo(u64, Locale)
     Stop
 }
 
 /// Events sent back from the background `Updater` worker to the server main loop.
 pub enum UpdateEvent {
     Log(Level, String)
-    /// A line for the console that the player whose handle it carries is told as well, as they
-    /// asked for what it's about.
-    PluginLog(Level, String, u64)
+    /// A line for the console, and the card the player whose handle it carries is told it in, as they
+    /// asked for what it's about, or none where it's for the console alone.
+    PluginLog(Level, String, u64, ChatCard?)
     /// What `/plugin` said, for the player whose handle it carries, or 0, and the console: the
     /// console alone where it asked, and both where `logged`, as what changes the plugins is.
     PluginLines { lines: List<StoreLine>, client: u64, logged: bool }
+    /// How far a download is, for the player whose handle it carries to see above their hotbar.
+    PluginBar(String, u64)
     /// What `/plugin` completes now, from the index just checked.
     PluginNames(StoreNames)
     /// New versions of these plugins, by ID, are in `plugins/`, to be reloaded if they run.
@@ -1567,14 +1844,18 @@ pub struct UpdaterSetup {
     pub world_dir: String
     pub backups_dir: String
     pub auto_update: String
-    pub auto_upgrade: bool
     pub initial_delay_ms: u64
     pub check_interval_ms: u64
     pub current_version: String
     pub current_commit: String
     pub current_tag: String
+    /// `BUILD_BASE` of the build that runs.
+    pub current_base: String = String()
     pub target: String
     pub locale: Locale = Locale.En
+    /// `update-channel`, and the file `update channel` changes it in.
+    pub channel: String = "auto"
+    pub settings_file: String = "calcite.properties"
     /// `plugins/`. Plugins' data is in `plugins-data/` beside `world_dir`.
     pub plugins_dir: String = "plugins"
     pub plugin_settings: Settings = Settings {}
@@ -1588,6 +1869,13 @@ pub struct UpdaterSetup {
     /// Why calcite.properties' plugin directory settings can't be used, which stops
     /// `update --plugins` before anything is fetched (CAL-2088).
     pub plugin_setting_problem: SettingProblem? = none
+    /// Whether a server runs beside it that may have the plugins' databases open, and makes the
+    /// copies of them that `Updater.next_copy` gives.
+    pub copies_databases: bool = false
+    /// How often the console is told how far a plugin's download is.
+    pub download_log_ms: u64 = 10000
+    /// Wakes that server's loop once there's something for it, as it may sleep long while nobody's on.
+    pub waker: Waker? = none
 }
 
 impl UpdaterSetup {
@@ -1614,12 +1902,24 @@ struct UpdaterWorker {
     setup: UpdaterSetup
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
+    // Who copies the plugins' databases for a backup.
+    copies: CopyAsks?
     permit: Receiver<bool>
     release: Sender<bool>
+    // Told 1 as a check of its own begins, and -1 as anything's done, after what came of it was sent.
+    work: Sender<i32>
+    // Told what a restart waits for while this holds the permit.
+    holds: Sender<RestartWait?>
+    // Told once the server stops, which ends a plugin's download, and told again by the download it
+    // ended, for those of the commands after it.
+    halt: Receiver<bool>
+    halt_again: Sender<bool>
     staged_tag: String = String()
     staged_commit: String = String()
     plugin_client: u64 = 0
-    // The language of the player who asked, where one did from `/plugin`.
+    // Whether what's done now is an upgrade, which its cards are titled by.
+    upgrades: bool = false
+    // The language of the player who asked, where one did.
     client_locale: Locale? = none
     // The plugins `/plugin` put in or updated since this server started: those that don't run
     // start at the next restart.
@@ -1634,6 +1934,8 @@ struct PluginDownloads {
     files: List<VerifiedFile> = []
     // The release each file is, in the same order.
     steps: List<Step> = []
+    // Whether it took long enough that the console heard how far it was.
+    slow: bool = false
 }
 
 impl PluginDownloads {
@@ -1643,6 +1945,60 @@ impl PluginDownloads {
             self.dir = String()
         }
     }
+}
+
+// How far a plan's downloads are: `before` bytes of `total` in the bundles that are here already.
+struct Meter {
+    out: Sender<UpdateEvent>
+    waker: Waker?
+    halt: Receiver<bool>
+    halt_again: Sender<bool>
+    // The console's language, and the asker's.
+    loc: Locale
+    theirs: Locale
+    client: u64
+    total: u64
+    before: u64 = 0
+    log_ns: u64
+    // When the console was last told and how many bytes had come then, and the same for the player.
+    logged: (Instant, u64)
+    shown: (Instant, u64)
+    slow: bool = false
+}
+
+impl Meter {
+    // Tells how far it is with `at` bytes of this bundle here, where it's time to; whether to go on.
+    fn came(mut self, at: u64) -> bool {
+        let bytes = self.before + at
+        let now = unsafe { Instant.now() }
+        var told = false
+        if now.nanos_since(self.logged.0) >= self.log_ns {
+            self.out.send(UpdateEvent.Log(Level.Info, store_download_progress(self.loc, bytes, self.total, speed(self.logged, now, bytes))))
+            self.logged = (now, bytes)
+            self.slow = true
+            told = true
+        }
+        if self.client != 0 and now.nanos_since(self.shown.0) >= BAR_NS {
+            self.out.send(UpdateEvent.PluginBar(store_download_progress(self.theirs, bytes, self.total, speed(self.shown, now, bytes)), self.client))
+            self.shown = (now, bytes)
+            told = true
+        }
+        if told { if let w = self.waker { w.wake() } }
+        if self.halt.next() == none { return true }
+        self.halt_again.send(true)
+        return false
+    }
+}
+
+// Bytes a second from `since` to `now`.
+fn speed(since: (Instant, u64), now: Instant, bytes: u64) -> u64 {
+    return (bytes - since.1) * 1000 / (now.nanos_since(since.0) / 1000000).max(1)
+}
+
+// What generates one world: its folder's name, and each plugin with a version its chunks are from.
+struct WorldPins {
+    world: String
+    pins: List<(String, String)> = []
 }
 
 // Why `/plugin` can't use the store.
@@ -1664,14 +2020,81 @@ impl StoreProblem {
     }
 }
 
+// `words`, cut after a few lines of chat, such as at the two hashes of a download that isn't the
+// release's, with all of them as the mouse is on it.
+fn brief(words: String) -> Component {
+    if words.len() <= BRIEF_MAX { return Component.literal(words) }
+    let bytes = words.to_bytes()
+    var end = BRIEF_MAX
+    while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+    // At a space where one's near. Chinese and Japanese have none.
+    var space = end
+    while space > BRIEF_MAX / 2 and bytes[space] != 32 { space -= 1 }
+    if bytes[space] == 32 { end = space }
+    let cut = words[..end].copy()
+    return Component.literal("{cut}…").styled(Style { hover_event: some(HoverEvent.ShowText(Box(Component.literal(words)))) })
+}
+
 impl UpdaterWorker {
     fn log(self, level: Level, msg: String) {
+        self.log_card(level, msg, some(ChatCard.saying(Tone.of(level), Component.literal(msg))))
+    }
+
+    // `msg` for the console, and `card` for the player who asked, where it's for them too.
+    fn log_card(self, level: Level, msg: String, card: own ChatCard?) {
         var o = self.out.copy()
         if self.plugin_client == 0 {
             o.send(UpdateEvent.Log(level, msg.copy()))
         } else {
-            o.send(UpdateEvent.PluginLog(level, msg.copy(), self.plugin_client))
+            o.send(UpdateEvent.PluginLog(level, msg.copy(), self.plugin_client, card))
         }
+    }
+
+    // `msg`, that all's as it should be.
+    fn log_done(self, msg: String) {
+        self.log_card(Level.Info, msg, some(ChatCard.saying(Tone.Done, Component.literal(msg))))
+    }
+
+    // `msg`, that another build is in, which the server still has to restart into.
+    fn log_waits(self, msg: String) {
+        self.log_card(Level.Info, msg, some(ChatCard.saying(Tone.Warn, Component.literal(msg))))
+    }
+
+    // `log_waits`, with a card that says which build it is alone, `name`.
+    fn log_staged(self, msg: String, name: String) {
+        self.log_card(Level.Info, msg, some(ChatCard { title: card_title(self.setup.locale, CardTitle.Updated), note: some(Component.literal(name)), tone: Tone.Warn }))
+    }
+
+    // `msg`, that something begins which takes a while: in the chat of the player who asked, and above
+    // their hotbar while it goes on.
+    fn log_begun(self, msg: String) {
+        self.log(Level.Info, msg)
+        if self.plugin_client != 0 {
+            var o = self.out.copy()
+            o.send(UpdateEvent.PluginBar(msg.copy(), self.plugin_client))
+        }
+        self.wake()
+    }
+
+    // `msg`, that the update or upgrade failed, as its title says too, for the reason `why`.
+    fn log_failed(self, msg: String, why: String) {
+        var card = ChatCard { title: card_title(self.setup.locale, if self.upgrades { CardTitle.UpgradeFailed } else { CardTitle.UpdateFailed }), tone: Tone.Failed }
+        // What to do about it stands last.
+        let at = why.find("; ") ?? why.len()
+        card.row(brief(why[..at].copy()))
+        if at < why.len() { card.row(brief(why[at + 2..].copy()).colored("gray")) }
+        self.log_card(Level.Error, msg, some(card))
+    }
+
+    // A card that says what's there to go in, from `now` to `new`, with a button that puts `command`
+    // in the chat box.
+    fn offer(self, title: CardTitle, now: String, new: String, command: String) -> ChatCard {
+        let loc = self.setup.locale
+        var out = ChatCard { title: card_title(loc, title) }
+        var row = Component.literal("{now} → ").colored("gray")
+        row.extra.push(Component.literal(new).colored("white"))
+        out.pair(row, command_button(store_button(loc, StoreButton.Install), command))
+        return out
     }
 
     // Says what an update did with the Wasmtime library: put the release's in, or, for a release
@@ -1680,9 +2103,9 @@ impl UpdaterWorker {
     fn log_library(self, tag: String, swapped: bool, unsettled: String?) {
         let lib = library_path(self.setup.exe_path.copy())
         if swapped {
-            self.log(Level.Info, updater_library_staged(self.setup.locale, lib))
+            self.log_card(Level.Info, updater_library_staged(self.setup.locale, lib), none)
         } else if is_file(lib.copy()) {
-            self.log(Level.Info, updater_library_kept(self.setup.locale, tag, lib))
+            self.log_card(Level.Info, updater_library_kept(self.setup.locale, tag, lib), none)
         }
         if let why = unsettled {
             self.log(Level.Warn, updater_swap_unsettled(self.setup.locale, self.setup.exe_path.copy(), why))
@@ -1707,9 +2130,9 @@ impl UpdaterWorker {
             },
             err(e) => {
                 if is_upgrade {
-                    self.log(Level.Error, updater_upgrade_failed(loc, e))
+                    self.log_failed(updater_upgrade_failed(loc, e), e)
                 } else {
-                    self.log(Level.Error, updater_update_failed(loc, e))
+                    self.log_failed(updater_update_failed(loc, e), e)
                 }
                 false
             },
@@ -1763,7 +2186,7 @@ impl UpdaterWorker {
             },
             err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
         }
-        self.log(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.release_count()))
+        self.log_card(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.release_count()), none)
         let source = match Source.new(self.setup.plugin_source.copy()) {
             ok(s) => s,
             err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
@@ -1771,8 +2194,12 @@ impl UpdaterWorker {
         let shelf = Shelf.of(index, self.setup.current_version.copy())
         let (disk, _) = installed_plugins(self.setup.plugins_dir.copy())
         for d in disk {
-            // Revoked or taken down since it was installed (CAL-2284): said, and left in place.
-            if standing(index, shelf, d).withdrawn {
+            // Gone from the directory since it was installed (CAL-2284): said, and left in place. Only a
+            // withdrawal by the directory asks for something (D2707).
+            let at = standing(index, shelf, d)
+            if at.withdrawn and at.by_creator {
+                self.log(Level.Info, updater_plugin_taken_out(loc, d.id.copy(), d.version.copy(), directory.id.copy()))
+            } else if at.withdrawn {
                 self.log(Level.Warn, updater_plugin_withdrawn(loc, d.id.copy(), d.version.copy(), directory.id.copy()))
             }
         }
@@ -1787,9 +2214,83 @@ impl UpdaterWorker {
             return PluginDownloads {}
         }
         self.announce(steps, disk)
-        return match fetched(source, index, steps) {
-            ok(downloads) => downloads,
+        match self.fetched_fitting(source, index, shelf, disk, steps, left, true) {
+            ok((downloads, unfit)) => {
+                for p in unfit { self.log(Level.Warn, p.words(loc)) }
+                return downloads
+            },
             err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+    }
+
+    // What generates each world beside the server's and the server's own, as `plugins/` is all of
+    // theirs. One whose file can't be read doesn't start till its owner has seen to it, so it's only said.
+    fn world_pins(self) -> List<WorldPins> {
+        var out = List<WorldPins>()
+        let beside = path.parent_dir(self.setup.world_dir.copy()) ?? String(".")
+        let folder = if beside.is_empty() { String(".") } else { beside }
+        let names = match names_in(folder.copy()) { ok(n) => n, err(_) => return out }
+        for name in names {
+            // Its list is cleared at its next start.
+            if clear_asked(path.join(folder.copy(), name.copy())) { continue }
+            match load_generators(path.join(folder.copy(), name.copy())) {
+                ok(some(all)) => {
+                    var one = WorldPins { world: name.copy() }
+                    for d in all {
+                        for pin in d.pins {
+                            if not one.pins.any(|p| p.0 == pin.plugin and p.1 == pin.version) { one.pins.push((pin.plugin.copy(), pin.version.copy())) }
+                        }
+                    }
+                    out.push(one)
+                },
+                ok(none) => {},
+                err(why) => self.log(Level.Warn, log_generators_unusable(self.setup.locale, GENERATORS_FILE, CLEAR_FILE, "{name}: {why}")),
+            }
+        }
+        return out
+    }
+
+    // The downloads of `steps`, without the updates of plugins that don't go on with a world their
+    // version now made part of (CAL-3448), and why each of those was left out. Only the bundle says which
+    // versions it goes on from, so they're planned again without them where `all` are asked for, and
+    // otherwise nothing's left. `told` is what was said of the plan before.
+    fn fetched_fitting(self, source: Source, index: Index, shelf: Shelf, disk: List<InstalledPlugin>, steps: List<Step>, told: List<PlanProblem>, all: bool) -> (PluginDownloads, List<PlanProblem>) ! FetchProblem {
+        let worlds = self.world_pins()
+        var wanted = steps.copy()
+        var said = told.map(|p| p.words(Locale.En))
+        var without = List<String>()
+        var out = List<PlanProblem>()
+        loop {
+            let downloads = try self.fetched(source, index, wanted)
+            var unfit = false
+            for i in 0..wanted.len() {
+                let s = wanted[i].copy()
+                let why = other_world(worlds, s, path.join(downloads.dir.copy(), "{s.release.sha256}.part")) else continue
+                unfit = true
+                if not said.contains(why.words(Locale.En)) {
+                    said.push(why.words(Locale.En))
+                    out.push(why)
+                }
+                for id in [s.root.copy(), s.release.id.copy()] { if not without.contains(id.copy()) { without.push(id.copy()) } }
+            }
+            if not unfit { return (downloads, out) }
+            if not all { return (PluginDownloads {}, out) }
+            let (next, left) = match plan_update(index, shelf, disk, none, without: without) {
+                ok(plan) => plan,
+                err(p) => {
+                    out.push(p)
+                    return (PluginDownloads {}, out)
+                },
+            }
+            for p in left {
+                if said.contains(p.words(Locale.En)) { continue }
+                said.push(p.words(Locale.En))
+                out.push(p.copy())
+            }
+            if next.is_empty() { return (PluginDownloads {}, out) }
+            // What a plan brings that wasn't said before, as the older version of something it needs.
+            if next.any(|n| not wanted.any(|w| w.release.id == n.release.id and w.release.version == n.release.version)) { self.announce(next, disk) }
+            wanted = next
         }
     }
 
@@ -1801,13 +2302,50 @@ impl UpdaterWorker {
         if let theirs = self.client_locale {
             if theirs != self.setup.locale {
                 let chat = make(theirs)
-                for i in 0..lines.len().min(chat.len()) {
-                    lines[i].chat = chat[i].chat.copy()
-                }
+                for i in 0..lines.len().min(chat.len()) { lines[i] = lines[i].read_as(chat[i]) }
             }
         }
         var o = self.out.copy()
         o.send(UpdateEvent.PluginLines { lines: lines, client: self.plugin_client, logged: logged })
+    }
+
+    // Downloads the release of each of `steps` into a temporary folder, each checked against the
+    // signed index, and says so first, and how far it is while it takes long (CAL-3914). Where one can't
+    // be had, all of them are dropped.
+    fn fetched(self, source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
+        var downloads = PluginDownloads { steps: steps.copy() }
+        downloads.dir = match temp_dir() {
+            ok(dir) => dir,
+            err(e) => fail FetchProblem.Unreachable(String("temp"), "{e}"),
+        }
+        let names = step_names(steps)
+        var total: u64 = 0
+        for s in steps { total += u64.wrap(s.release.size.max(0)) }
+        var holds = self.holds.copy()
+        holds.send(some(RestartWait.Plugins(names.copy())))
+        self.say(true, |loc| [begun_line(store_downloading(loc, names.copy(), total))])
+        self.wake()
+        let start = unsafe { Instant.now() }
+        var meter = Meter {
+            out: self.out.copy(),
+            waker: self.setup.waker,
+            halt: self.halt.share(),
+            halt_again: self.halt_again.copy(),
+            loc: self.setup.locale,
+            theirs: self.client_locale ?? self.setup.locale,
+            client: self.plugin_client,
+            total: total,
+            log_ns: self.setup.download_log_ms * 1000000,
+            logged: (start, 0),
+            shown: (start, 0),
+        }
+        for s in steps {
+            let part = path.join(downloads.dir.copy(), "{s.release.sha256}.part")
+            downloads.files.push(try stage_plugin_release(source, index, s.release.copy(), part, |at| meter.came(at)))
+            meter.before += u64.wrap(s.release.size)
+        }
+        downloads.slow = meter.slow
+        return downloads
     }
 
     // Sends what `/plugin` completes, with the plugins put in since the last time.
@@ -1933,7 +2471,10 @@ impl UpdaterWorker {
         var left = List<PlanProblem>()
         if let wanted = asked {
             match plan_install(index, shelf, disk, wanted.copy()) {
-                ok(plan) => steps = plan,
+                ok(plan) => {
+                    steps = plan
+                    left = held_back(shelf, steps, wanted.copy())
+                },
                 err(p) => refused = some(p),
             }
         } else {
@@ -1946,8 +2487,12 @@ impl UpdaterWorker {
             }
         }
         if let p = refused {
-            let level = if let PlanProblem.Newest(_, _) = p { Level.Info } else { Level.Error }
-            self.say(true, |loc| [plain_line(p.words(loc), level)])
+            let level = match p {
+                PlanProblem.Newest(_, _) => Level.Info,
+                PlanProblem.NeedsNewer(_, _) => if asked == none { Level.Warn } else { Level.Error },
+                _ => Level.Error,
+            }
+            self.say(true, |loc| [if level == Level.Info { done_line(p.words(loc)) } else { plain_line(p.words(loc), level) }])
             return
         }
         if not left.is_empty() {
@@ -1958,12 +2503,21 @@ impl UpdaterWorker {
             })
         }
         if steps.is_empty() {
-            if left.is_empty() { self.say(true, |loc| [plain_line(store_everything_new(loc))]) }
+            if left.is_empty() { self.say(true, |loc| [done_line(store_everything_new(loc))]) }
             return
         }
         self.announce(steps, disk)
-        match fetched(source, index, steps) {
-            ok(downloads) => {
+        match self.fetched_fitting(source, index, shelf, disk, steps, left, asked == none and only == none) {
+            ok((downloads, unfit)) => {
+                let level = if asked == none and only == none { Level.Warn } else { Level.Error }
+                if not unfit.is_empty() {
+                    self.say(true, |loc| {
+                        var out = List<StoreLine>()
+                        for p in unfit { out.push(plain_line(p.words(loc), level)) }
+                        out
+                    })
+                }
+                if downloads.files.is_empty() { return }
                 let with_binary = not self.staged_tag.is_empty()
                 _ = self.apply_plugins(downloads, with_binary, false, new_only: asked != none)
             },
@@ -2028,11 +2582,26 @@ impl UpdaterWorker {
         })
     }
 
+    fn paths(self) -> PluginPaths {
+        var paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        paths.databases = self.copies.copy()
+        return paths
+    }
+
     // Puts `blobs` in after a backup. `with_binary` is for a Calcite build staged with them, which
     // `/update rollback` then puts back too. Where they `restart` the server, that starts them.
     // Otherwise the new ones wait for a restart, and the server reloads those that run.
     fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
+        if blobs.slow {
+            // It has a backup to make, whose size isn't known.
+            self.say(true, |loc| {
+                var line = begun_line(store_downloaded(loc))
+                line.long = true
+                [line]
+            })
+            self.wake()
+        }
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
                 if restart {
@@ -2051,12 +2620,12 @@ impl UpdaterWorker {
                     if not updated.is_empty() {
                         var row = Row {}
                         row.fill(store_updated(loc, slot(1), installed.snapshot.copy()), [names_row(blobs.steps, true, loc)])
-                        out.push(row.done())
+                        out.push(row.went_in())
                     }
                     if added {
                         var row = Row {}
                         row.fill(store_installed(loc, slot(1), installed.snapshot.copy()), [names_row(blobs.steps, false, loc)])
-                        out.push(row.done())
+                        out.push(row.went_in())
                         var next = Row {}
                         next.fill(store_restart_to_start(loc, slot(1)), [names_row(blobs.steps, false, loc)], "yellow")
                         next.button(loc, StoreButton.Restart, "/restart")
@@ -2120,7 +2689,7 @@ impl UpdaterWorker {
             self.say(true, |loc| [plain_line(if data { store_data_waits(loc, id.copy(), again.copy()) } else { store_runs_on(loc, id.copy()) }, Level.Warn)])
             return
         }
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         match remove_plugin(paths, self.setup.backups_dir.copy(), id.copy(), data and not held, plugins_only: self.staged_tag.is_empty()) {
             ok(done) => {
                 self.fresh.retain(|f| f != id)
@@ -2128,7 +2697,9 @@ impl UpdaterWorker {
                 self.say(true, |loc| {
                     let backup = done.snapshot.copy()
                     let words = if not done.plugin { store_removed_data(loc, id.copy(), backup) } else if data and not held { store_removed_with_data(loc, name.copy(), backup) } else { store_removed(loc, name.copy(), backup) }
-                    var out: List<StoreLine> = [plain_line(words)]
+                    var said = Row {}
+                    said.text(words)
+                    var out: List<StoreLine> = [said.went_in()]
                     if let why = done.left { out.push(plain_line(why.describe(loc), Level.Warn)) }
                     if runs or held {
                         var row = Row {}
@@ -2168,9 +2739,58 @@ impl UpdaterWorker {
     // that waits for its restart starts with them. Without one nothing restarts.
     fn apply_plugins_only(mut self, blobs: PluginDownloads) {
         let with_binary = not self.staged_tag.is_empty()
+        self.holds.send(some(RestartWait.Plugins(step_names(blobs.steps))))
         if self.apply_plugins(blobs, with_binary, with_binary) and with_binary {
             self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: self.staged_tag.copy(), commit: self.staged_commit.copy(), with_binary: true, client: self.plugin_client })
         }
+    }
+
+    // The builds it looks for.
+    fn channel(self) -> Channel {
+        return channel_of(self.setup.channel.copy(), self.setup.current_tag.copy())
+    }
+
+    // `update channel`. The setting changes in its file too, so it holds after a restart. Nothing is
+    // installed, but what `update` would do from there is said.
+    fn follow(mut self, to: String) {
+        let loc = self.setup.locale
+        if to.is_empty() {
+            self.log(Level.Info, updater_channel_now(loc, self.channel() == Channel.Release))
+            return
+        }
+        self.setup.channel = to.copy()
+        self.log_done(updater_channel_set(loc, to == "release"))
+        if let err(why) = self.save_channel(to.copy()) {
+            self.log(Level.Warn, updater_channel_unsaved(loc, to, why))
+        }
+        self.handle_check_update(false)
+    }
+
+    fn save_channel(self, to: String) ! String {
+        let file = self.setup.settings_file.copy()
+        var text = String()
+        if is_file(file.copy()) {
+            match read_text(file.copy()) {
+                ok(some(t)) => text = t,
+                ok(none) => fail "{file} isn't UTF-8",
+                err(e) => fail "{e}",
+            }
+        }
+        if let err(e) = write_text(file.copy(), with_setting(text.copy(), String("update-channel"), to)) {
+            // A full disk may have left part of it, and what was there still fits.
+            if not text.is_empty() { if let err(_) = write_text(file, text) {} }
+            fail "{e}"
+        }
+    }
+
+    // Whether the build that runs has work the release `tag` hasn't. A build of its own is only
+    // ever replaced with `--force`, so it isn't asked of one.
+    fn goes_back(self, manifest: ReleaseManifest, tag: String) -> bool {
+        if self.setup.current_commit.is_empty() or tag_version(tag.copy()) == none {
+            return false
+        }
+        let base = if let r = manifest.release(tag.copy()) { r.base.copy() } else { String() }
+        return is_ahead(self.setup.current_tag.copy(), self.setup.current_base.copy(), tag, base)
     }
 
     fn handle_check_update(self, quiet_when_current: bool) {
@@ -2179,31 +2799,49 @@ impl UpdaterWorker {
             ok(m) => m,
             err(e) => {
                 if not quiet_when_current {
-                    self.log(Level.Warn, updater_check_failed(loc, e))
+                    self.log_card(Level.Warn, updater_check_failed(loc, e), some(ChatCard.saying(Tone.Failed, Component.literal(updater_check_failed(loc, e)))))
                 }
                 return
             },
         }
-        let line = match find_line(manifest.copy(), self.setup.current_version.copy()) {
+        let lines = manifest.in_channel(self.channel())
+        let line = match find_line(lines, self.setup.current_version.copy()) {
             some(l) => l,
             none => {
                 if not quiet_when_current {
                     self.log(Level.Info, updater_no_builds_for_mc(loc, self.setup.current_version.copy()))
                 }
+                if self.channel() == Channel.Release { self.say_newer_minecraft(lines) }
                 return
             },
         }
-        let newer_mc = find_newest_line(manifest)
         let cur_short = if self.setup.current_commit.len() >= 7 { self.setup.current_commit[..7].copy() } else if not self.setup.current_commit.is_empty() { self.setup.current_commit.copy() } else { String("dev") }
         let lat_short = if line.commit.len() >= 7 { line.commit[..7].copy() } else { line.commit.copy() }
-        if is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
-            self.log(Level.Info, updater_available(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short.copy(), line.changes, cur_short))
-        } else if not quiet_when_current {
-            self.log(Level.Info, updater_up_to_date(loc, self.setup.current_version.copy(), line.tag.copy(), lat_short))
+        if not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
+            if not quiet_when_current {
+                self.log_done(updater_up_to_date(loc, self.setup.current_version.copy(), build_name(line.tag.copy()), lat_short))
+            }
+        } else if self.goes_back(manifest, line.tag.copy()) {
+            if not quiet_when_current {
+                self.log(Level.Info, updater_release_later(loc, self.setup.current_tag.copy(), build_name(line.tag.copy())))
+            }
+        } else {
+            // A build of its own is only replaced with `--force`.
+            let own_build = self.setup.current_commit.is_empty()
+            let now = if self.setup.current_tag.is_empty() { cur_short.copy() } else { build_name(self.setup.current_tag.copy()) }
+            var card = self.offer(CardTitle.UpdateReady, now, build_name(line.tag.copy()), if own_build { String("/update --force") } else { String("/update") })
+            if line.changes > 0 { card.note = some(Component.literal(card_changes(loc, line.changes))) }
+            self.log_card(Level.Info, updater_available(loc, self.setup.current_version.copy(), build_name(line.tag.copy()), lat_short.copy(), line.changes, cur_short), some(card))
         }
-        if let newest = newer_mc {
+        self.say_newer_minecraft(lines)
+    }
+
+    // The newest of `lines`, where it's for a newer Minecraft version.
+    fn say_newer_minecraft(self, lines: List<VersionLine>) {
+        if let newest = find_newest_line(lines) {
             if compare_mc_versions(newest.version.copy(), self.setup.current_version.copy()) > 0 {
-                self.log(Level.Info, updater_newer_mc(loc, newest.version.copy(), newest.tag.copy()))
+                let card = self.offer(CardTitle.UpgradeReady, "Minecraft {self.setup.current_version}", newest.version.copy(), "/upgrade {newest.version}")
+                self.log_card(Level.Info, updater_newer_mc(self.setup.locale, newest.version.copy(), build_name(newest.tag.copy())), some(card))
             }
         }
     }
@@ -2213,20 +2851,24 @@ impl UpdaterWorker {
         let manifest = match self.fetch_manifest() {
             ok(m) => m,
             err(e) => {
-                self.log(Level.Warn, updater_upgrade_check_failed(loc, e))
+                self.log_card(Level.Warn, updater_upgrade_check_failed(loc, e), some(ChatCard.saying(Tone.Failed, Component.literal(updater_upgrade_check_failed(loc, e)))))
                 return
             },
         }
         var newer = List<String>()
-        for line in manifest.lines {
+        var card = ChatCard { title: card_title(loc, CardTitle.UpgradeReady) }
+        for line in manifest.in_channel(self.channel()) {
             if compare_mc_versions(line.version.copy(), self.setup.current_version.copy()) > 0 {
-                newer.push("{line.version} ({line.tag})")
+                newer.push("{line.version} ({build_name(line.tag.copy())})")
+                var row = Component.literal("Minecraft {line.version}")
+                row.extra.push(Component.literal(" {build_name(line.tag.copy())}").colored("gray"))
+                card.pair(row, command_button(store_button(loc, StoreButton.Install), "/upgrade {line.version}"))
             }
         }
         if newer.is_empty() {
-            self.log(Level.Info, updater_already_newest_mc(loc, self.setup.current_version.copy()))
+            self.log_done(updater_already_newest_mc(loc, self.setup.current_version.copy()))
         } else {
-            self.log(Level.Info, updater_available_upgrades(loc, self.setup.current_version.copy(), newer.join(", ")))
+            self.log_card(Level.Info, updater_available_upgrades(loc, self.setup.current_version.copy(), newer.join(", ")), some(card))
         }
     }
 
@@ -2245,6 +2887,7 @@ impl UpdaterWorker {
                     return
                 },
             }
+            self.holds.send(some(RestartWait.Calcite))
         }
         if self.setup.target.is_empty() {
             if blobs.files.is_empty() {
@@ -2258,7 +2901,9 @@ impl UpdaterWorker {
             if not blobs.files.is_empty() {
                 self.apply_plugins_only(blobs)
             } else if not auto {
-                self.log(Level.Warn, updater_dev_build(loc, self.setup.current_version.copy()))
+                var card = ChatCard { tone: Tone.Warn }
+                card.pair(Component.literal(card_dev_build(loc)), command_button(store_button(loc, StoreButton.Install), String("/update --force")))
+                self.log_card(Level.Warn, updater_dev_build(loc, self.setup.current_version.copy()), some(card))
             }
             return
         }
@@ -2266,7 +2911,7 @@ impl UpdaterWorker {
             ok(m) => m,
             err(e) => {
                 if not auto {
-                    self.log(Level.Error, updater_update_failed(loc, e))
+                    self.log_failed(updater_update_failed(loc, e), e)
                 }
                 return
             },
@@ -2274,7 +2919,7 @@ impl UpdaterWorker {
         var chosen_tag = tag_override.copy()
         var chosen_commit = String()
         if chosen_tag.is_empty() {
-            let line = match find_line(manifest, self.setup.current_version.copy()) {
+            let line = match find_line(manifest.in_channel(self.channel()), self.setup.current_version.copy()) {
                 some(l) => l,
                 none => {
                     if not auto {
@@ -2285,7 +2930,16 @@ impl UpdaterWorker {
             }
             if not force and not is_newer_same_version(line.copy(), self.setup.current_commit.copy(), self.setup.current_tag.copy()) {
                 if not auto {
-                    self.log(Level.Info, updater_already_latest_build(loc, self.setup.current_version.copy(), line.tag.copy()))
+                    self.log_done(updater_already_latest_build(loc, self.setup.current_version.copy(), build_name(line.tag.copy())))
+                }
+                if not blobs.files.is_empty() {
+                    self.apply_plugins_only(blobs)
+                }
+                return
+            }
+            if not force and self.goes_back(manifest, line.tag.copy()) {
+                if not auto {
+                    self.log(Level.Info, updater_release_later(loc, self.setup.current_tag.copy(), build_name(line.tag.copy())))
                 }
                 if not blobs.files.is_empty() {
                     self.apply_plugins_only(blobs)
@@ -2300,16 +2954,55 @@ impl UpdaterWorker {
                 }
                 return
             }
+            if self.goes_back(manifest, line.tag.copy()) {
+                self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy())))
+            }
             chosen_tag = line.tag
             chosen_commit = line.commit
-        } else if not valid_release_tag(chosen_tag.copy()) {
-            self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
-            return
+        } else {
+            // `update 1.0.0` is the release v1.0.0, and `update 26.4.1` names a Minecraft version.
+            if tag_version("v{chosen_tag}") != none and manifest.release("v{chosen_tag}") != none {
+                chosen_tag = "v{chosen_tag}"
+            } else if manifest.release(chosen_tag.copy()) == none and names_minecraft(manifest, chosen_tag.trim_prefix("v").copy()) {
+                let version = chosen_tag.trim_prefix("v").copy()
+                self.log(Level.Error, updater_minecraft_version(loc, version.copy(), compare_mc_versions(version, self.setup.current_version.copy()) > 0))
+                return
+            } else if tag_version("v{chosen_tag}") != none {
+                chosen_tag = "v{chosen_tag}"
+            }
+            if not valid_release_tag(chosen_tag.copy()) {
+                self.log(Level.Error, updater_invalid_tag(loc, chosen_tag.copy()))
+                return
+            }
+            if let r = manifest.release(chosen_tag.copy()) {
+                // One for another Minecraft version is `upgrade`'s, which backs the world up.
+                let order = compare_mc_versions(r.line.version.copy(), self.setup.current_version.copy())
+                if order > 0 {
+                    self.log(Level.Error, updater_newer_mc(loc, r.line.version.copy(), build_name(chosen_tag)))
+                    return
+                }
+                if order < 0 {
+                    self.log(Level.Error, updater_refuse_downgrade(loc, self.setup.current_version.copy(), r.line.version.copy()))
+                    return
+                }
+                chosen_commit = r.line.commit.copy()
+            } else if tag_version(chosen_tag.copy()) != none {
+                // Which Minecraft version it's for isn't known, so not even `--force` takes it.
+                self.log(Level.Error, updater_release_unlisted(loc, build_name(chosen_tag)))
+                return
+            }
+            if self.goes_back(manifest, chosen_tag.copy()) {
+                if not force {
+                    self.log(Level.Error, updater_release_older(loc, build_name(self.setup.current_tag.copy()), build_name(chosen_tag.copy()), "update {chosen_tag} --force"))
+                    return
+                }
+                self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(chosen_tag.copy())))
+            }
         }
         if not self.legacy_archive_ready(chosen_tag.copy(), false) {
             return
         }
-        self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
+        self.log_begun(updater_downloading(loc, build_name(chosen_tag.copy()), self.setup.target.copy()))
         let plugins = not blobs.files.is_empty()
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
@@ -2318,7 +3011,7 @@ impl UpdaterWorker {
                         ok(why) => {
                             self.staged_tag = String()
                             self.staged_commit = String()
-                            self.log(Level.Info, updater_rollback_ok(loc))
+                            self.log_waits(updater_rollback_ok(loc))
                             if let detail = why {
                                 self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), detail))
                             }
@@ -2330,7 +3023,7 @@ impl UpdaterWorker {
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
                 if not plugins { self.build_alone() }
-                self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
+                self.log_staged(updater_staged(loc, build_name(chosen_tag.copy()), swapped.prev.copy()), build_name(chosen_tag.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 if plugins {
                     self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true, client: self.plugin_client })
@@ -2338,7 +3031,7 @@ impl UpdaterWorker {
                     self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto, client: if auto { 0u64 } else { self.plugin_client } })
                 }
             },
-            err(e) => self.log(Level.Error, updater_update_failed(loc, e)),
+            err(e) => self.log_failed(updater_update_failed(loc, e), e),
         }
     }
 
@@ -2351,14 +3044,15 @@ impl UpdaterWorker {
         let manifest = match self.fetch_manifest() {
             ok(m) => m,
             err(e) => {
-                self.log(Level.Error, updater_upgrade_failed(loc, e))
+                self.log_failed(updater_upgrade_failed(loc, e), e)
                 return
             },
         }
+        let newest = manifest.in_channel(self.channel())
         let chosen = if target_version.is_empty() {
-            find_newest_line(manifest)
+            find_newest_line(newest)
         } else {
-            find_line(manifest, target_version.copy())
+            find_line(newest, target_version.copy())
         }
         let line = match chosen {
             some(l) => l,
@@ -2380,9 +3074,16 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_same_mc_use_update(loc, self.setup.current_version.copy()))
             return
         }
+        if self.goes_back(manifest, line.tag.copy()) {
+            if not force {
+                self.log(Level.Error, updater_release_older(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy()), "upgrade {line.version} --force"))
+                return
+            }
+            self.log(Level.Warn, updater_going_back(loc, build_name(self.setup.current_tag.copy()), build_name(line.tag.copy())))
+        }
         // Installed plugins are checked against the target before anything is backed up or
         // downloaded. Only `--force` goes past what doesn't fit or can't be checked.
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         let has_plugins = paths.installed()
         let target = UpgradeTarget { api_major: advertised_api_major(line.plugin_api.copy()), mc_version: some(line.version.copy()), protocol: line.protocol, wasmtime_version: line.wasmtime_version.copy() }
         if has_plugins {
@@ -2412,11 +3113,11 @@ impl UpdaterWorker {
         }
         var verified: ReleaseFiles? = none
         if not artifacts.is_empty() {
-            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
+            self.log_begun(updater_downloading_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), self.setup.target.copy()))
             let files = match download_verified_release(self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy()) {
                 ok(files) => files,
                 err(e) => {
-                    self.log(Level.Error, updater_upgrade_failed(loc, e))
+                    self.log_failed(updater_upgrade_failed(loc, e), e)
                     return
                 },
             }
@@ -2437,7 +3138,7 @@ impl UpdaterWorker {
                 return
             }
             if let detail = cleanup {
-                self.log(Level.Error, updater_upgrade_failed(loc, detail))
+                self.log_failed(updater_upgrade_failed(loc, detail), detail)
                 return
             }
             verified = some(files)
@@ -2446,17 +3147,17 @@ impl UpdaterWorker {
             self.log(Level.Info, note)
         }
         if do_backup {
-            self.log(Level.Info, updater_backing_up(loc, self.setup.world_dir.copy(), line.version.copy()))
+            self.log_begun(updater_backing_up(loc, self.setup.world_dir.copy(), line.version.copy()))
             let world_backup = match backup_world(self.setup.world_dir.copy(), self.setup.current_version.copy(), self.setup.backups_dir.copy()) {
                 ok(dest) => dest,
                 err(e) => {
-                    self.log(Level.Error, updater_backup_failed(loc, e))
+                    self.log_failed(updater_backup_failed(loc, e), updater_backup_failed(loc, e))
                     return
                 },
             }
-            self.log(Level.Info, updater_backup_saved(loc, world_backup.copy()))
+            self.log_done(updater_backup_saved(loc, world_backup.copy()))
             if has_plugins {
-                self.log(Level.Info, updater_plugins_backing_up(loc, paths.plugins.copy(), paths.data.copy()))
+                self.log_begun(updater_plugins_backing_up(loc, paths.plugins.copy(), paths.data.copy()))
                 match snapshot(paths, free_path("{world_backup}-plugins")) {
                     ok(s) => self.log(Level.Info, updater_plugins_backup_saved(loc, s.dir, s.files, world_backup.copy())),
                     err(e) => {
@@ -2467,17 +3168,17 @@ impl UpdaterWorker {
             }
         }
         if verified == none {
-            self.log(Level.Info, updater_downloading_upgrade(loc, line.version.copy(), line.tag.copy(), self.setup.target.copy()))
+            self.log_begun(updater_downloading_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), self.setup.target.copy()))
         }
         match finish_upgrade(verified.take(), self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
                 self.build_alone()
-                self.log(Level.Info, updater_staged_upgrade(loc, line.version.copy(), line.tag.copy(), swapped.prev.copy()))
+                self.log_staged(updater_staged_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), swapped.prev.copy()), "Minecraft {line.version}")
                 self.log_library(line.tag.copy(), swapped.library, swapped.unsettled.copy())
                 let reason = upgrade_rejoin(loc, line.version.copy())
                 self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
             },
-            err(e) => self.log(Level.Error, updater_upgrade_failed(loc, e)),
+            err(e) => self.log_failed(updater_upgrade_failed(loc, e), e),
         }
     }
 
@@ -2545,7 +3246,7 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_plugins_rollback_marked(loc, from))
         }
         if has_prev or plugins_from == none {
-            self.log(Level.Info, updater_rollback_ok(loc))
+            self.log_waits(updater_rollback_ok(loc))
             if let why = unsettled {
                 self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), why))
             }
@@ -2573,16 +3274,26 @@ impl UpdaterWorker {
             if not auto { self.log(Level.Warn, updater_restart_busy(self.setup.locale)) }
             return
         }
+        let plugins = match msg {
+            UpdateMsg.Plugins(_, _, _) => true,
+            _ => false,
+        }
+        self.holds.send(some(if plugins { RestartWait.Plugins(String()) } else { RestartWait.Calcite }))
         if let err(e) = note_newer_build(self.setup.backups_dir.copy(), self.setup.exe_path.copy()) {
             self.log(Level.Warn, e.describe(self.setup.locale))
         }
         match msg {
             UpdateMsg.Plugins(ask, host, _) => self.change_plugins(ask, host),
             UpdateMsg.ApplyUpdate { tag, include_plugins, force } => self.handle_apply_update(tag, include_plugins, force, auto),
-            UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => self.handle_apply_upgrade(target_version, backup, include_plugins, force),
+            UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => {
+                self.upgrades = true
+                self.handle_apply_upgrade(target_version, backup, include_plugins, force)
+                self.upgrades = false
+            },
             UpdateMsg.Rollback => self.handle_rollback(),
             _ => {},
         }
+        self.holds.send(none)
         self.release.send(true)
     }
 
@@ -2595,24 +3306,32 @@ impl UpdaterWorker {
     }
 }
 
+// The plugins of `steps`, each with its version.
+fn step_names(steps: List<Step>) -> String {
+    return steps.map(|s| "{release_name(s.release)} {shown(s.release.version.copy())}").join(", ")
+}
+
 // Why `steps` didn't go in: an install, named by the plugin that was asked for, or an update.
 fn not_in(loc: Locale, steps: List<Step>, install: bool, why: String) -> String {
     return if install { store_install_failed(loc, release_name(steps[0].release), why) } else { updater_plugins_install_failed(loc, why) }
 }
 
-// Downloads the release of each of `steps` into a temporary folder, each checked against the
-// signed index. Where one can't be had, all of them are dropped.
-fn fetched(source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
-    var downloads = PluginDownloads { steps: steps.copy() }
-    downloads.dir = match temp_dir() {
-        ok(dir) => dir,
-        err(e) => fail FetchProblem.Unreachable(String("temp"), "{e}"),
+// Why the release of `s`, whose bundle is at `file`, can't go in for one of `worlds`, none where it may.
+fn other_world(worlds: List<WorldPins>, s: Step, file: String) -> PlanProblem? {
+    var manifest: Manifest? = none
+    for one in worlds {
+        for (id, was) in one.pins {
+            if id != s.release.id { continue }
+            if manifest == none {
+                if let ok(bundle) = read_bundle(file.copy()) {
+                    if let ok(m) = Manifest.parse(bundle.manifest.copy() ?? String()) { manifest = some(m) }
+                }
+            }
+            let goes_on = if let m = manifest { m.goes_on_from(was) } else { false }
+            if not goes_on { return some(PlanProblem.OtherWorld("{release_name(s.release)} {shown(s.release.version.copy())}", one.world.copy(), was.copy())) }
+        }
     }
-    for s in steps {
-        let part = path.join(downloads.dir.copy(), "{s.release.sha256}.part")
-        downloads.files.push(try stage_plugin_release(source, index, s.release.copy(), part))
-    }
-    return downloads
+    return none
 }
 
 impl Task for UpdaterWorker {
@@ -2632,7 +3351,10 @@ impl Task for UpdaterWorker {
             let msg: UpdateMsg? = if auto_enabled {
                 let now = unsafe { Timestamp.now() }.unix_ms
                 if now >= next_auto_ms {
+                    me.work.send(1)
                     me.run_auto_tick()
+                    me.work.send(-1)
+                    me.wake()
                     next_auto_ms = unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.check_interval_ms)
                     me.inbox.next()
                 } else {
@@ -2647,11 +3369,15 @@ impl Task for UpdaterWorker {
             match m {
                 // The message it's for was sent with it, so it's there now, and no auto tick
                 // comes between: only what that message logs goes to the player who asked.
-                UpdateMsg.ReplyTo(client) => {
+                UpdateMsg.ReplyTo(client, theirs) => {
+                    me.work.send(-1)
                     let asked = me.inbox.wait() else return
                     me.plugin_client = client
+                    me.client_locale = some(theirs)
                     let go_on = me.serve(asked)
                     me.plugin_client = 0
+                    me.client_locale = none
+                    me.work.send(-1)
                     if not go_on {
                         return
                     }
@@ -2660,20 +3386,31 @@ impl Task for UpdaterWorker {
                     if not me.serve(other) {
                         return
                     }
+                    me.work.send(-1)
                 },
             }
+            me.wake()
         }
     }
 }
 
 impl UpdaterWorker {
+    fn wake(self) {
+        if let w = self.setup.waker { w.wake() }
+    }
+
     // Does what `m` asks; false where it's `Stop`.
     fn serve(mut self, m: own UpdateMsg) -> bool {
         match m {
             UpdateMsg.Stop => return false,
             UpdateMsg.SetLocale(loc) => self.setup.locale = loc,
             UpdateMsg.CheckUpdate => self.handle_check_update(false),
-            UpdateMsg.CheckUpgrade => self.handle_check_upgrade(),
+            UpdateMsg.CheckUpgrade => {
+                self.upgrades = true
+                self.handle_check_upgrade()
+                self.upgrades = false
+            },
+            UpdateMsg.Follow(to) => self.follow(to),
             UpdateMsg.Plugins(ask, host, loc) => {
                 if self.plugin_client != 0 { self.client_locale = some(loc) }
                 if ask.changes() {
@@ -2687,7 +3424,7 @@ impl UpdaterWorker {
                 self.staged_tag = tag
                 self.staged_commit = commit
             },
-            UpdateMsg.ReplyTo(_) => {},
+            UpdateMsg.ReplyTo(_, _) => {},
             _ => self.change(m, false),
         }
         return true
@@ -2698,22 +3435,29 @@ impl UpdaterWorker {
 pub struct Updater {
     to: Sender<UpdateMsg>
     from: Receiver<UpdateEvent>
+    copies: Receiver<CopyAsk>
     worker: Thread
     permit: Receiver<bool>
     release: Sender<bool>
     restarting: bool
     pending: UpdateEvent? = none
+    // What it was asked and what it began by itself, less what's done.
+    work: Receiver<i32>
+    working: i32 = 0
+    holds: Receiver<RestartWait?>
+    held: RestartWait? = none
+    halt: Sender<bool>
 }
 
 impl Updater {
     /// Spawns the background updater thread with default endpoints for the running binary.
-    pub fn start(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool) -> Updater {
-        return Updater.start_in(exe_path, world_dir, auto_update, auto_upgrade, Locale.En, DirectorySettings {}, Settings {})
+    pub fn start(exe_path: String, world_dir: String, auto_update: String) -> Updater {
+        return Updater.start_in(exe_path, world_dir, auto_update, Locale.En, DirectorySettings {}, Settings {})
     }
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none, waker: Waker? = none, channel: String = "auto") -> Updater {
         let setup = UpdaterSetup {
             manifest_url: if let port = test_port { "http://127.0.0.1:{port}/api/releases.json" } else { String(DEFAULT_MANIFEST_URL) },
             release_base: if let port = test_port { "http://127.0.0.1:{port}/releases/download" } else { String(DEFAULT_RELEASE_BASE) },
@@ -2721,16 +3465,19 @@ impl Updater {
             world_dir: world_dir.copy(),
             backups_dir: String(BACKUPS),
             auto_update: auto_update.copy(),
-            auto_upgrade: auto_upgrade,
             initial_delay_ms: AUTO_CHECK_INITIAL_MS,
             check_interval_ms: AUTO_CHECK_INTERVAL_MS,
             current_version: game_version(),
             current_commit: String(BUILD_COMMIT),
             current_tag: String(BUILD_TAG),
+            current_base: String(BUILD_BASE),
+            channel: channel.copy(),
             target: current_target() ?? String(),
             locale: locale,
             plugin_settings: plugin_settings.copy(),
             plugin_state_dir: plugin_state_beside(world_dir),
+            copies_databases: true,
+            waker: waker,
         }
         return Updater.start_with(setup.with_plugin_directory(plugins), restarting)
     }
@@ -2741,11 +3488,17 @@ impl Updater {
         let to = inbox.sender()
         let from = Receiver<UpdateEvent>()
         let out = from.sender()
+        let copies = Receiver<CopyAsk>()
+        let copier: CopyAsks? = if setup.copies_databases { some(CopyAsks { to: copies.sender(), waker: setup.waker }) } else { none }
         let permit = Receiver<bool>()
         var release = permit.sender()
         if not restarting { release.send(true) }
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share() }) }
-        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting }
+        let work = Receiver<i32>()
+        let holds = Receiver<RestartWait?>()
+        let halt = Receiver<bool>()
+        let halt_end = halt.sender()
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, copies: copier, permit: permit.share(), release: release.share(), work: work.sender(), holds: holds.sender(), halt: halt, halt_again: halt_end.copy() }) }
+        return Updater { to: to, from: from, copies: copies, worker: worker, permit: permit, release: release, restarting: restarting, work: work, holds: holds, halt: halt_end }
     }
 
     /// Holds the swap permit until the child is done starting or the server takes back.
@@ -2761,6 +3514,12 @@ impl Updater {
         return true
     }
 
+    /// What a restart waits for now, where `begin_restart` said it can't begin.
+    pub fn restart_wait(mut self) -> RestartWait? {
+        while let w = self.holds.next() { self.held = w }
+        return self.held.copy()
+    }
+
     pub fn end_restart(mut self) {
         if self.restarting {
             self.restarting = false
@@ -2770,7 +3529,24 @@ impl Updater {
 
     /// Queues a command for the background updater thread.
     pub fn send(mut self, msg: own UpdateMsg) {
+        self.working += 1
         self.to.send(msg)
+    }
+
+    /// Whether it's checking, downloading or changing anything, or has done something that
+    /// `next_event` hasn't given yet.
+    pub fn busy(mut self) -> bool {
+        while let n = self.work.next() {
+            self.working += n
+        }
+        if self.working > 0 {
+            return true
+        }
+        // What came of it was sent before it was done, so it's here by now.
+        if self.pending == none {
+            self.pending = self.from.next()
+        }
+        return self.pending != none
     }
 
     /// Takes the next completed event without blocking.
@@ -2778,9 +3554,17 @@ impl Updater {
         return self.pending.take() ?? self.from.next()
     }
 
-    /// Signals the background worker to exit and joins it cleanly.
+    /// Takes the next copy of a plugin's database a backup waits for, without blocking.
+    pub fn next_copy(mut self) -> CopyAsk? {
+        return self.copies.next()
+    }
+
+    /// Signals the background worker to exit and joins it cleanly. A backup that waits for a copy
+    /// fails, and a plugin's download ends within about a second.
     pub fn stop(own self) {
         var me = self
+        me.copies.close()
+        me.halt.send(true)
         me.to.send(UpdateMsg.Stop)
         me.to.close()
         me.worker.join()
@@ -2793,4 +3577,19 @@ pub fn current_build_summary() -> String {
         return "{game_version()} ({BUILD_TAG}, {short_commit()}, {BUILD_CHANNEL})"
     }
     return "{game_version()} (dev)"
+}
+
+// What went wrong is cut in chat at a space, or in the middle of words that have none, as in Chinese,
+// and all of it is shown as the mouse is on it.
+@test
+fn a_long_reason_is_cut_in_chat() {
+    let words = "the download from the release page isn't what it says ".repeat(4)
+    for reason in [words, "下载的文件与发布页面上的校验和不一致。".repeat(4), "a".repeat(300)] {
+        let said = brief(reason.copy())
+        let text = said.get_string(Language.empty())
+        assert(text.len() <= BRIEF_MAX + 3 and text.ends_with("…") and reason.starts_with(text[..text.len() - 3]), "cut to {text}")
+        assert(text.len() > BRIEF_MAX / 2, "too little is left: {text}")
+        assert(said.to_json().contains(reason), "the rest of it can't be read")
+    }
+    assert(brief(String("no route to host")).get_string(Language.empty()) == "no route to host", "a short reason is cut")
 }

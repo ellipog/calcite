@@ -1,0 +1,455 @@
+/// Checks that a storage provider gets its last saves at a stop where the rescue journal can't be written
+/// (CAL-2948, D2724). They wait in memory for the journal, and were lost though the provider worked:
+///
+/// - `own_journal`: a world whose store has a journal of its own, its entities and its chunks by section. The
+///   journal is gone after the stop, and the next start finds the provider as it is.
+/// - `own_refused`: the provider still lacks a save that its journal has. It gets nothing else then, the
+///   log says what's lost, and the next start gives it what the journal has.
+/// - `own_faulted`: its instance ends as it's given them, and forgets what it hadn't flushed. The one that
+///   takes its place gets them all, or all but the one that it ends at too.
+/// - `shared`: a plugin's world, whose records are in the journal with the players', which stays as a
+///   player's file can't be written. The next start puts the player back and leaves the provider's alone,
+///   also where the server was killed before the provider got anything.
+/// - `other_dimension`: only the dimension that's marked is left alone.
+/// - `shared_refused`: as `own_refused`, in a plugin's world.
+/// - `back_before_it_closes`: the journal works again once the dimension is marked, or more is saved after that.
+/// - `taken_after_all`, `another_after_it`, `both_lost`: with a journal that can't be marked either, so a stop
+///   removes it and takes along what the provider refused (CAL-3287): it takes that after all, another world
+///   has the journal removed after this one closed, or it's all lost and the log says so.
+/// - `works_again`: the journal can be written again by then, so it has them, and nothing is marked.
+/// - `server`: a whole server with a plugin's world stops so, and starts again.
+module test.cal_2948
+
+import server.i18n.{Locale}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, remove_dir_all, remove_file, temp_dir}
+import storage.rescue.{Recovery, journal_files, mark_all_past, mark_dimension_past, recover_shared}
+import storage.store.{RecordKind, WorldId}
+import test.cal_2917.{SIDE, force, lacking, rename_all, served, step, told_of, until}
+import test.disconnect_journal_save.{stop_server}
+import test.storage_refused.{DIMENSION, MemoryStores, PLAYER, Provider, Server, World, block_marks, events, holds_chunk, nbt_of, open_server, open_world, sections_with, at}
+import test.support.hostile.{Vanilla, WORLDS, load_vanilla_data}
+import server.log.{Entry}
+
+// More of the journal's batches than any test hands over.
+const ALWAYS: u32 = 1000000
+
+// A retry that never comes by itself.
+const NEVER: u64 = 60000000000
+
+fn check(holds: bool, what: String) {
+    if not holds { panic("cal_2948: {what}") }
+}
+
+fn has(provider: Provider, x: i32, name: str) -> bool {
+    return provider.has(RecordKind.Entities, x) == some(nbt_of(at(x), String(name)))
+}
+
+// The marks in the world of `case` that say a dimension is past a journal.
+fn marks(case: String) -> List<String> {
+    return list("{case}/world")!.filter(|name| name.starts_with("rescue-past-") and name.contains("-in-"))
+}
+
+// The next start comes to nothing or to a recovery, and not to a server that doesn't start.
+fn runs(came: Recovery, lines: List<Entry>, what: String) {
+    match came {
+        Recovery.Done(_) => {},
+        Recovery.Nothing => {},
+        Recovery.Matched => {},
+        other => panic("cal_2948: {what}: the next start came to {other}: {lines}"),
+    }
+}
+
+// The next start of `w`'s world, with what its journals have.
+fn starts(w: World, stamp: str, what: str) {
+    var lines = List<Entry>()
+    let came = w.start(stamp, mut lines)
+    runs(came, lines, String(what))
+}
+
+// The same in the folder `left` that a server with a plugin's world left.
+fn starts_in(left: String, provider: Provider, world: String, stamp: String) {
+    var lines = List<Entry>()
+    var stores = MemoryStores.new(provider, false, world)
+    let came = recover_shared("{left}/rescue", "{left}/world", String("world"), "2026-12-26_{stamp}", none, Locale.En, mut stores, mut lines, Set<String>())
+    runs(came, lines, "{left}, {stamp}")
+}
+
+fn own_journal(dir: String) {
+    var w = open_world(dir, String("own"), retry: NEVER)
+    w.save(1, "first")
+    w.journal!.fail_syncs(ALWAYS)
+    w.save(1, "second")
+    w.save(2, "new")
+    check(has(w.provider, 1, "first") and w.provider.has(RecordKind.Entities, 2) == none, "a save went to the provider ahead of the journal")
+    check(w.close() == none, "a stop that gives the provider everything says it failed")
+    w.told(["in memory", "taken"], "a stop that gives the provider everything")
+    check(has(w.provider, 1, "second") and has(w.provider, 2, "new"), "the provider lacks its last saves")
+    check(journal_files("{w.case}/rescue", "entities-provider-minecraft_overworld").is_empty(), "the store's journal is still there")
+    starts(w, "01-00-00", "own")
+    let kept = w.provider.after_a_crash()
+    check(has(kept, 1, "second") and has(kept, 2, "new"), "the provider wasn't told to flush them")
+
+    var s = open_world(dir, String("own-sections"), by_section: true, retry: NEVER)
+    var chunks = s.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let first = sections_with([(0, 1u8), (1, 1u8)])
+    let second = sections_with([(0, 2u8), (1, 1u8)])
+    let new = sections_with([(0, 3u8), (5, 9u8)])
+    let third = sections_with([(2, 4u8)])
+    for x in [1i32, 3] { check(chunks.write([(at(x), some(first.encode_snapshot()!))], 1, mut lines).all_written(), "a chunk's first save failed: {lines}") }
+    s.journal!.fail_syncs(ALWAYS)
+    // The provider takes no changes of the chunk at 3, only all of it.
+    s.provider.refuse(["changes 3"])
+    for (x, state) in [(1i32, second.copy()), (2, new.copy()), (3, third.copy())] {
+        check(chunks.write([(at(x), some(state.encode_snapshot()!))], 1, mut lines).all_written(), "a chunk the journal can't have failed: {lines}")
+    }
+    check(chunks.close() == none and s.close() == none, "a stop that gives the provider its chunks says it failed: {lines}")
+    for (x, state) in [(1i32, second.copy()), (2, new.copy()), (3, third.copy())] { holds_chunk(s.provider, x, state, "the provider after the stop") }
+    check(list("{s.case}/rescue")!.is_empty(), "the store's journals are still there: {list("{s.case}/rescue")!}")
+    starts(s, "01-00-00", "own, by section")
+}
+
+fn own_refused(dir: String) {
+    var w = open_world(dir, String("own-refused"), retry: NEVER)
+    w.save(1, "first")
+    w.save(2, "first")
+    w.provider.refuse(["save 1"])
+    w.save(1, "refused")
+    w.journal!.fail_syncs(ALWAYS)
+    w.save(2, "lost")
+    w.save(3, "lost too")
+    check(w.close() != none, "a stop that loses saves says it's done")
+    w.told(["refused", "in memory", "lost 2"], "a stop that loses saves")
+    check(has(w.provider, 2, "first") and w.provider.has(RecordKind.Entities, 3) == none, "the provider got a save its journal, which stays, knows nothing of")
+    w.provider.refuse([])
+    starts(w, "02-00-00", "own_refused")
+    check(has(w.provider, 1, "refused"), "the next start lost what the journal had")
+    // The failed batch can still be read here, as only its sync failed.
+    let second = ["first", "lost"].filter(|name| has(w.provider, 2, name))
+    check(second.len() == 1, "the next start left the provider with neither save of 2")
+}
+
+fn own_faulted(dir: String) {
+    var w = open_world(dir, String("own-faulted"), retry: NEVER)
+    for x in 1i32..4 { w.save(x, "first") }
+    w.journal!.fail_syncs(ALWAYS)
+    for x in 1i32..4 { w.save(x, "second") }
+    w.provider.forget_with_a_fault()
+    w.provider.fault("save 2")
+    let closed = w.close()
+    check(w.provider.faulted(), "the instance never ended as it was given a save")
+    check(closed == none, "a stop that gives the next instance everything says it failed: {closed}, {w.said()}")
+    for x in 1i32..4 { check(has(w.provider, x, "second"), "the instance that took over lacks the save of {x}") }
+    starts(w, "03-00-00", "own_faulted")
+
+    // One that faults at a save its journal has, before it's given any of these.
+    var held = open_world(dir, String("own-faulted-held"), retry: NEVER)
+    held.save(1, "first")
+    held.provider.refuse(["save 1"])
+    held.save(1, "second")
+    held.journal!.fail_syncs(ALWAYS)
+    held.save(2, "alone")
+    held.provider.refuse([])
+    held.provider.fault("save 1")
+    let ended = held.close()
+    check(held.provider.faulted(), "the instance never ended as it was given a save again")
+    check(ended == none, "a stop that gives the next instance everything says it failed: {ended}, {held.said()}")
+    check(has(held.provider, 1, "second") and has(held.provider, 2, "alone"), "the instance that took over lacks a save")
+    starts(held, "03-00-02", "own_faulted, held")
+
+    // One save that every instance faults at takes no other with it.
+    var bad = open_world(dir, String("own-faulted-again"), retry: NEVER)
+    for x in 1i32..4 { bad.save(x, "first") }
+    bad.journal!.fail_syncs(ALWAYS)
+    for x in 1i32..4 { bad.save(x, "second") }
+    bad.provider.forget_with_a_fault()
+    bad.provider.fault("save 2", 2)
+    check(bad.close() != none, "a stop that loses a save says it's done")
+    bad.told(["in memory", "lost 1"], "a stop with a save that every instance faults at")
+    check(has(bad.provider, 1, "second") and has(bad.provider, 2, "first") and has(bad.provider, 3, "second"), "a save that every instance faults at took others with it")
+    starts(bad, "03-00-01", "own_faulted, again")
+}
+
+// A server that has saved the entity chunk at 1 and a player, and can't write its journal any more. It has
+// saved that chunk again since, and the one at 2, and the player's file can't be written either.
+fn without_a_journal(dir: String, name: str) -> Server {
+    var s = open_server(dir, String(name), retry: NEVER)
+    _ = s.batch(1, "one")
+    let file = "{s.case}/world/players/data/{PLAYER}.dat"
+    remove_file(file.copy())!
+    make_dir_all("{file}/in-the-way")!
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(1, "two")
+    _ = s.batch(2, "new")
+    check(s.has(1, "one") and s.provider.has(RecordKind.Entities, 2) == none, "a save went to the provider ahead of the journal")
+    s.saving.settle_providers(1000000000)
+    s.saving.pass_journal()
+    _ = s.done()
+    return s
+}
+
+// The folder of `s` as it is, copied for a start, as Windows moves no folder with an open file in it, and with
+// room for the player's file.
+fn left_by(s: Server, name: String) -> String {
+    let left = "{s.case}-{name}"
+    copy_dir_all(s.case.copy(), left.copy())!
+    let file = "{left}/world/players/data/{PLAYER}.dat"
+    // The server has moved it out of the way as an older one by the time it stops, which counts as the player's.
+    for its in [file.copy(), "{file}_old"] {
+        if exists("{its}/in-the-way") { remove_dir_all(its.copy())! }
+    }
+    return left
+}
+
+fn shared(dir: String) {
+    var s = without_a_journal(dir, "shared")
+    s.saving.free_provider(String(DIMENSION))
+    check(s.done().is_empty(), "the saver logs something as it lets the provider have its saves")
+    check(not marks(s.case).is_empty() and s.has(1, "one"), "the provider got a save before the store closed")
+    // Killed here: the provider has what it had, and lacks what was in memory alone.
+    let killed = left_by(s, "killed")
+    let then = s.provider.after_a_crash()
+    starts_in(killed.copy(), then, s.id.world, "04-00-00")
+    check(has(then, 1, "one"), "a start after a kill changed what the provider has")
+    check(exists("{killed}/world/players/data/{PLAYER}.dat"), "a start after a kill didn't put the player back")
+
+    check(s.stores.drain_rest().is_empty(), "a stop that gives the provider everything says it failed")
+    check(s.has(1, "two") and s.has(2, "new"), "the provider lacks its last saves")
+    s.saving.clean()
+    _ = s.done()
+    check(not journal_files("{s.case}/rescue", "journal").is_empty(), "the journal went, though a player's file isn't written")
+    let left = left_by(s, "left")
+    starts_in(left.copy(), s.provider, s.id.world, "04-00-01")
+    check(s.has(1, "two") and s.has(2, "new"), "the next start changed what the provider has")
+    check(exists("{left}/world/players/data/{PLAYER}.dat"), "the next start didn't put the player back")
+    check(marks(left).is_empty(), "the next start left the marks {marks(left)}")
+
+    // The world's own mark says `all` once it's whole, and says nothing of a provider's records.
+    let ids = marks(s.case).map(|name| name["rescue-past-".len()..].split("-")[0].copy())
+    for id in ids { mark_all_past("{s.case}/world", id) }
+    check(marks(s.case).len() == ids.len(), "the world's mark took the place of a dimension's")
+}
+
+// The journal has a save that the provider lost with all it hadn't flushed. A mark for another dimension
+// changes nothing of that, and one for its own leaves it alone.
+fn other_dimension(dir: String) {
+    for marked in ["minecraft:the_end", DIMENSION] {
+        let its_own = marked == DIMENSION
+        var s = open_server(dir, "other-{its_own}", retry: NEVER)
+        _ = s.batch(1, "one")
+        s.provider.refuse(["save", "flush"])
+        _ = s.batch(1, "two")
+        check(mark_dimension_past("{s.case}/world", "{s.case}/rescue", List<String>(), String(marked)), "the mark can't be made")
+        check(marks(s.case).len() == 1, "one journal has the marks {marks(s.case)}")
+        let left = left_by(s, "left")
+        let then = s.provider.after_a_crash()
+        starts_in(left, then, s.id.world, "05-00-00")
+        check(has(then, 1, if its_own { "one" } else { "two" }), "a mark for {marked} left the provider with another save")
+        s.provider.refuse([])
+        s.saving.settle_providers(1000000000)
+        _ = s.done()
+        check(s.stores.drain_rest().is_empty(), "the store didn't close")
+    }
+}
+
+fn shared_refused(dir: String) {
+    var s = open_server(dir, "shared-refused", retry: NEVER)
+    _ = s.batch(1, "one")
+    _ = s.batch(2, "one")
+    s.provider.refuse(["save 1"])
+    _ = s.batch(1, "refused")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(2, "lost")
+    s.saving.settle_providers(1000000000)
+    s.saving.pass_journal()
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    check(marks(s.case).is_empty(), "a dimension is marked though its provider lacks a save of the journal's")
+    check(not s.stores.drain_rest().is_empty(), "a stop that loses a save says it's done")
+    check(s.has(2, "one"), "the provider got a save its journal, which stays, knows nothing of")
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    _ = s.done()
+    s.provider.refuse([])
+    starts_in(left_by(s, "left"), s.provider, s.id.world, "06-00-00")
+}
+
+// The journal can't be marked as the world is saved past it, so it's removed, and what the provider refused is
+// taken along for the next (CAL-3287). The provider takes that after all before its store closes, so it gets
+// what the journal never had, and nothing goes in the next one.
+fn taken_after_all(dir: String) {
+    var s = open_server(dir, "taken-after-all", retry: NEVER)
+    _ = s.batch(1, "one")
+    s.provider.refuse(["save 1"])
+    _ = s.batch(1, "refused")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(1, "last")
+    _ = s.batch(2, "new")
+    unmarked(mut s)
+    s.provider.refuse([])
+    s.saving.settle_providers(1000000000)
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    check(s.stores.drain_rest().is_empty(), "a stop whose provider takes everything after all says it failed")
+    check(s.has(1, "last") and s.has(2, "new"), "the provider lacks its last saves")
+    s.saving.fail_journal_syncs(0)
+    s.saving.clean()
+    let lines = s.done()
+    check(events(lines).is_empty(), "a stop that lost nothing says {lines}")
+    goes_on(s, "03", ["last", "new"])
+}
+
+// The journal can be written again, and more is saved, after the dimension is marked and before its store closes.
+// None of it goes in a journal, where a start would skip it: the provider gets it all as it closes.
+fn back_before_it_closes(dir: String) {
+    var s = without_a_journal(dir, "back-before")
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    s.saving.fail_journal_syncs(0)
+    _ = s.batch(3, "late")
+    s.saving.settle_providers(1000000000)
+    _ = s.done()
+    check(s.has(1, "one") and s.provider.has(RecordKind.Entities, 3) == none, "a save went by a journal that a start skips")
+    check(s.stores.drain_rest().is_empty(), "a stop that gives the provider everything says it failed")
+    s.saving.clean()
+    _ = s.done()
+    goes_on(s, "01", ["two", "new", "late"])
+
+    // Nothing waits as it's marked, and one comes after.
+    var n = open_server(dir, "late-alone", retry: NEVER)
+    _ = n.batch(1, "one")
+    n.saving.fail_journal_syncs(ALWAYS)
+    _ = n.batch(1, "one")
+    n.saving.pass_journal()
+    n.saving.free_provider(String(DIMENSION))
+    _ = n.batch(2, "late")
+    check(n.stores.drain_rest().is_empty(), "a stop that gives the provider a late save says it failed")
+    n.saving.clean()
+    _ = n.done()
+    goes_on(n, "02", ["one", "late"])
+}
+
+// Has the saver save the world past its journal where that can't be marked, so it's removed.
+fn unmarked(s: mut Server) {
+    let there = block_marks("{s.case}/world", 3)
+    s.saving.pass_journal()
+    let lines = s.done()
+    for name in there { remove_dir_all(name.copy())! }
+    check(lines.any(|e| e.message.contains("Couldn't mark the rescue journal")), "the journal was marked: {lines}")
+}
+
+// The next start of `s` changes nothing of the entity chunks at 1 and on, which its provider has as `names`.
+fn goes_on(s: Server, second: str, names: List<str>) {
+    let left = left_by(s, "left-{second}")
+    starts_in(left, s.provider, s.id.world, "09-00-{second}")
+    for i in 0..names.len() { check(s.has(i32.wrap(i) + 1, String(names[i])), "{s.case}: the next start took {names[i]} back") }
+}
+
+// A world that closes after it has the saver go past its next journal, which can't be marked, so all of them are
+// removed. What the first one had of this world isn't taken along: its provider has newer.
+fn another_after_it(dir: String) {
+    var s = without_a_journal(dir, "another-after")
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    // Its threads end, so it can't say any more what its provider lacks.
+    for kind in [RecordKind.Chunk, RecordKind.Poi, RecordKind.Entities] {
+        var store = s.stores.take(kind)!
+        check(store.close() == none, "a stop that gives the provider everything says it failed")
+    }
+    // The journal works again right after.
+    s.saving.fail_journal_syncs(1)
+    unmarked(mut s)
+    // Killed here, with a journal that the end of the stop would have removed.
+    goes_on(s, "04", ["two", "new"])
+    s.saving.clean()
+    let lines = s.done()
+    check(events(lines).is_empty(), "a stop that lost nothing says {lines}")
+    goes_on(s, "06", ["two", "new"])
+}
+
+// Both in one stop: the provider refuses a save to the last, whose journal had to be removed, and never hears of
+// those after it. The store says how many were in memory alone, and the saver how many no journal took.
+fn both_lost(dir: String) {
+    var s = open_server(dir, "both-lost", retry: NEVER)
+    _ = s.batch(1, "one")
+    _ = s.batch(2, "one")
+    s.provider.refuse(["save 1"])
+    _ = s.batch(1, "refused")
+    s.saving.fail_journal_syncs(ALWAYS)
+    _ = s.batch(1, "last")
+    _ = s.batch(2, "last")
+    unmarked(mut s)
+    s.saving.settle_providers(1000000000)
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    check(marks(s.case).is_empty(), "a dimension is marked though its provider refuses a save")
+    var entities = s.stores.take(RecordKind.Entities)!
+    _ = s.stores.drain_rest()
+    _ = entities.close()
+    let closed = events(entities.untold())
+    check(closed.contains("lost 2"), "the store says {closed}")
+    s.saving.clean()
+    let cleaned = events(s.done())
+    check(cleaned.contains("lost 1"), "the saver says {cleaned}")
+    s.provider.refuse([])
+    // Only the sync of the last batch failed here, so a start may find those saves in it all the same.
+    starts_in(left_by(s, "left"), s.provider, s.id.world, "09-00-05")
+}
+
+fn works_again(dir: String) {
+    var s = without_a_journal(dir, "works-again")
+    s.saving.fail_journal_syncs(0)
+    s.saving.free_provider(String(DIMENSION))
+    _ = s.done()
+    check(marks(s.case).is_empty(), "a dimension is marked though the journal can be written")
+    check(s.has(1, "two") and s.has(2, "new"), "the provider lacks what the journal has now")
+    check(s.stores.drain_rest().is_empty(), "the store didn't close")
+    s.saving.clean()
+    _ = s.done()
+    starts_in(left_by(s, "left"), s.provider, s.id.world, "07-00-00")
+    check(s.has(1, "two") and s.has(2, "new"), "the next start changed what the provider has")
+}
+
+fn server(v: Vanilla) {
+    let folder = "{WORLDS}/cal2948"
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var rig = served(v, folder.copy(), provider, id, true)
+    force(mut rig, "add")
+    let far = (100 + SIDE - 1) * 16
+    until(mut rig, "execute if loaded {far} 0 {SIDE * 16 - 16}", String("passed"))
+    for x in 100i32..100 + SIDE {
+        for z in 0..SIDE { rig.console_fast("summon armor_stand {x * 16 + 8} -60 {z * 16 + 8} \{NoGravity:1b,CustomName:\"first\"\}") }
+    }
+    until(mut rig, String("execute if entity @e[type=armor_stand]"), "Count: {SIDE * SIDE}")
+    for _ in 0..60 { step(mut rig) }
+    rig.server.fail_journal_syncs_for_test(ALWAYS)
+    rename_all(mut rig, "last")
+    stop_server(mut rig)
+    let lacks = lacking(provider, "last")
+    check(lacks.is_empty(), "the provider lacks the last change in {told_of(lacks)}")
+    if exists("{folder}/rescue") {
+        starts_in(folder.copy(), provider, id.to_string(), "08-00-00")
+    }
+    let after = lacking(provider, "last")
+    check(after.is_empty(), "the next start took back the last change in {told_of(after)}")
+    remove_dir_all(folder)!
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    own_journal(dir)
+    own_refused(dir)
+    own_faulted(dir)
+    shared(dir)
+    other_dimension(dir)
+    shared_refused(dir)
+    back_before_it_closes(dir)
+    taken_after_all(dir)
+    another_after_it(dir)
+    both_lost(dir)
+    works_again(dir)
+    remove_dir_all(dir)!
+    server(load_vanilla_data())
+    println("ok")
+}

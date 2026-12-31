@@ -1,6 +1,6 @@
 ---
 title: ブロックとチャンク
-description: calcite_v1 のブロックグループの関数。
+description: ブロックを 1 つずつ、またはまとめて読み書きし、チェストなどのブロックエンティティを変更し、プレイヤーと同じようにブロックを壊します。
 ---
 
 # ブロックとチャンク
@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 58 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 58 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 59 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 59 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -55,7 +55,7 @@ int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 60 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 60 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -74,7 +74,7 @@ int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 61 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 61 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
@@ -95,7 +95,7 @@ int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 62 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 62 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -114,7 +114,7 @@ int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 63 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 63 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -134,7 +134,7 @@ int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const ui
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 64 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 64 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -155,7 +155,7 @@ int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chun
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 65 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 65 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
@@ -178,7 +178,7 @@ int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chu
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 66 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 66 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
@@ -198,7 +198,7 @@ int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 67 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 67 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
@@ -216,7 +216,7 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 165 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 165 | 1.0 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
@@ -233,11 +233,11 @@ int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const 
 
 ## try_break_as_player
 
-ブロック 1 個を後続のティックで処理するキューに入れます。先に `player_mined` と `player_break_result` を購読してください。サバイバルでプレイヤーが最後に直接採掘に成功してから最大 200 ティックの間、要求を送れます。採掘前にサーバーがプレイヤーの現在の状態、ワールド、リージョン、リーチ、ブロック、道具を再確認します。拒否された要求でブロックを採掘することはありません。`mine_from_origin` があれば、通常のリーチ外でも最初に採掘したブロックからの三次元距離が 16 ブロック以内なら対象にできます。追加の採掘で中心や期限は変わりません。
+ブロック 1 個を後続のティックで処理するキューに入れます。先に `player_mined` と `player_break_result` を購読してください。サバイバルでプレイヤーが最後に直接採掘に成功してから最大 200 ティックの間、要求を送れます。採掘前にサーバーがプレイヤーの現在の状態、ワールド、リージョン、リーチ、ブロック、道具を再確認します。拒否された要求でブロックを採掘することはありません。`mine_from_origin` があれば、通常のリーチ外でも最初に採掘したブロックからの三次元距離が 16 ブロック以内、または管理者がそのプラグインに設定した距離以内なら対象にできます。追加の採掘で中心や期限は変わりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 205 | 1.2 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 205 | 1.2 | region, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t expected, int64_t origin, int64_t* out);
@@ -259,7 +259,7 @@ int32_t calcite_v1_try_break_as_player(uint64_t ctx, uint64_t player, uint64_t w
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 224 | 1.5 | region, global | なし | `core` | プロトコルバージョンに非依存 |
+| 224 | 1.5 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -274,11 +274,11 @@ int32_t calcite_v1_terrain_block_get(uint64_t ctx, uint64_t world, const uint8_t
 
 ## blocks_transform
 
-直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使います。カスタム状態の ID は変わりません。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
+直方体の範囲のブロック状態を反転してから回転します。位置と状態にはバニラの構造物配置と同じ規則を使いますが、バニラに上下逆はありません。ひっくり返すと、上と下、床と天井、上向きと下向きの両方があるブロックの状態は入れ替わり、ほかはそのままです。プラグインのブロックは定義のとおりに回転するか、そのままです。ワールドのブロックの読み書きは行いません。バッファにはブロックエンティティのデータもエンティティも含まれません。リージョンの有効なレジストリを利用できない場合は `wrong_phase`、範囲、バッファ長、状態 ID、反転または回転が不正な場合は `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 239 | 1.6 | region | なし | `core` | プロトコルバージョンに非依存 |
+| 239 | 1.6 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t mirror, uint32_t rotation, uint8_t* out_ptr, size_t out_cap);
@@ -291,7 +291,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 | `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | 最初に適用する反転。 |
 | `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | 反転後に適用する回転。 |
 
-結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y は変わりません。
+結果: `bytes`. 変換後の各座標が最小の角を起点とする `blocks_write` と同じ形式です。90° 回すと X と Z の長さが入れ替わります。Y の長さは変わりません。
 
 ## break_blocks_as_player
 
@@ -299,7 +299,7 @@ int32_t calcite_v1_blocks_transform(uint64_t ctx, const uint8_t* box_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 244 | 1.6 | region | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 244 | 1.6 | region, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_t world, int64_t origin, const uint8_t* targets_ptr, size_t targets_len, int32_t reserve, int64_t* out);
@@ -321,7 +321,7 @@ int32_t calcite_v1_break_blocks_as_player(uint64_t ctx, uint64_t player, uint64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 245 | 1.6 | region, global | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
+| 245 | 1.6 | region, global, server, live | `mine_as_player` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offset, uint8_t* out_ptr, size_t out_cap);
@@ -333,3 +333,236 @@ int32_t calcite_v1_break_batch_result(uint64_t ctx, int64_t ticket, int32_t offs
 | `offset` | `i32` | 0 始まりの開始位置です。負の値または `count` を超える値は `bad_argument` を返します。確定済みの件数以上の有効な位置を指定すると空のページになります。 |
 
 結果: `bytes`. `origin:Long`、`count:Int`、`offset:Int`、`results:List<Compound>` を含む無名の NBT コンパウンドです。各項目には `pos:IntArray`、`op:Long`、`reason:String` が入ります。`player_break_result` の理由に加え、親の失敗は `blocked`、耐久値の下限による中止は `tool_reserve` です。
+
+## block_decay_leaves
+
+距離 7 の永続化されていない葉に自然なティックを予約します。検査、上限、順序は `block_set` と同じです。成功は予約のみを示します。実行時に状態が変わっていた場合、他のブロック、支えのある葉、永続化された葉、保護された位置は対象外です。通常のティックとドロップの規則に従います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 277 | 1.19 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_decay_leaves(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+成功時は 0 を返します。
+
+## block_info
+
+バニラまたはプラグインのブロック状態がどのようなものかを取得します。ブロック、硬さ、光、液体、燃えやすさなどです。ワールドは不要で、同じ状態への答えはサーバーの稼働中ずっと同じです。状態でない数値には `bad_argument`、カスタムブロックがまだそろっていないロード中と、ストレージ呼び出しおよびワールド生成プロバイダーの `init` と `shutdown` では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 435 | 1.39 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_info(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: [`layout:BlockInfo`](types.md#blockinfo). その状態の情報。
+
+## block_shape
+
+ブロック状態の形を構成するボックスを取得します。特定のエンティティは想定せず、位置によるずれも加える前の形です。ワールドでは異なることがあります。花、竹、鍾乳石などは中心から少しずれ、足場と粉雪は調べる相手によって、開いたシュルカーボックスと移動中のピストンはブロックエンティティによって変わります。状態や `BlockShapeKind` でない数値には `bad_argument`、`block_info` が `wrong_phase` を返す場面では同じく `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 436 | 1.39 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
+
+結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
+
+## block_fluid_current
+
+隣接する 4 列の反映済みのブロックから、ある状態の流体がその場所でどちらへ流れるかを計算します。同じ呼び出しで先に置いたブロックは含みません。結果は向きだけで、押す強さは分かりません。状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 中心と東西南北の 4 ブロックは、このリージョンの読み込み済みチャンク内にある必要があります。 |
+| `state` | `u32` | 中心で試す実行時の状態 ID。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 単位ベクトル。流体がない場合や流れがない場合はゼロベクトル。
+
+## block_poi
+
+このブロック状態に対応する関心地点を返します。利用条件は `block_info` と同じで、チャンクは読み込みません。有効な状態に関心地点がなければ `not_found`、無効な状態なら `bad_argument`、読み込み中やレジストリがない場合は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: `bytes`. `type`（名前空間付き文字列）、`max_tickets`（Int、種類ごとの定員）、`valid_range`（Int、モブが到達したとみなす距離、単位はブロック）を持つ無名の NBT コンパウンド。今後のバージョンでキーや未知の種類が増えることがあります。
+
+## chunk_structure_starts
+
+完全に読み込まれたチャンク自身のインデックスにある構造物の開始データを保存順にコピーします。ピースの境界ボックスがない開始データは省きます。参照先をたどらず、チャンクを読み込みません。チャンクが完全な状態でなくなると `not_found` を、65536 バイトを超えると `budget_exceeded` を返し、部分的な結果は返しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | `chunk_at` または現在の `chunk_load` イベントで取得した、このリージョンのチャンク。 |
+
+結果: `bytes`. チャンクの X と Z をリトルエンディアンの `i32` で格納し、その後に末尾まで開始データが続きます。各開始データと各ピースの先頭には、長さフィールド自体を除いたペイロードの長さが `u32` で入ります。開始データは UTF-8 の ID の長さ（`u32`）、参照数（`i32`）、ピース数（`u32`）、ID、保存順に並んだピースで構成されます。各ピースには UTF-8 の種類名の長さ（`u32`）、両端を含む `BlockBox`、種類名が入ります。種類が不明な場合、種類名は空です。各レコードの末尾に残ったバイトは読み飛ばしてください。
+
+## block_conditions
+
+地形の読み込みや生成を行わず、読み込みが完了したチャンクを参照する。建築可能な高さの範囲外では `bad_argument`、ブロック、バイオーム、気候のデータが欠けている場合は `not_found`、呼び出し元のリージョン外では `out_of_region`、サーバー側の呼び出しから未反映のブロック変更が見える場合は `conflict` を返す。権限の判定中や `mob_ai` の呼び出しでは `wrong_phase`、ワールドにアクセスできない呼び出しでは `unsupported` を返す。ワールドのハンドルが無効な場合は `stale_handle` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 参照するワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内のブロックの位置。 |
+
+結果: [`layout:BlockConditions`](types.md#blockconditions). このブロックの状態と環境。
+
+## block_traits
+
+`block_info` にはないブロック状態の情報。音、各面がほかに支えられるもの、ブロックがピストンに求める動作です。ワールドは読みません。音はサーバー起動時に読み込んだパックで決まります。状態ではない数値には `bad_argument`、`block_info` が使えない場面やデータパックの読み込み前には `wrong_phase` を返します。各面の支持判定は形状だけを見ます。`unstable_bottom_center` などの設置条件も別途適用されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: `bytes`. 名前のない NBT compound。`push` はブロックがピストンに求める動作で、`push_pull`、`push`、`popped`、`immoveable`、`ignore_entity` のいずれか。`BlockInfo.push` はピストンが実際に行う動作です。`occludes`（Byte）は、隣のブロックの面を隠せるなら 1。`center` と `rigid`（Int）は、それぞれランタンとレールを支えられる面のビットで、番号は `BlockInfo.sturdy` と同じです。`sounds` は音のセットで、データパックと同じ形式です。`sound_set` はそのセットのキーで、ゲームの無音のセットでは省かれます。後のバージョンでは、キーや未知の反応が増えることがあります。
+
+## block_shape_at
+
+ある位置での、状態の形を構成するボックス。特定のエンティティは想定しません。花や竹は中心からずれ、シュルカーボックスはそこにあるものと同じだけ開き、移動中のピストンはブロックエンティティが示す場所にあります。そこに何があっても、どの状態でも試せます。チャンクは読み込みません。存在しない状態、種類、高さには `bad_argument`、チャンクが完全に読み込まれていないかアンロード中なら `not_found`、呼び出し元のリージョン外では `out_of_region`、権限の確認や `mob_ai` の呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+| `state` | `u32` | 実行時のブロック状態 ID。`block_get` の結果など。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
+
+結果: `bytes`. `block_shape` と同じ形式のボックス。ブロックの最小の角からのブロック単位で表します。形が空なら何も返しません。
+
+## block_ray
+
+線がある位置のブロックのどこに当たるか。線がほかにどこを通っていても構いません。途中のブロックには遮られません。ブロックとその液体の両方に当たると、両方を近い順に返します。距離が等しい場合はブロックが先です。チャンクは読み込みません。ワールドの外の点や高さには `bad_argument`、このサーバー呼び出しによるブロックの変更がそこでまだ反映されていなければ `conflict` を返します。それ以外のエラーは `block_shape_at` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 調べるブロック。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 線の始点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 線の終点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | ブロックのどの形を使うか。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を対象にするか。 |
+
+結果: [`layouts:LiveRayHit`](types.md#liverayhit). 交点ごとに `LiveRayHit` を一つ返します。当たらない場合や、線に長さがない場合は空のリストです。
+
+## block_signals
+
+ある位置のレッドストーン信号。ダストの向きは周りのブロックで決まるため、3 ブロック以内のすべてのチャンクが完全に読み込まれていて、アンロード中でない必要があります。リージョンの呼び出しでは、そのリージョンに属していることも必要です。そうでなければ、推測せずに `not_found` か `out_of_region` を返します。同じ呼び出しによる未反映の変更はまだ含みません。プラグインの `block_rules` がこのブロックか 2 ブロック以内のブロックの信号を決めるなら `conflict`、サーバーが信号を知らないブロックには `unsupported`、ワールドの外の高さには `bad_argument`、権限の確認や `mob_ai` の呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+
+結果: [`layout:BlockSignals`](types.md#blocksignals). 六つの面の信号。
+
+## block_check
+
+ブロック状態がある位置に存在できるか、そこで誰かを窒息させるか。何も置きません。1 ブロック以内のすべてのチャンクが完全に読み込まれている必要があります。リージョンの呼び出しでは、そのリージョンに属していることも必要です。同じ呼び出しによる未反映の変更はまだ含みません。サーバーが条件を知らないブロックには `unsupported` を返します。それ以外のエラーは `block_shape_at` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+| `state` | `u32` | 試すブロック状態の実行時 ID。 |
+
+結果: `u32`. `BlockCheck` のビット。

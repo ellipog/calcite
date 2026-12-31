@@ -1,6 +1,6 @@
 ---
 title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+description: Read and change inventories, make items, and open menus with no block behind them.
 ---
 
 # Inventories and items
@@ -11,11 +11,11 @@ Inventories by handle, virtual containers, and item stacks as NBT.
 
 ## inventory_size
 
-How many slots an inventory has.
+How many slots an inventory has. Gives `conflict` for an edit of a tracked menu once a write to it has failed, if the plugin declares API 1.174 or newer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | none | `core` | version-resilient |
+| 68 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -29,11 +29,11 @@ Returns the count. How many slots it has.
 
 ## inventory_get
 
-The item stack in a slot.
+The item stack in a slot. Gives `conflict` for an edit of a tracked menu once a write to it has failed, if the plugin declares API 1.174 or newer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | none | `core` | version-resilient |
+| 69 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Result: `bytes`. The item stack as NBT, empty for an empty slot.
 
 ## inventory_set
 
-Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` in the same call.
+Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`, `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `in
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Builds an item stack, checking its data components against their codecs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ One data component of an item stack, with the item's default if the stack doesn'
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Track a pending virtual menu once during the call that opens it. Only the owner 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edit a copy of the displayed slots in your open menu. Changes apply together whe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Queue a close for your open menu. It takes effect after a successful call only i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | version-resilient |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Stage a new title on a tracked virtual chest edit. Title and slots apply togethe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | version-resilient |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Read this plugin's last committed grant number for the sender of a region comman
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | version-resilient |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Stage one all-or-nothing addition to the sender's 36 hotbar and inventory slots.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | version-resilient |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Replace this plugin's display lore for one viewer's inventory and open container
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | none | `core` | version-resilient |
+| 246 | 1.7 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -257,3 +257,279 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | An NBT compound from up to 32 namespaced IDs to lists of up to 16 literal strings, 256 UTF-8 bytes per line and 8192 bytes total. An empty list hides the lore. Empty bytes clear all this plugin's overrides for this viewer. |
 
 Returns 0 on success.
+
+## inventory_set_virtual_interactive
+
+Lets players move items in a tracked virtual menu, during the call that opens it. `put` and `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set, it's a menu of buttons, as without this call. `inventory_click` still comes before a click and can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it saves them at each click: closing the menu gives back only what the cursor carries. `conflict` for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the last slot, and `denied` for another plugin's menu or one that's already open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory returned by `inventory_open_virtual`. |
+| `put` | `u64` | The slots players may put items into. |
+| `take` | `u64` | The slots players may take items out of. |
+
+Returns 0 on success.
+
+## crafting_transfer
+
+Queues an atomic transfer of the current client's items into its open vanilla crafting table. Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots participate. Only successful complete placements change the inventories. The server recomputes the result and sends the menu changes. When a reply channel is supplied, the server appends a byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply. `recipe_book_place` comes first, and cancelling it refuses the transfer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `moves` | `bytes` | One to 45 triples of unsigned bytes: source menu slot (1 to 45), destination input slot (1 to 9), and positive count for one set. |
+| `use_max` | `bool` | Place the largest possible number of complete sets. |
+| `reply` | `str` | An optional play payload channel registered by this plugin. |
+| `reply_prefix` | `bytes` | Up to 128 bytes preceding the success byte. Empty when there is no reply channel. |
+
+Returns 0 on success.
+
+## player_item_sequence
+
+Read this plugin's last committed item transaction number for the player. Check in a later call. It is saved with the inventory. A damaged receipt returns bad_layout. With 1024 plugin IDs already recorded, a new ID gets budget_exceeded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose inventory is in scope. |
+
+Result: `i64`. Zero before the first transaction, then the last number committed.
+
+## player_item_transaction
+
+Stage replacements and rewards together in the sender's region command or the first player_use_item handler to set handled to true. Other calls return wrong_phase. A missing or unchanged used slot or invalid request returns bad_argument. Only lack of space returns denied. A stale stack, wrong sequence, duplicate slot or competing write such as after_use returns conflict. Malformed NBT or a damaged receipt returns bad_layout. Receipt and effect limits return budget_exceeded. A failed command, cancelled use or other inventory write can still discard the plan silently. Check player_item_sequence later.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The command sender or the player using the item. |
+| `sequence` | `i64` | The next number starting at one. Retry with the same number. |
+| `request` | `bytes` | An unnamed NBT compound up to 262144 bytes, counting both before and after. The changes list holds 1 to 41 distinct slots. Each row has an Int slot and optional before and after stacks. A missing stack means empty. The optional give list adds 1 to 36 stacks after replacements. A command can send give alone. |
+
+Returns 0 on success.
+
+## item_crafting_remainder
+
+Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with its default components. `not_found` for no remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during load or before the item registries are ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | The ingredient's item registry entry. |
+
+Result: [`handle:registry_entry`](README.md#handles). The remaining item's registry entry.
+
+## item_potion
+
+Read a stack's potion contents, base effects before delivery and displayed color. This applies no effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack as NBT. |
+
+Result: `bytes`. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Empty bytes for a missing component or empty stack.
+
+## trade_price
+
+Quotes the first cost using the same item and price rules as a trading menu. Changes no offer, stock or player. Returns `wrong_phase` during load or before the item registries are ready, and `bad_argument` for an invalid offer or customer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `offer` | `bytes` | A trades provider's nameless NBT list with exactly one offer, up to 1 MiB. |
+| `villager` | `bool` | Recalculate the special price for a villager's customer. False uses the saved value. |
+| `reputation` | `i32` | Reputation with this villager. Use 0 for a saved price. |
+| `hero` | `i32` | Hero of the Village amplifier from 0 to 255, or -1 for no effect. Use -1 for a saved price. |
+
+Result: `i32`. Number of items in the first cost, from 1 to the stack limit.
+
+## enchantment_conflicts
+
+Whether the enchantments are the same or either excludes the other. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | The first enchantment. |
+| `second` | [`handle:registry_entry`](README.md#handles) | The second enchantment. |
+
+Returns 1 for yes and 0 for no.
+
+## enchantment_supports
+
+Whether the enchantment supports this item type under the current rules. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | The enchantment. |
+| `item` | [`handle:registry_entry`](README.md#handles) | The item type. |
+| `primary` | `bool` | Also require a primary item for level-based selection. |
+
+Returns 1 for yes and 0 for no.
+
+## item_enchantment_preview
+
+Selects enchantments without applying them or using a player's seed. Ignores existing levels. Returns `wrong_phase` during load and `not_found` for a missing tag.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | A nonempty stack as NBT, including any change to `enchantable`. |
+| `cost` | `i32` | The cost in levels before random adjustment, 1 to 238609311. |
+| `seed` | `i64` | The seed for a fresh legacy random source. |
+| `tag` | `str` | An enchantment tag without `#`, or an empty string for all enchantments. |
+
+Result: `bytes`. An NBT list in selection order. Each compound has a string `id` and an Int `level`. The list is empty if nothing qualifies.
+
+## item_defaults
+
+The registered defaults of an item type, before any stack overrides or removals. Returns `wrong_phase` in `on_load`, including on plugin reload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | The item type. |
+
+Result: `bytes`. A binary NBT compound keyed by full component ID.
+
+## player_drop_slot
+
+Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A second drop, grant, item transaction or write to the sender's inventory in either order returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound item, `wrong_phase` where the command runs inside another drop or inventory change, `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the drop. It's refused as `changed` if the sender moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also by the command itself. See `player_drop_result`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player running this command. |
+| `request` | `i64` | A positive number chosen by the plugin to match the result. Reusing it does not prevent another drop. |
+| `slot` | `u32` | An inventory slot from 0 to 40, including armor and the other hand. |
+| `amount` | `i32` | How many to remove, at least one and capped at the amount available. Editing the offered item leaves this number alone. |
+| `scatter` | `bool` | True scatters the item in a random direction. False throws it where the player looks. |
+
+Returns 0 on success.
+
+## player_drop_stack
+
+Stage a new stack for the command sender to drop without taking it from their inventory. Shares the limit and checks of `player_drop_slot`. A successful call only queues the request.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player running this command. |
+| `request` | `i64` | A positive number chosen by the plugin to match the result. Reusing it does not prevent another drop. |
+| `stack` | `bytes` | One unnamed item compound, up to 262144 bytes. The stack must fit its own limit. |
+| `scatter` | `bool` | True scatters the item in a random direction. False throws it where the player looks. |
+
+Returns 0 on success.
+
+## item_compost_chance
+
+The chance, from 0 to 1, that one item of a stack adds a layer to a composter. Follows the stack's `compostable` component and the loaded data packs. A composter with 7 or more layers takes nothing, so its chance is 0. Returns `not_found` for an empty stack or an item that composters don't take, `unsupported` if a data pack makes the chance depend on more than the composter's block state, `bad_argument` for an invalid stack or state, and `wrong_phase` during the load. Malformed NBT or extra bytes after it give `bad_layout`. Only composter states are valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`, as do a named predicate, a `uniform` or `binomial` whose limits or tries are drawn themselves, and a `binomial` whose `p` isn't a plain number.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The item stack as NBT. |
+| `state` | `u32` | The composter's block state. In vanilla an empty one always gains the first layer. |
+
+Result: `f64`. The chance. 0 also means an item that composters take without ever gaining a layer.

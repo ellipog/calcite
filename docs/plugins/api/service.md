@@ -1,6 +1,6 @@
 ---
 title: Services
-description: The calcite_v1 functions in the service group.
+description: Offer functions to other plugins under a name and a version, and call the ones they offer.
 ---
 
 # Services
@@ -34,7 +34,7 @@ Finds another plugin's service by a version requirement.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 95 | 1.0 | region, global, net | `messaging` | `services` | version-resilient |
+| 95 | 1.0 | region, global, net, server, live | `messaging` | `services` | version-resilient |
 
 ```c
 int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* version_ptr, size_t version_len, uint64_t* out);
@@ -54,7 +54,7 @@ Calls a function of another plugin's service, in the caller's scope. What the se
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 96 | 1.0 | region, global, net | `messaging` | `services` | version-resilient |
+| 96 | 1.0 | region, global, net, server, live | `messaging` | `services` | version-resilient |
 
 ```c
 int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
@@ -67,3 +67,21 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 | `input` | `bytes` | The arguments, as the service defines them. |
 
 Result: `bytes`. The result, as the service defines it.
+
+## plugin_services
+
+Lists an enabled plugin's services in export order. Reading the list takes no handle and records no version requirement. During a reload it shows the old services until the replacement takes over. `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | version-resilient |
+
+```c
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `plugin` | `str` | The exporting plugin's ID. |
+
+Result: `str`. One `name version` per line, without build metadata. Skip anything a row has after them, as later versions may add more. Empty if the plugin exports no services.

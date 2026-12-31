@@ -8,12 +8,13 @@ import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
+import nbt.tag.{Tag as NbtTag}
 import pack.resources.{KnownPack}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, STATUS_OK}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.compression.{compress}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ResourcePackAction, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, LinkKind, ParticleStatus, ResourcePackAction, ServerLink, ServerboundClientInformation, ServerboundKeepAlive, ServerboundResourcePack}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ServerboundAcceptCodeOfConduct, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
@@ -30,6 +31,10 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import std.fs.{append, make_dir_all, write}
 import std.net.{Net, Conn, Event}
+import std.time.{Instant}
+
+// How long a client waits for the server to close its connection.
+const CLOSE_SECS: f64 = 30.0
 
 fn check(got: String, want: String) {
     if got != want {
@@ -221,6 +226,25 @@ impl Rig {
         }
     }
 
+    // The server closed the client's connection, and nothing's left to read. The close comes after
+    // the last packet, so on a busy machine `settle` can end between the two (CAL-3006).
+    fn closes(mut self) {
+        let start = unsafe { Instant.now() }
+        while not self.client.closed and unsafe { Instant.now() }.secs_since(start) < CLOSE_SECS {
+            self.settle()
+        }
+        check(self.client.next(), "closed")
+    }
+
+    // `closes`, for the `i`th of the others.
+    fn other_closes(mut self, i: usize) {
+        let start = unsafe { Instant.now() }
+        while not self.others[i].closed and unsafe { Instant.now() }.secs_since(start) < CLOSE_SECS {
+            self.settle()
+        }
+        check(self.others[i].next(), "closed")
+    }
+
     // Another client logs in as `name`, and is in configuration, as `joined`'s first; its index
     // in `others`.
     fn log_in(mut self, name: String) -> usize {
@@ -291,7 +315,16 @@ fn joined(configuration: own Configuration) -> Rig {
 // `joined`, on a server with room for `max_players`.
 fn joined_with(configuration: own Configuration, max_players: i32) -> Rig {
     let net = Net.new()!
-    let server = new_server(Link.record(net), configuration, max_players)
+    var rig = at_hello(net, Link.record(net), configuration, max_players)
+    rig.tick(50)
+    check(rig.client.next()[..2], "2:")
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.client.state = State.Configuration
+    return rig
+}
+
+fn at_hello(net: Net, link: own Link, configuration: own Configuration, max_players: i32) -> Rig {
+    let server = new_server(link, configuration, max_players)
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
     var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login }, others: [], now: 0, port: port, max_players: max_players }
@@ -299,11 +332,60 @@ fn joined_with(configuration: own Configuration, max_players: i32) -> Rig {
     let intention = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     rig.client.send(net, packet(intention, State.Handshake))
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
-    rig.tick(50)
+    return rig
+}
+
+// A waking server can negotiate before the next tick, but only that tick
+// places the player in the world. Recording keeps ordinary packet timing.
+fn login_wake() {
+    let net = Net.new()!
+    var rig = at_hello(net, Link.live(net), plain(), 20)
+    assert(rig.server.begin_login_wake())
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
     check(rig.client.next()[..2], "2:")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     rig.client.state = State.Configuration
-    return rig
+    opening(mut rig)
+    rig.send(config(ServerboundSelectKnownPacks { packs: [core()] }))
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
+    for want in registry_data() {
+        check(rig.client.next(), want)
+    }
+    // A new player still needs the ordinary spawn search.
+    rig.tick(50)
+    check(rig.client.next(), "3:")
+    rig.client.state = State.Play
+    rig.send(config(ServerboundFinishConfiguration {}))
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
+    check(rig.client.next(), "nothing")
+    rig.tick(50)
+    let login = "{clientbound_id(State.Play, "login")}:"
+    check(rig.client.next()[..login.len()], login)
+
+    let other = Net.new()!
+    var recording = at_hello(other, Link.record(other), plain(), 20)
+    assert(not recording.server.begin_login_wake())
+    recording.server.prepare_waking_player(recording.now)
+    recording.settle()
+    check(recording.client.next(), "nothing")
+    recording.tick(50)
+    check(recording.client.next()[..2], "2:")
+
+    // Two clients waiting together must both go through the ordinary tick.
+    let pair = Net.new()!
+    var busy = at_hello(pair, Link.live(pair), plain(), 20)
+    assert(busy.server.begin_login_wake())
+    let alex = busy.hello("Alex")
+    busy.server.prepare_waking_player(busy.now)
+    busy.settle()
+    check(busy.client.next(), "nothing")
+    check(busy.others[alex].next(), "nothing")
+    busy.tick(50)
+    check(busy.client.next()[..2], "2:")
+    check(busy.others[alex].next()[..2], "2:")
 }
 
 // The player as the configuration listener logs them: their name and UUID.
@@ -418,7 +500,7 @@ fn timeout() {
     // Unanswered when the next is due.
     rig.tick(15000)
     check(rig.client.next(), translated("disconnect.timeout"))
-    check(rig.client.next(), "closed")
+    rig.closes()
     // Its listener logs it in the next tick's connections, as its channel closed after this
     // tick's looked (D445).
     rig.tick(50)
@@ -429,7 +511,7 @@ fn timeout() {
     opening(mut other)
     other.send(config(ServerboundKeepAlive { challenge: 0 }))
     check(other.client.next(), translated("disconnect.timeout"))
-    check(other.client.next(), "closed")
+    other.closes()
     rig.replays(plain())
     other.replays(plain())
 }
@@ -449,7 +531,7 @@ fn closed() {
     check(rig.client.next(), "nothing")
     rig.tick(50)
     check(rig.client.next(), translated("disconnect.timeout"))
-    check(rig.client.next(), "closed")
+    rig.closes()
     rig.tick(50)
     check(rig.logs(), "{steve()} lost connection: disconnect.timeout|")
     rig.replays(plain())
@@ -474,20 +556,18 @@ fn generic(exception: String) -> String {
 }
 
 fn wrong_times() {
-    // Finishing before configuration has ended is logged as the next tick runs it, and as the
-    // play protocol's never set up, what the client sends after it isn't read (CAL-150).
+    // Finishing before configuration has ended fails as the next tick runs it, which is logged
+    // and disconnects the client (CAL-3028).
     var rig = joined(plain())
     opening(mut rig)
     rig.send(config(ServerboundFinishConfiguration {}))
     check(rig.logs(), "")
     rig.tick(50)
-    check(rig.logs(), "Failed to handle packet net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket, suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: synchronize_registries, requested: join_world|")
-    rig.send(config(ServerboundSelectKnownPacks { packs: [core()] }))
-    rig.tick(50)
-    check(rig.client.next(), "nothing")
-    check(rig.logs(), "")
-    // A second answer in the tick of the first gets the registries again, then is logged, as
-    // the spawn's being prepared.
+    check(rig.client.next(), translated("disconnect.packetError"))
+    rig.closes()
+    check(rig.logs(), "Failed to handle packet net.minecraft.network.protocol.configuration.ServerboundFinishConfigurationPacket, suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: synchronize_registries, requested: join_world|{steve()} lost connection: disconnect.packetError|")
+    // A second answer in the tick of the first gets the registries again, then fails, as the
+    // spawn's being prepared.
     var twice = joined(plain())
     opening(mut twice)
     twice.send(config(ServerboundSelectKnownPacks { packs: [core()] }))
@@ -499,17 +579,25 @@ fn wrong_times() {
     for want in registry_data() {
         check(twice.client.next(), want)
     }
-    check(twice.logs(), "Failed to handle packet ServerboundSelectKnownPacks[knownPacks=[minecraft:core:26.4.1]], suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: prepare_spawn, requested: synchronize_registries|")
-    check(twice.client.next(), "3:")
-    // Accepting a code of conduct there isn't is an exception as the packet's read, which ends
-    // the connection.
-    twice.send(config(ServerboundAcceptCodeOfConduct {}))
+    check(twice.client.next(), translated("disconnect.packetError"))
+    twice.closes()
+    check(twice.logs(), "Failed to handle packet ServerboundSelectKnownPacks[knownPacks=[minecraft:core:26.4.1]], suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: prepare_spawn, requested: synchronize_registries|{steve()} lost connection: disconnect.packetError|")
+    // So does accepting a code of conduct there isn't, which 26.4 handles in the tick too.
+    var once = joined(plain())
+    opening(mut once)
+    once.send(config(ServerboundSelectKnownPacks { packs: [core()] }))
+    once.tick(50)
+    for want in registry_data() {
+        check(once.client.next(), want)
+    }
+    check(once.client.next(), "3:")
+    once.send(config(ServerboundAcceptCodeOfConduct {}))
     let problem = String("java.lang.IllegalStateException: Unexpected request for task finish, current task: join_world, requested: server_code_of_conduct")
-    // Its listener logs it in the tick's connections (D445).
-    twice.tick(50)
-    check(twice.client.next(), generic(problem))
-    check(twice.client.next(), "closed")
-    check(twice.logs(), "{steve()} lost connection: Error: Internal Exception: {problem}|")
+    check(once.client.next(), "nothing")
+    once.tick(50)
+    check(once.client.next(), translated("disconnect.packetError"))
+    once.closes()
+    check(once.logs(), "Failed to handle packet ServerboundAcceptCodeOfConductPacket[], suppressing error\n{problem}|{steve()} lost connection: disconnect.packetError|")
 
     // A client without the vanilla pack is sent every entry's contents, as one is that answers
     // with packs it wasn't asked about.
@@ -539,7 +627,7 @@ fn wrong_times() {
     cookie.send(config(ServerboundCookieResponse { key: id("x"), payload: none }))
     cookie.tick(50)
     check(cookie.client.next(), translated("multiplayer.disconnect.unexpected_query_response"))
-    check(cookie.client.next(), "closed")
+    cookie.closes()
     check(cookie.logs(), "{steve()} lost connection: multiplayer.disconnect.unexpected_query_response|")
 
     // A packet that can't be read: a known packs answer whose count is cut off.
@@ -547,7 +635,7 @@ fn wrong_times() {
     opening(mut broken)
     broken.send([7, 128])
     check(broken.client.next(), generic("io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:select_known_packs'"))
-    check(broken.client.next(), "closed")
+    broken.closes()
     rig.replays(plain())
     twice.replays(plain())
     cookie.replays(plain())
@@ -568,6 +656,90 @@ fn reoffered() {
     assert(c.synced == full, "the entries with none offered")
     c.reoffer(registries(), [core()])!
     assert(c.offer == offered and c.synced == synced, "the offer and entries offered again")
+}
+
+// A tag of the dialogs in `c`'s tags, or none where they have none of that name.
+fn shown_in(c: Configuration, regs: Registries, name: str) -> String {
+    for r in c.tags_of(regs).registries {
+        if not r.registry.is_named("dialog") { continue }
+        for t in r.tags {
+            if t.name.is_named(name) { return "{t.ids}" }
+        }
+    }
+    return String("none")
+}
+
+fn dialog(title: str) -> NbtTag {
+    var fields = JavaHashMap<String, NbtTag>()
+    fields.insert(String("title"), NbtTag.Str(String(title)))
+    return NbtTag.Compound(fields)
+}
+
+// Plugins' dialogs come after the packs' own, and are in the tags the client's pause screen and quick actions
+// show; and they're there still after what makes them anew.
+fn pause_dialogs() {
+    let mine: List<(String, NbtTag)> = [(String("a:pause"), dialog("A")), (String("b:pause"), dialog("B é"))]
+    var c = plain()
+    check(shown_in(c, registries(), "quick_actions"), "none")
+    let before = c.synced.copy()
+    c.ensure_compressed(true, 1)
+    c.set_dialogs(registries(), mine.copy())!
+    var entries = String()
+    for (name, tag) in mine {
+        var w = Writer.new()
+        w.nbt(tag)
+        entries.push_str("{s(name)}01{hex(w.into_bytes())}")
+    }
+    let now = "{c.synced[1][0]}:{hex(c.synced[1][1..].copy())}"
+    check(now, "7:{s("minecraft:dialog")}02{entries}")
+    assert(c.synced[0] == before[0] and c.synced[2] != before[2] and c.synced.len() == 3, "what else the dialogs change")
+    assert(c.compressed_at(true, 1, 1) == none or c.compressed_at(true, 1, 1)!.value == compress(c.synced[1], 1)!, "the packet as it was, compressed")
+    let sent = c.synced[1].copy()
+    let tags = c.synced[2].copy()
+    let full = c.build_full(registries())
+    assert(full[1] == sent and full[2] == tags, "the dialogs for a client that knows no pack")
+    assert(c.without_dialogs(registries()).synced == before and c.synced[1] == sent, "what a hot restart compares")
+    c.set_dialogs(registries(), [])!
+    assert(c.synced == before, "the dialogs taken away")
+    c.set_dialogs(registries(), mine.copy())!
+    c.retag(registries())
+    assert(c.synced[1] == sent and c.synced[2] == tags, "the dialogs after a reload")
+    c.reoffer(registries(), [])!
+    assert(c.synced[1] == sent and c.synced[2] == tags, "the dialogs with other packs offered")
+    var custom = PluginRegistries.of(registries(), 0)
+    custom.freeze()
+    let next = c.with_registry_reload(registries(), Shared(custom))!
+    assert(next.synced[1] == sent and next.synced[2] == tags and next.full[1] == sent and next.full[2] == tags, "the dialogs with the registries read again")
+    for name in ["pause_screen_additions", "quick_actions"] { check(shown_in(c, registries(), name), "[0, 1]") }
+
+    // A data pack's own dialogs stay where they are, and what it shows there too.
+    var regs = registries()
+    var theirs = Registry.new(id("dialog"), true)
+    theirs.add(id("server_links"), some(0))
+    theirs.add(id("rules"), some(0))
+    theirs.contents = [cat(String("x")), cat(String("y"))]
+    theirs.tags.push(Tag { name: id("pause_screen_additions"), values: [1] })
+    regs.synced[1] = theirs.copy()
+    let packs: List<KnownPack?> = [some(core())]
+    var bare = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    bare.set_dialogs(regs, mine.copy())!
+    check("{shown_in(bare, regs, "pause_screen_additions")} {shown_in(bare, regs, "quick_actions")}", "[1, 2, 3] [2, 3]")
+    // And the server's links, which the client has a button for only while there's nothing else.
+    let link = ServerLink { kind: LinkKind.Known(0), link: "https://example.com" }
+    var linked = Configuration.new("calcite", [link], [id("vanilla")], regs, packs)
+    check("{shown_in(linked, regs, "pause_screen_additions")}", "[1]")
+    linked.set_dialogs(regs, mine.copy())!
+    check("{shown_in(linked, regs, "pause_screen_additions")} {shown_in(linked, regs, "quick_actions")}", "[1, 2, 3, 0] [2, 3]")
+    // One of the first's name is a pack's to say.
+    theirs.add(Identifier.parse("a:pause")!, none)
+    theirs.contents.push(cat(String("z")))
+    regs.synced[1] = theirs.copy()
+    var named = Configuration.new("calcite", [], [id("vanilla")], regs, packs)
+    let packed = named.synced[1].copy()
+    named.set_dialogs(regs, [mine[0].copy()])!
+    assert(named.synced[1] == packed, "a pack's own dialog")
+    named.set_dialogs(regs, mine.copy())!
+    check("{shown_in(named, regs, "pause_screen_additions")}", "[1, 2, 3]")
 }
 
 fn reloaded_registries() {
@@ -594,6 +766,9 @@ fn reloaded_registries() {
     let extra = "{s(String("fixture:extra"))}010a00"
     check(hex(next.synced[2]), "{prefix}00{extra}")
     check(hex(next.full[2]), "{prefix}010a00{extra}")
+    let loaded = frozen.value.with_synced(Shared(regs.copy()))!
+    let from_world = before.with_registry_reload(loaded.value, frozen)!
+    assert(from_world.synced == next.synced and from_world.full == next.full, "one copy of the plugin's damage type")
     before.reoffer(regs, [])!
     let no_pack = before.with_registry_reload(regs, frozen)!
     assert(no_pack.synced == no_pack.full)
@@ -656,6 +831,8 @@ fn tasks() {
     accept_packs(mut rig)
     check(rig.client.next(), "20:{s("Soyez gentils.")}")
     rig.send(config(ServerboundAcceptCodeOfConduct {}))
+    check(rig.client.next(), "nothing")
+    rig.tick(50)
     let push = "9:00000000000000010000000000000002{s("https://example.com/pack.zip")}00010108{n("Please")}"
     check(rig.client.next(), push)
     // Steps on the way don't finish the task; the client being done with the pack does.
@@ -666,10 +843,12 @@ fn tasks() {
     rig.send(config(ServerboundResourcePack { pack: Uuid.new(1, 2), action: ResourcePackAction.SuccessfullyLoaded }))
     rig.tick(50)
     check(rig.client.next(), "3:")
-    // Another answer, with no task waiting for one, is logged.
+    // Another answer, with no task waiting for one, fails (CAL-3028).
     rig.send(config(ServerboundResourcePack { pack: Uuid.new(1, 2), action: ResourcePackAction.Discarded }))
     rig.tick(50)
-    check(rig.logs(), "Failed to handle packet ServerboundResourcePackPacket[id=00000000-0000-0001-0000-000000000002, action=DISCARDED], suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: join_world, requested: server_resource_pack|")
+    check(rig.client.next(), translated("disconnect.packetError"))
+    rig.closes()
+    check(rig.logs(), "Failed to handle packet ServerboundResourcePackPacket[id=00000000-0000-0001-0000-000000000002, action=DISCARDED], suppressing error\njava.lang.IllegalStateException: Unexpected request for task finish, current task: join_world, requested: server_resource_pack|{steve()} lost connection: disconnect.packetError|")
 
     // A required pack declined ends the connection.
     var declined = joined(pack(true))
@@ -677,11 +856,12 @@ fn tasks() {
     accept_packs(mut declined)
     check(declined.client.next()[..3], "20:")
     declined.send(config(ServerboundAcceptCodeOfConduct {}))
+    declined.tick(50)
     check(declined.client.next()[..2], "9:")
     declined.send(config(ServerboundResourcePack { pack: Uuid.new(1, 2), action: ResourcePackAction.Declined }))
     declined.tick(50)
     check(declined.client.next(), translated("multiplayer.requiredTexturePrompt.disconnect"))
-    check(declined.client.next(), "closed")
+    declined.closes()
     check(declined.logs(), "Disconnecting Steve due to resource pack 00000000-0000-0001-0000-000000000002 rejection|{steve()} lost connection: multiplayer.requiredTexturePrompt.disconnect|")
 
     // One that isn't required may be declined, which finishes the task.
@@ -691,6 +871,7 @@ fn tasks() {
     // With no language from the client, the code of conduct is the default's, `en_us`.
     check(optional.client.next(), "20:{s("Be kind.")}")
     optional.send(config(ServerboundAcceptCodeOfConduct {}))
+    optional.tick(50)
     check(optional.client.next()[..2], "9:")
     optional.send(config(ServerboundResourcePack { pack: Uuid.new(1, 2), action: ResourcePackAction.Declined }))
     optional.tick(50)
@@ -750,7 +931,7 @@ fn rechecked() {
     var dupe = joined(plain())
     let o = both_configure(mut dupe, String("Steve"))
     check(dupe.others[o].next(), played_out("multiplayer.disconnect.duplicate_login"))
-    check(dupe.others[o].next(), "closed")
+    dupe.other_closes(o)
     dupe.tick(50)
     check(dupe.logs(), "{steve()} lost connection: multiplayer.disconnect.duplicate_login|")
     dupe.replays(plain())
@@ -758,7 +939,7 @@ fn rechecked() {
     var full = joined_with(plain(), 1)
     let a = both_configure(mut full, String("Alex"))
     check(full.others[a].next(), played_out("multiplayer.disconnect.server_full"))
-    check(full.others[a].next(), "closed")
+    full.other_closes(a)
     full.tick(50)
     check(full.logs(), "Alex (36532b5e-c442-3dbb-a24c-c7e55d0f979a) lost connection: multiplayer.disconnect.server_full|")
     full.replays(plain())
@@ -797,7 +978,7 @@ fn duplicate_login() {
     rig.tick(50)
     let sent = drained(mut rig.client)
     check(sent[sent.len() - 1], played_out("multiplayer.disconnect.duplicate_login"))
-    check(rig.client.next(), "closed")
+    rig.closes()
     check(rig.others[o].next(), "nothing")
     check(rig.logs(), "")
     rig.tick(50)
@@ -816,8 +997,10 @@ pub fn main() {
     tasks()
     rechecked()
     reoffered()
+    pause_dialogs()
     reloaded_registries()
     dropped_full_compression()
     duplicate_login()
+    login_wake()
     println("ok")
 }

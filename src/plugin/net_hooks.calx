@@ -14,18 +14,20 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
+import plugin.abi_v1.{NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED as ABI_FRAME_DIRECTION_CLOSED, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.block_views.{BlockView}
 import plugin.registries.{RemapTable, decode_fallback}
 import protocol.configuration.{ClientboundFinishConfiguration, ConfigurationIn}
-import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundBundleDelimiter, ClientboundStartConfiguration, PlayIn}
 import protocol.state.{Bound, State}
 import protocol.status.{StatusIn}
 import protocol.wire.{Reader, Writer}
-import resources.identifier.{Identifier}
+import resources.identifier.{Identifier, valid_path}
+import world.light_again.{LightAgain, add_light}
 import std.panic.{isolate_owned}
 
 /// The largest custom payload a plugin can send, as vanilla's `ClientboundCustomPayloadPacket`
@@ -37,6 +39,10 @@ pub const MAX_FRAME_BODY: usize = 2097152
 
 /// The largest per-connection private state buffer a plugin can store (256 KiB).
 pub const MAX_CONN_STATE: usize = 262144
+
+/// The most chunks of a connection that wait to be sent once more by themselves,
+/// `connection_resend_chunk`. With more, all it has are sent, as `connection_resend` does.
+pub const MAX_RESEND_CHUNKS: usize = 1024
 
 /// Direction value packed in `CALL_KIND_FRAME`'s target when a claimed connection closes.
 pub const FRAME_DIRECTION_CLOSED: u32 = ABI_FRAME_DIRECTION_CLOSED
@@ -75,6 +81,11 @@ pub interface NetPlugins {
     /// connection `connection`, a `connection` handle, with `kind` a `CALL_KIND_*` and `target`
     /// and `input` as it says, and gives back what the plugin's host calls asked for.
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions
+
+    /// The same call with the source of its input. Zero for a packet or frame.
+    fn call_input(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>, payload_kind: u32) -> NetActions {
+        return self.call(plugin, kind, target, connection, input)
+    }
 
     fn in_state(mut self, state: u32) {}
     fn enabled(self, plugin: u32) -> bool { return true }
@@ -432,13 +443,16 @@ fn reads_play(r: own Reader) -> bool {
 
 /// A custom payload the network is to send, in the connection's state: a login query in login,
 /// with its transaction ID, and `custom_payload` after. Or, where `packet` is set, a packet
-/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069).
+/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069). Or, where
+/// `folder` is set, the registry `channel` with the packs' files in `folder`,
+/// `pack_registry_send`, which the network reads as it sends it (CAL-2676).
 pub struct Outgoing {
     pub state: u32
     pub channel: String
     pub payload: List<u8>
     pub transaction: i32 = 0
     pub packet: bool = false
+    pub folder: String? = none
 }
 
 /// How many clientbound packets configuration and play have in protocol 779: the IDs from 0 up to
@@ -470,6 +484,16 @@ pub fn sendable(state: u32, packet: u32, len: usize) -> i32 {
     return STATUS_OK
 }
 
+/// Whether `folder` can be a folder of a pack's `data/<namespace>/`, for `pack_registry_send`:
+/// names of what a path in a pack is made of, with `/` between them (CAL-2676).
+pub fn valid_folder(folder: String) -> bool {
+    if not valid_path(folder) { return false }
+    for name in folder.split("/") {
+        if name.is_empty() or name == "." or name == ".." { return false }
+    }
+    return true
+}
+
 /// The packet `packet_send` sends: `packet`'s ID and then `data`, its body, as the network queues
 /// a packet.
 pub fn packet_bytes(packet: u32, data: List<u8>) -> List<u8> {
@@ -487,6 +511,13 @@ pub struct Finish {
     pub reason: List<u8>
 }
 
+pub struct CraftingTransfer {
+    pub moves: List<u8>
+    pub use_max: bool
+    pub reply: String
+    pub reply_prefix: List<u8>
+}
+
 /// An ordered transport, frame, disconnect or login-completion operation queued by a net call.
 pub enum FrameOp {
     EmitOut(List<u8>)
@@ -495,6 +526,7 @@ pub enum FrameOp {
     SetCompression(i32)
     Disconnect(List<u8>)
     CompleteLogin(List<u8>)
+    CraftingTransfer(CraftingTransfer)
 }
 
 /// The outcome of handing one raw wire frame to a connection's translator plugin.
@@ -532,6 +564,19 @@ pub struct NetActions {
     pub protocol_override: i32? = none
     /// Whether the server moves what the connection's player steers, `connection_server_steers`.
     pub server_steers: bool? = none
+    /// Whether the connection's clicks tell of stacks without components by item and count alone,
+    /// `connection_clicks_by_item`.
+    pub clicks_by_item: bool? = none
+    /// Whether one click of the connection's client uses one thing, `connection_use_once`.
+    pub use_once: bool? = none
+    /// Whether the connection's client is sent the chunks it has once more,
+    /// `connection_resend`.
+    pub resend: bool = false
+    /// The single chunks the connection's client is sent once more, packed as `ChunkPos.pack` does,
+    /// `connection_resend_chunk`.
+    pub resend_chunks: List<i64> = List<i64>()
+    /// The light the connection's client is sent once more, `connection_resend_light`.
+    pub resend_light: List<LightAgain> = List<LightAgain>()
     /// Private per-connection state update from `connection_state_write`.
     pub state_write: List<u8>? = none
     /// Ordered frame/transport/login/disconnect ops from `frame_emit`, `connection_set_encryption`,
@@ -580,6 +625,22 @@ pub fn apply_conn_actions(con: mut ConnHooks, plugin: u32, actions: NetActions) 
     if let on = actions.server_steers {
         con.server_steers = on
     }
+    if let on = actions.clicks_by_item {
+        con.clicks_by_item = on
+    }
+    if let on = actions.use_once {
+        con.use_once = on
+    }
+    if actions.resend {
+        con.resend = true
+    }
+    for k in actions.resend_chunks {
+        if con.resend_chunks.any(|a| a.key == k and a.told == none) { continue }
+        if con.resend_chunks.len() < MAX_RESEND_CHUNKS { con.resend_chunks.push(AskedChunk { key: k }) } else { con.resend = true }
+    }
+    for l in actions.resend_light {
+        if not add_light(mut con.resend_light, l) { con.resend = true }
+    }
     for op in actions.frame_ops {
         con.frame_ops.push(op.copy())
     }
@@ -627,6 +688,13 @@ impl NetActions {
     /// which `sendable` passed, sent with the call's custom payloads in the order they came.
     pub fn send_packet(mut self, state: u32, packet: u32, data: List<u8>) -> i32 {
         self.sends.push(Outgoing { state: state, channel: String(), payload: packet_bytes(packet, data), packet: true })
+        return STATUS_OK
+    }
+
+    /// `pack_registry_send` to a connection in configuration: the registry `registry` with the
+    /// packs' files in `folder`, both of them valid (CAL-2676).
+    pub fn send_registry(mut self, registry: String, folder: String) -> i32 {
+        self.sends.push(Outgoing { state: PROTOCOL_STATE_CONFIGURATION, channel: registry.copy(), payload: List<u8>(), folder: some(folder.copy()) })
         return STATUS_OK
     }
 
@@ -688,10 +756,13 @@ impl NetActions {
 
 /// The handshake as the hooks read it: what the client sent, its host without the markers a
 /// modded client or a proxy puts after it, and those markers, such as NeoForge's and Forge's
-/// `FML3` or `FORGE`, split at NUL bytes.
+/// `FML3` or `FORGE`, split at NUL bytes; nor the connection's properties, which a client puts
+/// after a `?` since 26.4, but for the host its player typed (CAL-2805).
 pub struct HandshakeInfo {
     pub protocol: i32
     pub host: String
+    /// The host the player typed, `ConnectionDetails.typed_host`.
+    pub typed_host: String
     pub port: u16
     pub intention: ClientIntent
     pub markers: List<String>
@@ -702,8 +773,9 @@ pub struct HandshakeInfo {
 impl HandshakeInfo {
     /// The handshake `p` is.
     pub fn of(p: ClientIntention) -> HandshakeInfo {
-        let (host, markers) = split_host(p.host_name)
-        return HandshakeInfo { protocol: p.protocol_version, host: host, port: p.port, intention: p.intention, markers: markers }
+        let (sent, markers) = split_host(p.host_name)
+        let details = ConnectionDetails.from_intent(sent, i32(p.port))
+        return HandshakeInfo { protocol: p.protocol_version, host: details.host.copy(), typed_host: details.typed_host(), port: p.port, intention: p.intention, markers: markers }
     }
 
     /// Whether the client put `marker` after its host, as a Forge client puts `FML3`.
@@ -727,6 +799,15 @@ pub enum TaskStep {
     Refused(List<u8>)
 }
 
+/// A chunk a plugin asked to have sent once more, `connection_resend_chunk` (D2675).
+pub struct AskedChunk {
+    /// Where it is, packed as `ChunkPos.pack` does.
+    pub key: i64
+    /// The dimension it was asked for in and how much light had been told there by then,
+    /// `light_told`, once the sender has looked at it.
+    pub told: (usize, u64)? = none
+}
+
 /// What the hooks keep of one connection. `client_channels` holds the channels the client
 /// announced in `minecraft:register` (up to `MAX_CLIENT_CHANNELS`, each at most
 /// `MAX_CHANNEL_NAME` bytes); when a configuration task starts, those names NUL-joined are
@@ -739,8 +820,15 @@ pub struct ConnHooks {
     pub client_channels: Set<String> = Set<String>()
     /// The IDs its client is sent, where its mods number a registry's entries differently.
     pub remap: RemapTable = RemapTable()
+    /// The registries whose `remap` changed since its client was last sent the tags in
+    /// configuration, which name their entries by those IDs.
+    pub remapped: Set<u32> = Set<u32>()
     /// What the network is to send it, in order.
     pub outbox: List<Outgoing> = List<Outgoing>()
+    /// The registries `pack_registry_send` sent it since its configuration started, each with its
+    /// folder: the client takes the entries of a registry sent twice for more of them, and fails
+    /// on their names (CAL-2676).
+    pub pack_registries: LinkedMap<String, String> = LinkedMap<String, String>()
     /// When the running configuration task started, in milliseconds on the network's clock, or
     /// none.
     pub task_started_at: i64? = none
@@ -764,10 +852,29 @@ pub struct ConnHooks {
     pub translator: u32? = none
     /// `TranslateFlag` bitmask set by `connection_translate`.
     pub translate_flags: u32 = 0
+    /// What the client's handshake said, before any plugin rewrote it, kept where its translator can
+    /// take the connection up again in play, `TranslateFlag.resume`.
+    pub resumes: ClientIntention? = none
     /// Whether the server moves what its player steers, `connection_server_steers`, for a client
     /// that can't: by the keys it says it holds, its look and its riding jumps, as the client
     /// would have, and sent it as to anyone who sees it.
     pub server_steers: bool = false
+    /// Whether a stack its clicks say has no components is compared by item and count alone,
+    /// `connection_clicks_by_item`, for a client whose components can't be told of as the
+    /// server's are.
+    pub clicks_by_item: bool = false
+    /// Whether a use right behind one a block took does nothing, `connection_use_once`, for a
+    /// client that doesn't know the block takes it and goes on to the item or the other hand.
+    pub use_once: bool = false
+    /// Whether its client is to be sent the chunks and items it has once more, `connection_resend`,
+    /// until its sender takes that in.
+    pub resend: bool = false
+    /// The chunks its client is to be sent once more by themselves, `connection_resend_chunk`, until
+    /// light has been through them and its sender takes them in.
+    pub resend_chunks: List<AskedChunk> = List<AskedChunk>()
+    /// The light its client is to be sent once more, `connection_resend_light`, one for each chunk,
+    /// until its sender takes it in.
+    pub resend_light: List<LightAgain> = List<LightAgain>()
     /// Whether `connection_login_complete` advances directly into Configuration.
     pub login_enter_config: bool = true
     /// Per-plugin private connection state (`connection_state_read` / `connection_state_write`).
@@ -953,6 +1060,9 @@ pub struct NetHooks {
     pub server_remap: RemapTable = RemapTable()
     /// What a vanilla client is sent for custom blocks.
     pub block_view: BlockView = BlockView()
+    /// The first of the plugins' own effects' IDs, past every one where there are none. A client is
+    /// only sent those its remapping or the server's gives.
+    pub own_effects: u32 = u32.MAX
     pub registered: Declarations = Declarations()
     /// The interceptions, as `out_key` keys them, whose rejected replacement was reported.
     warned: List<u64> = List<u64>()
@@ -960,6 +1070,9 @@ pub struct NetHooks {
     /// while there's no clientbound interception, so a packet costs one test, and one more each
     /// time what's on for every connection changes, or a plugin with one is disabled.
     pub out_version: u64 = 0
+    // A bit per packet of `ProtocolState` play that some clientbound interception is of, on or off,
+    // from when loading ends.
+    out_play: (u64, u64, u64, u64) = (0, 0, 0, 0)
     // The highest `out_version` the hooks these replaced had, which theirs start past, so a
     // connection's bits from before a reload are never taken for theirs.
     out_base: u64 = 0
@@ -977,21 +1090,39 @@ pub struct NetHooks {
 
 impl NetHooks {
     // The loader owns libraries and heaps, so it cannot be copied into a dyn value.
-    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, con: ConnHooks, input: List<u8>) -> NetActions {
+    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, con: ConnHooks, input: List<u8>, payload_kind: u32 = 0) -> NetActions {
         if let d = mut driver {
             d.in_state(state)
             d.sync_conn(con)
-            return d.call(plugin, kind, target, con.handle, input)
+            return d.call_input(plugin, kind, target, con.handle, input, payload_kind)
         }
         self.plugins.in_state(state)
         self.plugins.sync_conn(con)
-        return self.plugins.call(plugin, kind, target, con.handle, input)
+        return self.plugins.call_input(plugin, kind, target, con.handle, input, payload_kind)
     }
 
     /// Whether any plugin registered a channel, a task or a packet interception: when not, the
     /// network does as vanilla's does, with no other check.
     pub fn active(self) -> bool {
         return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.packets.is_empty()
+    }
+
+    /// Whether a plugin may intercept packets the server sends, so one can't be framed once for
+    /// every client. A channel, a task or a serverbound interception has no say in them. A
+    /// connection's translator and remapping are its own, looked at for each client.
+    pub fn intercepts_sends(self) -> bool {
+        return self.out_version != 0
+    }
+
+    /// Whether a plugin may intercept the packet `packet` sent in play, for any client: what's true of
+    /// no connection where this is false, `sends_hooked`, so the packet can be framed once for all.
+    pub fn intercepts_play(self, packet: i32) -> bool {
+        if self.out_version == 0 or packet < 0 or packet > 255 {
+            return false
+        }
+        let (a, b, c, d) = self.out_play
+        let bits = match packet / 64 { 0 => a, 1 => b, 2 => c, _ => d }
+        return bits & (1u64 << u64.wrap(packet % 64)) != 0
     }
 
     pub fn has_handshake(self) -> bool {
@@ -1024,6 +1155,13 @@ impl NetHooks {
         if not self.registered.frozen {
             self.sort_declarations()
         }
+        var bits = [0u64, 0, 0, 0]
+        for h in self.registered.packets {
+            if h.direction == DIRECTION_CLIENTBOUND and h.state == PROTOCOL_STATE_PLAY {
+                bits[usize(h.packet) / 64] |= 1u64 << u64(h.packet % 64)
+            }
+        }
+        self.out_play = (bits[0], bits[1], bits[2], bits[3])
         if self.out_version != 0 {
             return
         }
@@ -1319,10 +1457,20 @@ impl Declarations {
     /// Resolve a network message target only for its owner in the open state.
     /// Targets index the server's declaration order across all plugins.
     pub fn message_channel(self, plugin: u32, state: u32, target: u64) -> String? {
-        if state > PROTOCOL_STATE_PLAY or target >= u64(self.channels.len()) { return none }
+        if not self.owns_message(plugin, state, target) { return none }
+        return some(self.channels[usize.wrap(target)].name.copy())
+    }
+
+    pub fn owns_message(self, plugin: u32, state: u32, target: u64) -> bool {
+        if state > PROTOCOL_STATE_PLAY or target >= u64(self.channels.len()) { return false }
         let i = usize.wrap(target)
-        if self.channels[i].plugin != plugin or self.channels[i].states & (1u32 << state) == 0 { return none }
-        return some(self.channels[i].name.copy())
+        return self.channels[i].plugin == plugin and self.channels[i].states & (1u32 << state) != 0
+    }
+
+    /// Who owns this exact configuration task, including its generation.
+    pub fn task_owner(self, task: AbiHandle) -> u32? {
+        let at = self.task_index(task) else return none
+        return some(self.tasks[at].plugin)
     }
 
     /// The place of the task `task` names, or none.
@@ -1395,7 +1543,7 @@ impl NetHooks {
             return FrameResult.Disabled
         }
         let target = frame_target(state, direction, packet)
-        let actions = self.dispatch(mut driver, state, plugin, CALL_KIND_FRAME, target, con, data.copy())
+        var actions = self.dispatch(mut driver, state, plugin, CALL_KIND_FRAME, target, con, data)
         if actions.failed {
             return FrameResult.Disabled
         }
@@ -1406,11 +1554,11 @@ impl NetHooks {
         if actions.cancelled {
             return FrameResult.Dropped
         }
-        if let (new_pid, new_body) = actions.frame_replacement {
-            return FrameResult.Replaced(new_pid, new_body.copy())
+        if let (new_pid, new_body) = actions.frame_replacement.take() {
+            return FrameResult.Replaced(new_pid, new_body)
         }
-        if let new_body = actions.replacement {
-            return FrameResult.Replaced(packet, new_body.copy())
+        if let new_body = actions.replacement.take() {
+            return FrameResult.Replaced(packet, new_body)
         }
         return FrameResult.Pass(data)
     }
@@ -1698,6 +1846,49 @@ impl NetHooks {
         self.refresh_out(mut con)
     }
 
+    /// The clientbound interceptions `con`'s connection has a setting of its own for that stands,
+    /// for a hot restart's handoff (CAL-2676): each one's plugin, state and packet, which of the
+    /// plugin's of that packet it is, and whether it's on.
+    pub fn own_settings(self, con: ConnHooks) -> List<(u32, u32, u32, u32, bool)> {
+        var out = List<(u32, u32, u32, u32, bool)>()
+        if con.out_set.is_empty() { return out }
+        for h in self.registered.packets {
+            if h.direction != DIRECTION_CLIENTBOUND { continue }
+            let (on, at) = con.out_set.get(out_key(h.plugin, h.subscription.raw)) else continue
+            if at <= h.set_at { continue }
+            let all = self.nth_of(h.plugin, h.state, h.packet)
+            for nth in 0..all.len() {
+                if all[nth] == h.subscription.raw { out.push((h.plugin, h.state, h.packet, u32.wrap(nth), on)) }
+            }
+        }
+        return out
+    }
+
+    // The subscriptions of plugin `plugin`'s clientbound interceptions of the packet, in order.
+    fn nth_of(self, plugin: u32, state: u32, packet: u32) -> List<u64> {
+        var out = List<u64>()
+        for h in self.registered.packets {
+            if h.direction == DIRECTION_CLIENTBOUND and h.plugin == plugin and h.state == state and h.packet == packet { out.push(h.subscription.raw) }
+        }
+        out.sort()
+        return out
+    }
+
+    /// Puts back one of `own_settings` on a connection a hot restart handed over, where its plugin,
+    /// `plugin` here, still has the interception.
+    pub fn restore_setting(mut self, con: mut ConnHooks, plugin: u32, state: u32, packet: u32, nth: u32, on: bool) {
+        let all = self.nth_of(plugin, state, packet)
+        if usize(nth) < all.len() { self.set_for(mut con, plugin, all[usize(nth)], on) }
+    }
+
+    /// The channels plugins opened, with the states each is open in, for a hot restart's contract
+    /// (CAL-2676).
+    pub fn channel_facts(self) -> List<u8> {
+        var out = List<u8>()
+        for c in self.registered.channels { out.extend("{c.name} {c.states}\n".to_bytes()) }
+        return out
+    }
+
     /// Turns off the clientbound interceptions of the plugins found disabled since (CAL-2072).
     /// With no clientbound interception, one test.
     pub fn prune_out<T: NetPlugins>(mut self, driver: T?) {
@@ -1740,12 +1931,33 @@ impl NetHooks {
     /// its tasks wait to run, in the order they were registered.
     pub fn begin_configuration(self, con: mut ConnHooks) {
         self.announce(mut con, PROTOCOL_STATE_CONFIGURATION)
+        con.pack_registries.clear()
         con.pending.clear()
         for i in 0..self.registered.tasks.len() {
             con.pending.push(i)
         }
         con.current = none
         con.task_started_at = none
+    }
+
+    /// A player already in the world repeats one task after the registries, without
+    /// starting over on the tasks that admitted them.
+    pub fn repeat_task(self, con: mut ConnHooks, plugin: u32, task: AbiHandle) -> bool {
+        let at = self.task_index(task) else return false
+        if self.registered.tasks[at].plugin != plugin or con.current != none or not con.pending.is_empty() { return false }
+        self.repeat_registries(mut con)
+        con.pending.push(at)
+        return true
+    }
+
+    /// Configuration starts over for a player in the world: its client is told the channels open in
+    /// it, and gets the registries plugins sent it before, as it builds them all again.
+    pub fn repeat_registries(self, con: mut ConnHooks) {
+        self.announce(mut con, PROTOCOL_STATE_CONFIGURATION)
+        for (registry, folder) in con.pack_registries.copy() {
+            con.outbox.push(Outgoing { state: PROTOCOL_STATE_CONFIGURATION, channel: registry.copy(), payload: List<u8>(), folder: some(folder.copy()) })
+        }
+        con.pack_registries.clear()
     }
 
     /// Play starts for `con`: its client is told the channels open in play.
@@ -1774,7 +1986,7 @@ impl NetHooks {
             }
             con.current = some(at)
             con.task_started_at = some(now_ms)
-            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, con.announced_channels())
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, con.announced_channels(), NET_PAYLOAD_KIND_TASK_START)
             self.apply_settings(mut con, task.plugin, actions)
             match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
@@ -1835,7 +2047,7 @@ impl NetHooks {
                     var w = Writer.new()
                     w.string(name, 32767)
                     w.raw(payload)
-                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, w.into_bytes())
+                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, w.into_bytes(), NET_PAYLOAD_KIND_TASK_REPLY)
                     self.apply_settings(mut con, task.plugin, actions)
                     return match self.apply(mut con, task.plugin, state, actions) {
                         some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -1844,7 +2056,8 @@ impl NetHooks {
                 }
             }
         }
-        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload)
+        let kind = if state == PROTOCOL_STATE_CONFIGURATION { NET_PAYLOAD_KIND_CONFIG_PAYLOAD } else { NET_PAYLOAD_KIND_PLAY_PAYLOAD }
+        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload, kind)
         self.apply_settings(mut con, c.plugin, actions)
         return match self.apply(mut con, c.plugin, state, actions) {
             some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -1866,7 +2079,8 @@ impl NetHooks {
         let index = con.queries.get(transaction) else return false
         _ = con.queries.remove(transaction)
         let c = self.registered.channels[index].copy()
-        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload.copy() ?? List<u8>())
+        let kind = if payload == none { NET_PAYLOAD_KIND_LOGIN_DECLINED } else { NET_PAYLOAD_KIND_LOGIN_REPLY }
+        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload.copy() ?? List<u8>(), kind)
         self.apply_settings(mut con, c.plugin, actions)
         _ = self.apply(mut con, c.plugin, PROTOCOL_STATE_LOGIN, actions)
         return true
@@ -1896,10 +2110,13 @@ impl NetHooks {
 
     fn apply_remaps(self, con: mut ConnHooks, actions: NetActions) {
         for (registry, mapping, fallback) in actions.remaps {
-            if fallback {
-                _ = con.remap.set_fallback_for_client(registry, mapping)
+            let status = if fallback {
+                con.remap.set_fallback_for_client(registry, mapping)
             } else {
-                _ = con.remap.set_for_client(self.server_remap, registry, mapping)
+                con.remap.set_for_client(self.server_remap, registry, mapping)
+            }
+            if status == STATUS_OK {
+                con.remapped.insert(registry)
             }
         }
     }
@@ -1911,7 +2128,7 @@ impl NetHooks {
                 continue
             }
             var out = o.copy()
-            if state == PROTOCOL_STATE_LOGIN and not o.packet {
+            if state == PROTOCOL_STATE_LOGIN and not o.packet and o.folder == none {
                 var found: usize? = none
                 for i in 0..self.registered.channels.len() {
                     if self.registered.channels[i].name == o.channel {

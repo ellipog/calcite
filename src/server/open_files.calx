@@ -1,0 +1,59 @@
+/// How many files and connections the process may have open at once. Linux and macOS give a process two
+/// limits: the one it has, often 1024 or 256, and how far it may raise that itself. Java does as it
+/// starts, and so does Calcite: a server with many worlds reaches 1024, and then its saves and new
+/// connections fail (CAL-2887).
+module server.open_files
+
+import std.c.{CLibrary}
+import std.env.{os}
+
+/// A limit below this is one the log warns of. Each dimension keeps up to 192 region files open, 64 of
+/// each kind, and players, plugins and logs come on top.
+pub const FEW_FILES: u64 = 4096
+
+// The most it's raised to. Some containers have a limit of a thousand million, and some programs, which
+// have the limit of the one that starts them, go through every number up to it as they start.
+const MOST_FILES: u64 = 1048576
+
+// The most macOS takes, its `OPEN_MAX`, whatever it says a process may have.
+const MOST_ON_MACOS: u64 = 10240
+
+/// Raises the limit as far as the system lets it be raised, and gives what it is then. None on
+/// Windows, where there isn't one, and where the system doesn't say.
+pub fn raise_open_files() -> u64? {
+    if os() == "windows" {
+        return none
+    }
+    let macos = os() == "macos"
+    let library = match unsafe { CLibrary.open(String(if macos { "libSystem.dylib" } else { "libc.so.6" })) } {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    var limit: u64? = none
+    if library.has(String("getrlimit")) and library.has(String("setrlimit")) {
+        let read = unsafe { library.symbol(String("getrlimit")).to_fn<extern "C" fn(i32, *u64) -> i32>() }
+        let write = unsafe { library.symbol(String("setrlimit")).to_fn<extern "C" fn(i32, *const u64) -> i32>() }
+        // `RLIMIT_NOFILE`, and a `struct rlimit`: the limit, and how far it may be raised.
+        let files = if macos { 8 } else { 7 }
+        var has: List<u64> = [0, 0]
+        if unsafe { read(files, has.as_mut_ptr()) } == 0 {
+            limit = some(has[0])
+            let raised = raised_to(has[0], has[1], if macos { MOST_ON_MACOS } else { MOST_FILES })
+            if raised > has[0] {
+                has[0] = raised
+                if unsafe { write(files, has.as_ptr()) } == 0 {
+                    limit = some(raised)
+                }
+            }
+        }
+    }
+    unsafe { library.close() }
+    return limit
+}
+
+/// What a limit of `now` is raised to where it may go to `hard`, and to `most` at most. It's never
+/// lowered.
+pub fn raised_to(now: u64, hard: u64, most: u64) -> u64 {
+    let top = if hard < most { hard } else { most }
+    return if top > now { top } else { now }
+}

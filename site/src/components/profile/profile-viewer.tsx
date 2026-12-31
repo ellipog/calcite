@@ -4,13 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ChunkHeatmap } from '@/components/profile/chunk-heatmap';
 import { FlamegraphView } from '@/components/profile/flamegraph';
-import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, PluginsPanel, ProfileHeader, SpikesPanel, SystemPanel, XrayPanel } from '@/components/profile/panels';
+import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, PluginsPanel, ProfileHeader, SpikesPanel, StepsPanel, SystemPanel, XrayPanel } from '@/components/profile/panels';
 import { Head, phaseFills } from '@/components/profile/parts';
 import { TickTimeline } from '@/components/profile/tick-timeline';
 import { useLocale } from '@/components/locale-provider';
-import { profileError, profileText } from '@/lib/i18n/profile';
-import { spacesUnits, type Locale } from '@/lib/i18n/config';
+import { profileError, profileText, unitsOf } from '@/lib/i18n/profile';
+import type { Locale } from '@/lib/i18n/config';
 import { profilePhases } from '@/lib/i18n/profile-charts';
+import { stepText } from '@/lib/i18n/profile-steps';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { Button } from '@/components/ui/button';
 import { Callout, Skeleton } from '@/components/ui/feedback';
@@ -48,19 +49,15 @@ function formatCountdown(expiresAt: number, now: number, locale: Locale): string
 	const left = Math.max(0, expiresAt - now);
 	const mins = Math.floor(left / 60_000);
 	const hrs = Math.floor(mins / 60);
-	if (spacesUnits(locale)) {
-		if (hrs >= 1) return `${hrs} ${locale === 'nb' ? 't' : 'h'} ${mins % 60} min`;
-		if (mins >= 1) return `${mins} min`;
-		return `${Math.ceil(left / 1000)} s`;
-	}
-	if (hrs >= 1) return `${hrs}h ${mins % 60}m`;
-	if (mins >= 1) return `${mins}m`;
-	return `${Math.ceil(left / 1000)}s`;
+	const { hour, minute, second, gap } = unitsOf(locale);
+	if (hrs >= 1) return `${hrs}${hour}${gap}${mins % 60}${minute}`;
+	if (mins >= 1) return `${mins}${minute}`;
+	return `${Math.ceil(left / 1000)}${second}`;
 }
 
 export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 	const router = useRouter();
-	const { dict, href, locale } = useLocale();
+	const { dict, href, locale, intl } = useLocale();
 	const ui = profileText(locale);
 	const toast = useToast();
 
@@ -188,7 +185,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 				const parsed = await parseUploadedFile(file, locale);
 				if (asCompare) {
 					setCompareProfile(parsed);
-					toast(tpl(ui.comparing, { file: file.name, ticks: parsed.tick_count }));
+					toast(tpl(ui.comparing, { file: file.name, ticks: parsed.tick_count.toLocaleString(intl) }));
 					requestAnimationFrame(() => document.getElementById('compare')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
 				} else {
 					setProfile(parsed);
@@ -205,7 +202,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 				toast(err instanceof Error ? err.message : ui.readError);
 			}
 		},
-		[toast, locale, ui],
+		[toast, locale, intl, ui],
 	);
 
 	const handleShare24h = async () => {
@@ -359,6 +356,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 		{ title: `${ui.entities} (${profile.entities.length + profile.block_entities.length})`, content: <EntitiesPanel profile={profile} ticks={ticksDiv} /> },
 		{ title: `${ui.map} (${profile.chunks.length})`, content: <ChunkHeatmap chunks={profile.chunks} ticks={ticksDiv} /> },
 		{ title: `${ui.spikeTab} (${profile.spikes.length})`, content: <SpikesPanel profile={profile} fills={fills} onShow={showTick} /> },
+		...(profile.steps?.length ? [{ title: `${stepText(locale).title} (${profile.steps.length})`, content: <StepsPanel profile={profile} ticks={ticksDiv} /> }] : []),
 		...(profile.plugins?.length ? [{ title: dict.nav.plugins, content: <PluginsPanel profile={profile} /> }] : []),
 		...(profile.hide_ores ? [{ title: dict.profileXray.tab, content: <XrayPanel profile={profile} /> }] : []),
 		{ title: ui.system, content: <SystemPanel profile={profile} /> },

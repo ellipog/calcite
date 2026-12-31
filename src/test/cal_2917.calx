@@ -1,0 +1,340 @@
+/// Checks that the storage provider of a plugin's world has everything once the server has stopped or
+/// frozen for a hot restart (CAL-2917). Such a world is in no region file: its chunks and entities
+/// reach the provider only from the rescue journal's batches, so what comes after the last batch, or
+/// is let go of before one, is lost.
+///
+/// In a flat world, with an armor stand in each of 576 chunks far from everyone:
+///
+/// - `unloaded`: their names change and they all unload at once, as when the last player leaves.
+/// - `freeze`: their names change just before a freeze.
+/// - `stopped`: their names change just before a stop.
+/// - `a pregen's mobs`: a pregen makes a chunk with a pig where each of some of these is saved, and as
+///   many where nothing is, and the server stops, or freezes, while the reads of what's saved there are
+///   out. Half of them come in only later, all at once. Then the same with all 576 and a stop (CAL-2945).
+///
+/// In the generated world of `test.forced_generation`, whose chunks nothing has saved yet:
+///
+/// - `part-way`: a stop just after the chunks were made. The one with the buried treasure, which is
+///   only part-way, must have its chest.
+/// - `made`: the next server makes it full, a block is set in the chunk beside it, whose potent sulfur
+///   still waits to be promoted, and the server freezes. The provider must also have each chunk that
+///   was made and that no one changed.
+/// - `made, stopped`: another block there, and a stop.
+module test.cal_2917
+
+import nbt.snbt.{parse_compound}
+import server.i18n.{Locale, restart_stores}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{RestartSettle}
+import std.fs.{is_dir, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import std.time.{Instant}
+import storage.held.{PACKED_LIMIT}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, LiveJournal}
+import storage.store.{RecordKind, StoreOwners, WorldId}
+import test.disconnect_journal_save.{stop_server}
+import test.forced_generation.{normal_world}
+import test.storage_refused.{MemoryFactory, Provider}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, answer_fast, load_vanilla_data, open_server_in}
+import world.pos.{ChunkPos}
+
+// The flat world's chunks with an armor stand, more than the 512 records that are kept of unloaded
+// ones for the journal.
+const FIRST: i32 = 100
+pub const SIDE: i32 = 24
+
+const TREASURE_CHUNK: ChunkPos = ChunkPos { x: 49, z: 9 }
+const SULFUR_CHUNK: ChunkPos = ChunkPos { x: 49, z: 8 }
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2917: {what}")
+    }
+}
+
+/// A server whose Overworld `provider` keeps, as it keeps a plugin's world, its chunks `by_section`
+/// where given, and with `held_limit` bytes of room for saves it refuses, which it is asked to take again
+/// after 20 ms, and `packed` for those past it.
+pub fn served(v: Vanilla, folder: String, provider: Provider, id: WorldId, fresh: bool, by_section: bool = false, held_limit: u64? = none, packed: u64 = PACKED_LIMIT) -> Rig {
+    let net = Net.new()!
+    if fresh and is_dir(folder) {
+        remove_dir_all(folder)!
+    }
+    make_dir_all("{folder}/world/players/data")!
+    var owners = StoreOwners.new()
+    if let limit = held_limit { owners.set_retries_for_test(limit, 20000000, packed) }
+    let source = LiveJournal.new("world", id.to_string())
+    var stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: provider.copy(), by_section: by_section }, source)!
+    var lines = List<Entry>()
+    check(stores.open_provider(mut lines) == none and lines.is_empty(), "the provider opens: {lines}")
+    let checkpoint = stores.shared_checkpoint() ?? panic("cal_2917: the provider's store has no checkpoint")
+    var server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2917"), started_ms: 1, prefix: String("journal") }, 20)
+    server.share_provider_for_test(0, checkpoint)
+    return Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+}
+
+/// Whether `word`'s bytes are in `data`.
+pub fn holds(data: List<u8>, word: String) -> bool { return times(data, word) > 0 }
+
+// How many times `word`'s bytes are in `data`.
+fn times(data: List<u8>, word: String) -> usize {
+    let wanted = word.to_bytes()
+    var found: usize = 0
+    var at: usize = 0
+    while at + wanted.len() <= data.len() {
+        if data[at..at + wanted.len()] == wanted { found += 1 }
+        at += 1
+    }
+    return found
+}
+
+/// Whether what the provider has of the record at `pos` has `word` in it.
+pub fn has(provider: Provider, kind: RecordKind, pos: ChunkPos, word: String) -> bool {
+    let nbt = provider.nbt_at(kind, pos) else return false
+    return holds(nbt, word)
+}
+
+/// Those of the flat world's chunks whose armor stand the provider doesn't have by the name `name`.
+pub fn lacking(provider: Provider, name: str) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for x in FIRST..FIRST + SIDE {
+        for z in 0..SIDE {
+            let pos = ChunkPos { x: x, z: z }
+            if not has(provider, RecordKind.Entities, pos, name) { out.push(pos) }
+        }
+    }
+    return out
+}
+
+pub fn told_of(lacks: List<ChunkPos>) -> String {
+    let first = if lacks.is_empty() { String("none") } else { "{lacks[0].x} {lacks[0].z}" }
+    return "{lacks.len()} of {SIDE * SIDE} chunks, the first {first}"
+}
+
+/// A tick that waits for none of the threads, which have more than a minute's work in a debug build when
+/// hundreds of chunks unload at once.
+pub fn step(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.wait_step()
+}
+
+/// Ticks till the answer to `command` has `want` in it.
+pub fn until(rig: mut Rig, command: String, want: String) {
+    let start = unsafe { Instant.now() }
+    while not answer_fast(mut rig, command.copy()).contains(want) {
+        check(unsafe { Instant.now() }.secs_since(start) < 600.0, "`{command}` never said {want}")
+        step(mut rig)
+    }
+}
+
+/// Freezes the server for a hot restart, and waits for what that saves.
+pub fn frozen(rig: mut Rig, what: str) {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    loop {
+        match rig.server.restart_settle(none) {
+            RestartSettle.Settled => return,
+            RestartSettle.Waiting => {},
+            RestartSettle.Failed(stores) => panic("cal_2917: {what}: the freeze failed: {restart_stores(Locale.En, stores.copy())}"),
+            RestartSettle.Late(stores) => panic("cal_2917: {what}: the freeze is late: {restart_stores(Locale.En, stores.copy())}"),
+        }
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: the freeze's saves didn't settle")
+        rig.wait_step()
+    }
+}
+
+/// Adds or removes, as `what` says, the flat world's chunks with an armor stand.
+pub fn force(rig: mut Rig, what: str) {
+    for part in 0..3 {
+        let x = (FIRST + part * 8) * 16
+        let said = answer_fast(mut rig, "forceload {what} {x} 0 {x + 127} {SIDE * 16 - 1}")
+        check(said.contains("force load"), "forceload {what}: {said}")
+    }
+}
+
+pub fn rename_all(rig: mut Rig, name: str) {
+    _ = answer_fast(mut rig, "execute as @e[type=armor_stand] run data merge entity @s \{CustomName:\"{name}\"\}")
+}
+
+// 300 ticks later, more than any entity chunk waits for a batch, the provider has them all by `name`. A
+// batch waits for the one before it, so on a busy machine it takes more of them.
+fn has_all(rig: mut Rig, provider: Provider, name: str, what: str) {
+    let start = unsafe { Instant.now() }
+    loop {
+        for _ in 0..300 { step(mut rig) }
+        rig.settle(some((unsafe { Instant.now() }, 600.0)))
+        let lacks = lacking(provider, name)
+        if lacks.is_empty() { return }
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: the provider lacks the change in {told_of(lacks)}")
+        println("again: {what}, {told_of(lacks)}")
+    }
+}
+
+fn flat(v: Vanilla) {
+    let folder = "{WORLDS}/cal2917-flat"
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var rig = served(v, folder.copy(), provider, id, true)
+    force(mut rig, "add")
+    let far = (FIRST + SIDE - 1) * 16
+    until(mut rig, "execute if loaded {far} 0 {SIDE * 16 - 16}", String("passed"))
+    for x in FIRST..FIRST + SIDE {
+        for z in 0..SIDE {
+            rig.console_fast("summon armor_stand {x * 16 + 8} -60 {z * 16 + 8} \{NoGravity:1b,CustomName:\"first\"\}")
+        }
+    }
+    has_all(mut rig, provider, "first", "summoned")
+
+    rename_all(mut rig, "second")
+    force(mut rig, "remove")
+    until(mut rig, String("execute if entity @e[type=armor_stand]"), String("failed"))
+    has_all(mut rig, provider, "second", "unloaded")
+    println("ok unloaded")
+
+    force(mut rig, "add")
+    until(mut rig, String("execute if entity @e[type=armor_stand]"), "Count: {SIDE * SIDE}")
+    rename_all(mut rig, "third")
+    frozen(mut rig, "freeze")
+    let later = lacking(provider, "third")
+    check(later.is_empty(), "freeze: the provider lacks the change in {told_of(later)}")
+    println("ok freeze")
+
+    // The restart failed, so the server runs on.
+    has_all(mut rig, provider, "third", "after the freeze")
+    rename_all(mut rig, "fourth")
+    stop_server(mut rig)
+    let last = lacking(provider, "fourth")
+    check(last.is_empty(), "stopped: the provider lacks the change in {told_of(last)}")
+    remove_dir_all(folder)!
+    println("ok stopped")
+
+    pregen(v, provider, id, 3, "few", false)
+    pregen(v, provider, id, 4, "fewer", true)
+    pregen(v, provider, id, SIDE, "many", false)
+}
+
+// A pregen makes a pig tagged `tag` in each of `side` times `side` of the flat world's chunks, whose armor
+// stands the provider has by the name "fourth", and in as many with none. Then the server stops, or freezes
+// where `freeze`, with the reads of what's there out. Every other pair's come in only once the rest are saved.
+fn pregen(v: Vanilla, provider: Provider, id: WorldId, side: i32, tag: str, freeze: bool) {
+    let what = "{tag} of a pregen's mobs"
+    let folder = "{WORLDS}/cal2917-pregen"
+    var rig = served(v, folder.copy(), provider, id, true)
+    var made = List<ChunkPos>()
+    var late: i32 = 0
+    for x in FIRST..FIRST + side {
+        for z in 0..side {
+            for pos in [ChunkPos { x: x, z: z }, ChunkPos { x: x, z: z + 100 }] {
+                made.push(pos)
+                if (x + z) % 2 == 0 {
+                    rig.server.slow_entity_read_for_test(0, some(pos))
+                    late += 1
+                }
+                let pig = parse_compound("\{id:\"minecraft:pig\",Pos:[{pos.x * 16 + 6}.5d,-60.0d,{pos.z * 16 + 8}.5d],UUID:[I;2,{tag.len()},{pos.x},{pos.z}],NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]\}")!
+                rig.server.stash_generated_entities(0, pos, [pig])
+            }
+        }
+    }
+    rig.server.flush_unloaded_generated(0)
+    let asked = rig.server.entity_reads_away_for_test(0)
+    check(asked == i32.wrap(made.len()), "{what}: {asked} chunks are read, not {made.len()}")
+    if freeze { rig.server.freeze_for_restart(rig.now) } else { rig.server.halt() }
+    let start = unsafe { Instant.now() }
+    var passes = 0
+    while passes < 50 or rig.server.entity_reads_away_for_test(0) > late {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: {rig.server.entity_reads_away_for_test(0)} reads are out, not {late}")
+        if freeze {
+            let RestartSettle.Waiting = rig.server.restart_settle(none) else panic("cal_2917: {what}: the world was handed on without the late chunks")
+        } else {
+            // Its journal's removed by this once all is saved, so not yet.
+            rig.server.settle_journal()
+            check(rig.server.saves_away() > 0, "{what}: the server stopped without the late chunks")
+        }
+        rig.wait_step()
+        passes += 1
+    }
+    check(rig.server.entity_reads_away_for_test(0) == late, "{what}: the late reads came in")
+    rig.server.slow_entity_read_for_test(0, none)
+    while if freeze { match rig.server.restart_settle(none) { RestartSettle.Settled => false, _ => true } } else { rig.server.saves_away() > 0 or rig.server.closing() > 0 } {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{what}: the saves didn't settle")
+        rig.wait_step()
+        if not freeze { rig.server.settle_journal() }
+    }
+    var wrong = List<String>()
+    for pos in made {
+        let nbt = provider.nbt_at(RecordKind.Entities, pos) ?? List<u8>()
+        let (pigs, stands) = (times(nbt, String(tag)), times(nbt, String("fourth")))
+        if pigs != 1 or stands != (if pos.z < 100 { 1usize } else { 0usize }) { wrong.push("{pos.x} {pos.z} has {pigs} pigs and {stands} armor stands") }
+    }
+    check(wrong.is_empty(), "{what}: {wrong.len()} of {made.len()} chunks are wrong, the first {if wrong.is_empty() { String() } else { wrong[0].copy() }}")
+    if freeze { stop_server(mut rig) }
+    remove_dir_all(folder)!
+    println("ok {what}, {if freeze { "frozen" } else { "stopped" }}")
+}
+
+// Ticks till the generated world's chunk at `pos` is full, so its bedrock can be read, whether or
+// not it ticks.
+fn until_full(rig: mut Rig, pos: ChunkPos) {
+    until(mut rig, "execute if block {pos.x * 16} -64 {pos.z * 16} bedrock", String("passed"))
+}
+
+fn check_treasure(provider: Provider, what: str) {
+    check(provider.nbt_at(RecordKind.Chunk, TREASURE_CHUNK) != none, "{what}: the provider has nothing of the treasure's chunk")
+    check(has(provider, RecordKind.Chunk, TREASURE_CHUNK, "minecraft:chests/buried_treasure"), "{what}: the provider has the treasure's chunk without its chest's loot table")
+}
+
+// Sets `block` in the chunk beside the treasure's, which never ticked.
+fn set_beside(rig: mut Rig, y: i32, block: str) {
+    let said = answer(mut rig, "setblock {SULFUR_CHUNK.x * 16 + 8} {y} {SULFUR_CHUNK.z * 16 + 8} {block}")
+    check(said.contains("Changed the block"), "{block} wasn't set: {said}")
+}
+
+fn generated(v: Vanilla) {
+    let folder = "{WORLDS}/cal2917-generated"
+    let provider = Provider.new()
+    let id = WorldId.mint()
+    var first = served(v, folder.copy(), provider, id, true)
+    first.console("forceload add {(TREASURE_CHUNK.x + 3) * 16} {TREASURE_CHUNK.z * 16}")
+    until_full(mut first, ChunkPos { x: TREASURE_CHUNK.x + 1, z: TREASURE_CHUNK.z })
+    stop_server(mut first)
+    check_treasure(provider, "part-way")
+    println("ok part-way")
+
+    var rig = served(v, folder.copy(), provider, id, false)
+    rig.console("forceload add {(TREASURE_CHUNK.x + 2) * 16} {TREASURE_CHUNK.z * 16}")
+    until_full(mut rig, TREASURE_CHUNK)
+    until_full(mut rig, SULFUR_CHUNK)
+    check(rig.server.waiting_for_test(0, SULFUR_CHUNK) == 1, String("the potent sulfur doesn't wait to be promoted"))
+    set_beside(mut rig, 200, "emerald_block")
+    let quiet = rig.server.unqueued_for_test(0)
+    check(not quiet.is_empty(), String("made: no chunk is unsaved with no one having changed it"))
+    let before = quiet.map(|pos| provider.revision_at(RecordKind.Chunk, pos))
+    frozen(mut rig, "made")
+    var unsaved = List<ChunkPos>()
+    for i in 0..quiet.len() {
+        if provider.revision_at(RecordKind.Chunk, quiet[i]) == before[i] { unsaved.push(quiet[i]) }
+    }
+    if not unsaved.is_empty() { panic("cal_2917: made: the freeze didn't save {unsaved.len()} of {quiet.len()} chunks no one changed, the first {unsaved[0].x} {unsaved[0].z}") }
+    check_treasure(provider, "made")
+    check(has(provider, RecordKind.Chunk, SULFUR_CHUNK, "minecraft:emerald_block"), String("made: the provider lacks the block set before the freeze"))
+    check(has(provider, RecordKind.Chunk, SULFUR_CHUNK, "minecraft:potent_sulfur"), String("made: the provider lacks the potent sulfur"))
+    println("ok made")
+
+    set_beside(mut rig, 201, "diamond_block")
+    stop_server(mut rig)
+    check(has(provider, RecordKind.Chunk, SULFUR_CHUNK, "minecraft:diamond_block"), String("made, stopped: the provider lacks the block set before the stop"))
+    check_treasure(provider, "made, stopped")
+    remove_dir_all(folder)!
+    println("ok made, stopped")
+}
+
+pub fn main() {
+    flat(load_vanilla_data())
+    generated(normal_world())
+    println("ok")
+}

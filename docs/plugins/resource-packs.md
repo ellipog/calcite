@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 Put the pack in `plugins/lobby/files/textures/`, with `pack.mcmeta` directly in that folder. The example needs the `commands` and `events` capabilities. Publishing itself needs none.
 
-The [Pack links sample](../../plugins/samples/README.md#pack-links) publishes several packs and shows each as a link the player can click.
+The [Pack links sample](../../plugins/samples/packlink/packlink.calx) publishes several packs and shows each as a link the player can click.
 
 ## Publishing
 
@@ -53,12 +53,13 @@ The [Pack links sample](../../plugins/samples/README.md#pack-links) publishes se
 | `PackSource.Folder(path)` | A folder there, which Calcite zips. Files and folders whose name starts with a dot are left out |
 | `PackSource.Zip(bytes)` | A finished zip the plugin has in memory |
 | `PackSource.Files(files)` | Files the plugin has in memory, each a path in the pack and its bytes, which Calcite zips |
+| `PackSource.Bundle(path)` | A finished zip that comes with the plugin: `PackSource.Bundle(String("lobby.zip"))` is `assets/lobby.zip` in its `.calcite` file. Put it right in `assets/`: what's in a folder there is offered to every player. Needs Calcite 1.2 |
 
 The work is done off the tick, and the [`@io`](async-io.md) callback runs once the pack is up. `r.pack` then has its SHA-1, its size and the path its address ends in. If it failed, `r.ok` is false and `r.error` says why. `r.pack_name` is the pack's name either way.
 
 - The name is the plugin's own: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-` and `.`. Two plugins can use the same name.
 - Publishing a name again replaces its pack once the new one is ready. If the new one fails, the old one stays up.
-- A pack can be 64 MiB. A plugin can have 128 packs, 512 MiB together.
+- A pack can be 250 MiB, or 128 MiB from the plugin's own `assets/`. A plugin can have 128 packs, 1 GiB together.
 - A browser saves the pack as `<name>.zip`. Give `file_name` to pick another name.
 - A plugin reload and a hot restart keep the packs. After an ordinary start, publish them again.
 
@@ -77,8 +78,14 @@ If the server owner has set `plugin-resource-pack-url`, every address starts wit
 | `not_found` | The plugin has no pack by that name, or it isn't up yet |
 | `denied` | The address can't be known, because the server is behind Velocity forwarding or the client sent a host that isn't a plain name or IP address. The owner has to set `plugin-resource-pack-url` |
 
-The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
+The address holds the pack's SHA-1, so a changed pack gets a new address and a client never takes an old copy for the new one. A request with an HTTP `Range` gets that part of the pack. An address isn't a secret. Anyone who has it can download the pack, so leave out what players mustn't see.
 
-Calcite offers a published pack to nobody. The plugin decides who gets the address and how. The pack made from plugins' `assets/` folders is another thing: see [Plugin resource packs](../guide/configuration.md#plugin-resource-packs), which also has what a server owner can set.
+Calcite offers a published pack to nobody. The plugin decides who gets the address and how.
+
+## A pack for every player
+
+If all players should have the pack, the plugin needs no code for it. Put the files in the plugin's `assets/` folder, in a folder for their namespace as in any resource pack, such as `assets/lobby/textures/item/wand.png`. Leave out `pack.mcmeta`. Calcite merges the `assets/` of all plugins into one pack and offers it to each player who joins, who can decline it. Files right in `assets/`, and the ones `description_file` and `translations_file` name for the [directory](packaging.md), aren't part of it.
+
+A server owner can turn this pack off or serve packs from another address: see [Plugin resource packs](../guide/configuration.md#plugin-resource-packs).
 
 Reference: [resource packs](api/resource_pack.md).

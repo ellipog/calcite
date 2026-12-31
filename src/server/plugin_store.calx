@@ -11,21 +11,25 @@ module server.plugin_store
 import chat.component.{ClickEvent, Component, HoverEvent, Style, TextColor}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
 import plugin.bundle.{Kind, discover, target as plugin_target}
-import plugin.directory_index.{Index, Release}
+import plugin.directory_index.{Index, NewerRelease, Release}
+import plugin.directory_members.{Creator}
 import plugin.directory_review.{ReleaseVersion, Review, submission}
 import plugin.escape.{clipped, escaped}
 import plugin.directory_store.{ReleasePin}
 import plugin.loader.{ReloadAsked, made_manifest}
 import plugin.manifest.{Dependency, Manifest, Version, VersionReq, api_of, id_problem}
 import protocol.ids.{PROTOCOL_VERSION}
+import server.card.{ChatCard, Tone}
+import server.i18n.{CardTitle, card_details, card_installed, card_newer_only, card_page, card_title, card_wont_run}
 import server.i18n.{
     Locale, StoreButton, StoreField, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_recording, cmd_plugin_reload_readying,
     cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, store_button, store_cant_update, store_empty, store_everything_new, store_field,
     store_reload_later, store_restart_to_start,
-    store_installed_mark, store_installed_title, store_last_page, store_missing_dependency, store_newest, store_next_restart, store_no_capabilities,
-    store_none_installed, store_not_for_server, store_not_from, store_not_installed, store_not_running, store_open, store_page_title,
+    store_installed_mark, store_installed_title, store_last_page, store_missing_dependency, store_needs_newer, store_newer_only, store_newest,
+    store_next_restart, store_no_capabilities,
+    store_none_installed, store_other_world, store_not_for_server, store_not_from, store_not_installed, store_not_running, store_open, store_page_title,
     store_removed_mark, store_rollback_hint, store_rollback_waiting, store_search_title, store_unchecked, store_unreadable, store_update_to,
-    store_second_copy, store_updates_title, store_twice, store_version_withdrawn, store_withdrawn_mark, store_wrong_dependency, updater_plugin_already_installed,
+    store_second_copy, store_updates_title, store_taken_out_mark, store_twice, store_version_withdrawn, store_withdrawn_mark, store_wrong_dependency, updater_plugin_already_installed,
     updater_plugin_incompatible, updater_plugin_install_usage, updater_plugin_search_empty, updater_plugin_unknown,
     updater_plugin_version_unknown,
 }
@@ -42,6 +46,9 @@ pub const PAGE_SIZE: usize = 8
 const VERSIONS_SHOWN: usize = 8
 // The longest summary the store takes, in bytes, which `/plugin info` shows whole.
 const SUMMARY_MAX: usize = 256
+// How many plans an install or an update tries before it's refused, or before an update of everything
+// takes only the newest of what it brings along.
+const PLANS_TRIED: usize = 100
 
 /// What became of a plugin the server had when it started, or that was reloaded since.
 pub enum PluginState {
@@ -160,12 +167,80 @@ pub struct StoreLine {
     pub level: Level = Level.Info
     pub chat: Component
     pub plain: String
+    /// The title of the card it starts, where that has one. `chat` stands beside it.
+    pub title: String = String()
+    /// Where the title goes on a click, and what's shown of that as the mouse is on it.
+    pub title_link: Style = Style()
+    /// What stands at the right of its row, as its buttons.
+    pub right: Component? = none
+    /// Whether it says that a change went in, or that there was none left to make.
+    pub done: bool = false
+    /// Whether it's of something under way, which is said above the hotbar.
+    pub bar: bool = false
+    /// Whether that can take minutes, so chat says that it has begun too.
+    pub long: bool = false
+}
+
+impl StoreLine {
+    /// The line with what `other`, the same in another language, says in chat.
+    pub fn read_as(self, other: StoreLine) -> StoreLine {
+        var out = other.copy()
+        out.plain = self.plain.copy()
+        return out
+    }
+}
+
+/// `lines` as a player reads them, but those said above the hotbar alone, or none where that's all.
+pub fn store_card(lines: List<StoreLine>) -> ChatCard? {
+    var out: ChatCard? = none
+    for l in lines {
+        if l.bar and not l.long { continue }
+        var line = l.chat.copy()
+        if let c = mut out {
+            if line.extra.is_empty() { continue }
+            // What's left to do after a change, or didn't go in with it, which the edge tells. A list
+            // keeps the color, as only that line of it is so.
+            if c.title.is_empty() and calls(line) {
+                if c.tone != Tone.Failed { c.tone = Tone.Warn }
+                plain_words(mut line)
+            }
+            if let right = l.right { c.pair(line, right.copy()) } else { c.row(line) }
+            continue
+        }
+        let tone = if l.done { Tone.Done } else { Tone.of(l.level) }
+        var card = ChatCard { title: l.title.copy(), tone: tone }
+        if not l.title.is_empty() {
+            card.title_style = l.title_link.copy()
+            if not line.extra.is_empty() { card.note = some(line) }
+        } else {
+            plain_words(mut line)
+            if let right = l.right { card.pair(line, right.copy()) } else { card.row(line) }
+        }
+        out = some(card)
+    }
+    return out
+}
+
+// Whether `line` starts in yellow or red, as one that something's left to do or went wrong in does.
+fn calls(line: Component) -> bool {
+    let color = line.extra[0].style.color else return false
+    return color.name == some(String("yellow")) or color.name == some(String("red"))
+}
+
+// Takes the colors of all but links and buttons, as the card's edge says how it went.
+fn plain_words(line: mut Component) {
+    for i in 0..line.extra.len() {
+        if line.extra[i].style.click_event == none { line.extra[i].style.color = none }
+    }
 }
 
 /// A line as it's put together. `text` goes in both forms, `chat` and `console` in one.
 pub struct Row {
     parts: List<Component> = List<Component>()
     plain: String = String()
+    title: String = String()
+    title_link: Style = Style()
+    right: List<Component> = List<Component>()
 }
 
 impl Row {
@@ -182,26 +257,35 @@ impl Row {
         self.plain.push_str(words)
     }
 
-    /// `name` as a link to `url` in the store.
-    pub fn link(mut self, name: String, url: String, loc: Locale) {
-        var st = Style()
-        st.color = TextColor.named(String("aqua"))
-        st.underlined = some(true)
-        st.click_event = some(ClickEvent.OpenUrl(url.copy()))
-        st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(store_open(loc, name.copy())))))
+    /// `name`, which `/plugin info` tells more of on a click, and `summary` as the mouse is on it.
+    pub fn name(mut self, name: String, id: String, summary: String, loc: Locale, color: str = "white") {
+        var hover = Component.empty()
+        if not summary.is_empty() { hover.extra.push(Component.literal("{summary}\n")) }
+        hover.extra.push(Component.literal(card_details(loc)).colored("gray"))
+        var st = Style { color: TextColor.named(String(color)) }
+        st.click_event = some(ClickEvent.RunCommand("/plugin info {id}"))
+        st.hover_event = some(HoverEvent.ShowText(Box(hover)))
         self.parts.push(Component.literal(name).styled(st))
         self.plain.push_str(name)
     }
 
-    /// `[word]` in chat. `runs` is for a command that only reads. One that changes the server
-    /// goes in the chat box, for the owner to send.
+    /// `words` at the right of its row in chat.
+    pub fn mark(mut self, words: String, color: str) {
+        self.right.push(Component.literal(words).colored(String(color)))
+    }
+
+    /// `name` as a link to `url` in the store.
+    pub fn link(mut self, name: String, url: String, loc: Locale) {
+        var st = store_link(name.copy(), url, loc)
+        st.color = TextColor.named(String("aqua"))
+        self.parts.push(Component.literal(name).styled(st))
+        self.plain.push_str(name)
+    }
+
+    /// `[word]` in chat, at the right of what its row says. `runs` is for a command that only reads.
+    /// One that changes the server goes in the chat box, for the owner to send.
     pub fn button(mut self, loc: Locale, word: StoreButton, command: String, runs: bool = false) {
-        var st = Style()
-        st.color = TextColor.named(if runs { String("yellow") } else { String("green") })
-        st.click_event = some(if runs { ClickEvent.RunCommand(command.copy()) } else { ClickEvent.SuggestCommand(command.copy()) })
-        st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(command))))
-        if not self.is_empty() { self.parts.push(Component.literal(" ")) }
-        self.parts.push(Component.literal("[{store_button(loc, word)}]").styled(st))
+        self.right.push(command_button(store_button(loc, word), command, runs))
     }
 
     pub fn add(mut self, other: Row) {
@@ -235,10 +319,42 @@ impl Row {
         return self.parts.is_empty()
     }
 
+    /// The line, which says that a change went in.
+    pub fn went_in(own self) -> StoreLine {
+        var out = self.done()
+        out.done = true
+        return out
+    }
+
     pub fn done(own self, level: Level = Level.Info) -> StoreLine {
         var chat = Component.empty()
         chat.extra = self.parts
-        return StoreLine { level: level, chat: chat, plain: self.plain }
+        var right = Component.empty()
+        for b in self.right {
+            if not right.extra.is_empty() { right.extra.push(Component.literal(" ")) }
+            right.extra.push(b.copy())
+        }
+        var out = StoreLine { level: level, chat: chat, plain: self.plain, title: self.title, title_link: self.title_link }
+        if right.extra.is_empty() { return out }
+        // A row of buttons alone has them where its words would be.
+        if out.chat.extra.is_empty() and out.title.is_empty() { out.chat = right } else { out.right = some(right) }
+        return out
+    }
+}
+
+/// `[words]`, which runs `command` on a click, or puts it in the chat box where it doesn't only read.
+pub fn command_button(words: String, command: String, runs: bool = false) -> Component {
+    var st = Style { color: TextColor.named(String("aqua")) }
+    st.click_event = some(if runs { ClickEvent.RunCommand(command.copy()) } else { ClickEvent.SuggestCommand(command.copy()) })
+    st.hover_event = some(HoverEvent.ShowText(Box(Component.literal(command))))
+    return Component.literal("[{words}]").styled(st)
+}
+
+// What opens `url`, the store's page of `name`, on a click.
+fn store_link(name: String, url: String, loc: Locale) -> Style {
+    return Style {
+        click_event: some(ClickEvent.OpenUrl(url.copy())),
+        hover_event: some(HoverEvent.ShowText(Box(Component.literal(store_open(loc, name.copy()))))),
     }
 }
 
@@ -247,6 +363,20 @@ impl Row {
 pub fn slot(n: usize) -> String {
     var out = String()
     out.push(rune(u8.wrap(n)))
+    return out
+}
+
+/// `words`, that something is under way.
+pub fn begun_line(words: String) -> StoreLine {
+    var out = plain_line(words)
+    out.bar = true
+    return out
+}
+
+/// `words`, that nothing's left to do.
+pub fn done_line(words: String) -> StoreLine {
+    var out = plain_line(words)
+    out.done = true
     return out
 }
 
@@ -280,12 +410,13 @@ pub fn release_name(r: Release) -> String {
     return shown(text_of(r.entry, "name") ?? r.id.copy())
 }
 
-/// The store's page for `r`. A port has its page among the ports.
+/// The store's page for `r`.
 pub fn store_url(r: Release) -> String {
-    return if r.entry.get(String("port")) != none { "{STORE_URL}/ports/{r.id}" } else { "{STORE_URL}/{r.id}" }
+    return "{STORE_URL}/{r.id}"
 }
 
-/// The capabilities `r` asks for, those only an owner grants among them.
+/// The capabilities `r` asks for: its entry has the newer ones, and those only an owner grants, in
+/// a list of their own (D2602).
 pub fn release_asks_for(r: Release) -> List<String> {
     var out = texts_of(r.entry, "capabilities")
     for c in texts_of(r.entry, "owner_granted_capabilities") {
@@ -318,6 +449,21 @@ pub fn runs_here(r: Release, minecraft: String) -> bool {
     return row_for(r, minecraft) != none
 }
 
+// Whether a newer version of Calcite could run `n` here, by what its entry says of systems and
+// Minecraft versions where that can be read.
+fn could_run_here(n: NewerRelease, minecraft: String) -> bool {
+    let targets = n.entry.get(String("targets")) ?? Json.Null
+    if let Json.Object(_) = targets {
+        if targets.get(plugin_target()) == none and targets.get(String("plugin.wasm")) == none { return false }
+    }
+    let Json.Array(rows) = n.entry.get(String("compatibility")) ?? Json.Null else return true
+    for row in rows {
+        let v = text_of(row, "mc_version") else return true
+        if v == minecraft { return true }
+    }
+    return false
+}
+
 // The plugins `r` needs on this server, by ID, each with the versions it takes.
 fn needs(r: Release, minecraft: String) -> List<(String, String)> {
     var out = List<(String, String)>()
@@ -329,15 +475,116 @@ fn needs(r: Release, minecraft: String) -> List<(String, String)> {
     return out
 }
 
+// Which releases a plan leaves out among those it brings along, as plans with them couldn't go in
+// (CAL-2698).
+struct Narrowed {
+    // The versions a plugin has to be at, by its ID.
+    at: List<(String, VersionReq)> = List<(String, VersionReq)>()
+    // What no release of a plugin may need: its ID, the other plugin's and the versions.
+    without: List<(String, String, String)> = List<(String, String, String)>()
+}
+
+impl Narrowed {
+    fn holds(self, id: String) -> bool {
+        for (held, _) in self.at {
+            if held == id { return true }
+        }
+        return false
+    }
+
+    fn allows(self, r: Release, minecraft: String) -> bool {
+        for (id, req) in self.at {
+            if id != r.id { continue }
+            let v = match Version.parse(r.version.copy()) { ok(v) => v, err(_) => return false }
+            if not req.matches(v) { return false }
+        }
+        for (id, dep, req) in self.without {
+            if id == r.id and needs(r, minecraft.copy()).contains((dep.copy(), req.copy())) { return false }
+        }
+        return true
+    }
+
+    // The plans to try after one of this that `r` refused. Every plan this allows that can go in is
+    // among those they allow, as either what was needed is at a version that does, or what needed it
+    // is a release that doesn't.
+    fn after(self, r: Refused) -> List<Narrowed> {
+        var out = List<Narrowed>()
+        if let dep = r.at {
+            var next = self.copy()
+            next.at.push(dep.copy())
+            out.push(next)
+        }
+        if let need = r.without {
+            var next = self.copy()
+            next.without.push(need.copy())
+            out.push(next)
+        }
+        return out
+    }
+}
+
 /// A checked index's releases, for the Minecraft version this server runs.
 pub struct Shelf {
     pub releases: List<Release>
+    /// The releases that need a newer version of Calcite, which are only ever named.
+    pub newer: List<NewerRelease>
     pub minecraft: String
 }
 
 impl Shelf {
     pub fn of(index: Index, minecraft: String) -> Shelf {
-        return Shelf { releases: index.releases(), minecraft: minecraft.copy() }
+        return Shelf { releases: index.releases(), newer: index.newer.copy(), minecraft: minecraft.copy() }
+    }
+
+    /// The newest release of `id` for this server, published after `after`, that needs a newer
+    /// version of Calcite.
+    pub fn newer_of(self, id: String, after: i64 = 0) -> NewerRelease? {
+        var best: NewerRelease? = none
+        for n in self.newer {
+            if n.id == id and n.order > (best?.order ?? after) and could_run_here(n, self.minecraft.copy()) { best = some(n.copy()) }
+        }
+        return best
+    }
+
+    // Whether the store has a release of `id`, for this server or not.
+    fn has(self, id: String) -> bool {
+        for r in self.releases {
+            if r.id == id { return true }
+        }
+        for n in self.newer {
+            if n.id == id { return true }
+        }
+        return false
+    }
+
+    // Why nothing of `id` goes in, where it has no release for this server.
+    fn nothing_of(self, id: String) -> PlanProblem {
+        return if self.has(id.copy()) { PlanProblem.NotForServer(id.copy(), self.minecraft.copy()) } else { PlanProblem.Unknown(id.copy()) }
+    }
+
+    // The plugins with `needle` in their ID or name of which there's no release but for this server
+    // on a newer version of Calcite, as a line, or none where there are none.
+    fn newer_only(self, needle: String, loc: Locale) -> StoreLine? {
+        var ids = List<String>()
+        for n in self.newer {
+            let named = n.id.contains(needle.copy()) or (text_of(n.entry, "name") ?? String()).to_lower_root().contains(needle.copy())
+            if n.id.is_empty() or not named or ids.contains(n.id.copy()) or not could_run_here(n, self.minecraft.copy()) { continue }
+            if self.versions(n.id.copy()).is_empty() { ids.push(n.id.copy()) }
+        }
+        if ids.is_empty() { return none }
+        ids.sort()
+        let count = ids.len()
+        if ids.len() > PAGE_SIZE {
+            ids.truncate(PAGE_SIZE)
+            ids.push(String("…"))
+        }
+        // Chat says how many, and which as the mouse is on it.
+        var row = Row {}
+        var words = Component.literal(card_newer_only(loc, count)).colored("dark_gray")
+        words.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal(ids.join(", ")))))
+        row.parts.push(words)
+        row.console(store_newer_only(loc, ids.join(", ")))
+        return some(row.done(Level.Warn))
     }
 
     /// The releases of `id`, newest first.
@@ -353,12 +600,34 @@ impl Shelf {
     /// The release of `id` this server would take: the newest that runs here, at a version `req`
     /// takes, published after `after`.
     pub fn pick(self, id: String, req: VersionReq?, after: i64 = 0) -> Release? {
+        return self.pick_within(id, req, after, Narrowed {})
+    }
+
+    // Whether the store has what `r` needs of each plugin `within` holds to some versions. A release
+    // that's refused for certain isn't worth a plan.
+    fn can_have(self, r: Release, within: Narrowed) -> bool {
+        for (dep, req_text) in needs(r, self.minecraft.copy()) {
+            if not within.holds(dep.copy()) { continue }
+            let req = match VersionReq.parse(req_text.copy()) { ok(q) => q, err(_) => return false }
+            var found = false
+            for d in self.versions(dep.copy()) {
+                let v = match Version.parse(d.version.copy()) { ok(v) => v, err(_) => continue }
+                found = found or (req.matches(v) and runs_here(d, self.minecraft.copy()) and within.allows(d, self.minecraft.copy()))
+            }
+            if not found { return false }
+        }
+        return true
+    }
+
+    // `pick`, among the releases `within` allows.
+    fn pick_within(self, id: String, req: VersionReq?, after: i64, within: Narrowed) -> Release? {
         for r in self.versions(id) {
-            if r.order <= after or not runs_here(r, self.minecraft.copy()) { continue }
+            if r.order <= after or not runs_here(r, self.minecraft.copy()) or not within.allows(r, self.minecraft.copy()) { continue }
             if let want = req {
                 let v = match Version.parse(r.version.copy()) { ok(v) => v, err(_) => continue }
                 if not want.matches(v) { continue }
             }
+            if not self.can_have(r, within) { continue }
             return some(r.copy())
         }
         return none
@@ -436,15 +705,25 @@ pub enum PlanProblem {
     NotFromStore(String)
     /// It's the newest already: its name and version.
     Newest(String, String)
+    /// It needs a newer version of Calcite: its ID and version, and the capabilities it asks for
+    /// that this one doesn't have.
+    NeedsNewer(String, List<String>)
     /// A plugin, by name, needs another at these versions, and the store has none for this server.
     Missing(String, String, String)
     /// A plugin, by name, needs another at these versions, and that one would be at this version.
     Wrong(String, String, String, String)
     /// More than one file is the plugin: its ID and their paths.
     Twice(String, String)
+    /// It doesn't go on with a world that the version there made part of: its name and version, the
+    /// world and that version (CAL-3448).
+    OtherWorld(String, String, String)
 }
 
 impl PlanProblem {
+    fn newer(n: NewerRelease) -> PlanProblem {
+        return PlanProblem.NeedsNewer("{n.id} {n.version}", n.asks.copy())
+    }
+
     pub fn words(self, loc: Locale) -> String {
         return match self {
             PlanProblem.Usage => updater_plugin_install_usage(loc),
@@ -456,9 +735,15 @@ impl PlanProblem {
             PlanProblem.NotInstalled(id) => store_not_installed(loc, id.copy()),
             PlanProblem.NotFromStore(id) => store_cant_update(loc, id.copy()),
             PlanProblem.Newest(name, version) => store_newest(loc, name.copy(), version.copy()),
+            PlanProblem.NeedsNewer(release, asks) => {
+                var caps = List<String>()
+                for c in asks { caps.push(shown(c.copy())) }
+                store_needs_newer(loc, release.copy(), caps.join(", "))
+            },
             PlanProblem.Missing(name, dep, req) => store_missing_dependency(loc, name.copy(), dep.copy(), req.copy()),
             PlanProblem.Wrong(name, dep, req, found) => store_wrong_dependency(loc, name.copy(), dep.copy(), req.copy(), found.copy()),
             PlanProblem.Twice(id, files) => store_twice(loc, id.copy(), files.copy()),
+            PlanProblem.OtherWorld(release, world, was) => store_other_world(loc, release.copy(), shown(world.copy()), shown(was.copy())),
         }
     }
 }
@@ -467,6 +752,10 @@ impl PlanProblem {
 struct Refused {
     root: String
     why: PlanProblem
+    // What the next plans rule out: `at` keeps what was needed to versions that fit, and `without`
+    // drops the releases with that need. Each is only for a plugin that's brought along.
+    at: (String, VersionReq)? = none
+    without: (String, String, String)? = none
 }
 
 fn step_of(steps: List<Step>, id: String) -> Step? {
@@ -478,18 +767,21 @@ fn step_of(steps: List<Step>, id: String) -> Step? {
 
 // `wanted`, and after them the plugins they need that aren't installed, each at the newest version
 // that fits, or why they can't go in: a need that can't be met, or an installed plugin that the
-// new versions would break. An installed plugin that wasn't asked for is never changed.
-fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> List<Step> ! Refused {
+// new versions would break. An installed plugin that wasn't asked for is never changed. Those it
+// brings along are ones `within` allows.
+fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, within: Narrowed) -> List<Step> ! Refused {
     var steps = wanted.copy()
     var i: usize = 0
     while i < steps.len() {
         let s = steps[i].copy()
+        let asked_for = i < wanted.len()
         i += 1
         for (dep, req_text) in needs(s.release, shelf.minecraft.copy()) {
             let shown_req = shown(req_text.copy())
+            let without: (String, String, String)? = if asked_for { none } else { some((s.release.id.copy(), dep.copy(), req_text.copy())) }
             let req = match VersionReq.parse(req_text.copy()) {
                 ok(r) => r,
-                err(_) => fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) },
+                err(_) => fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req), without: without },
             }
             let there: (Version, String)? = if let other = step_of(steps, dep.copy()) {
                 match Version.parse(other.release.version.copy()) {
@@ -508,12 +800,14 @@ fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> Lis
                             if req.matches(d.number) { root = other.root.copy() }
                         }
                     }
-                    fail Refused { root: root, why: PlanProblem.Wrong(release_name(s.release), dep.copy(), shown_req, shown(text)) }
+                    let brought = step_of(steps, dep.copy()) != none and step_of(wanted, dep.copy()) == none
+                    let at: (String, VersionReq)? = if brought { some((dep.copy(), req)) } else { none }
+                    fail Refused { root: root, why: PlanProblem.Wrong(release_name(s.release), dep.copy(), shown_req, shown(text)), at: at, without: without }
                 }
                 continue
             }
-            let found = shelf.pick(dep.copy(), some(req)) else {
-                fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req) }
+            let found = shelf.pick_within(dep.copy(), some(req), 0, within) else {
+                fail Refused { root: s.root.copy(), why: PlanProblem.Missing(release_name(s.release), dep.copy(), shown_req), without: without }
             }
             steps.push(Step { release: found, root: s.root.copy() })
         }
@@ -529,14 +823,42 @@ fn settled(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>) -> Lis
             // version that goes in has to be one it takes.
             let held = if let o = old { need.req.matches(o.number) } else { true }
             if held and not need.req.matches(new) {
-                fail Refused { root: s.root.copy(), why: PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()) }
+                let at: (String, VersionReq)? = if step_of(wanted, need.id.copy()) == none { some((need.id.copy(), need.req.copy())) } else { none }
+                fail Refused { root: s.root.copy(), why: PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()), at: at }
             }
         }
     }
     return steps
 }
 
-/// What `/plugin install <asked>` puts in: the plugin, and those it needs that aren't here.
+// `settled`, or where the newest versions don't go together, a plan with older ones of the plugins
+// that are brought along (CAL-2698). Plans that leave out the least are tried first, as many as
+// `tries` has left, and the first one even when it has none. If none can go in, it's the first
+// one's refusal.
+fn fitted(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, tries: mut usize) -> List<Step> ! Refused {
+    let first = match settled(shelf, disk, wanted, Narrowed {}) {
+        ok(steps) => return steps,
+        err(r) => r,
+    }
+    if tries > 0 { tries -= 1 }
+    var plans = Narrowed {}.after(first)
+    var at: usize = 0
+    while tries > 0 and at < plans.len() {
+        let within = plans[at].copy()
+        at += 1
+        tries -= 1
+        match settled(shelf, disk, wanted, within) {
+            ok(steps) => return steps,
+            err(r) => {
+                for next in within.after(r) { plans.push(next.copy()) }
+            },
+        }
+    }
+    fail first
+}
+
+/// What `/plugin install <asked>` puts in: the plugin, and those it needs that aren't here, at
+/// versions that go together.
 pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, asked: String) -> List<Step> ! PlanProblem {
     let parts = asked.trim().split("@")
     let id = parts[0].copy()
@@ -560,19 +882,36 @@ pub fn plan_install(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, ask
             for w in index.withdrawn {
                 if w.id == id and w.version == v { fail PlanProblem.Withdrawn("{id}@{v}") }
             }
-            fail if all.is_empty() { PlanProblem.Unknown(id) } else { PlanProblem.NoVersion("{id}@{v}") }
+            for n in shelf.newer {
+                if n.id != id or n.version != v { continue }
+                fail if could_run_here(n, shelf.minecraft.copy()) { PlanProblem.newer(n) } else { PlanProblem.NotForServer("{id}@{v}", shelf.minecraft.copy()) }
+            }
+            fail if shelf.has(id.copy()) { PlanProblem.NoVersion("{id}@{v}") } else { PlanProblem.Unknown(id) }
         }
         if not runs_here(r, shelf.minecraft.copy()) { fail PlanProblem.NotForServer("{id}@{v}", shelf.minecraft.copy()) }
         r
     } else {
-        if all.is_empty() { fail PlanProblem.Unknown(id) }
-        let newest = shelf.pick(id.copy(), none) else fail PlanProblem.NotForServer(id, shelf.minecraft.copy())
+        let newest = shelf.pick(id.copy(), none) else {
+            if let n = shelf.newer_of(id.copy()) { fail PlanProblem.newer(n) }
+            fail shelf.nothing_of(id)
+        }
         newest
     }
-    return match settled(shelf, disk, [Step { release: release, root: id.copy() }]) {
+    var tries = PLANS_TRIED
+    return match fitted(shelf, disk, [Step { release: release, root: id.copy() }], mut tries) {
         ok(steps) => steps,
         err(r) => fail r.why,
     }
+}
+
+/// The newer release of what `/plugin install <asked>` puts in as `steps`, where there's one that
+/// needs a newer version of Calcite and no version was asked for.
+pub fn held_back(shelf: Shelf, steps: List<Step>, asked: String) -> List<PlanProblem> {
+    for s in steps {
+        if s.release.id != asked.trim() { continue }
+        if let n = shelf.newer_of(s.release.id.copy(), after: s.release.order) { return [PlanProblem.newer(n)] }
+    }
+    return []
 }
 
 /// What the store says of an installed plugin.
@@ -580,8 +919,12 @@ pub struct Standing {
     /// Whether it's one of the index's releases, published or withdrawn.
     pub listed: bool = false
     pub withdrawn: bool = false
+    /// Whether its own creator took it out.
+    pub by_creator: bool = false
     /// The newest release after it that runs here.
     pub next: Release? = none
+    /// The newest release after that one that needs a newer version of Calcite.
+    pub newer: NewerRelease? = none
     /// A release of it to link and name it by.
     pub release: Release? = none
 }
@@ -594,14 +937,49 @@ pub fn standing(index: Index, shelf: Shelf, d: InstalledPlugin) -> Standing {
     let order = check.order else return out
     out.listed = true
     out.withdrawn = check.withdrawn
+    out.by_creator = check.by_creator
     out.next = shelf.pick(d.id.copy(), none, after: order)
+    out.newer = shelf.newer_of(d.id.copy(), after: out.next?.order ?? order)
     out.release = shelf.shows(d.id.copy())
     return out
 }
 
-/// The updates `/plugin update` puts in, all of them or only that of `only`, and why each plugin
-/// left out of all of them was.
-pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only: String?) -> (List<Step>, List<PlanProblem>) ! PlanProblem {
+// Why the update `s` can't go in whichever of `wanted` do, or none where it may: something it needs
+// is installed, or in the store, at no version it takes, or an installed plugin that isn't updated
+// takes only the old one.
+fn stuck(shelf: Shelf, disk: List<InstalledPlugin>, wanted: List<Step>, s: Step) -> PlanProblem? {
+    for (dep, req_text) in needs(s.release, shelf.minecraft.copy()) {
+        let missing = PlanProblem.Missing(release_name(s.release), dep.copy(), shown(req_text.copy()))
+        let req = match VersionReq.parse(req_text.copy()) { ok(r) => r, err(_) => return some(missing) }
+        let d = installed_as(disk, dep.copy()) else {
+            if shelf.pick(dep.copy(), some(req)) == none { return some(missing) }
+            continue
+        }
+        if req.matches(d.number) { continue }
+        var version = d.version.copy()
+        if let other = step_of(wanted, dep.copy()) {
+            version = other.release.version.copy()
+            if let ok(v) = Version.parse(version.copy()) {
+                if req.matches(v) { continue }
+            }
+        }
+        return some(PlanProblem.Wrong(release_name(s.release), dep.copy(), shown(req_text.copy()), shown(version)))
+    }
+    let new = match Version.parse(s.release.version.copy()) { ok(v) => v, err(_) => return none }
+    let old = installed_as(disk, s.release.id.copy()) else return none
+    for d in disk {
+        if step_of(wanted, d.id.copy()) != none { continue }
+        for need in d.depends {
+            if need.soft or need.id != s.release.id or not need.req.matches(old.number) or need.req.matches(new) { continue }
+            return some(PlanProblem.Wrong(shown(d.name.copy()), need.id.copy(), shown(need.req.text.copy()), s.release.version.copy()))
+        }
+    }
+    return none
+}
+
+/// The updates `/plugin update` puts in, all of them but `without` or only that of `only`, and why each
+/// plugin left out of all of them was.
+pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only: String?, without: List<String> = []) -> (List<Step>, List<PlanProblem>) ! PlanProblem {
     if let id = only {
         if id_problem(id.copy()) != none { fail PlanProblem.NotInstalled(shown(id.copy())) }
         let d = installed_as(disk, id.copy()) else fail PlanProblem.NotInstalled(id.copy())
@@ -609,26 +987,46 @@ pub fn plan_update(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, only
         if files.len() > 1 { fail PlanProblem.Twice(id.copy(), files.join(", ")) }
         let s = standing(index, shelf, d)
         if not s.listed { fail PlanProblem.NotFromStore(id.copy()) }
-        let next = s.next else fail PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
-        return match settled(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }]) {
-            ok(steps) => (steps, []),
+        var held = List<PlanProblem>()
+        if let n = s.newer { held.push(PlanProblem.newer(n)) }
+        let next = s.next else fail held.pop() ?? PlanProblem.Newest(shown(d.name.copy()), d.version.copy())
+        var tries = PLANS_TRIED
+        return match fitted(shelf, disk, [Step { release: next.copy(), from: d.version.copy(), root: id.copy() }], mut tries) {
+            ok(steps) => (steps, held),
             err(r) => fail r.why,
         }
     }
     var wanted = List<Step>()
     var left = List<PlanProblem>()
     for d in disk {
+        if without.contains(d.id.copy()) { continue }
         let files = files_of(disk, d.id.copy())
         if files.len() > 1 {
             if files[0] == d.path { left.push(PlanProblem.Twice(d.id.copy(), files.join(", "))) }
             continue
         }
-        if let next = standing(index, shelf, d).next {
-            wanted.push(Step { release: next, from: d.version.copy(), root: d.id.copy() })
+        let s = standing(index, shelf, d)
+        if let n = s.newer { left.push(PlanProblem.newer(n)) }
+        if let next = s.next {
+            wanted.push(Step { release: next.copy(), from: d.version.copy(), root: d.id.copy() })
         }
     }
+    // One count of plans for the whole update, however many are left out (CAL-2762).
+    var tries = PLANS_TRIED
     loop {
-        match settled(shelf, disk, wanted) {
+        // Those that can't go in either way take no plans from the others. With one left out, more
+        // may be stuck.
+        var more = true
+        while more {
+            more = false
+            for s in wanted.copy() {
+                let why = stuck(shelf, disk, wanted, s) else continue
+                left.push(why)
+                wanted.retain(|w| w.release.id != s.release.id)
+                more = true
+            }
+        }
+        match fitted(shelf, disk, wanted, mut tries) {
             ok(steps) => return (steps, left),
             err(r) => {
                 let gone = r.root.copy()
@@ -711,52 +1109,61 @@ pub fn page_of(asked: i32, count: usize) -> (usize, usize, usize, usize)? {
     return some((page, pages, from, (from + PAGE_SIZE).min(count)))
 }
 
-// `id` after a name that isn't it, as the commands take the ID.
+// `id` after a name that isn't it, for the console, as the commands take the ID. In chat they're clicked.
 fn with_id(row: mut Row, name: String, id: String) {
-    if name != id {
-        row.text(" ({id})", "dark_gray")
-    }
+    if name != id { row.console(" ({id})") }
 }
 
-// A plugin of the store in a page of them.
+// `with_id` for chat too, after a name that isn't clicked.
+fn chat_id(row: mut Row, name: String, id: String) {
+    if name != id { row.text(" ({id})", "dark_gray") }
+}
+
+// A plugin of the store in a page of them: a line in chat, with the rest of it on its name.
 fn store_row(r: Release, shelf: Shelf, disk: List<InstalledPlugin>, loc: Locale) -> StoreLine {
     let name = release_name(r)
-    var row = Row {}
-    row.link(name.copy(), store_url(r), loc)
-    with_id(mut row, name, r.id.copy())
-    row.text(" {r.version}", "white")
-    if let s = text_of(r.entry, "summary") {
-        row.text(" {shown(s)}")
-    }
     let here = installed_as(disk, r.id.copy())
+    let fits = runs_here(r, shelf.minecraft.copy())
+    let summary = if let s = text_of(r.entry, "summary") { if s.len() <= SUMMARY_MAX { escaped(s) } else { shown(s) } } else { String() }
+    let faint = not fits and here == none
+    var row = Row {}
+    row.name(name.copy(), r.id.copy(), summary, loc, if faint { "dark_gray" } else { "white" })
+    with_id(mut row, name, r.id.copy())
+    row.text(" {r.version}", if faint { "dark_gray" } else { "gray" })
+    if let s = text_of(r.entry, "summary") { row.console(" {shown(s)}") }
     if let d = here {
-        row.text(", {store_installed_mark(loc, shown(d.version.copy()))}", "green")
-    } else if not runs_here(r, shelf.minecraft.copy()) {
-        row.text(", {store_not_for_server(loc)}", "red")
+        row.console(", {store_installed_mark(loc, shown(d.version.copy()))}")
+        row.mark(card_installed(loc), "green")
+    } else if fits {
+        row.button(loc, StoreButton.Install, "/plugin install {r.id}")
+    } else {
+        row.console(", {store_not_for_server(loc)}")
+        row.mark(card_wont_run(loc), "dark_gray")
     }
     row.console(", {store_url(r)}")
-    row.button(loc, StoreButton.Info, "/plugin info {r.id}", runs: true)
-    if here == none and runs_here(r, shelf.minecraft.copy()) {
-        row.button(loc, StoreButton.Install, "/plugin install {r.id}")
-    }
     return row.done()
 }
 
-fn title(words: String) -> Row {
-    var row = Row {}
-    row.text(words, "gold")
+// The line a card starts with, `words` in the console, and `note` beside its title in chat.
+fn title(words: String, named: String, note: String = String()) -> Row {
+    var row = Row { title: named.copy() }
+    row.console(words)
+    if not note.is_empty() { row.chat(note) }
     return row
 }
 
-// One page of `found`, with buttons to `<command>1` and so on for the pages beside it.
-fn page_lines(found: List<Release>, asked: i32, shelf: Shelf, disk: List<InstalledPlugin>, search: String?, loc: Locale) -> List<StoreLine> {
+// One page of `found`, with buttons to `<command>1` and so on for the pages beside it, and `newer`
+// beside them.
+fn page_lines(found: List<Release>, asked: i32, shelf: Shelf, disk: List<InstalledPlugin>, search: String?, newer: StoreLine?, loc: Locale) -> List<StoreLine> {
     let (page, pages, from, to) = match page_of(asked, found.len()) {
         some(p) => p,
         none => return [plain_line(store_last_page(loc, pages_of(found.len())), Level.Warn)],
     }
     let words = if let q = search { store_search_title(loc, shown(q.copy()), page, pages) } else { store_page_title(loc, page, pages) }
+    let at = card_page(loc, page, pages)
+    let note = if let q = search { "\"{shown(q.copy())}\" {at}" } else { at }
     let command = if let q = search { "/plugin search {q} --page " } else { String("/plugin browse ") }
-    var out: List<StoreLine> = [title(words).done()]
+    var out: List<StoreLine> = [title(words, card_title(loc, CardTitle.PluginStore), note).done()]
     for i in from..to {
         out.push(store_row(found[i], shelf, disk, loc))
     }
@@ -767,23 +1174,37 @@ fn page_lines(found: List<Release>, asked: i32, shelf: Shelf, disk: List<Install
             nav.button(loc, StoreButton.Next, "{command}{page + 1}", runs: true)
             nav.console("{command}{page + 1}")
         }
-        out.push(nav.done())
+        var line = nav.done()
+        if let n = newer {
+            // On the buttons' line, so a page is no longer than the chat that shows while playing.
+            line.chat.extra.push(Component.literal("  "))
+            line.chat.extra.push(n.chat.copy())
+            var said = n.copy()
+            said.chat = Component.empty()
+            out.push(line)
+            out.push(said)
+            return out
+        }
+        out.push(line)
     }
+    if let n = newer { out.push(n.copy()) }
     return out
 }
 
 /// `/plugin browse <page>`.
 pub fn browse_lines(shelf: Shelf, disk: List<InstalledPlugin>, page: i32, loc: Locale) -> List<StoreLine> {
     let all = shelf.plugins()
-    if all.is_empty() { return [plain_line(store_empty(loc))] }
-    return page_lines(all, page, shelf, disk, none, loc)
+    let newer = shelf.newer_only("", loc)
+    if all.is_empty() { return [newer ?? plain_line(store_empty(loc))] }
+    return page_lines(all, page, shelf, disk, none, newer, loc)
 }
 
 /// `/plugin search <query> --page <page>`.
 pub fn search_lines(shelf: Shelf, disk: List<InstalledPlugin>, query: String, page: i32, loc: Locale) -> List<StoreLine> {
     let found = shelf.search(query.copy())
-    if found.is_empty() { return [plain_line(updater_plugin_search_empty(loc))] }
-    return page_lines(found, page, shelf, disk, some(query.copy()), loc)
+    let newer = shelf.newer_only(query.trim().to_lower_root(), loc)
+    if found.is_empty() { return [newer ?? plain_line(updater_plugin_search_empty(loc))] }
+    return page_lines(found, page, shelf, disk, some(query.copy()), newer, loc)
 }
 
 // A line of `/plugin info`.
@@ -804,21 +1225,35 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
     if id_problem(id.copy()) != none { fail PlanProblem.Unknown(shown(id)) }
     let here = installed_as(disk, id.copy())
     var found: Release? = none
-    if let (_, shelf) = checked { found = shelf.shows(id.copy()) }
+    // What an install says of a newer release than the one it would put in, or than none.
+    var held: PlanProblem? = none
+    if let (_, shelf) = checked {
+        found = shelf.shows(id.copy())
+        if let n = shelf.newer_of(id.copy(), after: shelf.pick(id.copy(), none)?.order ?? 0) {
+            held = some(PlanProblem.newer(n))
+        } else if found == none and shelf.has(id.copy()) {
+            held = some(shelf.nothing_of(id.copy()))
+        }
+    }
     var out = List<StoreLine>()
     if let r = found {
         let (index, shelf) = checked!
         let name = release_name(r)
         let fits = runs_here(r, shelf.minecraft.copy())
-        var head = Row {}
-        head.link(name.copy(), store_url(r), loc)
+        var head = title(name.copy(), name.copy(), r.version.copy())
+        head.title_link = store_link(name.copy(), store_url(r), loc)
         with_id(mut head, name, id.copy())
-        head.text(" {r.version}", "white")
+        head.console(" {r.version}")
         if let d = here { head.text(", {store_installed_mark(loc, shown(d.version.copy()))}", "green") }
         if not fits { head.text(", {store_not_for_server(loc)}", "red") }
         out.push(head.done())
         if let s = text_of(r.entry, "summary") { out.push(plain_line(if s.len() <= SUMMARY_MAX { escaped(s) } else { shown(s) })) }
-        // Only a port's entry names its authors.
+        if let c = Creator.of(r.entry) {
+            if let login = c.login {
+                out.push(field(loc, StoreField.Creator, if let n = c.name { "{shown(n.copy())} ({login})" } else { login.copy() }))
+            }
+        }
+        // Only a port's entry names its authors, who made what it's a port of.
         if let port = r.entry.get(String("port")) {
             var authors = List<String>()
             for a in texts_of(port, "authors") { authors.push(shown(a.copy())) }
@@ -833,6 +1268,7 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
             versions.push(v.version.copy())
         }
         out.push(field(loc, StoreField.Versions, versions.join(", ")))
+        if let p = held { out.push(plain_line(p.words(loc), Level.Warn)) }
         out.push(field(loc, StoreField.WorksWith, works_with(r)))
         out.push(capabilities_line(loc, release_asks_for(r)))
         var wants = List<String>()
@@ -849,12 +1285,17 @@ pub fn info_lines(checked: (Index, Shelf)?, disk: List<InstalledPlugin>, asked: 
         out.push(foot.done())
         return out
     }
-    let d = here else fail PlanProblem.Unknown(id)
-    var head = title(shown(d.name.copy()))
+    let d = here else fail held ?? PlanProblem.Unknown(id)
+    var head = title(shown(d.name.copy()), shown(d.name.copy()), shown(d.version.copy()))
     with_id(mut head, d.name.copy(), id.copy())
-    head.text(" {shown(d.version.copy())}", "white")
-    if checked != none { head.text(", {store_not_from(loc)}") }
-    out.push(head.done())
+    head.console(" {shown(d.version.copy())}")
+    if let p = held {
+        out.push(head.done())
+        out.push(plain_line(p.words(loc), Level.Warn))
+    } else {
+        if checked != none { head.text(", {store_not_from(loc)}") }
+        out.push(head.done())
+    }
     out.push(capabilities_line(loc, d.capabilities.copy()))
     var wants = List<String>()
     for need in d.depends {
@@ -902,13 +1343,13 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
         if p.runs() and installed_as(at.disk, p.id.copy()) == none { gone.push(p.copy()) }
     }
     if at.disk.is_empty() and gone.is_empty() and at.unread.is_empty() {
-        var none_here = title(store_none_installed(loc))
+        var none_here = Row {}
+        none_here.text(store_none_installed(loc), "white")
         none_here.button(loc, StoreButton.Browse, "/plugin browse", runs: true)
         out.push(none_here.done())
         return out
     }
-    var head = title(store_installed_title(loc, at.disk.len()))
-    head.button(loc, StoreButton.Browse, "/plugin browse", runs: true)
+    let head = title(store_installed_title(loc, at.disk.len()), card_title(loc, CardTitle.Plugins), "{at.disk.len()}")
     var updates: usize = 0
     var stopped = false
     var rows = List<StoreLine>()
@@ -917,18 +1358,14 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
         var row = Row {}
         if files_of(at.disk, d.id.copy())[0] != d.path {
             row.text(name.copy(), "white")
-            with_id(mut row, name, d.id.copy())
+            chat_id(mut row, name, d.id.copy())
             row.text(" {shown(d.version.copy())}", "white")
             row.text(", {store_second_copy(loc, shown(d.path.copy()))}", "red")
             rows.push(row.done())
             continue
         }
         let s = if let (index, shelf) = checked { standing(index, shelf, d) } else { Standing {} }
-        if s.listed and s.release != none {
-            row.link(name.copy(), store_url(s.release!), loc)
-        } else {
-            row.text(name.copy(), "white")
-        }
+        row.name(name.copy(), d.id.copy(), if let r = s.release { shown(text_of(r.entry, "summary") ?? String()) } else { String() }, loc)
         with_id(mut row, name, d.id.copy())
         // The version that runs, then what the restart brings.
         let known = host_plugin(at.host, d.id.copy())
@@ -940,7 +1377,7 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
             else { p.hash == d.hash }
         } else { false }
         let version = if runs { shown(known!.version.copy()) } else { shown(d.version.copy()) }
-        if not version.is_empty() { row.text(" {version}", "white") }
+        if not version.is_empty() { row.text(" {version}") }
         if not same {
             row.text(", {store_next_restart(loc, if shown(d.version.copy()) == version { String() } else { shown(d.version.copy()) })}", "yellow")
         } else if not runs {
@@ -949,27 +1386,26 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
         }
         if checked != none {
             if not s.listed { row.text(", {store_not_from(loc)}") }
-            if s.withdrawn { row.text(", {store_withdrawn_mark(loc)}", "red") }
+            mark_withdrawn(mut row, s, loc)
             if let next = s.next {
                 updates += 1
                 row.text(", {store_update_to(loc, next.version.copy())}", "green")
             }
+            if let n = s.newer { row.text(", {store_needs_newer(loc, n.version.copy(), "")}", "yellow") }
             if let r = s.release { row.console(", {store_url(r)}") }
         }
         if s.next != none { row.button(loc, StoreButton.Update, "/plugin update {d.id}") }
-        row.button(loc, StoreButton.Info, "/plugin info {d.id}", runs: true)
         rows.push(row.done())
     }
     for r in gone {
         let name = shown(r.name.copy())
         var row = Row {}
         row.text(name.copy(), "white")
-        with_id(mut row, name, r.id.copy())
+        chat_id(mut row, name, r.id.copy())
         row.text(" {shown(r.version.copy())}", "white")
         row.text(", {store_removed_mark(loc)}", "yellow")
         rows.push(row.done())
     }
-    if updates > 1 { head.button(loc, StoreButton.UpdateAll, "/plugin update all") }
     out.push(head.done())
     for r in rows { out.push(r.copy()) }
     for (file, why) in at.unread {
@@ -981,6 +1417,10 @@ pub fn list_lines(checked: (Index, Shelf)?, problem: String, at: Installation, l
     } else if stopped {
         out.push(rollback_hint(loc))
     }
+    var foot = Row {}
+    foot.button(loc, StoreButton.Browse, "/plugin browse", runs: true)
+    if updates > 1 { foot.button(loc, StoreButton.UpdateAll, "/plugin update all") }
+    out.push(foot.done())
     return out
 }
 
@@ -1022,28 +1462,41 @@ pub fn reload_lines(asked: ReloadAsked?, taped: bool, live: List<String>, idle: 
     return out
 }
 
+// Marks a version that's gone from the store: in red when the store withdrew it, which may be over
+// its safety, and plainly when its creator took it out (D2707).
+fn mark_withdrawn(row: mut Row, s: Standing, loc: Locale) {
+    if not s.withdrawn { return }
+    if s.by_creator { row.text(", {store_taken_out_mark(loc)}") } else { row.text(", {store_withdrawn_mark(loc)}", "red") }
+}
+
 /// `/plugin update check`: each installed plugin with a newer version for this server.
 pub fn update_lines(index: Index, shelf: Shelf, disk: List<InstalledPlugin>, loc: Locale) -> List<StoreLine> {
     var rows = List<StoreLine>()
+    var held = List<StoreLine>()
     for d in disk {
         let s = standing(index, shelf, d)
+        if let n = s.newer { held.push(plain_line(PlanProblem.newer(n).words(loc), Level.Warn)) }
         let next = s.next else continue
         let name = shown(d.name.copy())
         var row = Row {}
-        row.link(name.copy(), store_url(next), loc)
+        row.name(name.copy(), d.id.copy(), shown(text_of(next.entry, "summary") ?? String()), loc)
         with_id(mut row, name, d.id.copy())
-        row.text(" {shown(d.version.copy())}", "white")
+        row.text(" {shown(d.version.copy())}")
         row.text(", {store_update_to(loc, next.version.copy())}", "green")
-        if s.withdrawn { row.text(", {store_withdrawn_mark(loc)}", "red") }
+        mark_withdrawn(mut row, s, loc)
         row.console(", {store_url(next)}")
         row.button(loc, StoreButton.Update, "/plugin update {d.id}")
         rows.push(row.done())
     }
-    if rows.is_empty() { return [plain_line(store_everything_new(loc))] }
-    var head = title(store_updates_title(loc, rows.len()))
-    if rows.len() > 1 { head.button(loc, StoreButton.UpdateAll, "/plugin update all") }
-    var out: List<StoreLine> = [head.done()]
+    if rows.is_empty() { return if held.is_empty() { [done_line(store_everything_new(loc))] } else { held } }
+    var out: List<StoreLine> = [title(store_updates_title(loc, rows.len()), store_updates_title(loc, rows.len())).done()]
     for r in rows { out.push(r.copy()) }
+    if rows.len() > 1 {
+        var foot = Row {}
+        foot.button(loc, StoreButton.UpdateAll, "/plugin update all")
+        out.push(foot.done())
+    }
+    for r in held { out.push(r.copy()) }
     return out
 }
 

@@ -1,0 +1,217 @@
+/// Checks storage providers' worlds and a hot restart that fails (CAL-2902).
+///
+/// - `made` and `sections`: a world that a plugin made, with a provider that takes chunks whole or
+///   section by section. Its saves after the failed restart must be in a rescue journal that the
+///   provider's next instance is given. The freeze's end removes the journal, and the server that runs
+///   on starts it again. The provider keeps what it's given in memory till a flush, and a fault takes
+///   that with it. After the failed restart a block is placed, the provider takes the chunk and refuses
+///   to flush, and then faults. The instance that takes its place must be given the chunk again.
+/// - `own`: a server whose own world a provider keeps stops before a restart starts the new process,
+///   which doesn't open that world while this one may run on. One with an Anvil world doesn't.
+module test.cal_2902
+
+import server.i18n.{Locale, restart_stores}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{RestartSettle}
+import std.fs.{is_dir, list, make_dir_all, remove_dir_all}
+import std.net.{Net}
+import std.thread
+import std.time.{Instant}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, LiveJournal}
+import storage.store.{DimensionStores, JournalReplay, JournalWrite, StoreId, StoreOwners, WorldId}
+import test.disconnect_journal_save.{stop_server}
+import test.storage_refused.{MemoryFactory, Provider}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_in}
+import world.pos.{ChunkPos}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_2902: {what}")
+    }
+}
+
+// The journal a made world's store is given as it's opened, which a test's store is only once the
+// server's there: `take` gives it then.
+struct Given {
+    cell: Shared<Receiver<LiveJournal?>>
+}
+
+impl Given {
+    fn new() -> Given {
+        let cell = Receiver<LiveJournal?>()
+        var put = cell.sender()
+        put.send(none)
+        return Given { cell: Shared(cell) }
+    }
+
+    fn take(self, journal: own LiveJournal) {
+        var queue = self.cell.value.share()
+        var put = queue.sender()
+        _ = queue.wait()
+        put.send(some(journal))
+    }
+}
+
+impl JournalReplay for Given {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String {
+        var queue = self.cell.value.share()
+        var put = queue.sender()
+        let now = queue.wait() ?? panic("cal_2902: the journal is gone")
+        put.send(now.copy())
+        let journal = now else fail "the store has no journal yet"
+        return try journal.snapshot(id)
+    }
+}
+
+// A server whose Overworld `provider` keeps, by section or not. It's given its journal as a world that a
+// plugin made is.
+fn served(v: Vanilla, folder: String, provider: Provider, by_section: bool) -> Rig {
+    let net = Net.new()!
+    if is_dir(folder) {
+        remove_dir_all(folder)!
+    }
+    make_dir_all("{folder}/world/players/data")!
+    let id = WorldId.mint()
+    var owners = StoreOwners.new()
+    owners.set_retries_for_test(1 << 20, 2000000)
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section }
+    let given = Given.new()
+    var lines = List<Entry>()
+    var stores: DimensionStores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", factory, given.copy())!
+    // As the server does with a world's stores, which is how it learns that chunks go in sections.
+    check(stores.open_provider(mut lines) == none, String("the provider didn't open"))
+    let checkpoint = stores.shared_checkpoint()!
+    var server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
+    server.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
+    server.open_journal(JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2902"), started_ms: 1, prefix: String("journal") }, 20)
+    server.share_provider_for_test(0, checkpoint)
+    given.take(server.plugin_worlds_journal_for_test()!.for_provider(id.to_string()))
+    return Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+}
+
+fn holds(data: List<u8>, word: str) -> bool {
+    let wanted = String(word).to_bytes()
+    var at: usize = 0
+    while at + wanted.len() <= data.len() {
+        if data[at..at + wanted.len()] == wanted { return true }
+        at += 1
+    }
+    return false
+}
+
+fn has(provider: Provider, word: str) -> bool { return holds(provider.chunk_bytes(ChunkPos { x: 0, z: 0 }), word) }
+
+// Ticks till the provider has the chunk with `block`.
+fn until_saved(rig: mut Rig, provider: Provider, block: str, what: String) {
+    let start = unsafe { Instant.now() }
+    var logged = List<String>()
+    while not has(provider, block) {
+        logged.extend(rig.server.take_logs().map(|e| e.message.copy()))
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: the provider never got the chunk with {block}: {logged}")
+        rig.tick_step()
+        rig.wait_step()
+    }
+}
+
+fn place(rig: mut Rig, block: str) {
+    let said = answer(mut rig, "setblock 8 200 8 {block}")
+    check(said.contains("Changed the block"), "{block} wasn't placed: {said}")
+}
+
+// A hot restart's freeze and seal, and the new process then failing.
+fn failed_restart(rig: mut Rig, folder: String, what: str) {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    loop {
+        match rig.server.restart_settle(none) {
+            RestartSettle.Settled => break,
+            RestartSettle.Waiting => {},
+            RestartSettle.Failed(stores) => panic("cal_2902: {what}: the freeze failed: {restart_stores(Locale.En, stores.copy())}"),
+            RestartSettle.Late(stores) => panic("cal_2902: {what}: the freeze is late: {restart_stores(Locale.En, stores.copy())}"),
+        }
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: the freeze's saves didn't settle")
+        rig.wait_step()
+    }
+    let held_on = rig.server.seal_world()
+    check(held_on.is_empty(), "{what}: the sealed stores are held on: {held_on}")
+    for name in list("{folder}/rescue")! {
+        check(not name.starts_with("journal"), "{what}: the seal left {name}")
+    }
+    rig.server.unseal_world()
+}
+
+fn run(v: Vanilla, what: str, restarts: u32) {
+    let folder = "{WORLDS}/cal2902-{what}"
+    let provider = Provider.new()
+    provider.forget_with_a_fault()
+    var rig = served(v, folder.copy(), provider, what == "sections")
+    rig.console(String("forceload add 0 0"))
+    let start = unsafe { Instant.now() }
+    while not answer(mut rig, "execute if loaded 8 0 8").contains("passed") {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what}: the chunk never loaded")
+        rig.wait_step()
+        rig.tick_step()
+    }
+    place(mut rig, "gold_block")
+    until_saved(mut rig, provider, "minecraft:gold_block", String(what))
+    for _ in 0..restarts { failed_restart(mut rig, folder.copy(), what) }
+    provider.refuse_all([String("flush")])
+    place(mut rig, "emerald_block")
+    until_saved(mut rig, provider, "minecraft:emerald_block", String(what))
+    _ = provider.calls()
+    // The store asks for the flush again by itself. Without a tick, so the server can't save the chunk
+    // once more meanwhile.
+    provider.fault("flush")
+    let since = unsafe { Instant.now() }
+    var calls = List<String>()
+    var logged = List<String>()
+    while not calls.contains(String("open")) or not has(provider, "minecraft:emerald_block") {
+        logged.extend(rig.server.take_logs().map(|e| e.message.copy()))
+        check(unsafe { Instant.now() }.secs_since(since) < 20.0, "{what}: the instance after the one that faulted wasn't given the chunk: {calls}, {logged}")
+        unsafe { thread.sleep(1000000) }
+        calls.extend(provider.calls())
+    }
+    provider.refuse_all([])
+    place(mut rig, "diamond_block")
+    until_saved(mut rig, provider, "minecraft:diamond_block", "{what}, going on")
+    stop_server(mut rig)
+    let after = provider.after_a_crash()
+    check(has(after, "minecraft:diamond_block"), "{what}: the provider's disk lacks the chunk after the stop")
+    remove_dir_all(folder)!
+    println("ok {what} {restarts}")
+}
+
+fn own_world(v: Vanilla) {
+    for anvil in [false, true] {
+        let folder = "{WORLDS}/cal2902-own"
+        if is_dir(folder) {
+            remove_dir_all(folder)!
+        }
+        var owners = StoreOwners.new()
+        let held: DimensionStores? = if anvil {
+            none
+        } else {
+            some(owners.open_pinned("{folder}/world", WorldId.mint(), "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, Given.new())!)
+        }
+        let net = Net.new()!
+        let server = open_server_in(v, Link.live(net), "{folder}/dims", false, true, none, none, -1, false, held, none)
+        check(server.stops_to_restart() != anvil, "own: with an Anvil world {anvil}, the server stops before a restart {server.stops_to_restart()}")
+        var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+        stop_server(mut rig)
+        if is_dir(folder) {
+            remove_dir_all(folder)!
+        }
+        println("ok own {anvil}")
+    }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for what in ["made", "sections"] {
+        for restarts in 0u32..3 { run(v, what, restarts) }
+    }
+    own_world(v)
+    println("ok")
+}

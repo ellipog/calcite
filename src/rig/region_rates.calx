@@ -1,0 +1,437 @@
+module rig.region_rates
+
+// How often mobs spawn and blocks change with `parallel-regions` off and on, where the rig can't
+// compare with vanilla: with players apart each region draws from a stream of its own, so the same
+// seed gives other spots (D2616). Two groups of two players stand 1,024 blocks apart in a generated
+// world, a server in this process that ticks as fast as it can. Beside each group is a platform of
+// crops, dirt with strips of grass, leaves without a log, water and bare ground where it snows, and
+// cauldrons in the rain and in the snow. Every two minutes of game time all mobs are killed, so the
+// caps fill again, and every minute the platforms are counted and made anew.
+//
+//     calx run --release src/rig/region_rates.calx -- --mode off --seed 1 --out DIR
+//     calx run --release src/rig/region_rates.calx -- --mode on --seed 1 --out DIR
+//     calx run --release src/rig/region_rates.calx -- --report DIR
+//
+// `cut` is `on` with every region cut into cells, as a crowded one is. The report compares each seed
+// with the setting off and on, and says how many ticks went by region.
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.cli.{cli}
+import std.fs.{exists, make_dir_all, read_text, write_text}
+import std.net.{Net}
+import std.pool.{set_workers}
+import std.process.{exit}
+import std.time.{Instant}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
+import world.entity_facts.{MISC, category_names, types}
+
+const WORLD_SEED: i64 = 20261207
+const APART: i32 = 1024
+const NAMES: [str; 4] = ["West", "Wendy", "East", "Edgar"]
+// Where the platforms' floor is, over the ground.
+const FLOOR: i32 = 180
+// The ticks between two kills, between two counts of the platforms, and after a kill that count as
+// filling up again.
+const CYCLE: i32 = 2400
+const COUNT: i32 = 1200
+const REFILL: i32 = 100
+
+// `MobCategory`'s most for each category, in the order of `category_names`, for 289 chunks.
+const MOST: [i32; 8] = [70, 10, 15, 5, 5, 5, 20, 0]
+
+@cli(name: "region_rates")
+struct Args {
+    /// off, on or cut.
+    mode: String = "off"
+    /// What the server's random streams and the game time start from. The terrain is always the same.
+    seed: i64 = 1
+    /// How many times the mobs are killed and spawn again.
+    cycles: i32 = 15
+    /// The worker threads.
+    threads: usize = 4
+    /// The folder the numbers go to, as MODE-SEED.txt.
+    out: String = ""
+    /// Compares the runs in this folder instead.
+    report: String = ""
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+// The numbers of a run, by name, in the order they first came.
+struct Tally {
+    names: List<String> = List<String>()
+    values: Map<String, f64> = Map<String, f64>()
+}
+
+impl Tally {
+    fn add(mut self, name: String, n: f64) {
+        if let was = self.values.get(name) {
+            self.values.insert(name.copy(), was + n)
+        } else {
+            self.names.push(name.copy())
+            self.values.insert(name.copy(), n)
+        }
+    }
+}
+
+// Vanilla's data with a generated world, of chunks as far as a small server ticks.
+fn generated(v: own Vanilla) -> Vanilla {
+    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    var props = ServerProperties.defaults()
+    props.spawn_protection = 0
+    props.view_distance = 8
+    props.simulation_distance = 8
+    let gen = WorldGenSettings.new_world(WORLD_SEED, true, String("minecraft:normal"))
+    var world = World.load_with_plugins(props, WORLD_SEED, v.registries.copy(), v.chat_types.copy(), gen.dimensions, some(data.copy()), v.lang.copy(), none)!
+    world.set_data(data)
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    var out = v
+    out.world = world
+    return out
+}
+
+fn put(rig: mut Rig, command: String, wanted: str) {
+    let said = answer(mut rig, command.copy())
+    if not said.contains(wanted) { die("{command}: {said}") }
+}
+
+// Makes the platform whose lowest corner is at `x`, `z` as it is at the start of a count.
+fn build(rig: mut Rig, x: i32, z: i32) {
+    let y = FLOOR
+    let up = y + 1
+    rig.console_fast("fill {x} {up} {z} {x + 63} {up} {z + 47} air")
+    // Crops, then dirt with a strip of grass every eight blocks.
+    rig.console_fast("fill {x} {y} {z} {x + 31} {y} {z + 15} farmland[moisture=7]")
+    rig.console_fast("fill {x} {up} {z} {x + 31} {up} {z + 15} wheat")
+    rig.console_fast("fill {x + 32} {y} {z} {x + 63} {y} {z + 15} dirt")
+    for strip in 0..4 {
+        let at = x + 36 + strip * 8
+        rig.console_fast("fill {at} {y} {z} {at} {y} {z + 15} grass_block")
+    }
+    // Strips of water, and bare stone, where it snows.
+    rig.console_fast("fill {x} {y - 1} {z + 16} {x + 63} {y - 1} {z + 47} stone")
+    rig.console_fast("fill {x} {y} {z + 16} {x + 63} {y} {z + 47} stone")
+    for strip in 0..8 {
+        let at = z + 16 + strip * 2
+        rig.console_fast("fill {x + 1} {y} {at} {x + 30} {y} {at} water")
+    }
+    // Cauldrons in the rain, cauldrons in the snow, and leaves.
+    rig.console_fast("fill {x} {up} {z + 32} {x + 31} {up} {z + 47} cauldron")
+    rig.console_fast("fill {x + 32} {up} {z + 32} {x + 63} {up} {z + 47} oak_leaves[distance=7,persistent=false]")
+    rig.settle()
+}
+
+// The state at each block of a flat box.
+fn states(rig: Rig, x0: i32, y: i32, z0: i32, x1: i32, z1: i32) -> List<u32> {
+    var out = List<u32>()
+    for entry in rig.server.block_box_snapshot(0, x0, y, z0, x1, y, z1).0.split(";") {
+        if entry.is_empty() { continue }
+        out.push(u32.parse(entry.split("=")[1])!)
+    }
+    return out
+}
+
+// The state `block` has, from putting one in the air over the platform at `x`, `z`.
+fn state_of(rig: mut Rig, block: str, x: i32, z: i32) -> u32 {
+    put(mut rig, "setblock {x + 20} {FLOOR + 9} {z + 20} {block}", "Changed the block")
+    let found = states(rig, x + 20, FLOOR + 9, z + 20, x + 20, z + 20)
+    put(mut rig, "setblock {x + 20} {FLOOR + 9} {z + 20} air", "Changed the block")
+    if found.len() != 1 { die("{block} isn't there to look at") }
+    return found[0]
+}
+
+// The states the platforms are counted by, each the first of its block's.
+struct Known {
+    wheat: u32
+    grass: u32
+    ice: u32
+    snow: u32
+    water: u32
+    powder: u32
+}
+
+// How far each of `found` is past the state before `first`, summed, for those of its `many` states.
+fn levels(found: List<u32>, first: u32, many: u32) -> f64 {
+    var sum = 0u32
+    for st in found {
+        if st >= first and st < first + many { sum += st - first + 1 }
+    }
+    return f64(sum)
+}
+
+// Counts what changed on the platform at `x`, `z` since it was built.
+fn count(rig: Rig, known: Known, x: i32, z: i32, tally: mut Tally) {
+    let y = FLOOR
+    let up = y + 1
+    let crops = states(rig, x, up, z, x + 31, z + 15)
+    tally.add(String("crops grown (stages)"), levels(crops, known.wheat, 8) - f64(u32.wrap(crops.len())))
+    tally.add(String("grass spread (blocks)"), levels(states(rig, x + 32, y, z, x + 63, z + 15), known.grass, 1) - 64.0)
+    tally.add(String("leaves decayed"), 512.0 - f64(u32.wrap(states(rig, x + 32, up, z + 32, x + 63, z + 47).len())))
+    tally.add(String("water frozen"), levels(states(rig, x, y, z + 16, x + 31, z + 31), known.ice, 1))
+    tally.add(String("snow layers"), levels(states(rig, x + 32, up, z + 16, x + 63, z + 31), known.snow, 8))
+    tally.add(String("cauldron levels, rain"), levels(states(rig, x, up, z + 32, x + 15, z + 47), known.water, 3))
+    tally.add(String("cauldron levels, snow"), levels(states(rig, x + 16, up, z + 32, x + 31, z + 47), known.powder, 3))
+}
+
+// How many ticks went by region so far, as the server's region report has it.
+fn by_region_ticks(line: String?) -> f64 {
+    let text = line else return 0.0
+    let (_, after) = text.split_once("apart-ticks=") ?? die("no apart-ticks in {text}")
+    return f64.parse(after.split(",")[0])!
+}
+
+fn run(args: Args) {
+    let started = unsafe { Instant.now() }
+    if not ["off", "on", "cut"].any(|m| m == args.mode) { die("--mode is off, on or cut") }
+    let v = generated(load_vanilla_data())
+    set_workers(args.threads)
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), "{WORLDS}/rates-{args.mode}-{args.seed}", true)
+    _ = server.use_parallel_regions(args.mode != "off")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for rule in ["spawn_mobs false", "random_tick_speed 0", "spawn_patrols false", "spawn_phantoms false", "spawn_wandering_traders false", "mob_drops false", "block_drops false", "mob_griefing false", "max_snow_accumulation_height 8"] {
+        put(mut rig, "gamerule {rule}", "is now set to")
+    }
+    rig.console("defaultgamemode creative")
+    let platforms: List<(i32, i32)> = [(32, -16), (APART + 32, -16)]
+    for (i, name) in NAMES.enumerate() {
+        _ = rig.join(String(name))
+        let x = i32.wrap(i / 2) * APART
+        rig.console("tp {name} {x} 200 {i32.wrap(i % 2) * 6}")
+        rig.accept_pending(i)
+    }
+    for _ in 0..60 { rig.tick_n(5) }
+    for (i, name) in NAMES.enumerate() {
+        let x = i32.wrap(i / 2) * APART
+        put(mut rig, "execute positioned {x} 0 {i32.wrap(i % 2) * 6} positioned over motion_blocking_no_leaves run tp {name} ~ ~ ~", "Teleported")
+        rig.accept_pending(i)
+    }
+    rig.tick_n(200)
+    println("{args.mode} {args.seed}: players at {answer(mut rig, "execute as @a run data get entity @s Pos").trim()}")
+    for (x, z) in platforms {
+        rig.console("fillbiome {x} {FLOOR - 4} {z} {x + 63} {FLOOR + 3} {z + 47} minecraft:plains")
+        put(mut rig, "fillbiome {x} {FLOOR - 4} {z + 16} {x + 63} {FLOOR + 3} {z + 31} minecraft:snowy_plains", "set between")
+        put(mut rig, "fillbiome {x + 16} {FLOOR - 4} {z + 32} {x + 31} {FLOOR + 3} {z + 47} minecraft:snowy_plains", "set between")
+    }
+    let (kx, kz) = platforms[0]
+    let known = Known {
+        wheat: state_of(mut rig, "wheat[age=0]", kx, kz),
+        grass: state_of(mut rig, "grass_block[snowy=false]", kx, kz),
+        ice: state_of(mut rig, "ice", kx, kz),
+        snow: state_of(mut rig, "snow[layers=1]", kx, kz),
+        water: state_of(mut rig, "water_cauldron[level=1]", kx, kz),
+        powder: state_of(mut rig, "powder_snow_cauldron[level=1]", kx, kz),
+    }
+    rig.server.seed_entities(28040 + args.seed)
+    rig.server.reseed_levels(0, 2804 + args.seed)
+    // With regions apart, a chunk's random ticks draw from the world's seed and the game time (D2508),
+    // so each seed starts at a time of its own, or they'd all have the same ones.
+    rig.server.set_game_time_for_test(0, args.seed * 1000000)
+    if args.mode == "cut" { rig.server.set_hot_limits_for_test(1, 1) }
+    rig.console("time set day")
+    rig.console("weather rain")
+    rig.console("gamerule advance_weather false")
+    rig.console("gamerule spawn_mobs true")
+    rig.console("gamerule random_tick_speed 3")
+    rig.server.set_record_spawn_state_for_test(true)
+
+    let before = by_region_ticks(rig.server.live_actor_report())
+    let names = category_names()
+    let facts = types()
+    let type_registry = v.registries.value.find_builtin(String("entity_type")) ?? die("no entity types")
+    var kinds = Map<String, i32>()
+    var tally = Tally()
+    for c in 0..names.len() - 1 {
+        for what in [String("spawned"), "spawned within {REFILL} ticks of a kill", String("alive")] { tally.add("{names[c]} {what}", 0.0) }
+    }
+    var seen = Set<i32>()
+    var samples = 0
+    var chunks = 0
+    for cycle in 0..args.cycles {
+        rig.console("kill @e[type=!minecraft:player]")
+        for (p, _, _, _, _) in rig.server.entity_turns(0) { seen.insert(p.id) }
+        for t in 0..CYCLE {
+            if t % COUNT == 0 {
+                for (x, z) in platforms { build(mut rig, x, z) }
+            }
+            rig.tick_step()
+            let sampled = t >= CYCLE / 2 and t % 20 == 0
+            if sampled { samples += 1 }
+            for (p, _, _, _, _) in rig.server.entity_turns(0) {
+                let category = if let known_kind = kinds.get(p.kind) { known_kind } else {
+                    let id = v.registries.value.builtin[type_registry].id_named(p.kind) ?? die("no entity type {p.kind}")
+                    let c = facts[usize.wrap(id)].category
+                    kinds.insert(p.kind.copy(), c)
+                    c
+                }
+                if category == MISC { continue }
+                let name = names[usize.wrap(category)].copy()
+                if not seen.contains(p.id) {
+                    seen.insert(p.id)
+                    tally.add("{name} spawned", 1.0)
+                    tally.add("{name} spawned in the {if p.x < f64(APART / 2) { "west" } else { "east" }}", 1.0)
+                    if t < REFILL { tally.add("{name} spawned within {REFILL} ticks of a kill", 1.0) }
+                }
+                if sampled { tally.add("{name} alive", 1.0) }
+            }
+            if let state = rig.server.last_spawn_state_for_test() { chunks = state.chunks }
+            if (t + 1) % COUNT == 0 {
+                rig.settle()
+                for (x, z) in platforms { count(rig, known, x, z, mut tally) }
+            }
+        }
+        if cycle == 0 {
+            let by = rig.server.spawn_region_count_for_test(0)
+            if by != (if args.mode == "off" { 0 } else { 3 }) { die("{args.mode}: natural spawning goes by {by} regions") }
+            let cuts = rig.server.hot_cuts_for_test()
+            if cuts.contains(" cuts=0,") == (args.mode == "cut") { die("{args.mode}: {cuts}") }
+        }
+        println("{args.mode} {args.seed}: cycle {cycle + 1} of {args.cycles} after {unsafe { Instant.now() }.secs_since(started)} s")
+    }
+    // With it on, nearly every tick has to have gone by region, or it's two runs of the same thing.
+    let ticks = args.cycles * CYCLE
+    let after = by_region_ticks(rig.server.live_actor_report())
+    if args.mode != "off" and after - before < f64(ticks) * 0.95 { die("{args.mode} {args.seed}: only {after - before:.0} of {ticks} ticks went by region") }
+    tally.add(String("ticks"), f64(ticks))
+    tally.add(String("ticks by region"), after - before)
+    tally.add(String("chunks that spawn"), f64(chunks))
+    var out = String()
+    for name in tally.names {
+        var n = tally.values.get(name)!
+        if name.ends_with(" alive") { n = n / f64(samples) }
+        out.push_str("{name}\t{n}\n")
+    }
+    println("{args.mode} {args.seed}: {chunks} chunks spawn, {rig.server.live_actor_report() ?? "the setting is off"}\n{out}")
+    stopped(mut rig)
+    if not args.out.is_empty() {
+        make_dir_all(args.out.copy())!
+        write_text("{args.out}/{args.mode}-{args.seed}.txt", out)!
+    }
+}
+
+// The average of `xs` and how much they vary, their standard deviation.
+fn spread(xs: List<f64>) -> (f64, f64) {
+    var sum = 0.0
+    for x in xs { sum += x }
+    let mean = sum / f64(u32.wrap(xs.len()))
+    if xs.len() < 2 { return (mean, 0.0) }
+    var squares = 0.0
+    for x in xs { squares += (x - mean) * (x - mean) }
+    return (mean, (squares / f64(u32.wrap(xs.len() - 1))).sqrt())
+}
+
+fn shown(x: f64) -> String {
+    return if x >= 100.0 { "{x:.0}" } else { "{x:.1}" }
+}
+
+// The runs of `mode` in `dir`, by seed: each one's numbers by name, with the names in `names` in the
+// order they first came.
+fn read_runs(dir: String, mode: str, names: mut List<String>) -> List<(i32, Map<String, f64>)> {
+    var runs = List<(i32, Map<String, f64>)>()
+    for seed in 1..200 {
+        let path = "{dir}/{mode}-{seed}.txt"
+        if not exists(path.copy()) { continue }
+        var found = Map<String, f64>()
+        for line in (read_text(path)! ?? String()).lines() {
+            let parts = line.split("\t")
+            if parts.len() != 2 { continue }
+            if not names.contains(parts[0]) { names.push(parts[0].copy()) }
+            found.insert(parts[0].copy(), f64.parse(parts[1])!)
+        }
+        runs.push((seed, found))
+    }
+    return runs
+}
+
+// Each seed's number with the setting off beside the same seed's in `other`.
+fn paired(off: List<(i32, Map<String, f64>)>, other: List<(i32, Map<String, f64>)>, name: String) -> List<(i32, f64, f64)> {
+    var out = List<(i32, f64, f64)>()
+    for (seed, was) in off {
+        for (its, now) in other {
+            if its != seed { continue }
+            if let a = was.get(name) {
+                if let b = now.get(name) { out.push((seed, a, b)) }
+            }
+        }
+    }
+    return out
+}
+
+// For each mode with every region's own streams, each number's average with the setting off and in
+// that mode over the seeds both have, how much it varies from seed to seed with the setting off, for
+// how many seeds it's higher, and the average change within a seed over that change's standard error.
+// Then every seed's two numbers.
+fn report(dir: String) {
+    var names = List<String>()
+    let off = read_runs(dir.copy(), "off", mut names)
+    if off.is_empty() { die("no runs in {dir}") }
+    let chunks = off[0].1.get(String("chunks that spawn")) ?? 0.0
+    for mode in ["on", "cut"] {
+        let other = read_runs(dir.copy(), mode, mut names)
+        if other.is_empty() { continue }
+        println("\n{mode} against off, {other.len()} seeds")
+        for (seed, found) in other {
+            println("seed {seed}: {found.get(String("ticks by region")) ?? 0.0:.0} of {found.get(String("ticks")) ?? 0.0:.0} ticks by region")
+        }
+        println("\n| What | Off | Varies by | {mode} | Change | Higher with it on | Change in standard errors |")
+        println("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        var each = List<String>()
+        for name in names {
+            if name == "chunks that spawn" or name.starts_with("ticks") { continue }
+            let pairs = paired(off, other, name.copy())
+            if pairs.is_empty() { continue }
+            var was = List<f64>()
+            var now = List<f64>()
+            var changes = List<f64>()
+            var higher = 0
+            var row = "| {name} |"
+            for (_, a, b) in pairs {
+                was.push(a)
+                now.push(b)
+                changes.push(b - a)
+                if b > a { higher += 1 }
+                row.push_str(" {shown(a)} → {shown(b)} |")
+            }
+            each.push(row)
+            var cap = String()
+            for (c, category) in category_names().enumerate() {
+                if name == "{category} alive" { cap = ", cap {(f64(MOST[c]) * chunks / 289.0).floor():.0}" }
+            }
+            let (mean, varies) = spread(was)
+            let (then, _) = spread(now)
+            let (change, differs) = spread(changes)
+            let error = differs / f64(u32.wrap(changes.len())).sqrt()
+            let share = if mean > 0.0 { "{change / mean * 100.0:.1}%" } else { String("") }
+            let errors = if error > 0.0 { "{change / error:.1}" } else { String("") }
+            println("| {name}{cap} | {shown(mean)} | {shown(varies)} | {shown(then)} | {share} | {higher} of {pairs.len()} | {errors} |")
+        }
+        println("\nSeed by seed, off → {mode}:\n")
+        var head = String("| What |")
+        var rule = String("| --- |")
+        for (seed, _) in other {
+            head.push_str(" {seed} |")
+            rule.push_str(" ---: |")
+        }
+        println("{head}\n{rule}")
+        for row in each { println(row) }
+    }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if not args.report.is_empty() {
+        report(args.report.copy())
+        return
+    }
+    run(args)
+}

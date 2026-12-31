@@ -1,0 +1,464 @@
+/// `player_set_suffix`: what other players see in chat, in the tab list and over the head, with
+/// prefixes, layers and teams, from two plugins, over a rejoin, a reload and a disabled plugin.
+/// On native and wasm guests, replayed on 1 and 4 workers, and in a world in regions.
+module test.plugin_suffix
+
+import auth.profile.{GameProfile}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE}
+import plugin.loader.{Notice}
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSetEntityData, ServerboundClientTickEnd, ServerboundMovePlayerPos, UPDATE_DISPLAY_NAME}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, plugin_host, published, recorded_server, run_child, run_child_on}
+import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT}
+
+// Built as `ranks` and as `flair`, for two plugins that name the same players.
+const SOURCE: str = #"
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Source, Text, from_bytes}
+
+@plugin(id: "NAME", api: "1.27")
+pub struct Main {
+    give: Give
+    old: Old
+    here: Here
+}
+
+fn text_of(typed: Greedy) -> String {
+    return if typed.text == "-" { String() } else { typed.text.replace("_", " ") }
+}
+
+@command("NAME")
+pub fn give(ctx: GlobalCtx, op: String, who: Player, typed: Greedy) -> Text ! Text {
+    let text = text_of(typed)
+    match op {
+        "suffix" => try ctx.player_set_suffix(who, text),
+        "prefix" => try ctx.player_set_prefix(who, text),
+        "layer" => try ctx.player_set_prefix_layer(who, text),
+        "fill" => try ctx.player_set_suffix(who, text.repeat(256 / text.len())),
+        // One control character is enough, wherever it is.
+        "control" => {
+            var codes = List<i32>()
+            for c in ["\n", "\r", "\t", "\u{0}", "\u{1b}", "\u{7f}", "\u{80}", "\u{85}", "\u{9f}"] {
+                if let err(e) = ctx.player_set_suffix(who, "{text}{c}{text}") { codes.push(e.code) }
+            }
+            return Text.plain("{codes}.")
+        },
+        "over" => if let err(e) = ctx.player_set_suffix(who, "{text.repeat(256 / text.len())}.") { return Text.plain("refused {e.code}.") },
+        "read" => return Text.plain("{who.raw} prefix {try from_bytes(try ctx.player_prefix(who))} suffix {try from_bytes(try ctx.player_suffix(who))}."),
+        // The last of a call's own wins, and a read doesn't see what's queued.
+        "twice" => {
+            let before = try ctx.player_suffix(who)
+            try ctx.player_set_suffix(who, "lost")
+            try ctx.player_set_suffix(who, text)
+            return Text.plain("same {before == try ctx.player_suffix(who)}.")
+        },
+        "crash" => {
+            try ctx.player_set_suffix(who, text)
+            panic("crash")
+        },
+        _ => fail Text.plain("unknown"),
+    }
+    return Text.plain("done.")
+}
+
+@command("NAMEold")
+pub fn old(ctx: GlobalCtx, raw: i64) -> Text ! Text {
+    let who = Player { raw: u64.wrap(raw) }
+    let read = match ctx.player_suffix(who) {
+        ok(_) => 0,
+        err(e) => e.code,
+    }
+    let set = match ctx.player_set_suffix(who, "x") {
+        ok => 0,
+        err(e) => e.code,
+    }
+    return Text.plain("read {read} set {set}.")
+}
+
+// From their own region, for anyone.
+@command("NAMEhere")
+pub fn here(ctx: RegionCtx, src: Source, who: Player, typed: Greedy) -> Text ! Text {
+    _ = src
+    let before = try from_bytes(try ctx.player_suffix(who))
+    try ctx.player_set_suffix(who, text_of(typed))
+    return Text.plain("had {before}.")
+}
+"#
+
+// What the player `watcher` is shown of `of`: their name in the tab list and the label over their
+// head, "-" where there's none, both as JSON too, and whose messages came.
+struct Shown {
+    watcher: usize
+    of: usize
+    id: Uuid
+    tab: String
+    label: String
+    json: String = String()
+    senders: List<String> = []
+    // The packets that changed the two.
+    sent: usize = 0
+}
+
+impl Shown {
+    fn start(rig: mut Rig, watcher: usize, of: usize, name: str) -> Shown {
+        rig.clients[watcher].play_bytes = some([])
+        return Shown { watcher: watcher, of: of, tab: String("-"), label: String("-"), id: GameProfile.offline(String(name)).id }
+    }
+
+    fn follow(mut self, rig: mut Rig) {
+        let label = -rig.clients[self.of].id
+        for (id, body) in rig.clients[self.watcher].play_bytes.take()! {
+            var r = Reader.new(body.copy())
+            if id == ClientboundPlayerInfoUpdate.id(State.Play) {
+                let info = ClientboundPlayerInfoUpdate.read(mut r)!.info
+                if info.actions & UPDATE_DISPLAY_NAME == 0 { continue }
+                for e in info.entries {
+                    if e.id != self.id { continue }
+                    self.sent += 1
+                    self.tab = if let name = e.display_name { words(name) } else { String("-") }
+                    if let name = e.display_name { self.json = name.to_json() }
+                }
+            } else if id == ClientboundRemoveEntities.id(State.Play) {
+                let gone = ClientboundRemoveEntities.read(mut r)!
+                if gone.entity_ids.contains(label) {
+                    self.sent += 1
+                    self.label = String("-")
+                }
+            } else if id == ClientboundSetEntityData.id(State.Play) {
+                let data = ClientboundSetEntityData.read(mut r)!
+                if data.entity_id != label { continue }
+                self.sent += 1
+                var items = Reader.new(data.items.copy())
+                assert(usize(items.u8()!) == DISPLAY_BILLBOARD)
+                _ = items.varint()!
+                assert(items.i8()! == 3i8)
+                assert(usize(items.u8()!) == DISPLAY_TEXT)
+                _ = items.varint()!
+                let text = Component.read(mut items)!
+                self.label = words(text)
+                self.json = "{self.json}{text.to_json()}"
+            } else if id == ClientboundPlayerChat.id(State.Play) {
+                self.senders.push(words(ClientboundPlayerChat.read(mut r)!.chat_type.name))
+            } else if id == ClientboundDisguisedChat.id(State.Play) {
+                self.senders.push(words(ClientboundDisguisedChat.read(mut r)!.chat_type.name))
+            }
+        }
+        rig.clients[self.watcher].play_bytes = some([])
+    }
+
+    // Ticks twice, for a change and what follows it, and checks what's shown then.
+    fn sees(mut self, rig: mut Rig, tab: String, label: String, why: str) {
+        rig.tick_n(2)
+        self.follow(mut rig)
+        assert(self.tab == tab and self.label == label, "{why}: tab '{self.tab}' label '{self.label}'")
+    }
+
+    // Has them chat, and checks the name everyone's told.
+    fn hears(mut self, rig: mut Rig, name: str) {
+        self.senders.clear()
+        rig.send(self.of, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+        rig.tick_n(2)
+        rig.send(self.of, packet(ServerboundChatCommand { command: "me waves" }, State.Play))
+        rig.tick_n(2)
+        self.follow(mut rig)
+        assert(self.senders == [String(name), String(name)], "{self.senders} said it, not {name}")
+    }
+}
+
+fn words(text: Component) -> String {
+    return text.get_string(Language.empty())
+}
+
+fn asks(rig: mut Rig, line: String, want: String) -> String {
+    let got = answer(mut rig, line.copy())
+    assert(got.contains(want), "{line}: {got}, not {want}")
+    return got
+}
+
+fn scene(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.tick_n(3)
+    var alexs = Shown.start(mut rig, alex, steve, "Steve")
+
+    // Read before there's any.
+    let first = asks(mut rig, "ranks read Steve -", "prefix \"\" suffix \"\".")
+    let (handle, _) = first.split_once(" prefix") else panic(first)
+    alexs.sees(mut rig, "-", "-", "nothing set")
+    _ = asks(mut rig, "ranks suffix Steve -", "done.")
+    alexs.sees(mut rig, "-", "-", "a clear with nothing set")
+    assert(alexs.sent == 0, "a clear with nothing set sent something")
+
+    // Alone, in colour.
+    _ = asks(mut rig, "ranks suffix Steve _<gold>*</gold>", "done.")
+    alexs.sees(mut rig, "Steve *", " *", "a suffix alone")
+    assert(alexs.json.split("gold").len() == 3, "colours: {alexs.json}")
+    alexs.hears(mut rig, "Steve *")
+    let given = asks(mut rig, "ranks read Steve -", "prefix \"\" suffix ")
+    assert(given.contains("gold") and given.contains("*"), given)
+
+    // The same again, as a permission plugin sets it at any change of a rank: nothing's sent.
+    alexs.sent = 0
+    for _ in 0..3 { _ = asks(mut rig, "ranks suffix Steve _<gold>*</gold>", "done.") }
+    alexs.sees(mut rig, "Steve *", " *", "the same suffix")
+    assert(alexs.sent == 0, "the same suffix sent {alexs.sent} packets")
+
+    // With a prefix, each changed and cleared without the other.
+    _ = asks(mut rig, "ranks prefix Steve [Mod]_", "done.")
+    alexs.sees(mut rig, "[Mod] Steve *", "[Mod]  *", "a prefix beside a suffix")
+    alexs.hears(mut rig, "[Mod] Steve *")
+    _ = asks(mut rig, "ranks suffix Steve _+", "done.")
+    alexs.sees(mut rig, "[Mod] Steve +", "[Mod]  +", "another suffix beside a prefix")
+    _ = asks(mut rig, "ranks prefix Steve [Admin]_", "done.")
+    alexs.sees(mut rig, "[Admin] Steve +", "[Admin]  +", "another prefix beside a suffix")
+    _ = asks(mut rig, "ranks suffix Steve -", "done.")
+    alexs.sees(mut rig, "[Admin] Steve", "[Admin] ", "the suffix cleared")
+    alexs.hears(mut rig, "[Admin] Steve")
+    _ = asks(mut rig, "ranks twice Steve _+", "same true.")
+    alexs.sees(mut rig, "[Admin] Steve +", "[Admin]  +", "two in a call")
+    _ = asks(mut rig, "ranks prefix Steve -", "done.")
+    alexs.sees(mut rig, "Steve +", " +", "the prefix cleared")
+    _ = asks(mut rig, "ranks suffix Steve -", "done.")
+    alexs.sees(mut rig, "-", "-", "both cleared")
+    alexs.hears(mut rig, "Steve")
+
+    // Two plugins: the last to set it has it, and only it can clear it.
+    _ = asks(mut rig, "ranks prefix Steve [Mod]_", "done.")
+    _ = asks(mut rig, "ranks suffix Steve _1", "done.")
+    _ = asks(mut rig, "flair suffix Steve _2", "done.")
+    alexs.sees(mut rig, "[Mod] Steve 2", "[Mod]  2", "another plugin's suffix")
+    _ = asks(mut rig, "ranks suffix Steve -", "done.")
+    alexs.sees(mut rig, "[Mod] Steve 2", "[Mod]  2", "a clear of another's")
+    _ = asks(mut rig, "flair layer Steve [AFK]_", "done.")
+    alexs.sees(mut rig, "[AFK] [Mod] Steve 2", "[AFK] [Mod]  2", "a layer")
+    _ = asks(mut rig, "flair layer Steve -", "done.")
+    alexs.sees(mut rig, "[Mod] Steve 2", "[Mod]  2", "the layer cleared")
+    _ = asks(mut rig, "flair suffix Steve -", "done.")
+    alexs.sees(mut rig, "[Mod] Steve", "[Mod] ", "its own cleared")
+    // A layer without a prefix below it.
+    _ = asks(mut rig, "ranks prefix Steve -", "done.")
+    _ = asks(mut rig, "flair layer Steve [AFK]_", "done.")
+    _ = asks(mut rig, "ranks suffix Steve _1", "done.")
+    alexs.sees(mut rig, "[AFK] Steve 1", "[AFK]  1", "a layer and a suffix")
+    _ = asks(mut rig, "flair layer Steve -", "done.")
+    alexs.sees(mut rig, "Steve 1", " 1", "a suffix left by a layer")
+
+    // After what a team adds.
+    for line in ["team add blue", "team modify blue prefix \"[B] \"", "team modify blue suffix \"!\"", "team join blue Steve"] { rig.console(String(line)) }
+    alexs.sees(mut rig, "[B] Steve! 1", " 1", "a suffix after a team's")
+    alexs.hears(mut rig, "[B] Steve! 1")
+    rig.console("team remove blue")
+    alexs.sees(mut rig, "Steve 1", " 1", "the team gone")
+
+    // Long, and one over: `ab<` is text, as is a tag that isn't one.
+    _ = asks(mut rig, "ranks over Steve abcd", "refused {STATUS_BAD_ARGUMENT}.")
+    alexs.sees(mut rig, "Steve 1", " 1", "one too long")
+    _ = asks(mut rig, "ranks fill Steve abcd", "done.")
+    let most = String("abcd").repeat(64)
+    alexs.sees(mut rig, "Steve{most}", most, "the longest")
+    _ = asks(mut rig, "ranks fill Steve \u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}", "done.")
+    alexs.sees(mut rig, "Steve{String("\u{2605}").repeat(80)}", String("\u{2605}").repeat(80), "stars, three bytes each")
+    // The limit is in bytes: 129 letters here, past 256 bytes only as two each.
+    _ = asks(mut rig, "ranks fill Steve \u{e9}", "done.")
+    alexs.sees(mut rig, "Steve{String("\u{e9}").repeat(128)}", String("\u{e9}").repeat(128), "two bytes each")
+    _ = asks(mut rig, "ranks over Steve \u{e9}", "refused {STATUS_BAD_ARGUMENT}.")
+    let b = STATUS_BAD_ARGUMENT
+    let all: List<i32> = [b, b, b, b, b, b, b, b, b]
+    _ = asks(mut rig, "ranks control Steve x", "{all}.")
+    alexs.sees(mut rig, "Steve{String("\u{e9}").repeat(128)}", String("\u{e9}").repeat(128), "after what's refused")
+    _ = asks(mut rig, "ranks suffix Steve _<red><bold><no>", "done.")
+    alexs.sees(mut rig, "Steve <no>", " <no>", "tags left open")
+
+    // One who comes later is shown both.
+    let bob = rig.configure("Bob")
+    rig.clients[bob].play_bytes = some([])
+    rig.finish_join(bob)
+    var bobs = Shown { watcher: bob, of: steve, tab: String("-"), label: String("-"), id: alexs.id }
+    bobs.sees(mut rig, "Steve <no>", " <no>", "one who joined later")
+
+    // From a region.
+    let had = typed(mut rig, alex, "rankshere Steve _here")
+    assert(had.contains("<no>"), "a region's read: {had}")
+    alexs.sees(mut rig, "Steve here", " here", "set in a region")
+
+    // Gone with the session.
+    closed(mut rig, steve)
+    alexs.follow(mut rig)
+    assert(alexs.label == "-", "the label of one who left: {alexs.label}")
+    _ = asks(mut rig, "ranksold {handle}", "read {STATUS_STALE_HANDLE} set {STATUS_STALE_HANDLE}.")
+    let again = rig.join("Steve")
+    alexs.of = again
+    alexs.sees(mut rig, "-", "-", "a rejoin")
+    _ = asks(mut rig, "ranks suffix Steve _back", "done.")
+    alexs.sees(mut rig, "Steve back", " back", "set after a rejoin")
+}
+
+fn wasm_built(dir: String) -> bool {
+    return exists("{dir}/plugins/ranks.wasm")
+}
+
+fn record(dir: String) {
+    var rig = recorded_server(dir.copy(), ["ranks", "flair"], load_vanilla_data(), join(dir.copy(), "world"), wasm_built(dir))
+    scene(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "inputs"))!)!, join(dir.copy(), "world-{workers}"), true, false)
+    server.install_plugins(plugin_host(dir.copy(), ["ranks", "flair"], replays: true, wasm: wasm_built(dir)))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+// What a recording can't hold: a world in regions, a live reload and a plugin that's disabled.
+fn unrecorded(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world"), true)
+    server.install_plugins(plugin_host(dir.copy(), ["ranks", "flair"], 1, wasm: wasm_built(dir)))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    rig.server.enable_live_actors()
+    let alex = rig.join("Alex")
+    rig.console("op Alex")
+    rig.console("tp Alex 1024 -60 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    var alexs = Shown.start(mut rig, alex, steve, "Steve")
+    // Each names the other from their own region. The label needs them near.
+    _ = typed(mut rig, alex, "rankshere Steve _far")
+    alexs.sees(mut rig, "Steve far", "-", "from another region")
+    rig.console("tp Alex 3 -60 0")
+    rig.accept_pending(alex)
+    // A client's own moves have it shown who's near, once it has the chunks.
+    for n in 0..20 {
+        rig.tick()
+        rig.send(alex, chunks_received())
+        rig.send(alex, packet(ServerboundMovePlayerPos { x: 3.5 + 0.05 * f64(n % 2), y: -60.0, z: 0.5, flags: 1 }, State.Play))
+        rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+    alexs.sees(mut rig, "Steve far", " far", "together again")
+
+    // A reload keeps what lasts, and takes the layer.
+    _ = asks(mut rig, "ranks layer Steve [AFK]_", "done.")
+    alexs.sees(mut rig, "[AFK] Steve far", "[AFK]  far", "before the reload")
+    _ = asks(mut rig, "plugin reload ranks", "ready to reload")
+    var swapped = false
+    for _ in 0..600 {
+        rig.wait_step()
+        rig.tick()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true }
+            }
+        }
+        if swapped { break }
+    }
+    assert(swapped, "the plugin didn't reload")
+    alexs.sees(mut rig, "Steve far", " far", "after the reload")
+    _ = asks(mut rig, "ranks suffix Steve -", "done.")
+    alexs.sees(mut rig, "-", "-", "cleared by the new version")
+
+    // What a disabled plugin set goes, with what the call that failed asked for, and another's stays.
+    _ = asks(mut rig, "flair prefix Steve [F]_", "done.")
+    _ = asks(mut rig, "ranks suffix Steve _r", "done.")
+    alexs.sees(mut rig, "[F] Steve r", "[F]  r", "before the crash")
+    _ = answer(mut rig, "ranks crash Steve _broken")
+    assert(not plugin_on(rig.server, "ranks"), "ranks still runs")
+    alexs.sees(mut rig, "[F] Steve", "[F] ", "ranks disabled")
+    _ = asks(mut rig, "flair prefix Steve -", "done.")
+    _ = asks(mut rig, "flair suffix Steve _f", "done.")
+    alexs.sees(mut rig, "Steve f", " f", "before the other crash")
+    _ = answer(mut rig, "flair crash Steve _broken")
+    alexs.sees(mut rig, "-", "-", "both disabled")
+    alexs.hears(mut rig, "Steve")
+    stopped(mut rig)
+}
+
+fn plugin_on(server: Network, id: str) -> bool {
+    let d = server.driver.value else return false
+    let i = d.host.find(id) else return false
+    return d.host.plugins[i].enabled
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SUFFIX_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_SUFFIX_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_SUFFIX_LIVE") {
+        unrecorded(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_SUFFIX_FIXTURES")
+    let publish = "CALCITE_BUILD_SUFFIX_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ranks", "flair"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for id in ["ranks", "flair"] {
+                assert(build_plugin(dir.copy(), id, String(SOURCE).replace("NAME", id), "\"commands\", \"virtual\"", runtime == "wasm", "1.27"), "building {id} needs calx")
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let apart = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+        run_child("plugin_suffix", "CALCITE_SUFFIX_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_suffix", "CALCITE_SUFFIX_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        run_child_on("plugin_suffix", "CALCITE_SUFFIX_LIVE", apart, 4)
+        println("{runtime} suffixes, 1 and 4 worker replay")
+    }
+    println("ok")
+}
+
+fn typed(rig: mut Rig, client: usize, command: String) -> String {
+    rig.clients[client].command_packets = some([])
+    rig.send(client, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+    for _ in 0..20 {
+        var said = String()
+        if let packets = rig.clients[client].command_packets {
+            for (name, body) in packets {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body.copy())
+                said.push_str(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        if not said.is_empty() {
+            rig.clients[client].command_packets = none
+            return said
+        }
+        rig.tick()
+    }
+    panic("{command}: no answer")
+}

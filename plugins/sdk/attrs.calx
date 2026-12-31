@@ -7,8 +7,8 @@
 // - `@plugin` on a struct whose fields' types are the plugin's parts writes the plugin's exports:
 //   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
 //   it's for.
-// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`,
-//   `@permission` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
+// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`, `@fluid`,
+//   `@permission`, `@entity_filter` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
 //   `@every`, `@task`, `@io`, `@export_fn`, `@rpc_method` and `@migrate` on functions; and
 //   `@export_service` on either. Each attributed declaration but a `@service_fn` is a part, and a
 //   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`. An
@@ -21,6 +21,7 @@
 // struct. The host retains the load result for later calls to match their targets.
 module attrs
 
+import event_scopes.{event_scopes}
 import std.meta.{Decl, Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
 import std.nbt.{Tag, parse_snbt}
 
@@ -178,17 +179,17 @@ fn type_name(t: TypeRef) -> String {
     return n
 }
 
-// The scope a handler's first parameter asks for: `RegionCtx`, `GlobalCtx`, `NetCtx` or
-// `WorldgenCtx`, or `u64` for the raw token.
+// The scope a handler's first parameter asks for: `RegionCtx`, `GlobalCtx`, `ServerCtx`, `NetCtx`
+// or `WorldgenCtx`, or `u64` for the raw token.
 fn scope_of(d: FnDecl, what: str) -> String ! String {
     if d.params.is_empty() {
         fail "`{what}` on `{d.name}` needs its first parameter to be its context, such as `ctx: RegionCtx`"
     }
     let t = type_name(d.params[0].ty)
-    if t == "RegionCtx" or t == "GlobalCtx" or t == "NetCtx" or t == "WorldgenCtx" or t == "u64" {
+    if t == "RegionCtx" or t == "GlobalCtx" or t == "ServerCtx" or t == "NetCtx" or t == "WorldgenCtx" or t == "u64" {
         return t
     }
-    fail "`{what}` on `{d.name}` needs its first parameter to be a context, `RegionCtx`, `GlobalCtx`, `NetCtx` or `WorldgenCtx`, not `{d.params[0].ty.text}`"
+    fail "`{what}` on `{d.name}` needs its first parameter to be a context, `RegionCtx`, `GlobalCtx`, `ServerCtx`, `NetCtx` or `WorldgenCtx`, not `{d.params[0].ty.text}`"
 }
 
 // The context value `scope` names, made from `token`.
@@ -755,7 +756,7 @@ pub fn config(decl: StructDecl) -> Generated ! String {
 
 /// A permission node, such as `homes.use`, with who has it by default: `Access.Everyone`,
 /// `Access.Op` with the operator `level` it needs (1 to 4), or `Access.Nobody`. A permission
-/// provider plugin can answer for it instead. Goes on an empty struct, which gets `NODE` and
+/// provider plugin can answer for it instead. Goes on an empty struct, which gets `node()` and
 /// `check`.
 @attribute
 pub fn permission(decl: StructDecl, node: String, default: Access = Access.Everyone, level: i32 = 1) -> Generated ! String {
@@ -802,24 +803,140 @@ pub fn permission(decl: StructDecl, node: String, default: Access = Access.Every
     return out
 }
 
+// --- @entity_filter ------------------------------------------------------------------------------
+
+// The categories mobs spawn in, and `misc`, which is every other entity's.
+fn entity_categories() -> List<str> {
+    return ["monster", "creature", "ambient", "axolotls", "underground_water_creature", "water_creature", "water_ambient", "misc"]
+}
+
+/// Which entities the plugin wants: those of one of `types`, names between commas such as
+/// `"zombie, husk"`, in the entity type tag `type_tag`, such as `skeletons`, and in the mob
+/// `category`, such as `monster`. An entity has to meet each one given. Goes on an empty struct,
+/// which gets `has`, whether an entity passes, and `filter`, the filter itself. `@on` takes the
+/// struct's name as its `filter`. The plugin lists it among its parts.
+@attribute
+pub fn entity_filter(decl: StructDecl, types: String = "", type_tag: String = "", category: String = "") -> Generated ! String {
+    var ids = List<String>()
+    for part in types.split(",") {
+        let id = part.trim().copy()
+        if id.is_empty() {
+            if types.is_empty() { continue }
+            fail "`@entity_filter`'s types are IDs between commas, such as `zombie, husk`, not `{types}`"
+        }
+        if not valid_id(id.copy()) {
+            fail "`@entity_filter`'s types are IDs between commas, such as `zombie, husk`, and `{id}` isn't one"
+        }
+        ids.push(quote(id))
+    }
+    if type_tag.starts_with("#") {
+        fail "`@entity_filter`'s tag is written without its `#`: `{type_tag[1..]}`"
+    }
+    if not valid_id(type_tag.copy()) {
+        fail "`@entity_filter`'s tag is an entity type tag's ID, such as `skeletons`, not `{type_tag}`"
+    }
+    if not category.is_empty() and not entity_categories().any(|c| c == category) {
+        fail "`@entity_filter`'s category is one of {entity_categories().join(", ")}, not `{category}`"
+    }
+    if ids.is_empty() and type_tag.is_empty() and category.is_empty() {
+        fail "`@entity_filter` needs `types`, a `type_tag` or a `category`, as without one it takes every entity"
+    }
+    var g = Gen.new(decl.name)
+    g.use_kit("LiveCtx")
+    g.use_kit("Part")
+    g.use_kit("entity_filter as filter_of")
+    for s in ["AbiError", "Entity", "Filter", "GlobalCtx", "RegionCtx"] {
+        g.use_sdk(String(s))
+    }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl #{n} {
+            /// The filter.
+            pub fn filter<C: LiveCtx>(c: C) -> Filter ! AbiError {
+                return try filter_of(c, [#{ids.map(|id| "String({id})").join(", ")}], String(#{quote(type_tag)}), String(#{quote(category)}))
+            }
+
+            /// Whether the entity `e` passes it.
+            pub fn has(c: RegionCtx, e: Entity) -> bool ! AbiError {
+                return try c.entity_matches(e, try #{n}.filter(c))
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                _ = try #{n}.filter(ctx)
+            }
+        }
+        "#)
+    return out
+}
+
 // --- @command ------------------------------------------------------------------------------------
 
+// An explicit choice lets the same i32 take ticks or a display slot, without changing
+// how an unannotated argument or a plugin's own Argument type is registered.
+fn command_parsers(decl: FnDecl, text: String) -> List<String> ! String {
+    var names = List<String>()
+    for _ in 0..decl.params.len() { names.push(String()) }
+    if text.is_empty() { return names }
+    for pair in text.split(",") {
+        let parts = pair.split("=")
+        if parts.len() != 2 { fail "`@command` parsers on `{decl.name}` need argument=parser pairs" }
+        let name = parts[0].trim()
+        let parser = parts[1].trim()
+        let want = match parser {
+            "time" | "team_color" | "scoreboard_slot" => "i32",
+            "entity_anchor" | "heightmap" | "objective_criteria" | "template_mirror" | "template_rotation" => "String",
+            "int_range" => "IntRange",
+            "float_range" => "DoubleRange",
+            _ => fail "`@command` on `{decl.name}` has no parser named `{parser}` for an explicit argument",
+        }
+        var found = false
+        for i in 1..decl.params.len() {
+            let p = decl.params[i].copy()
+            if p.name != name { continue }
+            if not names[i].is_empty() { fail "`@command` on `{decl.name}` names two parsers for `{name}`" }
+            let base = if p.ty.kind == TypeKind.Optional { p.ty.args[0].copy() } else { p.ty.copy() }
+            if type_name(base) != want { fail "`{parser}` on `{decl.name}` needs `{name}` to have type `{want}`" }
+            names[i] = parser.copy()
+            found = true
+            break
+        }
+        if not found { fail "`@command` on `{decl.name}` has no argument named `{name}`" }
+    }
+    return names
+}
+
 /// A command, `name`, run by the function: its first parameter the context, `ctx: RegionCtx` for a
-/// command players run in their region or `ctx: GlobalCtx` for one the console and RCON run too,
+/// command players run in their region, `ctx: GlobalCtx` for one the console and RCON run too, or
+/// `ctx: ServerCtx` for one all of them run in a plugin granted `whole_world`,
 /// then optionally `src: Source`, then its arguments, each a Brigadier argument by its type:
 /// `bool`, `i32`, `i64`, `f32`, `f64`, `String` (a word), `Phrase`, `Greedy`, `Player`,
 /// `BlockPos`, `Vec3`, `Uuid`, or a type of the plugin's own with `Argument`, which reads it and
 /// suggests. Arguments with defaults are optional. A failure with `Text` is shown to the sender
 /// in red, and a `Text` returned in white. `requires` names the permission node it needs, and `aliases`
-/// other names, between commas.
+/// other paths, between commas. Each path has one to eight literal words. `help` is the
+/// plain text a sender sees under `/help` for any of those paths.
+/// `parsers` selects command parsers by parameter, as in `delay=time, levels=int_range`.
 @attribute
-pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "") -> Generated ! String {
+pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "", help: String = "", parsers: String = "") -> Generated ! String {
     let scope = try scope_of(decl, "@command")
-    if scope != "RegionCtx" and scope != "GlobalCtx" {
-        fail "`@command` on `{decl.name}` runs in a region (`ctx: RegionCtx`) or the global phase (`ctx: GlobalCtx`)"
+    let chosen = try command_parsers(decl, parsers)
+    if not help.is_empty() {
+        if help.len() > 2048 or help.split("\n").len() > 8 {
+            fail "`@command` help on `{decl.name}` exceeds eight lines or 2048 bytes"
+        }
+        for r in help.runes() {
+            let c = u32(r)
+            if (c < 32 and c != 10) or (c >= 127 and c < 160) or c == 0xa7 {
+                fail "`@command` help on `{decl.name}` contains a control character or section sign"
+            }
+        }
     }
-    if name.is_empty() or name.contains(" ") {
-        fail "`@command` needs a name without spaces"
+    if scope != "RegionCtx" and scope != "GlobalCtx" and scope != "ServerCtx" {
+        fail "`@command` on `{decl.name}` runs in a region (`ctx: RegionCtx`), the global phase (`ctx: GlobalCtx`) or, with `whole_world`, the server scope (`ctx: ServerCtx`)"
     }
     if decl.can_fail and type_name(decl.error) != "Text" {
         fail "`@command` on `{decl.name}` fails with `Text`, the message the sender sees, not `{decl.error.text}`"
@@ -856,7 +973,19 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
         let bt = type_name(base)
         let key = quote(p.name)
         var read = String()
-        if bt == "String" {
+        if not chosen[i].is_empty() {
+            if bt == "String" {
+                g.use_kit("arg_text")
+                read = "(try arg_text(cmd, {key}))"
+            } else {
+                g.use_kit("arg_value")
+                read = "(try arg_value<{base.text}>(cmd, {key}))"
+            }
+            specs.push_str(#"
+                    args.push(arg_spec(#{key}, String(#{quote(chosen[i])}), LinkedMap<String, Tag>(), false))
+            "#)
+            specs.push('\n')
+        } else if bt == "String" {
             g.use_kit("arg_text")
             read = "(try arg_text(cmd, {key}))"
             specs.push_str(#"
@@ -945,11 +1074,29 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     var registers = String()
     var matches = List<String>()
     for p in paths {
+        let words = p.split(" ")
+        if words.is_empty() or words.len() > 8 {
+            fail "`@command` needs one to eight words in each path"
+        }
+        var literals = List<String>()
+        var checks: List<String> = ["cmd.path.len() == {words.len()}"]
+        for i in 0..words.len() {
+            let word = words[i].copy()
+            let key = if i == 0 { word.trim_prefix("/") } else { word.copy() }
+            if key.is_empty() or key.len() > 64 { fail "`@command` needs 1 to 64 characters per word in `{p}`" }
+            for c in key.chars() {
+                if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.') {
+                    fail "`@command` cannot use `{word}` in `{p}`"
+                }
+            }
+            literals.push("String({quote(word)})")
+            checks.push("cmd.path[{i}] == {quote(word)}")
+        }
         registers.push_str(#"
-                _ = try ctx.command_register(command_spec([String(#{quote(p)})], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}"))
+                _ = try ctx.command_register(command_spec([#{literals.join(", ")}], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}", help: String(#{quote(help)})))
             "#)
         registers.push('\n')
-        matches.push("cmd.command == {quote(p)}")
+        matches.push("({checks.join(" and ")})")
     }
     // A suggestion request for an argument the plugin doesn't read itself gets none.
     let suggests = if asks.is_empty() {
@@ -1027,29 +1174,42 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 // --- @on, @every, @task, @io, @override, @goal, @export_service, @rpc_method ----------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
-/// context of the event's scope, at `priority`. Ties run in plugin field order. Another plugin's
-/// event is named with its plugin's ID, such as `homes:teleport`, and its handler runs in the
-/// firer's scope where that's its context's. The plugin that defines it must load first, so the
-/// plugin depends on it; where it isn't loaded or defines no such event, the plugin doesn't load,
-/// or with `optional`, the handler isn't subscribed.
+/// context of the event's scope or `u64`, at `priority`. Ties run in plugin field order. Where the
+/// server fires the event in two scopes, `u64` gets every call and a context only its own scope's;
+/// one of those that can be cancelled takes `u64`. In a plugin granted `whole_world`, a handler of
+/// any region or global event takes `ServerCtx`, and gets every call. Another plugin's event is named with its plugin's
+/// ID, such as `homes:teleport`, and its handler runs in the firer's scope where that's its
+/// context's. The plugin that defines it must load first, so the plugin depends on it; where it
+/// isn't loaded or defines no such event, the plugin doesn't load, or with `optional`, the handler
+/// isn't subscribed. With `optional`, a built-in event that an older server doesn't have is left out
+/// the same way.
+///
+/// Once a plugin with a `player_break_check` handler is disabled, no player can break a block until
+/// the server restarts. With `required: false`, breaks go on without this handler instead. A plugin
+/// with another handler of it at the same priority that's required stops them still.
 @attribute
-pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false) -> Generated ! String {
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false, filter: String = "", required: bool = true) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
     if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
         fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
     }
+    let judges = name == "player_break_check" and priority != Priority.Observe
+    let misplaced = "`required: false` is for a `player_break_check` handler that can cancel, not `{decl.name}`"
+    if not required and name.contains(":") { fail misplaced }
     let prio = match priority {
         Priority.Early => "PRIORITY_EARLY",
         Priority.Normal => "PRIORITY_NORMAL",
         Priority.Late => "PRIORITY_LATE",
         Priority.Observe => "PRIORITY_OBSERVE",
     }
+    if not filter.is_empty() and not filtered_events().any(|e| e == name) {
+        fail "`filter` is for the events about entities, {filtered_events().join(", ")}, and `{name}` isn't one"
+    }
     if name.contains(":") {
         return try on_plugin_event(decl, name, scope, String(prio), optional)
     }
-    if optional {
-        fail "`optional` is for another plugin's event, such as `homes:teleport`; `{name}` is built in"
-    }
+    let want = try event_scope(decl, name, scope)
+    if not required and not judges { fail misplaced }
     let part = camel(decl.name)
     let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
@@ -1062,22 +1222,51 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
     if scope != "u64" {
         g.use_sdk(scope.copy())
     }
+    if not want.is_empty() {
+        g.use_sdk(want.copy())
+    }
+    if optional { g.use_sdk(String("STATUS_BAD_ARGUMENT")) }
+    if optional or not required { g.use_sdk(String("STATUS_UNSUPPORTED")) }
+    // A server older than the event answers that it's no event of its own.
+    let subscribe = if optional {
+        "match ctx.event_subscribe({constant}, {prio}) \{\n                    ok(_) => \{\},\n                    err(e) => \{\n                        if e.code == STATUS_BAD_ARGUMENT or e.code == STATUS_UNSUPPORTED \{\n                            return\n                        \}\n                        fail e\n                    \},\n                \}"
+    } else {
+        "_ = try ctx.event_subscribe({constant}, {prio})"
+    }
+    let in_scope = only_in(want)
+    // Handlers at one priority share a subscription. The mark eight bits up says that each of them is
+    // spared: one that isn't takes it away, and a part that knows nothing of it leaves none.
+    let mark = if required { "" } else { " | (bit << 8)" }
+    let marked = if judges and required { "events.insert({constant}, registered & ~(bit << 8))" } else { String() }
+    let settle = if required {
+        String()
+    } else {
+        #"
+
+            fn part_subscribed(ctx: GlobalCtx, events: Map<u32, u32>) ! AbiError {
+                let registered = events.get(#{constant}) ?? 0
+                let bit = 1u32 << #{prio}
+                if registered & (bit << 8) == 0 { return }
+                // A server older than the call keeps it required.
+                if let err(e) = ctx.event_set_required(#{constant}, #{prio}, false) {
+                    if e.code != STATUS_UNSUPPORTED { fail e }
+                }
+            }
+        "#
+    }
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
-    out.add(#"
-        /// The part of the `#{name}` handler `#{decl.name}`.
+    // One subscription takes one filter, so a second handler at its priority is refused, where
+    // handlers without filters share theirs.
+    if not filter.is_empty() {
+        out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`, for the entities of `#{filter}`.
         pub struct #{part} {}
 
         impl Part for #{part} {
             fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
-                let registered = events.get(#{constant}) ?? 0
-                let bit = 1u32 << #{prio}
-                if registered & bit != 0 {
-                    return
-                }
-                _ = try ctx.event_subscribe(#{constant}, #{prio})
-                events.insert(#{constant}, registered | bit)
+                _ = try ctx.event_subscribe_filtered(#{constant}, #{prio}, try #{filter}.filter(ctx))
             }
 
             fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -1093,7 +1282,109 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, opti
             }
         }
         "#)
+        return out
+    }
+    out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+                let registered = events.get(#{constant}) ?? 0
+                let bit = 1u32 << #{prio}
+                if registered & bit != 0 {
+                    #{marked}
+                    return
+                }
+                #{subscribe}
+                events.insert(#{constant}, registered | bit#{mark})
+            }
+            #{settle}
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                let event = u64(#{constant})
+                if kind != CALL_KIND_EVENT or (target != event and target != (event | ((u64(#{prio}) + 1) << 32))) {
+                    return none
+                }
+                #{in_scope}let ev = match Event.read(#{constant}, data) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, ev)")}
+            }
+        }
+        "#)
     return out
+}
+
+// The `SCOPE_` constant of the context type `ctx`, or nothing for `u64`, which fits any scope.
+fn scope_constant(ctx: String) -> String {
+    return match ctx {
+        "RegionCtx" => String("SCOPE_REGION"),
+        "GlobalCtx" => String("SCOPE_GLOBAL"),
+        "ServerCtx" => String("SCOPE_SERVER"),
+        "NetCtx" => String("SCOPE_NET"),
+        "WorldgenCtx" => String("SCOPE_WORLDGEN"),
+        _ => String(),
+    }
+}
+
+// Where the server fires an event whose handlers take `ctx`, as a refusal says it.
+fn fired_in(ctx: str) -> str {
+    return match ctx {
+        "RegionCtx" => "in a region",
+        "GlobalCtx" => "in the global phase",
+        "NetCtx" => "in the net scope",
+        _ => "in the worldgen scope",
+    }
+}
+
+// The lines that leave a handler's calls from other scopes than `want` out, or nothing where it's
+// empty. `want` is a `SCOPE_` constant.
+fn only_in(want: String) -> String {
+    if want.is_empty() {
+        return String()
+    }
+    return "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                "
+}
+
+// Checks the context a handler of the built-in event `name` takes, `scope`, against the scopes the
+// server fires it in: in another one, its calls would fail with `wrong_scope`. Gives the `SCOPE_`
+// constant of the only calls the handler gets, where the event has calls in another scope too, or
+// nothing where it gets them all. Where such an event can be cancelled, a handler has to get them
+// all, or a plugin that blocks commands could stop blocking players' ones without an error.
+fn event_scope(decl: FnDecl, name: String, scope: String) -> String ! String {
+    let fired = event_scopes(name.copy()) else fail "there's no built-in event `{name}`"
+    if scope == "u64" {
+        return String()
+    }
+    // The server scope takes the place of both, so its handlers miss nothing.
+    if scope == "ServerCtx" and fired.contexts.any(|c| c == "RegionCtx" or c == "GlobalCtx") {
+        return if fired.contexts.any(|c| c == "NetCtx") { scope_constant(scope) } else { String() }
+    }
+    let fits = fired.contexts.any(|c| scope == c)
+    if fired.contexts.len() == 1 {
+        let only = fired.contexts[0]
+        if not fits {
+            fail "the server fires `{name}` {fired_in(only)} only, so `{decl.name}` takes `{only}`, not `{scope}`"
+        }
+        return String()
+    }
+    var places = List<String>()
+    var takes = List<String>()
+    for c in fired.contexts {
+        places.push(String(fired_in(c)))
+        takes.push("`{c}`")
+    }
+    let both = places.join(" and ")
+    if fired.cancellable {
+        let gone = if name == "command_preprocess" { "; `player` is missing for the console's commands" } else { "" }
+        fail "the server fires `{name}` {both}, and it can be cancelled, so a handler must not miss any call: `{decl.name}` takes `u64`, which gets them all, not `{scope}`{gone}"
+    }
+    if not fits {
+        fail "the server fires `{name}` {both}, so `{decl.name}` takes {takes.join(", ")} or `u64`, not `{scope}`"
+    }
+    return scope_constant(scope)
 }
 
 // Whether `w` is 1 to `max` of `a-z`, `0-9`, `_` and `-`, and `.` where `dot`, as the host takes a
@@ -1129,14 +1420,10 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
         fail "another plugin's event is its plugin's ID, `:` and the event's name, such as `homes:teleport`, not `{name}`"
     }
     // Plugin events are fired in a region or the global phase.
-    var want = String()
-    if scope == "RegionCtx" {
-        want = String("SCOPE_REGION")
-    } else if scope == "GlobalCtx" {
-        want = String("SCOPE_GLOBAL")
-    } else if scope != "u64" {
+    if scope != "RegionCtx" and scope != "GlobalCtx" and scope != "u64" {
         fail "another plugin's event is fired in a region or the global phase, so `{decl.name}` takes `RegionCtx`, `GlobalCtx` or `u64`, not `{scope}`"
     }
+    let want = scope_constant(scope.copy())
     let part = camel(decl.name)
     let key = quote("calcite:on:{name}")
     let (p, e) = (quote(owner), quote(event_name))
@@ -1155,7 +1442,7 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
     }
     let missing = if optional { "if e.code == STATUS_NOT_FOUND \{\n                            return\n                        \}\n                        " } else { "" }
     // A handler whose context isn't the firer's scope's isn't run.
-    let in_scope = if want.is_empty() { String() } else { "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                " }
+    let in_scope = only_in(want)
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
@@ -1211,12 +1498,13 @@ fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, opti
 }
 
 /// Runs the function, `fn(ctx: GlobalCtx)`, every `ticks` ticks in the global phase, the first
-/// time after `delay` ticks, from when the plugin loads.
+/// time after `delay` ticks, from when the plugin loads. In a plugin granted `whole_world` it takes
+/// `ServerCtx`.
 @attribute
 pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
     let scope = try scope_of(decl, "@every")
-    if scope != "GlobalCtx" or decl.params.len() != 1 {
-        fail "`@every` goes on `fn {decl.name}(ctx: GlobalCtx)`"
+    if (scope != "GlobalCtx" and scope != "ServerCtx") or decl.params.len() != 1 {
+        fail "`@every` goes on `fn {decl.name}(ctx: GlobalCtx)` or the same with `ServerCtx`"
     }
     if ticks == 0 {
         fail "`@every` needs at least 1 tick"
@@ -1230,6 +1518,7 @@ pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
     for s in ["AbiError", "CALL_KIND_TASK", "GlobalCtx"] {
         g.use_sdk(String(s))
     }
+    g.use_sdk(scope.copy())
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@every` timer", "it never runs"))
     out.add(g.imports())
@@ -1253,7 +1542,7 @@ pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
                 if kind != CALL_KIND_TASK or target != #{cb} or data.len() > 0 {
                     return none
                 }
-                #{status_call(decl, "{decl.name}(GlobalCtx \{ token: token \})")}
+                #{status_call(decl, "{decl.name}({ctx_of(scope)})")}
             }
         }
         "#)
@@ -1266,8 +1555,8 @@ pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
 @attribute
 pub fn task(decl: FnDecl) -> Generated ! String {
     let scope = try scope_of(decl, "@task")
-    if (scope != "RegionCtx" and scope != "GlobalCtx") or decl.params.len() != 2 or decl.params[1].ty.text != "List<u8>" {
-        fail "`@task` goes on `fn {decl.name}(ctx: RegionCtx, captures: List<u8>)` or the same with `GlobalCtx`"
+    if (scope != "RegionCtx" and scope != "GlobalCtx" and scope != "ServerCtx") or decl.params.len() != 2 or decl.params[1].ty.text != "List<u8>" {
+        fail "`@task` goes on `fn {decl.name}(ctx: RegionCtx, captures: List<u8>)` or the same with `GlobalCtx` or `ServerCtx`"
     }
     let part = camel(decl.name)
     let cb = fnv("task:{decl.name}")
@@ -1314,19 +1603,18 @@ pub fn task(decl: FnDecl) -> Generated ! String {
 /// Runs the function, `fn(ctx: GlobalCtx, previous: String)`, once a live reload
 /// (`/plugin reload`) put this version in place of the one that ran before, after its
 /// `on_load`: `previous` is the version it replaced. Saved records still migrate as they're read,
-/// by `@migrate`.
+/// by `@migrate`. In a plugin granted `whole_world` it may take `ServerCtx`.
 @attribute
 pub fn on_reload(decl: FnDecl) -> Generated ! String {
     let scope = try scope_of(decl, "@on_reload")
-    if scope != "GlobalCtx" or decl.params.len() != 2 or decl.params[1].ty.text != "String" {
-        fail "`@on_reload` goes on `fn {decl.name}(ctx: GlobalCtx, previous: String)`"
+    if (scope != "GlobalCtx" and scope != "ServerCtx") or decl.params.len() != 2 or decl.params[1].ty.text != "String" {
+        fail "`@on_reload` goes on `fn {decl.name}(ctx: GlobalCtx, previous: String)` or the same with `ServerCtx`"
     }
     let part = camel(decl.name)
     var g = Gen.new(part)
     g.use_kit("Part")
-    for s in ["CALL_KIND_RELOAD", "GlobalCtx"] {
-        g.use_sdk(String(s))
-    }
+    g.use_sdk("CALL_KIND_RELOAD")
+    g.use_sdk(scope.copy())
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "an `@on_reload` handler", "it never runs"))
     out.add(g.imports())
@@ -1340,7 +1628,7 @@ pub fn on_reload(decl: FnDecl) -> Generated ! String {
                     return none
                 }
                 let previous = String.from_utf8(data.copy()) ?? String()
-                #{status_call(decl, "{decl.name}(GlobalCtx \{ token: token \}, previous)")}
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, previous)")}
             }
         }
         "#)
@@ -1352,8 +1640,8 @@ pub fn on_reload(decl: FnDecl) -> Generated ! String {
 @attribute
 pub fn io(decl: FnDecl) -> Generated ! String {
     let scope = try scope_of(decl, "@io")
-    if (scope != "RegionCtx" and scope != "GlobalCtx") or decl.params.len() != 2 or type_name(decl.params[1].ty) != "IoResult" {
-        fail "`@io` goes on `fn {decl.name}(ctx: RegionCtx, r: IoResult)` or the same with `GlobalCtx`"
+    if (scope != "RegionCtx" and scope != "GlobalCtx" and scope != "ServerCtx") or decl.params.len() != 2 or type_name(decl.params[1].ty) != "IoResult" {
+        fail "`@io` goes on `fn {decl.name}(ctx: RegionCtx, r: IoResult)` or the same with `GlobalCtx` or `ServerCtx`"
     }
     let part = camel(decl.name)
     let cb = fnv("io:{decl.name}")
@@ -1400,7 +1688,7 @@ pub fn io(decl: FnDecl) -> Generated ! String {
 /// for `target`, such as `minecraft:zombie` or `*`, wrapping the next provider or replacing it
 /// (`replace: true`), at `priority`, and with `ops`, for only the ops it names, `1 << op` for each;
 /// left out, or -1, for the ops `provider_claim` gives. `ops` is for a `combat`, `block_rules`,
-/// `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, and `stages` for a `worldgen` one. The function,
+/// `fluid_rules`, `loot`, `spawning`, `trades` or `pathfinding` claim, and `stages` for a `worldgen` one. The function,
 /// `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, answers each operation, and can hand it on
 /// down the chain with its part's `call_next` and `call_vanilla`.
 @attribute
@@ -1412,11 +1700,12 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     if ops != -1 {
         // The last op of each kind the host's `CLAIM_OPS` has, but `worldgen`, which has `stages`.
         let last = match provider {
-            "combat" | "spawning" => 5,
+            "spawning" => 6,
+            "combat" => 5,
             "block_rules" => 2,
             "fluid_rules" | "pathfinding" => 1,
-            "trades" => 0,
-            _ => fail "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `spawning`, `trades` or `pathfinding` claim, not a `{provider}` one",
+            "loot" | "trades" => 0,
+            _ => fail "`ops` in `@override` limits a `combat`, `block_rules`, `fluid_rules`, `loot`, `spawning`, `trades` or `pathfinding` claim, not a `{provider}` one",
         }
         if ops < 1 or ops >= (1 << (last + 1)) {
             if last == 0 {
@@ -1428,7 +1717,11 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     if stages != -1 and provider != "worldgen" {
         fail "`stages` in `@override` limits a `worldgen` claim, not a `{provider}` one"
     }
-    if stages != -1 and (stages <= 0 or stages & ~WORLDGEN_MASK != 0) {
+    if stages == 512 {
+        if not replace or target == "*" or target.is_empty() {
+            fail "a complete worldgen claim needs `replace: true` and a named dimension"
+        }
+    } else if stages != -1 and (stages <= 0 or stages & ~WORLDGEN_MASK != 0) {
         fail "`stages` in `@override` must name at least one worldgen stage or operation, not {stages}"
     }
     let part = camel(decl.name)
@@ -1518,26 +1811,20 @@ fn claimed_part(decl: FnDecl, scope: String, part: String, key: String, claim: S
 }
 
 // Every stage and operation a worldgen claim can name: chunk stages 0 to 3, 5, 6 and 11, and the
-// operations on bits 7 to 10.
-const WORLDGEN_MASK: i32 = 4079
+// operations on bits 7, 8, 10 and 12. 512, a complete chunk, goes on its own.
+const WORLDGEN_MASK: i32 = 7663
 
 /// Makes the plugin a whole generator for the dimension `target`, such as `minecraft:overworld`, or
 /// `*` for all of them, with `worldgen_generator`: vanilla makes nothing in the stages it names.
 /// `stages` is `1 << stage` for each `WorldgenStage`, added together, with 128 for the spawn
-/// position, 256 for `/locate structure`, 512 for `/locate biome` and 1024 for base heights.
-/// `version` is that of what it generates: change it when the same seed and settings would make
-/// other chunks. `settings` names a `fn(ctx: GlobalCtx) -> List<u8> ! AbiError` that gives the
-/// settings of a world without saved ones, and the generator reads the ones in use with
-/// `worldgen_config`. The function, `fn(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`,
+/// position, 256 for `/locate structure`, 1024 for base heights and 4096 for `/locate biome`. The
+/// function, `fn(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`,
 /// runs each stage and operation, as for `@override`.
 @attribute
-pub fn generator(decl: FnDecl, target: String, version: String, stages: i32, priority: i32 = 0, settings: String = "") -> Generated ! String {
+pub fn generator(decl: FnDecl, target: String, stages: i32, priority: i32 = 0) -> Generated ! String {
     let scope = try scope_of(decl, "@generator")
     if (scope != "WorldgenCtx" and scope != "u64") or decl.params.len() != 3 or decl.params[1].ty.text != "u32" or decl.params[2].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
         fail "`@generator` goes on `fn {decl.name}(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8>`"
-    }
-    if version.is_empty() or version.len() > 64 {
-        fail "`version` in `@generator` has 1 to 64 bytes"
     }
     if stages <= 0 or stages & ~WORLDGEN_MASK != 0 or stages & 2159 == 0 {
         fail "`stages` in `@generator` must name at least one chunk stage, not {stages}"
@@ -1553,8 +1840,7 @@ pub fn generator(decl: FnDecl, target: String, version: String, stages: i32, pri
     if scope != "u64" {
         g.use_sdk(scope.copy())
     }
-    let given = if settings.is_empty() { String("[]") } else { "try {settings}(ctx)" }
-    let claim = "worldgen_generator(String({quote(target)}), {priority}, {stages}, String({quote(version)}), {given})"
+    let claim = "worldgen_generator(String({quote(target)}), {priority}, {stages})"
     var out = Generated.new()
     out.require_use(part.copy(), unlisted(decl.name, part, "a `@generator`", "it never runs"))
     out.add(g.imports())
@@ -2080,11 +2366,12 @@ fn raw_service(decl: FnDecl, name: String, version: String) -> Generated ! Strin
 }
 
 /// A method on the management server's JSON-RPC API, `plugin:<id>/<name>`, which its clients call
-/// with the management secret. It needs the `management_rpc` capability, which only the server's
-/// operator grants. The function, `fn(ctx: GlobalCtx, params: String) -> String`, gets the
-/// request's `params` as JSON text, empty when it has none, and returns the result as JSON text,
-/// empty for `null`. A failure with `String` answers error -32603 with the text, at most 1 KiB, as
-/// its `data`, and one with `AbiError` the same error without it.
+/// with the management secret. It needs the `management_rpc` capability, which isn't granted on
+/// request with `require-trusted-plugins=true`: the operator trusts the plugin or grants it. The
+/// function, `fn(ctx: GlobalCtx, params: String) -> String`, gets the request's `params` as JSON
+/// text, empty when it has none, and returns the result as JSON text, empty for `null`. A failure
+/// with `String` answers error -32603 with the text, at most 1 KiB, as its `data`, and one with
+/// `AbiError` the same error without it.
 @attribute
 pub fn rpc_method(decl: FnDecl, name: String, description: String = "") -> Generated ! String {
     let scope = try scope_of(decl, "@rpc_method")
@@ -2362,6 +2649,15 @@ fn item_keys() -> List<(str, str, str)> {
         ("block", "String", ""),
         ("base", "String", ""),
         ("creative", "bool", ""),
+        ("use_duration", "i32", ""),
+        ("crafting_remainder", "String", ""),
+        ("can_fit_inside_container", "bool", ""),
+        ("swings", "bool", ""),
+        ("breaks_blocks", "bool", ""),
+        ("callbacks", "List<String>", ""),
+        ("storage", "bool", ""),
+        ("reloadable", "bool", ""),
+        ("retired", "bool", ""),
     ]
 }
 
@@ -2378,9 +2674,37 @@ fn entity_keys() -> List<(str, str, str)> {
         ("update_interval", "i32", ""),
         ("fire_immune", "bool", ""),
         ("summonable", "bool", ""),
+        ("sync_velocity", "bool", ""),
+        ("no_gravity", "bool", ""),
+        ("no_physics", "bool", ""),
+        ("held", "String", "list of numbers"),
+        ("saved", "bool", ""),
+        ("solo_rider", "bool", ""),
+        ("attached", "bool", ""),
+        ("pickable", "bool", ""),
+        ("ignore_rider_moves", "bool", ""),
+        ("pick_item", "String", ""),
         ("data", "String", "list of compounds"),
         ("callbacks", "List<String>", ""),
         ("display", "String", ""),
+        ("mob", "String", "compound"),
+    ]
+}
+
+// The keys the host reads in a fluid's definition, as `item_keys` gives an item's. One per line:
+// test.plugin_sdk_content checks them against `plugin.registries.FLUID_KEYS`.
+fn fluid_keys() -> List<(str, str, str)> {
+    return [
+        ("block", "String", ""),
+        ("bucket", "String", ""),
+        ("tick_rate", "i32", ""),
+        ("spread", "i32", ""),
+        ("slope_distance", "i32", ""),
+        ("source_conversion", "bool", ""),
+        ("turns_lava", "List<String>", ""),
+        ("physics", "String", ""),
+        ("fall_distance", "f32", ""),
+        ("translation_key", "String", ""),
     ]
 }
 
@@ -2539,9 +2863,11 @@ fn check_keys(decl: StructDecl, what: str, keys: List<(str, str, str)>) -> List<
             fits = true
             for slot in items {
                 match slot {
-                    Tag.Compound(_) => {},
+                    Tag.Compound(_) => {
+                        if kind == "list of numbers" { fits = false }
+                    },
                     _ => {
-                        fits = false
+                        if kind != "list of numbers" { fits = false }
                     },
                 }
             }
@@ -2642,6 +2968,19 @@ fn entity_callbacks() -> List<str> {
     ]
 }
 
+// The callbacks the host takes in an item's `callbacks`. One per line: test.plugin_sdk_content
+// checks them against `world.callbacks.ITEM_CALLBACK_NAMES`.
+fn item_callbacks() -> List<str> {
+    return [
+        "use_tick",
+        "finish",
+        "release",
+        "stacked_on",
+        "stacked_on_me",
+        "dispense",
+    ]
+}
+
 // The default of `f` as written, from inside `some(...)` for an optional one, or none when it
 // has none.
 fn default_of(f: Field) -> String? {
@@ -2717,14 +3056,14 @@ fn check_values(decl: StructDecl, what: str) ! String {
     let whole = IntType { name: String("i32"), signed: true, min: -2147483648, max: 2147483647 }
     for f in decl.fields {
         let d = default_of(f) else continue
-        if f.name == "max_stack" or f.name == "tracking_range" or f.name == "update_interval" {
+        if f.name == "max_stack" or f.name == "tracking_range" or f.name == "update_interval" or f.name == "use_duration" {
             let v = i64.wrap(try int_bits(d.copy(), whole, "`{f.name}`'s default"))
             if f.name == "max_stack" and (v < 1 or v > 99) {
                 fail "`max_stack` in `{what}` is from 1 to 99, not {d}"
             } else if f.name == "tracking_range" and v < 0 {
                 fail "`tracking_range` in `{what}` is at least 0, not {d}"
-            } else if f.name == "update_interval" and v < 1 {
-                fail "`update_interval` in `{what}` is at least 1, not {d}"
+            } else if (f.name == "update_interval" or f.name == "use_duration") and v < 1 {
+                fail "`{f.name}` in `{what}` is at least 1, not {d}"
             }
         } else if f.name == "width" or f.name == "height" {
             let v = float_literal(d.copy()) else fail "`{f.name}`'s default is a float literal, such as `0.6`, not `{d}`"
@@ -2733,16 +3072,44 @@ fn check_values(decl: StructDecl, what: str) ! String {
             if not (v >= 0.0f32 and v.is_finite()) {
                 fail "`{f.name}` in `{what}` is 0 or more and finite, not {d}"
             }
-        } else if f.name == "block" or f.name == "base" {
+        } else if f.name == "block" or f.name == "bucket" or f.name == "base" or f.name == "crafting_remainder" {
             let named = try string_text(d.copy(), "`{f.name}` in `{what}`")
             if not valid_id(named) {
                 fail "`{f.name}` in `{what}` is an ID such as `minecraft:stone`, `[a-z0-9_.-]` before the `:` and `[a-z0-9/._-]` after it, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "physics" {
+            let named = try string_text(d.copy(), "`physics` in `{what}`")
+            if named != "none" and named != "water" and named != "lava" {
+                fail "`physics` in `{what}` is `none`, `water` or `lava`, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "fall_distance" {
+            let v = float_literal(d.copy()) else fail "`fall_distance`'s default is a float literal such as `0.5`, not `{d}`"
+            if not (v >= 0.0f32 and v <= 1.0f32) {
+                fail "`fall_distance` in `{what}` is from 0 to 1, not {d}"
+            }
+        } else if what == "@fluid" and (f.name == "tick_rate" or f.name == "spread" or f.name == "slope_distance") {
+            let v = i64.wrap(try int_bits(d.copy(), whole, "`{f.name}`'s default"))
+            if f.name == "tick_rate" and v < 1 {
+                fail "`tick_rate` in `{what}` is at least 1, not {d}"
+            } else if f.name != "tick_rate" and (v < 1 or v > 8) {
+                fail "`{f.name}` in `{what}` is from 1 to 8, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "translation_key" {
+            let named = try string_text(d.copy(), "`translation_key` in `{what}`")
+            if named.is_empty() {
+                fail "`translation_key` in `{what}` is not empty"
+            }
+        } else if f.name == "turns_lava" {
+            let list = if d.starts_with("[") and d.ends_with("]") { d[1..d.len() - 1].copy() } else { String() }
+            // Block states have commas of their own, in quotes: only the quotes count.
+            if d != "[]" and list.split("\"").len() != 5 {
+                fail "`turns_lava` in `{what}` is two block states, what a source of lava becomes and what flowing lava does, not {d}"
             }
         } else if f.name == "callbacks" {
             if not d.starts_with("[") or not d.ends_with("]") {
                 fail "`callbacks`'s default is a list of string literals, such as `[\"tick\"]`, not `{d}`"
             }
-            let names = entity_callbacks()
+            let names = if what == "@item" { item_callbacks() } else { entity_callbacks() }
             for part in d[1..d.len() - 1].split(",") {
                 let p = part.trim()
                 if p.is_empty() {
@@ -3288,23 +3655,46 @@ fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>
 /// keys: `max_stack`, an `i32` literal from 1 to 99; `components`, a `String` of SNBT for a
 /// compound of data components, such as `#"{'minecraft:rarity': 'rare'}"#`; `block`, a
 /// `String` literal, the ID of the block it places; `base`, a `String` literal, the vanilla item
-/// a vanilla client is shown in its place; and `creative`, a `bool`, whether a creative player can
-/// make it. Each may be optional. `base` can be the attribute's argument instead of a field. A
+/// a vanilla client is shown in its place; `creative`, a `bool`, whether a creative player can
+/// make it; `use_duration`, an `i32` literal of at least 1, how many ticks a use of it lasts;
+/// `crafting_remainder`, a `String` literal, the item one of it leaves as it's used up;
+/// `can_fit_inside_container`, whether putting it inside a container item such as a shulker box
+/// is allowed, by default false where the block it places is a shulker box and true otherwise;
+/// `swings` and `breaks_blocks`, each a `bool`, whether the arm that holds it swings and whether
+/// blocks break with it in hand; and `callbacks`, a `List<String>` literal of `use_tick`, `finish`,
+/// `release`,
+/// `stacked_on`, `stacked_on_me` and `dispense`; and `storage`, a `bool`, whether other plugins may ask what it holds. Each may be optional. `base` can be the attribute's argument instead of a field. A
 /// field with another name or type, a `max_stack` outside 1 to 99, a `block` or `base` that isn't
 /// an ID, or SNBT that doesn't parse to a compound, is refused. The struct's own `to_nbt` keeps
 /// `components` as its text; only the registered definition holds the parsed tag, and no call
-/// reads a definition back. The host refuses an item with no `base` unless the plugin has
+/// reads a definition back. Set `reloadable` to true for a vanilla-backed item the plugin
+/// may replace or retire on reload. A lone `retired` set to true reserves a name for saved
+/// stacks. Other items need a `base` unless the plugin has
 /// `modded_clients`, as only a client with a mod that adds `id` can show it.
 @attribute("was")
 pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
     return try content(decl, "@item", "REGISTRY_ITEM", id, base, item_keys())
 }
 
+/// A custom fluid whose definition keys are its fields at their defaults: `block` and `bucket`
+/// (`String`, IDs), `tick_rate`, `spread` and `slope_distance` (`i32`), `source_conversion`
+/// (`bool`), `turns_lava` (`List<String>`), `physics` (`String`, `none`, `water` or `lava`),
+/// `fall_distance` (`f32`, 0 to 1) and `translation_key` (`String`, the key a client translates for
+/// its name, by default its block's).
+@attribute("was")
+pub fn fluid(decl: StructDecl, id: String) -> Generated ! String {
+    return try content(decl, "@fluid", "REGISTRY_FLUID", id, "", fluid_keys())
+}
+
 /// A custom entity type, `id`, registered with the struct's fields at their defaults as its
 /// definition's keys: `template`, a vanilla entity type ID as a `String`; `width`, `height` and
 /// `eye_height`, `f32`s, the first two finite literals of 0 or more; `category`, a `String`;
 /// `tracking_range`, an `i32` literal of at least 0, and
-/// `update_interval`, one of at least 1; `fire_immune` and `summonable`, `bool`s; `data`, a
+/// `update_interval`, one of at least 1; `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`,
+/// `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
+/// `pick_item`, a `String`;
+/// `held`, a `String` of SNBT for a list of 3 numbers; `mob`, a `String` of SNBT for a compound,
+/// which has it be a mob; `data`, a
 /// `String` of SNBT for a list of synced data slots, each a compound with a `name` string, an
 /// `index` from 0 to 254, a `serializer` of 0 or more, a `codec` and a `default`, no two with one
 /// name or index; and `callbacks`, a `List<String>` literal of `tick`, `physics`, `collide`,
@@ -3498,6 +3888,14 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
             "#)
         calls.push('\n')
     }
+    for f in decl.fields {
+        loads.push_str(#"
+            if let err(e) = #{f.ty.text}.part_subscribed(ctx, events) {
+                return e.code
+            }
+            "#)
+        loads.push('\n')
+    }
     let shown = if name.is_empty() { id.copy() } else { name.copy() }
     var g = Gen.new(decl.name)
     g.use_kit("Part")
@@ -3568,4 +3966,8 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
         }
         "#)
     return out
+}
+
+fn filtered_events() -> List<str> {
+    return ["entity_death", "entity_land", "mob_block_contact", "player_attack_entity", "player_spin_contact", "player_interact_entity", "effect_apply", "entity_effect_tick", "sulfur_launch", "projectile_hit", "projectile_enter_liquid", "portal_use", "portal_exit"]
 }

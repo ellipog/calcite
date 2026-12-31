@@ -1,0 +1,262 @@
+/// What the scheduler keeps in memory of a chunk it put away part-way, packed in bytes, as a
+/// long-running server has one for each such chunk with a block entity that nobody came back to
+/// (CAL-3175).
+module worldgen.carried
+
+import nbt.tag.{Accounter, Tag, is_hidden, read_any, unsigned_zero, unsigned_zero32}
+import worldgen.region.{BlockEntity, RegionChunk}
+
+// How each block entity starts in the bytes.
+const MARKER: u8 = 0
+const WRITTEN: u8 = 1
+const WHOLE: u8 = 2
+
+// The most keys a table can have and still take two more without growing past 16 bins.
+const FEW: usize = 10
+
+/// What a scheduler started again carries on with of a chunk the one before it parked, as the
+/// `ProtoChunk` it stands for kept it (CAL-1322): its block entities as they were, made real or not,
+/// and what was put in and taken out of its maps, `map_log` and `pending_log`, which the order they go
+/// in reads. Its blocks and the rest are read back from what was saved.
+pub struct Carried {
+    bytes: List<u8>
+    // The block entities the bytes wouldn't give back exactly, in their order.
+    whole: List<BlockEntity>
+}
+
+impl Carried {
+    /// What's to be kept of `made`, or none where it has no block entities and never had any.
+    pub fn of(made: RegionChunk) -> Carried? {
+        if made.block_entities.is_empty() and made.map_log.is_empty() and made.pending_log.is_empty() {
+            return none
+        }
+        var out = Writer { bytes: List<u8>() }
+        var whole = List<BlockEntity>()
+        out.int(i32.wrap(made.block_entities.len()))
+        for be in made.block_entities {
+            if be.plain_dummy {
+                out.bytes.push(MARKER)
+                out.place(be.x, be.y, be.z)
+            } else if let written = written_out(be) {
+                out.bytes.push(WRITTEN)
+                out.bytes.extend(written)
+            } else {
+                out.bytes.push(WHOLE)
+                whole.push(be.copy())
+            }
+        }
+        out.log(made.map_log)
+        out.log(made.pending_log)
+        // A copy has no room to spare.
+        return some(Carried { bytes: out.bytes[0..], whole: whole })
+    }
+
+    /// Gives `made`, the chunk's terrain read back, what was kept of it.
+    pub fn give(self, made: mut RegionChunk) {
+        var from = Reader { at: 0 }
+        var whole: usize = 0
+        var block_entities = List<BlockEntity>()
+        for _ in 0..from.int(self.bytes) {
+            let how = from.byte(self.bytes)
+            if how == MARKER {
+                let (x, y, z) = from.place(self.bytes)
+                block_entities.push(BlockEntity.marker(x, y, z))
+            } else if how == WRITTEN {
+                block_entities.push(from.block_entity(self.bytes) ?? panic("a block entity kept in memory doesn't read back"))
+            } else {
+                block_entities.push(self.whole[whole].copy())
+                whole += 1
+            }
+        }
+        made.block_entities = block_entities
+        made.map_log = from.log(self.bytes)
+        made.pending_log = from.log(self.bytes)
+    }
+
+    /// How many bytes it takes, and how many of its block entities are kept whole.
+    pub fn size(self) -> (usize, usize) {
+        return (self.bytes.len(), self.whole.len())
+    }
+}
+
+// `be` in bytes, or none where they wouldn't give back the same, down to the order of its tables.
+fn written_out(be: BlockEntity) -> List<u8>? {
+    let fields = Tag.Compound(be.fields.copy())
+    let components = Tag.Compound(be.components.copy())
+    if not first_bins(be.fields) or not exact(be.tag) or not exact(fields) or not exact(components) { return none }
+    var out = Writer { bytes: List<u8>() }
+    out.place(be.x, be.y, be.z)
+    // A real one's data is made of the rest of it, so it's kept only where it isn't.
+    var again = be.copy()
+    again.rebuild()
+    let rebuilt = be.real and same(again.tag, be.tag)
+    // One that waits from a part-way save is given `keepPacked` in its data later.
+    if not rebuilt and not tag_first_bins(be.tag) { return none }
+    let flags = [be.real, be.packed, be.cached != none, rebuilt]
+    var bits: u8 = 0
+    for i in 0..flags.len() {
+        if flags[i] { bits |= u8.wrap(1u32 << u32.wrap(i)) }
+    }
+    out.bytes.push(bits)
+    if let state = be.cached { out.int(i32.wrap(state)) }
+    out.int(i32.wrap(be.kind.len()))
+    out.bytes.extend(be.kind.to_bytes())
+    var tags = List<Tag>()
+    tags.push(fields.copy())
+    tags.push(components.copy())
+    if not rebuilt { tags.push(be.tag.copy()) }
+    for tag in tags {
+        match tag.write_any(mut out.bytes) {
+            ok => {},
+            err(_) => return none,
+        }
+    }
+    var from = Reader { at: 0 }
+    let back = from.block_entity(out.bytes) else return none
+    if not same(back.tag, be.tag) or not same(Tag.Compound(back.fields.copy()), fields) or not same(Tag.Compound(back.components.copy()), components) { return none }
+    return some(out.bytes)
+}
+
+// Whether `tags` has the 16 bins it gets as it's read back. One that held more keys once has more, and
+// would put a key it's given later, such as a chest's loot table, somewhere else. `Q` and `A` share a
+// bin of 16, where they stay in the order they came, and not one of 32, where `A` goes first.
+fn first_bins(tags: JavaHashMap<String, Tag>) -> bool {
+    if tags.len() > FEW or tags.contains("A") or tags.contains("Q") { return false }
+    var tried = tags.copy()
+    tried.insert("Q", Tag.End)
+    tried.insert("A", Tag.End)
+    for (key, _) in tried {
+        if key == "Q" { return true }
+        if key == "A" { return false }
+    }
+    return false
+}
+
+// The same for the table a block entity's data is, if the data is kept as it was.
+fn tag_first_bins(tag: Tag) -> bool {
+    return match tag {
+        Tag.Compound(tags) => first_bins(tags),
+        _ => true,
+    }
+}
+
+// Whether two tags are the same and go over their keys in the same order.
+fn same(a: Tag, b: Tag) -> bool {
+    var left = List<u8>()
+    var right = List<u8>()
+    a.write_payload(mut left)
+    b.write_payload(mut right)
+    return a == b and left == right
+}
+
+// Whether `tag` has nothing NBT's bytes leave out: an order of its own, what Calcite keeps beside a
+// stack, a zero's sign, a NaN's bits or an `End` in a table or a list, as a datapack's `null` is.
+fn exact(tag: Tag) -> bool {
+    return match tag {
+        Tag.Float(v) => not v.is_nan() and v.to_bits() == unsigned_zero32(v).to_bits(),
+        Tag.Double(v) => not v.is_nan() and v.to_bits() == unsigned_zero(v).to_bits(),
+        Tag.List(items) => items.all(|t| exact(t)),
+        Tag.Compound(tags) => {
+            if tags.keeps_order() { return false }
+            for (key, value) in tags {
+                if is_hidden(key, value) or not exact(value) { return false }
+            }
+            true
+        },
+        Tag.End => false,
+        _ => true,
+    }
+}
+
+struct Writer {
+    bytes: List<u8>
+}
+
+impl Writer {
+    fn int(mut self, v: i32) {
+        let bits = u32.wrap(v)
+        for shift in [24u32, 16, 8, 0] { self.bytes.push(u8.wrap(bits >> shift)) }
+    }
+
+    fn place(mut self, x: i32, y: i32, z: i32) {
+        self.int(x)
+        self.int(y)
+        self.int(z)
+    }
+
+    fn log(mut self, log: List<(i32, i32, i32, bool)>) {
+        self.int(i32.wrap(log.len()))
+        for (x, y, z, put) in log {
+            self.place(x, y, z)
+            self.bytes.push(if put { 1 } else { 0 })
+        }
+    }
+}
+
+// Reads what `Writer` wrote, which is always whole.
+struct Reader {
+    at: usize
+}
+
+impl Reader {
+    fn byte(mut self, bytes: List<u8>) -> u8 {
+        self.at += 1
+        return bytes[self.at - 1]
+    }
+
+    fn int(mut self, bytes: List<u8>) -> i32 {
+        var bits: u32 = 0
+        for _ in 0..4 { bits = bits << 8 | u32(self.byte(bytes)) }
+        return i32.wrap(bits)
+    }
+
+    fn place(mut self, bytes: List<u8>) -> (i32, i32, i32) {
+        let x = self.int(bytes)
+        let y = self.int(bytes)
+        return (x, y, self.int(bytes))
+    }
+
+    fn log(mut self, bytes: List<u8>) -> List<(i32, i32, i32, bool)> {
+        var out = List<(i32, i32, i32, bool)>()
+        for _ in 0..self.int(bytes) {
+            let (x, y, z) = self.place(bytes)
+            out.push((x, y, z, self.byte(bytes) == 1))
+        }
+        return out
+    }
+
+    // None where it doesn't read, as one nested too deep doesn't.
+    fn tag(mut self, bytes: List<u8>) -> Tag? {
+        var accounter = Accounter.unlimited()
+        return match read_any(bytes, mut self.at, mut accounter) {
+            ok(tag) => some(tag),
+            err(_) => none,
+        }
+    }
+
+    fn table(mut self, bytes: List<u8>) -> JavaHashMap<String, Tag>? {
+        return match self.tag(bytes) {
+            some(Tag.Compound(tags)) => some(tags),
+            _ => none,
+        }
+    }
+
+    fn block_entity(mut self, bytes: List<u8>) -> BlockEntity? {
+        let (x, y, z) = self.place(bytes)
+        let bits = self.byte(bytes)
+        let cached: u32? = if bits & 4 != 0 { some(u32.wrap(self.int(bytes))) } else { none }
+        let start = self.at + 4
+        self.at = start + usize.wrap(self.int(bytes))
+        let kind = String.from_utf8(bytes[start..self.at])!
+        let fields = self.table(bytes) else return none
+        let components = self.table(bytes) else return none
+        var out = BlockEntity { x: x, y: y, z: z, tag: Tag.End, real: bits & 1 != 0, packed: bits & 2 != 0, cached: cached, kind: kind, fields: fields, components: components }
+        if bits & 8 != 0 {
+            out.rebuild()
+        } else {
+            let kept = self.tag(bytes) else return none
+            out.tag = kept
+        }
+        return some(out)
+    }
+}

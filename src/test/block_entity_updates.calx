@@ -31,7 +31,7 @@ import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.log.{Entry}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, SavedTick}
 import storage.world.{gzipped, read_gzipped}
-import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, holds_anything, kept_packed, kind_of, load_static, ordered_block_entity_map, place_of, pos_from_tag, put_all_waiting, saved_block_entities, slots_dropped, update_tag}
+import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, holds_anything, kept_packed, kind_of, load_static, loaded_crafter, loaded_gateway, ordered_block_entity_map, place_of, pos_from_tag, put_all_waiting, saved_block_entities, slots_dropped, update_tag}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_writer.{UPDATE_ALL}
@@ -462,6 +462,68 @@ fn kept_for_another() {
     println("ok kept_for_another")
 }
 
+fn packet_cache_be_fast_path() {
+    let f = facts()
+    var level = flat_level(f)
+    let pos = ChunkPos { x: 0, z: 0 }
+    set(mut level, 3, -60, 3, named(f, "oak_sign"), "the sign wasn't set")
+    set(mut level, 4, -60, 3, named(f, "chest"), "the chest wasn't set")
+    let dusted_sand = f.with_int(named(f, "suspicious_sand"), "dusted", 1)!
+    set(mut level, 5, -60, 3, dusted_sand, "the suspicious_sand wasn't set")
+
+    // 1. Unchanged chunk: first call caches, second call reuses version and increments fast hits by 1.
+    let (k1, v1) = shared_as(level.packet(pos, flat_world(), true))
+    check(k1 == pos.pack(), "wrong chunk key")
+    check(level.packet_be_fast_hits == 0, "first call should not be a fast hit")
+    let (_, v2) = shared_as(level.packet(pos, flat_world(), true))
+    check(v2 == v1, "unchanged chunk packet should reuse version")
+    check(level.packet_be_fast_hits == 1, "unchanged hit should increment packet_be_fast_hits to 1")
+
+    // 2. Non-client-visible chest inventory change: sets be_dirty, next call re-checks without a
+    // fast hit, retains v1, and clears be_dirty so the call after that is a fast hit again.
+    var stone = JavaHashMap<String, Tag>()
+    stone.insert(String("Slot"), Tag.Byte(0i8))
+    stone.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    stone.insert(String("count"), Tag.Int(1))
+    let one_stone = Tag.List([Tag.Compound(stone)])
+    level.set_block_entity_value(4, -60, 3, "Items", one_stone)
+    let (_, v3) = shared_as(level.packet(pos, flat_world(), true))
+    check(v3 == v1, "server-only chest inventory change should retain cached packet version")
+    check(level.packet_be_fast_hits == 1, "dirty re-check should not increment packet_be_fast_hits")
+    let (_, v4) = shared_as(level.packet(pos, flat_world(), true))
+    check(v4 == v1, "clean hit after re-check should still reuse v1")
+    check(level.packet_be_fast_hits == 2, "clean hit after re-check should increment packet_be_fast_hits to 2")
+
+    // 3. Client-visible sign edit: sets be_dirty, next call evicts stale packet and produces a new version.
+    let front = match level.saved_block_entity(3, -60, 3) {
+        some(Tag.Compound(m)) => match m["front_text"] {
+            Tag.Compound(side) => side.copy(),
+            _ => panic("sign missing front_text"),
+        },
+        _ => panic("missing sign block entity"),
+    }
+    var edited = front.copy()
+    edited.insert(String("messages"), Tag.List([Tag.Str(String("SignV2Text")), Tag.Str(String()), Tag.Str(String()), Tag.Str(String())]))
+    level.set_sign_side(3, -60, 3, "front_text", Tag.Compound(edited))
+    let (_, v5) = shared_as(level.packet(pos, flat_world(), true))
+    check(v5 != v1, "client-visible sign edit must evict cached packet")
+    check(level.packet_be_fast_hits == 2, "evicted packet rebuild must not increment packet_be_fast_hits")
+
+    // 4. Brushable `self.brushing` (`hit_direction`) mutation on already-dusted suspicious_sand:
+    // non-empty `brushing` forces re-check and evicts the stale packet, and removing the last
+    // `count == 0` entry via `brush_reset` marks `be_dirty` so the next packet also evicts.
+    let sand_k = BlockPos { x: 5, y: -60, z: 3 }.pack()
+    level.brushing.insert(sand_k, (0, 0i64, 0i64, 1))
+    let (_, v6) = shared_as(level.packet(pos, flat_world(), true))
+    check(v6 != v5, "brushing hit_direction change must evict cached packet")
+    level.brush_reset(5, -60, 3)
+    check(level.brushing.is_empty(), "expected brush_reset to clear count==0 entry")
+    let (_, v7) = shared_as(level.packet(pos, flat_world(), true))
+    check(v7 != v6, "clearing last brushing entry must evict cached packet")
+    quiet(mut level, "packet_cache_be_fast_path")
+    println("ok packet_cache_be_fast_path")
+}
+
 // 4, -60, 12 and 5, -60, 3 both go in slot 0 of 32: the second set goes in slot 1, and is sent
 // first. Were the copper chest's block entity made again as it weathers, the other would move
 // down to slot 0 as it's taken away, and it would go in slot 1.
@@ -655,6 +717,25 @@ fn places() {
     check(bare_fields["x"] == Tag.Int(16) and bare_fields["y"] == Tag.Int(0) and bare_fields["z"] == Tag.Int(32), "a moved block entity with no place not saved with int coordinates")
     check(lines.len() == 1 and lines[0].message == "Block entity {Tag.Compound(bare.copy()).to_snbt()} found in a wrong chunk, expected position from chunk [1, 2]", "a block entity with no place moved without vanilla's warning")
     lines.clear()
+    // A non-compound tag still defaults to (0, 0, 0), warns when relocated, and becomes a compound
+    // with int coordinates; `loaded_crafter` and `loaded_gateway` keep or clean their fields.
+    let (non_pos, non_rewritten) = pos_from_tag(Tag.Int(7), 1, 2, mut lines)
+    check(non_pos == BlockPos { x: 16, y: 0, z: 32 } and place_of(non_rewritten) == some(non_pos), "a non-compound block entity not moved as expected")
+    check(lines.len() == 1 and lines[0].message == "Block entity 7 found in a wrong chunk, expected position from chunk [1, 2]", "a non-compound block entity moved without vanilla's warning")
+    lines.clear()
+    var bad_crafter = JavaHashMap<String, Tag>()
+    bad_crafter.insert(String("id"), Tag.Str(String("minecraft:crafter")))
+    bad_crafter.insert(String("disabled_slots"), Tag.Str(String("nope")))
+    check(loaded_crafter(Tag.Compound(bad_crafter.copy())) == Tag.Compound(bad_crafter), "crafter with non-IntArray disabled_slots was modified")
+    var gw_ok = JavaHashMap<String, Tag>()
+    gw_ok.insert(String("id"), Tag.Str(String("minecraft:end_gateway")))
+    gw_ok.insert(String("exit_portal"), Tag.IntArray([10, 64, -20]))
+    check(loaded_gateway(Tag.Compound(gw_ok.copy())) == Tag.Compound(gw_ok), "gateway with in-bounds exit_portal was modified")
+    var gw_bad = JavaHashMap<String, Tag>()
+    gw_bad.insert(String("id"), Tag.Str(String("minecraft:end_gateway")))
+    gw_bad.insert(String("exit_portal"), Tag.Str(String("nope")))
+    let Tag.Compound(gw_cleaned) = loaded_gateway(Tag.Compound(gw_bad)) else panic("gateway not a compound")
+    check(not gw_cleaned.contains("exit_portal"), "gateway with malformed exit_portal kept it")
     println("ok places")
 }
 
@@ -765,6 +846,7 @@ pub fn main() {
     synced_updates()
     kept()
     kept_for_another()
+    packet_cache_be_fast_path()
     weathered()
     broadcast()
     command_blocks()

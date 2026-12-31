@@ -1,0 +1,643 @@
+/// A saved chunk's structures are loaded without making the generator (CAL-1778), as its worker
+/// loads them: every kind of piece, with templates from the packs, from the packs of a `/reload`
+/// and from the world's `generated` folder, and monuments that draw their direction from the seed,
+/// with `seed-protection` too, come out the same with the same lines. A world whose chunks are all
+/// saved gives the server the same chunks and starts, never makes the generator for them, and lets
+/// go of what it read them with once it's quiet. What needs the generator after, a search, a chunk
+/// that isn't there yet and a pregen, comes out as where it was made first, and so do the starts
+/// read once a `/reload` or a structure block changed the templates. A world can close having never
+/// made it. Where the structures can't be read, the generator's made for them, as before.
+module test.cal_1778
+
+import json.tree.{parse}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import pack.data.{Data, DataPack, Place}
+import pack.vanilla.{vanilla_jar}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, SavedChunk, Whole, with_structures}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{is_dir, list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.thread.{Task}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat}
+import storage.region.{stored_in, unpack}
+import storage.regions.{read_root}
+import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
+import worldgen.generator.{GenSetup, Worker, start_template_service}
+import worldgen.locate.{LevelStarts, Reach, Saved as Known, Wanted}
+import worldgen.references.{StartsCame}
+import worldgen.saved_starts.{SavedStarts}
+import worldgen.secret.{WorldSecret}
+import worldgen.template.{TemplateAnswer, TemplateAsk, empty_template}
+
+const JAR: str = "oracle/jars/server-26.4.1.jar"
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("cal_1778: {what}")
+    }
+}
+
+fn structures(starts: String) -> Tag {
+    return parse_compound("\{starts:\{{starts}\},References:\{\}\}")!
+}
+
+fn said(logs: List<Entry>) -> String {
+    var out = List<String>()
+    for e in logs {
+        out.push(e.message.copy())
+    }
+    return out.join("|")
+}
+
+// The vanilla packs' files, and `more` in place of or beside theirs.
+fn packs(more: List<(String, Place)>) -> Data {
+    let jar = vanilla_jar(String(JAR))!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() {
+        let name = jar.name(i)
+        if name.ends_with("/") {
+            continue
+        }
+        var replaced = false
+        for (path, _) in more {
+            if path == name {
+                replaced = true
+            }
+        }
+        if not replaced {
+            files.push((name, Place.Archive(0, i)))
+        }
+    }
+    for (path, place) in more {
+        files.push((path.copy(), place.copy()))
+    }
+    return Data.new([jar], files).from_packs([DataPack { id: String("vanilla"), namespaces: [String("minecraft"), String("cal1778")], decomposes: true, filter: none }])
+}
+
+struct World {
+    context: ChunkContext
+    setup: GenSetup
+}
+
+// A flat world of plains with a village's camel pen in the chunk at the origin, and more spread out,
+// which a search looks for.
+fn world() -> World {
+    let loaded = load_vanilla()!
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(loaded.registries)!
+    let context = ChunkContext { format: ChunkFormat.new(loaded.registries)!, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
+    let set = String(#"{"structures":[{"structure":"cal1778:pen","weight":1}],"placement":{"type":"minecraft:dimension_origin"}}"#)
+    let spread = String(#"{"structures":[{"structure":"cal1778:far_pen","weight":1}],"placement":{"type":"minecraft:random_spread","spacing":40,"separation":20,"salt":1778}}"#)
+    let structure = String(#"{"type":"minecraft:jigsaw","biomes":"minecraft:plains","step":"surface_structures","spawn_overrides":{},"size":1,"start_height":{"absolute":-60},"max_distance_from_center":80,"use_expansion_hack":false,"start_pool":"minecraft:village/desert/camel"}"#)
+    let data = packs([
+        (String("data/cal1778/worldgen/structure_set/pens.json"), Place.Bytes(set.to_bytes())),
+        (String("data/cal1778/worldgen/structure_set/far_pens.json"), Place.Bytes(spread.to_bytes())),
+        (String("data/cal1778/worldgen/structure/pen.json"), Place.Bytes(structure.to_bytes())),
+        (String("data/cal1778/worldgen/structure/far_pen.json"), Place.Bytes(structure.to_bytes())),
+    ])
+    let setup = GenSetup {
+        settings: String("minecraft:overworld"),
+        blocks: loaded.registries.builtin[b].copy(),
+        fluids: loaded.registries.builtin[f].copy(),
+        biomes: loaded.registries.synced[bi].copy(),
+        table: table,
+        uncarvable: loaded.registries.builtin[b].tag_values(String("uncarvable")),
+        seed: 1778,
+        source: some(parse(String(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#))!),
+        data: some(Shared(data)),
+        registries: some(Shared(loaded.registries.copy())),
+        flat: some(FlatGen { layers: [1, 1, 1, 1], overrides: some(parse(String(#"["cal1778:pens","cal1778:far_pens"]"#))!) }),
+    }
+    return World { context: context, setup: setup }
+}
+
+fn single(kind: str, location: String) -> String {
+    return "\{element_type:\"minecraft:{kind}\",location:\"{location}\",processors:\"minecraft:empty\",projection:\"rigid\"\}"
+}
+
+// A jigsaw piece of `element` at x, turned, with a box it doesn't have.
+fn jigsaw(element: String, x: i32, rotation: str) -> String {
+    return "\{id:\"minecraft:jigsaw\",BB:[I;0,0,0,1,1,1],O:0,GD:0,PosX:{x},PosY:70,PosZ:-9,ground_level_delta:1,pool_element:{element},rotation:\"{rotation}\",junctions:[]\}"
+}
+
+// The structures loaded both ways: chunks' `structures`, each at its chunk.
+fn saved_structures(data: Data) -> List<(ChunkPos, Tag)> {
+    let turns: List<str> = ["NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"]
+    let mirrors: List<str> = ["NONE", "LEFT_RIGHT", "FRONT_BACK"]
+    var pieces = List<String>()
+    let prefix = "data/minecraft/structure/"
+    var seen: usize = 0
+    for i in 0..data.len() {
+        let path = data.name(i)
+        if not path.starts_with(prefix) or not path.ends_with(".nbt") {
+            continue
+        }
+        let name = path[prefix.len()..path.len() - 4]
+        let x = i32.wrap(seen)
+        let turn = turns[seen % 4]
+        let mirror = mirrors[seen % 3]
+        seen += 1
+        let at = "BB:[I;0,0,0,1,1,1],O:0,GD:0,TPX:{x},TPY:80,TPZ:33"
+        // Each of the kinds that save a template's name, and one in twelve of the rest.
+        if name.starts_with("woodland_mansion/") {
+            pieces.push("\{id:\"minecraft:wmp\",{at},Template:\"{name["woodland_mansion/".len()..]}\",Rot:\"{turn}\",Mi:\"{mirror}\"\}")
+        } else if name.starts_with("end_city/") {
+            pieces.push("\{id:\"minecraft:ecp\",{at},Template:\"{name["end_city/".len()..]}\",Rot:\"{turn}\",OW:1b\}")
+        } else if name.starts_with("igloo/") {
+            pieces.push("\{id:\"minecraft:iglu\",{at},Template:\"minecraft:{name}\",Rot:\"{turn}\"\}")
+        } else if name.starts_with("shipwreck/") {
+            pieces.push("\{id:\"minecraft:shipwreck\",{at},Template:\"minecraft:{name}\",Rot:\"{turn}\",isBeached:0b\}")
+        } else if name.starts_with("nether_fossils/") {
+            pieces.push("\{id:\"minecraft:nefos\",{at},Template:\"minecraft:{name}\",Rot:\"{turn}\"\}")
+        } else if name.starts_with("underwater_ruin/") {
+            pieces.push("\{id:\"minecraft:orp\",{at},Template:\"minecraft:{name}\",Rot:\"{turn}\",Integrity:0.8f,BiomeType:\"COLD\",IsLarge:0b\}")
+        } else if name.starts_with("ruined_portal/") {
+            pieces.push("\{id:\"minecraft:rupo\",{at},Template:\"minecraft:{name}\",Rotation:\"{turn}\",Mirror:\"{mirror}\",VerticalPlacement:\"underground\",Properties:\{cold:0b,mossiness:0.2f,air_pocket:1b,overgrown:0b,vines:0b,replace_with_blackstone:0b\}\}")
+        } else if seen % 12 == 0 {
+            pieces.push(jigsaw(single(if seen % 24 == 0 { "single_pool_element" } else { "legacy_single_pool_element" }, "minecraft:{name}"), x, turn))
+        }
+    }
+    check(pieces.len() > 200, "only {pieces.len()} pieces to load")
+    // Lists, a feature, a template that isn't there, one whose file can't be read, elements that
+    // throw, and a room, whose box is its own.
+    let house = single("single_pool_element", String("minecraft:village/plains/houses/plains_small_house_1"))
+    let fence = single("legacy_single_pool_element", String("minecraft:pillager_outpost/watchtower"))
+    let empty = #"{element_type:"minecraft:empty_pool_element"}"#
+    pieces.push(jigsaw("\{element_type:\"minecraft:list_pool_element\",elements:[{house},{empty},{fence}],projection:\"rigid\"\}", 7, "CLOCKWISE_90"))
+    pieces.push(jigsaw("\{element_type:\"minecraft:list_pool_element\",elements:[{empty}],projection:\"rigid\"\}", 8, "NONE"))
+    pieces.push(jigsaw(#"{element_type:"minecraft:feature_pool_element",feature:"minecraft:oak",projection:"rigid"}"#, 9, "NONE"))
+    pieces.push(jigsaw(String(empty), 10, "NONE"))
+    pieces.push(jigsaw(single("single_pool_element", String("minecraft:nowhere")), 11, "NONE"))
+    pieces.push(jigsaw(single("single_pool_element", String("cal1778:broken")), 12, "NONE"))
+    pieces.push(jigsaw(single("single_pool_element", String("cal1778:own")), 13, "CLOCKWISE_90"))
+    pieces.push(jigsaw(single("single_pool_element", String("cal1778:reloaded")), 14, "CLOCKWISE_90"))
+    pieces.push(jigsaw(String(#"{projection:"rigid"}"#), 15, "NONE"))
+    pieces.push(String(#"{id:"minecraft:msroom",BB:[I;48,10,64,55,14,71],GD:0,O:-1,MST:0,Entrances:[]}"#))
+
+    var out = List<(ChunkPos, Tag)>()
+    var k: usize = 0
+    while k < pieces.len() {
+        let end = (k + 40).min(pieces.len())
+        let start = "\{id:\"minecraft:village_plains\",ChunkX:1,ChunkZ:2,references:1,Children:[{pieces[k..end].join(",")}]\}"
+        out.push((ChunkPos { x: 3, z: 4 }, structures("\"minecraft:village_plains\":{start},\"minecraft:swamp_hut\":3")))
+        k = end
+    }
+    // Monuments saved without a direction, each chunk's drawn from the seed, and one with one.
+    for i in 0..24 {
+        let x = i * 37 - 400
+        let z = 91 - i * 53
+        let o = if i == 0 { 1 } else { -1 }
+        let first = "\{id:\"minecraft:omb\",BB:[I;{x * 16},39,{z * 16},{x * 16 + 57},61,{z * 16 + 57}],O:{o},GD:0\}"
+        let room = "\{id:\"minecraft:omsimple\",BB:[I;120,40,200,127,43,207],O:0,GD:1\}"
+        out.push((ChunkPos { x: x, z: z }, structures("\"minecraft:monument\":\{ChunkX:{x},ChunkZ:{z},references:0,Children:[{first},{room}]\}")))
+    }
+    // Nothing to load, and what isn't a chunk's structures.
+    out.push((ChunkPos { x: 0, z: 0 }, structures(String())))
+    out.push((ChunkPos { x: 0, z: 0 }, Tag.Int(3)))
+    return out
+}
+
+// What the worker of a generator and what loads them without one make of the same structures.
+fn test_same_as_worker(root: String, w: World) {
+    let data = w.setup.data.copy()!
+    // A template of the world's own, one that can't be read, and one only a reloaded pack has.
+    let generated = join(root.copy(), "generated")
+    let folder = join(generated.copy(), "cal1778/structure")
+    make_dir_all(folder.copy())!
+    let hut = data.value.read_named(String("data/minecraft/structure/igloo/bottom.nbt"))!
+    write(join(folder.copy(), "own.nbt"), hut.copy())!
+    write(join(folder, "broken.nbt"), String("not a template").to_bytes())!
+    let swapped = data.value.read_named(String("data/minecraft/structure/igloo/middle.nbt"))!
+    let reloaded = packs([
+        (String("data/cal1778/structure/reloaded.nbt"), Place.Bytes(hut)),
+        (String("data/minecraft/structure/igloo/top.nbt"), Place.Bytes(swapped)),
+    ])
+    var bytes = List<u8>()
+    for i in 0..32 {
+        bytes.push(u8.wrap(i * 7 + 1))
+    }
+    let secret = WorldSecret.of(bytes) ?? panic("no secret")
+
+    let given = saved_structures(data.value)
+    var first: List<Tag>? = none
+    for kind in 0..3 {
+        var setup = w.setup.copy()
+        if kind > 0 {
+            setup.generated = some(generated.copy())
+            setup.templates = some(Shared(reloaded.copy()))
+        }
+        if kind == 2 {
+            setup.keyed = some(secret.keyed(String("minecraft:overworld")))
+        }
+        var worker = Worker.new(data.value.copy(), setup.copy())!
+        var lines = List<Entry>()
+        var starts = SavedStarts.new(setup, none, mut lines)!
+        check(lines.is_empty(), "reading the structures said {said(lines)}")
+        var outs = List<Tag>()
+        for (pos, tag) in given {
+            var want_said = List<Entry>()
+            let want = worker.reloaded_structures(tag, pos, mut want_said)
+            var got_said = List<Entry>()
+            let got = starts.reloaded_structures(tag, pos, mut got_said)
+            check(got == want, "setup {kind}, chunk {pos.x}, {pos.z}: {got.to_snbt()}, want {want.to_snbt()}")
+            check(said(got_said) == said(want_said), "setup {kind}, chunk {pos.x}, {pos.z} said {said(got_said)}, want {said(want_said)}")
+            outs.push(got)
+        }
+        // The templates give other boxes than those saved, and each setup some of its own.
+        check(outs[0] != given[0].1, "setup {kind} kept the boxes saved")
+        if let before = first {
+            check(before != outs, "setup {kind} made the same as the one before")
+        }
+        first = some(outs)
+    }
+    println("ok same as the worker: {given.len()} chunks' structures, 3 setups")
+}
+
+// Hands each ask on to the templates' service `to`, and says when it's told to let go of them.
+struct Watch {
+    asks: Receiver<TemplateAsk>
+    to: Sender<TemplateAsk>
+    forgot: Sender<bool>
+}
+
+impl Task for Watch {
+    fn run(own self) {
+        let Watch { asks: asks, to: to, forgot: forgot } = self
+        var taken = asks
+        var on = to
+        var told = forgot
+        while let ask = taken.wait() {
+            let forget = match ask {
+                TemplateAsk.Forget => true,
+                _ => false,
+            }
+            on.send(ask)
+            if forget {
+                told.send(true)
+            }
+        }
+    }
+}
+
+struct Run {
+    jobs: ChunkJobs
+    net: Net
+    events: List<Event> = List<Event>()
+}
+
+impl Run {
+    fn chunk(mut self, target: ChunkPos) -> SavedChunk {
+        self.jobs.ask_chunk(target)
+        let began = unsafe { Instant.now() }
+        loop {
+            check(unsafe { Instant.now() }.nanos_since(began) < 120000000000, "chunk {target.x}, {target.z} never came")
+            self.net.poll(50, mut self.events)
+            var came = self.jobs.take_done()
+            var found: SavedChunk? = none
+            while let d = came.pop_first() {
+                if let Done.Chunk(pos, _, _, _, loaded) = d {
+                    if pos == target {
+                        let Loaded.Saved(sc) = loaded else panic("chunk {target.x}, {target.z} came without its rest")
+                        found = some(sc)
+                    }
+                }
+            }
+            if let sc = found {
+                return sc
+            }
+        }
+    }
+
+    fn save(mut self, pos: ChunkPos, sc: SavedChunk) {
+        self.jobs.save_chunk(pos, Whole { chunk: sc.chunk.copy(), rest: sc.rest!.copy(), light_on: true }, none)
+    }
+
+    fn close(mut self) {
+        self.jobs.close()
+        let began = unsafe { Instant.now() }
+        var asked = false
+        loop {
+            check(unsafe { Instant.now() }.nanos_since(began) < 120000000000, String("the chunks' threads never closed"))
+            self.net.poll(50, mut self.events)
+            var came = self.jobs.take_done()
+            while let d = came.pop_first() {
+                match d {
+                    Done.Drained => {
+                        if not asked {
+                            asked = true
+                            self.jobs.close_io()
+                        }
+                    },
+                    Done.Closed(_, _) => return,
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+fn open(folder: String, context: ChunkContext, setup: GenSetup) -> Run {
+    let net = Net.new()!
+    let waker = net.waker()!
+    return Run { jobs: ChunkJobs.new(folder, context.copy(), some(setup.copy()), waker, 2, false), net: net }
+}
+
+fn fresh(root: String, name: str) -> String {
+    let dir = join(root, name)
+    make_dir_all(dir.copy())!
+    return dir
+}
+
+fn files_in(dir: String) -> List<(String, List<u8>)> {
+    var names = list(dir.copy())!
+    names.sort()
+    var out = List<(String, List<u8>)>()
+    for n in names {
+        let path = join(dir.copy(), n.copy())
+        if not is_dir(path.copy()) {
+            out.push((n.copy(), read(path)!))
+        }
+    }
+    return out
+}
+
+// Each chunk the region files in `dir` hold, its NBT as saved, by its file and its place among the
+// file's chunks. The files themselves also differ by when each was written and in what order.
+fn chunks_in(dir: String) -> List<(String, usize, List<u8>)> {
+    var out = List<(String, usize, List<u8>)>()
+    for (name, bytes) in files_in(dir) {
+        for slot in 0usize..1024 {
+            let stored = stored_in(bytes, slot) else continue
+            var lines = List<Entry>()
+            let nbt = unpack(ChunkPos { x: 0, z: 0 }, stored, mut lines)! ?? panic("cal_1778: chunk {slot} of {name} can't be read: {said(lines)}")
+            out.push((name.copy(), slot, nbt))
+        }
+    }
+    return out
+}
+
+// What's first different in `got`, where `want` is the same field of the chunk it should be, and where
+// that is.
+fn first_difference(got: Tag, want: Tag, at: String) -> String? {
+    if got == want {
+        return none
+    }
+    if let Tag.Compound(fields) = got {
+        if let Tag.Compound(wanted) = want {
+            for (key, tag) in wanted {
+                let field = fields.find(key) else return some("{at}{key} isn't there, want {shown(tag)}")
+                if let found = first_difference(field, tag, "{at}{key}.") {
+                    return some(found)
+                }
+            }
+            for (key, tag) in fields {
+                if not wanted.contains(key) {
+                    return some("{at}{key} is there: {shown(tag)}")
+                }
+            }
+        }
+    }
+    if let Tag.List(items) = got {
+        if let Tag.List(wanted) = want {
+            let both = items.len().min(wanted.len())
+            for i in 0..both {
+                if let found = first_difference(items[i], wanted[i], "{at}{i}.") {
+                    return some(if items.len() == wanted.len() { found } else { "{found}, and there are {items.len()}, want {wanted.len()}" })
+                }
+            }
+            return some(if items.len() > both { "{at}{both} is there: {shown(items[both])}" } else { "{at}{both} isn't there, want {shown(wanted[both])}" })
+        }
+    }
+    return some("{at} is {shown(got)}, want {shown(want)}")
+}
+
+fn shown(tag: Tag) -> String {
+    let text = tag.to_snbt()
+    return if text.len() > 300 { "{text[..300]}... of {text.len()}" } else { text }
+}
+
+fn copied(from: String, to: String) {
+    for (name, bytes) in files_in(from) {
+        write(join(to.copy(), name), bytes)!
+    }
+}
+
+const PEN: ChunkPos = ChunkPos { x: 0, z: 0 }
+const FULL: ChunkPos = ChunkPos { x: 1, z: 0 }
+const FAR: ChunkPos = ChunkPos { x: 60, z: -60 }
+
+// A folder with two full chunks saved: the origin's, with the structure it was made with, and one
+// with structures of every kind put in it, each with a box that isn't its own.
+fn saved_world(root: String, w: World, given: List<(ChunkPos, Tag)>) -> String {
+    let dir = fresh(root, "saved")
+    var run = open(dir.copy(), w.context, w.setup)
+    let pen = run.chunk(PEN)
+    run.save(PEN, pen)
+    let full = run.chunk(FULL)
+    let rest = full.rest!.unpack()
+    var starts = JavaHashMap<String, Tag>()
+    let names: List<str> = ["minecraft:village_plains", "minecraft:village_desert", "minecraft:mansion", "minecraft:end_city", "minecraft:igloo", "minecraft:monument"]
+    for i in 0..names.len() {
+        let at = if i == names.len() - 1 { given.len() - 3 } else { i }
+        let Tag.Compound(m) = given[at].1 else panic("no structures")
+        let Tag.Compound(held) = m["starts"] else panic("no starts")
+        for (_, start) in held {
+            if let Tag.Compound(_) = start {
+                starts.insert(String(names[i]), start.copy())
+            }
+        }
+    }
+    let Tag.Compound(m) = rest.structures else panic("a chunk without structures")
+    var with = m.copy()
+    with.insert(String("starts"), Tag.Compound(starts))
+    run.save(FULL, with_structures(full, Tag.Compound(with)))
+    run.close()
+    return dir
+}
+
+struct Outcome {
+    chunks: List<Tag>
+    starts: List<Tag?>
+    found: (i32, i32, i32)?
+    kept: List<(String, usize, List<u8>)>
+}
+
+// The world played: its saved chunks loaded, their starts read as spawning and a search read them,
+// loaded again after a quiet while, then a structure searched for, a chunk far away made, and a
+// pregen of the chunks beside it. Its generator's made first where `made`, and else only for what
+// needs it.
+fn play(root: String, name: str, saved: String, w: World, made: bool) -> Outcome {
+    let dir = fresh(root, name)
+    copied(saved, dir.copy())
+    var run = open(dir.copy(), w.context, w.setup)
+    let asks = Receiver<TemplateAsk>()
+    let forgot = Receiver<bool>()
+    let service = start_template_service()
+    run.jobs.share_templates(asks.sender())
+    _ = unsafe { Thread.spawn(Watch { asks: asks, to: service.share(), forgot: forgot.sender() }) }
+    if made {
+        _ = run.jobs.noise_biomes([])
+    }
+    let inits: usize = if made { 1 } else { 0 }
+
+    var chunks = List<Tag>()
+    var starts = List<Tag?>()
+    var pen: SavedChunk? = none
+    for pos in [PEN, FULL] {
+        let sc = run.chunk(pos)
+        chunks.push(sc.rest!.unpack().structures)
+        starts.push(run.jobs.read_starts_now(pos).starts)
+        if pos == PEN {
+            pen = some(sc)
+        }
+    }
+    check(run.jobs.gen_inits() == inits, "{name}: loading saved chunks made the generator {run.jobs.gen_inits()} times, want {inits}")
+    var to = service.share()
+    var known = Receiver<TemplateAnswer>()
+    to.send(TemplateAsk.Made(String("minecraft:igloo/top"), known.sender()))
+    check(match known.wait() { some(TemplateAnswer.Asked(yes)) => yes, _ => false }, "{name}: the service doesn't know a template a saved structure asked for")
+
+    // Quiet: what they were read with is let go of, though the server goes on saving, and made
+    // again for the next. A slow machine may have let go of it already, and the first save changes
+    // the chunk: a structure that isn't in the registries is left out as it's read (CAL-3220).
+    run.save(PEN, pen!)
+    var gone = forgot
+    let since = unsafe { Instant.now() }
+    while unsafe { gone.wait_for(200000000) } == none {
+        check(unsafe { Instant.now() }.nanos_since(since) < 60000000000, "{name}: the templates weren't let go of")
+        run.save(PEN, pen!)
+    }
+    starts.push(run.jobs.read_starts_now(FULL).starts)
+    if not made {
+        check(run.jobs.gen_inits() == 0, "{name}: loading saved chunks after a quiet while made the generator")
+    }
+
+    let look = LevelStarts { chunks: Map<i64, Known>(), came: StartsCame(), structures: none }
+    let found = run.jobs.locate(Wanted.One(String("cal1778:far_pen")), 900, 64, 900, Reach.Sectors(100), look)
+    check(run.jobs.gen_inits() > 0, "{name}: a search didn't make the generator")
+    let far = run.chunk(FAR)
+    chunks.push(far.rest!.unpack().structures)
+    run.save(FAR, far)
+    run.jobs.set_pregen_order(true)
+    for i in 1..4 {
+        let pos = ChunkPos { x: FAR.x + i, z: FAR.z }
+        let sc = run.chunk(pos)
+        run.save(pos, sc)
+    }
+    // A saved chunk with the generator there.
+    starts.push(run.jobs.read_starts_now(FULL).starts)
+    run.close()
+    return Outcome { chunks: chunks, starts: starts, found: found.at, kept: chunks_in(dir) }
+}
+
+fn test_world(root: String, w: World) {
+    let given = saved_structures(w.setup.data!.value)
+    let saved = saved_world(root.copy(), w, given)
+    let want = play(root.copy(), "made", saved.copy(), w, true)
+    let got = play(root.copy(), "unmade", saved.copy(), w, false)
+    for i in 0..want.chunks.len() {
+        check(got.chunks[i] == want.chunks[i], "chunk {i}'s structures: {got.chunks[i].to_snbt()}, want {want.chunks[i].to_snbt()}")
+    }
+    for i in 0..want.starts.len() {
+        check(want.starts[i] != none, "read {i} found no starts")
+        check(got.starts[i] == want.starts[i], "the starts of read {i} differ")
+    }
+    check(want.starts[1] == want.starts[2] and want.starts[1] == want.starts[3], String("the starts differ from one read to the next"))
+    check(want.found != none and got.found == want.found, "the search found {got.found}, want {want.found}")
+    check(want.kept.len() > 5 and got.kept.len() == want.kept.len(), "{got.kept.len()} chunks saved, want {want.kept.len()}")
+    for i in 0..want.kept.len() {
+        let (file, slot, nbt) = want.kept[i].copy()
+        check(got.kept[i].0 == file and got.kept[i].1 == slot, "chunk {got.kept[i].1} of {got.kept[i].0} saved, want chunk {slot} of {file}")
+        if got.kept[i].2 != nbt {
+            let what = first_difference(read_root(got.kept[i].2)!, read_root(nbt)!, String()) ?? String("the order of its tags")
+            panic("cal_1778: chunk {slot} of {file} is saved differently: {what}")
+        }
+    }
+    println("ok a saved world: the same chunks, starts, search and {want.kept.len()} saved chunks, and no generator until it's needed")
+}
+
+// The starts read of a chunk of igloos once the templates of a `/reload` and one a structure block
+// saved replaced those they had, in a world whose generator's made first where `made`. `reloaded` is
+// the packs `/reload` read.
+fn changed(root: String, name: str, saved: String, w: World, reloaded: Shared<Data>, made: bool) -> List<Tag?> {
+    let dir = fresh(root, name)
+    copied(saved, dir.copy())
+    var run = open(dir, w.context, w.setup)
+    run.jobs.share_templates(start_template_service())
+    if made {
+        _ = run.jobs.noise_biomes([])
+    }
+    var out: List<Tag?> = [run.jobs.read_starts_now(FULL).starts]
+    check(run.jobs.gen_inits() == if made { 1 } else { 0 }, "{name}: the generator was made {run.jobs.gen_inits()} times before the reload")
+    run.jobs.templates_reloaded(reloaded.copy())
+    out.push(run.jobs.read_starts_now(FULL).starts)
+    run.jobs.template_saved(String("minecraft:igloo/top"), some(Shared(empty_template())))
+    out.push(run.jobs.read_starts_now(FULL).starts)
+    // One that's had nothing to do for two seconds is let go of, as where this thread waits for its
+    // turn, and then the reload makes it again. Once it has other templates it stays.
+    let inits = run.jobs.gen_inits()
+    check(inits == 1 or (made and inits == 2), "{name}: the generator was made {inits} times")
+    run.close()
+    return out
+}
+
+fn test_changed(root: String, w: World) {
+    let saved = saved_world(fresh(root.copy(), "for-changed"), w, saved_structures(w.setup.data!.value))
+    // Every igloo's top is its middle in the packs reloaded.
+    let middle = w.setup.data!.value.read_named(String("data/minecraft/structure/igloo/middle.nbt"))!
+    let reloaded = Shared(packs([(String("data/minecraft/structure/igloo/top.nbt"), Place.Bytes(middle))]))
+    let want = changed(root.copy(), "changed-made", saved.copy(), w, reloaded, true)
+    let got = changed(root.copy(), "changed-unmade", saved.copy(), w, reloaded, false)
+    for i in 0..want.len() {
+        check(want[i] != none and got[i] == want[i], "the starts of read {i} differ once the templates changed")
+    }
+    check(want[0] != want[1] and want[1] != want[2], String("changing the templates changed no box"))
+
+    // Closed while it still holds what it read the starts with, never having made a generator.
+    let dir = fresh(root, "closed")
+    copied(saved, dir.copy())
+    var run = open(dir, w.context, w.setup)
+    check(run.jobs.read_starts_now(FULL).starts == want[0], String("the starts of a world about to close differ"))
+    run.close()
+    check(run.jobs.gen_inits() == 0, String("closing the world made the generator"))
+    println("ok changed templates: the same starts, and a world closed without a generator")
+}
+
+// Structures that can't be read: the generator's made, which fails as it did, and the starts stay
+// as they were saved.
+fn test_broken(root: String, w: World) {
+    let given = saved_structures(w.setup.data!.value)
+    let saved = saved_world(fresh(root.copy(), "for-broken"), w, given)
+    var setup = w.setup.copy()
+    setup.data = some(Shared(packs([(String("data/cal1778/worldgen/structure/bad.json"), Place.Bytes(String("\{\}").to_bytes()))])))
+    var run = open(saved, w.context, setup)
+    let sc = run.chunk(FULL)
+    let box = "{sc.rest!.unpack().structures.to_snbt()}"
+    check(box.contains("BB:[I;0,0,0,1,1,1]"), String("a box was given without the structures"))
+    check(run.jobs.gen_inits() == 1, "the generator was made {run.jobs.gen_inits()} times, want once")
+    run.close()
+    println("ok broken structures: the generator's asked, and the starts stay as saved")
+}
+
+pub fn main() {
+    let root = join(temp_dir()!, "calcite-test-cal-1778")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    make_dir_all(root.copy())!
+    let w = world()
+    test_same_as_worker(root.copy(), w)
+    test_world(root.copy(), w)
+    test_changed(root.copy(), w)
+    test_broken(root.copy(), w)
+    remove_dir_all(root)!
+    println("ok")
+}

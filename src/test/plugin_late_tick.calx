@@ -1,0 +1,128 @@
+/// Checks that a plugin is asked about what it can cancel however late the tick is (CAL-3388): TNT, a
+/// burning cow and a piston in ticks that begin with nothing left and whose share for plugins is over
+/// by then. A handler that only listens isn't called in them. A replay of it all is the same.
+module test.plugin_late_tick
+
+import std.env.{variable}
+import std.fs.{write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{all_logged, live_fixture, recorded_with_data, replayed_with_data, run_child}
+
+const ID: str = "ward"
+
+const CODE: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+import std.time.{Instant}
+
+@plugin(id: "ward", api: "1.0")
+pub struct Ward {
+    on_tick: OnTick
+    on_boom: OnBoom
+    on_booms: OnBooms
+    on_hurt: OnHurt
+    on_push: OnPush
+}
+
+// Longer than the 5 ms that plugins have of a tick that begins late.
+@on("tick_start")
+pub fn on_tick(_ctx: GlobalCtx, _e: Event) ! AbiError {
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 8000000 {}
+}
+
+@on("explosion")
+pub fn on_boom(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "asked: explosion")
+    try Event.cancel(ctx, true)
+}
+
+@on("explosion", priority: Priority.Observe)
+pub fn on_booms(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "listened: explosion")
+}
+
+@on("entity_damage")
+pub fn on_hurt(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "asked: damage")
+    try Event.cancel(ctx, true)
+}
+
+@on("piston_move")
+pub fn on_push(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "asked: piston")
+    try Event.cancel(ctx, true)
+}
+"#
+
+fn ticks(rig: mut Rig, n: i32, late: bool) {
+    for _ in 0..n {
+        rig.now += 50000000
+        let left: u64 = if late { 0 } else { 60000000000 }
+        rig.server.tick(rig.now, some((unsafe { Instant.now() }, left)))
+        rig.settle()
+    }
+}
+
+// What the plugin said since the last look, each once.
+fn said(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for line in all_logged(mut rig.server) {
+        for word in ["asked: explosion", "listened: explosion", "asked: damage", "asked: piston"] {
+            if line.contains(word) and not out.contains(String(word)) { out.push(String(word)) }
+        }
+    }
+    return out
+}
+
+// TNT beside glass, a cow on fire and a piston under glass, each at `z`, and what's left of them.
+fn scene(rig: mut Rig, z: i32, late: bool) -> String {
+    _ = said(mut rig)
+    rig.console("setblock 4 -60 {z} minecraft:glass")
+    rig.console("setblock 12 -60 {z} minecraft:piston[facing=up]")
+    rig.console("setblock 12 -59 {z} minecraft:glass")
+    rig.console("summon cow 20.5 -60 {z}.5 \{Fire:200s,NoAI:1b,Silent:1b,Tags:[\"z{z}\"]\}")
+    rig.console("summon tnt 5.5 -60 {z}.5 \{fuse:2s\}")
+    rig.console("setblock 13 -60 {z} minecraft:redstone_block")
+    ticks(mut rig, 25, late)
+    let tnt = answer(mut rig, "execute if block 4 -60 {z} minecraft:glass")
+    let pushed = answer(mut rig, "execute if block 12 -59 {z} minecraft:glass")
+    let health = answer(mut rig, "data get entity @e[tag=z{z},limit=1] Health")
+    return "{said(mut rig)} tnt: {tnt}, piston: {pushed}, {health}"
+}
+
+fn recorded(dir: String) {
+    var (rig, _) = recorded_with_data(dir.copy(), [], join(dir.copy(), "world"))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add 0 0 31 31")
+    _ = rig.join(String("Steve"))
+    rig.tick_n(20)
+    let kept = "tnt: Test passed, piston: Test passed, Cow has the following entity data: 10.0f"
+    let early = scene(mut rig, 4, false)
+    assert(early == "[asked: piston, asked: damage, asked: explosion, listened: explosion] {kept}", "with time left: {early}")
+    let late = scene(mut rig, 20, true)
+    assert(late == "[asked: piston, asked: damage, asked: explosion] {kept}", "late: {late}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LATE_TICK") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LATE_TICK_REPLAY") {
+        var replay = replayed_with_data(dir.copy(), [], join(dir, "replay"))
+        let report = replay.replay_all()
+        assert(report.same(), "replayed: {report.to_string()}")
+        return
+    }
+    let built = live_fixture("late_tick", ID, String(CODE), "\"events\"", own_unsafe: true) else return
+    run_child("plugin_late_tick", "CALCITE_LATE_TICK", built, keep: true)
+    run_child("plugin_late_tick", "CALCITE_LATE_TICK_REPLAY", built)
+    println("ok")
+}

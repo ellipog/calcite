@@ -1,0 +1,866 @@
+/// A 3D picture: an area of blocks seen from wherever a camera is (CAL-2498). Every pixel is four rays
+/// through the blocks, each until it meets one it can't see through, so what a picture takes is the
+/// area's blocks, and time by the picture's size.
+///
+/// A block has the shape the game outlines it with and one color, the same as on a map, darker on its
+/// sides than on its top. What's see-through, water and glass, adds the same share of its color
+/// however thick it is. There's no light, no shadow and no texture.
+module render.scene
+
+import render.camera.{Camera, Lens, Point, Ray, Seen}
+import render.cells.{Cells, Found, Grid, Ground, Layer, Look, clear}
+import render.colors.{BLOCKS, WATER, height as height_color}
+import render.map.{Area, View}
+import render.shapes.{Hit, NONE, Shapes, WHOLE, enters}
+import std.image.{Image, Kind as Pixels}
+import std.panic.{isolate}
+import storage.chunk.{HeldStart}
+import world.pos.{ChunkPos}
+
+/// The most chunks in a picture, 1,024 × 1,024 blocks.
+pub const MOST_CHUNKS: i64 = 4096
+
+/// The most pixels a picture has each way.
+pub const LONGEST: i32 = 16384
+
+/// How much of what's behind it something see-through hides.
+const HIDES: f64 = 0.6
+
+/// How light a block's sides are: its top, the two across z, the two across x, and its bottom.
+const TOP: f64 = 1.0
+const ACROSS_Z: f64 = 0.8
+const ACROSS_X: f64 = 0.6
+const BOTTOM: f64 = 0.5
+
+/// The colors of the boxes around a structure and around each of its pieces, and how much of a line
+/// shows where blocks hide it.
+pub const STRUCTURE: u32 = 0xFF2BD6
+pub const PIECE: u32 = 0xFFE02B
+const HIDDEN: f64 = 0.3
+
+// How many rays a pixel has each way.
+const RAYS: usize = 2
+// How many rows of pixels are drawn at a time on one thread, and how many of those at a time in all.
+const ROWS: usize = 8
+const BANDS: usize = 64
+
+// The side of the first block of a ray that starts in it.
+const INSIDE: i32 = 3
+// How far apart two places on a ray are that are the same but for rounding.
+const SAME: f64 = 0.000001
+// No color, for a ray that isn't in anything see-through.
+const NOTHING: u32 = u32.MAX
+
+/// Blocks, from the lowest corner's to the highest one's.
+pub struct Cuboid {
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+    pub x2: i32
+    pub y2: i32
+    pub z2: i32
+}
+
+impl Cuboid {
+    /// The blocks the six numbers of a structure's box name.
+    pub fn of(b: List<i32>, from: usize) -> Cuboid {
+        return Cuboid { x1: b[from], y1: b[from + 1], z1: b[from + 2], x2: b[from + 3], y2: b[from + 4], z2: b[from + 5] }
+    }
+
+    /// Whether any block is in both.
+    pub fn meets(self, o: Cuboid) -> bool {
+        return self.x1 <= o.x2 and self.x2 >= o.x1 and self.y1 <= o.y2 and self.y2 >= o.y1 and self.z1 <= o.z2 and self.z2 >= o.z1
+    }
+
+    fn has(self, x: i32, y: i32, z: i32) -> bool {
+        return x >= self.x1 and x <= self.x2 and y >= self.y1 and y <= self.y2 and z >= self.z1 and z <= self.z2
+    }
+
+    fn with(self, o: Cuboid) -> Cuboid {
+        return Cuboid { x1: self.x1.min(o.x1), y1: self.y1.min(o.y1), z1: self.z1.min(o.z1), x2: self.x2.max(o.x2), y2: self.y2.max(o.y2), z2: self.z2.max(o.z2) }
+    }
+
+    fn low(self) -> Point {
+        return Point { x: f64(self.x1), y: f64(self.y1), z: f64(self.z1) }
+    }
+
+    fn high(self) -> Point {
+        return Point { x: f64(self.x2) + 1.0, y: f64(self.y2) + 1.0, z: f64(self.z2) + 1.0 }
+    }
+}
+
+/// An area's blocks, and what became of its chunks.
+pub struct Scene {
+    view: View
+    shapes: Shapes
+    // The lowest layer's place, 16 blocks to each, how many there are each way, and the layers, by
+    // `y`, then `z`, then `x`: none where there's nothing to see.
+    x: i32
+    y: i32
+    z: i32
+    wide: i32
+    tall: i32
+    deep: i32
+    layers: List<Layer?>
+    /// The blocks there's anything to see of, or none where there's nothing.
+    pub filled: Cuboid?
+    /// The structures that reach into the area, where the ground was asked for them.
+    pub structures: List<HeldStart>
+    pub chunks: usize
+    pub unreadable: usize
+    pub newer: usize
+}
+
+/// The regions of `area` that are in `regions`, or all of them where that's none, in the same order
+/// each time.
+fn regions_of(regions: List<ChunkPos>?, area: Area) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    if let given = regions {
+        for r in given {
+            if r.x >= area.x1 >> 9 and r.x <= area.x2 >> 9 and r.z >= area.z1 >> 9 and r.z <= area.z2 >> 9 {
+                out.push(r)
+            }
+        }
+        out.sort_by(|a, b| if a.z != b.z { a.z.cmp(b.z) } else { a.x.cmp(b.x) })
+        return out
+    }
+    for z in (area.z1 >> 9)..(area.z2 >> 9) + 1 {
+        for x in (area.x1 >> 9)..(area.x2 >> 9) + 1 {
+            out.push(ChunkPos { x: x, z: z })
+        }
+    }
+    return out
+}
+
+// The chunks of `area` in `region`, a row at a time from the north.
+fn chunks_in(region: ChunkPos, area: Area) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for z in (region.z * 32).max(area.z1 >> 4)..(region.z * 32 + 31).min(area.z2 >> 4) + 1 {
+        for x in (region.x * 32).max(area.x1 >> 4)..(region.x * 32 + 31).min(area.x2 >> 4) + 1 {
+            out.push(ChunkPos { x: x, z: z })
+        }
+    }
+    return out
+}
+
+/// How many chunks `area` is of, whether there's anything in them or not, as a scene has room for them
+/// all. A damaged structure's box can end before it starts, and is of none.
+pub fn chunks_of(area: Area) -> i64 {
+    return (i64(area.x2 >> 4) - i64(area.x1 >> 4) + 1).max(0) * (i64(area.z2 >> 4) - i64(area.z1 >> 4) + 1).max(0)
+}
+
+// What's drawn of a chunk: the heights, or none for all, and the view.
+struct Shown {
+    heights: (i32, i32)?
+    view: View
+}
+
+// What `ground` has of the chunks in `wanted`, all of one region, each with only what `shown` says or,
+// where that's none, only its structures. A damaged chunk that panics is one that can't be read.
+fn found<G: Ground>(ground: mut G, region: ChunkPos, wanted: List<ChunkPos>, shown: Shown?) -> List<Found> {
+    ground.open(region, wanted)
+    var out = List<Found>()
+    for _ in wanted {
+        out.push(Found.Missing)
+    }
+    parallel for i in 0usize..wanted.len() {
+        out[i] = match isolate(|| one(ground, wanted[i], shown)) {
+            ok(f) => f,
+            err(_) => Found.Unreadable,
+        }
+    }
+    return out
+}
+
+fn one<G: Ground>(ground: G, pos: ChunkPos, shown: Shown?) -> Found {
+    return match ground.chunk(pos) {
+        Found.Chunk(cells) => Found.Chunk(if let s = shown { trimmed(cells, s) } else { bare(cells) }),
+        other => other,
+    }
+}
+
+// The structure `id` nearest to the middle of `area`, and the IDs of all, of those it's shown.
+struct Search {
+    id: String
+    area: Area
+    nearest: HeldStart? = none
+    least: i64 = i64.MAX
+    ids: List<String> = List<String>()
+}
+
+impl Search {
+    fn look(mut self, starts: List<HeldStart>) {
+        for start in starts {
+            if not self.ids.contains(start.structure) {
+                self.ids.push(start.structure.copy())
+            }
+            let whole = start.whole.copy() else continue
+            let b = Cuboid.of(whole, 0)
+            // Twice as far as it is, as a box's middle can be between two blocks.
+            let dx = i64(b.x1) + i64(b.x2) - i64(self.area.x1) - i64(self.area.x2)
+            let dz = i64(b.z1) + i64(b.z2) - i64(self.area.z1) - i64(self.area.z2)
+            let far = dx * dx + dz * dz
+            if start.structure == self.id and far < self.least {
+                self.least = far
+                self.nearest = some(start.copy())
+            }
+        }
+    }
+}
+
+// Those of `starts`, which start in the chunk at `pos`, that are in `reached`.
+fn reaching(starts: List<HeldStart>, pos: ChunkPos, reached: Set<(String, ChunkPos)>) -> List<HeldStart> {
+    var out = List<HeldStart>()
+    for start in starts {
+        if reached.contains((start.structure.copy(), pos)) {
+            out.push(start.copy())
+        }
+    }
+    return out
+}
+
+/// The structure `id` nearest to the middle of `area`, of those that start in its chunks, and the IDs
+/// of all that do. One that starts in a chunk that isn't finished counts where it reaches into one
+/// that is. `regions` are those the ground has any chunks in, or none where it has every one.
+pub fn structure_in<G: Ground>(ground: mut G, regions: List<ChunkPos>?, area: Area, id: String) -> (HeldStart?, List<String>) {
+    var search = Search { id: id.copy(), area: area }
+    var unfinished = List<(ChunkPos, List<HeldStart>)>()
+    var reached = Set<(String, ChunkPos)>()
+    for region in regions_of(regions, area) {
+        let wanted = chunks_in(region, area)
+        var got = found(mut ground, region, wanted, none)
+        while let f = got.pop() {
+            match f {
+                Found.Chunk(cells) => {
+                    search.look(cells.starts)
+                    for start in cells.started_in {
+                        reached.insert(start.copy())
+                    }
+                },
+                Found.Unfinished(starts) => {
+                    if not starts.is_empty() {
+                        unfinished.push((wanted[got.len()], starts))
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for (pos, starts) in unfinished {
+        search.look(reaching(starts, pos, reached))
+    }
+    search.ids.sort()
+    return (search.nearest, search.ids)
+}
+
+/// Reads the blocks of `area` from the height `heights.0` to `heights.1`, or all of them where that's
+/// none, from the chunks of `regions`, as `structure_in` takes them, and with `boxes` the structures
+/// that reach into it, of a ground that's asked for them.
+pub fn read<G: Ground>(ground: mut G, regions: List<ChunkPos>?, area: Area, heights: (i32, i32)?, view: View, boxes: bool = false) -> Scene {
+    var out = Scene {
+        view: view, shapes: Shapes.new(), x: area.x1 >> 4, y: 0, z: area.z1 >> 4,
+        wide: (area.x2 >> 4) - (area.x1 >> 4) + 1, tall: 0, deep: (area.z2 >> 4) - (area.z1 >> 4) + 1,
+        layers: List<Layer?>(), filled: none, structures: List<HeldStart>(), chunks: 0, unreadable: 0, newer: 0,
+    }
+    var kept = List<(ChunkPos, Cells)>()
+    // The structures of the chunks in the area that aren't finished, those that reach into one that is,
+    // and the chunks past the area's edges where any of these starts.
+    var unfinished = List<(ChunkPos, List<HeldStart>)>()
+    var reached = Set<(String, ChunkPos)>()
+    var elsewhere = List<ChunkPos>()
+    for region in regions_of(regions, area) {
+        let wanted = chunks_in(region, area)
+        var got = found(mut ground, region, wanted, some(Shown { heights: heights, view: view }))
+        while let f = got.pop() {
+            match f {
+                Found.Chunk(cells) => {
+                    for start in cells.started_in {
+                        if not boxes or reached.contains(start) {
+                            continue
+                        }
+                        reached.insert(start.copy())
+                        let pos = start.1
+                        let here = pos.x >= area.x1 >> 4 and pos.x <= area.x2 >> 4 and pos.z >= area.z1 >> 4 and pos.z <= area.z2 >> 4
+                        if not here and not elsewhere.contains(pos) {
+                            elsewhere.push(pos)
+                        }
+                    }
+                    out.chunks += 1
+                    kept.push((wanted[got.len()], cells))
+                },
+                Found.Unreadable => out.unreadable += 1,
+                Found.Newer => out.newer += 1,
+                Found.Missing => {},
+                Found.Unfinished(starts) => unfinished.push((wanted[got.len()], starts)),
+            }
+        }
+    }
+    if kept.is_empty() {
+        return out
+    }
+    var bottom = i32.MAX
+    var top = i32.MIN
+    for (_, cells) in kept {
+        bottom = bottom.min(cells.bottom)
+        top = top.max(cells.bottom + i32.wrap(cells.layers.len()))
+    }
+    out.y = bottom
+    out.tall = top - bottom
+    for _ in 0..out.wide * out.tall * out.deep {
+        out.layers.push(none)
+    }
+    let (low, high) = heights ?? (bottom * 16, top * 16 - 1)
+    let all = Cuboid { x1: area.x1, y1: low, z1: area.z1, x2: area.x2, y2: high, z2: area.z2 }
+    while let (pos, cells) = kept.pop() {
+        var c = cells
+        if boxes {
+            out.keep(c.starts, all)
+        }
+        while let layer = c.layers.pop() {
+            let at = out.index(pos.x, c.bottom + i32.wrap(c.layers.len()), pos.z)
+            out.layers[at] = layer
+        }
+    }
+    for (pos, starts) in unfinished {
+        out.keep(reaching(starts, pos, reached), all)
+    }
+    while let first = elsewhere.pop() {
+        let region = ChunkPos { x: first.x >> 5, z: first.z >> 5 }
+        var wanted: List<ChunkPos> = [first]
+        var rest = List<ChunkPos>()
+        for pos in elsewhere {
+            if pos.x >> 5 == region.x and pos.z >> 5 == region.z {
+                wanted.push(pos)
+            } else {
+                rest.push(pos)
+            }
+        }
+        elsewhere = rest
+        let got = found(mut ground, region, wanted, none)
+        for i in 0..got.len() {
+            match got[i] {
+                Found.Chunk(cells) => out.keep(cells.starts, all),
+                Found.Unfinished(starts) => out.keep(reaching(starts, wanted[i], reached), all),
+                _ => {},
+            }
+        }
+    }
+    out.fill(all)
+    return out
+}
+
+// A chunk with only what's seen of it: its layers with anything between the heights of `shown`, and its
+// biomes only where they're drawn.
+fn trimmed(cells: own Cells, shown: Shown) -> Cells {
+    var out = cells
+    let (low, high) = shown.heights ?? (i32.MIN, i32.MAX)
+    for i in 0..out.layers.len() {
+        let y = (out.bottom + i32.wrap(i)) * 16
+        var nothing = y > high or y + 15 < low
+        if let layer = mut out.layers[i] {
+            nothing = nothing or layer.is_nothing()
+            if shown.view != View.Biomes {
+                layer.biomes = Grid<u32> { values: List<u32>(), which: none }
+            }
+        }
+        if nothing {
+            out.layers[i] = none
+        }
+    }
+    return out
+}
+
+// A chunk with only its structures.
+fn bare(cells: own Cells) -> Cells {
+    var out = cells
+    out.layers.clear()
+    return out
+}
+
+impl Scene {
+    // The place in `layers` of the one at `x`, `y`, `z`, in layers.
+    fn index(self, x: i32, y: i32, z: i32) -> usize {
+        return usize.wrap(((y - self.y) * self.deep + z - self.z) * self.wide + x - self.x)
+    }
+
+    // Keeps those of `starts` that any of is in `all`.
+    fn keep(mut self, starts: List<HeldStart>, all: Cuboid) {
+        for start in starts {
+            if let whole = start.whole {
+                if Cuboid.of(whole, 0).meets(all) {
+                    self.structures.push(start.copy())
+                }
+            }
+        }
+    }
+
+    // Finds the blocks of `all` there's anything to see of.
+    fn fill(mut self, all: Cuboid) {
+        var each: List<Cuboid?> = [none; self.layers.len()]
+        parallel for i in 0usize..self.layers.len() {
+            each[i] = self.filled_in(i, all)
+        }
+        for found_here in each {
+            if let b = found_here {
+                self.filled = some(if let f = self.filled { f.with(b) } else { b })
+            }
+        }
+    }
+
+    // As `filled`, of one layer.
+    fn filled_in(self, i: usize, all: Cuboid) -> Cuboid? {
+        let layer = self.layers[i] else return none
+        let at = i32.wrap(i)
+        let x = (self.x + at % self.wide) * 16
+        let z = (self.z + at / self.wide % self.deep) * 16
+        let y = (self.y + at / self.wide / self.deep) * 16
+        let part = Cuboid { x1: x.max(all.x1), y1: y.max(all.y1), z1: z.max(all.z1), x2: (x + 15).min(all.x2), y2: (y + 15).min(all.y2), z2: (z + 15).min(all.z2) }
+        if part.x1 > part.x2 or part.y1 > part.y2 or part.z1 > part.z2 {
+            return none
+        }
+        if not layer.blocks.values.any(|look| look.is_nothing()) {
+            return some(part)
+        }
+        var out: Cuboid? = none
+        for by in part.y1..part.y2 + 1 {
+            for bz in part.z1..part.z2 + 1 {
+                for bx in part.x1..part.x2 + 1 {
+                    if not layer.blocks.at(bx & 15, by & 15, bz & 15, clear()).is_nothing() {
+                        let b = Cuboid { x1: bx, y1: by, z1: bz, x2: bx, y2: by, z2: bz }
+                        out = some(if let o = out { o.with(b) } else { b })
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The camera placed, for a picture of `width` × `height` pixels: where it doesn't say where it
+    /// stands, everything there's anything to see of fits.
+    pub fn lens(self, camera: Camera, width: i32, height: i32) -> Lens {
+        let b = self.filled ?? Cuboid { x1: 0, y1: 0, z1: 0, x2: 0, y2: 0, z2: 0 }
+        return Lens.new(camera, f64(width) / f64(height), b.low(), b.high())
+    }
+
+    /// Draws a picture of `width` × `height` pixels through `lens`, with a box around each structure
+    /// and each of its pieces. What there's nothing in is transparent.
+    pub fn draw(self, lens: Lens, width: i32, height: i32) -> Image {
+        let w = usize.wrap(width)
+        let h = usize.wrap(height)
+        let strokes = self.strokes(lens, w, h)
+        var pixels = List<u8>()
+        pixels.reserve(w * h * 4)
+        var row: usize = 0
+        while row < h {
+            let count = ((h - row + ROWS - 1) / ROWS).min(BANDS)
+            var bands = List<List<u8>>()
+            for _ in 0..count {
+                bands.push(List<u8>())
+            }
+            parallel for i in 0usize..count {
+                let from = row + i * ROWS
+                bands[i] = self.band(lens, strokes, w, h, from, ROWS.min(h - from))
+            }
+            for b in bands {
+                pixels.extend(b)
+            }
+            row += count * ROWS
+        }
+        return Image.from_pixels(w, h, Pixels.Rgba, pixels)
+    }
+
+    // The pixels of `rows` rows from the one at `from`, four bytes each.
+    fn band(self, lens: Lens, strokes: List<Stroke>, w: usize, h: usize, from: usize, rows: usize) -> List<u8> {
+        let across = w * RAYS
+        let down = h * RAYS
+        var rays: List<Sample> = [Sample { color: 0, away: f32.INFINITY }; across * rows * RAYS]
+        for y in 0..rows * RAYS {
+            let up = 1.0 - (f64(u32.wrap(from * RAYS + y)) + 0.5) / f64(u32.wrap(down)) * 2.0
+            for x in 0..across {
+                let right = (f64(u32.wrap(x)) + 0.5) / f64(u32.wrap(across)) * 2.0 - 1.0
+                rays[y * across + x] = self.look(lens.ray(right, up))
+            }
+        }
+        if not strokes.is_empty() {
+            var marks: List<Mark> = [Mark.None; rays.len()]
+            for s in strokes {
+                s.mark(lens, rays, across, down, from * RAYS, mut marks)
+            }
+            for i in 0..rays.len() {
+                rays[i].color = match marks[i] {
+                    Mark.None => rays[i].color,
+                    Mark.HiddenPiece => over(PIECE, HIDDEN, rays[i].color),
+                    Mark.HiddenWhole => over(STRUCTURE, HIDDEN, rays[i].color),
+                    Mark.Piece => over(PIECE, 1.0, rays[i].color),
+                    Mark.Whole => over(STRUCTURE, 1.0, rays[i].color),
+                }
+            }
+        }
+        var out = List<u8>()
+        out.reserve(w * rows * 4)
+        for y in 0..rows {
+            for x in 0..w {
+                var sums: [u32; 4] = [0, 0, 0, 0]
+                for i in 0..RAYS * RAYS {
+                    let color = rays[(y * RAYS + i / RAYS) * across + x * RAYS + i % RAYS].color
+                    sums[0] += color >> 16 & 255
+                    sums[1] += color >> 8 & 255
+                    sums[2] += color & 255
+                    sums[3] += color >> 24
+                }
+                if sums[3] == 0 {
+                    for _ in 0..4 {
+                        out.push(0)
+                    }
+                    continue
+                }
+                for part in 0usize..3 {
+                    out.push(u8.wrap(((sums[part] * 255 + sums[3] / 2) / sums[3]).min(255)))
+                }
+                out.push(u8.wrap((sums[3] + 2) / 4))
+            }
+        }
+        return out
+    }
+
+    /// What `ray` sees.
+    pub fn look(self, ray: Ray) -> Sample {
+        var mix = Mix {}
+        let b = self.filled else return mix.done()
+        let start = enters(ray, b.low(), b.high()) else return mix.done()
+        if start.until <= 0.0 {
+            return mix.done()
+        }
+        var at = start.at
+        var side = start.side
+        if at < 0.0 {
+            at = 0.0
+            side = INSIDE
+        }
+        // A place on the edge can come out as the block past it.
+        var x = i32.saturate((ray.from.x + ray.way.x * at).floor()).max(b.x1).min(b.x2)
+        var y = i32.saturate((ray.from.y + ray.way.y * at).floor()).max(b.y1).min(b.y2)
+        var z = i32.saturate((ray.from.z + ray.way.z * at).floor()).max(b.z1).min(b.z2)
+        let over_x = Way.of(ray.from.x, ray.way.x)
+        let over_y = Way.of(ray.from.y, ray.way.y)
+        let over_z = Way.of(ray.from.z, ray.way.z)
+        while b.has(x, y, z) {
+            let layer = self.layers[self.index(x >> 4, y >> 4, z >> 4)] else {
+                // Straight to where it leaves the layer.
+                mix.last = NOTHING
+                let tx = over_x.leaves(x, 16)
+                let ty = over_y.leaves(y, 16)
+                let tz = over_z.leaves(z, 16)
+                let next = tx.min(ty).min(tz)
+                let nx = i32.saturate((ray.from.x + ray.way.x * next).floor()).max(x & -16).min(x | 15).max(b.x1).min(b.x2)
+                let ny = i32.saturate((ray.from.y + ray.way.y * next).floor()).max(y & -16).min(y | 15).max(b.y1).min(b.y2)
+                let nz = i32.saturate((ray.from.z + ray.way.z * next).floor()).max(z & -16).min(z | 15).max(b.z1).min(b.z2)
+                if tx == next {
+                    side = 0
+                    x = over_x.past(x, 16)
+                    y = ny
+                    z = nz
+                } else if ty == next {
+                    side = 1
+                    y = over_y.past(y, 16)
+                    x = nx
+                    z = nz
+                } else {
+                    side = 2
+                    z = over_z.past(z, 16)
+                    x = nx
+                    y = ny
+                }
+                at = next
+                continue
+            }
+            // A block at a time to there.
+            var tx = over_x.leaves(x, 1)
+            var ty = over_y.leaves(y, 1)
+            var tz = over_z.leaves(z, 1)
+            let (lx, ly, lz) = (x >> 4, y >> 4, z >> 4)
+            while x >> 4 == lx and y >> 4 == ly and z >> 4 == lz and b.has(x, y, z) {
+                let look = layer.blocks.at(x & 15, y & 15, z & 15, clear())
+                if look.is_nothing() {
+                    mix.last = NOTHING
+                } else if self.meet(layer, look, x, y, z, ray, Hit { at: at, side: side, until: at }, mut mix) {
+                    return mix.done()
+                }
+                if tx <= ty and tx <= tz {
+                    at = tx
+                    side = 0
+                    x += over_x.step
+                    tx = over_x.leaves(x, 1)
+                } else if ty <= tz {
+                    at = ty
+                    side = 1
+                    y += over_y.step
+                    ty = over_y.leaves(y, 1)
+                } else {
+                    at = tz
+                    side = 2
+                    z += over_z.step
+                    tz = over_z.leaves(z, 1)
+                }
+            }
+        }
+        return mix.done()
+    }
+
+    // Adds what `ray` sees of the block `look` at `x`, `y`, `z`, which it comes into at `here`, and
+    // gives whether that's the last of what it sees.
+    fn meet(self, layer: Layer, look: Look, x: i32, y: i32, z: i32, ray: Ray, here: Hit, mix: mut Mix) -> bool {
+        let blocks = self.view == View.Blocks
+        var hit: Hit? = none
+        if look.shape == WHOLE or (look.wet and not blocks) {
+            hit = some(here)
+        } else if look.shape != NONE {
+            hit = self.shapes.hit(look.shape, x, y, z, ray)
+        }
+        // Water shows only in front of what's in it: not over leaves, which reach as far as it does.
+        let level = if let h = hit { here.side != INSIDE and h.at < here.at + SAME } else { false }
+        if look.wet and blocks and not level {
+            mix.through(BLOCKS[usize(WATER)], shade(here.side, ray))
+        }
+        let met = hit else {
+            if not look.wet {
+                mix.last = NOTHING
+            }
+            return false
+        }
+        if look.through and blocks {
+            mix.through(look.color, shade(met.side, ray))
+            return false
+        }
+        // The block the camera's in is no wall.
+        if met.side == INSIDE {
+            return false
+        }
+        let color = match self.view {
+            View.Blocks => look.color,
+            View.Biomes => if layer.biomes.values.is_empty() { look.color } else { layer.biomes.at(x & 15, y & 15, z & 15, layer.biomes.values[0]) },
+            View.Heights => height_color(y),
+        }
+        mix.add(color, shade(met.side, ray), 1.0)
+        mix.away = met.at
+        return true
+    }
+
+    // The lines of every structure's boxes, as a picture of `w` × `h` pixels has them.
+    fn strokes(self, lens: Lens, w: usize, h: usize) -> List<Stroke> {
+        var out = List<Stroke>()
+        for s in self.structures {
+            let whole = s.whole.copy() else continue
+            let around = Cuboid.of(whole, 0)
+            var i: usize = 0
+            while i + 6 <= s.pieces.value.len() {
+                let piece = Cuboid.of(s.pieces.value, i)
+                if piece != around {
+                    edges(piece, false, lens, w * RAYS, h * RAYS, mut out)
+                }
+                i += 6
+            }
+            edges(around, true, lens, w * RAYS, h * RAYS, mut out)
+        }
+        return out
+    }
+}
+
+// How light the side `side` of a block is that `ray` meets.
+fn shade(side: i32, ray: Ray) -> f64 {
+    return match side {
+        0 => ACROSS_X,
+        1 => if ray.way.y < 0.0 { TOP } else { BOTTOM },
+        2 => ACROSS_Z,
+        _ => TOP,
+    }
+}
+
+// One direction of a ray: where it starts, one over how fast it goes, and which way.
+struct Way {
+    from: f64
+    pace: f64
+    step: i32
+}
+
+impl Way {
+    fn of(from: f64, way: f64) -> Way {
+        return Way { from: from, pace: if way == 0.0 { f64.INFINITY } else { 1.0 / way }, step: if way > 0.0 { 1 } else { -1 } }
+    }
+
+    // How far along the ray it leaves the `size` blocks that the one at `b` is among.
+    fn leaves(self, b: i32, size: i32) -> f64 {
+        if self.pace == f64.INFINITY {
+            return f64.INFINITY
+        }
+        let low = b & -size
+        return (f64(if self.step > 0 { low + size } else { low }) - self.from) * self.pace
+    }
+
+    // The first block past those.
+    fn past(self, b: i32, size: i32) -> i32 {
+        let low = b & -size
+        return if self.step > 0 { low + size } else { low - 1 }
+    }
+}
+
+/// What one ray sees: its color, each part multiplied by how much of it there is, which is the top byte,
+/// and how far ahead what it can't see through is.
+pub struct Sample {
+    pub color: u32
+    pub away: f32
+}
+
+// What a ray has seen so far.
+struct Mix {
+    r: f64 = 0.0
+    g: f64 = 0.0
+    b: f64 = 0.0
+    // How much of what's still to come shows.
+    left: f64 = 1.0
+    away: f64 = f64.INFINITY
+    // The color of what it's in that it sees through, or `NOTHING`.
+    last: u32 = NOTHING
+}
+
+impl Mix {
+    fn add(mut self, color: u32, light: f64, part: f64) {
+        let share = self.left * part * light
+        self.r += share * f64(color >> 16 & 255)
+        self.g += share * f64(color >> 8 & 255)
+        self.b += share * f64(color & 255)
+        self.left -= self.left * part
+    }
+
+    // Goes through something of `color`, which counts once for as long as nothing else comes between.
+    fn through(mut self, color: u32, light: f64) {
+        if self.last != color {
+            self.add(color, light, HIDES)
+            self.last = color
+        }
+    }
+
+    fn done(self) -> Sample {
+        return Sample { color: packed(self.r, self.g, self.b, 1.0 - self.left), away: f32.nearest(self.away) }
+    }
+}
+
+fn packed(r: f64, g: f64, b: f64, there: f64) -> u32 {
+    return (byte(there * 255.0) << 24) | (byte(r) << 16) | (byte(g) << 8) | byte(b)
+}
+
+fn byte(v: f64) -> u32 {
+    return u32.wrap(i32.saturate(v + 0.5).max(0).min(255))
+}
+
+// `part` of `color` over a sample's color `under`.
+fn over(color: u32, part: f64, under: u32) -> u32 {
+    let rest = 1.0 - part
+    let r = f64(color >> 16 & 255) * part + f64(under >> 16 & 255) * rest
+    let g = f64(color >> 8 & 255) * part + f64(under >> 8 & 255) * rest
+    let b = f64(color & 255) * part + f64(under & 255) * rest
+    return packed(r, g, b, part + f64(under >> 24) / 255.0 * rest)
+}
+
+// What a line is where a ray meets it, each over those before it.
+enum Mark: u8 {
+    None
+    HiddenPiece
+    HiddenWhole
+    Piece
+    Whole
+}
+
+// A line in the picture, in rays from the left and from the top, and how far away its ends are.
+struct Stroke {
+    x1: f64
+    y1: f64
+    away1: f64
+    x2: f64
+    y2: f64
+    away2: f64
+    whole: bool
+}
+
+// The corner of the box from `low` to `high` that the three bits of `i` say: x, y and z, each low or
+// high.
+fn corner(low: Point, high: Point, i: i32) -> Point {
+    return Point { x: if i & 1 == 0 { low.x } else { high.x }, y: if i & 2 == 0 { low.y } else { high.y }, z: if i & 4 == 0 { low.z } else { high.z } }
+}
+
+// The twelve edges of the blocks of `b`.
+fn edges(b: Cuboid, whole: bool, lens: Lens, across: usize, down: usize, out: mut List<Stroke>) {
+    let low = b.low()
+    let high = b.high()
+
+    for i in 0..8 {
+        for bit in [1, 2, 4] {
+            if i & bit != 0 {
+                continue
+            }
+            if let (from, to) = lens.line(corner(low, high, i), corner(low, high, i | bit)) {
+                let (x1, y1) = placed(from, across, down)
+                let (x2, y2) = placed(to, across, down)
+                out.push(Stroke { x1: x1, y1: y1, away1: from.away, x2: x2, y2: y2, away2: to.away, whole: whole })
+            }
+        }
+    }
+}
+
+fn placed(s: Seen, across: usize, down: usize) -> (f64, f64) {
+    return ((s.right + 1.0) / 2.0 * f64(u32.wrap(across)), (1.0 - s.up) / 2.0 * f64(u32.wrap(down)))
+}
+
+impl Stroke {
+    // Marks the rays the line goes through, of those in `rays`, whose first row is `top` of the
+    // picture's `down`, each `across` long. A line two rays wide is a pixel wide, and the one around a
+    // whole structure is wider.
+    fn mark(self, lens: Lens, rays: List<Sample>, across: usize, down: usize, top: usize, marks: mut List<Mark>) {
+        let rows = i64.wrap(rays.len() / across)
+        let first = i64.wrap(top)
+        let dx = self.x2 - self.x1
+        let dy = self.y2 - self.y1
+        let steep = dy.abs() > dx.abs()
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0)
+        // The part of it that can be among these rays.
+        let (from_x, to_x) = within(self.x1, dx, -2.0, f64(u32.wrap(across)) + 2.0)
+        let (from_y, to_y) = within(self.y1, dy, f64.nearest(first) - 2.0, f64.nearest(first + rows) + 2.0)
+        let from = from_x.max(from_y).max(0.0)
+        let to = to_x.min(to_y).min(1.0)
+        if from > to {
+            return
+        }
+        let reach: i64 = if self.whole { 1 } else { 0 }
+        for i in i64.saturate((from * steps).floor())..i64.saturate((to * steps).ceil()) + 1 {
+            let part = f64.nearest(i) / steps
+            let x = i64.saturate((self.x1 + dx * part).floor())
+            let y = i64.saturate((self.y1 + dy * part).floor())
+            let away = lens.between(self.away1, self.away2, part)
+            // A line lies along the blocks' sides, so what's as good as level with it doesn't hide it.
+            let slack = 0.25 + lens.reach(away) / f64(u32.wrap(down)) * 8.0
+            for k in -1i64..reach + 1 {
+                let px = if steep { x + k } else { x }
+                let py = (if steep { y } else { y + k }) - first
+                if px < 0 or py < 0 or px >= i64.wrap(across) or py >= rows {
+                    continue
+                }
+                let at = usize.wrap(py) * across + usize.wrap(px)
+                let hidden = away > f64(rays[at].away) + slack
+                let mark = if self.whole { if hidden { Mark.HiddenWhole } else { Mark.Whole } } else if hidden { Mark.HiddenPiece } else { Mark.Piece }
+                if u8(mark) > u8(marks[at]) {
+                    marks[at] = mark
+                }
+            }
+        }
+    }
+}
+
+// How far along a line that starts at `from` and goes `way` it's between `low` and `high`.
+fn within(from: f64, way: f64, low: f64, high: f64) -> (f64, f64) {
+    if way == 0.0 {
+        return if from >= low and from <= high { (0.0, 1.0) } else { (1.0, 0.0) }
+    }
+    let a = (low - from) / way
+    let b = (high - from) / way
+    return if a < b { (a, b) } else { (b, a) }
+}

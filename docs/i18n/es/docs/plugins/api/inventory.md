@@ -1,6 +1,6 @@
 ---
 title: Inventarios y objetos
-description: Funciones de calcite_v1 del grupo de inventarios.
+description: Lee y modifica inventarios, crea objetos y abre menús sin ningún bloque detrás.
 ---
 
 # Inventarios y objetos
@@ -11,11 +11,11 @@ Inventarios accesibles por identificador, contenedores virtuales y pilas de obje
 
 ## inventory_size
 
-Obtiene el número de ranuras de un inventario.
+Obtiene el número de ranuras de un inventario. Da `conflict` para la edición de un menú con seguimiento después de que falle una escritura en ella, si el plugin declara la API 1.174 o una posterior.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 68 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 68 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
@@ -29,11 +29,11 @@ Devuelve la cantidad. El número de ranuras.
 
 ## inventory_get
 
-La pila de objetos de una ranura.
+La pila de objetos de una ranura. Da `conflict` para la edición de un menú con seguimiento después de que falle una escritura en ella, si el plugin declara la API 1.174 o una posterior.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 69 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 69 | 1.0 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultado: `bytes`. La pila de objetos como NBT, vacía si la ranura está vací
 
 ## inventory_set
 
-Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` en la misma llamada.
+Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_drop_slot`, `player_drop_stack`, `player_grant_items` o `player_item_transaction` en la misma llamada. También devuelve `conflict` para el inventario del jugador en `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` y `player_advancement_awarded`, incluidos los servicios y eventos personalizados que estos invoquen.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 70 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 70 | 1.0 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
@@ -72,7 +72,7 @@ Pone en cola una pantalla de cofre, yunque o tolva sin bloque asociado. Los clic
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 71 | 1.0 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 71 | 1.0 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
@@ -92,7 +92,7 @@ Construye una pila de objetos y valida sus componentes de datos con sus códecs.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 72 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 72 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const uint8_t* components_ptr, size_t components_len, uint8_t* out_ptr, size_t out_cap);
@@ -112,7 +112,7 @@ Obtiene un componente de datos de una pila. Si la pila no lo modifica, se usa el
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 73 | 1.0 | region, global, worldgen, net, storage | ninguna | `core` | independiente de la versión del protocolo |
+| 73 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint64_t component, uint8_t* out_ptr, size_t out_cap);
@@ -131,7 +131,7 @@ Inicia el seguimiento de un menú virtual pendiente una sola vez durante la llam
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 221 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 221 | 1.4 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_track_virtual(uint64_t ctx, uint64_t inventory, int64_t key, int64_t* out);
@@ -150,7 +150,7 @@ Edita una copia de las ranuras visibles de tu menú abierto. Los cambios se apli
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 222 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 222 | 1.4 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_edit_virtual(uint64_t ctx, uint64_t player, int64_t view, uint64_t* out);
@@ -169,7 +169,7 @@ Solicita el cierre de tu menú abierto. Solo se cierra tras una llamada correcta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 223 | 1.4 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 223 | 1.4 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_close_virtual(uint64_t ctx, uint64_t player, int64_t view);
@@ -188,7 +188,7 @@ Cambia el título al editar un cofre virtual en seguimiento. El título y las ra
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 231 | 1.6 | region | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 231 | 1.6 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_set_virtual_title(uint64_t ctx, uint64_t inventory, const uint8_t* title_ptr, size_t title_len);
@@ -207,7 +207,7 @@ Lee el último número de entrega confirmado para este complemento y el remitent
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 237 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 237 | 1.6 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_sequence(uint64_t ctx, uint64_t player, int64_t* out);
@@ -225,7 +225,7 @@ Prepara una entrega indivisible en las 36 ranuras del inventario y la barra ráp
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 238 | 1.6 | region | `world_write` | `core` | independiente de la versión del protocolo |
+| 238 | 1.6 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_grant_items(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* items_ptr, size_t items_len);
@@ -245,7 +245,7 @@ Sustituye las líneas descriptivas de este plugin en el inventario y el contened
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 246 | 1.7 | region | ninguna | `core` | independiente de la versión del protocolo |
+| 246 | 1.7 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t* rows_ptr, size_t rows_len);
@@ -257,3 +257,279 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Compuesto NBT con hasta 32 ID y 16 líneas por ID, 256 bytes UTF-8 por línea y 8192 bytes en total. Una lista vacía oculta la descripción. Envía cero bytes para borrar los cambios. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## inventory_set_virtual_interactive
+
+Permite a los jugadores mover objetos en un menú virtual en seguimiento, durante la llamada que lo abre. `put` y `take` tienen un bit por cada ranura, el más bajo para la ranura 0: una ranura puede aceptar objetos, darlos, hacer las dos cosas o quedar bloqueada como un botón, con cualquier clic que acepte un cofre. Sin ningún bit, es un menú de botones, como sin esta llamada. `inventory_click` sigue llegando antes de cada clic y puede cancelarlo. Después `virtual_menu` envía `click` cuando los objetos ya se han movido, también si el clic no movió nada, y `closed` con lo que había en las ranuras. Esos objetos son del plugin, así que debe guardarlos en cada clic: al cerrar el menú solo se devuelve lo que lleva el cursor. `conflict` para un menú sin seguimiento, `unsupported` para un yunque, `bad_argument` para un bit más allá de la última ranura y `denied` para el menú de otro plugin o uno que ya está abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | El inventario devuelto por `inventory_open_virtual`. |
+| `put` | `u64` | Las ranuras en las que los jugadores pueden poner objetos. |
+| `take` | `u64` | Las ranuras de las que los jugadores pueden sacar objetos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## crafting_transfer
+
+Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó. Antes llega `recipe_book_place`, y cancelarlo rechaza la transferencia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 432 | 1.37 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `moves` | `bytes` | De 1 a 45 grupos de tres bytes: origen (1 a 45), destino (1 a 9) y cantidad positiva por conjunto. |
+| `use_max` | `bool` | Coloca el mayor número posible de conjuntos completos. |
+| `reply` | `str` | Canal de juego opcional para la respuesta. |
+| `reply_prefix` | `bytes` | Hasta 128 bytes antes del resultado. Vacío si no hay canal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_item_sequence
+
+Lee el número de la última transacción de objetos confirmada para este plugin y jugador. Compruébalo en otra llamada. Se guarda con el inventario. Un recibo dañado devuelve bad_layout. Si ya hay 1024 ID de plugins registrados, un ID nuevo recibe budget_exceeded.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador cuyo inventario es accesible desde esta llamada. |
+
+Resultado: `i64`. Cero antes de la primera transacción y después el último número confirmado.
+
+## player_item_transaction
+
+Prepara los reemplazos y las recompensas juntos en un comando de región del remitente o en el primer manejador de player_use_item que ponga handled en true. Otras llamadas devuelven wrong_phase. Si falta la ranura usada, no cambia o la solicitud no es válida, devuelve bad_argument. Solo la falta de espacio devuelve denied. Una pila desactualizada, un número incorrecto, una ranura repetida u otra escritura en conflicto, como after_use, devuelven conflict. Un NBT mal formado o un recibo dañado devuelven bad_layout. Superar los límites de recibos o efectos devuelve budget_exceeded. Si el comando falla, el uso se cancela o se vuelve a escribir en el inventario, el plan puede descartarse sin aviso. Consulta player_item_sequence más tarde.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El remitente del comando o el jugador que usa el objeto. |
+| `sequence` | `i64` | El siguiente número, empezando por uno. Usa el mismo número al reintentar. |
+| `request` | `bytes` | Un compuesto NBT sin nombre de hasta 262144 bytes, contando tanto before como after. La lista changes contiene de 1 a 41 ranuras distintas. Cada entrada tiene un Int llamado slot y las pilas opcionales before y after. Una pila ausente indica una ranura vacía. La lista opcional give añade de 1 a 36 pilas tras los reemplazos. Un comando puede enviar solo give. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## item_crafting_remainder
+
+Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. Queda uno, con sus componentes por defecto. `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | La entrada del ingrediente en el registro de objetos. |
+
+Resultado: [`handle:registry_entry`](README.md#handles). La entrada del objeto que queda en el registro.
+
+## item_potion
+
+Lee el contenido de poción de una pila, los efectos base antes de la aplicación y el color visible. No aplica efectos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | La pila en NBT. |
+
+Resultado: `bytes`. Un compuesto NBT con el valor guardado `contents`, la lista `base_effects` y el entero de 32 bits `color`. Cada efecto tiene un `id`. Si falta `duration`, en ticks y con -1 para que no termine, o `amplifier`, vale 0. Si falta `ambient`, es false, `show_particles` es true y `show_icon` es igual que `show_particles`. `amplifier` es un byte que se lee sin signo, de 0 a 255. Devuelve cero bytes si falta el componente o la pila está vacía.
+
+## trade_price
+
+Calcula el primer coste con las mismas reglas que el menú de comercio. No cambia la oferta, las existencias ni el jugador. Devuelve `wrong_phase` durante la carga o antes de que estén listos los registros de objetos y `bad_argument` si la oferta o el cliente no son válidos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `offer` | `bytes` | Lista NBT sin nombre de un proveedor de intercambios con una sola oferta, hasta 1 MiB. |
+| `villager` | `bool` | Recalcula el precio especial para el cliente de un aldeano. Con false usa el valor guardado. |
+| `reputation` | `i32` | Reputación con este aldeano. Usa 0 para el precio guardado. |
+| `hero` | `i32` | Amplificador de Héroe de la aldea de 0 a 255 o -1 sin efecto. Usa -1 para el precio guardado. |
+
+Resultado: `i32`. Cantidad de objetos del primer coste, entre 1 y el límite de la pila.
+
+## enchantment_conflicts
+
+Indica si los encantamientos son iguales o si uno excluye al otro. Durante la carga devuelve `wrong_phase`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | El primer encantamiento. |
+| `second` | [`handle:registry_entry`](README.md#handles) | El segundo encantamiento. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## enchantment_supports
+
+Indica si las reglas actuales permiten aplicar el encantamiento a este tipo de objeto. Durante la carga devuelve `wrong_phase`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | El encantamiento. |
+| `item` | [`handle:registry_entry`](README.md#handles) | El tipo de objeto. |
+| `primary` | `bool` | Exige además que sea un objeto principal para la selección por niveles. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## item_enchantment_preview
+
+Elige encantamientos sin aplicarlos ni usar la semilla del jugador. Omite los niveles existentes. Devuelve `wrong_phase` durante la carga y `not_found` si falta la etiqueta.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | Una pila de objetos no vacía en NBT, incluidos los cambios en `enchantable`. |
+| `cost` | `i32` | El coste en niveles antes del ajuste aleatorio, de 1 a 238609311. |
+| `seed` | `i64` | La semilla para un nuevo generador de números aleatorios de tipo clásico. |
+| `tag` | `str` | Una etiqueta de encantamientos sin `#` o una cadena vacía para incluirlos todos. |
+
+Resultado: `bytes`. Una lista NBT en orden de selección. Cada compuesto contiene `id` de tipo cadena y `level` de tipo Int. La lista está vacía si ningún encantamiento cumple los requisitos.
+
+## item_defaults
+
+Los valores predeterminados registrados para un tipo de objeto antes de aplicar las sustituciones o eliminaciones de la pila. Devuelve `wrong_phase` en `on_load`, incluso al volver a cargar el plugin.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | El tipo de objeto. |
+
+Resultado: `bytes`. Un compuesto NBT binario con los identificadores completos de los componentes como claves.
+
+## player_drop_slot
+
+Prepara un lanzamiento desde el inventario de quien ejecuta el comando. Devuelve `not_found` si la ranura está vacía. Un segundo lanzamiento, una entrega, una transacción de objetos o una escritura en el inventario del remitente producen `conflict` en la misma llamada, sin importar el orden. Devuelve `denied` para cualquiera que no sea quien ejecuta el comando y para un objeto vinculado, `wrong_phase` si el comando se ejecuta dentro de otro lanzamiento o cambio de inventario, `stale_handle` para un jugador que se está yendo y `budget_exceeded` para una pila demasiado grande para la llamada. Aunque el comando tenga éxito, tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Se rechaza con `changed` si, desde la llamada, el remitente se movió, cambió de mundo, de modo de juego o de ranura seleccionada, o abrió o cerró un menú, aunque lo hiciera el propio comando. Consulta `player_drop_result`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que ejecuta este comando. |
+| `request` | `i64` | Un número positivo elegido por el plugin para asociar la solicitud con el resultado. Reutilizarlo no impide otro lanzamiento. |
+| `slot` | `u32` | Una ranura del inventario de 0 a 40, incluidas las de armadura y la mano secundaria. |
+| `amount` | `i32` | Cantidad que se retirará. Debe ser al menos uno y se limita a las unidades disponibles. Editar el objeto que se va a lanzar no cambia esta cantidad. |
+| `scatter` | `bool` | Con true, el objeto sale en una dirección aleatoria. Con false, sale en la dirección en la que mira el jugador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_drop_stack
+
+Prepara una pila nueva para que la lance quien ejecuta el comando, sin sacarla de su inventario. Comparte el límite y las comprobaciones de `player_drop_slot`. Una llamada correcta solo pone la solicitud en cola.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que ejecuta este comando. |
+| `request` | `i64` | Un número positivo elegido por el plugin para asociar la solicitud con el resultado. Reutilizarlo no impide otro lanzamiento. |
+| `stack` | `bytes` | Una etiqueta compuesta de objeto sin nombre, de hasta 262144 bytes. La cantidad debe respetar el límite de la pila. |
+| `scatter` | `bool` | Con true, el objeto sale en una dirección aleatoria. Con false, sale en la dirección en la que mira el jugador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## item_compost_chance
+
+La probabilidad, de 0 a 1, de que un objeto de una pila añada una capa a un compostador. Depende del componente `compostable` de la pila y de los paquetes de datos cargados. Un compostador con 7 capas o más no acepta nada, así que su probabilidad es 0. Devuelve `not_found` para una pila vacía o un objeto que los compostadores no aceptan, `unsupported` si un paquete de datos hace que la probabilidad dependa de algo más que el estado de bloque del compostador, `bad_argument` para una pila o un estado no válidos y `wrong_phase` durante la carga. Si el NBT está mal formado o sobran bytes al final, devuelve `bad_layout`. Solo se admiten estados de compostador. Las operaciones aritméticas y las reglas que requieren más de 256 pasos de proveedores también devuelven `unsupported`, igual que un predicado con nombre, un `uniform` o `binomial` cuyos límites o intentos se sortean a su vez y un `binomial` cuyo `p` no es un simple número.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | La pila de objetos como NBT. |
+| `state` | `u32` | El estado de bloque del compostador. En vanilla, uno vacío siempre gana la primera capa. |
+
+Resultado: `f64`. La probabilidad. 0 también indica un objeto que los compostadores aceptan sin ganar nunca una capa.

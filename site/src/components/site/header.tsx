@@ -5,14 +5,17 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { LiveMark } from '@/components/live-mark';
+import { Mark } from '@/components/mark';
 import { useLocale } from '@/components/locale-provider';
-import { LangSwitcher } from '@/components/site/lang-switcher';
+import { LangMenu, LangSwitcher } from '@/components/site/lang-switcher';
+import { ThemeToggle } from '@/components/theme';
 import { cn } from '@/lib/cn';
 import { stripLocale } from '@/lib/i18n/config';
 import { PLUGIN_STORE, SITE } from '@/lib/site';
+import { FORUM_BASE } from '@/lib/store/config';
 
-const on = (path: string, href: string) => path === href || path.startsWith(href + '/');
+const on = (path: string, href: string) => path === href || path.startsWith(href + '/') ||
+	(href === PLUGIN_STORE && (path === FORUM_BASE || path.startsWith(FORUM_BASE + '/')));
 
 export function SiteHeader() {
 	const rawPath = usePathname();
@@ -44,28 +47,30 @@ export function SiteHeader() {
 		<header className="sticky top-0 z-40 rule-b bg-paper">
 			<div className="flex h-16 items-center gap-2 px-(--gutter)">
 				<Link href={href('/')} className="mr-auto flex items-center gap-2.5 font-display text-[24px] leading-none font-extrabold tracking-display" aria-label={dict.nav.homeAria}>
-					<LiveMark cells={24} size={24} />
+					<Mark size={32} cells={32} />
 					calcite
-				</Link>
+				</Link>{' '}
 				<nav aria-label={dict.nav.siteAria} className="flex items-center gap-1 max-lg:hidden">
 					{nav.map((n) => (
 						<Link key={n.base} href={href(n.base)} prefetch={n.base === PLUGIN_STORE && !on(path, n.base) ? true : undefined} aria-current={on(path, n.base) ? 'page' : undefined} className="group px-2.5 py-2 text-[15px] leading-none whitespace-nowrap">
-							<span className={cn('bg-size-[100%_2px] bg-bottom bg-no-repeat pb-1', on(path, n.base) ? 'bg-(image:--solid) font-semibold' : 'group-hover:bg-(image:--solid)')}>{n.label}</span>
+							<span className={cn('bg-size-[100%_2px] bg-bottom bg-no-repeat pb-1', on(path, n.base) ? 'bg-(image:--solid) font-semibold' : 'group-hover:bg-(image:--solid)')}>{n.label}</span>{' '}
 						</Link>
 					))}
 					<div className="ml-2 flex items-center gap-2">
-						<LangSwitcher />
+						<LangMenu />{' '}
+						<ThemeToggle label={dict.nav.darkTheme} />{' '}
 						<a href={SITE.github} className="group flex items-center gap-1.5 rule px-3 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid]">
 							GitHub <span aria-hidden>↗</span>
 						</a>
 					</div>
-				</nav>
+				</nav>{' '}
+				<ThemeToggle label={dict.nav.darkTheme} className="lg:hidden" />{' '}
 				<a href={SITE.discord} aria-label="Discord" title="Discord" className="flex items-center gap-1.5 rule px-2.5 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid] lg:py-1.5">
 					<svg aria-hidden="true" width="19" height="17" viewBox="0 0 24 24" fill="currentColor">
 						<path fillRule="evenodd" d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52l-.69 1.29a18.5 18.5 0 0 0-5.48 0l-.7-1.29a19.7 19.7 0 0 0-4.89 1.52C.53 9.05-.32 13.58.1 18.11a19.8 19.8 0 0 0 6.08 3.03l1.23-2.02a12 12 0 0 1-1.96-1l.45-.36a14.4 14.4 0 0 0 12.2 0l.45.36a12 12 0 0 1-1.96 1l1.23 2.02a19.8 19.8 0 0 0 6.08-3.03c.5-5.18-.84-9.68-3.58-13.74ZM8 15.33a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Zm8 0a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Z" />
 					</svg>
 					<span className="max-xl:hidden">Discord</span>
-				</a>
+				</a>{' '}
 				<button
 					type="button"
 					className="rule px-3.5 py-2.5 font-mono text-[13px] leading-none lg:hidden"
@@ -88,7 +93,9 @@ export function SiteHeader() {
 						<a href={SITE.github} className="flex items-center justify-between rule-b py-4 font-display text-[28px] leading-none font-bold tracking-tight">
 							GitHub <span className="font-mono text-base font-normal">↗</span>
 						</a>
-						<LangSwitcher variant="row" />
+						<div className="py-4">
+							<LangSwitcher />
+						</div>
 					</div>
 				</nav>
 			)}

@@ -1,0 +1,121 @@
+/// Checks what a start no longer does twice (CAL-1820): `session.lock`, locked without being written
+/// and synced again where it holds what it should, and the quick look at whether each layer of a
+/// chunk's light is one value.
+module test.cal_1820
+
+import protocol.play.{LightData, LightLayer}
+import server.log.{Entry}
+import std.fs.{make_dir_all, metadata, read, remove_dir_all, set_modified, temp_dir, write}
+import std.time.{Timestamp}
+import storage.world.{WorldFolder, join}
+import worldgen.region.{even_layers, light_value}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+// No place in a section, which has 4096.
+const NOWHERE: usize = 4096
+
+// A section's light, each layer of blocks one value, but for another at the place `odd`.
+fn layer(from: i32, odd: usize) -> LightLayer {
+    var data = List<u8>()
+    for y in 0..16 {
+        for _ in 0..128 {
+            data.push(u8.wrap((from + y) % 16 * 17))
+        }
+    }
+    if odd < NOWHERE {
+        data[odd / 2] ^= if odd % 2 == 0 { 1u8 } else { 16u8 }
+    }
+    return LightLayer { data: data }
+}
+
+// Whether each layer of blocks of four sections from -1 up has one value, looked at a block at a time.
+fn even_by_block(data: LightData) -> bool {
+    for y in -16..48 {
+        let sky = light_value(data, true, -1, 4, 0, y, 0)
+        let block = light_value(data, false, -1, 4, 0, y, 0)
+        for z in 0..16 {
+            for x in 0..16 {
+                if light_value(data, true, -1, 4, x, y, z) != sky or light_value(data, false, -1, 4, x, y, z) != block {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn check_even_layers() {
+    // Sky in the two sections in the middle, block light in the first and the last.
+    for spot in [NOWHERE, 0, 1, 255, 256, 2049, 4095] {
+        for sky in [true, false] {
+            for upper in [true, false] {
+                let changed = LightData {
+                    sky_mask: [0b1100],
+                    block_mask: [0b10010],
+                    empty_sky_mask: [0b11],
+                    empty_block_mask: [0b1100],
+                    sky: [layer(3, if sky and not upper { spot } else { NOWHERE }), layer(9, if sky and upper { spot } else { NOWHERE })],
+                    block: [layer(0, if not sky and not upper { spot } else { NOWHERE }), layer(12, if not sky and upper { spot } else { NOWHERE })],
+                }
+                let want = even_by_block(changed)
+                check("{want}", "{spot == NOWHERE}", "the light at {spot} by blocks, sky {sky}, upper {upper}")
+                check("{even_layers(changed)}", "{want}", "the light at {spot}, sky {sky}, upper {upper}")
+            }
+        }
+    }
+    let dark = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    check("{even_layers(dark)}", "true", "no light at all")
+}
+
+// Opens a world whose session.lock held `before`, or which has none, and gives what it holds after,
+// and whether it was left alone.
+fn locked(universe: String, name: String, before: List<u8>?) -> (List<u8>, bool) {
+    let folder = join(universe, name)
+    let lock = join(folder, "session.lock")
+    make_dir_all(folder)!
+    let old = Timestamp { unix_ms: 1700000000000 }
+    if let bytes = before {
+        write(lock, bytes)!
+        set_modified(lock, old)!
+    }
+    var lines = List<Entry>()
+    let world = WorldFolder.open(universe, name, mut lines)!
+    match WorldFolder.open(universe, name, mut lines) {
+        ok(_) => panic("{name}: opened twice"),
+        err(e) => assert(e.contains("already locked"), "{name}: {e}"),
+    }
+    world.close(mut lines)
+    assert(lines.is_empty(), "{name}: {lines.len()} lines")
+    return (read(lock)!, metadata(lock)!.modified.unix_ms == old.unix_ms)
+}
+
+fn check_lock(universe: String) {
+    let snowman = String("☃").to_bytes()
+    let cases: List<(String, List<u8>?, List<u8>, bool)> = [
+        (String("new"), none, snowman.copy(), false),
+        (String("held before"), some(snowman.copy()), snowman.copy(), true),
+        (String("empty"), some(List<u8>()), snowman.copy(), false),
+        (String("other"), some([1, 2, 3]), snowman.copy(), false),
+        (String("short"), some([226, 152]), snowman.copy(), false),
+        // What's after it stays, as Java writes it at the file's start.
+        (String("longer"), some([1, 2, 3, 4]), [226, 152, 131, 4], false),
+    ]
+    for (name, before, after, alone) in cases {
+        let (held, untouched) = locked(universe, name, before)
+        assert(held == after, "{name}: session.lock holds {held.len()} bytes, not the {after.len()} it should")
+        check("{untouched}", "{alone}", "{name}: session.lock left alone")
+    }
+}
+
+pub fn main() {
+    check_even_layers()
+    let universe = temp_dir()!
+    check_lock(universe)
+    remove_dir_all(universe)!
+    println("ok")
+}

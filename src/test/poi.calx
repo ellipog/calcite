@@ -8,7 +8,10 @@
 /// section's key as `SectionPos.asLong` packs it.
 module test.poi
 
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
@@ -71,8 +74,197 @@ fn make_saved_poi_chunk(fmt: PoiFormat, records: List<PoiRecord>) -> Tag {
     return PoiChunk { min_section: -4, sections: sections }.write(fmt)
 }
 
+// A section containing a 9 by 9 floor of barrels changes saved order on its
+// first reload. Vanilla writes the new order even though no tickets changed.
+fn loaded_order(fmt: PoiFormat) {
+    var barrels = List<PoiRecord>()
+    for z in 4..13 {
+        for x in 4..13 {
+            barrels.push(PoiRecord { pos: at(x, 160, z), kind: 5u32, free_tickets: 1 })
+        }
+    }
+    let Tag.Compound(tag) = make_saved_poi_chunk(fmt, barrels) else panic("barrel section")
+    var lines = List<Entry>()
+    let pos = ChunkPos { x: 0, z: 0 }
+    var future = tag.copy()
+    future.insert("DataVersion", Tag.Int(DATA_VERSION + 1))
+    future.insert("extra", Tag.Int(7))
+    var newer = Pois.new(-4, 24)
+    newer.load(pos, some(PoiChunk.read(fmt, -4, 24, future, mut lines)))
+    check("{newer.has_dirty()} {lines.len()}", "false 0", "do not downgrade a newer POI file to reorder records")
+
+    var read = Pois.new(-4, 24)
+    read.load(pos, some(PoiChunk.read(fmt, -4, 24, tag, mut lines)))
+    check("{read.take_dirty_at(pos)}", "true", "save the reloaded order")
+    let chunk = read.chunk(pos)
+    let section = chunk.sections[14].copy() ?? panic("missing barrel section")
+    let after = section.records()
+    check("{after.len()} {places([after[0], after[80]])}", "81 5,160,4 11,160,9 ", "reloaded barrel records")
+
+    // The first block has key zero and always leads the saved list.
+    let a = PoiRecord { pos: at(0, 64, 0), kind: u32.wrap(HOME), free_tickets: 1 }
+    let b = PoiRecord { pos: at(2, 64, 0), kind: u32.wrap(HOME), free_tickets: 1 }
+    let Tag.Compound(same) = make_saved_poi_chunk(fmt, [b, a]) else panic("bed section")
+    let clean = PoiChunk.read(fmt, -4, 24, same, mut lines)
+    var unchanged = Pois.new(-4, 24)
+    unchanged.load(pos, some(clean))
+    check("{unchanged.has_dirty()} {lines.len()}", "false 0", "skip an unchanged section with the zero key")
+}
+
+// The decoder reports an unknown record but still loads the rest of
+// this valid section. Repair it only for a version we can write.
+fn saved_version(fmt: PoiFormat) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    for version in [DATA_VERSION - 1, DATA_VERSION, DATA_VERSION + 1] {
+        let root = parse_compound("\{DataVersion:{version},Sections:\{\"4\":\{Valid:1b,Records:[\{pos:[I;1,64,0],type:\"minecraft:home\"\},\{pos:[I;2,64,0],type:\"test:new_poi\"\}]\}\}\}")!
+        let Tag.Compound(fields) = root else panic("POI compound")
+        var lines = List<Entry>()
+        let loaded = PoiChunk.read(fmt, -4, 24, fields, mut lines)
+        check("{lines.len()}", "1", "report the unknown POI")
+        var read = Pois.new(-4, 24)
+        read.load(pos, some(loaded))
+        let section = read.chunk(pos).sections[8].copy() ?? panic("a known POI was lost")
+        check("{section.records().len()} {section.valid}", "1 true", "keep the known POI")
+        check("{read.take_dirty_at(pos)}", "{version <= DATA_VERSION}", "only rewrite versions we can save")
+    }
+}
+
+// Each position hashes to slot 31 in the section's 32-slot table and bin 2
+// in its type's 16-bin map. Saving reverses these two records. Evicting the
+// chunk within a session must not change which unclaimed site wins a tie.
+fn poi_reload_order() {
+    let fmt = test_poi_format()
+    let chunk = ChunkPos { x: 0, z: 0 }
+    let center = at(0, 68, 6)
+    check(fmt.types.name(5u32), "minecraft:fisherman", "barrel type")
+    var got = String()
+    var want = String()
+    for kind in [HOME, 5] {
+        let a = PoiRecord { pos: at(0, 66, 4), kind: u32.wrap(kind), free_tickets: 1 }
+        let b = PoiRecord { pos: at(0, 70, 8), kind: u32.wrap(kind), free_tickets: 1 }
+        for reverse in [false, true] {
+            let order = if reverse { [b, a] } else { [a, b] }
+            var disk = make_saved_poi_chunk(fmt, [order[0], order[1]])
+            var lines = List<Entry>()
+            var read = Pois.new(-4, 24)
+            let Tag.Compound(first) = disk.copy() else panic("missing first section")
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, first, mut lines)))
+            let before = read.nearest(wanting([kind]), center) ?? panic("no site before eviction")
+            // Flush only if the real unload path would have written anything.
+            let dirty = read.take_dirty_at(chunk)
+            if dirty {
+                disk = read.chunk(chunk).write(fmt)
+            }
+            assert(read.unload(chunk) and not read.knows(chunk), "the clean section was not evicted")
+            let Tag.Compound(second) = disk else panic("missing reloaded section")
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, second, mut lines)))
+            let after = read.nearest(wanting([kind]), center) ?? panic("no site after eviction")
+            let taken = read.take(wanting([kind]), none, center, 3) ?? panic("no ticket after eviction")
+            assert(lines.is_empty(), "POI reload reported a problem")
+            let initial = order[1].pos
+            assert(before.pos == initial, "the two colliding records did not load in file order")
+            got.push_str("{after.pos.y}/{taken.y} ")
+            want.push_str("{initial.y}/{initial.y} ")
+        }
+    }
+    check(got, want, "nearest site and claimed ticket after POI eviction")
+}
+
+// Sites placed in this session are saved in the order vanilla's one save has. Vanilla doesn't read
+// the chunk again till the server restarts, so letting it go and reading it writes nothing more, and
+// the next session finds the same site first.
+fn edited_order(fmt: PoiFormat) {
+    let chunk = ChunkPos { x: 0, z: 0 }
+    let center = at(0, 68, 6)
+    for kind in [HOME, 5] {
+        for earlier in [false, true] {
+            var lines = List<Entry>()
+            var p = Pois.new(-4, 24)
+            if earlier {
+                // One site was there already, and the other's placed beside it.
+                let Tag.Compound(old) = make_saved_poi_chunk(fmt, [PoiRecord { pos: at(0, 66, 4), kind: u32.wrap(kind), free_tickets: 1 }]) else panic("no file")
+                p.load(chunk, some(PoiChunk.read(fmt, -4, 24, old, mut lines)))
+            } else {
+                p.load(chunk, none)
+                _ = p.add(at(0, 66, 4), kind, mut lines)
+            }
+            _ = p.add(at(0, 70, 8), kind, mut lines)
+            assert(p.take_dirty_at(chunk), "the new sites weren't saved")
+            let Tag.Compound(disk) = p.chunk(chunk).write(fmt) else panic("no file")
+            assert(p.unload(chunk), "the chunk stayed")
+            p.load(chunk, some(PoiChunk.read(fmt, -4, 24, disk.copy(), mut lines)))
+            check("{p.has_dirty()} {lines.len()}", "false 0", "an edited chunk read again")
+            var next = Pois.new(-4, 24)
+            next.load(chunk, some(PoiChunk.read(fmt, -4, 24, disk, mut lines)))
+            check("{next.has_dirty()} {(next.nearest(wanting([kind]), center)!).pos.y}", "true 70", "the next session")
+        }
+    }
+}
+
+// Exercise stale session hints with an external reorder or a ticket edit.
+// The file is authoritative even where it describes the same two positions.
+fn order_checks(fmt: PoiFormat) {
+    let chunk = ChunkPos { x: 0, z: 0 }
+    let center = at(0, 68, 6)
+    let a = PoiRecord { pos: at(0, 66, 4), kind: u32.wrap(HOME), free_tickets: 1 }
+    let b = PoiRecord { pos: at(0, 70, 8), kind: u32.wrap(HOME), free_tickets: 1 }
+    for mode in 0..4 {
+        let Tag.Compound(original) = make_saved_poi_chunk(fmt, [a, b]) else panic("no original file")
+        var lines = List<Entry>()
+        var read = Pois.new(-4, 24)
+        read.load(chunk, some(PoiChunk.read(fmt, -4, 24, original, mut lines)))
+        assert(read.take_dirty_at(chunk), "the order change was not saved")
+        let saved = read.chunk(chunk).write(fmt)
+        assert(read.unload(chunk), "first unload failed")
+        var disk = saved
+        if mode == 1 {
+            disk = make_saved_poi_chunk(fmt, [a, b])
+        } else if mode == 2 {
+            var taken = b
+            taken.free_tickets = 0
+            disk = make_saved_poi_chunk(fmt, [taken, a])
+        } else if mode == 3 {
+            var changed = b
+            changed.kind = 5u32
+            disk = make_saved_poi_chunk(fmt, [changed, a])
+        }
+        let Tag.Compound(next) = disk else panic("no second file")
+        read.load(chunk, some(PoiChunk.read(fmt, -4, 24, next, mut lines)))
+        let second = read.record_at(b.pos) ?? panic("missing site after reload")
+        assert(lines.is_empty() and not read.has_dirty(), "unexpected rewrite on reload {mode}")
+        assert(second.free_tickets == (if mode == 2 { 0 } else { 1 }), "stale ticket")
+        assert(second.kind == (if mode == 3 { 5u32 } else { b.kind }), "stale type")
+        let near = read.nearest(wanting([HOME]), center) ?? panic("missing bed")
+        assert(near.pos == (if mode < 2 { b.pos } else { a.pos }), "wrong first bed {mode}")
+        if mode == 0 {
+            // A real claim and release must still save and survive a second eviction.
+            assert(read.take(wanting([HOME]), none, center, 3)! == b.pos)
+            assert(read.release(b.pos)!)
+            assert(read.take_dirty_at(chunk))
+            let Tag.Compound(again) = read.chunk(chunk).write(fmt) else panic("no third file")
+            assert(read.unload(chunk))
+            read.load(chunk, some(PoiChunk.read(fmt, -4, 24, again, mut lines)))
+            let last = read.nearest(wanting([HOME]), center) ?? panic("no bed on third load")
+            assert(last.pos == b.pos and not read.has_dirty())
+        }
+    }
+
+    // Duplicate records of the same type keep the first ticket count without
+    // a diagnostic. Normalizing the list is a repair, not an order-only save.
+    let root = parse_compound("\{DataVersion:{DATA_VERSION},Sections:\{\"4\":\{Valid:1b,Records:[\{pos:[I;0,66,4],type:\"minecraft:home\",free_tickets:1\},\{pos:[I;0,66,4],type:\"minecraft:home\"\}]\}\}\}")!
+    let Tag.Compound(duplicate) = root else panic("duplicate POI fixture")
+    var lines = List<Entry>()
+    var read = Pois.new(-4, 24)
+    read.load(chunk, some(PoiChunk.read(fmt, -4, 24, duplicate, mut lines)))
+    let homes = read.in_chunk(wanting([HOME]), chunk, Occupancy.Any)
+    assert(homes.len() == 1 and homes[0].free_tickets == 1)
+    assert(lines.is_empty() and read.take_dirty_at(chunk))
+}
+
 fn on_demand_disk_load() {
     let fmt = test_poi_format()
+    loaded_order(fmt)
+    saved_version(fmt)
     check(fmt.types.name(u32.wrap(LIGHTNING_ROD)), "minecraft:lightning_rod", "saved lightning rod type")
     check(fmt.types.name(u32.wrap(TEST_INSTANCE)), "minecraft:test_instance", "saved test instance type")
     var disk = Map<i64, Tag>()
@@ -220,6 +412,138 @@ fn refreshed_order() {
     let got = places(section.records())
     check(got, want, "a refreshed section's saved order")
     check("{got != places(fresh.records())} {section.len()} {lines.is_empty()}", "true 20 true", "a new table's order differs")
+}
+
+// The records of a chunk as its sections hold them, each looked at from the bottom.
+fn section_by_section(p: Pois, pos: ChunkPos, wanted: List<bool>, occupancy: Occupancy) -> List<PoiRecord> {
+    var out = List<PoiRecord>()
+    for held in p.chunk(pos).sections {
+        if let section = held {
+            for r in section.records_of(wanted) {
+                let counted = match occupancy {
+                    Occupancy.HasSpace => r.free_tickets > 0,
+                    Occupancy.IsOccupied => r.free_tickets != max_tickets(i32.wrap(r.kind)),
+                    Occupancy.Any => true,
+                }
+                if counted {
+                    out.push(r)
+                }
+            }
+        }
+    }
+    return out
+}
+
+// A search finds what each section of each chunk holds, in the same order, however its records came
+// and went: added, removed, taken, given back, scanned from the blocks, saved, let go of and read
+// again (CAL-2848).
+fn searches_miss_nothing() {
+    let wants: List<List<bool>> = [wanting([HOME]), wanting([MEETING, BEEHIVE, BEE_NEST]), wanting([HOME, MEETING, BEEHIVE, BEE_NEST, LIGHTNING_ROD])]
+    let kinds: List<i32> = [HOME, MEETING, BEEHIVE, BEE_NEST, LIGHTNING_ROD]
+    var found = 0usize
+    var (nearer, once, several) = (0, 0, 0)
+    for seed in 0i64..40 {
+        var random = LegacyRandom.new(seed)
+        var p = Pois.new(-4, 24)
+        var lines = List<Entry>()
+        var saved = Map<i64, PoiChunk>()
+        for x in -3..4 {
+            for z in -3..4 {
+                p.load(ChunkPos { x: x, z: z }, none)
+            }
+        }
+        for step in 0..150 {
+            // Over the whole height, or by turns close together, so there are villages next to each other.
+            let pos = at(random.next_int_below(112) - 48, random.next_int_below(if seed % 2 == 0 { 384 } else { 48 }) - 64, random.next_int_below(112) - 48)
+            let kind = kinds[usize.wrap(random.next_int_below(5))]
+            let chunk = pos.chunk()
+            let op = random.next_int_below(12)
+            if op < 5 {
+                _ = p.add(pos, kind, mut lines)
+            } else if op == 5 {
+                let near = p.in_range(wants[2], pos, 48, Occupancy.Any)
+                if not near.is_empty() {
+                    p.remove(near[0].pos, mut lines)
+                }
+            } else if op == 6 {
+                _ = p.take(wants[2], none, pos, 40)
+            } else if op == 7 {
+                let near = p.in_range(wants[2], pos, 48, Occupancy.IsOccupied)
+                if not near.is_empty() {
+                    _ = p.release(near[0].pos)
+                }
+            } else if op == 8 {
+                p.check(chunk, [Scanned { y: pos.y >> 4, may: true, points: [PoiRecord { pos: pos, kind: u32.wrap(kind), free_tickets: max_tickets(kind) }] }], mut lines)
+            } else if op == 9 {
+                _ = p.take_dirty_at(chunk)
+                let kept = p.chunk(chunk)
+                if p.unload(chunk) {
+                    saved.insert(chunk.pack(), kept)
+                }
+            } else if op == 10 {
+                for (k, held) in saved.copy() {
+                    p.load(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }, some(held.copy()))
+                    _ = saved.remove(k)
+                }
+            }
+            let wanted = wants[usize.wrap(random.next_int_below(3))].copy()
+            let occupancy = match random.next_int_below(3) {
+                0 => Occupancy.HasSpace,
+                1 => Occupancy.IsOccupied,
+                _ => Occupancy.Any,
+            }
+            var want = List<PoiRecord>()
+            for z in -3..4 {
+                for x in -3..4 {
+                    for r in section_by_section(p, ChunkPos { x: x, z: z }, wanted, occupancy) {
+                        want.push(r)
+                    }
+                }
+            }
+            // All of the chunks there are, whose blocks are at most 56 off.
+            let got = p.in_square(wanted, at(8, 0, 8), 56, occupancy)
+            if places(got) != places(want) {
+                panic("seed {seed}, step {step}: a search found {places(got)}, where its chunks' sections hold {places(want)}")
+            }
+            found += got.len()
+            // A section within 2 of one of the records', or within 8, by turns; else of any place.
+            let by = if got.is_empty() { pos } else { got[usize.wrap(random.next_int_below(i32.wrap(got.len())))].pos }
+            let off = if step % 2 == 0 { 8 } else { 2 }
+            let (x, y, z) = ((by.x >> 4) + random.next_int_below(2 * off + 1) - off, (by.y >> 4) + random.next_int_below(2 * off + 1) - off, (by.z >> 4) + random.next_int_below(2 * off + 1) - off)
+            var nearest = p.sections_to_village(x, y, z)
+            var to: (i32, i32, i32)? = none
+            var centers = List<(i32, i32, i32)>()
+            for sz in (z - 2)..=(z + 2) {
+                for sy in (y - 2)..=(y + 2) {
+                    for sx in (x - 2)..=(x + 2) {
+                        let d = p.sections_to_village(sx, sy, sz)
+                        if d < nearest {
+                            nearest = d
+                            to = some((sx, sy, sz))
+                        }
+                        if d == 0 {
+                            centers.push((sx, sy, sz))
+                        }
+                    }
+                }
+            }
+            if p.toward_village(x, y, z) != to or p.centers_about(x, y, z) != centers {
+                panic("seed {seed}, step {step}: about section {x}, {y}, {z} another is nearest a village")
+            }
+            if to != none {
+                nearer += 1
+            }
+            if nearest == 6 and to != none {
+                once += 1
+            }
+            if centers.len() > 1 {
+                several += 1
+            }
+        }
+    }
+    if found < 20000 or nearer < 1000 or once < 20 or several < 50 {
+        panic("the searches found only {found} records, {nearer} sections nearer a village, {once} that were near one once and {several} times several centers")
+    }
 }
 
 // Where `pos` is, as `x,y,z`, or `none`.
@@ -382,6 +706,24 @@ pub fn main() {
     }
     check("{took} {again} {left}", "true false 0 2 ", "one chunk flushed")
 
+    // An edit after a single-chunk save goes to the end. Repeated edits retain
+    // the position of the first, even at negative coordinates and the origin.
+    var again_dirty = Pois.new(-4, 24)
+    for x in [-3, 0, 2] {
+        again_dirty.load(ChunkPos { x: x, z: -x }, none)
+        _ = again_dirty.add(at(x * 16, 0, -x * 16), HOME, mut lines)
+    }
+    check("{again_dirty.take_dirty_at(ChunkPos { x: 0, z: 0 })}", "true", "the origin was dirty")
+    for x in [-3, 0, 2] {
+        _ = again_dirty.add(at(x * 16, 1, -x * 16), HOME, mut lines)
+    }
+    var order = String()
+    for p in again_dirty.take_dirty() {
+        order = "{order}{p.x},{p.z} "
+    }
+    check(order, "-3,3 2,-2 0,0 ", "dirty again after a single flush")
+    check("{again_dirty.has_dirty()}", "false", "empty after the full flush")
+
     // How far from a village: a bed no one's claimed makes none; claimed, its section's a
     // center, and the sections near it as far as 5 sections the most of the three ways; given
     // back, those near it once are 6, and the rest 7.
@@ -393,6 +735,30 @@ pub fn main() {
     check("{village.sections_to_village(0, 0, 0)} {village.sections_to_village(3, 1, -2)} {village.sections_to_village(5, 0, 0)} {village.sections_to_village(6, 0, 0)} {village.close_to_village(at(20, 0, 0), 1)} {village.close_to_village(at(40, 0, 0), 1)}", "0 3 5 7 true false", "near a village")
     _ = village.release(at(1, 0, 0))
     check("{village.sections_to_village(0, 0, 0)} {village.sections_to_village(5, 5, 5)} {village.sections_to_village(6, 0, 0)}", "6 6 7", "a village gone")
+
+    // A later center overlaps only part of the first one's history. After both
+    // are gone the two cubes still count, including their faces across zero.
+    let other = at(48, -32, -80)
+    village.load(other.chunk(), none)
+    _ = village.add(other, HOME, mut lines)
+    assert(village.take(wanting([HOME]), some(other), other, 1) == some(other))
+    // Seven sections away, a step toward the new center beats the old
+    // center's history, even from a section that already has distance 6.
+    assert(village.toward_village(-4, 0, 0) == some((-2, -2, -2)))
+    assert(village.toward_village(3, -2, -5) == none)
+    _ = village.release(other)
+    for z in -11..=6 {
+        for y in -8..=6 {
+            for x in -6..=9 {
+                let first = x.abs() <= 5 and y.abs() <= 5 and z.abs() <= 5
+                let second = (x - 3).abs() <= 5 and (y + 2).abs() <= 5 and (z + 5).abs() <= 5
+                let expected = if first or second { 6 } else { 7 }
+                assert(village.sections_to_village(x, y, z) == expected, "village history at {x},{y},{z}")
+            }
+        }
+    }
+    assert(village.toward_village(-7, 0, 0) == some((-5, -2, -2)))
+    assert(village.toward_village(-4, 0, 0) == none)
 
     // Village centers are found through buckets of 16 sections, including across bucket edges
     // and negative coordinates; a center given back before spreading leaves no section near it.
@@ -431,6 +797,25 @@ pub fn main() {
     check(shown(bells.take(wanting([HOME]), none, at(0, 0, 0), 4)), "1,0,0", "the bed claimed where it's no village's")
     check("{bells.sections_to_village(0, 0, 0)}", "7", "a claimed bed a village where `#village` is the bell's alone")
     refreshed_order()
+    searches_miss_nothing()
+    poi_reload_order()
+    edited_order(test_poi_format())
+    order_checks(test_poi_format())
     on_demand_disk_load()
+
+    // Two records added at the same position: removing the position clears the position table
+    // (`section.len() == 0`) while the older record remains in `by_type`, so searches and `take`
+    // must still find it (not hidden by clearing the chunk's section bitmask).
+    var dup = Pois.new(-4, 24)
+    var dup_lines = List<Entry>()
+    dup.load(ChunkPos { x: 0, z: 0 }, none)
+    _ = dup.add(at(5, 64, 5), HOME, mut dup_lines)
+    _ = dup.add(at(5, 64, 5), MEETING, mut dup_lines)
+    dup.remove(at(5, 64, 5), mut dup_lines)
+    let dup_home = wanting([HOME])
+    check("{dup.in_chunk(dup_home.copy(), ChunkPos { x: 0, z: 0 }, Occupancy.Any).len()}", "1", "in_chunk still finds shadowed record after remove")
+    check("{dup.in_range(dup_home.copy(), at(5, 64, 5), 16, Occupancy.Any).len()}", "1", "in_range still finds shadowed record after remove")
+    check(shown(dup.take(dup_home, none, at(5, 64, 5), 16)), "5,64,5", "take claims shadowed record after remove")
+
     println("ok")
 }

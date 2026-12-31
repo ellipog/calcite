@@ -1,0 +1,110 @@
+/// Advancements and the scoreboard in one server. A live instance gives the last criterion of an
+/// advancement, whose reward function scores at once, and the same call looks up the progress and
+/// the scores. Taking the criterion back leaves the score, and a reset score leaves the progress.
+module test.plugin_live_progress
+
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{answer, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const MCMETA: str = #"{"pack":{"description":"path","min_format":129,"max_format":129}}"#
+
+const TRAIL: str = #"{"display":{"background":"minecraft:gui/advancements/backgrounds/stone","icon":{"id":"minecraft:map"},"title":"Trail","description":"","show_toast":false,"announce_to_chat":false},"criteria":{"a":{"trigger":"minecraft:impossible"},"b":{"trigger":"minecraft:impossible"}},"requirements":[["a"],["b"]],"rewards":{"function":"path:score"}}"#
+
+const SCORE: str = "scoreboard players add @s trail 5\nscoreboard players add everyone trail 1\n"
+
+const IMPORTS: str = "AbiError, Entity"
+
+const CODE: str = #"
+import calcite.advancements.{AdvancementProgress}
+import calcite.live_scores.{DisplaySlot, LiveObjective, reset_scores, score_entries, scores_of}
+
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn progress(ctx: LiveCtx, player: Player) -> AdvancementProgress ! AbiError {
+    return try AdvancementProgress.read(ctx, player, "path:trail")
+}
+
+// How far the player is, and what the scoreboard has of them and of everyone.
+fn both(ctx: LiveCtx, player: Player, me: String) ! AbiError {
+    let p = try progress(ctx, player)
+    let mine = (try scores_of(ctx, me)).map(|row| "{row.0.name} {row.1.value}").join(",")
+    let total = (try scores_of(ctx, "everyone")).map(|row| "{row.1.value}").join(",")
+    say(ctx, "{if p.done { "done" } else { "open" }} {p.awarded().len()}, [{mine}] of [{total}]")
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, _world: World, player: Player) ! AbiError {
+        _ = self
+        let me = try ctx.live_team_entry(Entity { raw: (try ctx.live_player(player)).entity })
+        let p = try progress(ctx, player)
+        if n == 0 {
+            assert(try (try LiveObjective.named(ctx, "trail")).key.show(ctx, DisplaySlot.Sidebar))
+            try both(ctx, player, me)
+            assert(try p.award(ctx, "a"))
+            try both(ctx, player, me)
+            assert(try p.award(ctx, "b"))
+            try both(ctx, player, me)
+        } else if n == 1 {
+            assert(try p.revoke(ctx, "b"))
+            try both(ctx, player, me)
+            assert(try p.award(ctx, "b"))
+            try both(ctx, player, me)
+        } else {
+            assert(try reset_scores(ctx, me))
+            let entries = try score_entries(ctx)
+            assert(entries.contains("everyone") and not entries.contains(me))
+            try both(ctx, player, me)
+            // Without the objective the reward has nowhere to score. The advancement is done all the same.
+            try (try LiveObjective.named(ctx, "trail")).key.remove(ctx)
+            assert((try p.revoke(ctx, "b")) and (try p.award(ctx, "b")))
+            try both(ctx, player, me)
+        }
+    }
+}
+"#
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_PROGRESS") else {
+        let built = live_fixture("progress", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.171") else return
+        run_child("plugin_live_progress", "CALCITE_LIVE_PROGRESS", built)
+        println("ok")
+        return
+    }
+    let pack = join(dir.copy(), "datapacks/path")
+    make_dir_all(join(pack.copy(), "data/path/function"))!
+    make_dir_all(join(pack.copy(), "data/path/advancement"))!
+    write_text(join(pack.copy(), "pack.mcmeta"), MCMETA)!
+    write_text(join(pack.copy(), "data/path/function/score.mcfunction"), SCORE)!
+    write_text(join(pack, "data/path/advancement/trail.json"), TRAIL)!
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    for command in ["reload", "scoreboard objectives add trail dummy"] { rig.console(String(command)) }
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 0, ["open 0, [] of []", "open 1, [] of []", "done 2, [trail 5] of [1]"])
+    rig.tick_n(1)
+    let heard = hears(mut rig, steve)
+    for name in ["set_objective", "set_display_objective", "set_score", "update_advancements"] { assert(heard.contains(name), "no {name} in {heard}") }
+    rig.clients[steve].listening = false
+    says(mut rig, steve, 1, ["open 1, [trail 5] of [1]", "done 2, [trail 10] of [2]"])
+    says(mut rig, steve, 2, ["done 2, [] of [2]", "done 2, [] of []"])
+    // The game's own selector agrees.
+    let found = answer(mut rig, "execute if entity @a[name=Steve,advancements=\{path:trail=true\}]")
+    assert(found.contains("Test passed"), found)
+    stopped(mut rig)
+}

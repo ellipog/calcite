@@ -18,7 +18,8 @@
 ///   memory is capped (64 MiB by default), and the plugin's granted capabilities are checked again
 ///   here before `dispatch`, whatever the host's invocation says. A trap, a panic, running out of
 ///   fuel or time, or a panic in the host's own code ends the call with a `PluginFault`, leaves the
-///   tick untouched, and poisons the instance; pools replace poisoned instances.
+///   tick untouched, and poisons the instance; pools replace poisoned instances, and the loader
+///   the global one (`renew`).
 /// - Hot reload compiles the new module before touching the old one, hands the old global
 ///   instance's state to the new one through `invocation_output` and `invocation_input`, and keeps
 ///   the old plugin if the new one doesn't load.
@@ -29,11 +30,12 @@ import plugin.abi_v1.{
     FN_SERVICE_CALL, HostV1, Memory, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
+import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, real_wait_clock, set_clock, stalled_clock}
+import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
-    Wasmtime, null, words,
+    Wasmtime, has_space, null, words,
 }
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate, startup_library}
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
@@ -93,8 +95,8 @@ pub struct WasmLimits {
     /// deadline stops a call that's slow for any other reason.
     pub fuel_per_ms: u64 = 2000000
     /// The most linear memory each store (the global store and each worker store) may have, in
-    /// bytes.
-    pub memory_bytes: u64 = 67108864
+    /// bytes: `plugin-heap-mb`'s default, as a server gives.
+    pub memory_bytes: u64 = 268435456
     /// The address of the service clock of the call running, which holds the time of its service
     /// calls that faulted, not the call's own, or 0.
     pub clock: u64 = 0
@@ -118,13 +120,25 @@ pub struct WasmLimits {
     /// the epoch clock is counted from, 0 to read the clock as it starts, and `u64.MAX` to count
     /// its wall time alone, as every call does on the wall clock, a store's start too (CAL-1967).
     pub cpu_floor: u64 = 0
+    /// The next call: when it began on `plugin.thread_clock`, as its guard read it, 0 to read the clock as it
+    /// starts. With a reading of its own the store would give the call the time the machine held its thread
+    /// back for between the two (CAL-3233).
+    pub began_ns: u64 = 0
     /// A service's call: the wall time past which the epoch stops it whatever its CPU time, 0 for
     /// its cap's or its budget's backstop (CAL-1967).
     pub backstop_ns: u64 = 0
+    /// The reading of the real clock at which the epoch stops the next call whatever held it up, as
+    /// `Guard.real_end_ns` gives it, 0 for never (CAL-3082).
+    pub real_end_ns: u64 = 0
     pub tick_cutoff_ns: u64 = 0
+    /// The clock that gathers the time of data folder calls, which moves the cutoff on, 0 for none
+    /// (CAL-2839).
+    pub folder_clock: u64 = 0
     pub replay_import: i64 = -1
     pub replay_cutoff: bool = false
     pub trace_timing: bool = false
+    /// Whether the plugin gets a new global instance after a fault that broke its own.
+    pub renews: bool = true
 }
 
 impl WasmLimits {
@@ -240,7 +254,8 @@ struct StoreState {
     handoff_out: List<u8>?
     panicked: (String, String)?
     host_panicked: (String, String)?
-    call_start: Instant
+    // When its call began, on `plugin.thread_clock`.
+    call_start: u64
     call_budget_ns: u64
     // The thread CPU clock's reading the call's time is counted from, and the wall time past which
     // it's stopped whatever its CPU time (CAL-1967).
@@ -259,6 +274,9 @@ struct StoreState {
     timed_out: bool
     tick_timed_out: bool = false
     tick_cutoff_ns: u64 = 0
+    real_end_ns: u64 = 0
+    folder_clock: u64 = 0
+    folder_before: u64 = 0
     replay_import: i64 = -1
     import_index: i64 = 0
     import_stop: i64 = -1
@@ -386,29 +404,27 @@ struct ImportCall {
 
 fn run_import(input: own ImportCall) -> ImportCall {
     var call = input
+    call.status = answered(mut call)
+    // As a native plugin's calls do, so `last_error` has words for either (CAL-2904).
+    if call.status < 0 { call.host.call_failed(call.id, call.status) }
+    return call
+}
+
+fn answered(call: mut ImportCall) -> i32 {
     if let info = fn_info(call.id) {
         if info.capability >= 0 and ((call.granted >> u64.wrap(info.capability)) & 1) == 0 {
             if let now = call.host.invocation(call.ctx) {
                 if now.query or now.act_service {
                     let status = check_call(call.id, call.ctx, now)
-                    if status != STATUS_OK {
-                        call.status = status
-                        return call
-                    }
+                    if status != STATUS_OK { return status }
                 }
             }
-            call.status = STATUS_MISSING_CAPABILITY
-            return call
+            return STATUS_MISSING_CAPABILITY
         }
     }
-    if call.id == FN_INVOCATION_OUTPUT and call.capture_output {
-        call.status = handoff_out(mut call)
-    } else if call.id == FN_INVOCATION_INPUT and call.handoff_in != none {
-        call.status = handoff_in(mut call)
-    } else {
-        call.status = dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
-    }
-    return call
+    if call.id == FN_INVOCATION_OUTPUT and call.capture_output { return handoff_out(mut call) }
+    if call.id == FN_INVOCATION_INPUT and call.handoff_in != none { return handoff_in(mut call) }
+    return dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
 }
 
 // Whether `call` may run now, by the same checks `dispatch` makes.
@@ -528,10 +544,14 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
         unsafe { _ = state.into_ptr() }
         unsafe { return api.new_trap(String("wasm epoch deadline reached before host import")).p }
     }
+    let folders = state.value.folder_clock
+    let held = clock_ns(folders)
     unsafe { _ = state.into_ptr() }
     let trapped = unsafe { Raw { p: run_import_callback(env, caller, raw) } }
     let end = if cutoff != 0 or trace { unsafe { cx_clock_ns() } } else { 0u64 }
+    let late = if cutoff == 0 { 0u64 } else { cutoff + clock_ns(folders).saturating_sub(held) }
     var after = unsafe { data.p.cast<StoreState>().to_box() }
+    after.value.tick_cutoff_ns = late
     if let prior = after.value.timing.take() {
         var t = prior
         if end - start > t.longest_import_ns {
@@ -540,7 +560,7 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
         }
         after.value.timing = some(t)
     }
-    if trapped.is_null() and (forced == exit or (cutoff != 0 and end >= cutoff)) {
+    if trapped.is_null() and (forced == exit or (late != 0 and end >= late)) {
         after.value.timed_out = true
         after.value.tick_timed_out = forced == exit or budget_room_ns(after.value) != 0
         after.value.import_stop = exit
@@ -556,6 +576,10 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     let api = e.api
     if e.hook == HOOK_STUB {
         unsafe {
+            let store = api.context_of_caller(Raw { p: caller })
+            var asked = api.get_data(store).p.cast<StoreState>().to_box()
+            if let host = mut asked.value.host { host.call_failed(e.id, STATUS_UNSUPPORTED) }
+            api.set_data(store, Raw { p: asked.into_ptr().cast<u8>() })
             raw.cast<i32>().write(STATUS_UNSUPPORTED)
             return null().p
         }
@@ -661,7 +685,7 @@ fn backstop_wall(state: StoreState, wall: u64, mine: u64) -> u64 {
 }
 
 fn budget_room_ns(state: StoreState) -> u64 {
-    let wall = unsafe { Instant.now() }.nanos_since(state.call_start)
+    let wall = call_clock_ns().saturating_sub(state.call_start)
     // Its time is the thread's CPU time, never more than its own wall time, which the backstop
     // holds to (CAL-1967).
     let cpu = unsafe { cx_clock_thread_cpu_ns() }
@@ -684,8 +708,15 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
     var rem_ns = budget_room_ns(state.value)
+    // It's over, unless the machine held its thread back (CAL-3082).
+    if rem_ns == 0 and leave_out_waits() { rem_ns = budget_room_ns(state.value) }
     let cutoff = state.value.tick_cutoff_ns
-    let now = if cutoff != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
+    let end = state.value.real_end_ns
+    let now = if cutoff != 0 or end != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
+    if end != 0 {
+        let folders = clock_ns(real_wait_clock(state.value.folder_clock)).saturating_sub(state.value.folder_before)
+        rem_ns = rem_ns.min((end + folders).saturating_sub(now))
+    }
     if rem_ns != 0 and (cutoff == 0 or now < cutoff) {
         if cutoff != 0 and cutoff - now < rem_ns { rem_ns = cutoff - now }
         let rem_ms = rem_ns / 1000000
@@ -756,14 +787,349 @@ pub struct WasmCompiler {
     engine: Raw
 }
 
+fn read_u32_leb(bytes: List<u8>, pos: mut usize, limit: usize) -> u32? {
+    var result: u32 = 0
+    var shift: u32 = 0
+    while pos < limit {
+        let b = bytes[pos]
+        pos += 1
+        let low = u32(b & 0x7f)
+        if shift == 28 and (b & 0xf0) != 0 { return none }
+        result |= low << shift
+        if (b & 0x80) == 0 { return some(result) }
+        shift += 7
+        if shift >= 35 { return none }
+    }
+    return none
+}
+
+fn read_i32_leb(bytes: List<u8>, pos: mut usize, limit: usize) -> i32? {
+    var result: i32 = 0
+    var shift: u32 = 0
+    while pos < limit {
+        let b = bytes[pos]
+        pos += 1
+        let low = i32(b & 0x7f)
+        if shift == 28 {
+            if (b & 0x80) != 0 { return none }
+            let sign_bits = b & 0x78
+            if sign_bits != 0x00 and sign_bits != 0x78 { return none }
+        }
+        result |= low << shift
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 32 and (b & 0x40) != 0 {
+                result |= (-1i32) << shift
+            }
+            return some(result)
+        }
+        if shift >= 35 { return none }
+    }
+    return none
+}
+
+fn write_u32_leb(out: mut List<u8>, value: u32) {
+    var v = value
+    loop {
+        var b = u8.wrap(v & 0x7f)
+        v >>= 7
+        if v != 0 { b |= 0x80 }
+        out.push(b)
+        if v == 0 { break }
+    }
+}
+
+fn skip_wasm_limits(bytes: List<u8>, pos: mut usize, end: usize) -> bool {
+    if pos >= end { return false }
+    let flags = bytes[pos]
+    pos += 1
+    if flags > 0x03 { return false }
+    if read_u32_leb(bytes, mut pos, end) == none { return false }
+    if (flags & 0x01) != 0 {
+        if read_u32_leb(bytes, mut pos, end) == none { return false }
+    }
+    return pos <= end
+}
+
+fn append_bytes(out: mut List<u8>, src: List<u8>, start: usize, end: usize) {
+    for i in start..end {
+        out.push(src[i])
+    }
+}
+
+// Exposes a module's shadow `__stack_pointer` (defined mutable i32 global 0) so the runtime can
+// save it before a call and restore it when a non-poisoning cutoff trap unwinds without running
+// guest epilogues. To avoid clobbering an unrelated mutable i32 global 0 (such as a bump
+// allocator's heap pointer), we only match when it is explicitly exported as `__stack_pointer`,
+// or when its init expression is a 16-byte-aligned `i32.const N` (`N >= 16`), the code section
+// contains an LLVM-style downward stack prologue (`global.get 0; i32.const N; i32.sub`), and it
+// is neither exported under another name nor named otherwise in a `name` custom section. Returns
+// `(none, ...)` when the original bytes should be compiled untouched.
+fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
+    if bytes.len() < 8 { return (none, none) }
+    if bytes[0] != 0x00 or bytes[1] != 0x61 or bytes[2] != 0x73 or bytes[3] != 0x6d { return (none, none) }
+    if bytes[4] != 0x01 or bytes[5] != 0x00 or bytes[6] != 0x00 or bytes[7] != 0x00 { return (none, none) }
+
+    var pos: usize = 8
+    var global_imports: u32 = 0
+    var has_mutable_i32_global0 = false
+    var global0_looks_like_stack = false
+    var has_stack_prologue = false
+    var global0_name: String? = none
+    var has_global_section = false
+    var global_sec_end: usize = 0
+    var existing_export: String? = none
+    var exported_as_stack = false
+    var export_names = Set<String>()
+    var has_export_section = false
+    var export_section_start: usize = 0
+    var export_payload_start: usize = 0
+    var export_section_end: usize = 0
+
+    while pos < bytes.len() {
+        let sec_start = pos
+        let sec_id = bytes[pos]
+        pos += 1
+        let sec_size = read_u32_leb(bytes, mut pos, bytes.len()) else return (none, none)
+        let payload_start = pos
+        if usize(sec_size) > bytes.len() - payload_start { return (none, none) }
+        let sec_end = payload_start + usize(sec_size)
+
+        if sec_id == 0 {
+            // Custom `name` section: check subsection 7 (global names) for global 0.
+            var p = payload_start
+            let sec_name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            if p > sec_end or usize(sec_name_len) > sec_end - p { return (none, none) }
+            let sec_name = utf8.decode_lossy(bytes, p, p + usize(sec_name_len))
+            p += usize(sec_name_len)
+            if sec_name == "name" {
+                while p < sec_end {
+                    let sub_id = bytes[p]
+                    p += 1
+                    let sub_size = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                    if p > sec_end or usize(sub_size) > sec_end - p { return (none, none) }
+                    let sub_end = p + usize(sub_size)
+                    if sub_id == 7 {
+                        let count = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                        for _ in 0..count {
+                            let idx = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                            let nlen = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                            if p > sub_end or usize(nlen) > sub_end - p { return (none, none) }
+                            if idx == 0 {
+                                global0_name = some(utf8.decode_lossy(bytes, p, p + usize(nlen)))
+                            }
+                            p += usize(nlen)
+                        }
+                    }
+                    p = sub_end
+                }
+            }
+        } else if sec_id == 2 {
+            // Import section: count imported globals so we only touch a defined global 0.
+            var p = payload_start
+            let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            for _ in 0..count {
+                let mod_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(mod_len) > sec_end - p { return (none, none) }
+                p += usize(mod_len)
+                let name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(name_len) > sec_end - p { return (none, none) }
+                p += usize(name_len)
+                if p >= sec_end { return (none, none) }
+                let kind = bytes[p]
+                p += 1
+                if kind == 0 {
+                    if read_u32_leb(bytes, mut p, sec_end) == none { return (none, none) }
+                } else if kind == 1 {
+                    if p >= sec_end { return (none, none) }
+                    p += 1
+                    if not skip_wasm_limits(bytes, mut p, sec_end) { return (none, none) }
+                } else if kind == 2 {
+                    if not skip_wasm_limits(bytes, mut p, sec_end) { return (none, none) }
+                } else if kind == 3 {
+                    global_imports += 1
+                    if p > sec_end or sec_end - p < 2 { return (none, none) }
+                    p += 2
+                } else if kind == 4 {
+                    if p >= sec_end { return (none, none) }
+                    p += 1
+                    if read_u32_leb(bytes, mut p, sec_end) == none { return (none, none) }
+                } else {
+                    return (none, none)
+                }
+                if p > sec_end { return (none, none) }
+            }
+        } else if sec_id == 6 {
+            // Global section: record its end and inspect defined global 0.
+            has_global_section = true
+            global_sec_end = sec_end
+            if global_imports == 0 {
+                var p = payload_start
+                let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if count > 0 and p <= sec_end and sec_end - p >= 2 {
+                    let valtype = bytes[p]
+                    let mutability = bytes[p + 1]
+                    p += 2
+                    if valtype == 0x7f and mutability == 0x01 {
+                        has_mutable_i32_global0 = true
+                        if p < sec_end and bytes[p] == 0x41 {
+                            p += 1
+                            if let init_val = read_i32_leb(bytes, mut p, sec_end) {
+                                if p < sec_end and bytes[p] == 0x0b {
+                                    global0_looks_like_stack = init_val >= 16 and (init_val & 15) == 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sec_id == 7 {
+            // Export section: reuse an existing export for global 0, and track names for uniqueness.
+            has_export_section = true
+            export_section_start = sec_start
+            export_payload_start = payload_start
+            export_section_end = sec_end
+            var p = payload_start
+            let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            for _ in 0..count {
+                let name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(name_len) > sec_end - p { return (none, none) }
+                let name = utf8.decode_lossy(bytes, p, p + usize(name_len))
+                p += usize(name_len)
+                if p >= sec_end { return (none, none) }
+                let kind = bytes[p]
+                p += 1
+                let idx = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end { return (none, none) }
+                if kind == 0x03 and idx == 0 {
+                    if name == "__stack_pointer" {
+                        existing_export = some(name.copy())
+                        exported_as_stack = true
+                    } else if existing_export == none {
+                        existing_export = some(name.copy())
+                    }
+                }
+                export_names.insert(name)
+            }
+            if p != sec_end { return (none, none) }
+        } else if sec_id == 10 {
+            // Code section: require an LLVM-style downward stack prologue
+            // (`global.get 0; i32.const N; i32.sub`, N > 0) for unnamed global 0.
+            var p = payload_start
+            let body_count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            for _ in 0..body_count {
+                let body_size = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(body_size) > sec_end - p { return (none, none) }
+                let body_end = p + usize(body_size)
+                if not has_stack_prologue {
+                    var bp = p
+                    let decl_count = read_u32_leb(bytes, mut bp, body_end) else return (none, none)
+                    for _ in 0..decl_count {
+                        if read_u32_leb(bytes, mut bp, body_end) == none { return (none, none) }
+                        if bp >= body_end { return (none, none) }
+                        bp += 1
+                    }
+                    var i = bp
+                    while i < body_end {
+                        if bytes[i] == 0x23 {
+                            var q = i + 1
+                            if let gidx = read_u32_leb(bytes, mut q, body_end) {
+                                if gidx == 0 and q < body_end and bytes[q] == 0x41 {
+                                    q += 1
+                                    if let delta = read_i32_leb(bytes, mut q, body_end) {
+                                        if delta > 0 and q < body_end and bytes[q] == 0x6b {
+                                            has_stack_prologue = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+                p = body_end
+            }
+            if p != sec_end { return (none, none) }
+        }
+
+        pos = sec_end
+    }
+
+    if pos != bytes.len() or not has_mutable_i32_global0 or not has_global_section {
+        return (none, none)
+    }
+    if exported_as_stack {
+        return (none, existing_export)
+    }
+    if existing_export != none {
+        // Exported under a non-stack name; leave it alone.
+        return (none, none)
+    }
+    if not global0_looks_like_stack or not has_stack_prologue {
+        return (none, none)
+    }
+    if let gname = global0_name {
+        if gname != "__stack_pointer" {
+            return (none, none)
+        }
+    }
+
+    var synthetic = String("__calcite_stack_pointer")
+    var suffix: u32 = 0
+    while export_names.contains(synthetic.copy()) {
+        if suffix >= 64 { return (none, none) }
+        synthetic = "__calcite_stack_pointer_{suffix}"
+        suffix += 1
+    }
+    let name_bytes = synthetic.to_bytes()
+    var entry = List<u8>()
+    write_u32_leb(mut entry, u32.wrap(name_bytes.len()))
+    append_bytes(mut entry, name_bytes, 0, name_bytes.len())
+    entry.push(0x03)
+    entry.push(0x00)
+
+    var out = List<u8>()
+    if has_export_section {
+        var p = export_payload_start
+        let count = read_u32_leb(bytes, mut p, export_section_end) else return (none, none)
+        var payload = List<u8>()
+        write_u32_leb(mut payload, count + 1)
+        append_bytes(mut payload, bytes, p, export_section_end)
+        append_bytes(mut payload, entry, 0, entry.len())
+        append_bytes(mut out, bytes, 0, export_section_start)
+        out.push(0x07)
+        write_u32_leb(mut out, u32.wrap(payload.len()))
+        append_bytes(mut out, payload, 0, payload.len())
+        append_bytes(mut out, bytes, export_section_end, bytes.len())
+    } else {
+        var payload = List<u8>()
+        write_u32_leb(mut payload, 1)
+        append_bytes(mut payload, entry, 0, entry.len())
+        append_bytes(mut out, bytes, 0, global_sec_end)
+        out.push(0x07)
+        write_u32_leb(mut out, u32.wrap(payload.len()))
+        append_bytes(mut out, payload, 0, payload.len())
+        append_bytes(mut out, bytes, global_sec_end, bytes.len())
+    }
+    return (some(out), some(synthetic))
+}
+
 impl WasmCompiler {
     /// Compiles `bytes` into a module, or gives Wasmtime's words.
     pub fn compile(self, bytes: List<u8>) -> WasmModule ! String {
-        let compiled = match unsafe { self.api.compile(self.engine, bytes) } {
-            ok(m) => m,
-            err(why) => fail why,
+        let (rewritten, stack_export) = expose_stack_pointer(bytes)
+        let compiled = match rewritten {
+            some(prepared) => match unsafe { self.api.compile(self.engine, prepared) } {
+                ok(m) => m,
+                err(why) => fail why,
+            },
+            none => match unsafe { self.api.compile(self.engine, bytes) } {
+                ok(m) => m,
+                err(why) => fail why,
+            },
         }
-        return WasmModule { api: self.api, compiled: compiled }
+        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export }
     }
 }
 
@@ -773,6 +1139,7 @@ impl WasmCompiler {
 pub struct WasmModule {
     api: Api
     compiled: Raw
+    stack_export: String? = none
 }
 
 impl WasmModule {
@@ -804,6 +1171,8 @@ pub struct WasmRuntime {
     pub library: String
     /// The URLs it downloaded the sidecar from, for the log.
     pub downloads: List<String>
+    /// Whether a plugin's memory has address space of its own, so its code needs no check before each access.
+    pub roomy: bool
 }
 
 impl WasmRuntime {
@@ -829,9 +1198,10 @@ impl WasmRuntime {
         }
         let path = wasmtime.value.path.copy()
         let api = wasmtime.value.api
-        let engine = unsafe { api.engine_new() }
+        let roomy = unsafe { has_space() }
+        let engine = unsafe { api.engine_new(roomy) }
         let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine }) }
-        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads }
+        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads, roomy: roomy }
     }
 
     /// What compiles modules for this runtime on another thread.
@@ -855,12 +1225,13 @@ impl WasmRuntime {
     pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
         let api = self.wasmtime.value.api
         var held = precompiled
+        let stack_export = held.stack_export.take()
         let compiled = held.take()
         var plugin = WasmPlugin {
             generation: Uuid.random(),
             api: api,
             engine: self.engine,
-            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) } }),
+            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) }, stack_export: stack_export }),
             id: id.copy(),
             granted: granted,
             limits: limits,
@@ -947,6 +1318,7 @@ struct LinkedModule {
     api: Api
     compiled: Raw
     linker: Raw
+    stack_export: String? = none
 }
 
 impl LinkedModule {
@@ -1072,6 +1444,8 @@ pub struct WasmPlugin {
     /// The `calcite_v1` imports it has that this host doesn't know, linked to stubs.
     pub stubbed: List<String>
     global: WasmInstance?
+    // The most the memory of a global instance before it held, for `memory_peak`.
+    past_memory: u64 = 0
     pools: List<List<WasmInstance?>>
 }
 
@@ -1201,6 +1575,7 @@ impl WasmPlugin {
         // (CAL-1967).
         var limits = self.limits
         if limits.cpu_floor != u64.MAX { limits.cpu_floor = 0 }
+        limits.began_ns = 0
         return StoreSource {
             code: self.code.copy(),
             engine: self.engine,
@@ -1282,9 +1657,8 @@ impl WasmPlugin {
 
     // Retire pooled stores now. Checked-out stores keep their immutable snapshot until
     // their owner returns or drops them, and cannot enter the replacement pool.
-    fn publish(mut self, g: mut WasmInstance, unloading: bool = false) {
-        var state = g.take_state()
-        if unloading { state.value.registrations.frozen = none }
+    fn publish(mut self, g: mut WasmInstance) {
+        let state = g.take_state()
         self.slots = state.value.registrations.frozen.copy()
         g.put_state(state)
         self.generation = Uuid.random()
@@ -1307,8 +1681,11 @@ impl WasmPlugin {
         // Its own floor is the store's, for its calls outside this: 0, or the wall clock's.
         let floor = g.limits.cpu_floor
         g.limits.cpu_floor = self.limits.cpu_floor
+        g.limits.began_ns = self.limits.began_ns
         g.limits.backstop_ns = self.limits.backstop_ns
+        g.limits.real_end_ns = self.limits.real_end_ns
         g.limits.tick_cutoff_ns = self.limits.tick_cutoff_ns
+        g.limits.folder_clock = self.limits.folder_clock
         g.limits.replay_import = self.limits.replay_import
         g.limits.replay_cutoff = self.limits.replay_cutoff
         g.limits.trace_timing = self.limits.trace_timing
@@ -1317,8 +1694,11 @@ impl WasmPlugin {
             err(f) => Outcome.Faulted(f),
         }
         g.limits.cpu_floor = floor
+        g.limits.began_ns = 0
         g.limits.backstop_ns = 0
+        g.limits.real_end_ns = 0
         g.limits.tick_cutoff_ns = 0
+        g.limits.folder_clock = 0
         g.limits.replay_import = -1
         g.limits.replay_cutoff = false
         g.limits.trace_timing = false
@@ -1332,7 +1712,6 @@ impl WasmPlugin {
         g.limits.fuel_cell = 0
         if let Outcome.Done(status) = got {
             if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
-            if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
         }
         self.global = some(g)
         return try got.result()
@@ -1400,6 +1779,12 @@ impl WasmPlugin {
         }
     }
 
+    /// The most bytes the linear memory of a global instance of its has held: an instance's only
+    /// grows, and a new one's starts small again.
+    pub fn memory_peak(self) -> u64 {
+        return self.memory_bytes().max(self.past_memory)
+    }
+
     /// The fuel the global instance's last call burned.
     pub fn global_fuel(self) -> u64 {
         return match self.global {
@@ -1427,14 +1812,28 @@ impl WasmPlugin {
     }
 
     /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
-    /// before a rollback.
+    /// before a rollback. The new one takes over the old one's registration heap, so it needs no
+    /// free slot.
     pub fn reset_global(mut self) {
-        // Release the old scratch heap first. Rollback may need its slot.
+        let heap = if let g = self.global { g.registration_heap() } else { none }
+        // The plugin's random numbers go on too, except in the replay of a log from when each new
+        // instance's began again.
+        let random = if self.limits.renews { if let g = self.global { some(g.random()) } else { none } } else { none }
+        self.past_memory = self.memory_peak()
         self.global = none
-        self.global = match self.new_instance() {
-            ok(i) => some(i),
+        self.global = match WasmInstance.build(self.source(), heap) {
+            ok(made) => made,
             err(_) => none,
         }
+        if let g = self.global {
+            if let r = random { g.set_random(r) }
+        }
+    }
+
+    /// Replaces the global instance if a fault broke it, for its next call. What the plugin
+    /// registered stays, as the host keeps it, and `on_load` doesn't run again.
+    pub fn renew(mut self) {
+        if self.limits.renews and not self.healthy() { self.reset_global() }
     }
 
     /// The CPU floor of its next call outside a host's, and its global instance's, none without
@@ -1483,6 +1882,8 @@ pub struct WasmInstance {
     // Its exported `memory`, for `memory_bytes`: empty where it exports none. Apart from
     // `exports`, so no export number reaches it (CAL-1733).
     memory: List<u64>
+    // Its mutable i32 `__stack_pointer` global (`global 0`), empty when the module has none.
+    stack_pointer: List<u64>
     /// Whether a fault left it unusable.
     pub poisoned: bool
     /// The calls it has run.
@@ -1529,7 +1930,7 @@ impl WasmInstance {
             handoff_out: none,
             panicked: none,
             host_panicked: none,
-            call_start: unsafe { Instant.now() },
+            call_start: 0,
             call_budget_ns: 0,
             cpu_start: 0,
             backstop_ns: u64.MAX,
@@ -1557,6 +1958,7 @@ impl WasmInstance {
             exports: List<List<u64>>(),
             params: List<List<u8>>(),
             memory: List<u64>(),
+            stack_pointer: List<u64>(),
             poisoned: false,
             calls: 0,
             last_fuel: 0,
@@ -1595,6 +1997,12 @@ impl WasmInstance {
         }
         var memory = words(EXTERN_WORDS)
         if unsafe { api.export_memory(inst.ctx, mut instance, mut memory) } { inst.memory = memory }
+        if let name = source.code.value.stack_export {
+            var sp = words(EXTERN_WORDS)
+            if unsafe { api.export_global(inst.ctx, mut instance, name.copy(), mut sp) } {
+                inst.stack_pointer = sp
+            }
+        }
         return some(inst)
     }
 
@@ -1614,7 +2022,7 @@ impl WasmInstance {
         if self.limits.fuel >= 0 and u64.wrap(self.limits.fuel) < fuel { fuel = u64.wrap(self.limits.fuel) }
         let cap = if not self.limits.untimed and self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
-        s.value.call_start = unsafe { Instant.now() }
+        s.value.call_start = if self.limits.began_ns != 0 { self.limits.began_ns } else { call_clock_ns() }
         s.value.cpu_start = if self.limits.cpu_floor != 0 { self.limits.cpu_floor } else { unsafe { cx_clock_thread_cpu_ns() } }
         // Untimed, the deadline only ever moves on: fuel stops the call.
         s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
@@ -1632,6 +2040,9 @@ impl WasmInstance {
         s.value.timed_out = false
         s.value.tick_timed_out = false
         s.value.tick_cutoff_ns = self.limits.tick_cutoff_ns
+        s.value.real_end_ns = self.limits.real_end_ns
+        s.value.folder_clock = self.limits.folder_clock
+        s.value.folder_before = clock_ns(real_wait_clock(self.limits.folder_clock))
         s.value.replay_import = self.limits.replay_import
         s.value.import_index = 0
         s.value.import_stop = -1
@@ -1658,6 +2069,19 @@ impl WasmInstance {
         let heap = state.value.registrations.heap.copy()
         self.put_state(state)
         return heap
+    }
+
+    fn random(self) -> u64 {
+        let state = self.take_state()
+        let rng = state.value.rng
+        self.put_state(state)
+        return rng
+    }
+
+    fn set_random(self, rng: u64) {
+        var state = self.take_state()
+        state.value.rng = rng
+        self.put_state(state)
     }
 
     fn put_state(self, state: own Box<StoreState>) {
@@ -1740,6 +2164,12 @@ impl WasmInstance {
         self.limits.tick_cutoff_ns = ns
     }
 
+    /// Has the epoch stop its next calls after `ns` of wall time whatever their CPU time, 0 for their
+    /// budget's backstop.
+    pub fn over_after(mut self, ns: u64) {
+        self.limits.backstop_ns = ns
+    }
+
     pub fn excluded_time(mut self, wall: u64, cpu: u64) {
         self.limits.clock = wall
         self.limits.fault_cpu_clock = cpu
@@ -1785,6 +2215,11 @@ impl WasmInstance {
         for (k, kind) in kinds.enumerate() {
             raw[2 * k] = if kind == WASM_I64 or kind == WASM_F64 { args[k] } else { u64(u32.wrap(args[k])) }
         }
+        let saved_sp = if not self.stack_pointer.is_empty() {
+            unsafe { self.api.global_get_i32(self.ctx, self.stack_pointer) }
+        } else {
+            none
+        }
         var trapped: Trapped? = none
         match unsafe { self.api.call(self.ctx, mut self.exports[at], mut raw) } {
             ok => {},
@@ -1795,7 +2230,7 @@ impl WasmInstance {
         var back = self.take_state()
         if let t = trapped {
             if t.code == some(TRAP_OUT_OF_FUEL) and not self.limits.untimed {
-                let wall = unsafe { Instant.now() }.nanos_since(back.value.call_start)
+                let wall = call_time_since(back.value.call_start)
                 let mine = own_ns(wall, back.value.clock, back.value.clock_before)
                 let capped = back.value.cap_ns > 0
                 let held = backstop_wall(back.value, wall, mine)
@@ -1823,6 +2258,13 @@ impl WasmInstance {
                 FaultKind.Time(_) => not (self.limits.replay_cutoff or (self.last_tick_timed_out and not self.limits.untimed)),
                 FaultKind.Fuel(_) => not self.limits.replay_cutoff,
                 _ => true,
+            }
+            if not self.poisoned {
+                if let sp = saved_sp {
+                    if not unsafe { self.api.global_set_i32(self.ctx, self.stack_pointer, sp) } {
+                        self.poisoned = true
+                    }
+                }
             }
             fail fault
         }

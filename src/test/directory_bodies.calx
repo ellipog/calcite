@@ -1,0 +1,458 @@
+/// Checks that the directory service looks at a request's headers before it reads the body
+/// (CAL-2028): who sent it, and how long it says it is. And that the bodies coming in, and those
+/// not answered yet, have a limit together and a time to come in, while the rest is still answered.
+module test.directory_bodies
+
+import directory.mcp.{BODY_MAX}
+import directory.media_process.{take_if_asked}
+import directory.routes.{LONG_BODY_MAX, PROJECT_BODY_MAX, SESSION_COOKIE}
+import directory.settings.{MediaSettings}
+import std.bytes.{base64}
+import std.fs.{remove_dir_all, temp_dir}
+import std.http
+import std.http.{Header}
+import std.image.{Color, Image, Kind}
+import std.net.{Conn, Event, Net}
+import std.sqlite.{Database}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.directory_uploads.{large_upload}
+import test.support.directory_web.{ADMIN, ANSWER_MS, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, answer, answered, h, json_of, overdue, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.fake_github.{FakeGitHub, tag_push, with}
+
+const SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// The head of a request with a body of `length` bytes.
+fn head(method: str, path: String, headers: List<Header>, length: usize) -> String {
+    var text = "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}\r\n"
+    for hd in headers {
+        text.push_str("{hd.name}: {hd.value}\r\n")
+    }
+    text.push_str("\r\n")
+    return text
+}
+
+// The status a request gets that asks first and has sent nothing of its body: 100 when the body
+// is wanted. Not more than a hundred a second: Windows keeps the port of each connection for a
+// while after it, and once it has run out of them the next one doesn't open.
+fn asked(port: u16, method: str, path: String, headers: List<Header>, length: usize) -> String {
+    unsafe { sleep(10000000) }
+    var all = headers.copy()
+    all.push(h("Expect", String("100-continue")))
+    return answered(port, head(method, path, all, length), "\r\n")[9..12].copy()
+}
+
+fn issued(port: u16, path: str, headers: List<Header>) -> String {
+    let resp = send("POST", port, String(path), headers, [])
+    assert(resp.status == 201, "a key: HTTP {resp.status}")
+    return json_of(resp).pointer("/token")!.as_str()!
+}
+
+fn bearing(token: String) -> List<Header> {
+    return [h("Authorization", "Bearer {token}"), h("Content-Type", String("application/json"))]
+}
+
+// The headers of an MCP request with a new creator key of `account`.
+fn creator_of(port: u16, account: str) -> List<Header> {
+    let (session, form) = signed_in(port, account)
+    return bearing(issued(port, "/api/v1/creator-keys", write_headers(session, form)))
+}
+
+// Unfinished requests, each on a connection of its own, and what has come back on each.
+struct Unfinished {
+    net: Net
+    conns: List<Conn> = []
+    got: List<List<u8>> = []
+}
+
+impl Unfinished {
+    fn begin(mut self, port: u16, text: String, body: List<u8>) {
+        let c = self.net.connect("127.0.0.1", port)!
+        self.net.write(c, text.to_bytes())
+        self.net.write(c, body)
+        self.conns.push(c)
+        self.got.push([])
+    }
+
+    // As `begin`, but the body goes once the service has asked for it. So the request has its room
+    // by the time this is done, and nothing asked for meanwhile can take that.
+    fn enter(mut self, port: u16, text: String, body: List<u8>, what: str) {
+        let i = self.conns.len()
+        self.begin(port, text.replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n"), [])
+        let start = unsafe { Instant.now() }
+        while self.status(i) == none and not overdue(start) {
+            self.turn(50)
+        }
+        assert(self.status(i) == some(String("100")), "{what}, from its headers: HTTP {self.status(i) ?? "none"}")
+        self.got[i] = []
+        self.net.write(self.conns[i], body)
+    }
+
+    // Sends the rest of the request `i`, and gives all it got once that has `status` in it.
+    fn end(mut self, i: usize, rest: List<u8>, status: str) -> String {
+        self.net.write(self.conns[i], rest)
+        let start = unsafe { Instant.now() }
+        var text = String()
+        while not text.contains(status) and not overdue(start) {
+            self.turn(50)
+            text = String.from_utf8(self.got[i].copy()) ?? String()
+        }
+        return text
+    }
+
+    // Sends what's waiting and reads what came, for `ms` milliseconds at most.
+    fn turn(mut self, ms: i64) {
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for i in 0..self.conns.len() {
+            _ = self.net.read(self.conns[i], mut self.got[i])
+        }
+    }
+
+    // The status the request `i` got, or none yet.
+    fn status(self, i: usize) -> String? {
+        let text = String.from_utf8(self.got[i].copy()) ?? String()
+        return if text.len() < 12 { none } else { some(text[9..12].copy()) }
+    }
+
+    // Takes the connection `i` away, its request unfinished.
+    fn give_up(mut self, i: usize) {
+        self.net.close(self.conns[i], 0)
+        self.turn(10)
+    }
+
+    fn all_sent(self) -> bool {
+        for c in self.conns {
+            if self.net.queued(c) > 0 {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+// Asks for the body of an MCP request of `length` bytes until its headers get `status`, as what
+// `others` sent or gave up last may be on its way still.
+fn until_asked(others: mut Unfinished, port: u16, headers: List<Header>, length: usize, status: str, what: str) {
+    let start = unsafe { Instant.now() }
+    var got = String()
+    while got != status and not overdue(start) {
+        others.turn(10)
+        got = asked(port, "POST", String("/mcp"), headers.copy(), length)
+    }
+    assert(got == status, "{what}: HTTP {got}, not {status}")
+}
+
+// As `until_asked`, for a `POST` to any `path`, with nothing else to send.
+fn soon(port: u16, path: String, headers: List<Header>, length: usize, status: str, what: str) {
+    let start = unsafe { Instant.now() }
+    var got = String()
+    while got != status and not overdue(start) {
+        got = asked(port, "POST", path.copy(), headers.copy(), length)
+    }
+    assert(got == status, "{what}: HTTP {got}, not {status}")
+}
+
+// What `path` answers from the headers of a body of `length` bytes is `status` for a second.
+fn stays(port: u16, path: String, headers: List<Header>, length: usize, status: str, what: str) {
+    let start = unsafe { Instant.now() }
+    loop {
+        let got = asked(port, "POST", path.copy(), headers.copy(), length)
+        assert(got == status, "{what}: HTTP {got}, not {status}")
+        if unsafe { Instant.now() }.secs_since(start) > 1.0 {
+            break
+        }
+    }
+}
+
+fn posted(port: u16, path: String, headers: List<Header>, body: List<u8>) -> http.Request {
+    return http.request(String("POST"), "http://127.0.0.1:{port}{path}", headers, body, ANSWER_MS, 1 << 20, http.Version.Http1, 0)
+}
+
+fn mcp_upload(bundle: List<u8>) -> List<u8> {
+    return #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"upload_release","arguments":{"project":"sample","revision":1,"notes":"","tag":"","bundle":"#{base64(bundle)}"}}}"#.to_bytes()
+}
+
+fn picture() -> List<u8> {
+    var image = Image.new(320, 180, Kind.Rgb, Color.rgb(1, 120, 200))
+    for y in 0usize..180 {
+        for x in 0usize..320 {
+            image.set(x, y, Color.rgb(1, u8.wrap(x), u8.wrap(y)))
+        }
+    }
+    return image.encode_png()
+}
+
+// An upload counts until it's answered, whichever way it came: its bytes beside the bodies coming
+// in, and the upload against what its account may send in an hour. So does an image, with the most
+// it may take. Then its account has its room back, whatever the answer was and whether or not
+// anyone's there to read it.
+fn unanswered() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    var settings = service_settings(dir.copy(), gh, true, "{DISK_BLOBS}\n[limits]\nupload_bytes = 52428800\nuploads_per_hour = 5\ninspections = 8\naccount_inspections = 8\n")
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String("https://media.example.net/") })
+    let svc = started(settings)
+    let port = svc.port
+    // The account that owns the repository its CI uploads come from.
+    let (session, form) = signed_in(port, "8999999999990001")
+    let hers = write_headers(session, form)
+    let creator = bearing(issued(port, "/api/v1/creator-keys", hers.copy()))
+    let bob = creator_of(port, "101")
+    let job = "{WORKFLOW}@refs/tags/v1"
+    let from_ci = bearing(gh.mint(tag_push(unix_now(), AUDIENCE, "jti-1", job.copy(), REVIEWED)))
+    let next_ci = bearing(gh.mint(tag_push(unix_now(), AUDIENCE, "jti-2", job, REVIEWED)))
+    let (uploads, ci, mcp_path) = (String("/api/v1/uploads"), String("/api/v1/ci/uploads"), String("/mcp"))
+    let mib: usize = 1 << 20
+
+    // While something else has its catalog, the store takes seconds to fail each of these, as many
+    // as may wait for it. So it doesn't come to what's sent after them.
+    let catalog = Database.open("{dir}/store/catalog.sqlite")!
+    _ = catalog.execute(String("BEGIN EXCLUSIVE"))!
+    var pages = List<http.Request>()
+    for _ in 0..33 {
+        pages.push(http.request(String("GET"), "http://127.0.0.1:{port}/api/v1/listings", [], [], ANSWER_MS, 1 << 20, http.Version.Http1, 0))
+    }
+    let start = unsafe { Instant.now() }
+    while not pages.any(|r| r.done()) and not overdue(start) {
+        unsafe { sleep(1000000) }
+    }
+    let short = send("POST", port, mcp_path.copy(), bob.copy(), mcp_upload(large_upload("other", "1.0.0", 100)))
+    assert(short.status == 503, "a short upload has no room of its own: HTTP {short.status}")
+    var sent: List<(str, http.Request)> = []
+    sent.push(("an upload", posted(port, uploads.copy(), hers.copy(), large_upload("sample", "1.0.0", mib))))
+    sent.push(("one over MCP", posted(port, mcp_path.copy(), creator.copy(), mcp_upload(large_upload("sample", "1.0.1", mib)))))
+    sent.push(("one from CI", posted(port, ci.copy(), from_ci, large_upload("sample", "1.0.2", mib))))
+    sent.push(("another", posted(port, uploads.copy(), hers.copy(), large_upload("sample", "1.0.3", mib))))
+    var gone = Unfinished { net: Net.new()! }
+    let last = mcp_upload(large_upload("sample", "1.0.4", mib))
+    gone.begin(port, head("POST", mcp_path.copy(), creator.copy(), last.len()), last)
+    let began = unsafe { Instant.now() }
+    while asked(port, "POST", uploads.copy(), hers.copy(), 1024) != "429" and not overdue(began) {
+        gone.turn(10)
+    }
+    gone.give_up(0)
+    stays(port, uploads, hers.copy(), 1024, "429", "a sixth upload while five wait, one with its client gone")
+    stays(port, ci, next_ci, 1024, "429", "a sixth from CI")
+    let sixth = send("POST", port, mcp_path.copy(), creator.copy(), mcp_upload(large_upload("sample", "1.0.5", 100)))
+    assert(json_of(sixth).pointer("/result/content/0/text")?.as_str() == some(String("hourly")), "a sixth over MCP: {json_of(sixth)}")
+    stays(port, mcp_path.copy(), creator.copy(), BODY_MAX - 4 * mib, "503", "more than the five leave room for")
+    soon(port, mcp_path.copy(), creator.copy(), BODY_MAX - 8 * mib, "100", "as much as they do")
+    var image = Unfinished { net: Net.new()! }
+    let drawn = picture()
+    image.enter(port, head("POST", String("/api/v1/ids/sample/media?kind=gallery&alt=A+home"), hers, drawn.len()), drawn, "an image")
+    until_asked(mut image, port, creator.copy(), BODY_MAX - 8 * mib, "503", "that beside an image")
+    stays(port, mcp_path.copy(), creator.copy(), BODY_MAX - 8 * mib, "503", "that while the image waits")
+    soon(port, mcp_path.copy(), creator.copy(), BODY_MAX - 16 * mib, "100", "what the image leaves")
+    soon(port, mcp_path.copy(), bob.copy(), BODY_MAX, "100", "another account's longest")
+    for (what, r) in sent {
+        assert(not r.done(), "{what} was answered while the store had nothing to say")
+    }
+    image.turn(10)
+    assert(image.status(0) == none, "an image was answered while the store had nothing to say: HTTP {image.status(0) ?? ""}")
+
+    _ = catalog.execute(String("ROLLBACK"))!
+    for (what, r) in sent {
+        let resp = answer(r, String(what))
+        assert(resp.status < 500, "{what}: HTTP {resp.status}")
+    }
+    let let_go = unsafe { Instant.now() }
+    while image.status(0) == none and not overdue(let_go) {
+        image.turn(50)
+    }
+    assert((image.status(0) ?? String("5")) < String("5"), "an image: HTTP {image.status(0) ?? "none"}")
+    for r in pages {
+        _ = answer(r, String("a page"))
+    }
+    soon(port, mcp_path.copy(), creator, BODY_MAX, "100", "the longest once they're answered")
+
+    // One that isn't an upload, one that isn't an image, and one the store fails.
+    let nothing = " ".repeat(mib).to_bytes()
+    let bad = answer(posted(port, mcp_path.copy(), bob.copy(), mcp_upload(nothing.copy())), String("no bundle"))
+    assert(json_of(bad).pointer("/result/content/0/text")?.as_str() == some(String("bad_upload")), "no bundle: {json_of(bad)}")
+    let (bobs, bobs_form) = signed_in(port, "101")
+    let as_bob = write_headers(bobs, bobs_form)
+    let blank = answer(posted(port, String("/api/v1/ids/other/media?kind=gallery&alt=A+home"), as_bob.copy(), nothing), String("no image"))
+    assert(blank.status == 400, "no image: HTTP {blank.status}")
+    _ = catalog.execute(String("BEGIN EXCLUSIVE"))!
+    let failed = answer(posted(port, String("/api/v1/uploads"), as_bob, large_upload("other", "1.0.0", mib)), String("one the store fails"))
+    assert(failed.status == 503, "one the store fails: HTTP {failed.status}")
+    soon(port, mcp_path, bob, BODY_MAX, "100", "his longest after them")
+    _ = catalog.execute(String("ROLLBACK"))!
+    catalog.close()!
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    take_if_asked()
+    unanswered()
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    var settings = service_settings(dir.copy(), gh, true, "{DISK_BLOBS}\n[limits]\nupload_bytes = 1024\n")
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String("https://media.example.net/") })
+    let svc = started(settings)
+    let port = svc.port
+    // One that never sends its body: how it ends is looked at last.
+    var stopped = Unfinished { net: Net.new()! }
+    stopped.begin(port, head("POST", String("/api/v1/listings/sample/view"), [], 40), "\{".to_bytes())
+    let began = unsafe { Instant.now() }
+
+    let (admin, admin_form) = signed_in(port, ADMIN)
+    let (alice, alice_form) = signed_in(port, "100")
+    let admins = write_headers(admin, admin_form)
+    let alices = write_headers(alice.copy(), alice_form)
+    let creator = bearing(issued(port, "/api/v1/creator-keys", alices.copy()))
+    let admin_key = bearing(issued(port, "/api/v1/admin/mcp-keys", admins.copy()))
+    let made_up = bearing("creator_{"A".repeat(43)}")
+    // Sixteen short ones that never come, as many as one account may have.
+    let late = creator_of(port, "105")
+    var never = Unfinished { net: Net.new()! }
+    for _ in 0..16 {
+        never.enter(port, head("POST", String("/mcp"), late.copy(), 100), " ".to_bytes(), "a short one")
+    }
+    until_asked(mut never, port, late.copy(), 100, "503", "beside sixteen short ones")
+    let ci = String("/api/v1/ci/uploads")
+    let push = tag_push(unix_now(), AUDIENCE, "jti-1", "{WORKFLOW}@refs/tags/v1", REVIEWED)
+    let from_ci = bearing(gh.mint(push.copy()))
+    let from_branch = bearing(gh.mint(with(push, "ref_type", "branch")))
+    let only_cookie: List<Header> = [h("Cookie", "{SESSION_COOKIE}={alice}")]
+    let media = String("/api/v1/ids/sample/media")
+    let image: usize = 8 << 20
+    let trailer: usize = 50 << 20
+    let none_sent: List<Header> = []
+    for (what, method, path, headers, length, status) in [
+        ("nobody's MCP", "POST", String("/mcp"), none_sent.copy(), 100usize, "401"),
+        ("a made up key", "POST", String("/mcp"), made_up.copy(), 100, "401"),
+        ("a made up key, too long", "POST", String("/mcp"), made_up, BODY_MAX + 1, "401"),
+        ("MCP", "POST", String("/mcp"), creator.copy(), BODY_MAX, "100"),
+        ("MCP too long", "POST", String("/mcp"), creator.copy(), BODY_MAX + 1, "413"),
+        ("an admin's MCP", "POST", String("/mcp"), admin_key.copy(), LONG_BODY_MAX, "100"),
+        ("an admin's MCP too long", "POST", String("/mcp"), admin_key, LONG_BODY_MAX + 1, "413"),
+        ("nobody's upload", "POST", String("/api/v1/uploads"), none_sent.copy(), 100, "401"),
+        ("an upload from elsewhere", "POST", String("/api/v1/uploads"), only_cookie.copy(), 100, "403"),
+        ("an upload", "POST", String("/api/v1/uploads"), alices.copy(), 1024, "100"),
+        ("an upload too long", "POST", String("/api/v1/uploads"), alices.copy(), 1025, "413"),
+        ("nobody's CI upload", "POST", ci.copy(), none_sent.copy(), 100, "401"),
+        ("a CI upload", "POST", ci.copy(), from_ci.copy(), 1024, "100"),
+        ("a CI upload too long", "POST", ci.copy(), from_ci, 1025, "413"),
+        ("a CI upload from a branch", "POST", ci, from_branch, 100, "403"),
+        ("nobody's image", "POST", "{media}?kind=gallery", none_sent.copy(), 100, "401"),
+        ("an image", "POST", "{media}?kind=gallery", alices.copy(), image, "100"),
+        ("an image too long", "POST", "{media}?kind=gallery", alices.copy(), image + 1, "413"),
+        ("a trailer", "POST", "{media}?kind=trailer", alices.copy(), trailer, "100"),
+        ("a trailer too long", "POST", "{media}?kind=trailer", alices.copy(), trailer + 1, "413"),
+        ("an image of no kind", "POST", media, alices.copy(), 100, "400"),
+        ("a draft", "PUT", String("/api/v1/projects/sample"), alices.copy(), PROJECT_BODY_MAX, "100"),
+        ("a draft too long", "PUT", String("/api/v1/projects/sample"), alices.copy(), PROJECT_BODY_MAX + 1, "400"),
+        ("a publisher's decision", "POST", "/api/v1/admin/reviews/{SHA}", alices, 100, "403"),
+        ("an admin's decision", "POST", "/api/v1/admin/reviews/{SHA}", admins.copy(), LONG_BODY_MAX, "100"),
+        ("an admin's decision too long", "POST", "/api/v1/admin/reviews/{SHA}", admins, LONG_BODY_MAX + 1, "413"),
+        ("a view", "POST", String("/api/v1/listings/sample/view"), none_sent.copy(), 100, "100"),
+        ("a view too long", "POST", String("/api/v1/listings/sample/view"), none_sent.copy(), LONG_BODY_MAX + 1, "413"),
+        ("nothing there", "POST", String("/nowhere"), none_sent.copy(), 100, "404"),
+        ("a wrong method", "POST", String("/index.json"), none_sent, 100, "405"),
+    ] {
+        let got = asked(port, method, path, headers, length)
+        assert(got == status, "{what}: HTTP {got} from its headers, not {status}")
+    }
+
+    // One account's long bodies are together at most as long as the longest, and at most eight.
+    // Its short ones, at most sixteen, don't count with them, and neither do anyone else's.
+    let bob = creator_of(port, "101")
+    let mcp_path = String("/mcp")
+    var hers = Unfinished { net: Net.new()! }
+    hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), BODY_MAX), " ".to_bytes(), "her longest")
+    let began_own = unsafe { Instant.now() }
+    until_asked(mut hers, port, creator, LONG_BODY_MAX + 1, "503", "beside its longest")
+    assert(asked(port, "POST", mcp_path.copy(), creator.copy(), LONG_BODY_MAX) == "100", "its short one")
+    assert(asked(port, "POST", mcp_path.copy(), bob.copy(), BODY_MAX) == "100", "another account's longest")
+    // Given up, it leaves its room, and so does one that has come whole.
+    hers.give_up(0)
+    until_asked(mut hers, port, creator, BODY_MAX, "100", "after it gave up")
+    for _ in 0..8 {
+        hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), LONG_BODY_MAX + 1), " ".repeat(LONG_BODY_MAX).to_bytes(), "one of eight")
+    }
+    until_asked(mut hers, port, creator, LONG_BODY_MAX + 1, "503", "a ninth")
+    assert(not overdue(began_own), "as they had time left")
+    hers.net.write(hers.conns[1], " ".to_bytes())
+    while hers.status(1) == none and not overdue(began_own) {
+        hers.turn(50)
+    }
+    assert(hers.status(1) == some(String("200")), "one of the eight: HTTP {hers.status(1) ?? "none"}")
+    until_asked(mut hers, port, creator, LONG_BODY_MAX + 1, "100", "a ninth once one has come")
+    for i in 2usize..9 {
+        hers.give_up(i)
+    }
+    for _ in 0..16 {
+        hers.enter(port, head("POST", mcp_path.copy(), creator.copy(), 100), " ".to_bytes(), "one of sixteen short ones")
+    }
+    until_asked(mut hers, port, creator, 100, "503", "a seventeenth short one")
+    assert(asked(port, "POST", mcp_path.copy(), creator.copy(), BODY_MAX) == "100", "a long one beside them")
+    assert(asked(port, "POST", mcp_path.copy(), bob.copy(), 100) == "100", "another account's short one")
+    for i in 9usize..25 {
+        hers.give_up(i)
+    }
+    until_asked(mut hers, port, creator, 100, "100", "a short one once they're gone")
+
+    // One that doesn't say how long it is counts as the longest its route takes.
+    let ping = String(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+    let chunked = head("POST", mcp_path.copy(), creator.copy(), 0).replace("Content-Length: 0", "Transfer-Encoding: chunked")
+    hers.enter(port, chunked, "1\r\n \r\n".to_bytes(), "one of no length")
+    until_asked(mut hers, port, creator.copy(), LONG_BODY_MAX + 1, "503", "beside one of no length")
+    let whole = hers.end(25, "{ping.len():x}\r\n{ping}\r\n0\r\n\r\n".to_bytes(), "200")
+    assert(whole.starts_with("HTTP/1.1 200"), "one of no length: {whole}")
+    until_asked(mut hers, port, creator.copy(), LONG_BODY_MAX + 1, "100", "after it")
+
+    // A key revoked while the body comes isn't good for it any more.
+    let (carol, carol_form) = signed_in(port, "106")
+    let carols = write_headers(carol, carol_form)
+    let made = json_of(send("POST", port, String("/api/v1/creator-keys"), carols.copy(), []))
+    var with_key = bearing(made.pointer("/token")!.as_str()!)
+    with_key.push(h("Expect", String("100-continue")))
+    hers.begin(port, head("POST", mcp_path.copy(), with_key, ping.len()), [])
+    assert(hers.end(26, [], "100").starts_with("HTTP/1.1 100"), "her key is good at first")
+    let revoked = send("DELETE", port, "/api/v1/creator-keys/{made.pointer("/key/id")!.as_str()!}", carols, [])
+    assert(revoked.status == 204, "revoking it: HTTP {revoked.status}")
+    let refused = hers.end(26, ping.to_bytes(), "401")
+    assert(refused.contains("HTTP/1.1 401"), "her request after that: {refused}")
+
+    // The longest of three accounts that stop a byte short, and of a fourth that has begun: what
+    // they hold leaves no room for a fifth.
+    var held = Unfinished { net: Net.new()! }
+    let most = " ".repeat(BODY_MAX - 1).to_bytes()
+    let four = [creator.copy(), bob, creator_of(port, "102"), creator_of(port, "103")]
+    for i in 0usize..4 {
+        held.enter(port, head("POST", mcp_path.copy(), four[i].copy(), BODY_MAX), if i < 3 { most.copy() } else { " ".repeat(1000).to_bytes() }, "the longest of four")
+    }
+    let start = unsafe { Instant.now() }
+    while not held.all_sent() and not overdue(start) {
+        held.turn(50)
+    }
+    until_asked(mut held, port, creator_of(port, "104"), BODY_MAX, "503", "a fifth account's")
+    // Short ones have room, and pages are served.
+    let pinged = send("POST", port, String("/mcp"), creator, ping.to_bytes())
+    assert(pinged.status == 200, "a short request meanwhile: HTTP {pinged.status}")
+    assert(send("GET", port, String("/api/v1/listings"), [], []).status == 200, "the listings meanwhile")
+    // One of those held ends as any other, once its last byte is there.
+    held.net.write(held.conns[0], " ".to_bytes())
+    while held.status(0) == none and not overdue(start) {
+        held.turn(50)
+    }
+    assert(held.status(0) == some(String("200")), "the first of them: HTTP {held.status(0) ?? "none"}")
+    for i in 1usize..4 {
+        assert(held.status(i) == none, "{i} is still waited for: HTTP {held.status(i) ?? ""}")
+    }
+
+    while stopped.status(0) == none and not overdue(began) {
+        stopped.turn(50)
+    }
+    assert(stopped.status(0) == some(String("408")), "a body that never came: HTTP {stopped.status(0) ?? "none"}")
+    until_asked(mut never, port, late, 100, "100", "a short one once the sixteen are too late")
+    assert(never.status(0) == some(String("408")), "the first of them: HTTP {never.status(0) ?? "none"}")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

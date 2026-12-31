@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
+import { PregenBars } from '@/components/site/pregen-bars';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Slider } from '@/components/ui/slider';
 import { DATA } from '@/lib/data';
@@ -34,12 +35,6 @@ export function PregenPlan({ threads, packs }: { threads: number; packs: boolean
 		const cps = runs.find((r) => r.threads === threads)!.cps;
 		return { name, seconds: chunks / cps };
 	});
-	const longest = Math.max(...rows.map((r) => r.seconds));
-	const duration = (seconds: number) => {
-		const unit = seconds >= 3600 ? 'hour' : seconds >= 60 ? 'minute' : 'second';
-		const value = seconds / (unit === 'hour' ? 3600 : unit === 'minute' ? 60 : 1);
-		return value.toLocaleString(intl, { style: 'unit', unit, maximumFractionDigits: 1 });
-	};
 	return (
 		<section id="planner" className="my-10 rule-t pt-8">
 			<div className="grid items-center gap-8 rule-b pb-8 lg:grid-cols-[2fr_3fr] lg:gap-16">
@@ -54,15 +49,7 @@ export function PregenPlan({ threads, packs }: { threads: number; packs: boolean
 						<span>{t(dict.flyover.chunks, { n: chunks.toLocaleString(intl) })}</span>
 						<span>{DATA.machine.cpu} · {t(threads === 1 ? dict.benchCharts.threadsOne : dict.benchCharts.threadsMany, { n: threads })}</span>
 					</p>
-					{rows.map(({ name, seconds }, i) => (
-						<div key={name} className="grid grid-cols-[5rem_1fr_minmax(5rem,auto)] items-center gap-3 text-sm">
-							<b>{name}</b>
-							<div className="rule-b">
-								<div className={`h-4 min-w-px motion-safe:transition-[width] ${i ? 'bg-(image:--q50)' : 'bg-ink'}`} style={{ width: `${seconds * 100 / longest}%` }} />
-							</div>
-							<span className="text-right font-mono tabular-nums">{duration(seconds)}</span>
-						</div>
-					))}
+					<PregenBars rows={rows} />
 					<p className="text-sm text-soft">{d.estimate}</p>
 				</div>
 			</div>

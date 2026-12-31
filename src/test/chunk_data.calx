@@ -12,7 +12,7 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.chunk.{ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, SaveCache, join_chunk_sections}
+import storage.chunk.{ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, SavedTick, join_chunk_sections}
 import storage.regions.{is_old_chunk}
 import storage.rescue.{frame, read_section_record, section_record, spatial_key}
 import storage.section_delta.{SectionResult}
@@ -123,10 +123,38 @@ fn same_bytes(f: ChunkFormat, snbt: String, what: String) {
     let split = c.write_sections_cached(f, mut cache)!
     let joined = join_chunk_sections(split)
     check("{joined == tree} {joined.len()}", "true {tree.len()}", "{what}: split sections")
+    let d = read(f, snbt, mut lines)! else panic("{what}: no chunk")
+    var snap_direct = List<u8>()
+    var snap_meta = List<u8>()
+    d.write_section_snapshot_cached(f, mut snap_direct, mut snap_meta, mut cache)!
+    let snap_ref = split.encode_snapshot()!
+    check("{snap_direct == snap_ref} {snap_direct.len()}", "true {snap_ref.len()}", "{what}: direct section snapshot")
+}
+
+// A bad palette entry in either set of biomes isn't read until save.
+// Both writers must report the same error, even on a copied chunk.
+fn delayed_errors(f: ChunkFormat) {
+    for part in ["biomes", "noise_biomes"] {
+        let source = "\{status: \"minecraft:full\", sections: [\{Y: -1b\}, \{Y: 0b, {part}: \{palette: []\}\}]\}"
+        var lines = List<Entry>()
+        let data = read(f, source, mut lines)! else panic("no chunk with {part}")
+        let tree = data.copy()
+        let wanted = "IllegalStateException: Missing Palette entry for id 0."
+        match tree.write(f) {
+            ok(_) => panic("wrote empty {part} palette"),
+            err(e) => check("{e.exception}: {e.message}", wanted, part),
+        }
+        var direct = List<u8>()
+        match data.write_bytes(f, mut direct) {
+            ok => panic("wrote empty {part} palette to bytes"),
+            err(e) => check("{e.exception}: {e.message}", wanted, part),
+        }
+    }
 }
 
 pub fn main() {
     let f = format()
+    delayed_errors(f)
     let stone = f.states.decode(Tag.Str("minecraft:stone"))!
     var lines = List<Entry>()
 
@@ -224,6 +252,8 @@ pub fn main() {
     // Direct binary NBT decoding (`parse_bytes` + `parse_proto_bytes` + `LoadCache`, CAL-72).
     test_parse_bytes(f)
     section_save(f, stone)
+    packed_section_save(f, stone, busy)
+    tick_names(f)
     println("ok")
 }
 
@@ -307,6 +337,50 @@ fn test_retrogen(f: ChunkFormat) {
     }
 }
 
+// Compare both byte writers with the ordinary tag tree for empty lists, single ticks,
+// repeated names and cycling IDs. Block and fluid IDs refer to different registries.
+fn tick_names(f: ChunkFormat) {
+    let chunk = Chunk.new(BlockStates.new([], [], 1), -64, 24, f.plains)
+    let pos = ChunkPos { x: 0, z: 0 }
+    for count in [0, 1, 16] {
+        var rest = ChunkRest.empty(24)
+        for x in 0..count {
+            let kind = if x < 8 { 0u32 } else { u32.wrap(x % 3) }
+            rest.block_ticks.push(SavedTick { kind: kind, x: x, y: -31, z: 8, delay: x - 5, priority: 1 })
+            rest.fluid_ticks.push(SavedTick { kind: kind, x: x, y: 31, z: 9, delay: 12 - x, priority: -2 })
+        }
+        var tree = List<u8>()
+        ChunkData.generated(f, pos, chunk, rest.copy()).write(f)!.write_unnamed(mut tree)
+        var direct = List<u8>()
+        ChunkData.generated_for_save(f, pos, chunk, rest.copy()).write_bytes(f, mut direct)!
+        assert(direct == tree, "tick entries differ from the tag tree")
+        var packed = List<u8>()
+        ChunkData.generated_for_save_packed(f, pos, chunk, PackedRest.of(rest), none).write_bytes(f, mut packed)!
+        assert(packed == tree, "packed tick entries differ from the tag tree")
+    }
+}
+
+// A chunk saved by section with its ticks, structures and block entities still packed, as the server
+// keeps them, has the bytes it has with them unpacked.
+fn packed_section_save(f: ChunkFormat, stone: u32, snbt: String) {
+    var lines = List<Entry>()
+    var data = read(f, snbt, mut lines)! else panic("no chunk")
+    let pos = data.pos
+    let busy = data.take_rest(24)
+    assert(busy.fluid_ticks.len() > 0 and busy.entities.len() > 0)
+    let table = BlockStates.new([], [], 1)
+    var chunk = Chunk.new(table, -64, 24, f.plains)
+    assert(chunk.set_block(table, 0, 0, 0, stone) == some(AIR_STATE))
+    var cache = SaveCache.new()
+    for rest in [busy, ChunkRest.empty(24)] {
+        let want = ChunkData.generated_for_save(f, pos, chunk, rest.copy()).write_sections_cached(f, mut cache)!.encode_snapshot()!
+        var got = List<u8>()
+        var meta = List<u8>()
+        ChunkData.generated_for_save_packed(f, pos, chunk, PackedRest.of(rest), none).write_section_snapshot_cached(f, mut got, mut meta, mut cache)!
+        assert(got == want, "a packed chunk saved by section has other bytes: {got.len()} and {want.len()}")
+    }
+}
+
 fn section_save(f: ChunkFormat, stone: u32) {
     let table = BlockStates.new([], [], 1)
     var chunk = Chunk.new(table, -64, 24, f.plains)
@@ -369,6 +443,13 @@ fn test_parse_bytes(f: ChunkFormat) {
     // Proto chunk with entities and non-full status.
     let proto_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:features\", xPos: -1, zPos: 2, entities: [\{id: \"minecraft:pig\"\}], sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\"]\}, biomes: \{palette: [\"minecraft:desert\"]\}\}]\}"
     check_parse_bytes_parity(f, mut cache, proto_snbt, "proto chunk with entities")
+
+    // The light of an earlier save, which an older Calcite can leave in a region file, isn't read.
+    let old_snbt = "\{DataVersion: {DATA_VERSION}, status: \"minecraft:full\", xPos: 3, zPos: -2, \"calcite:old_light\": 1b, sections: [\{Y: -5b, SkyLight: {bytes(2048)}\}, \{Y: 0b, block_states: \{palette: [\"minecraft:air\"]\}, biomes: \{palette: [\"minecraft:desert\"]\}, BlockLight: {bytes(2048)}, SkyLight: {bytes(2048)}\}]\}"
+    check_parse_bytes_parity(f, mut cache, old_snbt.copy(), "chunk with an earlier save's light")
+    let old = ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt(old_snbt), mut cache)!
+    check("{old.sections.len()}", "2", "sections beside an earlier save's light")
+    for s in old.sections { check("{s.block_light == none} {s.sky_light == none}", "true true", "an earlier save's light at {s.y}") }
 
     // Fallback cases: `parse_bytes` must return `none` cleanly so caller falls back to full parse.
     check("{ChunkData.parse_bytes(f, -4, 24, snbt_to_nbt("\{DataVersion: 5100, status: \"minecraft:full\", sections: []\}"), mut cache) == none}", "true", "older DataVersion falls back")

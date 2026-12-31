@@ -8,13 +8,13 @@ import { isLocale, type Locale } from '@/lib/i18n/config';
 import { fill } from '@/lib/i18n/store-en';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
-import { catalogue, currentEvent, featured, findProject, findPublisher } from '@/lib/store/api';
+import { catalogue, currentEvent, featured, findCoCreators, findProject, findPublisher, liveDirectory } from '@/lib/store/api';
 import { projectPath, tabPath, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, creatorsOf, displayName, isAccount, sameAccount } from '@/lib/store/creators';
 import { StoreCatalogueData } from './context';
 import { CreatorList, CreatorPage } from './creators';
 import { ProjectPage } from './project';
-import { Rich } from './rich';
+import { Rich, richBlocks } from './rich';
 import { Shop } from './shop';
 
 type LocaleParams = { params: Promise<{ locale: string }> };
@@ -26,7 +26,7 @@ export function browseMetadata(tab: Tab) {
 		const { locale } = await params;
 		if (!isLocale(locale)) return {};
 		const d = getStoreDict(locale);
-		return meta({ title: tab === 'ports' ? `${d.tabs.ports} · ${d.meta.title}` : d.meta.title, description: d.meta.description, path: tabPath(tab), locale });
+		return meta({ title: tab === 'ports' ? `${d.tabs.ports} · ${d.meta.title}` : d.meta.title, description: tab === 'ports' ? d.meta.ports : d.meta.description, path: tabPath(tab), locale });
 	};
 }
 
@@ -35,44 +35,46 @@ export function browsePage(tab: Tab) {
 		const { locale } = await params;
 		if (!isLocale(locale)) notFound();
 		await connection();
-		const [{ projects, asOf }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(tab), currentEvent(tab)]);
+		const [{ projects, asOf }, shelves, event] = await Promise.all([catalogue(undefined, locale), featured(), currentEvent()]);
 		return (
 			<StoreCatalogueData asOf={asOf}>
-				<Shop tab={tab} projects={projects[tab]} shelves={shelves} event={event} />
+				<Shop tab={tab} projects={projects} shelves={shelves} event={event} />
 			</StoreCatalogueData>
 		);
 	};
 }
 
-export function projectMetadata(tab: Tab) {
-	return async ({ params }: ProjectParams): Promise<Metadata> => {
-		const { locale, id } = await params;
-		if (!isLocale(locale)) return {};
-		const p = await findProject(tab, id, undefined, locale);
-		if (!p) return {};
-		return meta({ title: p.name, description: snippet(p.listing.directory.summary), path: projectPath(tab, id), locale });
-	};
+export async function projectMetadata({ params }: ProjectParams): Promise<Metadata> {
+	const { locale, id } = await params;
+	if (!isLocale(locale)) return {};
+	const p = await findProject(id, undefined, locale);
+	if (!p) return {};
+	return meta({ title: p.name, description: snippet(p.listing.directory.summary), path: projectPath(id), locale });
 }
 
-export function projectPage(tab: Tab) {
-	return async function Project({ params }: ProjectParams) {
-		const { locale, id } = await params;
-		if (!isLocale(locale)) notFound();
-		const p = await findProject(tab, id, undefined, locale);
-		if (!p) notFound();
-		const [publisher, { projects }] = await Promise.all([findPublisher(p.listing.publisher).catch(() => null), catalogue(undefined, locale)]);
-		const names = Object.fromEntries([...projects.plugins, ...projects.ports].map(({ id, name }) => [id, name]));
-		return (
-			<StoreCatalogueData names={names}>
-				<ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />
-			</StoreCatalogueData>
-		);
-	};
+export async function projectPage({ params }: ProjectParams) {
+	const { locale, id } = await params;
+	if (!isLocale(locale)) notFound();
+	const p = await findProject(id, undefined, locale);
+	if (!p) notFound();
+	const [publisher, coCreators, { projects }] = await Promise.all([
+		findPublisher(p.listing.publisher).catch(() => null),
+		findCoCreators(p),
+		catalogue(undefined, locale),
+	]);
+	const names = Object.fromEntries(projects.map(({ id, name }) => [id, name]));
+	const { description, from } = p.listing;
+	const project = description && from?.description ? { ...p, blocks: richBlocks(description) } : p;
+	return (
+		<StoreCatalogueData names={names}>
+			<ProjectPage project={project} publisher={publisher} coCreators={coCreators} description={description && !from?.description ? <Rich markdown={description} /> : null} />
+		</StoreCatalogueData>
+	);
 }
 
 const allCreators = async (locale: Locale) => {
 	const { projects, asOf } = await catalogue(undefined, locale);
-	return { asOf, creators: creatorsOf([...projects.plugins, ...projects.ports]) };
+	return { asOf, creators: creatorsOf(projects) };
 };
 
 export async function creatorsMetadata({ params }: LocaleParams): Promise<Metadata> {
@@ -94,8 +96,16 @@ export async function creatorsPage({ params }: LocaleParams) {
 export async function creatorOf(provider: string, account: string, locale: Locale) {
 	if (!isAccount(provider, account)) return null;
 	const a = { provider, account_id: account };
-	const [publisher, { asOf, creators }] = await Promise.all([findPublisher(a), allCreators(locale)]);
-	return publisher && { asOf, publisher, projects: creators.find((c) => sameAccount(c.account, a))?.projects ?? [] };
+	const { asOf, creators } = await allCreators(locale);
+	const projects = creators.find((c) => sameAccount(c.account, a))?.projects ?? [];
+	// Warm the cache even on a direct visit, but only for accounts that publish a listed plugin.
+	// A live 404 (null) hides the profile. Only a failed request (undefined) allows a fallback.
+	const [live, cached] = await Promise.all([
+		findPublisher(a, liveDirectory()).catch(() => undefined),
+		projects.length ? findPublisher(a).catch(() => null) : null,
+	]);
+	const publisher = live === undefined ? cached : live;
+	return publisher && { asOf, publisher, projects };
 }
 
 export async function creatorMetadata({ params }: CreatorParams): Promise<Metadata> {

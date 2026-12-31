@@ -1,0 +1,538 @@
+/// Packed colors and 128 by 128 views of filled maps. Each canvas belongs
+/// to its caller. Nothing here allocates a map ID or edits a saved map.
+module maps
+
+import abi
+import calcite.{AbiError, Connection, PROTOCOL_STATE_PLAY, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_PROTOCOL_MISMATCH}
+import items.{ItemEdit, new_item}
+import kit.{Ctx, LiveCtx, checked}
+import std.nbt.{Tag, encode_any}
+import std.text.mutf8
+
+pub const SIDE: i32 = 128
+pub const LOW: u32 = 0
+pub const NORMAL: u32 = 1
+pub const HIGH: u32 = 2
+pub const LOWEST: u32 = 3
+const PIXELS: usize = 16384
+const COLORS: u32 = 62
+const FIRST: u8 = 4
+const LAST: u8 = 247
+// An unset overlay reveals the base, which can itself be transparent.
+const UNSET: u8 = 255
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+/// A stack referring to an existing map. IDs are signed, including zero.
+pub fn filled_map(id: i32) -> ItemEdit ! AbiError {
+    var item = try new_item("minecraft:filled_map")
+    try item.set("minecraft:map_id", Tag.Int(id))
+    return item
+}
+
+/// Reads the resolved component, including an item's default.
+pub fn map_id<C: Ctx>(ctx: C, item: ItemEdit) -> i32? ! AbiError {
+    let value = try item.component(ctx, "minecraft:map_id") else return none
+    let Tag.Int(id) = value else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return some(id)
+}
+
+/// Combine a block's `map_color` with a shade, 0 low, 1 normal, 2 high,
+/// 3 lowest. The four shades of base 0 all draw transparent.
+pub fn packed(base: u32, shade: u32) -> u8 ! AbiError {
+    if base >= COLORS or shade > LOWEST { fail invalid() }
+    return u8.wrap(base * 4 + shade)
+}
+
+/// Recover a packed color's base and shade without losing transparent shades.
+pub fn unpack(color: u8) -> (u32, u32) ! AbiError {
+    if color > LAST { fail invalid() }
+    return (u32(color) / 4, u32(color) % 4)
+}
+
+/// Distance between two opaque pixels. Equal distances favor the lower byte.
+pub enum ColorMatch {
+    /// Squared RGB differences weighted 30, 59, 11.
+    Fixed
+    /// Trade blue weight for red as the mean red channel increases.
+    RedMean
+}
+
+/// Caller-supplied RGB swatches for the opaque bytes 4 through 247, in order.
+pub struct Palette {
+    colors: List<u32>
+}
+
+impl Palette {
+    pub fn from_rgb(colors: List<u32>) -> Palette ! AbiError {
+        if colors.len() != 244 { fail invalid() }
+        for rgb in colors {
+            if rgb > 0xffffff { fail invalid() }
+        }
+        return Palette { colors: colors.copy() }
+    }
+
+    /// Expand the high shade of each base from 1 through 61 in packed order.
+    /// Scale each channel separately, rounding down.
+    pub fn from_bases(bases: List<u32>) -> Palette ! AbiError {
+        if bases.len() != 61 { fail invalid() }
+        var colors = List<u32>()
+        colors.reserve(244)
+        for rgb in bases {
+            if rgb > 0xffffff { fail invalid() }
+            for level in [180u32, 220, 255, 135] {
+                let r = (rgb >> 16) * level / 255
+                let g = ((rgb >> 8) & 255) * level / 255
+                let b = (rgb & 255) * level / 255
+                colors.push((r << 16) | (g << 8) | b)
+            }
+        }
+        return Palette { colors: colors }
+    }
+
+    /// Transparent bytes have no RGB. An unused color index is an error.
+    pub fn rgb(self, color: u8) -> u32? ! AbiError {
+        if color > LAST { fail invalid() }
+        if color < FIRST { return none }
+        return some(self.colors[usize(color - FIRST)])
+    }
+
+    /// Expand one byte to 0xAARRGGBB. Bytes 0 through 3 all become zero.
+    pub fn argb(self, color: u8) -> u32 ! AbiError {
+        let rgb = try self.rgb(color) else return 0
+        return 0xff000000u32 | rgb
+    }
+
+    /// Alpha below 128 maps to transparent. For opaque pixels minimize
+    /// weighted squared RGB distance, breaking ties by the lower byte.
+    pub fn nearest(self, rgb: u32, alpha: u8 = 255) -> u8 ! AbiError {
+        if rgb > 0xffffff { fail invalid() }
+        if alpha < 128 { return 0 }
+        return self.closest(rgb, ColorMatch.Fixed)
+    }
+
+    /// Convert one 0xAARRGGBB pixel. Alpha below 128 yields byte 0.
+    pub fn nearest_argb(self, pixel: u32, mode: ColorMatch = ColorMatch.Fixed) -> u8 {
+        if pixel < 0x80000000u32 { return 0 }
+        return self.closest(pixel & 0xffffff, mode)
+    }
+
+    /// Convert up to one map of pixels, for example a base for `Canvas.new`.
+    pub fn pack_argb(self, pixels: List<u32>, mode: ColorMatch = ColorMatch.Fixed) -> List<u8> ! AbiError {
+        if pixels.len() > PIXELS { fail invalid() }
+        var colors = List<u8>()
+        colors.reserve(pixels.len())
+        var known = Map<u32, u8>()
+        for pixel in pixels { colors.push(self.cached(pixel, mode, mut known)) }
+        return colors
+    }
+
+    // Share matches within this one conversion only. Opaque pixels with
+    // different alpha values and the same RGB use one entry.
+    fn cached(self, pixel: u32, mode: ColorMatch, known: mut Map<u32, u8>) -> u8 {
+        if pixel < 0x80000000u32 { return 0 }
+        let rgb = pixel & 0xffffff
+        if let color = known.get(rgb) { return color }
+        let color = self.closest(rgb, mode)
+        known.insert(rgb, color)
+        return color
+    }
+
+    fn closest(self, rgb: u32, mode: ColorMatch) -> u8 {
+        let (r, g, b) = channels(rgb)
+        var best = FIRST
+        var distance = i32.MAX
+        let red_mean = mode == ColorMatch.RedMean
+        let green = if red_mean { 2048 } else { 59 }
+        for (i, candidate) in self.colors.enumerate() {
+            // The other terms are nonnegative. On a tie the earlier swatch wins.
+            let dg = g - i32.wrap((candidate >> 8) & 255)
+            let green_cost = green * dg * dg
+            if green_cost >= distance { continue }
+            let cr = i32.wrap(candidate >> 16)
+            let dr = r - cr
+            let db = b - i32.wrap(candidate & 255)
+            // Scale the red-mean weights by 512 to keep the comparison
+            // exact. The sum is at most 4606 * 255 * 255, within i32.
+            let d = if red_mean {
+                let red = 1024 + r + cr
+                green_cost + red * dr * dr + (2558 - red) * db * db
+            } else {
+                green_cost + 30 * dr * dr + 11 * db * db
+            }
+            if d < distance {
+                best = u8.wrap(i) + FIRST
+                if d == 0 { break }
+                distance = d
+            }
+        }
+        return best
+    }
+}
+
+fn channels(rgb: u32) -> (i32, i32, i32) {
+    return (i32.wrap(rgb >> 16), i32.wrap((rgb >> 8) & 255), i32.wrap(rgb & 255))
+}
+
+fn valid(colors: List<u8>) -> bool {
+    for color in colors {
+        if color > LAST { return false }
+    }
+    return true
+}
+
+fn image_size(width: i32, height: i32, count: usize) -> bool {
+    return width > 0 and height > 0 and count <= PIXELS and i64(width) * i64(height) == i64.wrap(count)
+}
+
+/// One overlay. A transparent pixel hides the base. Removing that pixel
+/// exposes the base again. Only changes in what is visible dirty a map.
+pub struct Canvas {
+    base: List<u8>
+    layer: List<u8>
+    left: i32 = SIDE
+    top: i32 = SIDE
+    right: i32 = 0
+    bottom: i32 = 0
+}
+
+impl Canvas {
+    /// Start clean with a transparent base or exactly 16,384 packed colors. A
+    /// new viewer needs `snapshot` first, as a clean canvas has no changes.
+    pub fn new(base: List<u8> = []) -> Canvas ! AbiError {
+        if not base.is_empty() and (base.len() != PIXELS or not valid(base)) { fail invalid() }
+        var layer = List<u8>()
+        layer.reserve(PIXELS)
+        for _ in 0..PIXELS { layer.push(UNSET) }
+        return Canvas { base: base.copy(), layer: layer }
+    }
+
+    fn under(self, at: usize) -> u8 {
+        return if self.base.is_empty() { 0u8 } else { self.base[at] }
+    }
+
+    fn visible(self, at: usize) -> u8 {
+        let color = self.layer[at]
+        return if color == UNSET { self.under(at) } else { color }
+    }
+
+    /// The canvas and base have coordinates 0 through 127 on both axes.
+    pub fn base_pixel(self, x: i32, y: i32) -> u8? {
+        if not inside(x, y) { return none }
+        return some(self.under(usize.wrap(y * SIDE + x)))
+    }
+
+    /// None off the canvas or wherever this layer lets the base show.
+    pub fn layer_pixel(self, x: i32, y: i32) -> u8? {
+        if not inside(x, y) { return none }
+        let color = self.layer[usize.wrap(y * SIDE + x)]
+        return if color == UNSET { none } else { some(color) }
+    }
+
+    /// The resulting packed byte, or none off the canvas.
+    pub fn pixel(self, x: i32, y: i32) -> u8? {
+        if not inside(x, y) { return none }
+        return some(self.visible(usize.wrap(y * SIDE + x)))
+    }
+
+    fn write(mut self, x: i32, y: i32, color: u8) -> bool {
+        let at = usize.wrap(y * SIDE + x)
+        if self.layer[at] == color { return false }
+        let before = self.visible(at)
+        self.layer[at] = color
+        if before == self.visible(at) { return false }
+        self.touch(x, y)
+        return true
+    }
+
+    /// Set one pixel or give none to restore the base. Returns whether
+    /// the visible byte changed.
+    pub fn put(mut self, x: i32, y: i32, color: u8?) -> bool ! AbiError {
+        if let byte = color {
+            if byte > LAST { fail invalid() }
+        }
+        if not inside(x, y) { return false }
+        return self.write(x, y, color ?? UNSET)
+    }
+
+    /// Fill a clipped rectangle. Negative sizes are invalid.
+    pub fn fill(mut self, x: i32, y: i32, width: i32, height: i32, color: u8?) -> bool ! AbiError {
+        if width < 0 or height < 0 { fail invalid() }
+        if let byte = color {
+            if byte > LAST { fail invalid() }
+        }
+        let (x0, x1) = clipped(x, width)
+        let (y0, y1) = clipped(y, height)
+        var changed = false
+        for row in y0..y1 {
+            for col in x0..x1 {
+                if self.write(col, row, color ?? UNSET) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    /// Draw row-major packed bytes, clipping at every edge. Check the entire
+    /// source, at most 16,384 bytes, before touching any destination pixel.
+    pub fn draw(mut self, x: i32, y: i32, width: i32, height: i32, colors: List<u8>) -> bool ! AbiError {
+        if not image_size(width, height, colors.len()) or not valid(colors) { fail invalid() }
+        let (x0, x1) = clipped(x, width)
+        let (y0, y1) = clipped(y, height)
+        var changed = false
+        for row in y0..y1 {
+            for col in x0..x1 {
+                let source = usize.wrap((row - y) * width + (col - x))
+                if self.write(col, row, colors[source]) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    /// Draw row-major 0xAARRGGBB pixels. Validate the dimensions before
+    /// clipping, then match only visible pixels. Low alpha hides the base.
+    pub fn draw_argb(mut self, x: i32, y: i32, width: i32, height: i32, pixels: List<u32>, palette: Palette, mode: ColorMatch = ColorMatch.Fixed) -> bool ! AbiError {
+        if not image_size(width, height, pixels.len()) { fail invalid() }
+        let (x0, x1) = clipped(x, width)
+        let (y0, y1) = clipped(y, height)
+        var known = Map<u32, u8>()
+        var changed = false
+        for row in y0..y1 {
+            for col in x0..x1 {
+                let source = usize.wrap((row - y) * width + (col - x))
+                let color = palette.cached(pixels[source], mode, mut known)
+                if self.write(col, row, color) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    fn area(self, x: i32, y: i32, right: i32, bottom: i32) -> Patch {
+        var colors = List<u8>()
+        colors.reserve(usize.wrap((right - x) * (bottom - y)))
+        for row in y..bottom {
+            for col in x..right {
+                colors.push(self.visible(usize.wrap(row * SIDE + col)))
+            }
+        }
+        return Patch { x: u8.wrap(x), y: u8.wrap(y), width: u8.wrap(right - x), height: u8.wrap(bottom - y), colors: colors }
+    }
+
+    /// A complete view for a new viewer. Does not consume pending changes.
+    pub fn snapshot(self) -> Patch {
+        return self.area(0, 0, SIDE, SIDE)
+    }
+
+    /// The bounding rectangle of all visible changes since the last
+    /// acknowledgement, including the intervening pixels as the canvas has them,
+    /// not as the saved map does.
+    pub fn changes(self) -> Patch? {
+        if self.left >= self.right { return none }
+        return some(self.area(self.left, self.top, self.right, self.bottom))
+    }
+
+    /// Acknowledge a patch after sending it to all intended viewers. Whatever
+    /// it doesn't show as the canvas looks now stays pending.
+    pub fn acknowledge(mut self, patch: Patch) {
+        let (left, top, right, bottom) = (self.left, self.top, self.right, self.bottom)
+        self.left = SIDE
+        self.top = SIDE
+        self.right = 0
+        self.bottom = 0
+        if left >= right { return }
+        for y in top..bottom {
+            for x in left..right {
+                if patch.pixel(x, y) != some(self.visible(usize.wrap(y * SIDE + x))) { self.touch(x, y) }
+            }
+        }
+    }
+
+    fn touch(mut self, x: i32, y: i32) {
+        self.left = self.left.min(x)
+        self.top = self.top.min(y)
+        self.right = self.right.max(x + 1)
+        self.bottom = self.bottom.max(y + 1)
+    }
+}
+
+fn inside(x: i32, y: i32) -> bool {
+    return x >= 0 and x < SIDE and y >= 0 and y < SIDE
+}
+
+// Widen before adding, including rectangles entirely outside the canvas.
+fn clipped(start: i32, size: i32) -> (i32, i32) {
+    let end = (i64(start) + i64(size)).max(0).min(i64(SIDE))
+    return (start.max(0).min(SIDE), i32.wrap(end))
+}
+
+/// A visible rectangle, left to right then top to bottom.
+pub struct Patch {
+    pub x: u8
+    pub y: u8
+    pub width: u8
+    pub height: u8
+    pub colors: List<u8>
+}
+
+// The SDK has no packet-name lookup. Keep the one supported ID next to
+// its protocol and check both against the server in the viewer test.
+const PROTOCOL: u32 = 779
+const MAP_ITEM_DATA: u32 = 53
+
+/// Vanilla names in protocol 779's map decoration registry. A raw packet
+/// cannot check whether the viewer knows a plugin's additional types.
+const MARKER_NAMES: [str; 40] = [
+    "minecraft:player", "minecraft:frame", "minecraft:red_marker", "minecraft:blue_marker",
+    "minecraft:target_x", "minecraft:target_point", "minecraft:player_off_map", "minecraft:player_off_limits",
+    "minecraft:mansion", "minecraft:monument", "minecraft:banner_white", "minecraft:banner_orange",
+    "minecraft:banner_magenta", "minecraft:banner_light_blue", "minecraft:banner_yellow", "minecraft:banner_lime",
+    "minecraft:banner_pink", "minecraft:banner_gray", "minecraft:banner_light_gray", "minecraft:banner_cyan",
+    "minecraft:banner_purple", "minecraft:banner_blue", "minecraft:banner_brown", "minecraft:banner_green",
+    "minecraft:banner_red", "minecraft:banner_black", "minecraft:red_x", "minecraft:village_desert",
+    "minecraft:village_plains", "minecraft:village_savanna", "minecraft:village_snowy", "minecraft:village_taiga",
+    "minecraft:jungle_temple", "minecraft:swamp_hut", "minecraft:trial_chambers", "minecraft:abandoned_camp",
+    "minecraft:ancient_city", "minecraft:desert_pyramid", "minecraft:mineshaft", "minecraft:ocean_ruin_warm",
+]
+
+/// Vanilla marker keys in registry order for this protocol.
+pub fn marker_names() -> List<String> {
+    var names = List<String>()
+    for name in MARKER_NAMES { names.push(String(name)) }
+    return names
+}
+
+/// The SDK bounds each replacement, including labels on repeated markers.
+pub const MAX_MARKERS: usize = 256
+pub const MAX_LABEL_BYTES: usize = 65535
+
+/// A checked type for a viewer's map marker.
+pub struct MarkerKind {
+    id: u8
+}
+
+impl MarkerKind {
+    /// Resolve a namespaced vanilla key such as `minecraft:red_x`.
+    pub fn named(key: String) -> MarkerKind ! AbiError {
+        for i in 0..MARKER_NAMES.len() {
+            if key == MARKER_NAMES[i] { return MarkerKind { id: u8.wrap(i) } }
+        }
+        fail invalid()
+    }
+}
+
+/// A marker on the map itself. Coordinates run from -128 to 127 in half
+/// pixels from the center. Rotation is a sixteenth of a turn, 0 to 15.
+pub struct Marker {
+    pub kind: MarkerKind
+    pub x: i32
+    pub y: i32
+    pub rotation: i32 = 0
+    /// Literal text. All labels together can take 65535 modified UTF-8 bytes.
+    pub label: String? = none
+}
+
+// A present list replaces all markers, including the server's. A present
+// empty list clears them. Each of the supported types fits in one VarInt byte.
+fn write_markers(body: mut List<u8>, markers: List<Marker>) ! AbiError {
+    if markers.len() > MAX_MARKERS { fail invalid() }
+    body.push(1)
+    varint(mut body, u32.wrap(markers.len()))
+    var remaining = MAX_LABEL_BYTES
+    for marker in markers {
+        if usize(marker.kind.id) >= MARKER_NAMES.len() or marker.rotation < 0 or marker.rotation > 15 { fail invalid() }
+        if marker.x < -128 or marker.x > 127 or marker.y < -128 or marker.y > 127 { fail invalid() }
+        body.push(marker.kind.id)
+        body.push(u8.wrap(marker.x))
+        body.push(u8.wrap(marker.y))
+        body.push(u8.wrap(marker.rotation))
+        if let label = marker.label {
+            if label.len() > remaining { fail invalid() }
+            let size = mutf8.encoded_len(label)
+            if size > remaining { fail invalid() }
+            remaining -= size
+            body.push(1)
+            encode_any(Tag.String(label.copy()), mut body)
+        } else { body.push(0) }
+    }
+}
+
+fn map_header(token: u64, id: i32, scale: u32, locked: bool, pixels: usize) -> List<u8> ! AbiError {
+    if scale > 4 { fail invalid() }
+    var protocol = 0u32
+    _ = try checked(abi.server_protocol(token, mut protocol))
+    if protocol != PROTOCOL { fail AbiError { code: STATUS_PROTOCOL_MISMATCH } }
+    var body = List<u8>()
+    body.reserve(pixels + 16)
+    varint(mut body, u32.wrap(id))
+    body.push(u8.wrap(scale))
+    body.push(if locked { 1u8 } else { 0u8 })
+    return body
+}
+
+/// Replace the markers on one connection without touching pixels. Pass an
+/// empty list to clear them. Requires `raw_packets` and protocol 779.
+pub fn send_markers<C: LiveCtx>(ctx: C, connection: Connection, id: i32, scale: u32, locked: bool, markers: List<Marker>) ! AbiError {
+    let token = ctx.live_token()
+    var body = try map_header(token, id, scale, locked, 0)
+    try write_markers(mut body, markers)
+    body.push(0)
+    _ = try checked(abi.packet_send(token, connection.raw, PROTOCOL_STATE_PLAY, MAP_ITEM_DATA, body))
+}
+
+impl Patch {
+    fn pixel(self, x: i32, y: i32) -> u8? {
+        let (col, row) = (x - i32(self.x), y - i32(self.y))
+        if col < 0 or row < 0 or col >= i32(self.width) or row >= i32(self.height) { return none }
+        let at = usize.wrap(row * i32(self.width) + col)
+        return if at < self.colors.len() { some(self.colors[at]) } else { none }
+    }
+
+    fn fits(self) -> bool {
+        if self.width == 0 or self.height == 0 or i32(self.x) + i32(self.width) > SIDE or i32(self.y) + i32(self.height) > SIDE { return false }
+        return self.colors.len() == usize(self.width) * usize(self.height)
+    }
+
+    /// Export this rectangle in row order as 0xAARRGGBB pixels, with alpha
+    /// 0 or 255. Keep `colors` to preserve the exact transparent shades.
+    pub fn argb(self, palette: Palette) -> List<u32> ! AbiError {
+        if not self.fits() { fail invalid() }
+        var pixels = List<u32>()
+        pixels.reserve(self.colors.len())
+        for color in self.colors { pixels.push(try palette.argb(color)) }
+        return pixels
+    }
+
+    /// Queue a play update for one connection and keep every decoration.
+    /// Requires `raw_packets` and protocol 779.
+    pub fn send<C: LiveCtx>(self, ctx: C, connection: Connection, id: i32, scale: u32, locked: bool) ! AbiError {
+        try self.send_update(ctx, connection, id, scale, locked, false, [])
+    }
+
+    /// Replace the markers and pixels in one update. An empty list clears
+    /// the viewer's markers, including those the server sent.
+    pub fn send_with_markers<C: LiveCtx>(self, ctx: C, connection: Connection, id: i32, scale: u32, locked: bool, markers: List<Marker>) ! AbiError {
+        try self.send_update(ctx, connection, id, scale, locked, true, markers)
+    }
+
+    fn send_update<C: LiveCtx>(self, ctx: C, connection: Connection, id: i32, scale: u32, locked: bool, replace: bool, markers: List<Marker>) ! AbiError {
+        if not self.fits() or not valid(self.colors) { fail invalid() }
+        let token = ctx.live_token()
+        var body = try map_header(token, id, scale, locked, self.colors.len())
+        if replace { try write_markers(mut body, markers) } else { body.push(0) }
+        body.push(self.width)
+        body.push(self.height)
+        body.push(self.x)
+        body.push(self.y)
+        varint(mut body, u32.wrap(self.colors.len()))
+        body.extend(self.colors)
+        _ = try checked(abi.packet_send(token, connection.raw, PROTOCOL_STATE_PLAY, MAP_ITEM_DATA, body))
+    }
+}
+
+fn varint(out: mut List<u8>, value: u32) {
+    var n = value
+    while n >= 128 {
+        out.push(u8.wrap(n) | 128u8)
+        n = n >> 7
+    }
+    out.push(u8.wrap(n))
+}

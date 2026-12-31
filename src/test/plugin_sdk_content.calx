@@ -3,24 +3,25 @@
 /// the struct says: a block's template, its properties' values and its default state from the
 /// fields' defaults, at the limits of each integer type too, and every key of an item's and an
 /// entity type's definition from their fields. The keys the SDK takes are the keys the host reads,
-/// and the keys `read_def` reads.
+/// and the keys `read_def` reads. The plugin guide's example of an entity type is built word for word
+/// and loads beside it (CAL-3134).
 module test.plugin_sdk_content
 
 import nbt.tag.{Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
-import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM}
-import plugin.registries.{Def, ENTITY_CALLBACKS, ENTITY_KEYS, ITEM_KEYS}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM}
+import plugin.registries.{Def, ENTITY_CALLBACKS, ENTITY_KEYS, FLUID_KEYS, ITEM_KEYS}
 import registry.registries.{Registries, builtin_registries}
 import server.i18n.{Locale}
 import std.env.{variable}
 import std.fs.{current_dir, read_text, remove_dir_all, temp_dir}
 import std.path.{join}
 import test.support.plugin_fixture.{build_plugin, run_child}
-import world.callbacks.{ENTITY_HURT, ENTITY_TICK}
+import world.callbacks.{ENTITY_HURT, ENTITY_TICK, ITEM_CALLBACK_NAMES}
 
 const CONTENT: str = ##"
-import calcite.attrs.{block, entity, item, plugin}
+import calcite.attrs.{block, entity, fluid, item, plugin}
 
 @plugin(id: "content", name: "Content", version: "1.0.0")
 pub struct Content {
@@ -32,6 +33,8 @@ pub struct Content {
     wisp: Wisp
     marker: Marker
     plank: Plank
+    syrup: Syrup
+    mist: Mist
 }
 
 @block("content:lamp", template: "minecraft:redstone_lamp")
@@ -70,11 +73,13 @@ pub struct Forms {
 
 @item("content:lamp")
 pub struct LampItem {
+    pub reloadable: bool = true
     pub max_stack: i32 = 0X1_0
     pub components: String? = some("\{'minecraft:rarity': 'rare'\}")
     pub block: String = "content\u{3a}lamp"
     pub base: String = "minecraft:glowstone"
     pub creative: bool = false
+    pub can_fit_inside_container: bool? = some(false)
 }
 
 @entity("content:wisp")
@@ -103,6 +108,23 @@ pub struct Plank {
     pub width: f32 = 1.5f32
     pub height: f32 = 0.0f32
 }
+
+@fluid("content:syrup")
+pub struct Syrup {
+    pub block: String = "content:syrup"
+    pub bucket: String = "content:syrup_bucket"
+    pub tick_rate: i32 = 25
+    pub spread: i32 = 3
+    pub slope_distance: i32 = 3
+    pub source_conversion: bool = false
+    pub turns_lava: List<String> = ["minecraft:obsidian", "minecraft:oak_log[axis=x]"]
+    pub physics: String = "water"
+    pub fall_distance: f32 = 0.25f32
+    pub translation_key: String? = some("custom.syrup.key")
+}
+
+@fluid("content:mist")
+pub struct Mist {}
 "##
 
 fn strings(xs: List<str>) -> List<String> {
@@ -163,8 +185,9 @@ fn keys_in(text: String, keys: mut List<String>) {
 // and those the `read_…(m)` helpers it calls read.
 fn read_keys(host: String, registry: str) -> List<String> {
     let mark = "registry == {registry} \{"
-    let from = host.find(mark) ?? panic("no branch for {registry} in read_def")
-    let rest = host[from + mark.len()..].copy()
+    let reader = host.find("fn read_def(") ?? panic("no fn read_def")
+    let from = host[reader..].find(mark) ?? panic("no branch for {registry} in read_def")
+    let rest = host[reader + from + mark.len()..].copy()
     let end = rest.find("\} else if registry ==") ?? panic("no end to the branch for {registry}")
     let branch = rest[..end].copy()
     var keys = List<String>()
@@ -213,20 +236,34 @@ fn same_keys() {
     for k in ENTITY_KEYS {
         host_entities.push(String(k))
     }
+    var host_fluids = List<String>()
+    for k in FLUID_KEYS {
+        host_fluids.push(String(k))
+    }
     var host_callbacks = List<String>()
     for k in ENTITY_CALLBACKS {
         host_callbacks.push(String(k))
     }
+    var host_item_callbacks = List<String>()
+    for k in ITEM_CALLBACK_NAMES {
+        host_item_callbacks.push(String(k))
+    }
+    let item_callbacks = sdk_keys(attrs.copy(), "item_callbacks")
+    assert(item_callbacks == host_item_callbacks, "@item's callbacks {item_callbacks} are the host's {host_item_callbacks}")
     let items = sdk_keys(attrs.copy(), "item_keys")
     let entities = sdk_keys(attrs.copy(), "entity_keys")
+    let fluids = sdk_keys(attrs.copy(), "fluid_keys")
     let callbacks = sdk_keys(attrs, "entity_callbacks")
     assert(items == host_items, "@item's keys {items} are the host's {host_items}")
     assert(entities == host_entities, "@entity's keys {entities} are the host's {host_entities}")
+    assert(fluids == host_fluids, "@fluid's keys {fluids} are the host's {host_fluids}")
     assert(callbacks == host_callbacks, "@entity's callbacks {callbacks} are the host's {host_callbacks}")
     let item_reads = read_keys(host.copy(), "REGISTRY_ITEM")
-    let entity_reads = read_keys(host, "REGISTRY_ENTITY_TYPE")
+    let entity_reads = read_keys(host.copy(), "REGISTRY_ENTITY_TYPE")
+    let fluid_reads = read_keys(host, "REGISTRY_FLUID")
     assert(same_names(item_reads.copy(), host_items.copy()), "read_def reads {item_reads} for an item, and ITEM_KEYS is {host_items}")
     assert(same_names(entity_reads.copy(), host_entities.copy()), "read_def reads {entity_reads} for an entity type, and ENTITY_KEYS is {host_entities}")
+    assert(same_names(fluid_reads.copy(), host_fluids.copy()), "read_def reads {fluid_reads} for a fluid, and FLUID_KEYS is {host_fluids}")
 }
 
 // The property `at` of `b` is `name` with `values`.
@@ -235,13 +272,25 @@ fn property(props: List<(String, List<String>)>, at: usize, name: str, values: L
     assert(got == name and have == strings(values), "property {at}: {got} {have}, not {name} {values}")
 }
 
+// The example in the guide's page on registries that declares the plugin `id`.
+fn guide_example(id: str) -> String {
+    let page = read_text(join(current_dir()!, "docs/plugins/registries.md"))! ?? panic("registries.md isn't UTF-8")
+    for part in page.replace("\r\n", "\n").split("```calx\n") {
+        let end = part.find("```") else continue
+        if part[..end].contains("@plugin(id: \"{id}\"") {
+            return part[..end].copy()
+        }
+    }
+    panic("registries.md has no example of a plugin {id}")
+}
+
 fn exercise(dir: String) {
-    let settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["content"] }
+    let settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["content", "wisps"] }
     var host = PluginHost.boot(settings, [], some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
-    assert(host.load_order == [String("content")], "the plugin loads: {host.load_order}")
+    assert(host.load_order == [String("content"), String("wisps")], "both plugins load: {host.load_order}")
     let custom = host.bindings.custom.value.copy()
 
     let lamp = custom.named(REGISTRY_BLOCK, "content:lamp") ?? panic("no content:lamp block")
@@ -280,11 +329,13 @@ fn exercise(dir: String) {
 
     let item = custom.named(REGISTRY_ITEM, "content:lamp") ?? panic("no content:lamp item")
     let Def.Item(i) = item.def else panic("content:lamp isn't an item")
+    assert(i.reloadable and not i.retired, "the item opts in to replacement")
     assert(i.max_stack == 16 and i.block == some(String("content:lamp")), "the item's max_stack and block: {i.max_stack}")
     let components = i.components.copy() ?? panic("the item's components")
     let Tag.Compound(cm) = components else panic("the item's components aren't a compound")
     assert(cm.contains("minecraft:rarity"), "the item's components")
     assert(i.base == some(String("minecraft:glowstone")) and not i.creative, "the item's base and creative")
+    assert(i.can_fit_inside_container == some(false), "the item's container eligibility")
 
     let wisp = custom.named(REGISTRY_ENTITY_TYPE, "content:wisp") ?? panic("no content:wisp entity type")
     let Def.Entity(w) = wisp.def else panic("content:wisp isn't an entity type")
@@ -305,6 +356,23 @@ fn exercise(dir: String) {
     let plank = custom.named(REGISTRY_ENTITY_TYPE, "content:plank") ?? panic("no content:plank entity type")
     let Def.Entity(pl) = plank.def else panic("content:plank isn't an entity type")
     assert(pl.width == 1.5f32 and pl.height == 0.0f32 and pl.eye_height == 0.0f32, "the flat type's size: {pl.width} {pl.height} {pl.eye_height}")
+
+    let syrup = custom.named(REGISTRY_FLUID, "content:syrup") ?? panic("no content:syrup fluid")
+    let Def.Fluid(sy) = syrup.def else panic("content:syrup isn't a fluid")
+    assert(sy.block == some(String("content:syrup")) and sy.bucket == some(String("content:syrup_bucket")), "the fluid's block and bucket")
+    assert(sy.tick_rate == 25 and sy.spread == 3 and sy.slope_distance == 3 and not sy.source_conversion, "the fluid's flow: {sy.tick_rate} {sy.spread} {sy.slope_distance} {sy.source_conversion}")
+    assert(sy.turns_lava == [String("minecraft:obsidian"), String("minecraft:oak_log[axis=x]")], "the fluid's turns_lava: {sy.turns_lava}")
+    assert(sy.physics == some(String("water")) and sy.fall_distance == some(0.25f32), "the fluid's physics and fall_distance")
+    assert(sy.translation_key == some(String("custom.syrup.key")), "the fluid's translation key")
+    let mist = custom.named(REGISTRY_FLUID, "content:mist") ?? panic("no content:mist fluid")
+    let Def.Fluid(mi) = mist.def else panic("content:mist isn't a fluid")
+    assert(mi.block == none and mi.bucket == none and mi.tick_rate == 5 and mi.spread == 4 and mi.slope_distance == 4 and mi.source_conversion, "the fluid's defaults")
+    assert(mi.physics == some(String("none")) and mi.fall_distance == none and mi.translation_key == none, "the fluid's other defaults")
+
+    // The guide's wisp is shown as an interaction entity, whose data says how big it is: 1 by 1.
+    let guide_wisp = custom.resolve(REGISTRY_ENTITY_TYPE, "wisps:wisp") ?? panic("wisps:wisp has no ID")
+    let guide_data = custom.entity_data(guide_wisp, JavaHashMap<String, Tag>(), true)!
+    assert(guide_data == [8u8, 3, 63, 128, 0, 0, 9, 3, 63, 128, 0, 0, 255], "the guide's wisp's synced data: {guide_data}")
 }
 
 pub fn main() {
@@ -316,10 +384,10 @@ pub fn main() {
     let dir = temp_dir()!
     if not build_plugin(dir.copy(), "content", CONTENT, "\"registries\"") {
         remove_dir_all(dir)!
-        println("no calx, so the SDK content checks are skipped")
         println("ok")
         return
     }
+    assert(build_plugin(dir.copy(), "wisps", guide_example("wisps"), "\"registries\""), "building the guide's wisp needs calx")
     // Windows keeps a native plugin's library mapped till the process that loaded it exits.
     run_child("plugin_sdk_content", "CALCITE_SDK_CONTENT_DIR", dir)
     println("ok")

@@ -10,11 +10,11 @@ description: Putting a plugin's new version in place on a running server with /p
 ## What happens
 
 1. The command answers at once. The new version is made ready off the tick: the host finds the plugin's file by its ID, checks it and decides its capabilities as a start does, and extracts, builds or copies its native library, or compiles its WASM module.
-2. At the end of a tick, the old version's `on_unload` runs, then the new version's `on_load`.
+2. At the end of a tick, the old version's [live instance](live-instance.md#the-life-of-an-instance), if it has one, gets `save` and `stop`. Then its `on_unload` runs, and the new version's `on_load`.
 3. If that succeeds, the new version takes the old one's place in the load order. Its `@on_reload` function runs with the version it replaced, and players get the new command tree.
 4. Operators are told it reloaded, from which version to which, and how long the swap took, or why it didn't.
 
-If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
+If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails. Its live instance gets `start` again.
 
 ## What the new version keeps
 
@@ -26,6 +26,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
 | The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal and path edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call, and a malus or path type it no longer sets goes back to vanilla's at the next tick. |
 | Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
+| | The memory of its [live instance](live-instance.md#the-life-of-an-instance), which is told to save first. |
 | | Its virtual objects. They're removed from every player once the new version has loaded. |
 
 The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now. The defaults the new version writes to it are saved once it takes over, so a version refused after its `on_load` leaves the file as it was.
@@ -65,8 +66,8 @@ The server refuses a reload, and the old version runs on, where:
 - the plugin is the local identity provider in use, or is translating a live connection;
 - crashes have put the plugin in quarantine, or a native plugin has been reloaded 32 times in this run;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
-- the plugin generates terrain, changes network hooks, removes or replaces custom registry entries, or adds entries while the default registry policy is in use;
-- the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
+- the plugin generates terrain, changes network hooks or makes a registry change the operator's policy disallows.
+- the new version is granted other capabilities or is trusted differently, names another data folder, or its bundle ships another data pack;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
 - the new version drops a field of an event the plugin defines, or changes a field's type or whether it's mutable;
@@ -74,9 +75,11 @@ The server refuses a reload, and the old version runs on, where:
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
+With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
+
 The old version runs `on_unload` before the replacement runs `on_load`. If the replacement's registrations or service exports are incompatible, or the workers cannot switch to the new registries, the old version resumes with its registrations and services.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removals, replacements and network-hook changes still require `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. A plugin can also replace, retire or restore its own items with a vanilla base. Other changes to existing entries, apart from the plugin's own recipes, and changes to network hooks still require `/restart`. Reloads are refused while recording or replaying.
 
 ## Native libraries
 

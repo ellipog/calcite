@@ -11,7 +11,7 @@ module directory.blobs
 
 import std.bytes.{from_hex, hex}
 import std.crypto.{random_bytes}
-import std.fs.{FsError, Kind, create_new, kind, make_dir_all, open_read, remove_file, rename_synced}
+import std.fs.{File, FsError, Kind, append, create_new, kind, make_dir_all, metadata, open, open_read, remove_file, rename_synced}
 import std.hash.{Algorithm, file_digest, sha256}
 import std.sqlite.{SqliteError}
 
@@ -36,6 +36,8 @@ pub enum BlobError {
     Busy
     /// The cache's folder holds something the cache didn't make.
     NotACache
+    /// A file is still there after its removal.
+    StillThere
     /// The operator's settings can't be used: why.
     Settings(String)
 }
@@ -65,6 +67,7 @@ impl BlobError {
             BlobError.Index(e) => "cache index: {e}",
             BlobError.Busy => String("another process has the cache open"),
             BlobError.NotACache => String("the cache's folder holds files the cache didn't make"),
+            BlobError.StillThere => String("the file is still there after its removal"),
             BlobError.Settings(why) => why.copy(),
         }
     }
@@ -78,14 +81,60 @@ pub interface BlobBackend {
     /// fails with `Mismatch`, and a longer blob with `TooLarge`; neither gives any bytes.
     fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError
 
+    /// Whether the blob, `size` bytes long, is stored, without holding or fetching its bytes. A
+    /// remote store is only asked for its length, so `get` is what says its bytes are right.
+    /// Anything else found under its name fails as `get` does.
+    fn is_stored(self, digest: String, size: u64) -> bool ! BlobError
+
+    /// Whether a file is stored under the blob's name, for a HEAD (CAL-2098). A damaged one is,
+    /// since neither its bytes nor its length are checked. None when a remote store's answer
+    /// doesn't say, as one that takes no HEAD, so that only `get` tells.
+    fn has_file(self, digest: String) -> bool? ! BlobError
+
     /// Stores the file at `from`, whose SHA-256 must be `digest`, as that blob, then removes
     /// `from`. `from` goes only once the blob is stored whole. A blob already stored with these
     /// bytes counts as stored; any other file under its name fails with `Mismatch` and stays.
-    fn take(self, digest: String, from: String) ! BlobError
+    /// False when it's stored and the part it was sent in may still be there (`remove_part`).
+    fn take(self, digest: String, from: String) -> bool ! BlobError
+
+    /// Whether a file is sent in a part of its own first, which an upload that fails or is cut
+    /// short can leave behind.
+    fn sends_parts(self) -> bool {
+        return false
+    }
+
+    /// Removes the part the file `name`, `<sha256>.<calcite|png|jpg|webm>`, was sent in, which
+    /// is never served (CAL-2770). True once it's gone, also when it was never there.
+    fn remove_part(self, name: String) -> bool ! BlobError {
+        _ = name
+        return true
+    }
 
     /// Removes the blob, for a release taken down (CAL-2284). Nothing stored under its name
     /// counts as removed.
     fn remove(self, digest: String) ! BlobError
+}
+
+/// Something the operator should know of that isn't an error to whoever asked (CAL-1960).
+pub enum BlobNote {
+    /// Something other than the blob is stored under this name, so it's neither served, staged
+    /// nor published until that's removed.
+    Occupied(String)
+    /// What this names couldn't be kept in the cache, and why, in English. It's served all the
+    /// same, and read from the origin again the next time.
+    Unkept(String, String)
+    /// The image or trailer of this name, `media/<sha256>.<png|jpg|webm>`, was public and isn't
+    /// any more, since an admin took it down (CAL-2115), or revoked or took down the last release
+    /// it was shown with (CAL-2817). Caches in front of the media host may have it for a year.
+    Hidden(String)
+}
+
+/// Hands `note` to `notes`, when something takes them.
+pub fn tell(notes: Sender<BlobNote>?, note: own BlobNote) {
+    if let to = notes.copy() {
+        var out = to
+        out.send(note)
+    }
 }
 
 /// The type of a listing's media: an image the directory encoded again (CAL-1954), or a trailer
@@ -143,7 +192,15 @@ pub fn media_key(key: String) -> (String, MediaType)? {
     return if canonical_digest(digest.copy()) { some((digest, ty)) } else { none }
 }
 
-/// Where an image is served from.
+/// Where an image is kept.
+pub enum MediaPlace {
+    /// In a file on this machine, to stream.
+    File(String)
+    /// On the remote store alone, to be fetched first.
+    Away
+}
+
+/// Where an image or a blob is served from.
 pub enum MediaCopy {
     /// A file on this machine, to stream.
     File(String)
@@ -162,7 +219,7 @@ pub interface MediaOrigin {
 
     /// Stores the file at `from`, whose SHA-256 must be `digest`, as that image, then removes
     /// `from`. As `BlobBackend.take` otherwise.
-    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError
+    fn take_media(self, digest: String, ty: MediaType, from: String) -> bool ! BlobError
 
     /// Removes the image. Nothing stored under its name counts as removed.
     fn remove_media(self, digest: String, ty: MediaType) ! BlobError
@@ -231,23 +288,38 @@ pub fn file_is(path: String, digest: String) -> bool ! BlobError {
     return hex(try file_digest(Algorithm.Sha256, path)) == digest
 }
 
-/// Puts `bytes` at `dest` whole or not at all: written to `temp`, synced, then moved over with a
-/// synced rename. `temp` must be on `dest`'s volume and named so nothing reads it as `dest`. A
-/// file left at `temp` by an earlier writer that stopped partway is removed first.
-pub fn write_whole(temp: String, dest: String, bytes: own List<u8>) ! FsError {
+/// Makes a new file at `temp` hold `bytes`, on the disk when this returns, for a synced rename to
+/// move into place. A file an earlier writer that stopped partway left there is removed first, and
+/// one that fails leaves nothing.
+pub fn write_synced(temp: String, bytes: List<u8>) ! FsError {
     if try kind(temp.copy()) == some(Kind.File) {
         try remove_file(temp.copy())
     }
-    let file = try create_new(temp.copy(), 0o600)
-    if let err(e) = file.write_parts([(0u64, bytes)], true) {
+    let made = try create_new(temp.copy(), 0o600)
+    if let err(e) = filled(made, temp.copy(), bytes) {
+        if let err(_) = remove_file(temp) {}
+        fail e
+    }
+}
+
+// Puts `bytes` in the empty file `made` at `path`. `append` takes bytes its caller keeps, where
+// `File` would need a copy of a whole bundle (CLX-838).
+fn filled(made: own File, path: String, bytes: List<u8>) ! FsError {
+    try made.close()
+    try append(path.copy(), bytes)
+    let file = try open(path)
+    if let err(e) = file.sync() {
         if let err(_) = file.close() {}
-        if let err(_) = remove_file(temp) {}
         fail e
     }
-    if let err(e) = file.close() {
-        if let err(_) = remove_file(temp) {}
-        fail e
-    }
+    try file.close()
+}
+
+/// Puts `bytes` at `dest` whole or not at all: written to `temp` as `write_synced` does, then moved
+/// over with a synced rename. `temp` must be on `dest`'s volume and named so nothing reads it as
+/// `dest`.
+pub fn write_whole(temp: String, dest: String, bytes: List<u8>) ! FsError {
+    try write_synced(temp.copy(), bytes)
     if let err(e) = rename_synced(temp.copy(), dest) {
         if let err(_) = remove_file(temp) {}
         fail e
@@ -277,6 +349,14 @@ impl DiskBlobs {
             }
         }
         return DiskBlobs { root: root.copy() }
+    }
+
+    /// The file that holds the blob, to stream it from, or none when nothing is there. It isn't
+    /// read here, so it's for a blob `get` has just given.
+    pub fn blob_file(self, digest: String) -> String? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        let path = "{self.root}/{name}"
+        return if try kind(path.copy()) == some(Kind.File) { some(path) } else { none }
     }
 
     /// The file that holds the image, to stream it from, or none when nothing is there. It was
@@ -314,9 +394,26 @@ impl BlobBackend for DiskBlobs {
         return try read_checked("{self.root}/{name}", digest, limit)
     }
 
-    fn take(self, digest: String, from: String) ! BlobError {
+    // Read a part at a time, so a damaged blob shows here too.
+    fn is_stored(self, digest: String, size: u64) -> bool ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        let path = "{self.root}/{name}"
+        let found = try kind(path.copy()) else return false
+        if found != Kind.File or (try metadata(path.copy())).size != size or not try file_is(path, digest) {
+            fail BlobError.Mismatch
+        }
+        return true
+    }
+
+    fn has_file(self, digest: String) -> bool? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        return some(try kind("{self.root}/{name}") == some(Kind.File))
+    }
+
+    fn take(self, digest: String, from: String) -> bool ! BlobError {
         let name = blob_path(digest) else fail BlobError.BadDigest
         try move_checked(from, "{self.root}/{name}", digest)
+        return true
     }
 
     fn remove(self, digest: String) ! BlobError {
@@ -334,9 +431,10 @@ impl MediaOrigin for DiskBlobs {
         return try read_checked("{self.root}/{name}", digest, limit)
     }
 
-    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
+    fn take_media(self, digest: String, ty: MediaType, from: String) -> bool ! BlobError {
         let name = media_path(digest, ty) else fail BlobError.BadDigest
         try move_checked(from, "{self.root}/{name}", digest)
+        return true
     }
 
     fn remove_media(self, digest: String, ty: MediaType) ! BlobError {

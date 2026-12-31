@@ -14,15 +14,18 @@
 ///   each time it's served, since it's streamed from its file (CAL-1954).
 /// - An entry is listed before its file is moved into place, and its file is removed before it's
 ///   unlisted. A fill writes to `incoming/`, syncs, then renames into `blobs/`, so a fill that
-///   stops partway leaves nothing under a blob's name. A fill that fails leaves nothing, and the
-///   checked bytes are still served.
+///   stops partway leaves nothing under a blob's name. A fill that fails leaves nothing, the
+///   checked bytes are still served, and the operator hears why (CAL-1960).
+/// - An image that isn't here is read from the origin and written to `incoming/` by a
+///   `MediaFetcher`, which can wait for the origin on another thread, and `keep_media` makes it an
+///   entry (CAL-2114). Only the cache's own thread touches anything else in the folder.
 /// - Opening clears `incoming/`, removes files in `blobs/` that aren't listed, and drops entries
 ///   whose file is gone or has the wrong length, and listed bytes stay within the bound.
 module directory.blob_cache
 
-import directory.blobs.{BlobBackend, BlobError, MediaCopy, MediaOrigin, MediaType, blob_path, media_key, media_path, read_checked, temp_suffix, write_whole}
+import directory.blobs.{BlobBackend, BlobError, BlobNote, MediaCopy, MediaOrigin, MediaType, blob_path, media_key, media_path, read_checked, tell, temp_suffix, write_synced}
 import std.bytes.{hex}
-import std.fs.{FileLock, FsError, Kind, kind, list, make_dir_all, metadata, remove_file, try_lock}
+import std.fs.{FileLock, FsError, Kind, kind, list, make_dir_all, metadata, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
 import std.sqlite.{Database, Value}
 
@@ -39,6 +42,65 @@ pub struct CachedBlobs<B> {
     max_bytes: u64
     lock: FileLock
     db: Database
+    /// Hears of each fill that fails.
+    pub notes: Sender<BlobNote>? = none
+}
+
+/// An image a `MediaFetcher` read, for `keep_media`.
+pub struct FetchedMedia {
+    pub bytes: List<u8>
+    // Its file in the cache's `incoming/`, or none when it couldn't be written or is over the bound.
+    file: String?
+}
+
+impl FetchedMedia {
+    /// Lets go of it, for an image that isn't served any more.
+    pub fn discard(own self) {
+        if let path = self.file {
+            // The cache's next open clears it if this fails.
+            if let err(_) = remove_file(path) {}
+        }
+    }
+}
+
+/// Reads images from `origin` for the cache in `root`, apart from the cache itself, so a thread
+/// other than the cache's can wait for the origin.
+pub struct MediaFetcher<B> {
+    origin: B
+    root: String
+    max_bytes: u64
+}
+
+impl<B: MediaOrigin> MediaFetcher<B> {
+    /// One for the cache `CachedBlobs.open` opens with the same `root` and `max_bytes`, which must
+    /// be open whenever it fetches.
+    pub fn new(root: String, max_bytes: u64, origin: own B) -> MediaFetcher<B> {
+        return MediaFetcher { origin: origin, root: root.copy(), max_bytes: max_bytes }
+    }
+
+    /// The image, once its bytes are at most `limit` long and hash to `digest`, or none when the
+    /// origin has nothing under its name.
+    pub fn fetch(self, digest: String, ty: MediaType, limit: u64) -> FetchedMedia? ! BlobError {
+        if media_path(digest, ty) == none {
+            fail BlobError.BadDigest
+        }
+        let bytes = try self.origin.get_media(digest, ty, limit) else return none
+        if u64(bytes.len()) > limit {
+            fail BlobError.TooLarge
+        }
+        if hex(sha256(bytes)) != digest {
+            fail BlobError.Mismatch
+        }
+        if u64(bytes.len()) > self.max_bytes {
+            return some(FetchedMedia { bytes: bytes, file: none })
+        }
+        let file = "{self.root}/incoming/{digest}.{ty.ext()}.{temp_suffix()}.part"
+        // The disk can be full until the cache evicts something, so `keep_media` tries again.
+        if let err(_) = write_synced(file, bytes) {
+            return some(FetchedMedia { bytes: bytes, file: none })
+        }
+        return some(FetchedMedia { bytes: bytes, file: some(file) })
+    }
 }
 
 // The names the cache makes in its folder. SQLite adds the journal files beside its database.
@@ -243,20 +305,47 @@ impl<B: BlobBackend> CachedBlobs<B> {
             [Value.Text(digest.copy())])
     }
 
-    // Lists the entry, then writes its file whole. On failure nothing of it stays.
-    fn fill(self, digest: String, bytes: own List<u8>) ! BlobError {
+    // Keeps `bytes` as the entry `key`, unless they're over the bound. On failure nothing of it
+    // stays.
+    fn fill(self, key: String, bytes: List<u8>) ! BlobError {
         let size = u64(bytes.len())
         if size > self.max_bytes {
             return
         }
+        // Before the write as well, so what's evicted leaves the disk room for it.
         try self.make_room(size)
-        _ = try self.db.execute("INSERT INTO entries(sha256,size,used) VALUES(?,?,(SELECT coalesce(max(used),0)+1 FROM entries))",
-            [Value.Text(digest.copy()), Value.Int(i64.wrap(size))])
-        let temp = "{self.root}/incoming/{digest}.{temp_suffix()}.part"
-        if let err(e) = write_whole(temp, self.file(digest), bytes) {
-            if let err(_) = self.evict(digest) {}
+        let temp = "{self.root}/incoming/{key}.{temp_suffix()}.part"
+        try write_synced(temp, bytes)
+        try self.place(key, size, temp)
+    }
+
+    // Makes the fetched image the entry `key`. On failure nothing of it stays.
+    fn file_media(self, key: String, fetched: FetchedMedia) ! BlobError {
+        if let temp = fetched.file.copy() {
+            try self.place(key, u64(fetched.bytes.len()), temp)
+        } else {
+            try self.fill(key, fetched.bytes)
+        }
+    }
+
+    // Lists the entry `key`, then moves its file of `size` bytes, synced already, from `temp` into
+    // place. On failure nothing of it stays.
+    fn place(self, key: String, size: u64, temp: String) ! BlobError {
+        if let err(e) = self.enter(key, size) {
+            if let err(_) = remove_file(temp) {}
+            fail e
+        }
+        if let err(e) = rename_synced(temp, self.file(key)) {
+            if let err(_) = remove_file(temp) {}
+            if let err(_) = self.evict(key) {}
             fail BlobError.Files(e)
         }
+    }
+
+    fn enter(self, key: String, size: u64) ! BlobError {
+        try self.make_room(size)
+        _ = try self.db.execute("INSERT INTO entries(sha256,size,used) VALUES(?,?,(SELECT coalesce(max(used),0)+1 FROM entries))",
+            [Value.Text(key.copy()), Value.Int(i64.wrap(size))])
     }
 }
 
@@ -281,12 +370,38 @@ impl<B: BlobBackend> BlobBackend for CachedBlobs<B> {
             fail BlobError.Mismatch
         }
         // The bytes are checked, so a fill that fails (a full disk) still serves them.
-        if let err(_) = self.fill(digest, bytes.copy()) {}
+        if let err(e) = self.fill(digest, bytes) {
+            tell(self.notes, BlobNote.Unkept(name, e.describe()))
+        }
         return some(bytes)
     }
 
-    fn take(self, digest: String, from: String) ! BlobError {
-        try self.origin.take(digest, from)
+    // An entry was read from the origin, so its listing says the origin has the blob.
+    fn is_stored(self, digest: String, size: u64) -> bool ! BlobError {
+        if try self.db.query_one("SELECT 1 FROM entries WHERE sha256=? AND size=?", [Value.Text(digest.copy()), Value.Int(i64.wrap(size))]) != none {
+            return true
+        }
+        return try self.origin.is_stored(digest, size)
+    }
+
+    // What the cache holds is served whether or not the origin still has it.
+    fn has_file(self, digest: String) -> bool? ! BlobError {
+        if try self.holds(digest) {
+            return some(true)
+        }
+        return try self.origin.has_file(digest)
+    }
+
+    fn take(self, digest: String, from: String) -> bool ! BlobError {
+        return try self.origin.take(digest, from)
+    }
+
+    fn sends_parts(self) -> bool {
+        return self.origin.sends_parts()
+    }
+
+    fn remove_part(self, name: String) -> bool ! BlobError {
+        return try self.origin.remove_part(name)
     }
 
     fn remove(self, digest: String) ! BlobError {
@@ -298,35 +413,50 @@ impl<B: BlobBackend> BlobBackend for CachedBlobs<B> {
     }
 }
 
-impl<B: BlobBackend + MediaOrigin> CachedBlobs<B> {
-    /// Where the image can be served from: its entry's file, filled from the origin when it
-    /// isn't listed or its file isn't whole, or its checked bytes when the cache couldn't keep
-    /// them. None when the origin has nothing under its name.
-    pub fn media_copy(self, digest: String, ty: MediaType, limit: u64) -> MediaCopy? ! BlobError {
-        if media_path(digest.copy(), ty) == none {
+impl<B: BlobBackend> CachedBlobs<B> {
+    /// As `get`, from the origin alone: nothing is read from the cache or kept in it.
+    pub fn get_stored(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        return try self.origin.get(digest, limit)
+    }
+
+    /// The file of the blob's entry, to stream it from, or none when it isn't an entry. It isn't
+    /// read here, so it's for a blob `get` has just given.
+    pub fn blob_file(self, digest: String) -> String? ! BlobError {
+        if blob_path(digest) == none {
+            fail BlobError.BadDigest
+        }
+        return if try self.holds(digest) { some(self.file(digest)) } else { none }
+    }
+
+    /// The file of the image's entry, to stream it from, or none when it isn't listed or its file
+    /// isn't whole, for a `MediaFetcher` to read it from the origin.
+    pub fn media_file(self, digest: String, ty: MediaType) -> String? ! BlobError {
+        if media_path(digest, ty) == none {
             fail BlobError.BadDigest
         }
         let key = "{digest}.{ty.ext()}"
-        if let row = try self.db.query_one("SELECT size FROM entries WHERE sha256=?", [Value.Text(key.copy())]) {
-            let size = row[0].as_int() else fail BlobError.NotACache
-            if try self.whole(key.copy(), size) {
-                try self.touch(key.copy())
-                return some(MediaCopy.File(self.file(key)))
-            }
-            try self.evict(key.copy())
+        let row = try self.db.query_one("SELECT size FROM entries WHERE sha256=?", [Value.Text(key.copy())]) else return none
+        let size = row[0].as_int() else fail BlobError.NotACache
+        if not try self.whole(key, size) {
+            try self.evict(key)
+            return none
         }
-        let bytes = try self.origin.get_media(digest.copy(), ty, limit) else return none
-        if u64(bytes.len()) > limit {
-            fail BlobError.TooLarge
+        try self.touch(key)
+        return some(self.file(key))
+    }
+
+    /// Makes the image a `MediaFetcher` fetched an entry, and gives where to serve it from: the
+    /// entry's file, or its bytes when the cache couldn't keep it.
+    pub fn keep_media(self, digest: String, ty: MediaType, fetched: own FetchedMedia) -> MediaCopy {
+        if u64(fetched.bytes.len()) > self.max_bytes {
+            return MediaCopy.Bytes(fetched.bytes)
         }
-        if hex(sha256(bytes)) != digest {
-            fail BlobError.Mismatch
+        let key = "{digest}.{ty.ext()}"
+        if let err(e) = self.file_media(key, fetched) {
+            tell(self.notes, BlobNote.Unkept("media/{key}", e.describe()))
+            return MediaCopy.Bytes(fetched.bytes)
         }
-        if let err(_) = self.fill(key.copy(), bytes.copy()) {}
-        if try self.holds(key.copy()) {
-            return some(MediaCopy.File(self.file(key)))
-        }
-        return some(MediaCopy.Bytes(bytes))
+        return MediaCopy.File(self.file(key))
     }
 }
 
@@ -335,8 +465,8 @@ impl<B: BlobBackend + MediaOrigin> MediaOrigin for CachedBlobs<B> {
         return try self.origin.get_media(digest, ty, limit)
     }
 
-    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
-        try self.origin.take_media(digest, ty, from)
+    fn take_media(self, digest: String, ty: MediaType, from: String) -> bool ! BlobError {
+        return try self.origin.take_media(digest, ty, from)
     }
 
     // The cached copy goes first, so a removal that fails at the origin is tried again from

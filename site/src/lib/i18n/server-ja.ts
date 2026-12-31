@@ -2,8 +2,8 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'calcite · Calx で書かれた Minecraft サーバー',
-		description: 'Linux、macOS、Windows 用の Minecraft: Java Edition サーバーを設定し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
+		title: 'Calcite: ワールド生成が速い Minecraft Java サーバー',
+		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。設定方法を確認し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
 		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
@@ -11,10 +11,18 @@ export const SERVER_JA: ServerDict = {
 		softwareSubCategory: 'Minecraft サーバー',
 		softwareRequirements: '参加には Minecraft が必要です',
 	},
+	search: {
+		download: {
+			title: 'Minecraft {version} 用 Calcite をダウンロード（Windows、Linux、macOS）',
+			description: 'Calcite は Minecraft: Java Edition {version} のサーバーです。Windows、Linux、macOS 版のダウンロードと、設定方法、動作要件。',
+		},
+		reference: '{title}（API リファレンス）',
+		guide: '{title}（プラグインガイド）',
+	},
 	pages: {
 		benchmarks: {
 			title: 'ベンチマーク',
-			description: 'Pumpkin・バニラ・Paper・C2ME と並べたワールド生成、バニラと並べたライティング、実クライアントでの参加と飛行のベンチマーク。',
+			description: 'Calcite、SteelMC、Pumpkin、バニラ、Paper、C2ME のワールド生成速度を比較。光源処理、ログイン時間、飛行テストの結果も掲載しています。',
 		},
 		plugins: {
 			title: 'プラグイン',
@@ -22,7 +30,7 @@ export const SERVER_JA: ServerDict = {
 		},
 		download: {
 			title: 'ダウンロード',
-			description: 'Windows・Linux・macOS 向けのナイトリービルド。',
+			description: 'Windows・Linux・macOS 向けの Calcite。',
 		},
 		profile: {
 			title: 'プロファイラ',
@@ -61,7 +69,7 @@ export const SERVER_JA: ServerDict = {
 		docs: 'ドキュメント',
 	},
 	docPage: {
-		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス（英語）' },
+		groups: { running: 'サーバーの運用', plugins: 'プラグイン', reference: 'プラグイン ABI リファレンス' },
 		colSetting: '設定',
 		colDefault: '既定値',
 		colWhatItDoes: '内容',
@@ -90,9 +98,10 @@ export const SERVER_JA: ServerDict = {
 		whatWorksToday: '現在動作する機能',
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
-		warning: '現在は開発版のみです。開く前にワールドをバックアップしてください。',
+		warning: '開く前にワールドをバックアップしてください。',
+		activeServers: { words: { one: '台のサーバーが稼働中', other: '台のサーバーが稼働中' }, caption: '1 日の最大同時稼働数' },
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
-		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。ゲームのシミュレーションはまだ単一スレッドで動作します。' },
+		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
 		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },
 		uptime: {
 			lead: 'Linux と macOS では再起動やクラッシュ時も接続を維持します。Windows では再起動後に自動で再接続しますが、クラッシュするとサーバーは停止します。',
@@ -122,7 +131,7 @@ export const SERVER_JA: ServerDict = {
 			statLostLabel: '最大ロールバック',
 			statLostNote: 'どのクラッシュでも；バニラ式保存では {offRolled}',
 			statDupLabel: 'アイテム消失・増殖',
-			statDupNote: 'バニラ式保存では {offDuplicated} が増殖',
+			statDupNote: 'バニラ式保存では {total} 個中 {low}〜{high} 個が増殖',
 		},
 		performance: {
 			title: 'ワールド生成',
@@ -133,7 +142,7 @@ export const SERVER_JA: ServerDict = {
 				done: '全 {total} を {s} 秒で完了',
 				again: 'もう一度生成',
 				clock: '{s} 秒',
-				caption: '各正方形はベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、{passes} 回の中央値）の実測速度で埋まります。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバーは 26.3 です。',
+				caption: '各正方形はベンチマーク対象の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、{passes} 回の中央値）の実測速度で埋まります。Minecraft のバージョンは Calcite が 26.4.1、Pumpkin が 26.4、Java サーバーが 26.3 です。',
 				captionPacks: '各正方形は Terralith・Terratonic 導入時の {total} チャンク（1 ドット＝1 チャンク）で、同一マシン（{cpu}、Minecraft 26.3、{passes} 回の中央値）の実測速度で埋まります。',
 				aria: '{name}: {threads} で毎秒 {v} チャンク',
 			},
@@ -147,10 +156,21 @@ export const SERVER_JA: ServerDict = {
 	},
 	benchmarks: {
 		title: 'ベンチマーク',
-		lead: 'すべて同じ {os} マシン（{cpu}、{cores} コア、{threads} スレッド、メモリ {memory} GiB）でリリースビルドを計測しました。',
+		lead: 'SteelMC との比較を除き、すべて同じ {os} マシン（{cpu}、{cores} コア、{threads} スレッド、メモリ {memory} GiB）でリリースビルドを計測しました。',
 		onThisPage: 'このページの内容',
 		recordedIn: '記録ファイル：',
 		atCommit: '（コミット {commit}）。',
+		steel: {
+			title: 'Calcite と SteelMC',
+			lead: 'このテストは Rique が自身の PC（{os}、{cpu}）で実施しました。同じシードの新規ワールドで、両サーバーに原点周辺の同じ {chunks} チャンクの生成を指示しました。CPU のみを使い、実行順を交互に変えました。時間は設定ごとに {passes} 回計測した中央値です。',
+			server: 'サーバー',
+			workers: 'ワーカー数',
+			task: '生成時間',
+			total: '起動から終了まで',
+			note: '棒グラフは生成中の毎秒のチャンク数を示します。最後の列には起動、保存、停止にかかった時間も含みます。最初のテストには Minecraft 26.3 向けの SteelMC 0.17.4 を使いました。プレイヤーは接続していません。SteelMC は構造物内の一部のエンティティを生成しませんでした。',
+			method: '再現手順',
+			port: '同じバージョンの Minecraft で比較 · SteelMC 開発版',
+		},
 		contents: {
 			client: '参加と飛行',
 			worldgen: 'ワールド生成',
@@ -207,7 +227,7 @@ export const SERVER_JA: ServerDict = {
 			cols: ['スレッド', 'Calcite', 'C2ME', 'Paper', 'バニラ', 'Calcite CPU (秒)'],
 			memCol: 'Calcite メモリ (MiB)',
 			pointsLeftVanilla: [
-				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。Calcite と Pumpkin は Minecraft 26.4.1、Java サーバー基準値は同一マシン上の 26.3 です。',
+				'データパックなしのバニラ地形、シードは C2ME と同じ {seed}（Linux、1 サーバーずつ実行した {passes} 周回ローテーションの中央値）。Minecraft のバージョンは Calcite が 26.4.1、Pumpkin が 26.4、Java サーバー基準値は同一マシン上の 26.3 です。',
 				'各起動とも新規ワールドで原点周囲 {warmup} ブロックをウォームアップした後、(1,000,000, 1,000,000) 周囲の半径 {radius} ブロック（{chunks} チャンク）を計測。',
 				'Java サーバーは JDK 25 で C2ME のフラグと事前確保した 16 GiB ヒープを使用しているためメモリ比較から除外しています。ピーク RSS は Calcite が 761〜1,307 MiB、Pumpkin が 668〜1,079 MiB でした。',
 				'長時間実行するとバニラ＋Chunky はヒープを使い切るため、120 秒ごとにバニラの save-all flush を入れており、約 8% のコストがかかります。C2ME のベンチマークでは非公開の改変 Chunky が使われています。',
@@ -237,7 +257,7 @@ export const SERVER_JA: ServerDict = {
 			title: 'ライティング',
 			p1: '検証基盤がバニラサーバーと Calcite の両方で 3 種類のワークロードをウォームアップ後に各 15 回計測し、全ブロックの 0〜15 光量が完全に一致するか確認します。全試行で完全一致しました。',
 			p2Before: 'その他のバニラ挙動をブロック単位・パケット単位でどう検証しているかは',
-			p2Link: 'ワールドとバニラ',
+			p2Link: 'バニラや Paper からの移行',
 			p2After: 'に記載しています。',
 			p3: 'フラットワールドの光は空の光だけなのでどちらのエンジンでも負荷が小さく、地形があるワールドで差が現れます。',
 			figTitle: 'ライティング時間（ミリ秒、15 回中央値）',
@@ -280,9 +300,9 @@ export const SERVER_JA: ServerDict = {
 		coversTitle: 'API がカバーする範囲',
 		coversLead: 'API の各部分にガイドページがあります。ネイティブプラグインと WASM プラグインは同じ関数を呼び出します。',
 		whereTitle: 'コードが実行される場所',
-		whereLead: 'API はリージョン内の処理とサーバー全体の処理を分けています。シミュレーションは現在も単一スレッドで動作します。',
-		samplesTitle: '5 つのサンプル',
-		samplesLead: 'Calx や API ができる前に、両方に何が必要かを見極める目的で下書きしたサンプルです。現在は 5 つとも SDK でネイティブライブラリにも WebAssembly にもビルドでき、Calcite は両方のビルドをテストサーバーでテストしています。',
+		whereLead: 'API はリージョン内の処理とサーバー全体の処理を分けています。エンティティは現在も単一スレッドで動作します。',
+		samplesTitle: 'サンプルプラグイン',
+		samplesLead: '初期の草案は、Calx と API に必要な機能を決める手がかりになりました。現在は SDK を使ってネイティブライブラリとしても WebAssembly モジュールとしてもビルドできます。Calcite は両方をテストサーバーで検証します。',
 		samplesTabLabel: 'サンプルプラグイン',
 		stressesLabel: '検証ポイント：',
 		settledTitle: 'サンプルで確定したこと',
@@ -292,7 +312,7 @@ export const SERVER_JA: ServerDict = {
 	},
 	download: {
 		title: 'ダウンロード',
-		devBefore: 'ナイトリービルドです。ワールドを開く前にバックアップを取ってください。',
+		devBefore: 'ワールドを開く前にバックアップを取ってください。',
 		devLink: '現在動作する機能',
 		licenseTitle: 'ライセンス',
 		licenseLead: 'Calcite は MIT License のオープンソースです。商業サーバーやホスティング会社を含め誰でも自由に運用・提供できます。各アーカイブに LICENSE と NOTICE を同梱しています。',

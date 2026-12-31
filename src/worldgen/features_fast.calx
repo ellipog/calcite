@@ -1,12 +1,30 @@
 /// Pure-Calx SIMD ore-vein, flat predicate, environment scan, and placement chain kernels.
 module worldgen.features_fast
 
+import math.mth.{SinTable}
+import std.memory.{uninit}
 import worldgen.noise_simd.{floor_i32, simplex2}
+
+// Each ore size in the codec has a row of (step, radius multiplier) pairs.
+// Keep both as floats, with the same rounding as the per-sphere calculation.
+pub fn ore_vein_curves(sine: SinTable) -> List<f32> {
+    var curves = List<f32>()
+    curves.reserve(64usize * 65usize)
+    for size in 1..65 {
+        for i in 0..size {
+            let step = f32.nearest(i) / f32.nearest(size)
+            curves.push(step)
+            curves.push(sine.sin(f64(3.1415927f32 * step)) + 1.0f32)
+        }
+    }
+    return curves
+}
 
 pub unsafe fn ore_vein_gen_xoro(
     data: *f64, size: i32,
     x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64,
-    sin_tbl: *const f32, xoro_io: *u64, is_worldgen: bool, out_max_rad: *f64
+    sin_tbl: *const f32, xoro_io: *u64, is_worldgen: bool, out_max_rad: *f64,
+    curves: List<f32> = []
 ) {
     unsafe {
         var lo = xoro_io.read_at(0usize)
@@ -16,9 +34,12 @@ pub unsafe fn ore_vein_gen_xoro(
         let dz01 = z1 - z0
         let size_div16 = f64(size) / 16.0
         let size_f = f32.nearest(size)
+        // Row n starts after 2 * (1 + ... + (n - 1)) floats and ends before n * (n + 1).
+        let prepared = size >= 1 and size <= 64 and curves.len() >= usize.wrap(size * (size + 1))
+        let row = if prepared { curves.as_ptr().add(usize.wrap(size * (size - 1))) } else { sin_tbl }
         var max_rad = 0.0
         for i in 0..usize.wrap(size) {
-            let step = f32.nearest(i32.wrap(i)) / size_f
+            let step = if prepared { row.read_at(i * 2usize) } else { f32.nearest(i32.wrap(i)) / size_f }
             let sd = f64(step)
             let xx = x0 + sd * dx01
             let yy = y0 + sd * dy01
@@ -51,9 +72,13 @@ pub unsafe fn ore_vein_gen_xoro(
                 f64.nearest(raw >> 11u64) * 1.1102230246251565e-16
             }
             let ss = rnd * size_div16
-            let angle = f64(3.1415927f32 * step)
-            let sv = sin_tbl.read_at(usize.wrap(i64.saturate(angle * 10430.378350470453 + 0.5) & 65535i64))
-            let radius = (f64(sv + 1.0f32) * ss + 1.0) / 2.0
+            let multiplier = if prepared {
+                row.read_at(i * 2usize + 1usize)
+            } else {
+                let angle = f64(3.1415927f32 * step)
+                sin_tbl.read_at(usize.wrap(i64.saturate(angle * 10430.378350470453 + 0.5) & 65535i64)) + 1.0f32
+            }
+            let radius = (f64(multiplier) * ss + 1.0) / 2.0
             let dst = data.add(i * 4usize)
             dst.write_at(0usize, xx); dst.write_at(1usize, yy)
             dst.write_at(2usize, zz); dst.write_at(3usize, radius)
@@ -62,6 +87,43 @@ pub unsafe fn ore_vein_gen_xoro(
         xoro_io.write_at(0usize, lo)
         xoro_io.write_at(1usize, hi)
         out_max_rad.write_at(0usize, max_rad)
+    }
+}
+
+@test
+fn ore_curves_preserve_spheres_and_draws() {
+    let sine = SinTable.new()
+    let curves = ore_vein_curves(sine)
+    assert(curves.len() == 64usize * 65usize)
+    let short: List<f32> = [0.0f32; 4159]
+    for worldgen in [false, true] {
+        for size in 0..66 {
+            var a: [f64; 260] = [0.0; 260]
+            var b: [f64; 260] = [0.0; 260]
+            var ra: [u64; 2] = [123456789u64, 987654321u64]
+            var rb: [u64; 2] = [123456789u64, 987654321u64]
+            var ma: [f64; 1] = [0.0]
+            var mb: [f64; 1] = [0.0]
+            unsafe {
+                ore_vein_gen_xoro(a.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), ra.as_mut_ptr(), worldgen, ma.as_mut_ptr())
+                ore_vein_gen_xoro(b.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), rb.as_mut_ptr(), worldgen, mb.as_mut_ptr(), curves)
+            }
+            if size == 64 {
+                var rc: [u64; 2] = [123456789u64, 987654321u64]
+                var mc: [f64; 1] = [0.0]
+                var c: [f64; 260] = [0.0; 260]
+                unsafe {
+                    ore_vein_gen_xoro(c.as_mut_ptr(), size, -1.5, 7.25, -61.0, -62.0, 5.25, -5.0, sine.table_ptr(), rc.as_mut_ptr(), worldgen, mc.as_mut_ptr(), short)
+                }
+                assert(ra[0] == rc[0] and ra[1] == rc[1] and ma[0].to_bits() == mc[0].to_bits())
+                for j in 0usize..260usize { assert(a[j].to_bits() == c[j].to_bits()) }
+            }
+            assert(ra[0] == rb[0] and ra[1] == rb[1])
+            assert(ma[0].to_bits() == mb[0].to_bits())
+            for j in 0usize..260usize {
+                assert(a[j].to_bits() == b[j].to_bits())
+            }
+        }
     }
 }
 
@@ -82,7 +144,62 @@ unsafe fn prune_ore_spheres(data: *f64, size: i32, step_dist: f64, max_radius: f
             }
             return
         }
-        if size <= 256 and step_dist > 0.0 {
+        if size <= 64 and step_dist > 0.0 {
+            var rads: [f64; 64] = uninit()
+            var kill = [0u8; 64]
+            for i in 0..usize.wrap(size) {
+                rads[i] = data.read_at(i * 4usize + 3usize)
+            }
+            let eps = 1.0e-9 * (max_radius + f64(size) * step_dist + 1.0)
+            var ambig = false
+            var max_right = -1.0e300
+            var pos_f = 0.0
+            for i in 0..usize.wrap(size) {
+                let ri = rads[i]
+                if not (ri <= 0.0) {
+                    let right = pos_f + ri
+                    let diff = max_right - right
+                    if diff > eps {
+                        kill[i] = 1u8
+                    } else if diff < -eps {
+                        max_right = right
+                    } else {
+                        ambig = true
+                        break
+                    }
+                }
+                pos_f += step_dist
+            }
+            if not ambig {
+                var min_left = 1.0e300
+                var i = size - 1
+                var pos_b = f64(i) * step_dist
+                while i >= 0 {
+                    let iu = usize.wrap(i)
+                    let ri = rads[iu]
+                    if not (ri <= 0.0) {
+                        let left = pos_b - ri
+                        let diff = left - min_left
+                        if diff > eps {
+                            kill[iu] = 1u8
+                        } else if diff < -eps {
+                            min_left = left
+                        } else {
+                            ambig = true
+                            break
+                        }
+                    }
+                    pos_b -= step_dist
+                    i -= 1
+                }
+            }
+            if not ambig {
+                for i in 0..usize.wrap(size) {
+                    if kill[i] != 0u8 { data.write_at(i * 4usize + 3usize, -1.0) }
+                }
+                return
+            }
+        } else if size <= 256 and step_dist > 0.0 {
             var rads = [0.0; 256]
             var kill = [0u8; 256]
             for i in 0..usize.wrap(size) {
@@ -213,153 +330,336 @@ pub unsafe fn ore_vein_bounds(
     touched_out: *i32
 ) {
     unsafe {
-        prune_ore_spheres(data, size, step_dist, max_radius)
         let grid_max_x = x_start + size_xz - 1
         let grid_max_z = z_start + size_xz - 1
         var t_min_x = size_xz
         var t_max_x = -1
         var t_min_z = size_xz
         var t_max_z = -1
+        let low_y_d = f64(lowest_y)
+        let high_y_d = f64(highest_y)
         let vzero = f64x4.splat(0.0)
         let vm1 = f64x4.splat(-1.0)
         let vstep = f64x4.load_array([0.0, 1.0, 2.0, 3.0])
         let vguard = f64x4.splat(1.000001)
+        let vone_f = f64x4.splat(1.0)
         let vlow_y = i32x4.splat(lowest_y)
         let vhigh_y = i32x4.splat(highest_y)
+        let vlow_d = f64x4.splat(low_y_d)
+        let vhigh_d = f64x4.splat(high_y_d)
         let vone_i = i32x4.splat(1)
-        for i in 0..usize.wrap(size) {
+        let vzero_i = i32x4.splat(0)
+        let vint_max = i32x4.splat(i32.MAX)
+        let vint_min = i32x4.splat(i32.MIN)
+        let vlane_idx = i32x4.load_array([0, 1, 2, 3])
+        // Fuse linear-time sphere pruning and O(n) radius-bucket ordering for size <= 64
+        // (eliminates 5 passes + O(n^2) insertion sort + data[] write-backs).
+        var order: [u8; 64] = uninit()
+        var n_ord = 0usize
+        let use_ord = size <= 64
+        if use_ord {
+            if size <= 1 {
+                if size == 1 and data.read_at(3usize) > 0.0 {
+                    order[0] = 0u8
+                    n_ord = 1usize
+                }
+            } else if step_dist > 0.0 {
+                var rads: [f64; 64] = uninit()
+                let eps = 1.0e-6 * (max_radius + f64(size) * step_dist + 1.0)
+                var max_right = -1.0e300
+                var pos_f = 0.0
+                for i in 0..usize.wrap(size) {
+                    let ri = data.read_at(i * 4usize + 3usize)
+                    if ri <= 0.0 {
+                        rads[i] = -1.0
+                    } else {
+                        let right = pos_f + ri
+                        if max_right - right > eps {
+                            rads[i] = -1.0
+                        } else {
+                            rads[i] = ri
+                            if right > max_right { max_right = right }
+                        }
+                    }
+                    pos_f += step_dist
+                }
+                var alive: [u8; 64] = uninit()
+                var n_alive = 0usize
+                var min_left = 1.0e300
+                var i = size - 1
+                var pos_b = f64(i) * step_dist
+                while i >= 0 {
+                    let iu = usize.wrap(i)
+                    let ri = rads[iu]
+                    if ri > 0.0 {
+                        let left = pos_b - ri
+                        if left - min_left > eps {
+                            rads[iu] = -1.0
+                        } else {
+                            if left < min_left { min_left = left }
+                            alive[n_alive] = u8.wrap(iu)
+                            n_alive += 1usize
+                        }
+                    }
+                    pos_b -= step_dist
+                    i -= 1
+                }
+                // 3D two-sphere union envelope pruning along the shared vein axis:
+                // alive[] is in descending index order (b = alive[k-1] > cur = alive[k] > a = alive[k+1]).
+                // If sphere cur is strictly contained in sphere(a) U sphere(b), skip it safely.
+                if n_alive >= 3usize {
+                    let err_d = 1.0e-5 * (max_radius + f64(size) * step_dist + 1.0)
+                    var changed = true
+                    while changed and n_alive >= 3usize {
+                        changed = false
+                        var out_n = 1usize
+                        var k = 1usize
+                        while k + 1usize < n_alive {
+                            let ib = usize(alive[out_n - 1usize])
+                            let ic = usize(alive[k])
+                            let ia = usize(alive[k + 1usize])
+                            let rc = rads[ic]
+                            let ra = rads[ia]
+                            let rb = rads[ib]
+                            let da = f64(i32.wrap(ic) - i32.wrap(ia)) * step_dist
+                            let db = f64(i32.wrap(ib) - i32.wrap(ic)) * step_dist
+                            let rc_sq = rc * rc
+                            let err_a = err_d * (3.0 * rc + 2.0 * da + err_d)
+                            let err_b = err_d * (3.0 * rc + 2.0 * db + err_d)
+                            let lhs = (rc_sq + db * db - rb * rb + err_b) * da
+                            let rhs = (ra * ra - rc_sq - da * da - err_a) * db
+                            if lhs < rhs {
+                                changed = true
+                            } else {
+                                alive[out_n] = u8.wrap(ic)
+                                out_n += 1usize
+                            }
+                            k += 1usize
+                        }
+                        alive[out_n] = alive[n_alive - 1usize]
+                        n_alive = out_n + 1usize
+                    }
+                }
+                var ord_r: [f64; 64] = uninit()
+                for k in 0..n_alive {
+                    let id = alive[k]
+                    let ri = rads[usize(id)]
+                    var pos = n_ord
+                    while pos > 0usize and ord_r[pos - 1usize] < ri {
+                        order[pos] = order[pos - 1usize]
+                        ord_r[pos] = ord_r[pos - 1usize]
+                        pos -= 1usize
+                    }
+                    order[pos] = id
+                    ord_r[pos] = ri
+                    n_ord += 1usize
+                }
+            } else {
+                // step_dist == 0.0: all spheres share the same center; only the largest radius matters.
+                var best_r = -1.0
+                var best_i = 0usize
+                for i in 0..usize.wrap(size) {
+                    let ri = data.read_at(i * 4usize + 3usize)
+                    if ri > best_r {
+                        best_r = ri
+                        best_i = i
+                    }
+                }
+                if best_r > 0.0 {
+                    order[0] = u8.wrap(best_i)
+                    n_ord = 1usize
+                }
+            }
+        } else {
+            prune_ore_spheres(data, size, step_dist, max_radius)
+        }
+        let n_loop = if use_ord { n_ord } else { usize.wrap(size) }
+        var wrote_any = false
+        for oi in 0..n_loop {
+            let i = if use_ord { usize(order[oi]) } else { oi }
             let sp = data.add(i * 4usize)
             let rad = sp.read_at(3usize)
-            if rad < 0.0 { continue }
+            if rad <= 0.0 { continue }
             let xx = sp.read_at(0usize)
             let yy = sp.read_at(1usize)
             let zz = sp.read_at(2usize)
             let yy_m = yy - 0.5
-            if yy_m + rad <= f64(lowest_y) or yy_m - rad >= f64(highest_y) { continue }
-            var x_min = floor_i32(xx - rad)
-            var x_max = floor_i32(xx + rad)
-            if x_max < x_min { x_max = x_min }
-            if x_max < x_start or x_min > grid_max_x { continue }
+            if yy_m + rad <= low_y_d or yy_m - rad >= high_y_d { continue }
+            let r_sq = rad * rad
+            let d_y = if yy_m < low_y_d {
+                low_y_d - yy_m
+            } else if yy_m > high_y_d {
+                yy_m - high_y_d
+            } else {
+                let fl = yy_m - yy_m.floor()
+                let ce = yy_m.ceil() - yy_m
+                if fl < ce { fl } else { ce }
+            }
+            let eff_eps = 1.0e-12 * (r_sq + 1.0)
+            let eff_r_sq = r_sq - d_y * d_y + eff_eps
+            if eff_r_sq <= 0.0 { continue }
+            let dy_sq_safe = (d_y * d_y - eff_eps).max(0.0)
+            let eff_r = eff_r_sq.sqrt()
+            let xx_m = xx - 0.5
+            let zz_m = zz - 0.5
+            let x_eps = 1.0e-12 * (xx_m.abs() + eff_r + 1.0)
+            var x_min = floor_i32(xx_m - eff_r - x_eps) + 1
+            var x_max = floor_i32(xx_m + eff_r + x_eps)
+            if x_max < x_min or x_max < x_start or x_min > grid_max_x { continue }
             if x_min < x_start { x_min = x_start }
             if x_max > grid_max_x { x_max = grid_max_x }
-            var z_min = floor_i32(zz - rad)
-            var z_max = floor_i32(zz + rad)
-            if z_max < z_min { z_max = z_min }
-            if z_max < z_start or z_min > grid_max_z { continue }
+            let z_eps = 1.0e-12 * (zz_m.abs() + eff_r + 1.0)
+            var z_min = floor_i32(zz_m - eff_r - z_eps) + 1
+            var z_max = floor_i32(zz_m + eff_r + z_eps)
+            if z_max < z_min or z_max < z_start or z_min > grid_max_z { continue }
             if z_min < z_start { z_min = z_start }
             if z_max > grid_max_z { z_max = grid_max_z }
             if x_min - x_start < t_min_x { t_min_x = x_min - x_start }
             if x_max - x_start > t_max_x { t_max_x = x_max - x_start }
             if z_min - z_start < t_min_z { t_min_z = z_min - z_start }
             if z_max - z_start > t_max_z { t_max_z = z_max - z_start }
-            let r_sq = rad * rad
             let z_bias = 0.5 - zz
             let vyy_m = f64x4.splat(yy_m)
+            let vdy_sq = f64x4.splat(dy_sq_safe)
+            let sp_lo_y = (floor_i32(yy_m - rad) + 1).max(lowest_y)
+            let sp_hi_y = (i32.saturate((yy_m + rad).ceil()) - 1).min(highest_y)
+            if sp_lo_y > sp_hi_y { continue }
+            let vsp_lo = i32x4.splat(sp_lo_y)
+            let vsp_hi = i32x4.splat(sp_hi_y)
+            let is_first = not wrote_any
             var x = x_min
+            var dx = f64(x_min) + 0.5 - xx
             while x <= x_max {
-                let dx = f64(x) + 0.5 - xx
                 let rem_x = r_sq - dx * dx
-                if rem_x <= 0.0 { x += 1; continue }
+                if rem_x <= dy_sq_safe { x += 1; dx += 1.0; continue }
                 var zlo = z_min
                 var zhi = z_max
-                if z_max - z_min >= 8 {
-                    let hz = rem_x.sqrt()
-                    zlo = floor_i32(zz - 0.5 - hz) - 1
-                    zhi = floor_i32(zz - 0.5 + hz) + 1
+                if z_max - z_min >= 4 {
+                    let hz_eff = (rem_x - dy_sq_safe).sqrt()
+                    let hz_eps = 1.0e-12 * (zz_m.abs() + hz_eff + 1.0)
+                    zlo = floor_i32(zz_m - hz_eff - hz_eps) + 1
+                    zhi = floor_i32(zz_m + hz_eff + hz_eps)
                     if zlo < z_min { zlo = z_min }
                     if zhi > z_max { zhi = z_max }
+                    if zlo > zhi { x += 1; dx += 1.0; continue }
                 }
                 let row_off = (x - x_start) * size_xz - z_start
+                if zlo == zhi {
+                    let dz = f64(zlo) + z_bias
+                    let rem = rem_x - dz * dz
+                    if rem > dy_sq_safe {
+                        let idx_u = usize.wrap(row_off + zlo)
+                        if is_first {
+                            let half = rem.sqrt()
+                            let lo_i = (floor_i32(yy_m - half) + 1).max(lowest_y)
+                            let hi_i = (i32.saturate((yy_m + half).ceil()) - 1).min(highest_y)
+                            if lo_i <= hi_i {
+                                col_min.write_at(idx_u, lo_i)
+                                col_max.write_at(idx_u, hi_i)
+                                wrote_any = true
+                            }
+                        } else {
+                            let cmin = col_min.read_at(idx_u)
+                            let cmax = col_max.read_at(idx_u)
+                            if cmin > sp_lo_y or cmax < sp_hi_y {
+                                let half = rem.sqrt()
+                                let lo_i = (floor_i32(yy_m - half) + 1).max(lowest_y)
+                                let hi_i = (i32.saturate((yy_m + half).ceil()) - 1).min(highest_y)
+                                if lo_i <= hi_i {
+                                    if lo_i < cmin { col_min.write_at(idx_u, lo_i) }
+                                    if hi_i > cmax { col_max.write_at(idx_u, hi_i) }
+                                }
+                            }
+                        }
+                    }
+                    x += 1
+                    dx += 1.0
+                    continue
+                }
                 let vrem_x = f64x4.splat(rem_x)
                 var z = zlo
-                while z + 4 <= zhi + 1 {
-                    let vdz = f64x4.splat(f64(z) + z_bias) + vstep
-                    let vrem = vrem_x - vdz * vdz
-                    let vpos = vrem.gt(vzero)
-                    if not vpos.any() { z += 4; continue }
-                    let idx_u = usize.wrap(row_off + z)
-                    let cmin_p = col_min.add(idx_u)
-                    let cmax_p = col_max.add(idx_u)
-                    let vcmin = i32x4.load(cmin_p)
-                    let vcmax = i32x4.load(cmax_p)
-                    let vrem_g = vrem * vguard
-                    let vd_lo = vyy_m - (vcmin - vone_i).to_f64x4()
-                    let vlo_skip = vd_lo.gt(vzero) & (vd_lo * vd_lo).gt(vrem_g)
-                    let vd_hi = (vcmax + vone_i).to_f64x4() - vyy_m
-                    let vhi_skip = vd_hi.gt(vzero) & (vd_hi * vd_hi).gt(vrem_g)
-                    let vneed = vpos & ~(vlo_skip & vhi_skip)
-                    if not vneed.any() { z += 4; continue }
-                    let vhalf = vpos.select(vrem, vzero).sqrt()
-                    let vlo_d = vyy_m - vhalf
-                    let vhi_d = vyy_m + vhalf
-                    let vlo_i = (vlo_d.floor().trunc_i32x4() + vone_i).max(vlow_y)
-                    let vhi_i = (vhi_d.ceil().trunc_i32x4() - vone_i).min(vhigh_y)
-                    let vpos32 = vpos.select(vm1, vzero).trunc_i32x4()
-                    let vvalid = (vhi_i + vone_i).gt(vlo_i) & vpos32
-                    let nmin = vcmin.min(vlo_i)
-                    let nmax = vcmax.max(vhi_i)
-                    vvalid.select(nmin, vcmin).store(cmin_p)
-                    vvalid.select(nmax, vcmax).store(cmax_p)
-                    z += 4
-                }
-                while z <= zhi {
-                    let dz = f64(z) + z_bias
-                    let rem = rem_x - dz * dz
-                    if rem <= 0.0 { z += 1; continue }
-                    let idx = usize.wrap(row_off + z)
-                    let cur_min = col_min.read_at(idx)
-                    let cur_max = col_max.read_at(idx)
-                    if cur_min != i32.MAX {
-                        let rem_guard = rem * 1.000001
-                        var lo_ok = cur_min <= lowest_y
-                        if not lo_ok {
-                            let d_lo = yy_m - f64(cur_min - 1)
-                            lo_ok = d_lo > 0.0 and d_lo * d_lo > rem_guard
+                var dz_cur = f64(zlo) + z_bias
+                if is_first {
+                    while z <= zhi {
+                        let rem_lanes = zhi - z + 1
+                        let vdz = f64x4.splat(dz_cur) + vstep
+                        let vrem = vrem_x - vdz * vdz
+                        let vpos = if rem_lanes >= 4 {
+                            vrem.gt(vdy_sq)
+                        } else {
+                            vrem.gt(vdy_sq) & vstep.lt(f64x4.splat(f64(rem_lanes)))
                         }
-                        if lo_ok {
-                            var hi_ok = cur_max >= highest_y
-                            if not hi_ok {
-                                let d_hi = f64(cur_max + 1) - yy_m
-                                hi_ok = d_hi > 0.0 and d_hi * d_hi > rem_guard
-                            }
-                            if hi_ok { z += 1; continue }
+                        if not vpos.any() { z += 4; dz_cur += 4.0; continue }
+                        let vhalf = vrem.max(vzero).sqrt()
+                        let vlo_i = ((vyy_m - vhalf).floor().trunc_i32x4() + vone_i).max(vlow_y)
+                        let vhi_i = ((vyy_m + vhalf).ceil().trunc_i32x4() - vone_i).min(vhigh_y)
+                        let vpos32 = vpos.select(vm1, vzero).trunc_i32x4()
+                        var vvalid = vlo_i.le(vhi_i) & vpos32
+                        if rem_lanes < 4 {
+                            vvalid = vvalid & vlane_idx.lt(i32x4.splat(rem_lanes))
                         }
+                        let idx_u = usize.wrap(row_off + z)
+                        vvalid.select(vlo_i, vint_max).store(col_min.add(idx_u))
+                        vvalid.select(vhi_i, vint_min).store(col_max.add(idx_u))
+                        wrote_any = true
+                        z += 4
+                        dz_cur += 4.0
                     }
-                    let half_span = rem.sqrt()
-                    let lo_d = yy_m - half_span
-                    let hi_d = yy_m + half_span
-                    var y_lo = floor_i32(lo_d) + 1
-                    if y_lo < lowest_y { y_lo = lowest_y }
-                    let hi_i = floor_i32(hi_d)
-                    var y_hi = if f64(hi_i) < hi_d { hi_i } else { hi_i - 1 }
-                    if y_hi > highest_y { y_hi = highest_y }
-                    if y_lo <= y_hi {
-                        if y_lo < cur_min { col_min.write_at(idx, y_lo) }
-                        if y_hi > cur_max { col_max.write_at(idx, y_hi) }
+                } else {
+                    while z <= zhi {
+                        let rem_lanes = zhi - z + 1
+                        let vdz = f64x4.splat(dz_cur) + vstep
+                        let vrem = vrem_x - vdz * vdz
+                        let vpos = if rem_lanes >= 4 {
+                            vrem.gt(vdy_sq)
+                        } else {
+                            vrem.gt(vdy_sq) & vstep.lt(f64x4.splat(f64(rem_lanes)))
+                        }
+                        if not vpos.any() { z += 4; dz_cur += 4.0; continue }
+                        let idx_u = usize.wrap(row_off + z)
+                        let cmin_p = col_min.add(idx_u)
+                        let cmax_p = col_max.add(idx_u)
+                        let vcmin = i32x4.load(cmin_p)
+                        let vcmax = i32x4.load(cmax_p)
+                        // Fast sphere-level i32x4 cover check before the 20-op f64 skip check.
+                        if (vcmin.le(vsp_lo) & vcmax.ge(vsp_hi)).all() { z += 4; dz_cur += 4.0; continue }
+                        let vcmin_f = vcmin.to_f64x4()
+                        let vcmax_f = vcmax.to_f64x4()
+                        let vrem_g = vrem * vguard
+                        let vd_lo = vyy_m - (vcmin_f - vone_f)
+                        let vlo_skip = vcmin_f.le(vlow_d) | (vd_lo.gt(vzero) & (vd_lo * vd_lo).gt(vrem_g))
+                        let vd_hi = (vcmax_f + vone_f) - vyy_m
+                        let vhi_skip = vcmax_f.ge(vhigh_d) | (vd_hi.gt(vzero) & (vd_hi * vd_hi).gt(vrem_g))
+                        let vneed = vpos & ~(vlo_skip & vhi_skip)
+                        if not vneed.any() { z += 4; dz_cur += 4.0; continue }
+                        let vhalf = vrem.max(vzero).sqrt()
+                        let vlo_i = ((vyy_m - vhalf).floor().trunc_i32x4() + vone_i).max(vlow_y)
+                        let vhi_i = ((vyy_m + vhalf).ceil().trunc_i32x4() - vone_i).min(vhigh_y)
+                        let vpos32 = vpos.select(vm1, vzero).trunc_i32x4()
+                        var vvalid = vlo_i.le(vhi_i) & vpos32
+                        if rem_lanes < 4 {
+                            vvalid = vvalid & vlane_idx.lt(i32x4.splat(rem_lanes))
+                        }
+                        let nmin = vcmin.min(vlo_i)
+                        let nmax = vcmax.max(vhi_i)
+                        if (vvalid & nmin.lt(vcmin)).ne(vzero_i).any() {
+                            vvalid.select(nmin, vcmin).store(cmin_p)
+                        }
+                        if (vvalid & nmax.gt(vcmax)).ne(vzero_i).any() {
+                            vvalid.select(nmax, vcmax).store(cmax_p)
+                        }
+                        z += 4
+                        dz_cur += 4.0
                     }
-                    z += 1
                 }
                 x += 1
+                dx += 1.0
             }
         }
         touched_out.write_at(0usize, t_min_x)
         touched_out.write_at(1usize, t_max_x)
         touched_out.write_at(2usize, t_min_z)
         touched_out.write_at(3usize, t_max_z)
-    }
-}
-
-@inline
-unsafe fn ore_xoro_next_float(xoro_io: *u64) -> f32 {
-    unsafe {
-        let s0 = xoro_io.read_at(0usize)
-        let s1 = xoro_io.read_at(1usize)
-        let sum = s0.wrapping_add(s1)
-        let res = ((sum << 17u64) | (sum >> 47u64)).wrapping_add(s0)
-        let t = s1 ^ s0
-        xoro_io.write_at(0usize, ((s0 << 49u64) | (s0 >> 15u64)) ^ t ^ (t << 21u64))
-        xoro_io.write_at(1usize, (t << 28u64) | (t >> 36u64))
-        return f32.nearest(i32.wrap(res >> 40u64)) * 5.9604645e-8f32
     }
 }
 
@@ -438,6 +738,9 @@ pub unsafe fn ore_vein_place(
         var last_target_air = false
         var placed = 0
         var dirty = dirty_chunks_io.read_at(0usize)
+        let use_xoro = discard > 0.0f32 and discard < 1.0f32
+        var x_lo = if use_xoro { xoro_io.read_at(0usize) } else { 0u64 }
+        var x_hi = if use_xoro { xoro_io.read_at(1usize) } else { 0u64 }
 
         var gx = t_min_x
         while gx <= t_max_x {
@@ -471,6 +774,8 @@ pub unsafe fn ore_vein_place(
                 if cdz >= 3u32 { gz += 1; continue }
                 let cu = usize(cdz * 3u32 + cdx)
                 let cur_len = states_lens.read_at(cu)
+                if cur_len == 0usize { gz += 1; continue }
+                let max_y_chunk = min_y + i32.wrap((cur_len - 1usize) >> 8usize)
                 let sp = states_ptrs.read_at(cu).to_ptr<u16>()
                 var mask = non_air_masks.read_at(cu)
                 let na = non_air_ptrs.read_at(cu).to_ptr<i32>()
@@ -478,7 +783,8 @@ pub unsafe fn ore_vein_place(
                 let xz_off = (zl << 4usize) | xl
                 var col_placed = 0
                 var y = y_min
-                while y <= y_max {
+                let y_cap = if y_max < max_y_chunk { y_max } else { max_y_chunk }
+                while y <= y_cap {
                     var ry = y - min_y
                     let sec = u32.wrap(ry >> 4)
                     if any_air_target == 0 and (mask & (1u64 << u64(sec))) == 0u64 {
@@ -486,15 +792,11 @@ pub unsafe fn ore_vein_place(
                         continue
                     }
                     var sec_end = min_y + ((ry >> 4) + 1) * 16 - 1
-                    if sec_end > y_max { sec_end = y_max }
+                    if sec_end > y_cap { sec_end = y_cap }
                     var s_idx = (usize.wrap(ry) << 8usize) | xz_off
-                    if s_idx >= cur_len {
-                        y = sec_end + 1
-                        continue
-                    }
                     let sec_u = usize(sec)
+                    var sec_delta = 0
                     while y <= sec_end {
-                        if s_idx >= cur_len { break }
                         let st = u32(sp.read_at(s_idx))
                         if st != last_state {
                             last_state = st
@@ -525,7 +827,15 @@ pub unsafe fn ore_vein_place(
                         if last_hit >= 0 {
                             var skip_air = false
                             if discard > 0.0f32 {
-                                let check_air = discard >= 1.0f32 or ore_xoro_next_float(xoro_io) < discard
+                                var check_air = true
+                                if discard < 1.0f32 {
+                                    let sum = x_lo.wrapping_add(x_hi)
+                                    let res = ((sum << 17u64) | (sum >> 47u64)).wrapping_add(x_lo)
+                                    let t = x_hi ^ x_lo
+                                    x_lo = ((x_lo << 49u64) | (x_lo >> 15u64)) ^ t ^ (t << 21u64)
+                                    x_hi = (t << 28u64) | (t >> 36u64)
+                                    check_air = f32.nearest(i32.wrap(res >> 40u64)) * 5.9604645e-8f32 < discard
+                                }
                                 if check_air and ore_adj_air(height, states_ptrs, states_lens, flag_bits, air_flag, cdx, cdz, cu, sp, cur_len, ry, s_idx, xl, zl) {
                                     skip_air = true
                                 }
@@ -533,12 +843,9 @@ pub unsafe fn ore_vein_place(
                             if not skip_air {
                                 sp.write_at(s_idx, last_target_state)
                                 if last_state_air and not last_target_air {
-                                    na.write_at(sec_u, na.read_at(sec_u) + 1)
-                                    mask |= 1u64 << u64(sec)
+                                    sec_delta += 1
                                 } else if not last_state_air and last_target_air {
-                                    let rem = na.read_at(sec_u) - 1
-                                    na.write_at(sec_u, rem)
-                                    if rem == 0 { mask &= ~(1u64 << u64(sec)) }
+                                    sec_delta -= 1
                                 }
                                 col_placed += 1
                             }
@@ -546,6 +853,11 @@ pub unsafe fn ore_vein_place(
                         y += 1
                         ry += 1
                         s_idx += 256usize
+                    }
+                    if sec_delta != 0 {
+                        let rem = na.read_at(sec_u) + sec_delta
+                        na.write_at(sec_u, rem)
+                        if rem > 0 { mask |= 1u64 << u64(sec) } else { mask &= ~(1u64 << u64(sec)) }
                     }
                 }
                 if col_placed > 0 {
@@ -556,6 +868,10 @@ pub unsafe fn ore_vein_place(
                 gz += 1
             }
             gx += 1
+        }
+        if use_xoro {
+            xoro_io.write_at(0usize, x_lo)
+            xoro_io.write_at(1usize, x_hi)
         }
         dirty_chunks_io.write_at(0usize, dirty)
         return placed

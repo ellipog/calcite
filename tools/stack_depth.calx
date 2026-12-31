@@ -65,6 +65,8 @@ struct Args {
 struct Stack {
     tests: String
     exe: String
+    /// The program's size in bytes, or 0 where it couldn't be read.
+    size: i64
     used: i64
     offsets: List<String>
     at: List<i64>
@@ -507,19 +509,20 @@ fn read_report(file: String) -> Stack? {
         err(_) => String(""),
     }
     let lines = text.lines()
-    if lines.len() < 3 {
+    if lines.len() < 4 {
         return none
     }
     let tests = if lines[0].starts_with("args ") { lines[0][5..].copy() } else { String("") }
     let exe = if lines[1].starts_with("exe ") { lines[1][4..].copy() } else { String("") }
-    let head = lines[2].split(" ")
+    let size = if lines[2].starts_with("size ") { i64.parse(lines[2][5..]) ?? 0 } else { 0 }
+    let head = lines[3].split(" ")
     if head.len() < 2 {
         return none
     }
     let used = i64.parse(head[1]) ?? 0
     var offsets = List<String>()
     var at = List<i64>()
-    for k in 3..lines.len() {
+    for k in 4..lines.len() {
         let parts = lines[k].split(" ")
         if parts.len() < 2 {
             continue
@@ -527,7 +530,27 @@ fn read_report(file: String) -> Stack? {
         offsets.push(parts[0].copy())
         at.push(i64.parse(parts[1]) ?? 0)
     }
-    return some(Stack { tests: tests, exe: exe, used: used, offsets: offsets, at: at })
+    return some(Stack { tests: tests, exe: exe, size: size, used: used, offsets: offsets, at: at })
+}
+
+/// Has each stack whose program is gone read its names from another's of the same size. A test may
+/// start servers from copies of the suite and remove them when it's done (`kept_world_restarts`),
+/// and in a copy each function is where it was.
+fn read_copies_from_their_like(stacks: mut List<Stack>) {
+    var by_size = Map<i64, String>()
+    for s in stacks {
+        if s.size > 0 and not by_size.contains(s.size) and exists(s.exe.copy()) {
+            by_size.insert(s.size, s.exe.copy())
+        }
+    }
+    for i in 0..stacks.len() {
+        if exists(stacks[i].exe.copy()) {
+            continue
+        }
+        if let like = by_size.find(stacks[i].size) {
+            stacks[i].exe = like.copy()
+        }
+    }
 }
 
 fn parse_symbolizer_output(out: String) -> List<String> {
@@ -889,6 +912,7 @@ pub fn main() {
     if stacks.is_empty() {
         die("stack_depth: no test wrote a report")
     }
+    read_copies_from_their_like(mut stacks)
     let all_names = symbolize_all(symbolizer.copy(), stacks, jobs)
     let needed_syms = collect_needed_symbols(all_names)
     let all_frames = args.all_frames or (variable(String("STACK_ALL_FRAMES")) ?? String("")) == "1"
@@ -955,6 +979,116 @@ fn symbol_filter_matches_needed_and_token_pasting() {
     let special_filter = build_symbol_filter(special)
     assert(text_matches_filter(String("// foo.llvm.1\n"), special_filter), "non-ident symbol must still match via fallback")
     assert(text_matches_filter(String(#"void foo(void) {}"#), special_filter), "compiler-suffixed symbol must also match its base C identifier")
+}
+
+@test
+fn a_removed_copy_is_read_from_the_program_it_was_copied_from() {
+    let dir = temp_dir()!
+    let suite = path.join(dir.copy(), "suite")
+    let other = path.join(dir.copy(), "other")
+    write_text(suite.copy(), "suite")!
+    write_text(other.copy(), "other program")!
+    let gone = "{path.join(dir.copy(), "calcite")} (deleted)"
+    var stacks = List<Stack>()
+    for (name, exe, size) in [("other", other.copy(), 13), ("copy", gone.copy(), 5), ("suite", suite.copy(), 5), ("unlike", gone.copy(), 7), ("unsized", gone.copy(), 0)] {
+        let report = path.join(dir.copy(), "{name}.txt")
+        write_text(report.copy(), "args {name}\nexe {exe}\nsize {size}\nused 320 depth 2\n0x10 96\n0x20 320\n")!
+        stacks.push(read_report(report)!)
+    }
+    assert(stacks[1].size == 5 and stacks[1].used == 320, "size {stacks[1].size}, used {stacks[1].used}")
+    assert(stacks[1].offsets == [String("0x10"), String("0x20")] and stacks[1].at == [96, 320], "{stacks[1].offsets} at {stacks[1].at}")
+    read_copies_from_their_like(mut stacks)
+    var programs = List<String>()
+    for s in stacks {
+        programs.push(s.exe.copy())
+    }
+    assert(programs == [other, suite.copy(), suite, gone.copy(), gone], "{programs}")
+    remove_dir_all(dir)!
+}
+
+// Jumps out of functions, as a caught panic does, then goes deeper: `after` once the function that
+// caught it has ended, through `plain`, which has no hooks; `within` while it's still running, there
+// with a large argument, which puts the next frame far below those jumped out of; and `jumps` once
+// more from the same place. `inner` is put inside `within`, and `turn` inside `jumps`.
+const JUMPS: str = #"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { char bytes[50000]; } Large;
+static jmp_buf back;
+
+void bottom(void) { volatile char room[300000]; room[0] = 1; }
+void jumps(int more, int stay);
+static inline __attribute__((always_inline)) void turn(int more, int stay) {
+    if (more) jumps(more - 1, stay); else if (stay) bottom(); else longjmp(back, 1);
+}
+void jumps(int more, int stay) { volatile char room[4000]; room[0] = 1; turn(more, stay); }
+static inline __attribute__((always_inline)) void inner(void) { bottom(); }
+void within(Large large) { volatile char byte = large.bytes[0]; (void)byte; inner(); }
+__attribute__((no_instrument_function)) void plain(void) { volatile char room[2000]; room[0] = 1; bottom(); }
+void after(void) { volatile char room[100000]; room[0] = 1; plain(); }
+void catches(int then) {
+    Large large;
+    memset(&large, 0, sizeof large);
+    for (volatile int i = 0; i < 3; i++) { if (setjmp(back) == 0) jumps(3, then == 3 && i == 2); }
+    if (then == 2) within(large);
+}
+static void say(const char* name, void* fn) {
+    Dl_info info;
+    dladdr(fn, &info);
+    printf("0x%lx %s\n", (unsigned long)((char*)fn - (char*)info.dli_fbase), name);
+}
+int main(int count, char** args) {
+    (void)args;
+    say("main", main); say("bottom", bottom); say("jumps", jumps); say("turn", turn); say("inner", inner);
+    say("within", within); say("after", after); say("catches", catches);
+    catches(count);
+    if (count == 1) after();
+}
+"#
+
+@test
+fn functions_jumped_out_of_are_off_the_path() {
+    if os() != "linux" {
+        return
+    }
+    let clang = tool(String("STACK_REAL_CLANG"), String("clang"), calx_clang(find_calx()), none)
+    let dir = temp_dir()!
+    let source = path.join(dir.copy(), "jumps.c")
+    let hook = path.join(dir.copy(), "hook.o")
+    let object = path.join(dir.copy(), "jumps.o")
+    let program = path.join(dir.copy(), "jumps")
+    write_text(source.copy(), JUMPS)!
+    must(Command.new(clang.copy()).args(["-c", "-O1", "-fPIC", under(String("tools/stack_hook.c")), "-o", hook.copy()]), String("compiling tools/stack_hook.c"))
+    must(Command.new(clang.copy()).args(["-c", "-O0", "-finstrument-functions", "-fno-omit-frame-pointer", source, "-o", object.copy()]), String("compiling the program that jumps"))
+    must(Command.new(clang).args([object, hook, "-o", program.copy(), "-ldl", "-lpthread"]), String("linking the program that jumps"))
+    let within: List<String> = ["deeper"]
+    let again: List<String> = ["once", "more"]
+    for (args, expected) in [(List<String>(), "main after bottom"), (within, "main catches within inner bottom"), (again, "main catches jumps turn jumps turn jumps turn jumps turn bottom")] {
+        let reports = path.join(dir.copy(), "reports-{args.len()}")
+        make_dir_all(reports.copy())!
+        let said = Command.new(program.copy()).args(args).env(String("STACK_REPORT_DIR"), reports.copy()).read()!
+        var names = Map<String, String>()
+        for line in said.lines() {
+            let parts = line.split(" ")
+            names.insert(parts[0].copy(), parts[1].copy())
+        }
+        let files = glob(path.join(reports, "*.txt"))!
+        assert(files.len() == 1, "{files}")
+        let stack = read_report(files[0].copy())!
+        var on_path = List<String>()
+        for off in stack.offsets {
+            on_path.push(if let name = names.find(off) { name.copy() } else { off.copy() })
+        }
+        assert(on_path.join(" ") == expected, "{on_path.join(" ")}, not {expected}")
+        for k in 1..stack.at.len() {
+            assert(stack.at[k] >= stack.at[k - 1], "{on_path.join(" ")} at {stack.at}")
+        }
+    }
+    remove_dir_all(dir)!
 }
 
 @test

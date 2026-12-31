@@ -4,12 +4,19 @@ module plugin.local_sql
 import std.env.{os}
 import std.fs.{Kind, kind, make_dir_all}
 import std.path
-import std.sqlite.{Cancellation, Database as Connection, Limit, SqliteError, Statement, Value}
+import std.sqlite.{Backup, Cancellation, Database as Connection, Limit, SqliteError, Statement, Value}
 import std.text.mutf8
-import std.thread.{Task, set_name as thread_name}
+import std.thread.{Task, set_name as thread_name, sleep}
 
 pub const MAX_STATEMENT: usize = 1048576
 pub const MAX_PARAMS: usize = 1024
+
+// How long a statement may hold up the worker that every plugin's files and statements share. The
+// first counts only the time the worker runs, so a statement isn't stopped because the machine is
+// busy. One that runs without end is. The second counts the time that passes, for one that waits,
+// as on a slow disk. A wait for a lock ends by the busy timeout.
+const RUN_MS: u32 = 500
+const TAKE_MS: u32 = 5000
 
 struct Watch {
     token: Cancellation
@@ -26,8 +33,12 @@ impl Task for Watch {
     }
 }
 
+// How long a statement waits for another program's lock, as SQLite counts it. On Windows it takes several
+// times as long, as SQLite sleeps for longer there than it counts.
+const LOCK_MS: i32 = 100
+
 fn configure(db: Connection) ! SqliteError {
-    try db.set_busy_timeout(100)
+    try db.set_busy_timeout(LOCK_MS)
     _ = try db.set_limit(Limit.Length, 16777216)
     _ = try db.set_limit(Limit.SqlLength, i32.wrap(MAX_STATEMENT))
     _ = try db.set_limit(Limit.Column, 256)
@@ -35,35 +46,97 @@ fn configure(db: Connection) ! SqliteError {
     _ = try db.set_limit(Limit.VariableNumber, i32.wrap(MAX_PARAMS))
 }
 
+fn connect(file: String, restricted: bool) -> Connection ! String {
+    let folder = path.parent_dir(file.copy()) else fail String("missing database folder")
+    if let err(e) = make_dir_all(folder.copy()) {
+        fail "{e}"
+    }
+    for name in [folder, file.copy(), "{file}-journal", "{file}-wal", "{file}-shm"] {
+        match kind(name.copy()) {
+            ok(some(Kind.Link)) => fail String("database link refused"),
+            err(e) => fail "{e}",
+            _ => {},
+        }
+    }
+    // SQLite's Windows VFS ignores NOFOLLOW. std.sqlite rejects that flag
+    // there, so Windows relies on the same link checks as before.
+    let db = match Connection.open(file, no_follow: os() != "windows", restricted: restricted) {
+        ok(c) => c,
+        err(_) => fail String("cannot open a confined database"),
+    }
+    if let err(_) = configure(db) {
+        if let err(_) = db.close() {}
+        fail String("cannot open a confined database")
+    }
+    return db
+}
+
+/// Whether `sql` is `PRAGMA journal_mode = WAL`, in any case and spacing: the one pragma a plugin
+/// may run, by `use_wal`.
+pub fn asks_wal(sql: String) -> bool {
+    // Any longer one is something else, and may be a megabyte of it.
+    if sql.len() > 128 { return false }
+    let words = sql.trim().trim_suffix(";").to_lower_root()
+    let rest = words.trim_prefix("pragma")
+    if rest == words or rest == rest.trim_start() { return false }
+    let (setting, mode) = rest.split_once("=") else return false
+    return setting.trim() == "journal_mode" and mode.trim() == "wal"
+}
+
+/// Gives the database at `file` a write-ahead log, which the file keeps from then on. A plugin's own
+/// connection can't run a pragma, so this has one to itself.
+pub fn use_wal(file: String) ! String {
+    let db = try connect(file, false)
+    // SQLite answers with the mode it's in, the old one where it can't change it.
+    let problem: String? = match db.query("PRAGMA journal_mode = WAL") {
+        ok(rows) => if not rows.is_empty() and rows[0] == [Value.Text(String("wal"))] { none } else { some(String("the database can't have a write-ahead log")) },
+        err(e) => some(e.message.copy()),
+    }
+    if let err(_) = db.close() {}
+    if let message = problem { fail message.copy() }
+}
+
+// The new file at `file`, for a copy. It's synced as a whole once it's done, and is worth nothing
+// before, so SQLite needn't.
+fn new_file(file: String) -> Connection ! SqliteError {
+    let db = try Connection.open(file)
+    for sql in ["PRAGMA journal_mode = OFF", "PRAGMA synchronous = OFF"] {
+        if let err(e) = db.query(sql) {
+            if let err(_) = db.close() {}
+            fail e
+        }
+    }
+    return db
+}
+
 @handle
 pub struct Database {
     db: Connection
+    run_ms: u32 = RUN_MS
+    take_ms: u32 = TAKE_MS
+    stall_ns: u64 = 0
+    /// Whether what's done waits for another program's lock.
+    pub waits: bool = true
 }
 
 impl Database {
     pub fn open(file: String) -> Database ! String {
-        let folder = path.parent_dir(file.copy()) else fail String("missing database folder")
-        if let err(e) = make_dir_all(folder.copy()) {
-            fail "{e}"
-        }
-        for name in [folder, file.copy(), "{file}-journal", "{file}-wal", "{file}-shm"] {
-            match kind(name.copy()) {
-                ok(some(Kind.Link)) => fail String("database link refused"),
-                err(e) => fail "{e}",
-                _ => {},
-            }
-        }
-        // SQLite's Windows VFS ignores NOFOLLOW. std.sqlite rejects that flag
-        // there, so Windows relies on the same link checks as before.
-        let db = match Connection.open(file, no_follow: os() != "windows", restricted: true) {
-            ok(c) => c,
-            err(_) => fail String("cannot open a confined database"),
-        }
-        if let err(_) = configure(db) {
-            if let err(_) = db.close() {}
-            fail String("cannot open a confined database")
-        }
-        return Database { db: db }
+        return Database { db: try connect(file, true) }
+    }
+
+    /// Makes each statement stand still for so long before its first step, as on a machine that's too
+    /// busy to run it.
+    pub fn stall_for_test(mut self, stall_ns: u64) {
+        self.stall_ns = stall_ns
+    }
+
+    pub fn limits_for_test(mut self, run_ms: u32, take_ms: u32) {
+        self.run_ms = run_ms
+        self.take_ms = take_ms
+    }
+
+    pub fn in_transaction(self) -> bool {
+        return self.db.in_transaction()
     }
 
     pub fn close(own self) {
@@ -74,6 +147,27 @@ impl Database {
         return self.db.last_insert_id()
     }
 
+    /// Starts a copy of the database in the new file `to`, made a few pages at a time. What's
+    /// written through this connection meanwhile goes into it.
+    pub fn start_copy(self, to: String) -> Backup ! SqliteError {
+        return try self.db.start_backup(try new_file(to))
+    }
+
+    /// Whether what's done from here on waits for another program's lock, as it does at first.
+    pub fn waits_for_locks(mut self, waits: bool) {
+        if let ok = self.db.set_busy_timeout(if waits { LOCK_MS } else { 0 }) { self.waits = waits }
+    }
+
+    /// Copies the database into the new file `to` in one go.
+    pub fn copy_to(self, to: String) ! SqliteError {
+        let target = try new_file(to)
+        if let err(e) = self.db.backup(target) {
+            if let err(_) = target.close() {}
+            fail e
+        }
+        try target.close()
+    }
+
     pub fn query(self, sql: String, params: List<Value>, cancel: own Receiver<bool>, max_bytes: usize) -> List<List<Value>> ! String {
         var signal = cancel
         if signal.next() != none {
@@ -82,7 +176,7 @@ impl Database {
         if sql.contains("\u{0}") or sql.len() > MAX_STATEMENT {
             fail String("invalid SQL")
         }
-        let token = match self.db.set_progress(timeout_ms: 500) {
+        let token = match self.db.set_progress(timeout_ms: self.take_ms, cpu_ms: self.run_ms) {
             ok(t) => t,
             err(e) => fail e.message,
         }
@@ -96,6 +190,7 @@ impl Database {
         match self.db.prepare(statement) {
             err(e) => error = some(if e.code == 21 { String("expected one SQL statement") } else { e.message }),
             ok(stmt) => {
+                if self.stall_ns > 0 { unsafe { sleep(self.stall_ns) } }
                 match run(stmt, statement, params, max_bytes) {
                     ok(r) => rows = r,
                     err(e) => error = some(e),

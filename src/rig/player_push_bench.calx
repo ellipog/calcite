@@ -1,0 +1,67 @@
+/// Times server ticks with 128 connected players in three layouts. From the repository root,
+/// with the vanilla server jar under oracle/jars/:
+///
+/// calx --release src/rig/player_push_bench.calx
+module rig.player_push_bench
+
+import std.crypto.{RsaKey}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+
+const PLAYERS: i32 = 128
+
+fn measure(rig: mut Rig, layout: str) {
+    let limit = if layout == "coincident" { 0 } else { 24 }
+    rig.console("gamerule max_entity_cramming {limit}")
+    for i in 0..PLAYERS {
+        // The clients acknowledge the teleport but don't send a movement in response
+        // to a push, so the same players still touch on the next tick.
+        let pos = match layout {
+            "spread" => "{i % 16 * 2 - 15}.5 -60 {i / 16 * 2 - 7}.5",
+            "close" => "{0.2 + f64(i % 16) / 32.0} -60 {0.2 + f64(i / 16) / 16.0}",
+            _ => "0.5 -60 0.5",
+        }
+        rig.console_fast("tp Guest{i} {pos} 0 0")
+        rig.accept_pending(usize.wrap(i))
+    }
+    rig.tick_n(20)
+    let rule = answer(mut rig, "gamerule max_entity_cramming")
+    assert(rule.ends_with(" {limit}"), rule)
+    let live = "execute if entity @a[gamemode=creative,nbt=\{Health:20.0f\}]"
+    let count = answer(mut rig, String(live))
+    assert(count.ends_with("Count: {PLAYERS}"), "{layout}: {count}")
+    if layout != "spread" {
+        let nearby = answer(mut rig, "execute if entity @a[x=0,y=-60,z=0,dx=0,dy=0,dz=0]")
+        assert(nearby.ends_with("Count: {PLAYERS}"), "{layout}: {nearby}")
+    }
+    let before = answer(mut rig, "data get entity Guest0 Motion")
+    for tick in 0..60 {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let ms = unsafe { Instant.now() }.secs_since(start) * 1000.0
+        rig.settle()
+        assert(rig.server.players_online() == usize.wrap(PLAYERS))
+        println("{layout} tick={tick} ms={ms}")
+    }
+    let after = answer(mut rig, "data get entity Guest0 Motion")
+    assert(before.contains("[") and after.contains("["))
+    assert((before != after) == (layout == "close"), "{layout}: {before} -> {after}")
+    assert(answer(mut rig, String(live)) == count)
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    v.world.settings.max_players = PLAYERS
+    let (made, _) = one_player(v, RsaKey.generate(1024), "player_push_bench", "Guest0", true)
+    var rig = made
+    // Each login ticks the world twice. Keep the earlier arrivals alive at spawn.
+    rig.console("gamerule max_entity_cramming 0")
+    for i in 1..PLAYERS { _ = rig.join("Guest{i}") }
+    // Creative players can push each other and survive a long run of cramming.
+    rig.console("gamemode creative @a")
+    measure(mut rig, "spread")
+    measure(mut rig, "close")
+    measure(mut rig, "coincident")
+    stopped(mut rig)
+}

@@ -1,0 +1,60 @@
+/// A line that a save logged, such as that a player's data couldn't be written, may reach the server
+/// as a tick ends. It's taken in between ticks, as a replay takes it in, so the recording can be
+/// played back.
+module test.save_lines_replay
+
+import auth.profile.{GameProfile}
+import server.link.{Link}
+import std.fs.{remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.thread
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let base = temp_dir()!
+    // A file is where the players' folder should be, so no player can be saved.
+    let players = "{base}/players"
+    write(players.copy(), [])!
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), "{base}/world", true)
+    server.open_saving(PlayerFiles { folder: players }, "{base}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join(String("Steve"))
+    _ = rig.join(String("Alex"))
+    rig.tick_n(5)
+
+    // Steve's save fails while the server does nothing, and the next tick starts with its line there.
+    let steve = GameProfile.offline(String("Steve")).id
+    rig.server.hold_saving()
+    rig.console(String("kick Steve"))
+    var ticks = 0
+    while not rig.server.has_pending_player_save(steve) {
+        assert(ticks < 100, "Steve wasn't saved as he left")
+        rig.tick()
+        ticks += 1
+    }
+    rig.server.release_saving()
+    var waits = 0
+    while rig.server.has_pending_player_save(steve) {
+        assert(waits < 60000, "the save never ended")
+        unsafe { thread.sleep(1000000) }
+        waits += 1
+    }
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.settle()
+    rig.tick_n(3)
+    let said = rig.server.take_logs().filter(|e| e.message == "Failed to save player data for Steve")
+    assert(said.len() == 1, "the failed save is in the log {said.len()} times")
+
+    var replayed = open_server_on(v, Link.replay(rig.server.take_log())!, "{base}/replay", true, false)
+    let report = replayed.replay_all()
+    assert(report.same() and report.compared > 0, "the replay: {report.to_string()}")
+    rig.server.halt()
+    while rig.server.saves_away() > 0 { rig.wait_step() }
+    remove_dir_all(base)!
+    println("ok")
+}

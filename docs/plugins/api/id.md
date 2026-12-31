@@ -1,6 +1,6 @@
 ---
 title: Namespaced IDs
-description: The calcite_v1 functions in the id group.
+description: Look up blocks, items and other things by name, such as minecraft:stone, so a plugin keeps working when Minecraft's numeric IDs change.
 ---
 
 # Namespaced IDs
@@ -15,7 +15,7 @@ Resolves a namespaced ID in a registry, vanilla's or a plugin's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ The namespaced ID of a registry entry.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Result: `str`. The ID.
 
 ## id_in_tag
 
-Whether a registry entry is in a tag, as data packs define it now. Not in the host yet: it returns `unsupported`.
+Whether a registry entry is in a tag, as data packs define it now. A registry with no tag table here (loot tables and dimensions) returns `unsupported`; a tag it hasn't got returns `not_found`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Resolves a block state written as commands write one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ A block state written out with its block and every property.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage | none | `core` | version-resilient |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -100,3 +100,96 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | The runtime block-state ID. |
 
 Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Reads the range and vibration frequency. A registered event without notification settings returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | An entry of the game event registry. |
+
+Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.
+
+## synced_entry_name
+
+Looks up one name in a synchronized data pack registry. An omitted or empty namespace means `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound, `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a registry outside that set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The synchronized registry, such as `minecraft:cat_variant`. |
+| `name` | `str` | The entry to look up, such as `black`. |
+
+Result: `str`. The full ID, such as `minecraft:black`.
+
+## effect_info
+
+Read the effect definition and its attribute modifiers at the given strength. An unknown entry returns `bad_handle`. An amplifier outside 0 to 255 returns `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | A `mob_effect` entry, built in or registered by a plugin. |
+| `amplifier` | `i32` | Zero-based amplifier, 0 to 255. |
+
+Result: `bytes`. An NBT compound with `id` and `category` (strings), `color` (int), `instant` (byte) and a list of compounds in `modifiers`. Each modifier has `id`, `attribute` and `operation` (strings) and `amount` (double). With no modifiers the list is empty. An effect can also have `particle` (string) with `tinted` (byte) and `sound` (string). Later versions can add keys.
+
+## potion_effects
+
+Read the effects of a base potion in order. An unknown entry returns `bad_handle`. A registered name with no built-in definition returns `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | A `potion` entry. |
+| `scale` | `f32` | Duration multiplier. Use 1 for the original durations. A negative value, NaN or infinity returns `bad_argument`. At 0 every positive duration becomes one tick. |
+
+Result: `bytes`. An NBT compound with an `effects` list, empty for water. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Later versions can add keys.
+
+## id_translation_key
+
+The translation key for the name of a block, item or entity type, such as `block.minecraft.stone`. A torch, sign, head or banner on a wall has the key of the standing one. An item's comes from the default value of `item_name`. A plugin's entry has one in the plugin's namespace, which a resource pack can translate. Returns `not_found` for an item whose name is written out, `unsupported` for another registry, `bad_handle` for a handle that names nothing, and `wrong_phase` during the load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | The block, item or entity type. |
+
+Result: `str`. The key.

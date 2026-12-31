@@ -178,6 +178,26 @@ Et kall til en eksportert tjeneste kommer som et `service`-kall med tjenestens h
 
 ## Kall til tjenester {#calling}
 
+Slå opp tjenesten når pluginen lastes. Følg senere endringer med `@on("service_change")` sammen med `GlobalCtx`, `events` og `messaging`. Sjekk både `plugin` og `name`. Varselet beskriver en registrering og gir ikke noe handle. Kall `service_lookup` med versjonskravet ditt for å finne gjeldende tjeneste.
+
+Bruk `ServiceChange.read(e)` fra `calcite.services` for å hente leverandør, navn, versjon og årsak. Sjekk med `matches` før du kaller `lookup`. Ved omlasting søker `lookup` i de nye registreringene selv når du får beskjed om at den gamle er fjernet. Hvis tilbyderen ikke lenger tilbyr samme navn eller versjonen ikke passer, får du `not_found`. Håndter dette slik at tjeneren ikke teller det som en feil.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` finner tjenesten, og `service_call` kaller en av funksjonene. Typede kall bruker de samme funksjonene internt. Denne butikken setter inn 5 mynter i banken ovenfor når en spiller kjører `/sell`.
 
 ```calx
@@ -211,7 +231,7 @@ Ved angreoperasjonen tilbakestilles det kallet ba hosten om å gjøre. Tjenestep
 
 Før opp eksporterte navn i `service_undo = ["bank"]` i `plugin.toml` for å motta `CALL_KIND_SERVICE_UNDO` én gang per kjøring som angres. Når det ytterste kallet er ferdig, sender hosten varselet i samme virkeområde med opprinnelig handle og inndata. Varselet kan ikke videresende kall til andre tjenester.
 
-En tjeneste som feiler eller krasjer, får angret sitt eget arbeid og alt den kalte. Den som kalte tjenesten, får statusen og fortsetter. En kjørefeil belastes alltid tjenesten der den oppsto. Nok slike feil deaktiverer pluginen som for andre plugins. En WebAssembly-tjeneste som utløser en felle, fortsetter å feile. Hvert nytt kall gir `service_failed` og teller som en ny feil til pluginen deaktiveres og kallene gir `stale_handle`.
+En tjeneste som feiler eller krasjer, får angret sitt eget arbeid og alt den kalte. Den som kalte tjenesten, får statusen og fortsetter. En kjørefeil belastes alltid tjenesten der den oppsto. Nok slike feil deaktiverer pluginen som for andre plugins. En WebAssembly-tjeneste som utløser en felle, får en [ny instans](capabilities-and-budgets.md#faults) ved neste kall, med mindre pluginen ber om `hold_tick`. Når pluginen er deaktivert, gir kallene `stale_handle`.
 
 En spillerendring som tjenesten gjør, for eksempel et prefiks, tilhører tjenestepluginen. Den kan oppheve endringen, og endringen forsvinner når den deaktiveres.
 
@@ -282,6 +302,7 @@ Panikk, budsjettstopp, overhoppede kall og resultater som ikke er JSON, gir −3
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `service_export(name, version)` | Eksporterer en tjeneste og returnerer handlet. Global instans mens pluginen lastes inn. | `bad_argument` ved ugyldig navn eller versjon, `conflict` hvis pluginen allerede eksporterer navnet. `denied` ved en live-eksport under opptak eller avspilling. `budget_exceeded` når tjeneste- eller handlegrensen er nådd. |
+| `plugin_services(plugin)` | Viser tjenestene til en aktiv plugin i eksportrekkefølge. Lesingen henter ikke noe handle og registrerer ingen versjonskrav. Under ny innlasting vises de gamle tjenestene til den nye versjonen tar over. Ett par `name version` per linje, uten byggmetadata. Tom hvis pluginen ikke eksporterer tjenester. `ServiceList` i `calcite.plugins` leser den. Region, global instans og nettverkstråd. | `bad_argument` ved ugyldig ID, `not_found` hvis pluginen ikke er aktiv. |
 | `service_lookup(plugin, name, version)` | Finner en annen plugins tjeneste med en versjon som oppfyller et krav som `^1.2`, og returnerer handlet. Region, global instans og nettverkstråd. | `not_found` hvis pluginen ikke er lastet inn eller ikke eksporterer en slik tjeneste, `bad_argument` ved ugyldig ID, navn eller krav. |
 | `service_call(service, function, input)` | Kaller en funksjon etter indeks i tjenesten i samme virkeområde som den som kaller, og returnerer resultatet. Tjenesten definerer innholdet i `input` og resultatet. Region, global instans og nettverkstråd. | Statusene nedenfor. |
 | `rpc_register(name, description)` | Registrerer en RPC-metode for administrasjon, `plugin:<id>/<name>`, og returnerer handlet. Global instans mens pluginen lastes inn. | `bad_argument` hvis navnet ikke består av 1–64 tegn blant `a-z`, `0-9`, `_`, `-`, `.` og `/`, begynner eller slutter med `/` eller beskrivelsen er over 256 byte. `conflict` hvis pluginen allerede har registrert navnet. `missing_capability` uten `management_rpc`. |
@@ -297,4 +318,4 @@ Mulige feil fra `service_call`
 | `bad_argument` | `input` er større enn 1 MiB. |
 | Tjenestens egen status | Tjenesten ga en negativ status, og den som kalte, får den uendret. Alle endringene forkastes. |
 
-Se [tjenester](../../../../../docs/plugins/api/service.md) og [RPC](../../../../../docs/plugins/api/rpc.md).
+Se [tjenester](api/service.md) og [RPC](api/rpc.md).

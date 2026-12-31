@@ -178,6 +178,26 @@ Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo �
 
 ## Chamar um serviço {#calling}
 
+Procure o serviço ao carregar o plugin. Para acompanhar as alterações, use `@on("service_change")` com `GlobalCtx`, `events` e `messaging`. Confira `plugin` e `name`. A notificação descreve um registro e não fornece um identificador de serviço. Chame `service_lookup` com o requisito de versão para encontrar o serviço atual.
+
+Use `ServiceChange.read(e)` de `calcite.services` para obter o provedor, o nome, a versão e o motivo. Confira `matches` antes de chamar `lookup`. Na recarga, `lookup` consulta o novo registro mesmo ao receber o aviso de remoção do antigo. Se o provedor não oferecer mais esse nome ou a versão não atender ao requisito, a chamada retorna `not_found`. Trate esse caso para que o servidor não o conte como uma falha.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` encontra o serviço e `service_call` chama uma das funções dele, como uma chamada tipada faz por baixo. Esta loja deposita 5 moedas no banco acima quando um jogador executa `/sell`:
 
 ```calx
@@ -211,7 +231,7 @@ Desfazer uma chamada alcança o que ela pediu ao host, não o plugin do serviço
 
 Liste os nomes exportados em `service_undo = ["bank"]` no `plugin.toml` para receber `CALL_KIND_SERVICE_UNDO` uma vez por chamada desfeita. Ao terminar a chamada mais externa, o host envia a notificação no mesmo escopo com o handle e a entrada originais. A notificação não pode chamar outros serviços.
 
-Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap continua quebrado: cada chamada seguinte a ele recebe `service_failed` e conta mais uma falha grave, até que falhas suficientes desativem o plugin dele e as chamadas recebam `stale_handle`.
+Um serviço que falha ou tem uma falha grave desfaz o próprio trabalho e o que ele chamou, e quem o chamou recebe o status e continua. Uma falha grave conta para o serviço que a teve, nunca para quem o chamou, e falhas suficientes desativam o plugin do serviço como desativariam qualquer plugin. Um serviço WebAssembly que gera um trap recebe uma [instância nova](capabilities-and-budgets.md#faults) para a próxima chamada, a menos que o plugin dele peça `hold_tick`. Depois que o plugin dele é desativado, as chamadas recebem `stale_handle`.
 
 Uma mudança que um serviço faz em um jogador, como um prefixo, é do plugin do serviço, não de quem o chamou: esse plugin pode desfazê-la, e ela some quando esse plugin é desativado.
 
@@ -282,6 +302,7 @@ Um panic, uma parada por orçamento, uma chamada pulada ou um resultado que não
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. `denied` ao exportar um serviço ao vivo durante a gravação ou reprodução. `budget_exceeded` ao atingir o limite de serviços ou handles. |
+| `plugin_services(plugin)` | Lista os serviços de um plugin ativo na ordem de exportação. A leitura não obtém um handle nem registra requisitos de versão. Durante a recarga, os serviços antigos aparecem até a nova versão assumir. Um par `name version` por linha, sem metadados de compilação. Vazio se o plugin não exportar serviços. `ServiceList` de `calcite.plugins` o lê. Região, instância global e thread de rede. | `bad_argument` para ID inválido, `not_found` se o plugin não estiver ativo. |
 | `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global e thread de rede. | `not_found` quando o plugin não está carregado ou não exporta esse serviço, `bad_argument` para um ID, nome ou requisito malformado. |
 | `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global e thread de rede. | Os status abaixo. |
 | `rpc_register(name, description)` | Registra um método RPC de gerenciamento, `plugin:<id>/<name>`, e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome que não tenha de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` e `/`, ou que comece ou termine com `/`, ou para uma descrição com mais de 256 bytes; `conflict` quando o plugin já registrou esse nome; `missing_capability` sem `management_rpc`. |

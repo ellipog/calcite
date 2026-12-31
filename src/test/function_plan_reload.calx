@@ -1,0 +1,86 @@
+/// Cached function execution plans (`fn_line_plans`) are invalidated when `/reload` changes a
+/// function's line between ticks, and also when `/reload` runs inside a function (follow-up
+/// regression test for #2160).
+module test.function_plan_reload
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, WORLDS, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"fn plan reload","min_format":129,"max_format":129}}"#
+
+fn put(dir: String, name: str, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+fn expect_score(rig: mut Rig, case: str, want: i32) {
+    let got = answer(mut rig, String("scoreboard players get #n s"))
+    assert(got.contains(" has {want} "), "{case}: want {want}: {got}")
+}
+
+pub fn main() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-fn-plan-reload-packs")
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    let root = join(packs.copy(), "on")
+    put(root.copy(), "pack.mcmeta", String(MCMETA))
+    let fn_dir = join(root, "data/t/function")
+    put(fn_dir.copy(), "step.mcfunction", String("scoreboard players add #n s 1\n"))
+    put(fn_dir.copy(), "self_reload.mcfunction", String("scoreboard players add #n s 100\nreload\nscoreboard players add #n s 1000\n"))
+
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), "{WORLDS}/fn_plan_reload", String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("fnplan"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("fnplan"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console(String("reload"))
+    rig.tick()
+
+    rig.console(String("scoreboard objectives add s dummy"))
+    rig.console(String("scoreboard players set #n s 0"))
+
+    // Tick 1: run `t:step` twice so `fn_line_plans` is warmed and reused.
+    rig.console(String("function t:step"))
+    rig.console(String("function t:step"))
+    rig.tick()
+    expect_score(mut rig, "before reload", 2)
+
+    // Edit `t:step` on disk and `/reload` between ticks.
+    put(fn_dir.copy(), "step.mcfunction", String("scoreboard players add #n s 10\n"))
+    rig.console(String("reload"))
+    rig.tick()
+
+    // Tick 2 & 3: reloaded line must execute instead of the stale cached plan.
+    rig.console(String("function t:step"))
+    rig.tick()
+    expect_score(mut rig, "first run after reload", 12)
+    rig.console(String("function t:step"))
+    rig.tick()
+    expect_score(mut rig, "second run after reload", 22)
+
+    // `/reload` inside a running function: finish remaining lines of the old function cleanly,
+    // then run the updated line on the next tick.
+    put(fn_dir.copy(), "step.mcfunction", String("scoreboard players add #n s 50\n"))
+    rig.console(String("function t:self_reload"))
+    rig.tick()
+    expect_score(mut rig, "self_reload completed remaining lines", 1122)
+    rig.console(String("function t:step"))
+    rig.tick()
+    expect_score(mut rig, "step after in-function reload", 1172)
+
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("ok")
+}

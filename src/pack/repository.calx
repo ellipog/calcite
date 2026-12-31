@@ -14,14 +14,15 @@
 /// Plugins' data packs come after the world's (CAL-1564): each plugin folder in `Setup.plugins`,
 /// `plugins/<id>`, whose `data/` holds the pack's data, as `plugin/<id>`, with the folder's
 /// `pack.mcmeta` where it has one. They load as a world's packs do, in ID order, and are in the
-/// fingerprint, so a plugin's data changing makes the next boot read the packs again.
+/// fingerprint, so a plugin's data changing makes the next boot read the packs again. One whose
+/// `pack.mcmeta` has `"calcite": {"below_world": true}` comes right after vanilla's instead.
 module pack.repository
 
 import chat.component.{Component}
 import chat.language.{Language}
 import hash.xxh64.{xxh64}
 import java.text.{compare_to}
-import json.tree.{parse as parse_json}
+import json.tree.{Json, get, parse as parse_json}
 import pack.meta.{Compatibility, PackMeta, read_filter, read_meta, valid_overlay}
 import pack.resources.{Pack, Resources, SnapshotEntry}
 import pack.vanilla.{core, feature_known, vanilla_language as read_vanilla_language}
@@ -229,6 +230,8 @@ pub struct Repository {
     archives: List<Zip>
     /// Fingerprint computed from the exact pack bytes read during `discover_for_boot`, if any.
     pub fingerprint: String? = none
+    // Keep the original discovery stamp to key the next launch without rereading files.
+    initial_stamp: String? = none
     // Captured folder pack trees (`SnapshotEntry`, with shared bytes only for `pack.mcmeta` and
     // `.json` under `data/`), keyed by resolved pack root path.
     snapshots: Map<String, SnapshotEntry> = Map<String, SnapshotEntry>()
@@ -401,7 +404,8 @@ fn discover_impl(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut
     if repo_fp == none {
         snapshots = Map<String, SnapshotEntry>()
     }
-    return Repository { packs: packs, archives: archives, fingerprint: repo_fp, snapshots: snapshots }
+    let initial_stamp = if repo_fp != none and not world_empty and setup.init and not setup.safe and setup.plugins.is_empty() { some(world_stamp_hex) } else { none }
+    return Repository { packs: packs, archives: archives, fingerprint: repo_fp, snapshots: snapshots, initial_stamp: initial_stamp }
 }
 
 /// The packs `found` last found, as the repository keeps them, `available`, to be opened as
@@ -477,20 +481,36 @@ pub fn new_packs(current: List<String>, found: List<Found>, disabled: List<Strin
 }
 
 // Saved selections can predate dependency changes. Keep explicit /datapack
-// selections alone, but follow the current loader on boot and reload.
+// selections alone, but follow the current loader on boot and reload. A pack whose
+// `pack.mcmeta` asks for it goes right above vanilla's, as a mod's does (CAL-2676).
 fn plugins_last(names: List<String>, found: List<Found>) -> List<String> {
-    var ordered = List<String>()
-    for id in names {
-        if not id.starts_with("plugin/") {
-            ordered.push(id.copy())
-        }
-    }
+    var low = List<String>()
+    var high = List<String>()
     for p in found {
         if p.source == Source.Plugin and names.contains(p.id) {
-            ordered.push(p.id.copy())
+            if below_world(p) { low.push(p.id.copy()) } else { high.push(p.id.copy()) }
         }
     }
+    var ordered = List<String>()
+    if not names.contains(String("vanilla")) { ordered.extend(low.copy()) }
+    for id in names {
+        if id.starts_with("plugin/") { continue }
+        ordered.push(id.copy())
+        if id == "vanilla" { ordered.extend(low.copy()) }
+    }
+    ordered.extend(high)
     return ordered
+}
+
+// Whether a plugin's pack lies below the world's: `"calcite": {"below_world": true}` in its
+// `pack.mcmeta`.
+fn below_world(p: Found) -> bool {
+    let bytes = p.mcmeta else return false
+    let text = String.from_utf8(bytes.copy()) else return false
+    let Json.Object(root) = parse_json(text) ?? Json.Null else return false
+    let Json.Object(own_part) = get(root, String("calcite")) ?? Json.Null else return false
+    let Json.Bool(below) = get(own_part, String("below_world")) ?? Json.Null else return false
+    return below
 }
 
 // An archive with nothing in it: only its end of central directory.
@@ -885,6 +905,23 @@ impl Repository {
         return self.selection(plugins_last(selected, self.packs), forced, true, mut logs)
     }
 
+    /// A new world's next startup reads the selection from level.dat. Cache only
+    /// if that selects the same resources in the same order, without new diagnostics.
+    pub fn restart_fingerprint(self, setup: Setup, picked: Selection) -> String? {
+        let stamp = self.initial_stamp else return none
+        var saved = setup.copy()
+        saved.init = false
+        saved.config = picked.packs.copy()
+        saved.features = picked.features
+        var logs = List<Entry>()
+        let again = self.select(saved, mut logs)
+        if not logs.is_empty() or again.order != picked.order or again.features != picked.features or again.packs.disabled != picked.packs.disabled {
+            return none
+        }
+        let (fp, _) = finish_full_fingerprint_capture(saved, false, stamp, false)
+        return fp
+    }
+
     /// The packs `names` pick, as `/reload` and `/datapack` load them (D572): those there, in that
     /// order, each other pack off, and no feature pack forced on, as `reloadResources` opens
     /// them and `setSelected` keeps them. The features are those the packs give.
@@ -1207,11 +1244,13 @@ pub fn finish_full_fingerprint_capture(
     d.add_text("full-v8:")
     d.add_text("{setup.datapacks.len()}:{setup.datapacks}")
     d.add_text("{setup.safe}/{setup.init}/{setup.features}/")
-    for list in [setup.config.enabled.copy(), setup.config.disabled.copy()] {
-        d.add_text("{list.len()}[")
-        for id in list {
-            d.add_text("{id.len()}:{id}")
-        }
+    d.add_text("{setup.config.enabled.len()}[")
+    for id in setup.config.enabled {
+        d.add_text("{id.len()}:{id}")
+    }
+    d.add_text("{setup.config.disabled.len()}[")
+    for id in setup.config.disabled {
+        d.add_text("{id.len()}:{id}")
     }
     if world_empty {
         d.add_text("empty")

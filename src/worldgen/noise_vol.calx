@@ -5,7 +5,7 @@ import std.hint.{unlikely}
 import std.memory.{uninit}
 import worldgen.noise_simd.{
     F32_SIGNBIT, GRAD_X, GRAD_Y, GRAD_Z, GX_NEG_REV, GX_NZ_REV, GY_NEG_REV, GY_NZ_REV,
-    GZ_NEG_REV, GZ_NZ_REV, HALF_ROUND_OFF, floor_i32, fudge_y_fast, grad_mul_neg_4,
+    GZ_NEG_REV, GZ_NZ_REV, HALF_ROUND_OFF, eval_y_run_simd, floor_i32, fudge_y_fast, grad_mul_neg_4,
     grad_mul_neg_8, grad_mul_pos_4, grad_mul_pos_8, is_pow2_f64, lerp3_4, lerp3_8,
     lerp3_f32, lerp8, lerp_f32, perlin_vol_2d, perlin_vol_3d_large, perlin_vol_3d_small,
     smoothstep4, smoothstep8, smoothstep_f32, store_u64_bytes, transpose_8x8_store,
@@ -20,6 +20,24 @@ unsafe fn perm_at(perms: *const u8, idx: i32) -> i32 {
 @inline
 unsafe fn perm_u8(perms: *const u8, idx: i32) -> u8 {
     return unsafe { perms.read_at(usize.wrap(idx & 255)) }
+}
+
+// Each gradient uses the low four bits of the permutation at Z or Z+1.
+// Keep the two in one byte. The X and Y lookups still use the full permutation.
+@inline
+unsafe fn gradient_pair(perms: *const u8, t: i32) -> u8 {
+    unsafe {
+        return (perm_u8(perms, t) & 15u8) | u8.wrap(u32(perm_u8(perms, t + 1)) << 4u32)
+    }
+}
+
+unsafe fn gradient_pairs(perms: *const u8, pairs: *u8) {
+    unsafe {
+        for i in 0..255usize {
+            pairs.write_at(i, (perms.read_at(i) & 15u8) | u8.wrap(u32(perms.read_at(i + 1usize)) << 4u32))
+        }
+        pairs.write_at(255usize, gradient_pair(perms, 255))
+    }
 }
 
 @inline
@@ -1577,7 +1595,7 @@ const COL_Z_5X5: [u8; 24] = [
 
 @noinline
 unsafe fn stack_vol_3d_5x5_core(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -1674,6 +1692,7 @@ unsafe fn stack_vol_3d_5x5_core(
         let col_x_p = COL_X_5X5.as_ptr()
         let col_z_p = COL_Z_5X5.as_ptr()
 
+        var z_pairs: [u8; 256] = uninit()
         var cells: [i32; 128] = uninit()
         var steps: [f32; 136] = uninit()
         var fractions: [f32; 136] = uninit()
@@ -1960,6 +1979,12 @@ unsafe fn stack_vol_3d_5x5_core(
                     }
                 }
             } else {
+                let pairs = if has_pre_gpairs {
+                    gpairs_all.add(li_u * 256usize)
+                } else {
+                    gradient_pairs(perms, z_pairs.as_mut_ptr())
+                    z_pairs.as_ptr()
+                }
                 var x_row: [usize; 5] = uninit()
                 let x_row_p = x_row.as_mut_ptr()
                 for ix in 0usize..5usize {
@@ -1995,44 +2020,39 @@ unsafe fn stack_vol_3d_5x5_core(
                         var p1: u64 = 0u64
                         var p2: u64 = 0u64
                         var p3: u64 = 0u64
-                        var p4: u64 = 0u64
-                        var p5: u64 = 0u64
-                        var p6: u64 = 0u64
-                        var p7: u64 = 0u64
                         for k in 0usize..8usize {
                             let cx = usize(col_x_p.read_at(base + k))
                             let cz = usize(col_z_p.read_at(base + k))
                             let m = x_row_p.read_at(cx) + r
                             let fz = z_fz_p.read_at(cz)
-                            let fz1 = fz + 1
                             let sh = u64(k) << 3u64
-                            p0 |= u64(perm_u8(perms, i32(xy00_p.read_at(m)) + fz) & 15u8) << sh
-                            p1 |= u64(perm_u8(perms, i32(xy10_p.read_at(m)) + fz) & 15u8) << sh
-                            p2 |= u64(perm_u8(perms, i32(xy01_p.read_at(m)) + fz) & 15u8) << sh
-                            p3 |= u64(perm_u8(perms, i32(xy11_p.read_at(m)) + fz) & 15u8) << sh
-                            p4 |= u64(perm_u8(perms, i32(xy00_p.read_at(m)) + fz1) & 15u8) << sh
-                            p5 |= u64(perm_u8(perms, i32(xy10_p.read_at(m)) + fz1) & 15u8) << sh
-                            p6 |= u64(perm_u8(perms, i32(xy01_p.read_at(m)) + fz1) & 15u8) << sh
-                            p7 |= u64(perm_u8(perms, i32(xy11_p.read_at(m)) + fz1) & 15u8) << sh
+                            p0 |= u64(perm_u8(pairs, i32(xy00_p.read_at(m)) + fz)) << sh
+                            p1 |= u64(perm_u8(pairs, i32(xy10_p.read_at(m)) + fz)) << sh
+                            p2 |= u64(perm_u8(pairs, i32(xy01_p.read_at(m)) + fz)) << sh
+                            p3 |= u64(perm_u8(pairs, i32(xy11_p.read_at(m)) + fz)) << sh
                         }
+                        let z0 = i32x8.from_u64_bytes(p0)
+                        let z1 = i32x8.from_u64_bytes(p1)
+                        let z2 = i32x8.from_u64_bytes(p2)
+                        let z3 = i32x8.from_u64_bytes(p3)
+                        let ig0 = z0 & i32x8.splat(15)
+                        let ig1 = z1 & i32x8.splat(15)
+                        let ig2 = z2 & i32x8.splat(15)
+                        let ig3 = z3 & i32x8.splat(15)
+                        let ig4 = z0 >> i32x8.splat(4)
+                        let ig5 = z1 >> i32x8.splat(4)
+                        let ig6 = z2 >> i32x8.splat(4)
+                        let ig7 = z3 >> i32x8.splat(4)
                         if end - iy0 == 1usize {
                             let rf = fractions_p.read_at(iy0)
                             let vry = f32x8.splat(rf)
                             let vry1 = f32x8.splat(rf - 1.0f32)
                             let vay = f32x8.splat(steps_p.read_at(iy0))
-                            let ig0 = i32x8.from_u64_bytes(p0)
-                            let ig1 = i32x8.from_u64_bytes(p1)
-                            let ig2 = i32x8.from_u64_bytes(p2)
-                            let ig3 = i32x8.from_u64_bytes(p3)
                             let d000 = (grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig0, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d100 = (grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig1, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d010 = (grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig2, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let d110 = (grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig3, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let y0 = lerp8(vay, lerp8(vax, d000, d100), lerp8(vax, d010, d110))
-                            let ig4 = i32x8.from_u64_bytes(p4)
-                            let ig5 = i32x8.from_u64_bytes(p5)
-                            let ig6 = i32x8.from_u64_bytes(p6)
-                            let ig7 = i32x8.from_u64_bytes(p7)
                             let d001 = (grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig4, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d101 = (grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig5, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d011 = (grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig6, vry1, v_gy_nz, v_gy_neg, v_sign)
@@ -2043,78 +2063,90 @@ unsafe fn stack_vol_3d_5x5_core(
                             (cur + vamp * v).store(sp)
                             continue
                         }
-                        let ig0 = i32x8.from_u64_bytes(p0)
-                        let ig1 = i32x8.from_u64_bytes(p1)
-                        let ig2 = i32x8.from_u64_bytes(p2)
-                        let ig3 = i32x8.from_u64_bytes(p3)
-                        let ig4 = i32x8.from_u64_bytes(p4)
-                        let ig5 = i32x8.from_u64_bytes(p5)
-                        let ig6 = i32x8.from_u64_bytes(p6)
-                        let ig7 = i32x8.from_u64_bytes(p7)
                         let vd000 = grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd100 = grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd010 = grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd110 = grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)
-                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy0 = grad_mul_pos_8(ig0, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy1 = grad_mul_pos_8(ig1, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy2 = grad_mul_pos_8(ig2, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy3 = grad_mul_pos_8(ig3, vone, v_gy_nz, v_gy_neg, v_sign)
+                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy4 = grad_mul_pos_8(ig4, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy5 = grad_mul_pos_8(ig5, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy6 = grad_mul_pos_8(ig6, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy7 = grad_mul_pos_8(ig7, vone, v_gy_nz, v_gy_neg, v_sign)
-                        if first_zero {
-                            for iy in iy0..end {
+                        var tmp_y0: [f32; 128] = uninit()
+                        let tmp_p = tmp_y0.as_mut_ptr()
+                        var tb = iy0
+                        while tb < end {
+                            let te = if tb + 16usize < end { tb + 16usize } else { end }
+                            var tk = 0usize
+                            for iy in tb..te {
                                 let rf = fractions_p.read_at(iy)
                                 let vry = f32x8.splat(rf)
                                 let vry1 = f32x8.splat(rf - 1.0f32)
                                 let vay = f32x8.splat(steps_p.read_at(iy))
                                 let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
                                 let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                let y0 = lerp8(vay, l00, l10)
-                                let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                lerp8(vay, l00, l10).store(tmp_p.add(tk))
+                                tk += 8usize
                             }
-                        } else {
-                            for iy in iy0..end {
-                                let rf = fractions_p.read_at(iy)
-                                let vry = f32x8.splat(rf)
-                                let vry1 = f32x8.splat(rf - 1.0f32)
-                                let vay = f32x8.splat(steps_p.read_at(iy))
-                                let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
-                                let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                let y0 = lerp8(vay, l00, l10)
-                                let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                let sp = slice.add(iy * 8usize)
-                                (f32x8.load(sp) + vamp * v).store(sp)
+                            tk = 0usize
+                            if first_zero {
+                                for iy in tb..te {
+                                    let rf = fractions_p.read_at(iy)
+                                    let vry = f32x8.splat(rf)
+                                    let vry1 = f32x8.splat(rf - 1.0f32)
+                                    let vay = f32x8.splat(steps_p.read_at(iy))
+                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                    let y0 = f32x8.load(tmp_p.add(tk))
+                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                    (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                    tk += 8usize
+                                }
+                            } else {
+                                for iy in tb..te {
+                                    let rf = fractions_p.read_at(iy)
+                                    let vry = f32x8.splat(rf)
+                                    let vry1 = f32x8.splat(rf - 1.0f32)
+                                    let vay = f32x8.splat(steps_p.read_at(iy))
+                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                    let y0 = f32x8.load(tmp_p.add(tk))
+                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                    let sp = slice.add(iy * 8usize)
+                                    (f32x8.load(sp) + vamp * v).store(sp)
+                                    tk += 8usize
+                                }
                             }
+                            tb = te
                         }
                     }
                 }
                 if is_5x5 {
                     let fz = z_fz_p.read_at(4usize)
-                    let fz1 = fz + 1
                     let xbase4 = x_row_p.read_at(4usize)
                     for r in 0..nruns {
                         let iy0 = usize(run_start_p.read_at(r))
                         let end = usize(run_end_p.read_at(r))
                         let m = xbase4 + r
-                        let g000 = usize.wrap(perm_at(perms, i32(xy00_p.read_at(m)) + fz) & 15)
-                        let g100 = usize.wrap(perm_at(perms, i32(xy10_p.read_at(m)) + fz) & 15)
-                        let g010 = usize.wrap(perm_at(perms, i32(xy01_p.read_at(m)) + fz) & 15)
-                        let g110 = usize.wrap(perm_at(perms, i32(xy11_p.read_at(m)) + fz) & 15)
-                        let g001 = usize.wrap(perm_at(perms, i32(xy00_p.read_at(m)) + fz1) & 15)
-                        let g101 = usize.wrap(perm_at(perms, i32(xy10_p.read_at(m)) + fz1) & 15)
-                        let g011 = usize.wrap(perm_at(perms, i32(xy01_p.read_at(m)) + fz1) & 15)
-                        let g111 = usize.wrap(perm_at(perms, i32(xy11_p.read_at(m)) + fz1) & 15)
+                        let p00 = usize(perm_u8(pairs, i32(xy00_p.read_at(m)) + fz))
+                        let p10 = usize(perm_u8(pairs, i32(xy10_p.read_at(m)) + fz))
+                        let p01 = usize(perm_u8(pairs, i32(xy01_p.read_at(m)) + fz))
+                        let p11 = usize(perm_u8(pairs, i32(xy11_p.read_at(m)) + fz))
+                        let g000 = p00 & 15usize
+                        let g100 = p10 & 15usize
+                        let g010 = p01 & 15usize
+                        let g110 = p11 & 15usize
+                        let g001 = p00 >> 4usize
+                        let g101 = p10 >> 4usize
+                        let g011 = p01 >> 4usize
+                        let g111 = p11 >> 4usize
                         let sd000 = GRAD_X[g000] * s_rx + GRAD_Z[g000] * s_rz
                         let sd100 = GRAD_X[g100] * s_rx1 + GRAD_Z[g100] * s_rz
                         let sd010 = GRAD_X[g010] * s_rx + GRAD_Z[g010] * s_rz
@@ -2205,7 +2237,7 @@ unsafe fn stack_vol_3d_5x5_core(
 
 @noinline
 unsafe fn stack_vol_3d_5x5_small(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2217,7 +2249,7 @@ unsafe fn stack_vol_3d_5x5_small(
     unsafe {
         var acc_v: [f32x8; 192] = uninit()
         stack_vol_3d_5x5_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z, ny, nz, buffer, buffer_is_zero,
             acc_v.as_mut_ptr().cast<f32>(), 512usize
@@ -2227,7 +2259,7 @@ unsafe fn stack_vol_3d_5x5_small(
 
 @noinline
 unsafe fn stack_vol_3d_5x5_large(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2239,7 +2271,7 @@ unsafe fn stack_vol_3d_5x5_large(
     unsafe {
         var acc_v: [f32x8; 384] = uninit()
         stack_vol_3d_5x5_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z, ny, nz, buffer, buffer_is_zero,
             acc_v.as_mut_ptr().cast<f32>(), 1024usize
@@ -2249,7 +2281,7 @@ unsafe fn stack_vol_3d_5x5_large(
 
 @noinline
 unsafe fn stack_vol_3d_5x5(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2261,13 +2293,13 @@ unsafe fn stack_vol_3d_5x5(
     unsafe {
         if ny <= 64 {
             stack_vol_3d_5x5_small(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z, ny, nz, buffer, buffer_is_zero
             )
         } else {
             stack_vol_3d_5x5_large(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z, ny, nz, buffer, buffer_is_zero
             )
@@ -2277,7 +2309,7 @@ unsafe fn stack_vol_3d_5x5(
 
 @noinline
 unsafe fn stack_vol_3d_x8_core(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2429,6 +2461,7 @@ unsafe fn stack_vol_3d_x8_core(
         let v_gz_neg = i32x8.splat(GZ_NEG_REV)
         let v_sign = i32x8.splat(F32_SIGNBIT)
 
+        var z_pairs: [u8; 256] = uninit()
         var cells: [i32; 128] = uninit()
         var steps: [f32; 136] = uninit()
         var fractions: [f32; 136] = uninit()
@@ -2702,6 +2735,12 @@ unsafe fn stack_vol_3d_x8_core(
                     }
                 }
             } else {
+                let pairs = if has_pre_gpairs {
+                    gpairs_all.add(li_u * 256usize)
+                } else {
+                    gradient_pairs(perms, z_pairs.as_mut_ptr())
+                    z_pairs.as_ptr()
+                }
                 for ix in 0usize..8usize {
                     if ix == 0usize or x_fx_p.read_at(ix) != x_fx_p.read_at(ix - 1usize) {
                         let xbase = ix * nruns
@@ -2719,7 +2758,6 @@ unsafe fn stack_vol_3d_x8_core(
                 for iz in 0..nz_u {
                     if has_mask and z_any_p.read_at(iz) == 0u8 { continue }
                     let fz = z_fz_p.read_at(iz)
-                    let fz1 = fz + 1
                     let vrz = f32x8.splat(z_rz_p.read_at(iz))
                     let vrz1 = f32x8.splat(z_rz1_p.read_at(iz))
                     let vaz = f32x8.splat(z_az_p.read_at(iz))
@@ -2737,58 +2775,46 @@ unsafe fn stack_vol_3d_x8_core(
                         var p1: u64 = 0u64
                         var p2: u64 = 0u64
                         var p3: u64 = 0u64
-                        var p4: u64 = 0u64
-                        var p5: u64 = 0u64
-                        var p6: u64 = 0u64
-                        var p7: u64 = 0u64
                         var l0: u64 = 0u64
                         var l1: u64 = 0u64
                         var l2: u64 = 0u64
                         var l3: u64 = 0u64
-                        var l4: u64 = 0u64
-                        var l5: u64 = 0u64
-                        var l6: u64 = 0u64
-                        var l7: u64 = 0u64
                         for ix in 0usize..8usize {
                             if not (ix > 0usize and x_fx_p.read_at(ix) == x_fx_p.read_at(ix - 1usize)) {
                                 let m = ix * nruns + r
-                                l0 = u64(perm_u8(perms, i32(xy00_p.read_at(m)) + fz) & 15u8)
-                                l1 = u64(perm_u8(perms, i32(xy10_p.read_at(m)) + fz) & 15u8)
-                                l2 = u64(perm_u8(perms, i32(xy01_p.read_at(m)) + fz) & 15u8)
-                                l3 = u64(perm_u8(perms, i32(xy11_p.read_at(m)) + fz) & 15u8)
-                                l4 = u64(perm_u8(perms, i32(xy00_p.read_at(m)) + fz1) & 15u8)
-                                l5 = u64(perm_u8(perms, i32(xy10_p.read_at(m)) + fz1) & 15u8)
-                                l6 = u64(perm_u8(perms, i32(xy01_p.read_at(m)) + fz1) & 15u8)
-                                l7 = u64(perm_u8(perms, i32(xy11_p.read_at(m)) + fz1) & 15u8)
+                                l0 = u64(perm_u8(pairs, i32(xy00_p.read_at(m)) + fz))
+                                l1 = u64(perm_u8(pairs, i32(xy10_p.read_at(m)) + fz))
+                                l2 = u64(perm_u8(pairs, i32(xy01_p.read_at(m)) + fz))
+                                l3 = u64(perm_u8(pairs, i32(xy11_p.read_at(m)) + fz))
                             }
                             let sh = u64(ix) << 3u64
                             p0 |= l0 << sh
                             p1 |= l1 << sh
                             p2 |= l2 << sh
                             p3 |= l3 << sh
-                            p4 |= l4 << sh
-                            p5 |= l5 << sh
-                            p6 |= l6 << sh
-                            p7 |= l7 << sh
                         }
+                        let z0 = i32x8.from_u64_bytes(p0)
+                        let z1 = i32x8.from_u64_bytes(p1)
+                        let z2 = i32x8.from_u64_bytes(p2)
+                        let z3 = i32x8.from_u64_bytes(p3)
+                        let ig0 = z0 & i32x8.splat(15)
+                        let ig1 = z1 & i32x8.splat(15)
+                        let ig2 = z2 & i32x8.splat(15)
+                        let ig3 = z3 & i32x8.splat(15)
+                        let ig4 = z0 >> i32x8.splat(4)
+                        let ig5 = z1 >> i32x8.splat(4)
+                        let ig6 = z2 >> i32x8.splat(4)
+                        let ig7 = z3 >> i32x8.splat(4)
                         if end - iy0 == 1usize {
                             let rf = fractions_p.read_at(iy0)
                             let vry = f32x8.splat(rf)
                             let vry1 = f32x8.splat(rf - 1.0f32)
                             let vay = f32x8.splat(steps_p.read_at(iy0))
-                            let ig0 = i32x8.from_u64_bytes(p0)
-                            let ig1 = i32x8.from_u64_bytes(p1)
-                            let ig2 = i32x8.from_u64_bytes(p2)
-                            let ig3 = i32x8.from_u64_bytes(p3)
                             let d000 = (grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig0, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d100 = (grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig1, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d010 = (grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig2, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let d110 = (grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig3, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let y0 = lerp8(vay, lerp8(vax, d000, d100), lerp8(vax, d010, d110))
-                            let ig4 = i32x8.from_u64_bytes(p4)
-                            let ig5 = i32x8.from_u64_bytes(p5)
-                            let ig6 = i32x8.from_u64_bytes(p6)
-                            let ig7 = i32x8.from_u64_bytes(p7)
                             let d001 = (grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig4, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d101 = (grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig5, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d011 = (grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig6, vry1, v_gy_nz, v_gy_neg, v_sign)
@@ -2799,60 +2825,69 @@ unsafe fn stack_vol_3d_x8_core(
                             (cur + vamp * v).store(sp)
                             continue
                         }
-                        let ig0 = i32x8.from_u64_bytes(p0)
-                        let ig1 = i32x8.from_u64_bytes(p1)
-                        let ig2 = i32x8.from_u64_bytes(p2)
-                        let ig3 = i32x8.from_u64_bytes(p3)
-                        let ig4 = i32x8.from_u64_bytes(p4)
-                        let ig5 = i32x8.from_u64_bytes(p5)
-                        let ig6 = i32x8.from_u64_bytes(p6)
-                        let ig7 = i32x8.from_u64_bytes(p7)
                         let vd000 = grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd100 = grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd010 = grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd110 = grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)
-                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy0 = grad_mul_pos_8(ig0, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy1 = grad_mul_pos_8(ig1, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy2 = grad_mul_pos_8(ig2, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy3 = grad_mul_pos_8(ig3, vone, v_gy_nz, v_gy_neg, v_sign)
+                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy4 = grad_mul_pos_8(ig4, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy5 = grad_mul_pos_8(ig5, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy6 = grad_mul_pos_8(ig6, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy7 = grad_mul_pos_8(ig7, vone, v_gy_nz, v_gy_neg, v_sign)
                         if not has_mask {
-                            if first_zero {
-                                for iy in iy0..end {
+                            var tmp_y0: [f32; 128] = uninit()
+                            let tmp_p = tmp_y0.as_mut_ptr()
+                            var tb = iy0
+                            while tb < end {
+                                let te = if tb + 16usize < end { tb + 16usize } else { end }
+                                var tk = 0usize
+                                for iy in tb..te {
                                     let rf = fractions_p.read_at(iy)
                                     let vry = f32x8.splat(rf)
                                     let vry1 = f32x8.splat(rf - 1.0f32)
                                     let vay = f32x8.splat(steps_p.read_at(iy))
                                     let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
                                     let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                    let y0 = lerp8(vay, l00, l10)
-                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                    (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                    lerp8(vay, l00, l10).store(tmp_p.add(tk))
+                                    tk += 8usize
                                 }
-                            } else {
-                                for iy in iy0..end {
-                                    let rf = fractions_p.read_at(iy)
-                                    let vry = f32x8.splat(rf)
-                                    let vry1 = f32x8.splat(rf - 1.0f32)
-                                    let vay = f32x8.splat(steps_p.read_at(iy))
-                                    let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
-                                    let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                    let y0 = lerp8(vay, l00, l10)
-                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                    let sp = slice.add(iy * 8usize)
-                                    (f32x8.load(sp) + vamp * v).store(sp)
+                                tk = 0usize
+                                if first_zero {
+                                    for iy in tb..te {
+                                        let rf = fractions_p.read_at(iy)
+                                        let vry = f32x8.splat(rf)
+                                        let vry1 = f32x8.splat(rf - 1.0f32)
+                                        let vay = f32x8.splat(steps_p.read_at(iy))
+                                        let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                        let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                        let y0 = f32x8.load(tmp_p.add(tk))
+                                        let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                        (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                        tk += 8usize
+                                    }
+                                } else {
+                                    for iy in tb..te {
+                                        let rf = fractions_p.read_at(iy)
+                                        let vry = f32x8.splat(rf)
+                                        let vry1 = f32x8.splat(rf - 1.0f32)
+                                        let vay = f32x8.splat(steps_p.read_at(iy))
+                                        let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                        let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                        let y0 = f32x8.load(tmp_p.add(tk))
+                                        let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                        let sp = slice.add(iy * 8usize)
+                                        (f32x8.load(sp) + vamp * v).store(sp)
+                                        tk += 8usize
+                                    }
                                 }
+                                tb = te
                             }
                         } else {
                             for iy in iy0..end {
@@ -2925,7 +2960,7 @@ unsafe fn stack_vol_3d_x8_core(
 
 @noinline
 unsafe fn stack_vol_3d_x8_small(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2938,7 +2973,7 @@ unsafe fn stack_vol_3d_x8_small(
     unsafe {
         var acc: [f32x8; 256] = uninit()
         stack_vol_3d_x8_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z,
             nx, ny, nz, buffer, mask, has_mask, buffer_is_zero, buf_stride_x,
@@ -2949,7 +2984,7 @@ unsafe fn stack_vol_3d_x8_small(
 
 @noinline
 unsafe fn stack_vol_3d_x8_large(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2962,7 +2997,7 @@ unsafe fn stack_vol_3d_x8_large(
     unsafe {
         var acc: [f32x8; 1200] = uninit()
         stack_vol_3d_x8_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z,
             nx, ny, nz, buffer, mask, has_mask, buffer_is_zero, buf_stride_x,
@@ -2973,7 +3008,7 @@ unsafe fn stack_vol_3d_x8_large(
 
 @noinline
 unsafe fn stack_vol_3d_x8(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -2986,14 +3021,14 @@ unsafe fn stack_vol_3d_x8(
     unsafe {
         if ny * nz <= 256 {
             stack_vol_3d_x8_small(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z,
                 nx, ny, nz, buffer, mask, has_mask, buffer_is_zero, buf_stride_x
             )
         } else {
             stack_vol_3d_x8_large(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z,
                 nx, ny, nz, buffer, mask, has_mask, buffer_is_zero, buf_stride_x
@@ -3004,7 +3039,7 @@ unsafe fn stack_vol_3d_x8(
 
 @noinline
 unsafe fn stack_vol_3d_x4z2_core(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3202,10 +3237,7 @@ unsafe fn stack_vol_3d_x4z2_core(
         var g1: [u8; 8] = uninit()
         var g2: [u8; 8] = uninit()
         var g3: [u8; 8] = uninit()
-        var g4: [u8; 8] = uninit()
-        var g5: [u8; 8] = uninit()
-        var g6: [u8; 8] = uninit()
-        var g7: [u8; 8] = uninit()
+        var z_pairs: [u8; 256] = uninit()
         let cells_p = cells.as_mut_ptr()
         let steps_p = steps.as_mut_ptr()
         let fractions_p = fractions.as_mut_ptr()
@@ -3224,10 +3256,6 @@ unsafe fn stack_vol_3d_x4z2_core(
         let g1_p = g1.as_mut_ptr()
         let g2_p = g2.as_mut_ptr()
         let g3_p = g3.as_mut_ptr()
-        let g4_p = g4.as_mut_ptr()
-        let g5_p = g5.as_mut_ptr()
-        let g6_p = g6.as_mut_ptr()
-        let g7_p = g7.as_mut_ptr()
 
         for li in 0..n_layers {
             let li_u = usize.wrap(li)
@@ -3360,6 +3388,14 @@ unsafe fn stack_vol_3d_x4z2_core(
                     }
                 }
             }
+            let pairs = if has_pre_gpairs {
+                gpairs_all.add(li_u * 256usize)
+            } else if not same_x {
+                gradient_pairs(perms, z_pairs.as_mut_ptr())
+                z_pairs.as_ptr()
+            } else {
+                z_pairs.as_ptr()
+            }
 
             let vamp = f32x8.splat(amp)
             let vzero = f32x8.zero()
@@ -3373,7 +3409,6 @@ unsafe fn stack_vol_3d_x4z2_core(
                 let fza = fz_a & 255
                 let fza1 = (fz_a + 1) & 255
                 let fzb = fz_b & 255
-                let fzb1 = (fz_b + 1) & 255
                 let vrz = f32x8.from_halves(f32x4.splat(z_rz_p.read_at(za)), f32x4.splat(z_rz_p.read_at(zb)))
                 let vrz1 = f32x8.from_halves(f32x4.splat(z_rz_p.read_at(za) - 1.0f32), f32x4.splat(z_rz_p.read_at(zb) - 1.0f32))
                 let vaz = f32x8.from_halves(f32x4.splat(z_az_p.read_at(za)), f32x4.splat(z_az_p.read_at(zb)))
@@ -3478,27 +3513,17 @@ unsafe fn stack_vol_3d_x4z2_core(
                             let ra10 = i32(xy10_p.read_at(r))
                             let ra01 = i32(xy01_p.read_at(r))
                             let ra11 = i32(xy11_p.read_at(r))
-                            let a0 = perm_u8(perms, ra00 + fza) & 15u8
-                            let a1 = perm_u8(perms, ra10 + fza) & 15u8
-                            let a2 = perm_u8(perms, ra01 + fza) & 15u8
-                            let a3 = perm_u8(perms, ra11 + fza) & 15u8
-                            let a4 = perm_u8(perms, ra00 + fza1) & 15u8
-                            let a5 = perm_u8(perms, ra10 + fza1) & 15u8
-                            let a6 = perm_u8(perms, ra01 + fza1) & 15u8
-                            let a7 = perm_u8(perms, ra11 + fza1) & 15u8
-                            let b0 = perm_u8(perms, ra00 + fzb) & 15u8
-                            let b1 = perm_u8(perms, ra10 + fzb) & 15u8
-                            let b2 = perm_u8(perms, ra01 + fzb) & 15u8
-                            let b3 = perm_u8(perms, ra11 + fzb) & 15u8
-                            let b4 = perm_u8(perms, ra00 + fzb1) & 15u8
-                            let b5 = perm_u8(perms, ra10 + fzb1) & 15u8
-                            let b6 = perm_u8(perms, ra01 + fzb1) & 15u8
-                            let b7 = perm_u8(perms, ra11 + fzb1) & 15u8
+                            let a0 = gradient_pair(perms, ra00 + fza)
+                            let a1 = gradient_pair(perms, ra10 + fza)
+                            let a2 = gradient_pair(perms, ra01 + fza)
+                            let a3 = gradient_pair(perms, ra11 + fza)
+                            let b0 = gradient_pair(perms, ra00 + fzb)
+                            let b1 = gradient_pair(perms, ra10 + fzb)
+                            let b2 = gradient_pair(perms, ra01 + fzb)
+                            let b3 = gradient_pair(perms, ra11 + fzb)
                             for ix in 0usize..4usize {
                                 g0_p.write_at(ix, a0); g1_p.write_at(ix, a1); g2_p.write_at(ix, a2); g3_p.write_at(ix, a3)
-                                g4_p.write_at(ix, a4); g5_p.write_at(ix, a5); g6_p.write_at(ix, a6); g7_p.write_at(ix, a7)
                                 g0_p.write_at(ix + 4usize, b0); g1_p.write_at(ix + 4usize, b1); g2_p.write_at(ix + 4usize, b2); g3_p.write_at(ix + 4usize, b3)
-                                g4_p.write_at(ix + 4usize, b4); g5_p.write_at(ix + 4usize, b5); g6_p.write_at(ix + 4usize, b6); g7_p.write_at(ix + 4usize, b7)
                             }
                         } else {
                             let base = r * 4usize
@@ -3508,42 +3533,38 @@ unsafe fn stack_vol_3d_x4z2_core(
                                 let ma10 = i32(xy10_p.read_at(m))
                                 let ma01 = i32(xy01_p.read_at(m))
                                 let ma11 = i32(xy11_p.read_at(m))
-                                g0_p.write_at(ix, perm_u8(perms, ma00 + fza) & 15u8)
-                                g1_p.write_at(ix, perm_u8(perms, ma10 + fza) & 15u8)
-                                g2_p.write_at(ix, perm_u8(perms, ma01 + fza) & 15u8)
-                                g3_p.write_at(ix, perm_u8(perms, ma11 + fza) & 15u8)
-                                g4_p.write_at(ix, perm_u8(perms, ma00 + fza1) & 15u8)
-                                g5_p.write_at(ix, perm_u8(perms, ma10 + fza1) & 15u8)
-                                g6_p.write_at(ix, perm_u8(perms, ma01 + fza1) & 15u8)
-                                g7_p.write_at(ix, perm_u8(perms, ma11 + fza1) & 15u8)
-                                g0_p.write_at(ix + 4usize, perm_u8(perms, ma00 + fzb) & 15u8)
-                                g1_p.write_at(ix + 4usize, perm_u8(perms, ma10 + fzb) & 15u8)
-                                g2_p.write_at(ix + 4usize, perm_u8(perms, ma01 + fzb) & 15u8)
-                                g3_p.write_at(ix + 4usize, perm_u8(perms, ma11 + fzb) & 15u8)
-                                g4_p.write_at(ix + 4usize, perm_u8(perms, ma00 + fzb1) & 15u8)
-                                g5_p.write_at(ix + 4usize, perm_u8(perms, ma10 + fzb1) & 15u8)
-                                g6_p.write_at(ix + 4usize, perm_u8(perms, ma01 + fzb1) & 15u8)
-                                g7_p.write_at(ix + 4usize, perm_u8(perms, ma11 + fzb1) & 15u8)
+                                g0_p.write_at(ix, perm_u8(pairs, ma00 + fza))
+                                g1_p.write_at(ix, perm_u8(pairs, ma10 + fza))
+                                g2_p.write_at(ix, perm_u8(pairs, ma01 + fza))
+                                g3_p.write_at(ix, perm_u8(pairs, ma11 + fza))
+                                g0_p.write_at(ix + 4usize, perm_u8(pairs, ma00 + fzb))
+                                g1_p.write_at(ix + 4usize, perm_u8(pairs, ma10 + fzb))
+                                g2_p.write_at(ix + 4usize, perm_u8(pairs, ma01 + fzb))
+                                g3_p.write_at(ix + 4usize, perm_u8(pairs, ma11 + fzb))
                             }
                         }
+                        let z0 = i32x8.load_u8(g0.as_ptr())
+                        let z1 = i32x8.load_u8(g1.as_ptr())
+                        let z2 = i32x8.load_u8(g2.as_ptr())
+                        let z3 = i32x8.load_u8(g3.as_ptr())
+                        let ig0 = z0 & i32x8.splat(15)
+                        let ig1 = z1 & i32x8.splat(15)
+                        let ig2 = z2 & i32x8.splat(15)
+                        let ig3 = z3 & i32x8.splat(15)
+                        let ig4 = z0 >> i32x8.splat(4)
+                        let ig5 = z1 >> i32x8.splat(4)
+                        let ig6 = z2 >> i32x8.splat(4)
+                        let ig7 = z3 >> i32x8.splat(4)
                         if end - iy0 == 1usize {
                             let rf = fractions_p.read_at(iy0)
                             let vry = f32x8.splat(rf)
                             let vry1 = f32x8.splat(rf - 1.0f32)
                             let vay = f32x8.splat(steps_p.read_at(iy0))
-                            let ig0 = i32x8.load_u8(g0.as_ptr())
-                            let ig1 = i32x8.load_u8(g1.as_ptr())
-                            let ig2 = i32x8.load_u8(g2.as_ptr())
-                            let ig3 = i32x8.load_u8(g3.as_ptr())
                             let d000 = (grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig0, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d100 = (grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig1, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d010 = (grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig2, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let d110 = (grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig3, vry1, v_gy_nz, v_gy_neg, v_sign)
                             let y0 = lerp8(vay, lerp8(vax, d000, d100), lerp8(vax, d010, d110))
-                            let ig4 = i32x8.load_u8(g4.as_ptr())
-                            let ig5 = i32x8.load_u8(g5.as_ptr())
-                            let ig6 = i32x8.load_u8(g6.as_ptr())
-                            let ig7 = i32x8.load_u8(g7.as_ptr())
                             let d001 = (grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig4, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d101 = (grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_pos_8(ig5, vry, v_gy_nz, v_gy_neg, v_sign)
                             let d011 = (grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)) + grad_mul_neg_8(ig6, vry1, v_gy_nz, v_gy_neg, v_sign)
@@ -3554,60 +3575,69 @@ unsafe fn stack_vol_3d_x4z2_core(
                             (cur + vamp * v).store(sp)
                             continue
                         }
-                        let ig0 = i32x8.load_u8(g0.as_ptr())
-                        let ig1 = i32x8.load_u8(g1.as_ptr())
-                        let ig2 = i32x8.load_u8(g2.as_ptr())
-                        let ig3 = i32x8.load_u8(g3.as_ptr())
-                        let ig4 = i32x8.load_u8(g4.as_ptr())
-                        let ig5 = i32x8.load_u8(g5.as_ptr())
-                        let ig6 = i32x8.load_u8(g6.as_ptr())
-                        let ig7 = i32x8.load_u8(g7.as_ptr())
                         let vd000 = grad_mul_pos_8(ig0, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig0, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd100 = grad_mul_neg_8(ig1, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig1, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd010 = grad_mul_pos_8(ig2, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig2, vrz, v_gz_nz, v_gz_neg, v_sign)
                         let vd110 = grad_mul_neg_8(ig3, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_pos_8(ig3, vrz, v_gz_nz, v_gz_neg, v_sign)
-                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
-                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy0 = grad_mul_pos_8(ig0, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy1 = grad_mul_pos_8(ig1, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy2 = grad_mul_pos_8(ig2, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy3 = grad_mul_pos_8(ig3, vone, v_gy_nz, v_gy_neg, v_sign)
+                        let vd001 = grad_mul_pos_8(ig4, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig4, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd101 = grad_mul_neg_8(ig5, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig5, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd011 = grad_mul_pos_8(ig6, vrx, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig6, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                        let vd111 = grad_mul_neg_8(ig7, vrx1, v_gx_nz, v_gx_neg, v_sign) + grad_mul_neg_8(ig7, vrz1, v_gz_nz, v_gz_neg, v_sign)
                         let vgy4 = grad_mul_pos_8(ig4, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy5 = grad_mul_pos_8(ig5, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy6 = grad_mul_pos_8(ig6, vone, v_gy_nz, v_gy_neg, v_sign)
                         let vgy7 = grad_mul_pos_8(ig7, vone, v_gy_nz, v_gy_neg, v_sign)
                         if not has_mask {
-                            if first_zero {
-                                for iy in iy0..end {
+                            var tmp_y0: [f32; 128] = uninit()
+                            let tmp_p = tmp_y0.as_mut_ptr()
+                            var tb = iy0
+                            while tb < end {
+                                let te = if tb + 16usize < end { tb + 16usize } else { end }
+                                var tk = 0usize
+                                for iy in tb..te {
                                     let rf = fractions_p.read_at(iy)
                                     let vry = f32x8.splat(rf)
                                     let vry1 = f32x8.splat(rf - 1.0f32)
                                     let vay = f32x8.splat(steps_p.read_at(iy))
                                     let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
                                     let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                    let y0 = lerp8(vay, l00, l10)
-                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                    (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                    lerp8(vay, l00, l10).store(tmp_p.add(tk))
+                                    tk += 8usize
                                 }
-                            } else {
-                                for iy in iy0..end {
-                                    let rf = fractions_p.read_at(iy)
-                                    let vry = f32x8.splat(rf)
-                                    let vry1 = f32x8.splat(rf - 1.0f32)
-                                    let vay = f32x8.splat(steps_p.read_at(iy))
-                                    let l00 = lerp8(vax, vd000 + vgy0 * vry, vd100 + vgy1 * vry)
-                                    let l10 = lerp8(vax, vd010 + vgy2 * vry1, vd110 + vgy3 * vry1)
-                                    let y0 = lerp8(vay, l00, l10)
-                                    let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
-                                    let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
-                                    let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
-                                    let sp = slice.add(iy * 8usize)
-                                    (f32x8.load(sp) + vamp * v).store(sp)
+                                tk = 0usize
+                                if first_zero {
+                                    for iy in tb..te {
+                                        let rf = fractions_p.read_at(iy)
+                                        let vry = f32x8.splat(rf)
+                                        let vry1 = f32x8.splat(rf - 1.0f32)
+                                        let vay = f32x8.splat(steps_p.read_at(iy))
+                                        let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                        let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                        let y0 = f32x8.load(tmp_p.add(tk))
+                                        let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                        (vzero + vamp * v).store(slice.add(iy * 8usize))
+                                        tk += 8usize
+                                    }
+                                } else {
+                                    for iy in tb..te {
+                                        let rf = fractions_p.read_at(iy)
+                                        let vry = f32x8.splat(rf)
+                                        let vry1 = f32x8.splat(rf - 1.0f32)
+                                        let vay = f32x8.splat(steps_p.read_at(iy))
+                                        let l01 = lerp8(vax, vd001 + vgy4 * vry, vd101 + vgy5 * vry)
+                                        let l11 = lerp8(vax, vd011 + vgy6 * vry1, vd111 + vgy7 * vry1)
+                                        let y0 = f32x8.load(tmp_p.add(tk))
+                                        let v = lerp8(vaz, y0, lerp8(vay, l01, l11))
+                                        let sp = slice.add(iy * 8usize)
+                                        (f32x8.load(sp) + vamp * v).store(sp)
+                                        tk += 8usize
+                                    }
                                 }
+                                tb = te
                             }
                         } else {
                             for iy in iy0..end {
@@ -3694,7 +3724,7 @@ unsafe fn stack_vol_3d_x4z2_core(
 
 @noinline
 unsafe fn stack_vol_3d_x4z2_small(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3707,7 +3737,7 @@ unsafe fn stack_vol_3d_x4z2_small(
     unsafe {
         var acc: [f32x8; 128] = uninit()
         stack_vol_3d_x4z2_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z,
             nx, ny, nz, buffer, mask, has_mask, buffer_is_zero,
@@ -3718,7 +3748,7 @@ unsafe fn stack_vol_3d_x4z2_small(
 
 @noinline
 unsafe fn stack_vol_3d_x4z2_med(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3731,7 +3761,7 @@ unsafe fn stack_vol_3d_x4z2_med(
     unsafe {
         var acc: [f32x8; 256] = uninit()
         stack_vol_3d_x4z2_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z,
             nx, ny, nz, buffer, mask, has_mask, buffer_is_zero,
@@ -3742,7 +3772,7 @@ unsafe fn stack_vol_3d_x4z2_med(
 
 @noinline
 unsafe fn stack_vol_3d_x4z2_large(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3755,7 +3785,7 @@ unsafe fn stack_vol_3d_x4z2_large(
     unsafe {
         var acc: [f32x8; 1024] = uninit()
         stack_vol_3d_x4z2_core(
-            n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
             smeared, point_scale, xz_scale, y_scale, amplitude,
             min_x, min_y, min_z, step_x, step_y, step_z,
             nx, ny, nz, buffer, mask, has_mask, buffer_is_zero,
@@ -3766,7 +3796,7 @@ unsafe fn stack_vol_3d_x4z2_large(
 
 @noinline
 unsafe fn stack_vol_3d_x4z2(
-    n_layers: i32, perms_all: *const u8,
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3780,21 +3810,21 @@ unsafe fn stack_vol_3d_x4z2(
         let npairs = (nz + 1) >> 1
         if ny * npairs <= 128 {
             stack_vol_3d_x4z2_small(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z,
                 nx, ny, nz, buffer, mask, has_mask, buffer_is_zero
             )
         } else if ny * npairs <= 256 {
             stack_vol_3d_x4z2_med(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z,
                 nx, ny, nz, buffer, mask, has_mask, buffer_is_zero
             )
         } else {
             stack_vol_3d_x4z2_large(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z,
                 nx, ny, nz, buffer, mask, has_mask, buffer_is_zero
@@ -3803,8 +3833,223 @@ unsafe fn stack_vol_3d_x4z2(
     }
 }
 
+// Dedicated Y-vectorized f32x8 kernel for unmasked 1xNyx1 vertical columns (surface 3D noise
+// and 1D density runs), avoiding x4z2's 87.5% lane waste, acc buffer, and transpose.
+unsafe fn stack_vol_3d_1x1(
+    n_layers: i32,
+    perms_all: *const u8,
+    lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
+    freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
+    smeared: i32, point_scale: i32,
+    xz_scale: f64, y_scale: f64, amplitude: f32,
+    min_x: i32, min_y: i32, min_z: i32, step_y: i32, ny: i32,
+    buffer: *f32, buffer_is_zero: bool
+) {
+    unsafe {
+        let ny_u = usize.wrap(ny)
+        if buffer_is_zero {
+            buffer.zero(ny_u)
+        }
+        var by_v: [f64; 388] = uninit()
+        var cells: [i32; 388] = uninit()
+        var fractions: [f32; 388] = uninit()
+        var steps: [f32; 388] = uninit()
+        let by_p = by_v.as_mut_ptr()
+        let cells_p = cells.as_mut_ptr()
+        let fractions_p = fractions.as_mut_ptr()
+        let steps_p = steps.as_mut_ptr()
+        let bx = if point_scale != 0 { f64(min_x) * xz_scale } else { f64(min_x) }
+        let bz = if point_scale != 0 { f64(min_z) * xz_scale } else { f64(min_z) }
+        var max_abs_y = 0.0
+        for iy in 0..ny_u {
+            let cy = min_y + i32.wrap(iy) * step_y
+            let by = if point_scale != 0 { f64(cy) * y_scale } else { f64(cy) }
+            by_p.write_at(iy, by)
+            let ay = by.abs()
+            if ay > max_abs_y { max_abs_y = ay }
+        }
+        for pad in ny_u..ny_u + 4usize {
+            fractions_p.write_at(pad, 0.0f32)
+            steps_p.write_at(pad, 0.0f32)
+        }
+        let gx_p = GRAD_X.as_ptr()
+        let gy_p = GRAD_Y.as_ptr()
+        let gz_p = GRAD_Z.as_ptr()
+        for li in 0..n_layers {
+            let li_u = usize.wrap(li)
+            let perms = perms_all.add(li_u * 256usize)
+            let lx = lx_all.read_at(li_u)
+            let ly = ly_all.read_at(li_u)
+            let lz = lz_all.read_at(li_u)
+            let f = freq_all.read_at(li_u)
+            let amp = amplitude * amp_all.read_at(li_u)
+            let fudge = if smeared != 0 { fudge_all.read_at(li_u) } else { 0.0 }
+            let eff_smeared = smeared != 0 and not (fudge > 1.000001 and fudge < f64.INFINITY)
+            let xz_mul = if point_scale != 0 { f } else { xz_scale * f }
+            let y_mul = if point_scale != 0 { f } else { y_scale * f }
+
+            let x = wrap_coord(bx * xz_mul) + lx
+            let fx = floor_i32(x)
+            let rx = f32.nearest(x - f64(fx))
+            let rx1 = rx - 1.0f32
+            let ax = smoothstep_f32(rx)
+            let px0 = perm_at(perms, fx)
+            let px1 = perm_at(perms, fx + 1)
+
+            let z = wrap_coord(bz * xz_mul) + lz
+            let fz = floor_i32(z)
+            let rz = f32.nearest(z - f64(fz))
+            let rz1 = rz - 1.0f32
+            let az = smoothstep_f32(rz)
+            let fz0 = fz & 255
+            let fz1 = (fz + 1) & 255
+
+            let no_wrap_y = max_abs_y * y_mul.abs() < HALF_ROUND_OFF
+            if not eff_smeared {
+                let vly = f64x4.splat(ly)
+                let vymul = f64x4.splat(y_mul)
+                var iy: usize = 0usize
+                if no_wrap_y {
+                    while iy + 4usize <= ny_u {
+                        let vy = f64x4.load(by_p.add(iy)) * vymul + vly
+                        let vfy = vy.floor()
+                        vfy.trunc_i32x4().store(cells_p.add(iy))
+                        let rf = (vy - vfy).to_f32x4()
+                        rf.store(fractions_p.add(iy))
+                        smoothstep4(rf).store(steps_p.add(iy))
+                        iy += 4usize
+                    }
+                    while iy < ny_u {
+                        let y = by_p.read_at(iy) * y_mul + ly
+                        let fy = floor_i32(y)
+                        let rf = f32.nearest(y - f64(fy))
+                        cells_p.write_at(iy, fy)
+                        fractions_p.write_at(iy, rf)
+                        steps_p.write_at(iy, smoothstep_f32(rf))
+                        iy += 1usize
+                    }
+                } else {
+                    while iy + 4usize <= ny_u {
+                        let vy = wrap_coord4(f64x4.load(by_p.add(iy)) * vymul) + vly
+                        let vfy = vy.floor()
+                        vfy.trunc_i32x4().store(cells_p.add(iy))
+                        let rf = (vy - vfy).to_f32x4()
+                        rf.store(fractions_p.add(iy))
+                        smoothstep4(rf).store(steps_p.add(iy))
+                        iy += 4usize
+                    }
+                    while iy < ny_u {
+                        let y = wrap_coord(by_p.read_at(iy) * y_mul) + ly
+                        let fy = floor_i32(y)
+                        let rf = f32.nearest(y - f64(fy))
+                        cells_p.write_at(iy, fy)
+                        fractions_p.write_at(iy, rf)
+                        steps_p.write_at(iy, smoothstep_f32(rf))
+                        iy += 1usize
+                    }
+                }
+            } else {
+                var fudge_mode: i32 = 0
+                var inv_fudge: f64 = 0.0
+                if fudge > 0.0 {
+                    if is_pow2_f64(fudge) { fudge_mode = 1; inv_fudge = 1.0 / fudge }
+                    else if fudge >= 1.0e-5 { fudge_mode = 2; inv_fudge = 1.0 / fudge }
+                }
+                for iy in 0..ny_u {
+                    let orig = by_p.read_at(iy) * y_mul
+                    let y = (if no_wrap_y { orig } else { wrap_coord(orig) }) + ly
+                    let fy = floor_i32(y)
+                    let exact = y - f64(fy)
+                    cells_p.write_at(iy, fy)
+                    steps_p.write_at(iy, smoothstep_f32(f32.nearest(exact)))
+                    fractions_p.write_at(iy, f32.nearest(exact - fudge_y_fast(fudge, inv_fudge, fudge_mode, orig, exact)))
+                }
+            }
+
+            var iy_r: usize = 0usize
+            while iy_r < ny_u {
+                let fy = cells_p.read_at(iy_r)
+                var end = iy_r + 1usize
+                while end < ny_u and cells_p.read_at(end) == fy { end += 1usize }
+                let fy0 = fy & 255
+                let fy1 = (fy + 1) & 255
+                let p00 = perm_at(perms, px0 + fy0)
+                let p10 = perm_at(perms, px1 + fy0)
+                let p01 = perm_at(perms, px0 + fy1)
+                let p11 = perm_at(perms, px1 + fy1)
+                let g000 = usize(perm_u8(perms, p00 + fz0) & 15u8)
+                let g100 = usize(perm_u8(perms, p10 + fz0) & 15u8)
+                let g010 = usize(perm_u8(perms, p01 + fz0) & 15u8)
+                let g110 = usize(perm_u8(perms, p11 + fz0) & 15u8)
+                let g001 = usize(perm_u8(perms, p00 + fz1) & 15u8)
+                let g101 = usize(perm_u8(perms, p10 + fz1) & 15u8)
+                let g011 = usize(perm_u8(perms, p01 + fz1) & 15u8)
+                let g111 = usize(perm_u8(perms, p11 + fz1) & 15u8)
+                eval_y_run_simd(
+                    buffer, fractions_p, steps_p,
+                    i32.wrap(iy_r), i32.wrap(end),
+                    ax, az, amp,
+                    gx_p.read_at(g000) * rx + gz_p.read_at(g000) * rz, gy_p.read_at(g000),
+                    gx_p.read_at(g100) * rx1 + gz_p.read_at(g100) * rz, gy_p.read_at(g100),
+                    gx_p.read_at(g010) * rx + gz_p.read_at(g010) * rz, gy_p.read_at(g010),
+                    gx_p.read_at(g110) * rx1 + gz_p.read_at(g110) * rz, gy_p.read_at(g110),
+                    gx_p.read_at(g001) * rx + gz_p.read_at(g001) * rz1, gy_p.read_at(g001),
+                    gx_p.read_at(g101) * rx1 + gz_p.read_at(g101) * rz1, gy_p.read_at(g101),
+                    gx_p.read_at(g011) * rx + gz_p.read_at(g011) * rz1, gy_p.read_at(g011),
+                    gx_p.read_at(g111) * rx1 + gz_p.read_at(g111) * rz1, gy_p.read_at(g111)
+                )
+                iy_r = end
+            }
+        }
+    }
+}
+
 pub unsafe fn stack_vol(
     n_layers: i32, perms_all: *const u8,
+    lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
+    freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
+    smeared: i32, point_scale: i32,
+    xz_scale: f64, y_scale: f64, amplitude: f32,
+    min_x: i32, min_y: i32, min_z: i32,
+    step_x: i32, step_y: i32, step_z: i32,
+    nx: i32, ny: i32, nz: i32,
+    buffer: *f32, mask: *const u8, masked: i32
+) {
+    unsafe {
+        stack_vol_impl(
+            n_layers, perms_all, perms_all, false,
+            lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            smeared, point_scale, xz_scale, y_scale, amplitude,
+            min_x, min_y, min_z, step_x, step_y, step_z,
+            nx, ny, nz, buffer, mask, masked
+        )
+    }
+}
+
+pub unsafe fn stack_vol_pre(
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8,
+    lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
+    freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
+    smeared: i32, point_scale: i32,
+    xz_scale: f64, y_scale: f64, amplitude: f32,
+    min_x: i32, min_y: i32, min_z: i32,
+    step_x: i32, step_y: i32, step_z: i32,
+    nx: i32, ny: i32, nz: i32,
+    buffer: *f32, mask: *const u8, masked: i32
+) {
+    unsafe {
+        stack_vol_impl(
+            n_layers, perms_all, gpairs_all, true,
+            lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+            smeared, point_scale, xz_scale, y_scale, amplitude,
+            min_x, min_y, min_z, step_x, step_y, step_z,
+            nx, ny, nz, buffer, mask, masked
+        )
+    }
+}
+
+unsafe fn stack_vol_impl(
+    n_layers: i32, perms_all: *const u8, gpairs_all: *const u8, has_pre_gpairs: bool,
     lx_all: *const f64, ly_all: *const f64, lz_all: *const f64,
     freq_all: *const f64, amp_all: *const f32, fudge_all: *const f64,
     smeared: i32, point_scale: i32,
@@ -3837,6 +4082,14 @@ pub unsafe fn stack_vol(
                 return
             }
         }
+        if not has_mask and nx == 1 and nz == 1 and ny >= 2 and ny <= 384 and not (y_scale == 0.0 and smeared == 0) and n_layers >= 1 {
+            stack_vol_3d_1x1(
+                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                smeared, point_scale, xz_scale, y_scale, amplitude,
+                min_x, min_y, min_z, step_y, ny, buffer, buffer_is_zero
+            )
+            return
+        }
         if ny >= 2 and ny <= 18 and not (y_scale == 0.0 and smeared == 0) and nx >= 1 and nz >= 1 and nx <= 4 and nz <= 4 and nx * ny * nz <= 72 and n_layers >= 2 {
             if buffer_is_zero { buffer.zero(n_total) }
             stack_vol_3d_tiny(
@@ -3848,7 +4101,7 @@ pub unsafe fn stack_vol(
         }
         if nx >= 1 and nx <= 4 and nz >= 1 and nz <= 128 and ny >= 4 and ny <= 384 and not (y_scale == 0.0 and smeared == 0) and ny * ((nz + 1) >> 1) <= 1024 and n_layers >= 2 {
             stack_vol_3d_x4z2(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z, nx, ny, nz, buffer, mask, has_mask, buffer_is_zero
             )
@@ -3856,7 +4109,7 @@ pub unsafe fn stack_vol(
         }
         if not has_mask and ny >= 8 and ny <= 128 and not (y_scale == 0.0 and smeared == 0) and nx == 5 and (nz == 5 or nz == 4) and n_layers >= 2 {
             stack_vol_3d_5x5(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z, ny, nz, buffer, buffer_is_zero
             )
@@ -3864,7 +4117,7 @@ pub unsafe fn stack_vol(
         }
         if ny >= 8 and ny <= 128 and not (y_scale == 0.0 and smeared == 0) and nx >= 5 and nx <= 8 and nz >= 1 and nz <= 128 and ny * nz <= 1200 and n_layers >= 2 {
             stack_vol_3d_x8(
-                n_layers, perms_all, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
+                n_layers, perms_all, gpairs_all, has_pre_gpairs, lx_all, ly_all, lz_all, freq_all, amp_all, fudge_all,
                 smeared, point_scale, xz_scale, y_scale, amplitude,
                 min_x, min_y, min_z, step_x, step_y, step_z, nx, ny, nz, buffer, mask, has_mask, buffer_is_zero, nx
             )
@@ -3876,6 +4129,7 @@ pub unsafe fn stack_vol(
         if not has_mask and smeared == 0 and y_scale == 0.0 and ny > 1 and nx <= 16 and nx * nz <= 256 and n_layers >= 2 {
             let total = usize.wrap(nx * nz)
             var tmp2d: [f32; 256] = uninit()
+            tmp2d.as_mut_ptr().zero(total)
             let dummy: [u8; 1] = [0u8]
             for li in 0..n_layers {
                 let li_u = usize.wrap(li)

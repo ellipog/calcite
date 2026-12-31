@@ -1,9 +1,11 @@
 /// Checks what a structure search knows of a chunk's saved starts, as vanilla's `StructureCheck`
 /// reads them (CAL-1190): the fields `CollectFields` collects of a chunk saved before 1.18, run
 /// through the chunk's data fixes, give its old starts under their structures' IDs now, by the
-/// fallback where the biomes aren't there; a newer chunk's are as saved; `loadStructures` keeps
-/// each start that isn't `INVALID`, with its references; and a search's look asks for a chunk's
-/// starts once, again after a look that failed, and leaves out the chunks that aren't saved.
+/// fallback where the biomes aren't there, those that were `INVALID` gone; a newer chunk's are as
+/// saved, one saved as `INVALID` among them, as `loadStructures` counts each by its key, with its
+/// references, whatever the chunk's load makes of it (CAL-2594, CAL-2595); and a search's look asks
+/// for a chunk's starts once, again after a look that failed, and leaves out the chunks that
+/// aren't saved.
 module test.structure_check
 
 import datafix.chunk.{ChunkContext, fix_chunk}
@@ -12,7 +14,7 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import storage.regions.{StartsScan}
-import worldgen.locate.{Saved, SavedLook, SavedSource, scan_known}
+import worldgen.locate.{KnownStart, Saved, SavedLook, SavedSource, StartLoad, scan_known}
 
 fn check(cond: bool, what: String) {
     if not cond {
@@ -29,19 +31,24 @@ fn compound(snbt: String) -> JavaHashMap<String, Tag> {
 
 // The starts a look at `structures` tells of, each `id=references`, sorted, or `made` or `load`.
 fn told(scan: StartsScan) -> String {
-    return match scan_known(scan) {
-        Saved.Made => String("made"),
-        Saved.Load => String("load"),
-        Saved.Unavailable => String("unavailable"),
-        Saved.Starts(list) => {
-            var parts = List<String>()
-            for (id, r) in list {
-                parts.push("{id}={r}")
-            }
-            parts.sort()
-            "[{parts.join(",")}]"
-        },
+    return told_saved(scan_known(scan, none))
+}
+
+// The starts a look at a chunk's `starts` tells of, each with what the chunk's load makes of it,
+// sorted.
+fn loads(starts: String) -> String {
+    let Saved.Starts(list) = scan_known(StartsScan { structures: some(Tag.Compound(compound("\{starts:\{{starts}\}\}"))), stored: true }, none) else panic("no starts")
+    var parts = List<String>()
+    for s in list {
+        let load = match s.load {
+            StartLoad.Kept => "kept",
+            StartLoad.Dropped => "dropped",
+            StartLoad.Remade => "remade",
+        }
+        parts.push("{s.structure}={s.references} {load}")
     }
+    parts.sort()
+    return "[{parts.join(",")}]"
 }
 
 // The `structures` of `snbt`, a chunk's collected fields, upgraded from `from` in the Overworld.
@@ -93,18 +100,30 @@ pub fn main() {
     // is none there; no `starts`, or nothing saved, is made; a failed look is `Load`.
     let now = "\{DataVersion:{DATA_VERSION},structures:\{starts:\{\"minecraft:igloo\":\{id:\"minecraft:igloo\",references:2\},\"minecraft:mineshaft\":\{id:\"INVALID\"\},\"Bad Key\":\{id:\"x\"\}\}\}\}"
     let current = told(StartsScan { structures: upgraded(now, DATA_VERSION), stored: true })
-    check(current == "[minecraft:igloo=2]", "a chunk of this game's starts: {current}")
+    check(current == "[minecraft:igloo=2,minecraft:mineshaft=0]", "a chunk of this game's starts: {current}")
     check(told(StartsScan { structures: some(Tag.Compound(compound(String("\{starts:\{\}\}")))), stored: true }) == "[]", "an empty `starts` isn't none")
     check(told(StartsScan { structures: some(Tag.Compound(compound(String("\{References:\{\}\}")))), stored: true }) == "made", "no `starts` isn't made")
     check(told(StartsScan {}) == "made", "nothing saved isn't made")
     check(told(StartsScan { stored: true, failed: true }) == "load", "a failed look isn't Load")
     check(told(StartsScan { failed: true, unavailable: true }) == "unavailable", "a failed provider look counted as absent")
 
+    // What the chunk's load makes of each start counted: one with a piece is kept, and one saved as
+    // `INVALID`, one whose piece is of a type there isn't and one with no pieces are left out
+    // (CAL-2594). Of two spellings of one key, one start is counted, kept where either loads; where
+    // both do, the load fails and the chunk's made again, so none of its starts is kept (CAL-2595).
+    let room = #"{references:1,Children:[{id:"minecraft:msroom",BB:[I;48,10,64,55,14,71],O:-1,GD:0,MST:0,Entrances:[]}]}"#
+    let odd = loads("\"minecraft:mineshaft\":{room},\"minecraft:igloo\":\{id:\"INVALID\"\},\"minecraft:stronghold\":\{Children:[\{id:\"nope\"\}]\},\"minecraft:monument\":\{references:3\}")
+    check(odd == "[minecraft:igloo=0 dropped,minecraft:mineshaft=1 kept,minecraft:monument=3 dropped,minecraft:stronghold=0 dropped]", "what a load makes of odd starts: {odd}")
+    let one = loads("\"minecraft:mineshaft\":\{references:1\},mineshaft:{room},\"minecraft:igloo\":\{\}")
+    check(one == "[minecraft:igloo=0 dropped,minecraft:mineshaft=1 kept]", "what a load makes of a start saved twice, one of them empty: {one}")
+    let twice = loads("\"minecraft:mineshaft\":{room},mineshaft:{room},\"minecraft:desert_pyramid\":{room}")
+    check(twice == "[minecraft:desert_pyramid=1 remade,minecraft:mineshaft=1 remade]", "what a load makes of a start saved twice: {twice}")
+
     // A search's look: what it knows isn't asked for; a chunk's saved starts are asked for once;
     // a failed look is asked for again, logged each time; a chunk not saved is made and left
     // out of what it looked at.
     var known = Map<i64, Saved>()
-    known.insert((5i64 & 0xFFFFFFFF) | (6i64 << 32), Saved.Starts([(String("minecraft:stronghold"), 0)]))
+    known.insert((5i64 & 0xFFFFFFFF) | (6i64 << 32), Saved.Starts([KnownStart { structure: "minecraft:stronghold", references: 0 }]))
     let igloo = StartsScan { structures: some(Tag.Compound(compound(String("\{starts:\{\"minecraft:igloo\":\{id:\"minecraft:igloo\"\}\}\}")))), stored: true }
     let broken = StartsScan { stored: true, failed: true, lines: [Entry.warn(String("Failed to read chunk [7, 7]"))] }
     var look = SavedLook.new(known, Counted { given: [(1, 1, igloo), (7, 7, broken)] })
@@ -133,8 +152,8 @@ fn told_saved(s: Saved) -> String {
         Saved.Unavailable => String("unavailable"),
         Saved.Starts(list) => {
             var parts = List<String>()
-            for (id, r) in list {
-                parts.push("{id}={r}")
+            for start in list {
+                parts.push("{start.structure}={start.references}")
             }
             parts.sort()
             "[{parts.join(",")}]"

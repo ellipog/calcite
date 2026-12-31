@@ -24,6 +24,7 @@ import std.fs.{copy_dir_all, is_file, remove_dir_all, remove_file, temp_dir, wri
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
+import std.json
 import std.json.{Json}
 import std.net.{Event, Net}
 import std.sqlite.{Database, Value}
@@ -245,6 +246,13 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(listed.len() == 1 and listed[0].get(String("id")) == some(Json.Str(String("sample"))), "listed: {listings}")
     check(listed[0].pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))), "with its publisher")
     check((listed[0].pointer(String("/published/1.0.0")) ?? Json.Null) != Json.Null, "and when it was published")
+    let by_login = json.parse(#"{"provider":"github","account_id":"#{PUBLISHER}","login":"someone"}"#)!
+    check(listed[0].pointer(String("/entry/creator")) == some(by_login.copy()), "its entry names its creator by their account and the login they signed in with: {listed}")
+    for q in ["sample", "SAM", "", "sample%20someone"] {
+        let hit = json_of(send("GET", port, "/api/v1/search?q={q}", [], []))
+        check(hit.get(String("listings")) == listings.get(String("listings")) and hit.get(String("more")) == some(Json.Bool(false)), "found by '{q}', as it's listed: {hit}")
+    }
+    check(items(json_of(send("GET", port, String("/api/v1/search?q=sample%20missing"), [], [])).get(String("listings"))).is_empty(), "every word has to match")
     let blob = send("GET", port, "/blobs/{first_sha}.calcite", [], [])
     check(blob.status == 200 and blob.body == first, "the blob served")
     check(header(blob.headers.copy(), "Cache-Control") == some(String("private, max-age=31536000, immutable")), "kept by the client only")
@@ -252,9 +260,13 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(head.status == 200 and head.body.is_empty() and header(head.headers.copy(), "Content-Length") == some("{first.len()}"), "HEAD of the blob: {head.status}")
     let client = temp_dir()!
     check(installed(client.copy(), port, "sample")! == first, "the client installs it")
+    // The proxy names the address it was asked from last. What's before that is the client's word.
+    for from in ["203.0.113.7", "203.0.113.7", "198.51.100.1, 203.0.113.7", "198.51.100.2, 203.0.113.7"] {
+        check(send("GET", port, "/blobs/{first_sha}.calcite", [h("X-Forwarded-For", String(from))], []).body == first, "served each time")
+    }
     let seen = checked(client.copy(), port).sequence
     let counted = items(json_of(send("GET", port, String("/api/v1/listings"), [], [])).get(String("listings")))
-    check(counted[0].get(String("downloads")) == some(Json.Int(2)), "the blob served and installed, not the HEAD, counted: {counted}")
+    check(counted[0].get(String("downloads")) == some(Json.Int(2)), "one from each of two addresses counted, however often, and not the HEAD: {counted}")
     let Json.Int(trend) = counted[0].get(String("trend")) ?? Json.Null else panic("no trend: {counted}")
     check(trend > 0, "and rising: {trend}")
     check(counted[0].get(String("description")) == some(Json.Null) and counted[0].get(String("commands")) == some(Json.Array(List<Json>())) and counted[0].get(String("trailer")) == some(Json.Null), "no page")
@@ -274,22 +286,21 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(activity.pointer(String("/activity/0/saves")) == some(Json.Int(1)) and activity.pointer(String("/activity/0/downloads")) == some(Json.Int(2)), "saves and downloads: {activity}")
     check(items(json_of(send("GET", port, String("/api/v1/activity"), write_headers(other.copy(), other_form.copy()), [])).get(String("activity"))).is_empty(), "nothing for another publisher")
 
-    // Listed, it can be featured on its tab, and the store's pages read the shelf.
-    let shelf = #"{"shelves":[{"id":"picks","tab":"plugins","title":{"en":"Picks","zh":"精选","ja":"おすすめ","es":"Destacados","pt":"Destaques"},"items":["sample"],"ranked":true}]}"#
-    let on_ports = String(shelf).replace("\"plugins\"", "\"ports\"")
-    refused(send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), on_ports.to_bytes()), 400, "bad_shelves", "a plugin on the ports tab")
+    // Listed, it can be featured, and the store's pages read the shelf.
+    let shelf = #"{"shelves":[{"title":{"en":"Picks","ja":"おすすめ"},"items":["sample"],"ranked":true}]}"#
     let featured = send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), String(shelf).to_bytes())
     check(featured.status == 200, "featured: HTTP {featured.status}, {String.from_utf8(featured.body.copy()) ?? String()}")
     let shelves = json_of(send("GET", port, String("/api/v1/featured"), [], []))
     check(shelves.pointer(String("/shelves/0/items/0")) == some(Json.Str(String("sample"))) and shelves.pointer(String("/shelves/0/title/ja")) == some(Json.Str(String("おすすめ"))), "the shelf as set: {shelves}")
-    let event = #""event":{"tab":"plugins","title":{"en":"Jam","zh":"大赛","ja":"ジャム","es":"Jam","pt":"Jam"},"starts":"2026-12-01","ends":"2026-12-14","art":null,"entries":["sample"],"placement":"feature"}"#
+    let set_at = json_of(featured).get(String("set_at")) ?? Json.Null
+    let event = #""event":{"title":"Jam","starts":"2026-12-01","ends":"2026-12-14","entries":["sample"]},"set_at":#{set_at}"#
     let with_event = String(shelf).replace("\}]\}", "\}],{event}\}")
     let unlisted = with_event.replace("\"entries\":[\"sample\"]", "\"entries\":[\"missing\"]")
     refused(send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), unlisted.to_bytes()), 400, "bad_shelves", "an event entry that isn't listed")
     let evented = send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), with_event.to_bytes())
     check(evented.status == 200, "an event: HTTP {evented.status}, {String.from_utf8(evented.body.copy()) ?? String()}")
     let both = json_of(send("GET", port, String("/api/v1/featured"), [], []))
-    check(both.pointer(String("/event/entries/0")) == some(Json.Str(String("sample"))) and both.pointer(String("/event/placement")) == some(Json.Str(String("feature"))) and both.pointer(String("/shelves/0/id")) == some(Json.Str(String("picks"))), "the event beside the shelf: {both}")
+    check(both.pointer(String("/event/entries/0")) == some(Json.Str(String("sample"))) and both.pointer(String("/event/placement")) == some(Json.Str(String("feature"))) and both.pointer(String("/shelves/0/title/en")) == some(Json.Str(String("Picks"))), "the event beside the shelf: {both}")
 
     // A restart signs a new index from where the store was; the store kept now is restored later.
     svc.stop()
@@ -298,7 +309,10 @@ fn round(dir: String, tables: String, blob_dir: String) {
     port = svc.port
     check(checked(client.copy(), port).sequence == seen + 1, "the index after a restart")
 
-    // From CI: the owner's tag push, through the directory's reviewed workflow.
+    // From CI: the owner's tag push, through the directory's reviewed workflow. Its entry has the
+    // name the owner's profile got since the first release (CAL-2694).
+    let renamed = send("PUT", port, String("/api/v1/profile"), mine.copy(), String(#"{"name":"Kettle Works"}"#).to_bytes())
+    check(renamed.status == 200, "a profile: HTTP {renamed.status}")
     let ci_bytes = upload("sample", "1.1.0", "from CI")
     let token = gh.mint(tag_push(unix_now(), AUDIENCE, "jti-e2e", "{WORKFLOW}@refs/tags/v1", REVIEWED))
     let from_ci = send("POST", port, String("/api/v1/ci/uploads"), [h("Authorization", "Bearer {token}")], ci_bytes.copy())
@@ -309,6 +323,9 @@ fn round(dir: String, tables: String, blob_dir: String) {
     let releases = items(json_of(send("GET", port, String("/api/v1/listings/sample"), [], [])).get(String("releases")))
     check(releases.len() == 2 and releases[0].pointer(String("/entry/approval/sha256")) == some(Json.Str(ci_sha.copy())), "the CI release listed first")
     check(releases[0].pointer(String("/entry/provenance_badge")) == some(Json.Str(String(VERIFIED_CI_BUILD))), "with the verified build badge")
+    let by_name = json.parse(#"{"provider":"github","account_id":"#{PUBLISHER}","login":"someone","name":"Kettle Works"}"#)!
+    check(releases[0].pointer(String("/entry/creator")) == some(by_name), "and its creator's name: {releases[0]}")
+    check(releases[1].pointer(String("/entry/creator")) == some(by_login), "which the first release doesn't get")
 
     // Revoked: withdrawn from the index and no longer served, and the next release offered.
     changed(port, admin.copy(), "/api/v1/admin/revoke/{first_sha}", "")
@@ -332,7 +349,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     let blob_path = "/blobs/{third_sha}.calcite"
     refused(send("GET", port, blob_path.copy(), [], []), 404, "not_found", "a published blob missing from storage")
     let missing_head = send("HEAD", port, blob_path.copy(), [], [])
-    check(missing_head.status == 200 and missing_head.body.is_empty() and header(missing_head.headers.copy(), "Content-Length") == some("{third.len()}"), "HEAD of a missing published blob reports the catalog's length")
+    check(missing_head.status == 404 and missing_head.body.is_empty(), "HEAD of a missing published blob: HTTP {missing_head.status}")
     write(stored.copy(), upload("sample", "1.2.0", "changed in storage"))!
     refused(send("GET", port, blob_path.copy(), [], []), 404, "not_found", "a published blob with changed bytes")
     let changed_head = send("HEAD", port, blob_path, [], [])

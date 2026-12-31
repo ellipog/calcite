@@ -1,0 +1,403 @@
+/// Checks what stands in for a server that sleeps (`server.doze`, D2663): it reads what a client sends
+/// as the gate does, whole, cut short and with bytes changed; it answers the server list, and wakes
+/// only for a client that comes to play or something typed, with that client's bytes all still there;
+/// and the gate that comes after it takes the port and the clients over. Prints ok on systems it isn't
+/// for. That its memory is as small as it's meant to be, and that a real server goes to sleep in it
+/// and wakes, is the hot restart rig's `sleep` phase to check.
+module test.doze
+
+import protocol.codec.{Codec}
+import protocol.frame.{frame}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.state.{State}
+import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, ServerboundPingRequest, ServerboundStatusRequest}
+import protocol.wire.{Reader}
+import server.doze.{Kept, can_doze, woken}
+import server.proxy.{Inbound, Proxy, packet_bytes}
+import std.net.{Conn, Event, Net, close_socket}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+extern "C" {
+    fn calcite_doze_reads(p: *const u8, n: u32, list: i32, used: *u32) -> i32
+    fn calcite_doze_waits(listener: i64, input: i64, status: *const u8, status_len: u64, clients: *u32) -> i32
+}
+
+// What `doze.c` makes of a client's bytes, and why it woke.
+const MORE: i32 = 0
+const BAD: i32 = 1
+const JOIN: i32 = 2
+const ASKS_LIST: i32 = 3
+const REQUEST: i32 = 4
+const PING: i32 = 5
+const OTHER: i32 = 6
+// The longest frame it reads.
+const LONGEST: i32 = 4093
+const WOKE_JOIN: i32 = 100
+const WOKE_INPUT: i32 = 101
+
+const STATUS: str = "\{\"description\":\"Søvnig 眠い\"\}"
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn reads(bytes: List<u8>, list: bool) -> (i32, usize) {
+    var used: List<u32> = [0]
+    let got = unsafe { calcite_doze_reads(bytes.as_ptr(), u32.wrap(bytes.len()), if list { 1 } else { 0 }, used.as_mut_ptr()) }
+    return (got, usize(used[0]))
+}
+
+fn handshake(host: own String, intention: ClientIntent) -> List<u8> {
+    return frame(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: host, port: 25565, intention: intention }, State.Handshake))!
+}
+
+// What the gate makes of the first thing a client sent, but for a frame longer than any handshake,
+// which it waits for the rest of, and `doze.c` closes at once.
+fn gate_reads(bytes: List<u8>) -> i32 {
+    if bytes.len() > 2 and bytes[0] >= 0x80 {
+        let third = if bytes[1] >= 0x80 { i32(bytes[2] & 0x7F) << 14 } else { 0 }
+        if (i32(bytes[0] & 0x7F) | (i32(bytes[1] & 0x7F) << 7) | third) > LONGEST {
+            return BAD
+        }
+    }
+    var i = Inbound.new()
+    i.push(bytes)
+    if let said = i.intention {
+        return if said.intention == ClientIntent.Status { ASKS_LIST } else { JOIN }
+    }
+    return if i.legacy or i.broken { BAD } else { MORE }
+}
+
+// A handshake is read as the gate reads it, wherever it's cut and whichever byte of it is another.
+fn first() {
+    var hosts = List<String>()
+    hosts.push(String())
+    hosts.push(String("localhost"))
+    hosts.push(String("play.example.com?key=søt"))
+    var long = String()
+    for _ in 0..240 {
+        long.push_str("a")
+    }
+    // The old ping begins with the two bytes that are the length of a frame of 254.
+    for n in 0usize..8 {
+        hosts.push("{long}{"abcdefgh"[..n]}")
+    }
+    for host in hosts {
+        for intention in [ClientIntent.Status, ClientIntent.Login, ClientIntent.Transfer] {
+            let whole = handshake(host.copy(), intention)
+            let (got, used) = reads(whole, false)
+            check("{got} {used}", "{if intention == ClientIntent.Status { ASKS_LIST } else { JOIN }} {whole.len()}", "a handshake for {host.len()} bytes of host")
+            for cut in 0..whole.len() {
+                let part = whole[..cut].copy()
+                check("{reads(part, false).0}", "{gate_reads(part)}", "{host.len()} bytes of host, cut at {cut}")
+            }
+            for at in 0..whole.len() {
+                // Every value for what frames it, and some for the address.
+                let step = if at < 6 or at + 4 > whole.len() { 1 } else { 37 }
+                var value = 0
+                while value < 256 {
+                    var other = whole.copy()
+                    other[at] = u8.wrap(value)
+                    // What comes after it is what tells a long frame from one that's never whole.
+                    other.extend([1u8, 0])
+                    // The gate reads on past a handshake for the server list, into what follows.
+                    check("{reads(other, false).0}", "{gate_reads(other)}", "{host.len()} bytes of host, byte {at} is {value}")
+                    value += step
+                }
+            }
+        }
+    }
+    // The longest address there is, and more than any.
+    var longest = String()
+    for _ in 0..1024 {
+        longest.push_str("眠")
+    }
+    check("{reads(handshake(longest.copy(), ClientIntent.Login), false).0}", "{JOIN}", "the longest address")
+    check("{reads([0xff, 0xff, 0x7f, 0], false).0} {reads([0xff, 0xff, 0xff, 1], false).0} {reads([0], false).0}", "{BAD} {BAD} {BAD}", "no frame a client begins with")
+    for old in [[0xfeu8].to_list(), [0xfeu8, 1].to_list(), [0xfeu8, 1, 0xfa].to_list()] {
+        check("{reads(old, false).0}", "{BAD}", "a ping from before 1.7, of {old.len()} bytes")
+    }
+}
+
+// What a client that came for the server list asks.
+fn asks() {
+    let request = frame(packet_bytes(ServerboundStatusRequest {}, State.Status))!
+    let ping = frame(packet_bytes(ServerboundPingRequest { time: 5 }, State.Status))!
+    let other = frame([7u8, 1, 2])!
+    for (bytes, want, what) in [(request, REQUEST, "a request"), (ping, PING, "a ping"), (other, OTHER, "a packet there isn't")] {
+        let (got, used) = reads(bytes, true)
+        check("{got} {used}", "{want} {bytes.len()}", String(what))
+        var more = bytes.copy()
+        more.extend(bytes)
+        let (again, took) = reads(more, true)
+        check("{again} {took}", "{want} {bytes.len()}", "{what}, with another after it")
+        for cut in 0..bytes.len() {
+            check("{reads(bytes[..cut].copy(), true).0}", "{MORE}", "{what}, cut at {cut}")
+        }
+    }
+}
+
+// It waits on a thread, as it blocks.
+struct Waits {
+    listener: i64
+    input: i64
+    status: List<u8>
+    done: Sender<(i32, u32)>
+}
+
+impl Task for Waits {
+    fn run(own self) {
+        var clients: List<u32> = [0]
+        let why = unsafe { calcite_doze_waits(self.listener, self.input, self.status.as_ptr(), u64(self.status.len()), clients.as_mut_ptr()) }
+        var done = self.done
+        done.send((why, clients[0]))
+    }
+}
+
+struct Waiting {
+    port: u16
+    // What it reads as the console is the other end of this.
+    console: Conn
+    clients: Net
+    done: Receiver<(i32, u32)>
+    thread: Thread
+    listener: Net
+    theirs: i64
+}
+
+fn waiting(status: List<u8>) -> Waiting {
+    let net = Net.new()!
+    let port = net.listen(String("127.0.0.1"), 0)!
+    let clients = Net.new()!
+    let (console, theirs) = clients.pair()!
+    let done = Receiver<(i32, u32)>()
+    let waits = unsafe { Thread.spawn(Waits { listener: net.listen_socket(port)!, input: theirs, status: status.copy(), done: done.sender() }) }
+    return Waiting { port: port, console: console, clients: clients, done: done, thread: waits, listener: net, theirs: theirs }
+}
+
+fn ms_since(t: Instant) -> u64 {
+    return unsafe { Instant.now() }.nanos_since(t) / 1000000
+}
+
+impl Waiting {
+    fn connect(self) -> Conn {
+        return self.clients.connect(String("127.0.0.1"), self.port)!
+    }
+
+    // The packets `c` is sent, till there are `n`, or it's closed, and whether it was.
+    fn answers(self, c: Conn, n: usize, what: String) -> (List<List<u8>>, bool) {
+        var codec = Codec.new()
+        var got = List<List<u8>>()
+        var events = List<Event>()
+        let began = unsafe { Instant.now() }
+        var closed = false
+        while got.len() < n and not closed {
+            if ms_since(began) > 10000 {
+                panic("{what}: {got.len()} answers of {n}")
+            }
+            self.clients.poll(50, mut events)
+            for e in events {
+                if e == Event.Received(c) {
+                    _ = codec.read_from(self.clients, c)
+                } else if e == Event.Closed(c) {
+                    _ = codec.read_from(self.clients, c)
+                    closed = true
+                }
+            }
+            while let ok(some(body)) = codec.next() {
+                got.push(body)
+            }
+        }
+        return (got, closed)
+    }
+
+    // Why it woke, and with how many connections.
+    fn woke(own self, what: String) -> (i32, u32) {
+        var done = self.done
+        var events = List<Event>()
+        var got: (i32, u32)? = none
+        let began = unsafe { Instant.now() }
+        while got == none {
+            assert(ms_since(began) < 10000, "{what}: it never woke")
+            self.clients.poll(5, mut events)
+            got = done.next()
+        }
+        self.thread.join()
+        close_socket(self.theirs)
+        self.clients.free()
+        self.listener.free()
+        return got!
+    }
+}
+
+fn is_status(body: List<u8>, what: String) {
+    var r = Reader.new(body.copy())
+    check("{r.varint()!} {ClientboundStatusResponse.read(mut r)!.json}", "0 {STATUS}", what)
+}
+
+// The server list is answered, whole or a byte at a time, and a ping's time is sent back. A client
+// that says nothing or something else, and more of them than it has room for, don't wake it, or keep
+// it from answering. One that comes to play does.
+fn answers() {
+    let status = frame(packet_bytes(ClientboundStatusResponse { json: String(STATUS) }, State.Status))!
+    let request = frame(packet_bytes(ServerboundStatusRequest {}, State.Status))!
+    let ping = frame(packet_bytes(ServerboundPingRequest { time: -7 }, State.Status))!
+    let w = waiting(status)
+    for slowly in [false, true] {
+        let c = w.connect()
+        var sent = handshake(String("localhost"), ClientIntent.Status)
+        sent.extend(request)
+        if slowly {
+            for b in sent {
+                w.clients.write(c, [b])
+                w.clients.flush()
+                unsafe { sleep(1000000) }
+            }
+        } else {
+            w.clients.write(c, sent)
+        }
+        let (got, _) = w.answers(c, 1, "the status, slowly {slowly}")
+        is_status(got[0], "the status, slowly {slowly}")
+        w.clients.write(c, ping)
+        let (pong, _) = w.answers(c, 1, "the pong, slowly {slowly}")
+        var r = Reader.new(pong[0].copy())
+        check("{r.varint()!} {ClientboundPongResponse.read(mut r)!.time}", "1 -7", "the pong, slowly {slowly}")
+    }
+    for (bytes, what) in [([0xfeu8, 1].to_list(), "a ping from before 1.7"), ("GET / HTTP/1.1\r\n\r\n".to_bytes(), "a browser")] {
+        let c = w.connect()
+        w.clients.write(c, bytes)
+        if what != "a browser" {
+            check("{w.answers(c, 1, String(what)).0.len()}", "0", String(what))
+        }
+    }
+    for _ in 0..100 {
+        _ = w.connect()
+    }
+    let c = w.connect()
+    var all = handshake(String("localhost"), ClientIntent.Status)
+    all.extend(request)
+    all.extend(ping)
+    w.clients.write(c, all)
+    let (got, _) = w.answers(c, 2, String("the status and the pong at once"))
+    is_status(got[0], String("the status with a ping after it"))
+    let player = w.connect()
+    w.clients.write(player, handshake(String("localhost"), ClientIntent.Login))
+    let (why, clients) = w.woke(String("somebody joins"))
+    check("{why} {clients > 1}", "{WOKE_JOIN} true", "somebody joins")
+}
+
+// With no status it answers none, and closes the connection. Something typed wakes it, and stays
+// there for the server to read.
+fn typed() {
+    let w = waiting(List<u8>())
+    let c = w.connect()
+    var sent = handshake(String("localhost"), ClientIntent.Status)
+    sent.extend(frame(packet_bytes(ServerboundStatusRequest {}, State.Status))!)
+    w.clients.write(c, sent)
+    let (got, closed) = w.answers(c, 1, String("no status"))
+    check("{got.len()} {closed}", "0 true", "no status")
+    w.clients.write(w.console, "list\n".to_bytes())
+    let (why, clients) = w.woke(String("something's typed"))
+    check("{why} {clients}", "{WOKE_INPUT} 0", "something's typed")
+}
+
+// The gate after it: the port it's handed, the status it answered with, a client that had only
+// connected, which wakes nothing till it says it came to play, and one that had come for the server
+// list, which is answered, or closed where it had been before.
+fn handed_over(listed: bool) {
+    let before = Net.new()!
+    let port = before.listen(String("127.0.0.1"), 0)!
+    let other = Net.new()!
+    let player = other.connect(String("127.0.0.1"), port)!
+    var events = List<Event>()
+    var sockets = List<i64>()
+    var looking: Conn? = none
+    let began = unsafe { Instant.now() }
+    while sockets.len() < 2 {
+        assert(ms_since(began) < 10000, "the two connect")
+        before.poll(10, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e {
+                sockets.push(before.socket(c)!)
+                if looking == none {
+                    looking = some(other.connect(String("127.0.0.1"), port)!)
+                }
+            }
+        }
+        other.poll(10, mut events)
+    }
+    let status = frame(packet_bytes(ClientboundStatusResponse { json: String(STATUS) }, State.Status))!
+    let name = "calcite-gate-test-{port}"
+    // What a program that has ended left there, as it does each time it sleeps, is taken over.
+    let ended = Net.new()!
+    ended.listen_local(name.copy())!
+    ended.free()
+    var gate = Proxy.woken(Net.new()!, before.listen_socket(port)!, status, name)!
+    check("{gate.port} {gate.idle()} {gate.local}", "{port} true {name}", "the port and the local socket")
+    check("{gate.status_frame() == status}", "true", "the status")
+    gate.take_on(sockets[0], false, false)
+    gate.take_on(sockets[1], true, listed)
+    check("{gate.idle()} {gate.joining()}", "false false", "the clients")
+    let list = looking!
+    other.write(list, frame(packet_bytes(ServerboundStatusRequest {}, State.Status))!)
+    other.write(player, handshake(String("localhost"), ClientIntent.Login))
+    var codec = Codec.new()
+    var got: List<u8>? = none
+    var closed = false
+    while (got == none and not closed) or not gate.joining() {
+        assert(ms_since(began) < 10000, "the clients are answered")
+        other.poll(5, mut events)
+        for e in events {
+            if e == Event.Received(list) {
+                _ = codec.read_from(other, list)
+            }
+            if e == Event.Closed(list) {
+                closed = true
+            }
+        }
+        if let ok(some(body)) = codec.next() {
+            got = some(body)
+        }
+        gate.net.poll(5, mut events)
+        for e in events {
+            _ = gate.handle(e)
+        }
+        gate.tick()
+        gate.net.flush()
+    }
+    check("{got == none} {closed}", "{listed} {listed}", "one that was answered before is closed: {listed}")
+    if let body = got {
+        is_status(body, String("the status, asked for of the gate"))
+    }
+}
+
+// What the supervisor keeps is there again, and a program started like any other took nothing on.
+fn kept() {
+    let k = Kept { program: String("/srv/søt/calcite"), host: String(), local: String("calcite-gate-1"), crashes: [(12345678901, String("crash-reports/a.txt")), (u64.MAX, String())] }
+    let back = Kept.from_bytes(k.to_bytes())!
+    check("{back.program} {back.host} {back.local} {back.crashes}", "{k.program} {k.host} {k.local} {k.crashes}", "what's kept")
+    let whole = k.to_bytes()
+    for cut in 0..whole.len() {
+        if let ok(_) = Kept.from_bytes(whole[..cut].copy()) {
+            panic("what's kept, cut at {cut}, was read")
+        }
+    }
+    check("{woken() == none}", "true", "a program that never slept")
+}
+
+pub fn main() {
+    kept()
+    if can_doze() {
+        first()
+        asks()
+        answers()
+        typed()
+        handed_over(false)
+        handed_over(true)
+    }
+    println("ok")
+}

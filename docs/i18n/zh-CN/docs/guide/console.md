@@ -49,7 +49,7 @@ Calcite 与原版存在差异的命令：
 - **`test`**：支持运行函数测试和基于方块的测试，即原版的两种测试。其他类型的测试会按 Calcite 尚不支持的测试类型返回失败。
 - **`version`**：最后多一行 Calcite 的构建信息：发布版本或标明为开发构建、提交和平台。
 
-Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`pregen`、`restart`、`update`、`upgrade`、`quarantine` 和 `plugin` 需要 4 级：
+Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及同类简写、`flyspeed`、`dimension`、`language`、`tps`、`mspt` 和 `health` 需要 2 级权限，`profile` 需要 3 级，`diag`、`pregen`、`restart`、`update`、`upgrade`、`quarantine`、`agents`、`moment` 和 `plugin` 需要 4 级：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -57,16 +57,33 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `tps` | 实时 TPS（5 秒、10 秒、1 分钟、5 分钟、15 分钟）、10 秒内的 MSPT、CPU 与内存占用 |
 | `mspt` | 10 秒、1 分钟和 5 分钟内的每刻耗时（平均、p50、p95、p99、最大），以及耗时最多的阶段 |
 | `health` | 服务端状态快照：TPS、MSPT、CPU、内存、各维度的数量统计、工作队列和卡顿尖峰 |
-| `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[性能分析](profiling.md)） |
-| `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
+| `profile ...` | 内置性能分析器：`start`、`stop`、`status`、`cancel`、`spikes`、`entities`、`chunks`、`plugins`、`xray`、`monitor`（见[分析服务器卡顿](profiling.md)） |
+| `diag [full]` | 将排查问题所需的信息写入一个文件：版本、机器、设置、游戏刻、最近的崩溃报告、日志末尾和一份性能分析（见[用于排查的文件](profiling.md#a-file-to-hand-over)） |
+| `pregen ...` | 提前预生成指定区域的区块（见[如何预生成区块](../pregen.md)） |
 | `restart`, `restart transfer`, `restart into <path>` | 重启服务端，并尽可能保持玩家连接。`restart into` 仅限控制台使用，设置了 `restart-into-from-rcon=true` 时 RCON 也可使用（见[热重启](../hosting.md#hot-restarts)） |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | 安装同一 Minecraft 版本的最新构建、检查是否有新构建，或退回上一个构建（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
+| `update channel [release\|nightly]` | 显示服务端跟随每夜构建还是稳定版，或进行切换 |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | 升级到更新的 Minecraft 版本，或列出有哪些更新的版本（见[更新与跨版本升级](configuration.md#updates-and-upgrades)） |
 | `quarantine list`, `quarantine release <id>` | 列出导致过服务端崩溃、被隔离在世界之外的对象，或释放其中一项（见[崩溃报告与隔离机制](../hosting.md#the-crash-report-and-the-quarantine)） |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | 列出可以使用服务端的 AI 智能体，为智能体生成密钥，或撤销密钥（见 [AI 智能体](configuration.md#ai-agents)） |
+| `moment [list]`, `moment save <name>`, `moment back <name> [run]`, `moment delete <name>` | 列出、保存、返回或删除服务器的存档点（见[存档点](configuration.md#moments)） |
 | `plugin ...` | 查找、安装、更新、删除和重载插件（见[安装插件](installing-plugins.md)） |
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
-| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+| `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+
+## 聊天栏中的显示 {#in-chat}
+
+玩家执行 Calcite 的命令时，回复旁边会有一条彩色边线，便于看清回复从哪里开始、到哪里结束。颜色表示结果：
+
+| 边线 | 含义 | 示例 |
+| --- | --- | --- |
+| 蓝色 | 回复、你更改的设置，或刚开始的操作 | `tps`、`flyspeed` 或插件商店的一页 |
+| 绿色 | 已完成，或已没有需要做的事 | 备份已保存，或你已在使用最新构建 |
+| 黄色 | 等待你操作，或结果与你要求的不同 | 等待重启的新构建或插件 |
+| 红色 | 未能完成，并说明原因 | 下载失败 |
+
+服务器正在检查或下载时，会在快捷栏上方提示。开始下载新构建或创建备份时，也会在聊天中提示。将鼠标指向插件名称或被截短的文字可查看其余内容，点击方括号中的文字（如 `[安装]`）可继续操作。控制台、RCON 和命令方块会以纯文本收到同样的回复。
 
 ## 日志 {#logs}
 

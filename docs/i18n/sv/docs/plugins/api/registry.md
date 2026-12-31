@@ -1,17 +1,17 @@
 ---
 title: Egna register
-description: Funktionerna i calcite_v1 i gruppen registry.
+description: Lägg till en plugins egna block, föremål, recept och andra poster innan världen laddas.
 ---
 
 # Egna register
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Egna registerposter som bara kan läggas till, registrerade vid laddningen, innan världen läses in.
+Ett insticksprogram registrerar poster när det läses in. Nya ID:n läggs sist i de synkroniserade registren. Se `registry_register` och `recipe_register` för reglerna vid omladdning.
 
 ## registry_register
 
-Lägger till en post i ett register innan världen läses in. Poster kan bara läggas till och sparas efter id med namnrymd, så världar behåller dem genom uppdateringar av pluginen.
+Registrerar en post när pluginen läses in. Världen sparar dess id med namnrymd. Med `reconfigure` kan samma plugin deklarera ett föremål på nytt med kompatibla ändringar av standardvärdena, `swings` eller `breaks_blocks` och behålla handtaget. Om föremålet bygger på ett vanilla-föremål kan du använda `reloadable:1b` för att ersätta definitionen eller `{retired:1b}` för att reservera id:t för sparade staplar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ Resultat: `u32`. Blockets första tillstånds-id. Resten följer i mixed-radix-o
 
 ## recipe_register
 
-Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Ändringar kräver en omstart av servern. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster.
+Registrera ett recept vid laddningen. Använd prefixet `minecraft:` med `crafting_shaped`, `crafting_shapeless`, `crafting_transmute`, `smelting`, `blasting`, `smoking`, `campfire_cooking`, `brewing`, `stonecutting`, `smithing_transform` eller `smithing_trim`. Datapaket har företräde. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätts hela receptlistan för denna plugin vid en lyckad omladdning. Utelämnade recept tas bort. Gränserna är 256 recept per plugin och 1024 totalt. För formade, formlösa och transmutationsrecept, sätt `player_only` till true för att hoppa över automatisk tillverkning och färgblandning. Kontrollera spelarens behörigheter i `craft_item`. Standardvärdet är false. För rustningsdekor anger du ett namngivet `pattern` i stället för `result`. Servern hoppar över recept med saknade mönster. Registrera det egna receptet och calcite:example-exemplet med recipe_register efter serialiseraren. Egna recept som läses direkt från datapaket behåller bara typen, så exemplen måste deklareras genom detta API.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,6 +63,118 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Recept-id i den här pluginens namnrymd, upp till 256 byte. |
-| `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
+| `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. Från och med 1.107 kan en ruta i rutnätet också vara en föremålstagg, till exempel `#minecraft:planks`. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
 
 Returnerar 0 vid framgång.
+
+## recipe_stream
+
+Kodar recepten från den aktiva tabellen för modifierade klienter. Den tar med recept från inlästa datapaket och plugindeklarationer som en stödd vanilla-strömkodare kan representera. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 431 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `serializers` | `str` | Namnrymds-ID:n för de serialiserare som klienten stöder, åtskilda med mellanslag. Högst 32 KiB. |
+| `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument oförändrade. Läs allt i ett och samma återanrop, eftersom recepten kan ändras mellan två. |
+
+Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialiserarens ID, antalet recept som VarInt och sedan varje recepts ID och data enligt vanillas nätverkskodek.
+
+## recipe_holders_stream
+
+Kodar de aktiva recepten som vanillas recepthållare, inklusive de recepttyper som finns. Egna crafting-serialiserare kan ange ett validerat shaped- eller shapeless-exempel i `calcite:example`. Recept endast för spelare tas med. Ingredienser med komponentvillkor och egna matchare utan exempel utelämnas. Ger `wrong_phase` innan recepten är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 433 | 1.37 | global, region, net, server, live | `modded_clients` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument oförändrade. Läs allt i ett och samma återanrop, eftersom recepten kan ändras mellan två. |
+
+Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.
+
+## data_pack_file
+
+Lägger till en fil i den här pluginens eget datapaket, `plugin/<id>`, som om pluginen hade den med sig. Använd det för filer som beror på pluginens konfiguration. Den går före en fil som pluginen har med sig på samma sökväg, och ett andra anrop för en sökväg ersätter det första. Filerna gäller bara den här starten, så lägg till dem varje gång pluginen laddas. Bara för en plugin som körs native, som med `data/` i ett paket. En WASM-plugin får `unsupported`. Med `require-trusted-plugins=true` utelämnas de om inte pluginen är betrodd. En plugin som lägger till filer kan inte laddas om medan servern körs.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, `data/<namespace>/` och mer, till exempel `data/kettle/recipe/infusion.json`, på högst 200 byte. Varje del har bara små bokstäver, siffror, `_`, `-` och `.`, högst 100 av dem, börjar eller slutar inte med `.` och är inte ett namn som Windows öppnar som en enhet, till exempel `con`. Allt annat ger `bad_argument`, liksom en fil där en annan tillagd fil behöver en mapp. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerar 0 vid framgång.
+
+## loot_table_add
+
+Lägger till pooler i en loot-tabell vid laddningen. De slås efter tabellens egna, i den ordning pluginerna laddas, och läggs till på nytt varje gång datapaketen laddas. Ingen pluginkod körs när tabellen slås. Servern loggar ett tillägg som den inte kan använda och laddar tabellen utan det. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätter en omladdning hela listan för denna plugin, och tabellerna följer efter vid nästa `/reload`. Gränserna är 256 tillägg per plugin och 1024 totalt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `table` | `str` | Tabellens id, till exempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, högst 256 byte. |
+| `definition` | `str` | Datapaket-JSON på högst 8192 byte: ett objekt som bara innehåller `pools`, en lista med loot-pooler som inte är tom. |
+| `flags` | `u32` | `LootAdd`-flaggor. 0 lämnar en tabell från ett av världens datapaket orörd, och `data_packs` lägger till poolerna även där. |
+
+Returnerar 0 vid framgång.
+
+## advancement_list
+
+Listar de framsteg som servern har laddat, efter att alla datapaket har tillämpats. Läs alla sidor i ett anrop, eftersom en omladdning kan ändra listan. Returnerar `bad_argument` för ett felaktigt `after`, `not_found` om det inte längre är laddat och `unsupported` i ett anrop som inte når serverns data.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `after` | `str` | Börja med en tom sträng. För nästa sida anger du det senast returnerade id:t. Läsningen fortsätter efter det. |
+
+Resultat: `str`. Fullständiga id:n i serverns ordning, ett per rad, högst 1 024 stycken och 1 MiB. Tomt i slutet av listan.
+
+## advancement_info
+
+Läser ett laddat framsteg, efter att alla datapaket har tillämpats. Ingen fil läses. Returnerar `bad_argument` för ett felaktigt id, `not_found` för ett okänt framsteg, `budget_exceeded` över 1 MiB och `unsupported` i ett anrop som inte når serverns data.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg utan namn. `id`, `parent` och `root` är strängar, `children` och `criteria` är listor med strängar och `requirements` är en lista med sådana listor, där ett kriterium ur varje räcker. `name` är textkomponenten som chatten visar. `display` är en sammansatt tagg med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` och byteflaggorna `show_toast`, `announce_to_chat` och `hidden`. `parent` saknas för en rot eller om det överordnade framsteget inte är laddat, `root` om en föregångare inte är laddad, `display` om framsteget aldrig visas och `background` om det inte finns någon. Senare versioner kan lägga till fält.

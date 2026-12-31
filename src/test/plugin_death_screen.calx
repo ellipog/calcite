@@ -1,0 +1,140 @@
+/// A player on the death screen is still online for plugins (CAL-3425): a task of theirs reads their
+/// inventory, food, XP and advancements from the tick they die until they respawn, and the handlers read
+/// the inventory and food as they quit from there and join again. Changing their inventory fails with `stale_handle` until then.
+module test.plugin_death_screen
+
+import plugin.loader.{Notice}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.env.{variable}
+import std.fs.{make_dir_all}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.disconnect_journal_save.{wait_saves}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.plugin_fixture.{closed, fixture_dir, live_server, published, run_child}
+import world.pos.{BlockPos}
+
+const WATCHER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin, task}
+import calcite.kit.{Event, TaskOn, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "watcher", api: "1.15")
+pub struct Watcher {
+    join: Join
+    quit: Quit
+    watch: Watch
+}
+
+fn look(ctx: RegionCtx, p: Player, when: str) ! AbiError {
+    let bag = try ctx.player_inventory(p)
+    assert((try ctx.inventory_size(bag)) == 41)
+    let held = try ctx.inventory_get(bag, 0u32)
+    var count = 0
+    if not held.is_empty() {
+        let Tag.Compound(stack) = try from_bytes(held) else fail AbiError { code: -1 }
+        let Tag.Int(n) = stack["count"] else fail AbiError { code: -1 }
+        count = n
+    }
+    let food = try ctx.player_food(p)
+    // Neither can be read of anyone as they quit.
+    var level = 0
+    if when == "task" {
+        level = (try ctx.player_experience(p)).level
+        _ = try ctx.player_advancement_done(p, "minecraft:story/root")
+    }
+    var put = 0
+    if let err(e) = ctx.inventory_set(bag, 8u32, []) { put = e.code }
+    try ctx.log(LOG_LEVEL_INFO, "{when} {count} {food.food} {level} {put}")
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try look(ctx, p, "join")
+    _ = try Watch.after(ctx, TaskOn.Player(p), 1, 1, to_bytes(Tag.Long(i64.wrap(p.raw))))
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try look(ctx, p, "quit")
+}
+
+@task
+pub fn watch(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(data) else return
+    try look(ctx, Player { raw: u64.wrap(raw) }, "task")
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, line) => out.push(line.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn exercise(dir: String) {
+    var rig = live_server(dir.copy(), [])
+    let folder = "{dir}/world/players/data"
+    make_dir_all(folder.copy())!
+    rig.server.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: folder.copy() }))
+    rig.server.open_saving(PlayerFiles { folder: folder.copy() }, "{dir}/world")
+    rig.console("gamerule keep_inventory true")
+    let steve = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("give Steve minecraft:stone 3")
+    rig.console("xp set Steve 4 levels")
+    rig.tick_n(3)
+    let alive = heard(mut rig)
+    assert(alive[alive.len() - 1] == "task 3 20 4 0", "alive: {alive}")
+
+    // Out of the world a second after they die, and still looked at every tick.
+    rig.console("kill Steve")
+    rig.tick_n(40)
+    let dead = heard(mut rig)
+    assert(dead.len() == 40, "the task ran {dead.len()} times in 40 ticks")
+    assert(dead.all(|line| line.starts_with("task 3 20 4 ")), "dead: {dead}")
+    assert(dead[0] == "task 3 20 4 0" and dead[39] == "task 3 20 4 -3", "writes: {dead}")
+
+    closed(mut rig, steve)
+    wait_saves(mut rig)
+    let quit = heard(mut rig)
+    assert(quit.contains("quit 3 20 0 -3"), "quit from the death screen: {quit}")
+
+    // Back on the death screen, where the task of theirs is a new one.
+    let again = rig.join("Steve")
+    rig.tick_n(40)
+    let back = heard(mut rig)
+    assert(back[0].starts_with("join 3 20 0 ") and back.len() > 35, "joined dead: {back}")
+    assert(back[back.len() - 1] == "task 3 20 4 -3", "still dead: {back}")
+    rig.send(again, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(again)
+    rig.tick_n(3)
+    let up = heard(mut rig)
+    assert(up[up.len() - 1] == "task 3 20 4 0", "respawned: {up}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_DEATH_SCREEN_DIR") {
+        exercise(dir)
+        println("ok")
+        return
+    }
+    let dir = fixture_dir("CALCITE_DEATH_SCREEN_FIXTURES", "watcher", WATCHER, "\"events\", \"world_write\"", "1.15")
+    if published(dir.copy(), "CALCITE_BUILD_DEATH_SCREEN_FIXTURES", "watcher") { return }
+    run_child("plugin_death_screen", "CALCITE_DEATH_SCREEN_DIR", dir)
+    println("ok")
+}

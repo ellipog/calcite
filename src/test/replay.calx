@@ -181,6 +181,49 @@ fn startup_game_port() {
     }
 }
 
+// `parallel-regions` is recorded only where it's on, and a replay goes by its recording, not by what
+// the setting says now (CAL-2804).
+fn startup_parallel_regions() {
+    let net = Net.new()!
+    var live = Link.live(net)
+    assert(live.parallel_regions(true) and not live.parallel_regions(false))
+    let old = header(9, game_version())
+    var off = Link.record(net)
+    assert(not off.parallel_regions(false))
+    assert(off.take_log() == old)
+    var legacy = Link.replay(old.copy())!
+    assert(not legacy.parallel_regions(true))
+
+    var on = Link.record(net)
+    assert(on.parallel_regions(true))
+    let log = on.take_log()
+    var replayed = Link.replay(log.copy())!
+    assert(replayed.parallel_regions(false) and replayed.parallel_regions(true))
+    var w = Writer.new()
+    w.raw(old)
+    w.u8(log[old.len()])
+    w.byte_array([1u8])
+    check(refusal(w.into_bytes()), "the log has an invalid parallel regions record")
+}
+
+// Plugins of a replay are told which build recorded, not which one replays.
+fn startup_server_build() {
+    let net = Net.new()!
+    let old = header(9, game_version())
+    var live = Link.live(net)
+    assert(live.server_build([1u8]) == [1u8])
+    var on = Link.record(net)
+    assert(on.server_build([10u8, 0]) == [10u8, 0] and on.server_build([10u8, 0]) == [10u8, 0])
+    let log = on.take_log()
+    var replayed = Link.replay(log.copy())!
+    assert(replayed.server_build([1u8]) == [10u8, 0] and replayed.server_build([2u8]) == [10u8, 0])
+    var before = Link.replay(old.copy())!
+    assert(before.server_build([1u8]) == [1u8])
+    var twice = log.copy()
+    twice.extend(log[old.len()..].copy())
+    check(refusal(twice), "the log has more than one server build")
+}
+
 // Exercise the server's plugin settings and both replay exits, not just Network.replay_all.
 fn replay_plugins(log: List<u8>) {
     let previous = current_dir()!
@@ -352,6 +395,83 @@ fn timing_command_replies() {
     assert((report.first ?? String()).contains("different freeze reply"))
 }
 
+// Follow the dedicated loop. A queued console command runs within the
+// tick, after the decision about whether that tick belongs to a sprint.
+fn sprint_turn(s: mut Network, now: mut u64, command: str, expected: bool) {
+    if command != "" { s.command(String(command)) }
+    now += 50000000
+    let running = s.sprint_tick(now)
+    assert(running == expected, "wrong sprint state at {now}")
+    s.tick(now)
+    s.sweep(now)
+    if running { s.end_tick_work(now + 500000) }
+}
+
+fn sprint_server(link: own Link) -> Network {
+    var language = Language.empty()
+    language.add("commands.time.query.gametime", "clock %s")
+    language.add("commands.random.sample.success", "draw %s")
+    var s = server_with_language(link, login(256, false), language)
+    s.set_game_time_for_test(0, 0)
+    s.set_level_random_for_test(0, 42077)
+    return s
+}
+
+fn sprint_commands() {
+    var s = sprint_server(Link.record(Net.new()!))
+    s.set_clock(Timestamp { unix_ms: 1700000000000 })
+    var now = 0u64
+    // Two separate boot sprints. Neither interrupts the other.
+    for _ in 0..2 {
+        sprint_turn(mut s, mut now, "tick sprint 2", false)
+        sprint_turn(mut s, mut now, "", true)
+        sprint_turn(mut s, mut now, "", true)
+        sprint_turn(mut s, mut now, "", false)
+    }
+    // Replace an active sprint, cancel the replacement, then try again.
+    sprint_turn(mut s, mut now, "tick sprint 4", false)
+    sprint_turn(mut s, mut now, "tick sprint 3", true)
+    sprint_turn(mut s, mut now, "tick sprint stop", true)
+    sprint_turn(mut s, mut now, "tick sprint stop", false)
+    // A frozen sprint resumes for one ordinary tick before its timed
+    // tick. Finishing restores the freeze before the step command.
+    sprint_turn(mut s, mut now, "tick freeze", false)
+    sprint_turn(mut s, mut now, "", false)
+    sprint_turn(mut s, mut now, "tick sprint 1", false)
+    sprint_turn(mut s, mut now, "", false)
+    sprint_turn(mut s, mut now, "", true)
+    sprint_turn(mut s, mut now, "tick step 3", false)
+    sprint_turn(mut s, mut now, "tick step stop", false)
+    sprint_turn(mut s, mut now, "tick unfreeze", false)
+    sprint_turn(mut s, mut now, "tick sprint 5", false)
+    sprint_turn(mut s, mut now, "tick freeze", true)
+    sprint_turn(mut s, mut now, "tick step 1", false)
+    sprint_turn(mut s, mut now, "", false)
+    sprint_turn(mut s, mut now, "time query gametime", false)
+    sprint_turn(mut s, mut now, "tick unfreeze", false)
+    sprint_turn(mut s, mut now, "time query gametime", false)
+    sprint_turn(mut s, mut now, "random value 1..4096", false)
+    sprint_turn(mut s, mut now, "save-all flush", false)
+    sprint_turn(mut s, mut now, "stop", false)
+    assert(s.stopping() and s.sprint_gen() == 6)
+    var interrupts = 0
+    let lines = s.take_logs()
+    for e in lines {
+        if e.message == "System chat: commands.tick.sprint.stop.success" { interrupts += 1 }
+    }
+    assert(interrupts == 2, "only a replacement and an explicit stop interrupt a sprint")
+    assert(lines.any(|e| e.message == "System chat: clock 19"))
+    assert(lines.any(|e| e.message == "System chat: clock 20"))
+    assert(lines.any(|e| e.message.starts_with("System chat: draw ")))
+    assert(lines.any(|e| e.message == "System chat: commands.save.success"))
+    let next = s.peek_level_random_for_test(0)
+    var again = sprint_server(Link.replay(s.take_log())!)
+    let report = again.replay_all()
+    assert(report.same(), "sprint replay differed: {report.to_string()}")
+    assert(again.stopping() and again.sprint_gen() == 6)
+    assert(again.peek_level_random_for_test(0) == next, "sprint replay changed the next random draws")
+}
+
 // Calcite's line in `/version` names the build, so a log with it replays on another one: here one
 // whose line is in another language (CAL-2679). Vanilla's ten lines are compared.
 fn version_on_another_build() {
@@ -389,6 +509,7 @@ pub fn main() {
     locate_shaped_chat()
     deferred_locate_timing()
     timing_command_replies()
+    sprint_commands()
     version_on_another_build()
     plugin_commands_refused()
     let log = session(256)
@@ -425,6 +546,8 @@ pub fn main() {
     check(refusal(header(9, "1.0")), "it was recorded with Minecraft 1.0, and this is {game_version()}")
     check(refusal(header(9, game_version())), "replayed")
     startup_game_port()
+    startup_parallel_regions()
+    startup_server_build()
 
     // A log cut off in its last record, the close line logged as Steve left, replays up to it.
     var cut = log.copy()
@@ -532,6 +655,21 @@ fn gate_settlements() {
         _ => panic("missing light answer"),
     }
     check("{replaying.next_input() == none} {replaying.report().stopped == none}", "true true")
+
+    var holding = Link.record(Net.new()!)
+    holding.light_held(1, true)
+    holding.light(1, 753)
+    holding.light_held(1, false)
+    var held = Link.replay(holding.take_log())!
+    for want in ["held 1 true", "light 1 753", "held 1 false"] {
+        let got = match held.next_input() {
+            some(Input.LightHeld(dim, on)) => "held {dim} {on}",
+            some(Input.Light(dim, covered)) => "light {dim} {covered}",
+            _ => String("something else"),
+        }
+        check(got, want)
+    }
+    check("{held.next_input() == none} {held.report().stopped == none}", "true true")
 
     var damaged = Writer.new()
     damaged.raw(header(9, game_version()))

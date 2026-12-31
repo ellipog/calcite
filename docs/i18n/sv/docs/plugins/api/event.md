@@ -1,9 +1,9 @@
 ---
-title: Händelser
-description: Funktionerna i calcite_v1 i gruppen event.
+title: Händelsefunktioner
+description: Prenumerera på serverns händelser, ändra eller avbryt dem och definiera en plugins egna händelser.
 ---
 
-# Händelser
+# Händelsefunktioner
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
@@ -11,7 +11,7 @@ Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som 
 
 ## event_subscribe
 
-Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`.
+Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`. `player_teleport_result`, `player_drop_result` och `terrain_result` kräver även `world_write`. `plugin_broadcast` kräver `broadcast_filter`. En prenumeration på `service_change` kräver också `messaging`. `player_profile_result` behöver också `net_http`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,11 +30,11 @@ Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
 
 ## event_cancel
 
-Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check` eller `block_break_check` kan inte återkallas, och att försöka returnerar `denied`.
+Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check`, `block_break_check` eller `player_sign_command` kan inte återkallas, och att försöka returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 75 | 1.0 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Om den aktuella händelsen hittills är avbruten.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 76 | 1.0 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ Returnerar 1 för ja och 0 för nej.
 
 ## event_set_field
 
-Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
+Ändrar ett av den aktuella händelsens ändringsbara fält, som senare hanterare ser, och för en pluginhändelse även dess utlösare. Returnerar `denied` i en hanterare för `observe`, för en pluginhändelses skrivskyddade fält, eller för ett fält som inte längre kan ändras, som en `block_break`s `drops` när en del har spawnat. För en inbyggd händelse returneras `bad_argument` för ett värde av fel typ eller utanför fältets gränser, och för ett föremål, ensamt eller i en lista, som är ogiltigt eller inte kan sparas, till exempel för att det saknar `id`, är okänt eller har för djupt nästlade data. `drops` i `block_break` kan inte heller ha ett verktyg utan hållbarhet kvar. För en pluginhändelse returneras `not_found` för ett fält som dess schema inte anger och `bad_argument` för ett värde vars NBT-tagg skiljer sig från fältets.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | ingen | `core` | versionstålig |
+| 77 | 1.0 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Utlöser en pluginhändelse som pluginen definierat, och kör dess prenumeranter
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | versionstålig |
+| 79 | 1.0 | region, global, server, live | `messaging` | `plugin_events` | versionstålig |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,71 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | Händelsens namn. |
 
 Resultat: `u32`. Händelsens id.
+
+## event_flags
+
+Vad hanteraren kan göra med den aktuella händelsen: om den kan avbryta den eller ändra ett av dess fält, och om den hittills är avbruten. Läs det före en åtgärd som kräver att händelsen avbryts, eftersom vissa händelser inte alltid kan avbrytas, som en `block_break`. En hanterare för `observe` får varken `cancellable` eller `writable`. Returnerar `wrong_phase` utanför en händelsehanterare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
+
+## event_subscribe_filtered
+
+Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` och `portal_exit`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Händelsens id. |
+| `priority` | [`enum:Priority`](types.md#priority) | När hanteraren körs. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtret, ett av pluginens egna. |
+
+Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
+
+## event_set_required
+
+Om spelare kan fortsätta bryta block utan pluginens `player_break_check`-hanterare med prioriteten `priority` när pluginen har stängts av. En hanterare krävs om inte det här anropet säger något annat: medan pluginen är avstängd nekas varje brytning tills servern startas om. Med `required` false fortsätter brytningarna utan den. Medan pluginen körs nekar ett misslyckat anrop av hanteraren fortfarande den brytningen. Ger `unsupported` för en annan händelse, `bad_argument` för `observe`, som aldrig stoppar en brytning, och `not_found` om pluginen inte prenumererar med `priority`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, bara laddningsfasen | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Id:t för `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | Prioriteten som hanteraren prenumererar med. |
+| `required` | `bool` | Om brytningar nekas utan hanteraren. |
+
+Returnerar 0 vid framgång.
+
+## event_mend_plan
+
+Under `item_mend` kan du se förslaget för det här steget med alla ändringar hittills av mål, mängd och kvarvarande erfarenhet. Om reparationen avbryts eller målet är ogiltigt förbrukas ingen erfarenhet. Utanför händelsen returneras `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med Int-fälten `target`, `amount`, `spent` och `left` samt Byte-fältet `cancelled`. Mängden begränsas av skadan på målet. Senare hanterare kan ändra förslaget.

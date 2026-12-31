@@ -11,10 +11,10 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 
 | Comando | Qué hace |
 | --- | --- |
-| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles retiró la tienda y qué espera un reinicio |
+| `/plugin list` o `/plugin` | Muestra los plugins instalados: sus versiones, cuáles tienen una actualización, cuáles ya no están en la tienda y qué espera un reinicio |
 | `/plugin browse [<page>]` | Muestra los plugins de la tienda |
 | `/plugin search <words>` | Busca en la tienda. Añade `--page 2` al final para ver la página siguiente |
-| `/plugin info <id>` | Muestra las versiones de un plugin, con qué funciona, qué necesita y qué capacidades pide |
+| `/plugin info <id>` | Muestra el creador y las versiones de un plugin, con qué funciona, qué necesita y qué capacidades pide |
 | `/plugin install <id>[@<version>]` | Instala un plugin en su versión más reciente para tu servidor, salvo que indiques otra |
 | `/plugin update check` | Muestra las actualizaciones que hay |
 | `/plugin update <id>`, `/plugin update all` | Actualiza un plugin o todos |
@@ -22,7 +22,7 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 | `/plugin rollback` | Explica qué pasa al deshacer el último cambio. `/plugin rollback confirm` lo deshace |
 | `/plugin reload <id>`, `/plugin reload all` | Vuelve a cargar el archivo de un plugin con el servidor en marcha ([Recarga](../plugins/reloading.md)) |
 
-En el chat, el nombre de un plugin de la tienda abre su página, y los botones que lo siguen dan el siguiente paso. Un botón que cambia el servidor solo pone el comando en el cuadro de chat, así que no pasa nada hasta que lo envías.
+En el chat, el nombre de un plugin muestra más información sobre él, y el título de esa respuesta abre su página en la tienda. El botón de la derecha da el siguiente paso. Un botón que cambia el servidor solo pone el comando en el cuadro de chat, así que no pasa nada hasta que lo envías.
 
 Desde RCON, las respuestas van al registro del servidor. RCON solo puede instalar, actualizar, quitar o revertir plugins con `restart-into-from-rcon=true`.
 
@@ -39,11 +39,14 @@ Solo una reversión reinicia el servidor por sí misma. Para lo demás, usa `/re
 
 ## Antes de instalar {#before-you-install}
 
-- **Los otros plugins que necesita** se instalan con él y se nombran antes. Si la tienda no tiene una versión de alguno que sirva para tu servidor, no se instala nada.
+- **Los otros plugins que necesita** se instalan con él, en versiones compatibles entre sí, y se nombran antes. Si no hay versiones que sirvan para tu servidor y sean compatibles entre sí, no se instala nada.
 - **Lo que pide** se indica antes de colocar el archivo. En una actualización solo se nombra lo que tu versión no pedía.
+- **Una versión que necesita un Calcite más reciente** no se instala. El servidor lo dice y, si la hay, usa la versión más nueva que el tuyo admite. Con `/update` obtienes un Calcite más reciente.
 - **Con `require-trusted-plugins=true`**, el servidor avisa si el plugin no cargará hasta que lo añadas a `trusted-plugins`, o de qué capacidades tienes que concederle. Consulta [Plugins](configuration.md#plugins).
 
 Todo viene de la tienda oficial. El servidor comprueba la firma de la tienda y el SHA-256 del archivo antes de colocar un plugin, y no se puede omitir. Si has configurado un [directorio de plugins](configuration.md#the-plugin-directory) propio, `/plugin` no instala desde él. Usa `/update --plugins`.
+
+Si la descarga tarda, la consola muestra cada 10 segundos cuánto lleva, y el jugador que usó el comando lo ve encima de la barra de acceso rápido. Si usas `/restart` mientras tanto, el servidor avisa de que espera al plugin y se reinicia cuando termina el cambio.
 
 ## Eliminar un plugin {#removing-a-plugin}
 
@@ -60,6 +63,8 @@ Antes de cada instalación, actualización y eliminación, el servidor copia `pl
 `/plugin rollback confirm` deja las dos carpetas como estaban antes del último cambio, así que los datos que los plugins guardaron desde entonces también vuelven atrás. Lo que había se conserva en `backups/plugins-replaced-<time>/`. Así solo se puede deshacer el último cambio. `/update rollback` hace lo mismo si lo último que hiciste fue cambiar plugins, y deja la versión de Calcite como está. Si después solo actualizaste Calcite, revierte Calcite y deja los plugins como están.
 
 Si un plugin no carga tras un reinicio, el servidor arranca sin él y el registro dice por qué. Usa `/plugin rollback` para recuperar la versión anterior.
+
+Si un plugin genera parte de tu mundo, el servidor no arranca sin él ni con una versión que no continúe la anterior. El registro dice cómo seguir. Consulta [Generación de mundos](../plugins/worldgen.md).
 
 El servidor no borra las copias antiguas.
 

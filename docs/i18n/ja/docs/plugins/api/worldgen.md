@@ -1,6 +1,6 @@
 ---
 title: ワールド生成
-description: calcite_v1 のワールド生成グループの関数。
+description: 地形を生成します。チャンクの生成中にブロック、ハイトマップ、エンティティ、ブロックエンティティを設定します。
 ---
 
 # ワールド生成
@@ -76,7 +76,7 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 ## worldgen_heightmap_write
 
-チャンクの高さマップの一つを置き換えます。高さが既知のジェネレーター向けです。
+チャンクの高さマップの一つを置き換えます。高さが既知のジェネレーター向けです。`complete` と `initial_mobs` では `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 ## worldgen_claim
 
-ディメンション内で選んだチャンク生成ステージをラップまたは置き換えます。スポーン地点、構造物とバイオームの検索、基礎の高さは置き換えのみ可能です。いずれかをラップ用マスクに含めると `bad_argument` を返します。全ディメンションのジェネレーター全体を対象にするには、同じマスクを使い、対象を空にするか `*` を指定します。従来のワールド生成のクレームは地形のみを対象とします。
+ディメンション内で選んだチャンク生成ステージをラップまたは置き換えます。スポーン地点、構造物とバイオームの検索、基礎の高さは置き換えのみ可能です。いずれかをラップ用マスクに含めると `bad_argument` を返します。全ディメンションのジェネレーター全体を対象にするには、同じマスクを使い、対象を空にするか `*` を指定します。従来のワールド生成のクレームは地形のみを対象とします。`complete` には `complete_worldgen`、置換モード、特定のディメンション、他のビットを含まないマスク 512 が必要です。ワイルドカードを含め、同じディメンションの他のチャンクステージの申請と、地物タイプの申請は `conflict` になります。スポーン位置（128）と構造物の検索（256）は、それぞれ別の申請で併用できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | ディメンションの識別子。空または `*` は全ディメンションを表します。 |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | ラップまたは置き換え。 |
 | `priority` | `i32` | 値が大きいほどラップは先に実行され、置き換えでは優先されます。 |
-| `stages` | `u32` | `WorldgenStage` ごとに 1 ビットを割り当て、ビット 7 はスポーン地点、ビット 8 は構造物検索、ビット 9 はバイオーム検索、ビット 10 は基礎の高さです。ビット 4 は独立したステージではありません。ゼロや未定義のビットは無効です。同じプラグインが同じ対象について取得済みのステージや操作を再び要求すると競合します。 |
+| `stages` | `u32` | `WorldgenStage` ごとに 1 ビットを割り当て、ビット 7 はスポーン地点、ビット 8 は構造物検索、ビット 10 は基礎の高さ、ビット 12 はバイオーム検索です。ビット 4 は独立したステージではありません。ゼロや未定義のビットは無効です。同じプラグインが同じ対象について取得済みのステージや操作を再び要求すると競合します。 |
 
 結果: [`handle:provider`](README.md#handles). クレームのハンドル。
 
@@ -220,16 +220,128 @@ int32_t calcite_v1_worldgen_raw_seed(uint64_t ctx, int64_t* out);
 
 結果: `i64`. 符号付き 64 ビットのワールドシード。
 
-## worldgen_generator
+## worldgen_random_next
 
-ジェネレーター全体として、選んだステージを取得します。これらのステージでは Vanilla の生成は行われないため、`provider_call_vanilla` は `unsupported` を返します。他のプラグインのラップは、このジェネレーターの結果を包む形で実行されます。ジェネレーターが失敗するか無効になると、そのディメンションの新しいチャンクは待機し、Vanilla や他のプラグインが代わりに生成することはありません。プラグイン ID、`version`、`config` は、各ディメンションでチャンクを生成したジェネレーターを識別します。
+地物の配置に使う乱数の次のビット。`BitRandomSource.next`。その後に地物を配置するものは、止まったところから続けます。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。ビット数が 1 から 32 でなければ `bad_argument`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 270 | 1.15 | global, ロード時のみ | `providers` | `worldgen` | プロトコルバージョンに非依存 |
+| 414 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, const uint8_t* version_ptr, size_t version_len, const uint8_t* config_ptr, size_t config_len, uint64_t* out);
+int32_t calcite_v1_worldgen_random_next(uint64_t ctx, uint32_t bits, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `bits` | `u32` | ビット数。1 から 32。 |
+
+結果: `i32`. ビット。0 からの数で、32 ビットなら任意の `i32`。
+
+## worldgen_height
+
+地物を配置している場所の `getHeight`。ある列でハイトマップが数える最も高いブロックの 1 つ上、数えるものがなければワールドの最も低い Y です。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。存在しないハイトマップでは `bad_argument`、地物が書き込めるチャンク、つまり装飾中のチャンクを中心とする 3 かける 3 の外では `out_of_region`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 415 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_height(uint64_t ctx, uint32_t heightmap, int32_t x, int32_t z, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `heightmap` | `u32` | `Heightmap.Types` でのハイトマップの番号。0 `WORLD_SURFACE_WG`、1 `WORLD_SURFACE`、2 `OCEAN_FLOOR_WG`、3 `OCEAN_FLOOR`、4 `MOTION_BLOCKING`、5 `MOTION_BLOCKING_NO_LEAVES`。2 つの `_WG` は地形が残したままの状態です。 |
+| `x` | `i32` | X 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `i32`. 高さ。
+
+## worldgen_blocks_read
+
+地物を配置している場所の、直方体内のブロック状態。地物自身が書き込んだものも含みます。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。2 つ目の角が 1 つ目より低い直方体や、一辺が 33 ブロックを超える直方体では `bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 416 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_read(uint64_t ctx, int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `x0` | `i32` | 最も低い角の X。 |
+| `y0` | `i32` | その Y。 |
+| `z0` | `i32` | その Z。 |
+| `x1` | `i32` | 最も高い角の X。この角も直方体に含みます。 |
+| `y1` | `i32` | その Y。 |
+| `z1` | `i32` | その Z。 |
+
+結果: `bytes`. ブロックごとにリトルエンディアンの `u32` の状態を、Y、次に Z、次に X の順で並べます。地物が書き込めない場所（`ensureCanWrite`）とワールドの外は最大の `u32` です。
+
+## worldgen_blocks_write
+
+地物を配置している場所に、鉱石と同じようにセクションへ直接ブロック状態を置きます。`BulkSectionAccess`。ハイトマップは変わらず、隣のブロックの形も変わらず、ブロックエンティティも作られません。`feature` プロバイダーの呼び出しでだけ使え、ほかでは `wrong_phase`。存在しない状態では `bad_argument`、不完全な行では `bad_layout`、地物が書き込めない場所やワールドの外では `out_of_region`。これらの場合は 1 つも置きません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 417 | 1.22 | worldgen | なし | `feature_types` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_blocks_write(uint64_t ctx, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `blocks` | `bytes` | ブロックごとに 1 行。X、Y、Z をリトルエンディアンの `i32` で、続いて状態を `u32` で表します。 |
+
+成功時は 0 を返します。
+
+## worldgen_config_offer
+
+プラグインが生成するディメンションの設定を提示します。ワールドは、プラグインがそのディメンションの一部を初めて生成したときの設定を保存し、後から何が提示されてもその設定を使い続けます。ディメンションごとに呼び出すか、名前を挙げないディメンションには `*` を指定します。同じディメンションに再び提示すると、前の提示を置き換えます。空の設定は保存されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.46 | global, ロード時のみ | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_config_offer(uint64_t ctx, const uint8_t* dimension_ptr, size_t dimension_len, const uint8_t* config_ptr, size_t config_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `dimension` | `str` | ディメンションの識別子。空または `*` は、個別に提示していないすべてのディメンションを表します。 |
+| `config` | `bytes` | 形式を問わず最大 64 KiB。同じ設定なら同じバイト列にしてください。これより大きいと `bad_argument` を返します。 |
+
+結果: `bytes`. ワールドがそのディメンションに保存している設定。保存していなければ提示した設定です。ディメンションごとに保存内容が異なる場合があるため、`*` では常に提示した設定です。
+
+## worldgen_config
+
+生成中のワールドに使う、このプラグインの設定です。ワールドが保存している設定か、保存していなければ `worldgen_config_offer` で提示した設定です。ディメンションごとに異なる場合があるため、読み込み時の値を保持せず、ワールド生成の呼び出しごとに読み取ってください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.46 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 設定。なければ空です。
+
+## worldgen_generator
+
+ジェネレーター全体として、選んだステージを取得します。これらのステージでは Vanilla の生成は行われないため、`provider_call_vanilla` は `unsupported` を返します。他のプラグインのラップは、このジェネレーターの結果を包む形で実行されます。ジェネレーターが失敗するか無効になると、そのディメンションの新しいチャンクは待機し、Vanilla や他のプラグインが代わりに生成することはありません。設定は `worldgen_config_offer` で渡します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.180 | global, ロード時のみ | `providers` | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
 ```
 
 | 引数 | 型 | 説明 |
@@ -237,24 +349,8 @@ int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, s
 | `target` | `str` | ディメンションの識別子。空または `*` は全ディメンションを表します。 |
 | `priority` | `i32` | 置き換え同士では値が大きいものが優先されます。 |
 | `stages` | `u32` | `worldgen_claim` と同じマスク。チャンクステージを 1 つ以上含めます。 |
-| `version` | `str` | ジェネレーターの出力のバージョン。1～64 バイト。同じシードと設定で異なるチャンクになる場合にのみ変更します。 |
-| `config` | `bytes` | この対象に対するジェネレーターの設定。形式は自由で、最大 65536 バイト。空でも構いません。 |
 
 結果: [`handle:provider`](README.md#handles). クレームのハンドル。
-
-## worldgen_config
-
-現在のクレームのジェネレーターが使う設定。すでにジェネレーターがあるワールドでは、ワールドに保存されている設定です。`worldgen_generator` によらないクレームでは `unsupported` を返します。
-
-| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
-| --- | --- | --- | --- | --- | --- |
-| 271 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
-
-```c
-int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-```
-
-結果: `bytes`. 設定。
 
 ## worldgen_block_get
 
@@ -262,7 +358,7 @@ int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 272 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 614 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -280,7 +376,7 @@ int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 273 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 615 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -300,7 +396,7 @@ int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 274 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 616 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -320,7 +416,7 @@ int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 275 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 617 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
@@ -340,7 +436,7 @@ int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 618 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
@@ -360,7 +456,7 @@ int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, s
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 277 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 619 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
@@ -384,7 +480,7 @@ int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 620 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
@@ -402,7 +498,7 @@ int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 621 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
@@ -421,7 +517,7 @@ int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, ui
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 622 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
@@ -439,7 +535,7 @@ int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 623 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -457,7 +553,7 @@ int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 624 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -477,7 +573,7 @@ int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 283 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 625 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -496,7 +592,7 @@ int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 284 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 626 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
@@ -510,7 +606,7 @@ int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 285 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 627 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
@@ -529,7 +625,7 @@ int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 286 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 628 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -549,7 +645,7 @@ int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chu
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 287 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 629 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
@@ -567,7 +663,7 @@ int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 288 | 1.15 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+| 630 | 1.180 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

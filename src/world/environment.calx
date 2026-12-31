@@ -19,7 +19,7 @@
 /// villagers' activities, the bed rules, the eyeblossoms' tri-state and the clouds' colour.
 module world.environment
 
-import math.mth.{SinTable}
+import math.mth.{SIN_SCALE}
 import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import std.java.math.{pow, sin}
@@ -157,12 +157,14 @@ struct Segment {
 }
 
 // A timeline's track of one attribute, `AttributeTrackSampler`: its modifier, the clock it goes
-// by, by its ID in `world_clock`, the timeline's period, and its segments.
+// by, by its ID in `world_clock`, the timeline's period, its segments, and its slot in the
+// per-tick timed track cache (`< 32` cached inline on `Environment`).
 struct Track {
     op: Op
     clock: i32?
     period: i32?
     segments: List<Segment>
+    cache_slot: usize = 64usize
 }
 
 // What the rain or the thunder does to an attribute, from `WeatherAttributes.RAIN` and `THUNDER`.
@@ -171,34 +173,44 @@ struct Change {
     argument: Value
 }
 
-// One step of an attribute's value: the dimension type's, a timeline's, or the weather's.
+// One step of an attribute's value: the dimension type's, a timeline's (by index into
+// `EnvironmentDefs.tracks`), or the weather's.
 enum Layer {
     Constant { op: Op, argument: Value }
-    Timed(Track)
+    Timed(usize)
     Weather { rain: Change?, thunder: Change? }
 }
 
-// One attribute's layers, `EnvironmentAttributeSystem.ValueSampler`, and what it was this tick,
-// with the attribute's name.
-struct Sampler {
+// Immutable per-attribute definition shared across copies of `Environment`.
+struct SamplerDef {
     name: String
     kind: Kind
-    base: Value
+    static_base: Value
+    first_dynamic: usize
     range: bool
     min: f32
     max: f32
     layers: List<Layer>
-    cached: Value? = none
+}
+
+struct EnvironmentDefs {
+    samplers: List<SamplerDef>
+    tracks: List<Track>
 }
 
 /// A level's environment attributes.
 pub struct Environment {
-    samplers: List<Sampler>
-    // `Mth`'s sine table, for the sine easings, if a track has one.
-    table: SinTable? = none
+    defs: Shared<EnvironmentDefs>
     // The bed rules its layers and the biomes asked about give, as their codec's input, each a
     // rule value's place in it, one on: 0 is the attribute's default (D574).
     rules: List<Tag> = List<Tag>()
+    // Bit `at` set while `cached_vals[at]` holds this tick's dimension value.
+    cached_valid: u64 = 0u64
+    cached_vals: [Value; 52] = [Value(); 52]
+    // Bit `slot` set while `timed_vals[slot]` holds `sample(track)` at `timed_ticks[slot]`.
+    timed_valid: u32 = 0u32
+    timed_ticks: [i64; 32] = [0i64; 32]
+    timed_vals: [Value; 32] = [Value(); 32]
 }
 
 // Each attribute: its name, its kind, its default, and its range, where it has one, as
@@ -604,6 +616,60 @@ fn channel(c: i32, shift: i32) -> f32 {
     return f32.nearest((c >> shift) & 255) / 255.0f32
 }
 
+struct PreparedTimeline {
+    tracks: Tag
+    period: i32?
+    clock: i32?
+}
+
+fn prepare_timelines(timelines: List<Tag>, clock_strs: List<String>) -> List<PreparedTimeline> {
+    var out = List<PreparedTimeline>()
+    out.reserve(timelines.len())
+    let k_tracks = String("tracks")
+    let k_period = String("period_ticks")
+    let k_clock = String("clock")
+    for t in timelines {
+        let tracks = field(t, k_tracks)
+        if tracks == Tag.End {
+            continue
+        }
+        let period: i32? = match field(t, k_period) {
+            Tag.Int(p) => some(p),
+            _ => none,
+        }
+        let clock = clock_id_strs(field(t, k_clock), clock_strs)
+        out.push(PreparedTimeline { tracks: tracks, period: period, clock: clock })
+    }
+    return out
+}
+
+fn clock_id_strs(clock: Tag, clock_strs: List<String>) -> i32? {
+    let Tag.Str(name) = clock else return none
+    for i in 0..clock_strs.len() {
+        if clock_strs[i] == name {
+            return some(i32.wrap(i))
+        }
+    }
+    return none
+}
+
+fn sample_cached(track: Track, clocks: Clocks, kind: Kind, timed_valid: mut u32, timed_ticks: mut [i64; 32], timed_vals: mut [Value; 32]) -> Value {
+    let slot = track.cache_slot
+    if slot < 32usize {
+        let ticks = clocks.total_ticks(track.clock)
+        let bit = 1u32 << u32.wrap(slot)
+        if (timed_valid & bit) != 0u32 and timed_ticks[slot] == ticks {
+            return timed_vals[slot]
+        }
+        let v = sample_at_ticks(track, ticks, kind)
+        timed_ticks[slot] = ticks
+        timed_vals[slot] = v
+        timed_valid |= bit
+        return v
+    }
+    return sample(track, clocks, kind)
+}
+
 impl Environment {
     /// No layers at all: each attribute at its default.
     pub fn new() -> Environment {
@@ -622,8 +688,17 @@ impl Environment {
     /// `build`'s with `after`, more timelines, a layer each after the weather's, as a game test's
     /// `timeline_attributes` environment adds them, `addTimelineLayer` (CAL-376).
     pub fn build_with(attributes: Tag, timelines: List<Tag>, clocks: List<Identifier>, weather: bool, after: List<Tag>) -> Environment {
-        var samplers = List<Sampler>()
-        var sines = false
+        var clock_strs = List<String>()
+        clock_strs.reserve(clocks.len())
+        for c in clocks {
+            clock_strs.push(c.to_string())
+        }
+        let prep_timelines = prepare_timelines(timelines, clock_strs)
+        let prep_after = prepare_timelines(after, clock_strs)
+
+        var defs = List<SamplerDef>()
+        defs.reserve(52usize)
+        var tracks = List<Track>()
         var rules = List<Tag>()
         for (name, kind, default, range, min, max) in catalog() {
             let base = if kind == Kind.Boolean { Value { flag: default != 0.0f32 } } else if kind == Kind.Rgb or kind == Kind.Argb { argb32(color_default(name)) } else { Value { number: default } }
@@ -632,53 +707,50 @@ impl Environment {
                 // reads over each biome's settings, `spawn_layers`; the dimension type's it reads
                 // itself (CAL-1100).
                 var timed = List<Layer>()
-                for t in timelines {
-                    let track = field(field(t, String("tracks")), name)
+                for pt in prep_timelines {
+                    let track = field(pt.tracks, name)
                     if track == Tag.End {
                         continue
                     }
-                    let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
-                    for s in made.segments {
-                        if uses_sine(s.ease) {
-                            sines = true
-                        }
-                    }
-                    timed.push(Layer.Timed(made))
+                    let idx = tracks.len()
+                    let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                    tracks.push(made)
+                    timed.push(Layer.Timed(idx))
                 }
-                for t in after {
-                    let track = field(field(t, String("tracks")), name)
+                for pt in prep_after {
+                    let track = field(pt.tracks, name)
                     if track == Tag.End {
                         continue
                     }
-                    let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
-                    for s in made.segments {
-                        if uses_sine(s.ease) {
-                            sines = true
-                        }
-                    }
-                    timed.push(Layer.Timed(made))
+                    let idx = tracks.len()
+                    let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                    tracks.push(made)
+                    timed.push(Layer.Timed(idx))
                 }
-                samplers.push(Sampler { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: timed })
+                defs.push(SamplerDef { name: name.copy(), kind: kind, static_base: base, first_dynamic: 0usize, range: range, min: min, max: max, layers: timed })
                 continue
             }
             var layers = List<Layer>()
+            var static_base = base
+            var first_dynamic: usize = 0usize
             let entry = field(attributes, name)
             if entry != Tag.End {
                 let (op, argument) = entry_of(entry, kind, mut rules)
                 layers.push(Layer.Constant { op: op, argument: argument })
+                if kind != Kind.Particles {
+                    static_base = apply(kind, op, static_base, argument)
+                    first_dynamic = 1usize
+                }
             }
-            for t in timelines {
-                let track = field(field(t, String("tracks")), name)
+            for pt in prep_timelines {
+                let track = field(pt.tracks, name)
                 if track == Tag.End {
                     continue
                 }
-                let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
-                for s in made.segments {
-                    if uses_sine(s.ease) {
-                        sines = true
-                    }
-                }
-                layers.push(Layer.Timed(made))
+                let idx = tracks.len()
+                let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                tracks.push(made)
+                layers.push(Layer.Timed(idx))
             }
             if weather {
                 let (rain, thunder) = weather_changes(name)
@@ -686,22 +758,19 @@ impl Environment {
                     layers.push(Layer.Weather { rain: rain, thunder: thunder })
                 }
             }
-            for t in after {
-                let track = field(field(t, String("tracks")), name)
+            for pt in prep_after {
+                let track = field(pt.tracks, name)
                 if track == Tag.End {
                     continue
                 }
-                let made = track_of(track, kind, field(t, String("period_ticks")), clock_id(field(t, String("clock")), clocks), mut rules)
-                for s in made.segments {
-                    if uses_sine(s.ease) {
-                        sines = true
-                    }
-                }
-                layers.push(Layer.Timed(made))
+                let idx = tracks.len()
+                let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                tracks.push(made)
+                layers.push(Layer.Timed(idx))
             }
-            samplers.push(Sampler { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: layers })
+            defs.push(SamplerDef { name: name.copy(), kind: kind, static_base: static_base, first_dynamic: first_dynamic, range: range, min: min, max: max, layers: layers })
         }
-        return Environment { samplers: samplers, table: if sines { some(SinTable.new()) } else { none }, rules: rules }
+        return Environment { defs: Shared(EnvironmentDefs { samplers: defs, tracks: tracks }), rules: rules }
     }
 
     /// What a bed rule's value `v` is, as its codec's input, `Tag.End` for its attribute's
@@ -717,78 +786,124 @@ impl Environment {
     /// A new tick, as `invalidateTickCache` starts one: each attribute is worked out again when
     /// it's next asked for.
     pub fn invalidate(mut self) {
-        for i in 0..self.samplers.len() {
-            self.samplers[i].cached = none
-        }
+        self.cached_valid = 0u64
+        self.timed_valid = 0u32
     }
 
     /// The attribute at `at`, as `getDimensionValue` gives it, with the world's `clocks` and the
     /// level's rain and thunder levels, as `getRainLevel(1.0F)` and `getThunderLevel(1.0F)` give
     /// them. An attribute with no layers is its default.
     pub fn value(mut self, at: usize, clocks: Clocks, rain: f32, thunder: f32) -> Value {
-        if let v = self.samplers[at].cached {
-            return v
-        }
-        let kind = self.samplers[at].kind
-        var v = self.samplers[at].base
-        for layer in self.samplers[at].layers {
-            v = match layer {
-                Layer.Constant { op, argument } => apply(kind, op, v, argument),
-                Layer.Timed(track) => apply(kind, track.op, v, sample(track, clocks, kind, self.table)),
-                Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+        if at < 52usize {
+            let bit = 1u64 << u64(at)
+            if (self.cached_valid & bit) != 0u64 {
+                return self.cached_vals[at]
             }
         }
-        if kind == Kind.Float and self.samplers[at].range {
-            // `AttributeRange.sanitize`: a value in range is left as it is, NaN too, and any
-            // other is `Mth.clamp`ed.
-            let (lo, hi) = (self.samplers[at].min, self.samplers[at].max)
+        let kind = self.defs.value.samplers[at].kind
+        var v = self.defs.value.samplers[at].static_base
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        let start = self.defs.value.samplers[at].first_dynamic
+        if start < n_layers {
+            for i in start..n_layers {
+                v = match self.defs.value.samplers[at].layers[i] {
+                    Layer.Constant { op, argument } => apply(kind, op, v, argument),
+                    Layer.Timed(tidx) => {
+                        let op = self.defs.value.tracks[tidx].op
+                        let sampled = sample_cached(self.defs.value.tracks[tidx], clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals)
+                        apply(kind, op, v, sampled)
+                    },
+                    Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+                }
+            }
+        }
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
             if not (v.number >= lo and v.number <= hi) {
                 v = Value { number: clamp(v.number, lo, hi) }
             }
         }
-        self.samplers[at].cached = some(v)
+        if at < 52usize {
+            self.cached_vals[at] = v
+            self.cached_valid |= 1u64 << u64(at)
+        }
+        return v
+    }
+
+    /// The attribute at `at` as `value` works it out, leaving what's kept for the tick alone: for a
+    /// reader outside the game, whose asking mustn't decide which clocks the game's next read has.
+    pub fn peek(self, at: usize, clocks: Clocks, rain: f32, thunder: f32) -> Value {
+        let kind = self.defs.value.samplers[at].kind
+        var v = self.defs.value.samplers[at].static_base
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        let start = self.defs.value.samplers[at].first_dynamic
+        for i in start..n_layers {
+            v = match self.defs.value.samplers[at].layers[i] {
+                Layer.Constant { op, argument } => apply(kind, op, v, argument),
+                Layer.Timed(tidx) => apply(kind, self.defs.value.tracks[tidx].op, v, sample(self.defs.value.tracks[tidx], clocks, kind)),
+                Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+            }
+        }
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
+            // `AttributeRange.sanitize`: a value in range is left as it is, NaN too, and any
+            // other is `Mth.clamp`ed.
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
+            if not (v.number >= lo and v.number <= hi) {
+                v = Value { number: clamp(v.number, lo, hi) }
+            }
+        }
         return v
     }
 
     /// The decoded biome layer for the attribute at `at`, or `none` when the biome leaves it unset.
     pub fn biome_entry(mut self, at: usize, biome: Tag) -> BiomeEntry? {
-        let entry = field(biome, self.samplers[at].name)
+        let entry = field(biome, self.defs.value.samplers[at].name)
         if entry == Tag.End {
             return none
         }
-        let kind = self.samplers[at].kind
+        let kind = self.defs.value.samplers[at].kind
         let (op, argument) = entry_of(entry, kind, mut self.rules)
         return some(BiomeEntry { op: op, argument: argument })
+    }
+
+    /// A read outside the game. Use the same biome layer as `value_at`, without
+    /// filling the tick cache when the biome leaves the dimension's value alone.
+    pub fn peek_at(mut self, at: usize, biome: Tag, clocks: Clocks, rain: f32, thunder: f32) -> Value {
+        let entry = self.biome_entry(at, biome)
+        if entry == none { return self.peek(at, clocks, rain, thunder) }
+        return self.value_with(at, entry, clocks, rain, thunder)
     }
 
     /// The attribute at `at` with a previously decoded biome layer, or its dimension value when
     /// `entry` is `none`.
     pub fn value_with(mut self, at: usize, entry: BiomeEntry?, clocks: Clocks, rain: f32, thunder: f32) -> Value {
         let biome_entry = entry else return self.value(at, clocks, rain, thunder)
-        let kind = self.samplers[at].kind
-        var v = self.samplers[at].base
-        var placed = false
-        for layer in self.samplers[at].layers {
-            match layer {
-                Layer.Constant { .. } => {},
-                _ => {
-                    if not placed {
-                        v = apply(kind, biome_entry.op, v, biome_entry.argument)
-                        placed = true
-                    }
-                },
-            }
-            v = match layer {
-                Layer.Constant { op, argument } => apply(kind, op, v, argument),
-                Layer.Timed(track) => apply(kind, track.op, v, sample(track, clocks, kind, self.table)),
-                Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+        let kind = self.defs.value.samplers[at].kind
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        var start = self.defs.value.samplers[at].first_dynamic
+        var v = self.defs.value.samplers[at].static_base
+        if start == 0usize and n_layers > 0usize {
+            if let Layer.Constant { op, argument } = self.defs.value.samplers[at].layers[0] {
+                v = apply(kind, op, v, argument)
+                start = 1usize
             }
         }
-        if not placed {
-            v = apply(kind, biome_entry.op, v, biome_entry.argument)
+        v = apply(kind, biome_entry.op, v, biome_entry.argument)
+        if start < n_layers {
+            for i in start..n_layers {
+                v = match self.defs.value.samplers[at].layers[i] {
+                    Layer.Constant { op, argument } => apply(kind, op, v, argument),
+                    Layer.Timed(tidx) => {
+                        let op = self.defs.value.tracks[tidx].op
+                        let sampled = sample_cached(self.defs.value.tracks[tidx], clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals)
+                        apply(kind, op, v, sampled)
+                    },
+                    Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+                }
+            }
         }
-        if kind == Kind.Float and self.samplers[at].range {
-            let (lo, hi) = (self.samplers[at].min, self.samplers[at].max)
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
             if not (v.number >= lo and v.number <= hi) {
                 v = Value { number: clamp(v.number, lo, hi) }
             }
@@ -809,7 +924,7 @@ impl Environment {
     /// `value_at` there can differ from `value` (D339).
     pub fn sets(self, at: usize, biome: Tag) -> bool {
         return match biome {
-            Tag.Compound(fields) => fields.contains(self.samplers[at].name),
+            Tag.Compound(fields) => fields.contains(self.defs.value.samplers[at].name),
             _ => false,
         }
     }
@@ -817,7 +932,7 @@ impl Environment {
     /// Whether anything sets the attribute at `at` in the level, its dimension type, a timeline or
     /// the weather, so that a tri-state's isn't `DEFAULT` (CAL-380).
     pub fn layered(self, at: usize) -> bool {
-        return not self.samplers[at].layers.is_empty()
+        return not self.defs.value.samplers[at].layers.is_empty()
     }
 
     /// The timelines' layers of `natural_mob_spawns` as they are at the world's `clocks`, in their
@@ -826,22 +941,25 @@ impl Environment {
     /// `ServerLevel`'s attributes put over the dimension type's and the biome's, and a generating
     /// region's, of their static layers alone, don't. None where no timeline has a track of it.
     pub fn spawn_layers(self, clocks: Clocks) -> List<Tag> {
+        let n_layers = self.defs.value.samplers[51usize].layers.len()
+        if n_layers == 0usize {
+            return List<Tag>()
+        }
         var out = List<Tag>()
-        let at = find(String("minecraft:gameplay/natural_mob_spawns")) else return out
-        for layer in self.samplers[at].layers {
-            match layer {
-                Layer.Timed(track) => {
-                    if track.segments.is_empty() {
+        for i in 0usize..n_layers {
+            match self.defs.value.samplers[51usize].layers[i] {
+                Layer.Timed(tidx) => {
+                    if self.defs.value.tracks[tidx].segments.is_empty() {
                         continue
                     }
-                    let v = sample(track, clocks, Kind.Spawns, self.table)
-                    let i = i64.saturate(f64(v.number))
-                    if i < 1 or i > i64.wrap(self.rules.len()) {
+                    let v = sample(self.defs.value.tracks[tidx], clocks, Kind.Spawns)
+                    let idx = i64.saturate(f64(v.number))
+                    if idx < 1 or idx > i64.wrap(self.rules.len()) {
                         continue
                     }
                     var entry = JavaHashMap<String, Tag>()
-                    entry.insert(String("modifier"), Tag.Str(String(if track.op == Op.Overlay { "overlay" } else { "override" })))
-                    entry.insert(String("argument"), self.rules[usize.wrap(i - 1)].copy())
+                    entry.insert(String("modifier"), Tag.Str(String(if self.defs.value.tracks[tidx].op == Op.Overlay { "overlay" } else { "override" })))
+                    entry.insert(String("argument"), self.rules[usize.wrap(idx - 1)].copy())
                     out.push(Tag.Compound(entry))
                 },
                 _ => {},
@@ -865,8 +983,8 @@ impl Environment {
     /// rule's, a particle's, music's or sounds' value as its codec read it, and the ambient
     /// particles as `particles` works them out.
     pub fn reading(mut self, at: usize, biome: Tag?, clocks: Clocks, rain: f32, thunder: f32) -> Reading {
-        let kind = self.samplers[at].kind
-        let name = self.samplers[at].name.copy()
+        let kind = self.defs.value.samplers[at].kind
+        let name = self.defs.value.samplers[at].name.copy()
         if kind == Kind.Particles {
             return Reading { name: name, kind: kind, data: Tag.List(self.particles(at, biome, clocks)) }
         }
@@ -885,41 +1003,60 @@ impl Environment {
     /// `ofListCrossFade`, the first's probabilities scaled down as the second's are scaled up.
     /// The weather doesn't change them.
     pub fn particles(mut self, at: usize, biome: Tag?, clocks: Clocks) -> List<Tag> {
-        let kind = self.samplers[at].kind
-        var biome_layer: (Op, Value)? = none
+        self.cached_valid |= 0u64
+        var biome_layer: (Op, List<Tag>)? = none
         if let b = biome {
-            let entry = field(b, self.samplers[at].name)
+            let entry = field(b, self.defs.value.samplers[at].name)
             if entry != Tag.End {
-                biome_layer = some(entry_of(entry, kind, mut self.rules))
+                match field(entry, String("modifier")) {
+                    Tag.Str(mname) => {
+                        let op = op_named(mname)
+                        let arg_list = match field(entry, String("argument")) {
+                            Tag.List(items) => items.copy(),
+                            _ => List<Tag>(),
+                        }
+                        biome_layer = some((op, arg_list))
+                    },
+                    _ => {
+                        let arg_list = match entry {
+                            Tag.List(items) => items.copy(),
+                            _ => List<Tag>(),
+                        }
+                        biome_layer = some((Op.Override, arg_list))
+                    },
+                }
             }
         }
         var v = List<Tag>()
-        for layer in self.samplers[at].layers {
-            match layer {
-                Layer.Constant { .. } => {},
-                _ => {
-                    if let (op, argument) = biome_layer.take() {
-                        v = joined(op, v, self.listed(argument))
-                    }
-                },
-            }
-            match layer {
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        for i in 0usize..n_layers {
+            match self.defs.value.samplers[at].layers[i] {
                 Layer.Constant { op, argument } => {
                     v = joined(op, v, self.listed(argument))
                 },
-                Layer.Timed(track) => {
-                    let (from, to, eased) = segment_at(track, clocks, self.table)
+                Layer.Timed(tidx) => {
+                    if let (op, b_list) = biome_layer.take() {
+                        v = joined(op, v, b_list)
+                    }
+                    if self.defs.value.tracks[tidx].segments.is_empty() {
+                        continue
+                    }
+                    let (from, to, eased) = segment_at_ticks(self.defs.value.tracks[tidx], clocks.total_ticks(self.defs.value.tracks[tidx].clock))
                     let argument = match eased {
                         some(e) => cross_faded(e, self.listed(from), self.listed(to)),
                         none => self.listed(from),
                     }
-                    v = joined(track.op, v, argument)
+                    v = joined(self.defs.value.tracks[tidx].op, v, argument)
                 },
-                Layer.Weather { .. } => {},
+                Layer.Weather { .. } => {
+                    if let (op, b_list) = biome_layer.take() {
+                        v = joined(op, v, b_list)
+                    }
+                },
             }
         }
-        if let (op, argument) = biome_layer.take() {
-            v = joined(op, v, self.listed(argument))
+        if let (op, b_list) = biome_layer.take() {
+            v = joined(op, v, b_list)
         }
         return v
     }
@@ -1064,27 +1201,47 @@ fn full_id(tag: Tag) -> String {
     return if s.contains(":") { s.copy() } else { "minecraft:{s}" }
 }
 
+fn phase_index(name: String) -> i32? {
+    return match name {
+        "full_moon" => some(0),
+        "waning_gibbous" => some(1),
+        "third_quarter" => some(2),
+        "waning_crescent" => some(3),
+        "new_moon" => some(4),
+        "waxing_crescent" => some(5),
+        "first_quarter" => some(6),
+        "waxing_gibbous" => some(7),
+        _ => none,
+    }
+}
+
+fn activity_index(name: String) -> i32? {
+    let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
+    return match bare {
+        "core" => some(0),
+        "idle" => some(1),
+        "panic" => some(2),
+        "work" => some(3),
+        "play" => some(4),
+        "rest" => some(5),
+        "meet" => some(6),
+        "pre_raid" => some(7),
+        "raid" => some(8),
+        "hide" => some(9),
+        _ => none,
+    }
+}
+
 fn phase_matches(value: Tag, number: f32) -> bool {
     let Tag.Str(name) = value else return false
-    let names = moon_phase_names()
-    for i in 0..names.len() {
-        if names[i] == name {
-            return f32.nearest(i32.wrap(i)) == number
-        }
-    }
-    return false
+    let i = phase_index(name) else return false
+    return f32.nearest(i) == number
 }
 
 fn activity_matches(value: Tag, number: f32) -> bool {
     let Tag.Str(name) = value else return false
-    let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
-    let names = activity_names()
-    for i in 0..names.len() {
-        if names[i] == bare {
-            return f32.nearest(i32.wrap(i)) == number
-        }
-    }
-    return false
+    let i = activity_index(name) else return false
+    return f32.nearest(i) == number
 }
 
 // `BedRule.CAN_SLEEP_WHEN_DARK`, `bed_rule`'s default, or `DESTROY_ON_LEAVE`, `straw_bed_rule`'s,
@@ -1167,17 +1324,10 @@ fn particles_match(a: Tag, b: Tag) -> bool {
         }
         return int_of(field(a, String("color"))) == int_of(field(b, String("color"))) and int_of(field(a, String("duration"))) == int_of(field(b, String("duration")))
     }
-    let options: List<str> = [
-        "block", "block_marker", "falling_dust", "dust_pillar", "block_crumble", "dragon_breath", "dust",
-        "dust_color_transition", "effect", "instant_effect", "entity_effect", "tinted_leaves", "flash", "item",
-        "vibration", "shriek",
-    ]
-    for o in options {
-        if kind == "minecraft:{o}" {
-            return false
-        }
+    return match kind {
+        "minecraft:block" | "minecraft:block_marker" | "minecraft:falling_dust" | "minecraft:dust_pillar" | "minecraft:block_crumble" | "minecraft:dragon_breath" | "minecraft:dust" | "minecraft:dust_color_transition" | "minecraft:effect" | "minecraft:instant_effect" | "minecraft:entity_effect" | "minecraft:tinted_leaves" | "minecraft:flash" | "minecraft:item" | "minecraft:vibration" | "minecraft:shriek" => false,
+        _ => true,
     }
-    return true
 }
 
 // The ambient particles' lists, each `AmbientParticle` equal in turn, its particle and its
@@ -1387,8 +1537,15 @@ fn state_lerp(kind: Kind, alpha: f32, from: Value, to: Value) -> Value {
 }
 
 // `KeyframeTrackSampler.sample` at the track's clock's ticks.
-fn sample(track: Track, clocks: Clocks, kind: Kind, table: SinTable?) -> Value {
-    let (from, to, eased) = segment_at(track, clocks, table)
+fn sample(track: Track, clocks: Clocks, kind: Kind) -> Value {
+    return sample_at_ticks(track, clocks.total_ticks(track.clock), kind)
+}
+
+fn sample_at_ticks(track: Track, raw_ticks: i64, kind: Kind) -> Value {
+    if track.segments.is_empty() {
+        return Value()
+    }
+    let (from, to, eased) = segment_at_ticks(track, raw_ticks)
     let e = eased else return from
     return keyframe_lerp(kind, track.op, e, from, to)
 }
@@ -1396,19 +1553,33 @@ fn sample(track: Track, clocks: Clocks, kind: Kind, table: SinTable?) -> Value {
 // Where the track is at its clock's ticks: its segment's two keyframes and how far from the
 // first to the second it is, eased, or none where it's at or past either end, that end given
 // twice.
-fn segment_at(track: Track, clocks: Clocks, table: SinTable?) -> (Value, Value, f32?) {
-    var ticks = clocks.total_ticks(track.clock)
+fn segment_at_ticks(track: Track, raw_ticks: i64) -> (Value, Value, f32?) {
+    var ticks = raw_ticks
     if let p = track.period {
         // `Math.floorMod(long, int)`.
         ticks = ticks.floor_mod(i64(p))
     }
-    // The first segment the ticks are before the end of, or else the last.
-    var at = track.segments.len() - 1
-    for i in 0..track.segments.len() {
-        if ticks < i64(track.segments[i].to_ticks) {
-            at = i
-            break
+    let n = track.segments.len()
+    var at = n - 1
+    if n <= 8usize {
+        for i in 0..n {
+            if ticks < i64(track.segments[i].to_ticks) {
+                at = i
+                break
+            }
         }
+    } else {
+        var lo: usize = 0usize
+        var hi: usize = n - 1
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if ticks < i64(track.segments[mid].to_ticks) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        at = lo
     }
     let s = track.segments[at]
     if ticks <= i64(s.from_ticks) {
@@ -1417,9 +1588,12 @@ fn segment_at(track: Track, clocks: Clocks, table: SinTable?) -> (Value, Value, 
     if ticks >= i64(s.to_ticks) {
         return (s.to, s.to, none)
     }
+    if s.ease == Ease.Constant {
+        return (s.from, s.to, some(0.0f32))
+    }
     // `(float)(ticks - from) / (float)(to - from)`, a `long` and an `int` each rounded to a float.
     let alpha = f32.nearest(ticks - i64(s.from_ticks)) / f32.nearest(s.to_ticks.wrapping_sub(s.from_ticks))
-    return (s.from, s.to, some(ease(s.ease, alpha, table)))
+    return (s.from, s.to, some(ease(s.ease, alpha)))
 }
 
 // `modifier.argumentKeyframeLerp`: a float's `Mth.lerp`, of the value and the alpha both for
@@ -1504,11 +1678,8 @@ fn argument_of(tag: Tag, kind: Kind, op: Op, rules: mut List<Tag>) -> Value {
     }
     if kind == Kind.Phase {
         if let Tag.Str(name) = tag {
-            let names = moon_phase_names()
-            for i in 0..names.len() {
-                if names[i] == name {
-                    return Value { number: f32.nearest(i32.wrap(i)) }
-                }
+            if let i = phase_index(name) {
+                return Value { number: f32.nearest(i) }
             }
         }
         return Value()
@@ -1516,12 +1687,8 @@ fn argument_of(tag: Tag, kind: Kind, op: Op, rules: mut List<Tag>) -> Value {
     if kind == Kind.Activity {
         // `Activity`'s codec, by its registered name, `minecraft:` or not.
         if let Tag.Str(name) = tag {
-            let bare = if name.starts_with("minecraft:") { name[10..].copy() } else { name.copy() }
-            let names = activity_names()
-            for i in 0..names.len() {
-                if names[i] == bare {
-                    return Value { number: f32.nearest(i32.wrap(i)) }
-                }
+            if let i = activity_index(name) {
+                return Value { number: f32.nearest(i) }
             }
         }
         return Value { number: 1.0f32 }
@@ -1662,39 +1829,27 @@ fn op_named(name: String) -> Op {
     return Op.Override
 }
 
-// The ID in `world_clock` of the clock a timeline names.
-fn clock_id(clock: Tag, clocks: List<Identifier>) -> i32? {
-    let Tag.Str(name) = clock else return none
-    for i in 0..clocks.len() {
-        if clocks[i].to_string() == name {
-            return some(i32.wrap(i))
-        }
-    }
-    return none
-}
-
 // `KeyframeTrackSampler.bakeSegments`: one constant segment for a single keyframe; else, with a
 // period, from the last keyframe a period back to the first, each to the next, and from the last
 // to the first a period on; without one, each to the next.
-fn track_of(track: Tag, kind: Kind, period_tag: Tag, clock: i32?, rules: mut List<Tag>) -> Track {
+fn track_of(track: Tag, kind: Kind, period: i32?, clock: i32?, cache_slot: usize, rules: mut List<Tag>) -> Track {
     let op = match field(track, String("modifier")) {
         Tag.Str(name) => op_named(name),
         _ => Op.Override,
-    }
-    let period: i32? = match period_tag {
-        Tag.Int(p) => some(p),
-        _ => none,
     }
     let easing = ease_of(field(track, String("ease")))
     var frames = List<(i32, Value)>()
     match field(track, String("keyframes")) {
         Tag.List(list) => {
+            frames.reserve(list.len())
+            let k_ticks = String("ticks")
+            let k_value = String("value")
             for f in list {
-                let t = match field(f, String("ticks")) {
+                let t = match field(f, k_ticks) {
                     Tag.Int(v) => v,
                     _ => 0,
                 }
-                frames.push((t, argument_of(field(f, String("value")), kind, op, mut rules)))
+                frames.push((t, argument_of(field(f, k_value), kind, op, mut rules)))
             }
         },
         _ => {},
@@ -1703,11 +1858,12 @@ fn track_of(track: Tag, kind: Kind, period_tag: Tag, clock: i32?, rules: mut Lis
     if frames.len() == 1 {
         let (_t, v) = frames[0]
         segments.push(Segment { ease: Ease.Constant, from_ticks: 0, from: v, to_ticks: 0, to: v })
-        return Track { op: op, clock: clock, period: period, segments: segments }
+        return Track { op: op, clock: clock, period: period, segments: segments, cache_slot: cache_slot }
     }
     if frames.is_empty() {
-        return Track { op: op, clock: clock, period: period, segments: segments }
+        return Track { op: op, clock: clock, period: period, segments: segments, cache_slot: cache_slot }
     }
+    segments.reserve(frames.len() + if period != none { 1usize } else { 0usize })
     let (first_t, first_v) = frames[0]
     let (last_t, last_v) = frames[frames.len() - 1]
     if let p = period {
@@ -1721,7 +1877,7 @@ fn track_of(track: Tag, kind: Kind, period_tag: Tag, clock: i32?, rules: mut Lis
     if let p = period {
         segments.push(Segment { ease: easing, from_ticks: last_t, from: last_v, to_ticks: first_t.wrapping_add(p), to: first_v })
     }
-    return Track { op: op, clock: clock, period: period, segments: segments }
+    return Track { op: op, clock: clock, period: period, segments: segments, cache_slot: cache_slot }
 }
 
 // An easing by its name, or a cubic Bézier by its controls `[x1, y1, x2, y2]`.
@@ -1749,40 +1905,46 @@ fn curve(p1: f32, p2: f32) -> Curve {
 }
 
 fn ease_named(name: String) -> Ease {
-    let names: List<String> = [
-        "constant", "linear", "in_back", "in_bounce", "in_circ", "in_cubic", "in_elastic", "in_expo", "in_quad",
-        "in_quart", "in_quint", "in_sine", "in_out_back", "in_out_bounce", "in_out_circ", "in_out_cubic",
-        "in_out_elastic", "in_out_expo", "in_out_quad", "in_out_quart", "in_out_quint", "in_out_sine", "out_back",
-        "out_bounce", "out_circ", "out_cubic", "out_elastic", "out_expo", "out_quad", "out_quart", "out_quint",
-        "out_sine",
-    ]
-    let all: List<Ease> = [
-        Ease.Constant, Ease.Linear, Ease.InBack, Ease.InBounce, Ease.InCirc, Ease.InCubic, Ease.InElastic, Ease.InExpo, Ease.InQuad,
-        Ease.InQuart, Ease.InQuint, Ease.InSine, Ease.InOutBack, Ease.InOutBounce, Ease.InOutCirc, Ease.InOutCubic,
-        Ease.InOutElastic, Ease.InOutExpo, Ease.InOutQuad, Ease.InOutQuart, Ease.InOutQuint, Ease.InOutSine, Ease.OutBack,
-        Ease.OutBounce, Ease.OutCirc, Ease.OutCubic, Ease.OutElastic, Ease.OutExpo, Ease.OutQuad, Ease.OutQuart, Ease.OutQuint,
-        Ease.OutSine,
-    ]
-    for i in 0..names.len() {
-        if names[i] == name {
-            return all[i]
-        }
-    }
-    return Ease.Linear
-}
-
-fn uses_sine(e: Ease) -> bool {
-    return match e {
-        Ease.InSine => true,
-        Ease.OutSine => true,
-        Ease.InOutSine => true,
-        _ => false,
+    return match name {
+        "constant" => Ease.Constant,
+        "linear" => Ease.Linear,
+        "in_back" => Ease.InBack,
+        "in_bounce" => Ease.InBounce,
+        "in_circ" => Ease.InCirc,
+        "in_cubic" => Ease.InCubic,
+        "in_elastic" => Ease.InElastic,
+        "in_expo" => Ease.InExpo,
+        "in_quad" => Ease.InQuad,
+        "in_quart" => Ease.InQuart,
+        "in_quint" => Ease.InQuint,
+        "in_sine" => Ease.InSine,
+        "in_out_back" => Ease.InOutBack,
+        "in_out_bounce" => Ease.InOutBounce,
+        "in_out_circ" => Ease.InOutCirc,
+        "in_out_cubic" => Ease.InOutCubic,
+        "in_out_elastic" => Ease.InOutElastic,
+        "in_out_expo" => Ease.InOutExpo,
+        "in_out_quad" => Ease.InOutQuad,
+        "in_out_quart" => Ease.InOutQuart,
+        "in_out_quint" => Ease.InOutQuint,
+        "in_out_sine" => Ease.InOutSine,
+        "out_back" => Ease.OutBack,
+        "out_bounce" => Ease.OutBounce,
+        "out_circ" => Ease.OutCirc,
+        "out_cubic" => Ease.OutCubic,
+        "out_elastic" => Ease.OutElastic,
+        "out_expo" => Ease.OutExpo,
+        "out_quad" => Ease.OutQuad,
+        "out_quart" => Ease.OutQuart,
+        "out_quint" => Ease.OutQuint,
+        "out_sine" => Ease.OutSine,
+        _ => Ease.Linear,
     }
 }
 
 // `EasingType.apply`, as `Ease` computes each: in floats, but where it calls `Math.pow`,
-// `Math.sin` or `Math.sqrt`, which are in doubles, and the sines through `Mth`'s table.
-fn ease(e: Ease, x: f32, table: SinTable?) -> f32 {
+// `Math.sin` or `Math.sqrt`, which are in doubles, and the sines through `Mth`'s 65536-step grid.
+fn ease(e: Ease, x: f32) -> f32 {
     return match e {
         Ease.Constant => 0.0f32,
         Ease.Linear => x,
@@ -1795,7 +1957,7 @@ fn ease(e: Ease, x: f32, table: SinTable?) -> f32 {
         Ease.InQuad => x * x,
         Ease.InQuart => square(square(x)),
         Ease.InQuint => square(square(x)) * x,
-        Ease.InSine => 1.0f32 - table_cos(table, f64(x * 1.5707964f32)),
+        Ease.InSine => 1.0f32 - table_cos(f64(x * 1.5707964f32)),
         Ease.InOutBack => in_out_back(x),
         Ease.InOutBounce => if x < 0.5f32 { (1.0f32 - out_bounce(1.0f32 - 2.0f32 * x)) / 2.0f32 } else { (1.0f32 + out_bounce(2.0f32 * x - 1.0f32)) / 2.0f32 },
         Ease.InOutCirc => in_out_circ(x),
@@ -1805,7 +1967,7 @@ fn ease(e: Ease, x: f32, table: SinTable?) -> f32 {
         Ease.InOutQuad => if x < 0.5f32 { 2.0f32 * square(x) } else { f32.nearest(1.0 - pow(-2.0 * f64(x) + 2.0, 2.0) / 2.0) },
         Ease.InOutQuart => if x < 0.5f32 { 8.0f32 * square(square(x)) } else { f32.nearest(1.0 - pow(-2.0 * f64(x) + 2.0, 4.0) / 2.0) },
         Ease.InOutQuint => if f64(x) < 0.5 { 16.0f32 * x * x * x * x * x } else { f32.nearest(1.0 - pow(-2.0 * f64(x) + 2.0, 5.0) / 2.0) },
-        Ease.InOutSine => -(table_cos(table, f64(3.1415927f32 * x)) - 1.0f32) / 2.0f32,
+        Ease.InOutSine => -(table_cos(f64(3.1415927f32 * x)) - 1.0f32) / 2.0f32,
         Ease.OutBack => 1.0f32 + 2.70158f32 * cube(x - 1.0f32) + 1.70158f32 * square(x - 1.0f32),
         Ease.OutBounce => out_bounce(x),
         Ease.OutCirc => f32.nearest(f64(1.0f32 - square(x - 1.0f32)).sqrt()),
@@ -1815,7 +1977,7 @@ fn ease(e: Ease, x: f32, table: SinTable?) -> f32 {
         Ease.OutQuad => 1.0f32 - square(1.0f32 - x),
         Ease.OutQuart => 1.0f32 - square(square(1.0f32 - x)),
         Ease.OutQuint => 1.0f32 - f32.nearest(pow(1.0 - f64(x), 5.0)),
-        Ease.OutSine => table_sin(table, f64(x * 1.5707964f32)),
+        Ease.OutSine => table_sin(f64(x * 1.5707964f32)),
         Ease.Bezier { x: xc, y: yc } => sample_curve(yc, solve_t(xc, x)),
     }
 }
@@ -1829,14 +1991,33 @@ fn cube(x: f32) -> f32 {
     return x * x * x
 }
 
-fn table_sin(table: SinTable?, angle: f64) -> f32 {
-    let t = table else return 0.0f32
-    return t.sin(angle)
+// Bit-exact match for `SinTable.sin` / `SinTable.cos` without allocating a 256 KiB table.
+fn mth_sin_step(step: i64) -> f32 {
+    let s = step & 65535
+    if s == 0 or s == 32768 {
+        return 0.0f32
+    }
+    if s == 16384 {
+        return 1.0f32
+    }
+    if s == 49152 {
+        return -1.0f32
+    }
+    return f32.nearest(sin(f64.nearest(s) / SIN_SCALE))
 }
 
-fn table_cos(table: SinTable?, angle: f64) -> f32 {
-    let t = table else return 1.0f32
-    return t.cos(angle)
+fn table_sin(angle: f64) -> f32 {
+    if angle >= 0.0 {
+        return mth_sin_step(i64.saturate(angle * SIN_SCALE + 0.5))
+    }
+    return -mth_sin_step(i64.saturate(-angle * SIN_SCALE + 0.5))
+}
+
+fn table_cos(angle: f64) -> f32 {
+    if angle >= 0.0 {
+        return mth_sin_step(i64.saturate(angle * SIN_SCALE + 16384.0 + 0.5))
+    }
+    return mth_sin_step(i64.saturate(-angle * SIN_SCALE + 16384.0 + 0.5))
 }
 
 fn out_bounce(x: f32) -> f32 {

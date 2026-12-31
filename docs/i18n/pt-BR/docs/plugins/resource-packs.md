@@ -41,7 +41,7 @@ pub fn textures(ctx: RegionCtx, src: Source) -> Text ! Text {
 
 Coloque o pacote em `plugins/lobby/files/textures/`, com `pack.mcmeta` diretamente nessa pasta. O exemplo precisa das capacidades `commands` e `events`. Publicar não precisa de nenhuma.
 
-O [exemplo Pack links](../../plugins/samples/README.md#pack-links) publica vários pacotes e mostra cada um como um link em que o jogador pode clicar.
+O [exemplo Pack links](../../../../../plugins/samples/packlink/packlink.calx) publica vários pacotes e mostra cada um como um link em que o jogador pode clicar.
 
 ## Publicação {#publishing}
 
@@ -53,12 +53,13 @@ O [exemplo Pack links](../../plugins/samples/README.md#pack-links) publica vári
 | `PackSource.Folder(path)` | Uma pasta no mesmo lugar, que o Calcite compacta. Arquivos e pastas cujo nome começa com ponto ficam de fora |
 | `PackSource.Zip(bytes)` | Um zip pronto que o plugin tem na memória |
 | `PackSource.Files(files)` | Arquivos que o plugin tem na memória, cada um com seu caminho no pacote e seus bytes, que o Calcite compacta |
+| `PackSource.Bundle(path)` | Um zip pronto que vem com o plugin: `PackSource.Bundle(String("lobby.zip"))` é `assets/lobby.zip` no arquivo `.calcite` dele. Coloque-o direto em `assets/`: o que está em uma pasta lá dentro é oferecido a todos os jogadores. Precisa do Calcite 1.2 |
 
 O trabalho é feito fora do tick, e o callback de [`@io`](async-io.md) roda quando o pacote está no ar. Então `r.pack` tem o SHA-1, o tamanho e o caminho em que o endereço termina. Se falhou, `r.ok` é false e `r.error` diz por quê. `r.pack_name` é o nome do pacote nos dois casos.
 
 - O nome é do próprio plugin: de 1 a 64 caracteres entre `a` e `z`, `0` e `9`, `_`, `-` e `.`. Dois plugins podem usar o mesmo nome.
 - Publicar um nome de novo substitui o pacote quando o novo está pronto. Se o novo falhar, o antigo continua no ar.
-- Um pacote pode ter 64 MiB. Um plugin pode ter 128 pacotes, 512 MiB no total.
+- Um pacote pode ter 250 MiB (128 MiB se vier do `assets/` do próprio plugin). Um plugin pode ter 128 pacotes, 1 GiB no total.
 - O navegador salva o pacote como `<name>.zip`. Informe `file_name` para escolher outro nome.
 - Os pacotes continuam no ar ao recarregar o plugin e em um reinício sem queda. Depois de uma inicialização comum, publique-os de novo.
 
@@ -77,8 +78,14 @@ Se o dono do servidor configurou `plugin-resource-pack-url`, todos os endereços
 | `not_found` | O plugin não tem pacote com esse nome, ou ele ainda não está no ar |
 | `denied` | Não dá para saber o endereço, porque o servidor está atrás do encaminhamento do Velocity ou o cliente enviou um host que não é um nome comum nem um endereço IP. O dono precisa configurar `plugin-resource-pack-url` |
 
-O endereço contém o SHA-1 do pacote, então um pacote alterado ganha um endereço novo e um cliente nunca confunde uma cópia antiga com a nova. O endereço não é secreto. Quem o tiver pode baixar o pacote, então não inclua nada que os jogadores não devam ver.
+O endereço contém o SHA-1 do pacote, então um pacote alterado ganha um endereço novo e um cliente nunca confunde uma cópia antiga com a nova. Uma requisição com o cabeçalho HTTP `Range` recebe essa parte do pacote. O endereço não é secreto. Quem o tiver pode baixar o pacote, então não inclua nada que os jogadores não devam ver.
 
-O Calcite não oferece um pacote publicado a ninguém. O plugin decide quem recebe o endereço e como. O pacote feito das pastas `assets/` dos plugins é outra coisa: veja [Pacotes de recursos de plugins](../guide/configuration.md#plugin-resource-packs), que também mostra o que o dono do servidor pode configurar.
+O Calcite não oferece um pacote publicado a ninguém. O plugin decide quem recebe o endereço e como.
+
+## Um pacote para todos os jogadores {#a-pack-for-every-player}
+
+Se todos os jogadores devem ter o pacote, o plugin não precisa de código para isso. Coloque os arquivos na pasta `assets/` do plugin, dentro de uma pasta para o namespace deles, como em qualquer pacote de recursos, por exemplo `assets/lobby/textures/item/wand.png`. Deixe de fora o `pack.mcmeta`. O Calcite combina as pastas `assets/` de todos os plugins em um só pacote e o oferece a cada jogador que entra, que pode recusá-lo. Os arquivos que ficam diretamente em `assets/`, e os que `description_file` e `translations_file` indicam para o [diretório](packaging.md), não fazem parte dele.
+
+O dono do servidor pode desativar esse pacote ou servir os pacotes de outro endereço: veja [Pacotes de recursos de plugins](../guide/configuration.md#plugin-resource-packs).
 
 Referência: [pacotes de recursos](api/resource_pack.md).

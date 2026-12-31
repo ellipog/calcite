@@ -4,22 +4,41 @@ import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.play.{ServerboundInteract, ServerboundSelectTrade}
-import protocol.state.{State}
-import server.link.{Link}
+import protocol.common.{ServerboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.counters.{Drawn}
+import server.level.{Level}
+import server.link.{Link, LocateCame, LocateStage}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
+import std.time.{Instant}
 import test.plugin_mob_ai.{build, mob_server, same_lines}
-import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, VanillaBoot, packet, stopped}
+import test.support.plugin_compiler.{has_wasm_ld}
+import world.loot.{ExploreAsk}
+import world.maps.{MapLoan, Maps}
 import world.menu.{QUICK_MOVE}
+import worldgen.locate.{Nearest}
+
+const MAP_WAIT_S: f64 = 240.0
 
 pub const TRADE_FIXTURE: str = #"
 import calcite.abi
-import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
-import std.bytes.{u32_le}
+import calcite.{RegionCtx, CALL_KIND_MESSAGE, MESSAGE_TARGET_PLAYER, PROTOCOL_STATE_PLAY, STATUS_DENIED, CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.gossip.{Reputation}
+import calcite.item_nbt.{item_size_with_limit}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{one_tag, to_bytes}
+import calcite.trade_offers.{TradeCosts, TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+import std.bytes.{put_u64_le, u64_le}
+import std.nbt.{Tag, parse_snbt}
 
 fn wrapping(ctx: u64) -> bool {
     var bytes = List<u8>()
@@ -29,6 +48,15 @@ fn wrapping(ctx: u64) -> bool {
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
+    if not wrapping(ctx) {
+        examples()
+        cost_checks()
+        var amount = 0
+        assert(abi.trade_price(ctx, write_offers([exchange("minecraft:cookie")])!, false, 0, -1, mut amount) == STATUS_WRONG_PHASE)
+    }
+    let channel = if wrapping(ctx) { "trade_wrap:other" } else { "trade_test:preview" }
+    let registered = abi.channel_register(ctx, String(channel), 1u32 << PROTOCOL_STATE_PLAY)
+    if registered != STATUS_OK { return registered }
     var claim = 0u64
     let mode = if wrapping(ctx) { PROVIDER_MODE_WRAP } else { PROVIDER_MODE_REPLACE }
     if abi.provider_claim(ctx, PROVIDER_TRADES, String("*"), mode, 0, mut claim) != STATUS_UNSUPPORTED { return -50 }
@@ -41,46 +69,377 @@ fn load(ctx: u64) -> i32 {
     return STATUS_OK
 }
 
-fn named(out: mut List<u8>, kind: u8, name: str) {
-    out.extend([kind, 0, u8.wrap(name.len())])
-    out.extend(String(name).to_bytes())
+fn exchange(id: str) -> TradeOffer {
+    return TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new(String(id)))
 }
 
-fn stack(out: mut List<u8>, key: str, item: str) {
-    named(mut out, 10, key)
-    named(mut out, 8, "id")
-    out.extend([0, u8.wrap(item.len())])
-    out.extend(String(item).to_bytes())
-    named(mut out, 3, "count")
-    out.extend([0, 0, 0, 1, 0])
+fn invalid_offer(offer: TradeOffer) {
+    let err(e) = write_offers([offer.copy()]) else panic("accepted invalid offer")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}
+
+fn invalid_bytes(bytes: List<u8>) {
+    let err(e) = read_offers(bytes) else panic("accepted invalid trade data")
+    assert(e.code == STATUS_BAD_LAYOUT)
+}
+
+fn cost_checks() {
+    var costs = TradeCosts.new()
+    let sell = TradeItem.new("minecraft:diamond")
+    let err(empty) = costs.offer(sell) else panic("no payment")
+    assert(empty.code == STATUS_BAD_ARGUMENT)
+    var first = TradeItem.new("minecraft:emerald", 4)
+    first.components.insert("minecraft:custom_name", Tag.String(String("Token")))
+    let second = TradeItem.new("minecraft:leather", 2)
+    costs.add(first)!
+    costs.add(second)!
+    let pair = costs.items()
+    assert(pair == [first.copy(), second.copy()])
+    first.components.insert("minecraft:custom_name", Tag.String(String("Changed")))
+    var exposed = costs.items()
+    exposed[0].count = 99
+    exposed[0].components.insert("minecraft:custom_name", Tag.String(String("Changed")))
+    assert(costs.items()[0].components["minecraft:custom_name"] == Tag.String(String("Token")))
+    assert(costs.items()[0].count == 4)
+    let err(full) = costs.add(first) else panic("third payment")
+    let err(index) = costs.remove(2) else panic("missing slot")
+    assert(full.code == STATUS_BAD_ARGUMENT and index.code == STATUS_BAD_ARGUMENT)
+    var alias = pair[0].copy()
+    alias.components.insert("custom_name", Tag.String(String("Other")))
+    let err(bad) = costs.replace([second.copy(), alias]) else panic("duplicate component")
+    assert(bad.code == STATUS_BAD_ARGUMENT and costs.items() == pair)
+
+    let offer = costs.offer(sell)!
+    assert(offer.buy == pair[0] and offer.buy_b == some(second.copy()))
+    var draft = offer.costs()
+    assert(draft.remove(0)! == pair[0] and draft.items() == [second.copy()])
+    let single = offer.with_costs(draft)!
+    assert(single.buy == second and single.buy_b == none and offer.costs().items() == pair)
+    draft.replace([])!
+    let err(_) = single.with_costs(draft) else panic("cleared both payments")
+    assert(single.buy == second)
+
+    // Each half fits alone. Together they exceed the whole offer's 1 MiB limit.
+    var data = LinkedMap<String, Tag>()
+    data.insert("pad", Tag.ByteArray([0i8; 524288]))
+    first.components.insert("minecraft:custom_data", Tag.Compound(data))
+    var supplied: List<TradeItem> = [first.copy()]
+    draft.replace(supplied)!
+    supplied[0].count = 100
+    assert(draft.offer(sell)!.buy.count == 4)
+    let err(size) = draft.offer(first) else panic("oversized offer")
+    assert(size.code == STATUS_BAD_ARGUMENT and draft.offer(sell)!.buy.count == 4)
+}
+
+fn stack_checks(ctx: RegionCtx, offer: TradeOffer) {
+    var bricks = new_item("brick", 9)!
+    bricks.set("custom_data", parse_snbt("\{ticket:\{id:17\}\}")!)!
+    bricks.set("max_stack_size", Tag.Int(64))!
+    let cost = TradeItem.cost(ctx, bricks)!
+    assert(cost.components.len() == 2 and cost.edit(ctx)! == bricks)
+    var removed = bricks.copy()
+    removed.unset("custom_name")!
+    let err(_) = TradeItem.cost(ctx, removed) else panic("removal of an absent name")
+    bricks.reset("max_stack_size")!
+    bricks.unset("item_name")!
+    let err(removal) = TradeItem.cost(ctx, bricks) else panic("negative payment predicate")
+    assert(removal.code == STATUS_BAD_ARGUMENT)
+    let result = TradeItem.result(ctx, bricks)!
+    assert(result.edit(ctx)! == bricks and result.components.contains("!minecraft:item_name"))
+
+    // Nine bricks plus floor(9 * 0.5) less the saved adjustment of two.
+    var expected = bricks.copy()
+    expected.set_amount(11)
+    assert(offer.adjust_item(ctx, bricks)! == expected and bricks.amount() == 9)
+    bricks.set("max_stack_size", Tag.Int(10))!
+    assert(offer.adjust_item(ctx, bricks)!.amount() == 10)
+    bricks.set_amount(1)
+    bricks.unset("max_stack_size")!
+    var raise_price = offer.copy()
+    raise_price.special_price = 20
+    assert(raise_price.adjust_item(ctx, bricks)! == bricks)
+    bricks.set_amount(0)
+    let err(_) = raise_price.adjust_item(ctx, bricks) else panic("priced an empty stack")
+    assert(bricks.amount() == 0)
+
+    let pending = parse_snbt("\{id:'minecraft:book',count:9,'calcite:inactive_enchantments':\{'minecraft:enchantments':\{'away:ink':2\}\}\}")!
+    let book = edit_item(ctx, to_bytes(pending))!
+    let err(_) = TradeItem.cost(ctx, book) else panic("lost levels on a cost")
+    let err(_) = TradeItem.result(ctx, book) else panic("lost levels on a result")
+    var adjusted = book.copy()
+    adjusted.set_amount(11)
+    assert(offer.adjust_item(ctx, book)! == adjusted)
+
+    let raw = parse_snbt("[\{buy:\{id:'minecraft:emerald',extra:1\},sell:\{id:'minecraft:book'\},future:23\}]")!
+    var saved = read_offers(to_bytes(raw))![0].copy()
+    let err(_) = saved.buy.edit(ctx) else panic("lost an extra field")
+    saved.uses = 2
+    saved.max_uses = 9
+    saved.reward_exp = false
+    saved.xp = 4
+    saved.keep_special_price = true
+    saved.demand = -2
+    saved.special_price = 3
+    saved.price_multiplier = 0.25f32
+    var changed = saved.copy()
+    changed.buy = offer.buy.copy()
+    changed.buy_b = offer.buy_b.copy()
+    assert(saved.with_costs(offer.costs())! == changed)
+}
+
+fn price_checks(ctx: RegionCtx) {
+    var offer = exchange("minecraft:diamond")
+    offer.buy.count = 10
+    offer.buy_b = some(TradeItem.new("minecraft:leather", 3))
+    offer.buy.components.insert("minecraft:custom_name", Tag.String(String("Token")))
+    offer.demand = 1
+    offer.price_multiplier = 0.5f32
+    offer.special_price = -2
+    let original = offer.copy()
+    stack_checks(ctx, offer)
+    let quote = offer.adjusted_buy(ctx)!
+    assert(quote.count == 13 and quote.id == offer.buy.id and quote.components == offer.buy.components)
+    assert(offer.villager_buy(ctx, 0)!.count == 15)
+    assert(offer.villager_buy(ctx, 8, some(0))!.count == 8)
+    assert(offer.villager_buy(ctx, -3)!.count == 17)
+    assert(offer == original)
+    // A reputation of MIN negates to itself at a multiplier of one. The
+    // same low bits can also come from a weighted sum above i32.MAX.
+    var extreme = offer.copy()
+    extreme.price_multiplier = 1.0f32
+    assert(extreme.villager_buy(ctx, -2147483648i64)!.count == 1)
+    let gossip = Reputation { major_positive: 429496729, trading: 3 }
+    assert(gossip.weighted() == 2147483648i64)
+    assert(extreme.villager_buy(ctx, gossip.weighted())!.count == 1)
+    assert(extreme.villager_buy(ctx, 4294967295i64)!.count == 21)
+    offer.keep_special_price = true
+    assert(offer.villager_buy(ctx, 8, some(0))!.count == 13)
+    assert(offer.villager_buy(ctx, -3)!.count == 13)
+    offer.demand = -5
+    assert(offer.adjusted_buy(ctx)!.count == 8)
+    offer.special_price = -100
+    assert(offer.adjusted_buy(ctx)!.count == 1)
+    offer.special_price = 1000
+    assert(offer.adjusted_buy(ctx)!.count == 64)
+    offer.buy.components.insert("minecraft:max_stack_size", Tag.Int(7))
+    assert(offer.adjusted_buy(ctx)!.count == 7)
+    offer.buy = TradeItem.new("minecraft:diamond_sword")
+    assert(offer.adjusted_buy(ctx)!.count == 1)
+    let err(low) = offer.villager_buy(ctx, 0, some(-1)) else panic("negative amplifier")
+    let err(high) = offer.villager_buy(ctx, 0, some(256)) else panic("high amplifier")
+    assert(low.code == STATUS_BAD_ARGUMENT and high.code == STATUS_BAD_ARGUMENT)
+    var amount = 0
+    let one = write_offers([offer.copy()])!
+    let two = write_offers([offer.copy(), offer.copy()])!
+    for bad in [write_offers([])!, two, [9u8, 10, 0, 0, 0, 1, 255].to_list()] {
+        assert(abi.trade_price(ctx.token, bad, false, 0, -1, mut amount) == STATUS_BAD_ARGUMENT)
+    }
+    assert(abi.trade_price(ctx.token, one, false, 1, -1, mut amount) == STATUS_BAD_ARGUMENT)
+    assert(abi.trade_price(ctx.token, one, false, 0, 0, mut amount) == STATUS_BAD_ARGUMENT)
+    assert(abi.trade_price(ctx.token, one, true, 0, 256, mut amount) == STATUS_BAD_ARGUMENT)
+    offer.buy.id = "minecraft:missing_trade_cost"
+    let err(unknown) = offer.adjusted_buy(ctx) else panic("unknown item")
+    assert(unknown.code == STATUS_BAD_ARGUMENT)
+}
+
+fn examples() {
+    let empty = write_offers([])!
+    assert(read_offers(empty)!.is_empty())
+    let err(_) = TradeDraw.from_input([]) else panic("missing op")
+    invalid_bytes([9, 10, 0, 0, 0, 1, 255])
+    invalid_bytes([9, 10, 255, 255, 255, 255])
+    invalid_bytes([9, 10, 0, 0, 0, 0, 0])
+    invalid_bytes([9, 3, 0, 0, 0, 1, 0, 0, 0, 0])
+    assert(item_size_with_limit(Tag.Int(1), 12)! == 5)
+    let err(_) = item_size_with_limit(Tag.Int(1), 11) else panic("ignored decoded size")
+    let err(_) = item_size_with_limit(Tag.Int(1), 2097153) else panic("raised item limit")
+
+    let base = exchange("minecraft:cookie")
+    let bytes = write_offers([base.copy()])!
+    let Tag.List(entries) = one_tag(bytes)! else panic("missing offers")
+    let Tag.Compound(row) = entries[0] else panic("missing offer")
+    assert(row.len() == 2 and row.contains("buy") and row.contains("sell"))
+    // A saved merchant can show these rows. A provider still cannot return them.
+    var unlimited = row.copy()
+    unlimited.insert("maxUses", Tag.Int(2147483647))
+    invalid_bytes(to_bytes(Tag.List([Tag.Compound(unlimited.copy())])))
+    invalid_offer(TradeOffer.from_menu(Tag.Compound(unlimited))!)
+    let Tag.Compound(cost) = row.find("buy") else panic("missing cost")
+    var large = cost.copy()
+    large.insert("count", Tag.Int(100))
+    var costly = row.copy()
+    costly.insert("buy", Tag.Compound(large))
+    invalid_bytes(to_bytes(Tag.List([Tag.Compound(costly.copy())])))
+    invalid_offer(TradeOffer.from_menu(Tag.Compound(costly))!)
+    var extra = row.copy()
+    extra.insert("future", Tag.Long(123))
+    extra.insert("uses", Tag.Int(0))
+    let saved = to_bytes(Tag.List([Tag.Compound(extra.copy())]))
+    var offers = read_offers(saved)!
+    assert(write_offers(offers)! == saved)
+    assert(offers[0].max_uses == 4 and offers[0].reward_exp and offers[0].xp == 1 and offers[0].buy_b == none)
+    offers[0].xp = 5
+    extra.insert("xp", Tag.Int(5))
+    assert(write_offers(offers)! == to_bytes(Tag.List([Tag.Compound(extra.copy())])))
+    for amount in [Tag.Float(f32.NAN), Tag.Float(-0.5f32), Tag.Int(1)] {
+        var wrong = row.copy()
+        wrong.insert("priceMultiplier", amount.copy())
+        invalid_bytes(to_bytes(Tag.List([entries[0].copy(), Tag.Compound(wrong)])))
+    }
+    for reward in [Tag.Byte(2i8), Tag.Int(1)] {
+        extra.insert("rewardExp", reward.copy())
+        invalid_bytes(to_bytes(Tag.List([Tag.Compound(extra.copy())])))
+    }
+    for value in [Tag.Byte(-1i8), Tag.Byte(2i8), Tag.Int(1)] {
+        var wrong = row.copy()
+        wrong.insert("calcite:keep_special_price", value.copy())
+        invalid_bytes(to_bytes(Tag.List([Tag.Compound(wrong)])))
+    }
+    for value in [Tag.Byte(0i8), Tag.Byte(1i8)] {
+        var fields = row.copy()
+        fields.insert("calcite:keep_special_price", value.copy())
+        let listed = to_bytes(Tag.List([Tag.Compound(fields)]))
+        let decoded = read_offers(listed)!
+        assert(decoded[0].keep_special_price == (value == Tag.Byte(1i8)))
+        assert(write_offers(decoded)! == listed)
+    }
+    extra.insert("rewardExp", Tag.Byte(0i8))
+    extra.insert("buyB", Tag.Int(1))
+    invalid_bytes(to_bytes(Tag.List([Tag.Compound(extra.copy())])))
+
+    var edge = base.copy()
+    edge.buy.count = 99
+    edge.buy.components.insert("minecraft:custom_name", Tag.String(String("Token")))
+    edge.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    edge.sell.components.insert("!minecraft:custom_name", Tag.Compound(LinkedMap<String, Tag>()))
+    edge.uses = 1000000
+    edge.max_uses = 1000000
+    edge.xp = 1000000
+    edge.reward_exp = false
+    edge.price_multiplier = 100.0f32
+    edge.special_price = -1000000
+    edge.demand = 1000000
+    var free = base.copy()
+    free.xp = 0
+    free.max_uses = 1
+    free.demand = -1000000
+    free.special_price = 1000000
+    let pair = write_offers([edge.copy(), free])!
+    var restored = read_offers(pair)!
+    assert(write_offers(restored)! == pair)
+    assert(restored[0].buy_b!.count == 2 and restored[0].buy.count == 99 and restored[1].buy.count == 1)
+    assert(restored[0].uses == 1000000 and restored[0].max_uses == 1000000 and restored[0].xp == 1000000)
+    assert(not restored[0].reward_exp and restored[0].price_multiplier == 100.0f32)
+    assert(restored[0].special_price == -1000000 and restored[0].demand == 1000000)
+    assert(restored[1].xp == 0 and restored[1].max_uses == 1 and restored[1].demand == -1000000 and restored[1].special_price == 1000000)
+    restored[0].buy_b = none
+    assert(read_offers(write_offers(restored)!)![0].buy_b == none)
+    for multiplier in [f32.NAN, f32.INFINITY, -0.1f32, 100.1f32] {
+        var bad = base.copy()
+        bad.price_multiplier = multiplier
+        invalid_offer(bad)
+    }
+    for count in [0, 100] {
+        var bad = base.copy()
+        bad.buy_b = some(TradeItem.new("leather", count))
+        invalid_offer(bad)
+    }
+    var bad = base.copy()
+    bad.sell.count = 0
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.buy.components = edge.sell.components.copy()
+    invalid_offer(bad)
+    bad = edge.copy()
+    bad.sell.components.insert("custom_name", Tag.String(String("Conflict")))
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.max_uses = 0
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.uses = -1
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.xp = 1000001
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.special_price = 1000001
+    invalid_offer(bad)
+    bad = base.copy()
+    bad.demand = -1000001
+    invalid_offer(bad)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     var input = List<u8>()
-    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 6 or u32_le(input, 0) != 0 or input[4] != 10 { return -51 }
-    let text = String.from_utf8(input[5..].copy()) ?? String()
+    if kind == CALL_KIND_MESSAGE {
+        if abi.invocation_input(ctx, mut input) < 0 { return -60 }
+        if claim == 42 and input.len() == 9 {
+            let player = u64_le(input, 1)
+            if abi.player_merchant_preview(ctx, player, "trade_wrap:other") != STATUS_DENIED { return -61 }
+            if input[0] == 1 { return abi.player_merchant_reset(ctx, player) }
+            return abi.player_merchant_preview(ctx, player, "trade_test:preview")
+        }
+        if input.len() != 1 { return -62 }
+        var player = 0u64
+        let status = abi.connection_player(ctx, 0x0900000000000000, mut player)
+        if status != STATUS_OK { return status }
+        put_u64_le(mut input, player)
+        return abi.message_send(ctx, MESSAGE_TARGET_PLAYER, player, 42, input, 0)
+    }
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -51 }
+    let ok(draw) = TradeDraw.from_input(input) else return -51
+    assert(TradeDraw.read(0, input[4..])! == draw)
+    let err(_) = TradeDraw.read(1, input[4..]) else panic("wrong op")
     var output = List<u8>()
     if wrapping(ctx) {
         let s = abi.provider_call_next(ctx, claim, input, mut output)
         if s == STATUS_SERVICE_FAILED { return abi.log(ctx, LOG_LEVEL_INFO, "trade rejected answer") }
         if s < 0 { return s }
+        let batch = read_offers(output)!
+        if draw.profession == "minecraft:farmer" {
+            assert(batch[0].keep_special_price and batch[0].special_price == -1)
+            assert(batch[0].villager_buy(RegionCtx { token: ctx }, 10, some(1))!.count == 5)
+            assert(batch.len() == 1 and batch[0].xp == 3 and (batch[0].buy_b != none) == (draw.level > 1))
+        }
         var second = List<u8>()
         if abi.provider_call_vanilla(ctx, claim, input, mut second) != STATUS_WRONG_PHASE { return -52 }
         if abi.log(ctx, LOG_LEVEL_INFO, "trade wrapped") != STATUS_OK { return -53 }
-    } else if text.contains("minecraft:farmer") {
-        output = [9, 10, 0, 0, 0, 1]
-        stack(mut output, "buy", "minecraft:emerald")
-        stack(mut output, "sell", "minecraft:diamond")
-        named(mut output, 3, "xp")
-        output.extend([0, 0, 0, 3, 0])
+    } else if draw.profession == "minecraft:farmer" {
+        let region = RegionCtx { token: ctx }
+        price_checks(region)
+        var costs = TradeCosts.new()
+        costs.add(TradeItem.cost(region, new_item("emerald", 4)!)!)!
+        if draw.level > 1 { costs.add(TradeItem.new("minecraft:leather", 2))! }
+        var offer = costs.offer(TradeItem.result(region, new_item("diamond")!)!)!
+        offer.demand = 1
+        offer.price_multiplier = 0.5f32
+        offer.special_price = -1
+        offer.keep_special_price = true
+        offer.xp = 3
+        output = write_offers([offer])!
         if abi.log(ctx, LOG_LEVEL_INFO, "trade replaced") != STATUS_OK { return -54 }
-    } else if text.contains("minecraft:wandering_trader") {
+    } else if draw.trader == "minecraft:wandering_trader" {
+        assert(draw.profession == "minecraft:none" and draw.level == 1)
         output = [9, 10, 0, 0, 0, 1, 255]
         if abi.log(ctx, LOG_LEVEL_INFO, "trade malformed") != STATUS_OK { return -55 }
     } else {
         let s = abi.provider_call_vanilla(ctx, claim, input, mut output)
         if s < 0 { return s }
+        var offers = read_offers(output)!
+        if draw.profession == "minecraft:cartographer" and not offers.is_empty() {
+            // Return two named copies of the one mansion map. Only one may unlock.
+            if draw.level == 5 {
+                var atlas = exchange("minecraft:woodland_mansion_map")
+                atlas.sell.components.insert("minecraft:custom_name", Tag.String(String("Atlas")))
+                offers = [atlas.copy(), atlas]
+            }
+            // Put a cookie first so the single-slot retry must honor the provider's order.
+            var edited: List<TradeOffer> = [exchange("minecraft:cookie")]
+            edited.extend(offers)
+            output = write_offers(edited)!
+        }
         if abi.log(ctx, LOG_LEVEL_INFO, "trade vanilla") != STATUS_OK { return -56 }
     }
     return abi.invocation_output(ctx, output)
@@ -93,7 +452,9 @@ fn fixtures(dir: String, calx: String, wasm: bool) {
     build(dir, calx, if wasm { "wasm-src" } else { "native-src" }, "trade_test", String(TRADE_FIXTURE), dest.copy(), wasm: wasm)
     let ext = if wasm { "wasm" } else { native_ext() }
     copy(join(dest.copy(), "trade_test.{ext}"), join(dest.copy(), "trade_wrap.{ext}"))!
-    write_text(join(dest, "trade_wrap.toml"), "id = \"trade_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    for id in ["trade_test", "trade_wrap"] {
+        write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.140\"\nprotocol = [779]\ncapabilities = [\"providers\", \"modded_clients\", \"world_write\"]\n")!
+    }
 }
 
 fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
@@ -120,6 +481,174 @@ fn traces(notices: List<Notice>) -> List<String> {
         if let Notice.Faulted(f) = n { lines.push("{f}") }
     }
     return lines
+}
+
+fn request(rig: mut Rig, at: usize, op: u8) -> List<u8>? {
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("trade_test:preview")!, payload: [op] }, State.Play))
+    for _ in 0..4 { rig.tick() }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for (id, body) in rig.clients[at].play_bytes! {
+        if names[usize.wrap(id)] != "custom_payload" { continue }
+        var r = Reader.new(body.copy())
+        if r.string(128)! == "trade_test:preview" { return some(r.rest()) }
+    }
+    return none
+}
+
+fn preview(rig: mut Rig, at: usize) {
+    let query = String("data get entity @e[tag=trade_fixture,limit=1] \"calcite:reserved_offers\"")
+    assert(request(mut rig, at, 0) == none, "sent before registration")
+    assert(not answer(mut rig, query.copy()).contains("profession"), "reserved before registration")
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "trade_test:preview".to_bytes() }, State.Play))
+    rig.tick()
+    let body = request(mut rig, at, 0) else panic("missing preview")
+    assert(body.len() > 2 and body[0] == 1 and body[1] == 4, "expected four reserved offers: {body}")
+    assert(request(mut rig, at, 0) == some(body.copy()), "reopening rerolled the preview")
+    let saved = answer(mut rig, query.copy())
+    assert(saved.contains("minecraft:diamond"), "missing reservations: {saved}")
+    let cost = answer(mut rig, #"data get entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."2"[0].buyB.id"#)
+    let units = answer(mut rig, #"data get entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."2"[0].buyB.count"#)
+    assert(cost.contains("minecraft:leather") and units.ends_with(": 2"), "missing second cost: {cost}, {units}")
+    rig.console(#"data modify entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."2"[0].sell.id set value "minecraft:apple""#)
+    rig.console(#"data modify entity @e[tag=trade_fixture,limit=1] "calcite:reserved_offers"."3"[0].sell.id set value "minecraft:filled_map""#)
+    let changed = answer(mut rig, query.copy())
+    assert(changed.contains("minecraft:apple"), "fixture did not change: {changed}")
+    _ = request(mut rig, at, 1)
+    let reset = answer(mut rig, query)
+    assert(reset.contains("minecraft:filled_map"), "reset replaced a map batch: {reset}")
+    assert(not reset.contains("minecraft:apple") and reset.contains("minecraft:diamond"), "reset did not redraw: {reset}")
+}
+
+// The one worker first makes the terrain around the player and the stronghold rings, and in the
+// instrumented builds that takes many times as long. So this waits by the clock, not for a number of ticks.
+fn map_answered(rig: mut Rig, query: String) {
+    let began = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        if not answer(mut rig, query.copy()).contains("calcite:map_trade") { return }
+        assert(unsafe { Instant.now() }.secs_since(began) < MAP_WAIT_S, "the map search didn't end in {MAP_WAIT_S} seconds")
+        rig.wait_step()
+    }
+}
+
+// The flat fixture cannot supply a mansion. A preview still shows the type and
+// cost, while a real level-up must never sell a map without a destination.
+fn cartographer(rig: mut Rig, at: usize, normal: bool = false) {
+    let y = if normal { 200 } else { -60 }
+    rig.console(#"summon villager 0.5 #{y} 2.5 {Tags:["carto"],NoAI:1b,Xp:249,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let body = request(mut rig, at, 0) else panic("missing cartographer preview")
+    let query = String(#"data get entity @e[tag=carto,limit=1] "calcite:reserved_offers""#)
+    let saved = answer(mut rig, query.copy())
+    assert(saved.contains("Atlas") and saved.split("minecraft:woodland_mansion_map").len() == 2, "expected one named map: {saved}")
+    assert(saved.contains("minecraft:cookie") and saved.contains("minecraft:woodland_mansion_map") and saved.contains("calcite:map_trade") and not saved.contains("minecraft:map_id"), "expected a deferred map: {saved}")
+    rig.console("data modify entity @e[tag=carto,limit=1] Xp set value 248")
+    assert(request(mut rig, at, 0) == some(body.copy()), "reloading changed the map preview")
+    assert(answer(mut rig, query.copy()).contains("calcite:map_trade"), "lost the deferred trade")
+    rig.console(String("give Trader minecraft:emerald"))
+    rig.send(at, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let click = click_slot(rig.clients[at].container, rig.clients[at].state_id, 2, 0, QUICK_MOVE)
+    rig.send(at, click)
+    map_answered(mut rig, query)
+    assert(answer(mut rig, "data get entity @e[tag=carto,limit=1] VillagerData.level").ends_with(": 5"), "cartographer did not level up")
+    let offers = answer(mut rig, "data get entity @e[tag=carto,limit=1] Offers")
+    assert(offers.contains("minecraft:cookie"), "lost provider offer: {offers}")
+    if normal { assert(offers.contains("Atlas") and offers.split("minecraft:woodland_mansion_map").len() == 2, "lost or duplicated the named map: {offers}") }
+    if normal { assert(offers.contains(#""minecraft:map_id": 0"#), "reset allocated an obsolete map: {offers}") }
+    assert(offers.contains("woodland_mansion_map") == normal and offers.contains("minecraft:map_id") == normal, "unexpected map result: {offers}")
+    rig.console("kill @e[tag=carto]")
+    rig.tick()
+}
+
+// The two maps cannot find a structure here. The only unused entry is the
+// compass trade. The provider puts its cookie before it. Only the cookie should appear.
+fn missed_maps(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["miss"],NoAI:1b,Xp:69,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:2},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","3":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:ocean_monument_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_ocean_monument_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:buried_trial_chambers_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_buried_trial_chambers_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:woodland_mansion_map",count:1}}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.console("give Trader minecraft:emerald")
+    rig.send(at, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let click = click_slot(rig.clients[at].container, rig.clients[at].state_id, 2, 0, QUICK_MOVE)
+    rig.send(at, click)
+    let query = String(#"data get entity @e[tag=miss,limit=1] "calcite:reserved_offers""#)
+    map_answered(mut rig, query)
+    let offers = answer(mut rig, "data get entity @e[tag=miss,limit=1] Offers")
+    assert(offers.contains("minecraft:cookie") and not offers.contains("minecraft:compass") and not offers.contains("_map"), "missing fallback or blank map: {offers}")
+    assert(not answer(mut rig, "data get entity @e[tag=miss,limit=1] Offers.Recipes[2]").contains("sell"), "duplicate fallback: {offers}")
+    rig.console("kill @e[tag=miss]")
+    rig.tick()
+}
+
+// The menu reopens after a level-up with a saved map still in flight. Reset
+// before the worker answers. Level four itself has no maps.
+fn reset_pending(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 200 2.5 {Tags:["waiting"],NoAI:1b,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","3":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:ocean_monument_map",count:1},"calcite:map_trade":"minecraft:cartographer/3/emerald_and_compass_ocean_monument_map","calcite:unlocked":1b}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let query = String(#"data get entity @e[tag=waiting,limit=1] "calcite:reserved_offers""#)
+    assert(answer(mut rig, query.copy()).contains("calcite:unlocked"), "missing waiting map")
+    _ = request(mut rig, at, 1)
+    assert(not answer(mut rig, query).contains("calcite:map_trade"), "reset kept a waiting map")
+    let offers = answer(mut rig, "data get entity @e[tag=waiting,limit=1] Offers")
+    assert(offers.contains("minecraft:cookie") and not offers.contains("ocean_monument_map"), "reset added an old map: {offers}")
+    rig.console("kill @e[tag=waiting]")
+    rig.tick()
+}
+
+// Raising the level via /data does not perform the trade that unlocks a batch.
+fn skipped_level(rig: mut Rig, at: usize) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["skip"],NoAI:1b,VillagerData:{profession:"minecraft:cartographer",type:"minecraft:plains",level:4},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]},"calcite:reserved_offers":{profession:"minecraft:cartographer","5":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:woodland_mansion_map",count:1},"calcite:map_trade":"minecraft:cartographer/5/emerald_and_compass_woodland_mansion_map"},{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:cookie",count:1}}]}}"#)
+    rig.tick()
+    rig.console("data modify entity @e[tag=skip,limit=1] VillagerData.level set value 5")
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    for _ in 0..10 { rig.tick() }
+    let query = String(#"data get entity @e[tag=skip,limit=1] "calcite:reserved_offers""#)
+    let kept = answer(mut rig, query.copy())
+    assert(kept.contains("calcite:map_trade") and kept.contains("minecraft:cookie"), "partially unlocked: {kept}")
+    _ = request(mut rig, at, 1)
+    assert(not answer(mut rig, query).contains("calcite:map_trade"), "reset kept an obsolete reservation")
+    rig.console("kill @e[tag=skip]")
+    rig.tick()
+}
+
+fn level_up(rig: mut Rig, at: usize, scenario: str) {
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["promote"],NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10}]},"calcite:reserved_offers":{profession:"minecraft:farmer","2":[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:nether_star",count:1}}]}}"#)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    if scenario == "profession" {
+        rig.console(#"data modify entity @e[tag=promote,limit=1] VillagerData.profession set value "minecraft:librarian""#)
+    } else if scenario == "invalid" {
+        rig.console(#"data modify entity @e[tag=promote,limit=1] "calcite:reserved_offers"."2"[0].sell.id set value "gone:coin""#)
+    }
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.console("give Trader minecraft:emerald")
+    rig.send(at, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let menu = rig.clients[at].container
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, 2, 0, QUICK_MOVE))
+    rig.tick()
+    let level = answer(mut rig, "data get entity @e[tag=promote,limit=1] VillagerData.level")
+    assert(level.ends_with(": 2"), "{scenario}: did not level up: {level}")
+    let offers = answer(mut rig, "data get entity @e[tag=promote,limit=1] Offers.Recipes")
+    assert(offers.contains("minecraft:nether_star") == (scenario == "kept"), "{scenario}: {offers}")
+    assert(not offers.contains("gone:coin"), "{scenario}: {offers}")
+    if scenario == "profession" { assert(not offers.contains("minecraft:diamond"), "used farmer trades: {offers}") }
+    if scenario == "invalid" { assert(offers.contains("minecraft:diamond"), "missing fallback: {offers}") }
+    rig.console("kill @e[tag=promote]")
+    rig.tick()
 }
 
 fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, List<u8>) {
@@ -150,7 +679,12 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
                 let d = mut rig.server.driver.value else panic("missing trades host")
                 panic("the replacement was not installed: {offer}; {traces(d.host.take_notices())}")
             }
-            rig.console(String("give Trader minecraft:emerald"))
+            let price = answer(mut rig, String("data get entity @e[tag=trade_fixture,limit=1] Offers.Recipes[0].specialPrice"))
+            assert(price.ends_with(": -1"), "wrong special price: {price}")
+            preview(mut rig, a)
+            // Pay exactly the five items quoted by the wrapper, four plus
+            // two for demand less the one from the provider.
+            rig.console(String("give Trader minecraft:emerald 5"))
             rig.send(a, packet(ServerboundSelectTrade { item: 0 }, State.Play))
             rig.tick()
             let menu = rig.clients[a].container
@@ -168,6 +702,19 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
         rig.console("kill @e[type=minecraft:{species}]")
         rig.tick()
     }
+    rig.console(#"summon villager 0.5 -60 2.5 {Tags:["high"],NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:2147483647},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1}}]}}"#)
+    rig.tick()
+    let high = rig.clients[a].seen[rig.clients[a].seen.len() - 1]
+    rig.send(a, packet(ServerboundInteract { entity_id: high, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    _ = request(mut rig, a, 1)
+    assert(request(mut rig, a, 0) == some([0u8]), "no future offers above master")
+    rig.console("kill @e[tag=high]")
+    rig.tick()
+    cartographer(mut rig, a)
+    missed_maps(mut rig, a)
+    skipped_level(mut rig, a)
+    for scenario in ["kept", "profession", "invalid"] { level_up(mut rig, a, scenario) }
     let logs = if let d = mut rig.server.driver.value { traces(d.host.take_notices()) } else { panic("missing trades host") }
     let log = if record {
         _ = rig.server.take_logs()
@@ -177,10 +724,68 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
     return (logs, log)
 }
 
+// Another map claimed the first start while the worker was sampling biomes.
+// Feed both answers through the recording to make the race deterministic.
+fn claimed_map() {
+    var recording = Link.record(Net.new()!)
+    for x in [32, 64] {
+        _ = recording.locate_came(LocateStage.TradeStart, some(LocateCame.Late))
+        let found = Nearest { at: some((x, 64, 0)), chunk: some((x >> 4, 0)), structure: "minecraft:mansion" }
+        _ = recording.locate_came(LocateStage.TradeSearch, some(LocateCame.Found(found)))
+        var samples = List<i32>()
+        for _ in 0..16384 { samples.push(1) }
+        _ = recording.trade_biomes(some(samples))
+    }
+    recording.halt()
+    var replay = Link.replay(recording.take_log())!
+    var level = Level.new(2, 2)
+    level.map_loan = some(MapLoan { maps: Maps {}, dimension: "minecraft:overworld", watery: [], ids: Drawn.alone(-1) })
+    let ask = ExploreAsk { destination: "minecraft:mansion", x: 0, y: 64, z: 0, radius: 100, skip: true, zoom: 2 }
+    var job = level.start_trade_map(ask, mut replay)!
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected biome request")
+    level.claim_start(2, 0, "minecraft:mansion")
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected retry")
+    assert(level.poll_trade_map(mut job, mut replay) == none, "expected new biome request")
+    let map = level.poll_trade_map(mut job, mut replay) else panic("retry did not finish")
+    assert(map.found and map.x == 64 and map.map == 0, "wrong target or extra allocation")
+}
+
+// A real structure and biome search must deliver the same packets on replay without workers.
+fn replay_map(normal: Vanilla, dir: String) {
+    let net = Net.new()!
+    var server = mob_server(normal, Link.record(net), join(dir.copy(), "map-world"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(normal, dir.copy(), "map-native", "native", false))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.join(String("Trader"))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -2 199 -2 2 199 4 stone")
+    rig.console("tp Trader 0.5 200 0.5 0 0")
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "trade_test:preview".to_bytes() }, State.Play))
+    rig.tick()
+    reset_pending(mut rig, at)
+    cartographer(mut rig, at, true)
+    let pixels = rig.server.map_colors_snapshot(0)
+    assert(pixels.len() == 16384, "missing mansion map pixels")
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    var replay = mob_server(normal, Link.replay(log)!, join(dir.copy(), "map-replay"))
+    replay.install_plugins(host(normal, dir, "map-back", "native", true))
+    let result = replay.replay_all()
+    assert(result.same(), "map replay differs: {result.to_string()}")
+    assert(replay.map_colors_snapshot(0) == pixels, "replayed map colors differ")
+    println("ok mansion map replay")
+}
+
 fn exercise(dir: String) {
     let original = unsafe { workers() }
     set_workers(1)
-    let v = load_vanilla_data()
+    claimed_map()
+    let boot = VanillaBoot.load()
+    let v = boot.world()
+    replay_map(boot.world_with(boot.registries, none, true), dir.copy())
     let (logs, log) = scene(v, dir.copy(), "native", true)
     for line in ["trade_test trade replaced", "trade_test trade vanilla", "trade_test trade malformed", "trade_wrap trade wrapped", "trade_wrap trade rejected answer"] {
         assert(logs.contains(String(line)), "missing {line}: {logs}")
@@ -212,7 +817,7 @@ pub fn main() {
     make_dir_all(dir.copy())!
     copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
     fixtures(dir.copy(), calx.copy(), false)
-    if which("wasm-ld") != none { fixtures(dir.copy(), calx, true) }
+    if has_wasm_ld() { fixtures(dir.copy(), calx, true) }
     let child = Command.new(current_exe()).arg("plugin_trades").env("CALCITE_TRADE_FIXTURES", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     print("{child.text()}")

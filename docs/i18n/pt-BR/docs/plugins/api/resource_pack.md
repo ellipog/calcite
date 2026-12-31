@@ -1,6 +1,6 @@
 ---
 title: Pacotes de recursos
-description: Funções de calcite_v1 do grupo de pacotes de recursos.
+description: Publique pacotes de recursos a partir de um plugin e obtenha o endereço de onde cada jogador os baixa.
 ---
 
 # Pacotes de recursos
@@ -11,11 +11,11 @@ Pacotes que um plugin publica com o servidor em execução e o endereço de onde
 
 ## resource_pack_publish
 
-Publica um pacote de recursos para os jogadores baixarem, fora do tick. O Calcite lê ou compacta o pacote, verifica se é um zip com um `pack.mcmeta` na raiz, calcula o hash e guarda uma cópia própria, então mudanças posteriores nos arquivos do plugin não alteram o que é servido. O pacote já está no ar quando o callback é executado e continua no ar até ser retirado, substituído ou o plugin ser descarregado. Uma recarga ao vivo e um reinício a quente o mantêm. Publique-o de novo após uma inicialização normal. Publicar o mesmo nome outra vez substitui o pacote quando o novo está pronto e, se falhar, mantém o antigo. O pacote não é oferecido a nenhum jogador: passe a eles o endereço de `resource_pack_url`. Um pacote pode ter 64 MiB, e um plugin pode ter 128 pacotes com 512 MiB no total. Retorna `denied` para um caminho fora da pasta ou com 256 operações em andamento.
+Publica um pacote de recursos para os jogadores baixarem, fora do tick. O Calcite lê ou compacta o pacote, verifica se é um zip com um `pack.mcmeta` na raiz, calcula o hash e guarda uma cópia própria, então mudanças posteriores nos arquivos do plugin não alteram o que é servido. O pacote já está no ar quando o callback é executado e continua no ar até ser retirado, substituído ou o plugin ser descarregado. Uma recarga ao vivo e um reinício a quente o mantêm. Publique-o de novo após uma inicialização normal. Publicar o mesmo nome outra vez substitui o pacote quando o novo está pronto e, se falhar, mantém o antigo. O pacote não é oferecido a nenhum jogador: passe a eles o endereço de `resource_pack_url`. Um pacote pode ter 250 MiB, o máximo que um cliente baixa, e um plugin pode ter 128 pacotes com 1 GiB no total. Retorna `denied` para um caminho fora da pasta ou com 256 operações em andamento.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global | nenhuma | `resource_packs` | independente da versão do protocolo |
+| 249 | 1.8 | region, global, server, live | nenhuma | `resource_packs` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
@@ -25,7 +25,7 @@ int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, 
 | --- | --- | --- |
 | `name` | `str` | O nome que o plugin dá ao pacote: de 1 a 64 caracteres entre `a` e `z`, `0` e `9`, `_`, `-` e `.`; caso contrário, `bad_argument`. |
 | `source` | [`enum:PackSource`](types.md#packsource) | A partir do que criá-lo. |
-| `data` | `bytes` | Para `file` e `folder`, o caminho em UTF-8 relativo a `plugins/<id>/files/`. Para `zip`, o zip. Para `entries`, o composto. |
+| `data` | `bytes` | Para `file` e `folder`, o caminho em UTF-8 relativo a `plugins/<id>/files/`. Para `bundle`, o relativo a `assets/`. Para `zip`, o zip. Para `entries`, o composto. |
 | `file_name` | `str` | O nome com que um navegador salva o pacote, ou vazio para `<name>.zip`. Caracteres que não sejam letras ASCII, dígitos, espaços e `._-()+` viram `_`. |
 | `callback` | `u32` | O número do callback que o `on_call` do plugin recebe ao terminar. `async_result` então dá um composto NBT sem nome: `ok` e `name`, e depois `sha1` (String, hexadecimal em minúsculas), `size` (Long) e `path` (String, `/<sha1>.zip`), ou `error`. |
 
@@ -37,7 +37,7 @@ Retira um dos pacotes publicados por este plugin, ou todos. No escopo de região
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global | nenhuma | `resource_packs` | independente da versão do protocolo |
+| 250 | 1.8 | region, global, server, live | nenhuma | `resource_packs` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -55,7 +55,7 @@ Lista por nome os pacotes publicados por este plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global, net | nenhuma | `resource_packs` | independente da versão do protocolo |
+| 251 | 1.8 | region, global, net, server, live | nenhuma | `resource_packs` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ O endereço de onde um jogador baixa um dos pacotes deste plugin. É `plugin-res
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global, net | nenhuma | `resource_packs` | independente da versão do protocolo |
+| 252 | 1.8 | region, global, net, server, live | nenhuma | `resource_packs` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

@@ -1,11 +1,11 @@
 ---
-title: Jugar con amigos
-description: Deja que otros entren en tu servidor desde la misma red o por internet, y qué comprobar cuando no pueden.
+title: Servidor de Minecraft para jugar con amigos
+description: Aloja un servidor de Minecraft en tu propio ordenador para jugar con amigos, en la misma wifi o por internet abriendo un puerto, y qué comprobar cuando no pueden entrar.
 ---
 
-# Jugar con amigos
+# Servidor de Minecraft para jugar con amigos
 
-A un servidor en tu propio ordenador se entra desde ese ordenador con `localhost`. Los demás necesitan su dirección y paso por el firewall y el router. Todos necesitan Minecraft: Java Edition en la versión que muestra el servidor al iniciarse. Si tu servidor tiene un `server-port` distinto de 25565, usa ese en estos pasos y ponlo detrás de la dirección, como en `192.168.1.20:25570`.
+Puedes tener un servidor de Minecraft en tu propio ordenador y jugar en él con amigos. [Primeros pasos](start.md) explica cómo instalarlo. A un servidor en tu propio ordenador se entra desde ese ordenador con `localhost`. Los demás necesitan su dirección y paso por el firewall y el router. Todos necesitan Minecraft: Java Edition en la versión que muestra el servidor al iniciarse. Si tu servidor tiene un `server-port` distinto de 25565, usa ese en estos pasos y ponlo detrás de la dirección, como en `192.168.1.20:25570`.
 
 ## En la misma red {#on-the-same-network}
 

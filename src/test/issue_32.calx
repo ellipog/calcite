@@ -4,23 +4,23 @@
 /// 3. `CartLoot.table: Shared<String>`, `Minecart.detector_output` unlooted fast path,
 ///    `Entities.hopper_world_back_carts`, and `Entities.cart_output_of`
 /// 4. `RestStore.block_entity_at`, one block entity read out of a held rest by its place
-/// 5. `ItemCodecs.shared_default`, an item's default components found from the shared ones
+/// 5. `ItemCodecs.bind_defaults`, an item's default components found from the shared ones and its own
 /// 6. `ItemCodecs.has_enchantments` & `Entities.mob_wears_enchanted`
 /// 7. `Entities.fast_hard_boxes` collider fast path (0, 1, 2+, >64, dead/hidden/riding)
 /// 8. In-place mob pushing (`push_pair`, `mob_pushable`, `pushed_by_player`)
 module test.issue_32
 
-import nbt.snbt.{parse_compound}
+import nbt.snbt.{parse, parse_compound}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import server.log.{Entry}
 import server.play.{block_states}
-import storage.chunk.{ChunkRest, PackedRest, RestStore}
+import storage.chunk.{ChunkRest, PackedRest, RestStore, packed_block_entities}
 import test.support.hostile.{load_vanilla_data}
 import world.attributes.{Wearing}
-import world.block_entity_updates.{place_of}
+import world.block_entity_updates.{kind_of, place_of}
 import world.boat.{Boat}
 import world.body.{BodyFacts, EntitySound}
 import world.collision.{Aabb, CollisionBlocks}
@@ -112,6 +112,7 @@ pub fn main() {
     check(after.n > 0 and after.loot == none, String("cart_output_of reflects unpacked items and cleared loot_table"))
 
     block_entity_lookup()
+    rest_indexes()
     item_defaults(v.registries)
     enchantment_checks(v.registries, lf, mf)
     collider_fast_path(lf, mf)
@@ -179,6 +180,83 @@ fn block_entity_lookup() {
             }
         }
     }
+    // The stubs have each one's place and type, and nothing else, in the same order.
+    for k in [3i64, 4i64, 5i64, 6i64, 7i64] {
+        let whole = store.block_entities(k)
+        let stubs = store.block_entity_stubs(k)
+        check(stubs.len() == whole.len(), "chunk {k} has {stubs.len()} stubs of {whole.len()}")
+        for i in 0..whole.len() {
+            check(place_of(stubs[i]) == place_of(whole[i]) and kind_of(stubs[i]) == kind_of(whole[i]), "stub {i} of chunk {k} is another's")
+            if let Tag.Compound(tags) = stubs[i] { check(tags.len() <= 4, "stub {i} of chunk {k} has more than its place and type") }
+        }
+    }
+    // Without the items of chests alone, each is what reading it whole gives, in the same order.
+    for k in [3i64, 4i64, 5i64, 6i64, 7i64] {
+        var want = List<Tag>()
+        for t in store.block_entities(k) {
+            var tag = t.copy()
+            if kind_of(t) == some(String("minecraft:chest")) {
+                if let Tag.Compound(tags) = mut tag { _ = tags.remove("Items") }
+            }
+            want.push(tag)
+        }
+        check(store.block_entities_without_items(k, |id| id == "minecraft:chest") == want, "chunk {k} without its chests' items")
+        check(store.block_entities_without_items(k, |_| false) == store.block_entities(k), "chunk {k} with every item kept")
+    }
+    // One with a key Java writes another way than UTF-8 is read whole.
+    var emoji = ChunkRest.empty(24)
+    emoji.block_entities.push(parse_compound(String("\{id:\"minecraft:chest\",x:1,y:2,z:3,Items:[\{Slot:0b\}],\"😀\":1\}"))!)
+    store.put(8, PackedRest.of(emoji))
+    check(store.block_entities_without_items(8, |_| true) == store.block_entities(8), String("a chest with an odd key isn't read whole"))
+    // `any_block_entity` is asked about the types reading all of them gives, one at a time and in
+    // turn, not those of what they hold, and no more once it's had one it wants.
+    for k in [3i64, 4i64, 5i64, 6i64, 7i64] {
+        var want = List<String>()
+        for t in store.block_entities(k) {
+            if let id = kind_of(t) { want.push(id) }
+        }
+        var asked = List<String>()
+        check(not store.any_block_entity(k, |id| {
+            asked.push(id.copy())
+            false
+        }), "chunk {k} has a type that isn't wanted")
+        check(asked == want, "the types of chunk {k}: {asked}, not {want}")
+        for id in want {
+            check(store.any_block_entity(k, |other| other == id), "chunk {k} has no {id}")
+        }
+        check(not store.any_block_entity(k, |other| other == "minecraft:zombie" or other == "minecraft:stone"), "chunk {k} has the type of something held")
+        var times = 0
+        _ = store.any_block_entity(k, |_| {
+            times += 1
+            true
+        })
+        check(times == i32.wrap(want.len()).min(1), "chunk {k} was asked about {times} types with the first one wanted")
+    }
+    // One alone in its chunk, with none beside it to be found in its place, too small to be packed
+    // any tighter, after others in the store; and one whose type is missing, a number or empty.
+    var lone = RestStore()
+    lone.put(1, PackedRest.of(rest))
+    let kinds = ["beacon", "jukebox", "bell", "sculk_sensor", "sculk_shrieker", "chest"]
+    for i in 0..kinds.len() {
+        var one = ChunkRest.empty(24)
+        one.block_entities.push(parse_compound("\{id:\"minecraft:{kinds[i]}\",x:{i},y:1,z:2\}")!)
+        lone.put(10 + i64.wrap(i), PackedRest.of(one))
+    }
+    for text in ["\{x:1,y:2,z:3\}", "\{id:5,x:1,y:2,z:3\}", "\{id:\"\",x:1,y:2,z:3\}", "\{id:[\"minecraft:bell\"],x:1,y:2,z:3\}", "\{idx:\"minecraft:bell\",held:\{id:\"minecraft:bell\"\},x:1,y:2,z:3\}"] {
+        var odd = ChunkRest.empty(24)
+        odd.block_entities.push(parse_compound(text)!)
+        lone.put(30, PackedRest.of(odd))
+        check(not lone.any_block_entity(30, |id| id == "minecraft:bell"), "{text} is a bell")
+        odd.block_entities.push(parse_compound("\{id:\"minecraft:bell\",x:4,y:5,z:6\}")!)
+        lone.put(30, PackedRest.of(odd))
+        check(lone.any_block_entity(30, |id| id == "minecraft:bell"), "the bell after {text} was missed")
+    }
+    for i in 0..kinds.len() {
+        for wanted in kinds {
+            let has = lone.any_block_entity(10 + i64.wrap(i), |id| id == "minecraft:{wanted}")
+            check(has == (wanted == kinds[i]), "a lone {kinds[i]} is a {wanted}: {has}")
+        }
+    }
     let Tag.Compound(last) = store.block_entity_at(3, 1, 2, 3) ?? Tag.End else panic("issue_32: block_entity_at found nothing at 1,2,3")
     check(last["id"] == Tag.Str(String("minecraft:hopper")), String("block_entity_at isn't the last of two at a place"))
     check(store.block_entity_at(3, -20, -64, -1) != none and store.block_entity_at(4, 4, 5, 6) != none, String("block_entity_at missed one"))
@@ -200,13 +278,66 @@ fn block_entity_lookup() {
     nan_store.put(3, PackedRest.of(nan_rest))
     let nan_at = nan_store.block_entity_at(3, 0, 0, 0) ?? panic("issue_32: block_entity_at missed a NaN place")
     check(place_of(nan_at) == some(BlockPos { x: 0, y: 0, z: 0 }), String("block_entity_at read a NaN place differently"))
-    check(store.has_block_entities(4) and not store.has_block_entities(6), String("RestStore.put caches be_offs/no_be_keys for non-meta_ready rests"))
+    check(store.has_block_entities(4) and not store.has_block_entities(6), String("RestStore.put missed block entity presence in a repacked rest"))
 }
 
-// 5. Once `bind_defaults` has read the default components every item shares and what each item's
-//    patch names, each item's default component is the one its defaults' JSON reads as, for every
-//    item and every component any item has by default, and one none has; and a stack's component,
-//    its own or its item's, is as it is without them read.
+// A rest's serial and its block entity offset stay valid when storage moves or the
+// trailing entities are taken. Only putting a new rest gives the key a new serial.
+fn rest_indexes() {
+    let chest = parse_compound("\{id:\"minecraft:chest\",x:1,y:2,z:3\}")!
+    let empty = PackedRest.of(ChunkRest.empty(64))
+    for compressed in [false, true] {
+        var store = RestStore()
+        // Leave over 64 KiB before the test rest, enough to force compaction on removal.
+        for i in 0..1024 { store.put(i64(i), empty.copy()) }
+        let before = store.held()
+        var rest = ChunkRest.empty(24)
+        rest.post_processing[0] = some([1i16])
+        rest.entities.push(parse_compound("\{id:\"minecraft:pig\"\}")!)
+        rest.block_entities.push(chest.copy())
+        if compressed {
+            for _ in 0..32 { rest.block_entities.push(chest.copy()) }
+        }
+        let packed = PackedRest.of(rest)
+        let size = packed.len()
+        store.put(-1, packed)
+        let serial = store.serial(-1)!
+        check((store.held() - before < size) == compressed, String("unexpected rest compression"))
+        let bytes = store.block_entity_bytes(-1)!
+        check(packed_block_entities(bytes) == rest.block_entities, String("wrong packed block entities"))
+        check(store.take_entities(-1) == rest.entities, String("wrong trailing entities"))
+        check(store.take_marks(-1) == rest.post_processing, String("wrong marks"))
+        for i in 0..1024 { _ = store.take(i64(i)) }
+        check(store.held() < before / 2 and store.serial(-1) == some(serial), String("moving a rest changed its serial"))
+        check(store.block_entity_bytes(-1) == some(bytes) and store.block_entities(-1) == rest.block_entities, String("moving a rest changed its block entities"))
+        check(store.block_entity_at(-1, 1, 2, 3) == some(chest.copy()), String("lost chest after moving a rest"))
+        let repacked = store.copied(-1)!
+        store.put(-1, empty.copy())
+        check(store.serial(-1)! != serial and not store.has_block_entities(-1), String("replacement kept stale block entities"))
+        check(store.with_block_entities().is_empty() and store.block_entity_bytes(-1) == none and store.block_entities(-1).is_empty(), String("empty rest kept an offset"))
+        store.put(-1, repacked)
+        check(store.with_block_entities() == [-1i64] and store.block_entities(-1) == rest.block_entities, String("repacked rest lost its offset"))
+        let replaced = store.serial(-1)!
+        _ = store.take(-1)
+        check(store.serial(-1) == none and store.block_entity_at(-1, 1, 2, 3) == none, String("removed rest kept an index"))
+        store.shrink_idle()
+        store.put(-1, empty.copy())
+        check(store.serial(-1)! != replaced and not store.has_block_entities(-1), String("an idle store reused an old rest"))
+    }
+}
+
+// `t` as NBT, which has its compounds' order in it too.
+fn written(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_any(mut out)!
+    return out
+}
+
+// 5. Once `bind_defaults` has read the default components every item shares and each item's own
+//    patch of them, each item's default components, together in their order and one by one, are
+//    what its defaults' JSON reads as, for every item and every component any item has by default,
+//    and one none has (CAL-2683); and a stack's component, its own or its item's, is as it is
+//    without them read.
 fn item_defaults(registries: Shared<Registries>) {
     var items = ItemCodecs.new(registries.copy())
     items.bind_defaults()
@@ -217,11 +348,14 @@ fn item_defaults(registries: Shared<Registries>) {
         ids.push(e.to_string())
     }
     check(ids.len() > 1000, String("too few items"))
+    check(items.own_defaults_for_test() == ids.len(), "{items.own_defaults_for_test()} of {ids.len()} items' default components read")
     var all = List<JavaHashMap<String, Tag>>()
     var names = List<String>()
     names.push(String("minecraft:custom_name"))
     for id in ids {
-        let d = items.default_components(id.copy())
+        let d = plain.default_components(id.copy())
+        let bound = items.default_components(id.copy())
+        check(written(Tag.Compound(bound)) == written(Tag.Compound(d.copy())), "{id}'s default components aren't as their JSON reads")
         for (n, _) in d {
             if not names.contains(n) {
                 names.push(n.copy())
@@ -246,6 +380,8 @@ fn item_defaults(registries: Shared<Registries>) {
         parse_compound("\{id:\"minecraft:player_head\",count:1\}")!,
         parse_compound("\{id:\"minecraft:stone\",count:64\}")!,
         parse_compound("\{id:\"minecraft:potion\",count:1\}")!,
+        parse_compound("\{id:\"iron_chestplate\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:no_such_item\",count:1\}")!,
     ]
     let asked = ["minecraft:enchantments", "minecraft:max_damage", "minecraft:damage", "minecraft:max_stack_size", "minecraft:equippable", "minecraft:custom_name", "minecraft:item_model", "minecraft:item_name", "minecraft:rarity", "minecraft:potion_contents"]
     for s in stacks {
@@ -255,6 +391,28 @@ fn item_defaults(registries: Shared<Registries>) {
             }
         }
     }
+    // Whether a stack may have `mob_visibility`, asked before it's looked up: each item's by default,
+    // and one of its own on an item without it, but none where nothing says so.
+    var masked = 0usize
+    for id in ids {
+        let stack = parse("\{id:\"{id}\"\}")!
+        let has = plain.component(stack.copy(), String("minecraft:mob_visibility")) != none
+        if has { masked += 1 }
+        check(items.may_mask(stack) == has, "{id} is said to have mob_visibility or not when it's otherwise")
+        check(not has or plain.may_mask(stack), "{id}'s mob_visibility is missed before the defaults are read")
+    }
+    check(masked > 0, String("no item has mob_visibility"))
+    let given = parse("\{id:\"minecraft:stone\",components:\{\"minecraft:mob_visibility\":\{targeting_entity_types:\"minecraft:zombie\",visibility:0.5f\}\}\}")!
+    check(items.may_mask(given), String("a stack's own mob_visibility is missed"))
+    // An item whose own ones name a tag that isn't there, as none is in the built-in registries alone:
+    // those every item shares are still told.
+    var few = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    few.bind_defaults()
+    check(few.own_defaults_for_test() > 1000 and few.own_defaults_for_test() < ids.len(), "{few.own_defaults_for_test()} items' default components read without tags")
+    for n in ["minecraft:enchantments", "minecraft:lore"] {
+        check(few.default_component(String("minecraft:diamond_sword"), String(n)) == items.default_component(String("minecraft:diamond_sword"), String(n)), "a sword without its tags lost its {n}")
+    }
+    check(few.default_component(String("minecraft:diamond_sword"), String("minecraft:repairable")) == none, String("a sword without its tags can be repaired"))
 }
 
 // 6. `ItemCodecs.has_enchantments` matches `not enchantments(stack).is_empty()` across stack shapes
@@ -277,6 +435,7 @@ fn enchantment_checks(registries: Shared<Registries>, lf: LivingFacts, mf: MobFa
         let fast = items.has_enchantments(stacks[i])
         let full = not items.enchantments(stacks[i]).is_empty()
         check(fast == full, "has_enchantments mismatch on stack {i}: fast={fast} full={full}")
+        check(items.is_enchanted(stacks[i]) == full, "is_enchanted mismatch on stack {i}: full={full}")
     }
     check(not items.has_enchantments(stacks[0]), String("plain sword must not be enchanted"))
     check(items.has_enchantments(stacks[1]) and items.has_enchantments(stacks[2]), String("sharpness sword must be enchanted"))

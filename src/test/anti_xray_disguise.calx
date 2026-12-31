@@ -3,7 +3,7 @@
 /// on a scene of every way it does (walled in granite and in sand, beside a dark pocket, in a
 /// tunnel the sky's light comes in dimmed, beside andesite and granite, a ladder), the disguise
 /// is the block the decoded packet holds there, and for each block the packet sends as it is,
-/// there's none.
+/// there's none. The same for the chunks of a flat world of rock, which none may have written to.
 module test.anti_xray_disguise
 
 import plugin.mining_views.{VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL, VIEW_UNKNOWN}
@@ -14,11 +14,13 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
+import server.flat_settings.{FlatSettings}
 import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.mining_samples.{mining_chunk_samples}
+import server.sending.{ChunkReveal, encode_pending}
 import std.palette.{BitStorage}
 import storage.chunk.{ChunkFormat}
-import world.anti_xray.{defaults}
+import world.anti_xray.{Config, Scratch, defaults}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -42,7 +44,7 @@ fn full(name: String) -> Identifier {
 }
 
 // The built-in registries, and plains as the one biome, in a world from y -64 to 320.
-fn context() -> ChunkContext {
+fn context(table: BlockStates) -> ChunkContext {
     var builtin = List<Registry>()
     let names = builtin_names()
     for i in 0..names.len() {
@@ -55,7 +57,7 @@ fn context() -> ChunkContext {
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
-    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    return ChunkContext { format: made, table: table.copy(), min_section: -4, sections: 24, sky_light: true }
 }
 
 fn flat_world() -> FlatWorld {
@@ -88,17 +90,21 @@ fn facts() -> Facts {
 
 // A flat level, its spawn's chunks full and given the facts, hiding the Overworld's blocks.
 fn flat_level(f: Facts, scatter: bool = false, veins: bool = false) -> Level {
-    var level = Level.new(10, 10)
-    level.ground(flat_chunk())
-    level.open(none, context(), none)
-    level.set_dimension(0, String("minecraft:overworld"))
     // With `hide-ores-raycast`, whose watches hide blocks again; without it nothing open is
     // hidden, so there's nothing to hide again (D2490).
     var config = defaults(String("minecraft:overworld"), [])
     config.ray = true
     config.scatter = scatter
     config.veins = veins
-    level.set_anti_xray(some(config))
+    return level_of(f, flat_chunk(), BlockStates.new([1], [1], 1), some(config))
+}
+
+fn level_of(f: Facts, ground: own FlatChunk, table: BlockStates, config: own Config?) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(ground)
+    level.open(none, context(table), none)
+    level.set_dimension(0, String("minecraft:overworld"))
+    level.set_anti_xray(config)
     let spawn = ChunkPos { x: 0, z: 0 }
     level.load_spawn(spawn)
     let reach = SPAWN_RADIUS + 1
@@ -161,7 +167,10 @@ fn bytes_of(p: ChunkPacket) -> List<u8> {
 fn sent(level: mut Level, pos: ChunkPos, keep: bool, registry: u32) -> Sent {
     // Its light brought up to date first, as the sky's light decides what's hidden.
     level.pump()
-    let packet = bytes_of(level.packet(pos, flat_world(), keep))
+    return decoded(bytes_of(level.packet(pos, flat_world(), keep)), pos, registry)
+}
+
+fn decoded(packet: List<u8>, pos: ChunkPos, registry: u32) -> Sent {
     var r = Reader.new(packet.copy())
     _ = r.varint()!
     let p = ClientboundLevelChunkWithLight.read(mut r)!
@@ -178,7 +187,7 @@ fn sent(level: mut Level, pos: ChunkPos, keep: bool, registry: u32) -> Sent {
         let xz = i32(be.packed_xz)
         entities.push((pos.x * 16 + (xz >> 4), i32(be.y), pos.z * 16 + (xz & 15)))
     }
-    let decoded = Sent { sections: sections, entities: entities }
+    let read = Sent { sections: sections, entities: entities }
     // Compare the small observer sample to the independent, complete packet
     // reader. Straddle both horizontal boundaries and two palette sections.
     for (local_x, y, local_z, count) in [(7, -48, 7, 27), (0, -49, 0, 12), (16, -48, 7, 9), (-2, -48, 7, 0)] {
@@ -188,10 +197,10 @@ fn sent(level: mut Level, pos: ChunkPos, keep: bool, registry: u32) -> Sent {
         for (x, height, z, shown) in sample {
             check(not seen.contains((x, height, z)), "duplicate sample")
             seen.insert((x, height, z))
-            check(u32.wrap(shown) == decoded.block(x, height, z), "sample disagrees with packet at {x}, {height}, {z}")
+            check(u32.wrap(shown) == read.block(x, height, z), "sample disagrees with packet at {x}, {height}, {z}")
         }
     }
-    return decoded
+    return read
 }
 
 // A paletted container of `size` entries, as a chunk packet sends it.
@@ -354,8 +363,195 @@ fn kept_packets() {
     println("ok kept packets")
 }
 
+// A flat world's layers from y -64: ores in deepslate and in stone, chests and amethyst on the
+// walls of a dark gap, and more rock up to y 0; then grass, or an ore under glass.
+fn rock(f: Facts, glass: bool) -> List<u32> {
+    var layers: List<u32> = [named(f, "bedrock")]
+    for (name, many) in [("deepslate", 20), ("diamond_ore", 1), ("deepslate", 14), ("budding_amethyst", 1), ("air", 2), ("chest", 1), ("stone", 14), ("infested_stone", 1), ("stone", 3), ("iron_ore", 1), ("cobblestone", 1)] {
+        for _ in 0..many { layers.push(if name == "air" { AIR_STATE } else { named(f, name) }) }
+    }
+    for name in if glass { ["gold_ore", "glass", "glass"] } else { ["dirt", "dirt", "grass_block"] } { layers.push(named(f, name)) }
+    return layers
+}
+
+fn packets_of(level: mut Level, flat: FlatWorld, pos: ChunkPos, what: String) -> List<u8> {
+    level.pump()
+    let now = bytes_of(level.packet(pos, flat, false))
+    let later = match level.packet_deferred(pos, flat, false) {
+        ChunkPacket.Pending(p) => {
+            var (buf, scratch, reveals) = (List<u8>(), Scratch(), List<ChunkReveal>())
+            encode_pending(Shared(p), mut buf, mut scratch, mut reveals)
+        },
+        ChunkPacket.Plain(b) => b,
+        _ => panic("{what}: a packet not kept was shared"),
+    }
+    check(now == later, "{what}: the packet made on a codec thread is another")
+    return now
+}
+
+// Every block of the chunk at `pos` sent as the level says it's sent, and how many as another.
+fn agrees(level: mut Level, flat: FlatWorld, pos: ChunkPos, registry: u32, what: String) -> i32 {
+    let p = decoded(packets_of(mut level, flat, pos, what.copy()), pos, registry)
+    var hidden = 0
+    for y in -64..4 {
+        for z in pos.z * 16..pos.z * 16 + 16 {
+            for x in pos.x * 16..pos.x * 16 + 16 {
+                let real = level.read_block(x, y, z) ?? AIR_STATE
+                let sent_as = p.block(x, y, z)
+                // It's asked of the chunk's own light, and a packet lets the sky in over its side too.
+                let lit = x == pos.x * 16 and level.light_at(true, x - 1, y, z) == 15
+                let said = if lit { real } else { level.sight_disguise(x, y, z) ?? real }
+                check(said == sent_as, "{what}: the block {real} at {x}, {y}, {z} is sent as {sent_as}, and the level says {said}")
+                if sent_as != real { hidden += 1 }
+            }
+        }
+    }
+    let (first, now, _) = level.packet_evidence()
+    check(first >= -1 and first <= now, "{what}: the packet's time is {first} of {now}")
+    return hidden
+}
+
+// A chunk of a flat world of rock nobody has written to is sent with its ores hidden and its
+// decoys, as the level says it is, and so is one beside a chunk that was.
+fn untouched_rock() {
+    let f = facts()
+    let registry = f.table.len()
+    let ore = named(f, "diamond_ore")
+    for glass in [false, true] {
+        for (name, scatter, veins, ray) in [("ores", false, false, false), ("veins", true, true, false), ("full", true, false, false), ("ores and rays", false, false, true), ("veins and rays", true, true, true), ("full and rays", true, false, true)] {
+            let what = "{name}{if glass { " under glass" } else { "" }}"
+            var flat = FlatWorld.layered(rock(f, glass), 0, f.table, -64, 24)
+            let ground = flat.take_chunk() else panic("the flat world has no chunk")
+            var config = defaults(String("minecraft:overworld"), [])
+            config.ray = ray
+            config.scatter = scatter
+            config.veins = veins
+            var level = level_of(f, ground, f.table, some(config))
+            level.set_flat_light(flat.light())
+            level.trace_presentations(true)
+            let (here, beside) = (ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 })
+            // Each covered ore layer, at least.
+            check(agrees(mut level, flat, here, registry, "{what}, untouched") >= 256 * 2, "{what}: too little is hidden")
+            check(level.packet_evidence().0 >= 0, "{what}: the packet isn't vouched for")
+            // Chunks past those held, as a far view is sent them. Veins are sparse, so a dozen.
+            var (ores, decoys) = (0, 0)
+            for i in 0..12 {
+                let far = ChunkPos { x: 60 + i * 2, z: 60 }
+                let past = decoded(packets_of(mut level, flat, far, "{what}, far"), far, registry)
+                check(level.packet_evidence().0 >= 0, "{what}: the far packet isn't vouched for")
+                for z in far.z * 16..far.z * 16 + 16 {
+                    for x in far.x * 16..far.x * 16 + 16 {
+                        if past.block(x, -43, z) == ore { ores += 1 }
+                        for y in -60..-46 { if past.block(x, y, z) != named(f, "deepslate") { decoys += 1 } }
+                    }
+                }
+            }
+            check(ores < 12 * 128, "{what}: {ores} of the far chunks' diamonds are sent")
+            check((decoys > 0) == scatter, "{what}: {decoys} decoys in the far chunks")
+            // Dug into at its edge, down to the first ore.
+            for y in -9..-1 { set(mut level, 15, y, 5, AIR_STATE) }
+            _ = agrees(mut level, flat, here, registry, "{what}, dug")
+            _ = agrees(mut level, flat, beside, registry, "{what}, beside")
+        }
+    }
+    println("ok untouched rock")
+}
+
+// Ores in a flat world's layers can't be told from the stone they're in, whatever that is: with
+// stone in their place the chunk is sent the same. Rock without any has decoys all the same.
+fn own_stones() {
+    let f = facts()
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) { blocks.add(full(e), none) }
+    let worlds: List<(List<(str, i32)>, str, str, i32)> = [
+        ([("stone", 55)], "stone", "", 0),
+        ([("stone", 28), ("diamond_ore", 1), ("stone", 26)], "stone", "", 0),
+        ([("sandstone", 28), ("diamond_ore", 1), ("sandstone", 26), ("deepslate", 1)], "sandstone", "", 0),
+        ([("deepslate", 14), ("iron_ore", 1), ("deepslate", 14), ("stone", 14), ("diamond_ore", 1), ("stone", 12)], "stone", "deepslate", -34),
+        ([("dirt", 20), ("gold_ore", 1), ("dirt", 12), ("ice", 40)], "dirt", "", 0),
+        ([("deepslate", 28), ("deepslate_diamond_ore", 1), ("deepslate", 26)], "grass_block", "deepslate", -8),
+    ]
+    // What's over the world's top doesn't count.
+    let tall = FlatSettings { layers: [(String("minecraft:stone"), 300), (String("minecraft:dirt"), 1000)], biome: String("minecraft:plains") }
+    check(tall.stones(blocks, f.table, -64, 384).0 == some("minecraft:stone"), "layers past the top counted")
+    // Nor does a layer of no height, which the settings may have.
+    let thin = FlatSettings { layers: [(String("minecraft:deepslate"), 0), (String("minecraft:dirt"), 3)], biome: String("minecraft:plains") }
+    check(thin.stones(blocks, f.table, -64, 384) == (some("minecraft:dirt"), none, 0), "a layer of no height counted")
+    let deepest = FlatSettings { layers: [(String("minecraft:deepslate"), 40)], biome: String("minecraft:plains") }.stones(blocks, f.table, -64, 384)
+    check(deepest.0 == some("minecraft:deepslate") and deepest.1 == deepest.0 and deepest.2 == -24, "deepslate alone isn't its own ground")
+    var deep_ores = List<u32>()
+    for ore in ["deepslate_iron_ore", "deepslate_gold_ore", "deepslate_redstone_ore", "deepslate_lapis_ore", "deepslate_diamond_ore"] { deep_ores.push(named(f, ore)) }
+    for (layers, stone, deep, below) in worlds {
+        var settings = FlatSettings { layers: [(String("minecraft:bedrock"), 1)], biome: String("minecraft:plains") }
+        for (block, height) in layers { settings.layers.push(("minecraft:{block}", height)) }
+        settings.layers.push((String("minecraft:grass_block"), 1))
+        let got = settings.stones(blocks, f.table, -64, 384)
+        let under: String? = if deep == "" { none } else { some("minecraft:{deep}") }
+        check(got.0 == some("minecraft:{stone}") and got.1 == under and (deep == "" or got.2 == below), "the ground of {stone} over {deep} from {below} isn't found, but one from {got.2}")
+        var flat = FlatWorld.layered(settings.states(blocks), 0, f.table, -64, 24)
+        let ground = flat.take_chunk() else panic("the flat world has no chunk")
+        var level = level_of(f, ground, f.table, none)
+        level.set_flat_light(flat.light())
+        // Each as the settings change, in chunks of its own.
+        for (i, scatter, veins) in [(0, false, false), (1, true, true), (2, true, false)] {
+            let what = "{stone} and {deep}, decoys {scatter}, veins {veins}"
+            var config = defaults(String("minecraft:overworld"), [])
+            config.scatter = scatter
+            config.veins = veins
+            config.ground(got.0.copy(), got.1.copy(), got.2)
+            level.set_anti_xray(some(config))
+            let (here, far) = (ChunkPos { x: i * 2 - 2, z: 0 }, ChunkPos { x: 60, z: 60 })
+            let was = decoded(packets_of(mut level, flat, here, what.copy()), here, f.table.len())
+            let past = decoded(packets_of(mut level, flat, far, what.copy()), far, f.table.len())
+            for p in [was.block(here.x * 16 + 8, -50, 8), past.block(968, -50, 968)] {
+                check(veins or (p == named(f, layers[0].0)) != scatter, "{what}: the rock is sent as {p}")
+                check(veins or not scatter or deep_ores.contains(p) == (deep != ""), "{what}: the decoy {p} isn't one of its rock's ores")
+            }
+            var (y, shown) = (-63, 0)
+            for (j, (_, height)) in layers.enumerate() {
+                if height == 1 and j > 0 and j + 1 < layers.len() {
+                    let plain = named(f, layers[j - 1].0)
+                    fill(mut level, here.x * 16, y, 0, here.x * 16 + 15, y, 15, plain)
+                    for x in 0..256 { if not scatter and past.block(960 + (x & 15), y, 960 + (x >> 4)) != plain { shown += 1 } }
+                }
+                y += height
+            }
+            let now = decoded(packets_of(mut level, flat, here, what.copy()), here, f.table.len())
+            for at in -64..32 { for z in 0..16 { for x in here.x * 16..here.x * 16 + 16 { if was.block(x, at, z) != now.block(x, at, z) { shown += 1 } } } }
+            check(shown == 0, "{what}: {shown} ores are told from it")
+        }
+    }
+    println("ok own stones")
+}
+
+// Where the layers hide nothing, or nothing's hidden, an untouched chunk is the flat world's body.
+fn untouched_plain() {
+    let f = facts()
+    let plain: List<u32> = [named(f, "bedrock"), named(f, "dirt"), named(f, "dirt"), named(f, "grass_block")]
+    for (what, layers, hides) in [("the default layers", plain, true), ("rock with nothing hidden", rock(f, false), false)] {
+        var flat = FlatWorld.layered(layers, 0, f.table, -64, 24)
+        let ground = flat.take_chunk() else panic("the flat world has no chunk")
+        var config = defaults(String("minecraft:overworld"), [])
+        config.ray = true
+        config.scatter = true
+        config.veins = true
+        if hides { config.ground(some(String("minecraft:dirt")), none, 0) }
+        var level = level_of(f, ground, f.table, if hides { some(config) } else { none })
+        level.set_flat_light(flat.light())
+        level.trace_presentations(true)
+        for pos in [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 60, z: 60 }] {
+            check(bytes_of(level.packet(pos, flat, false)) == flat.chunk_packet(pos.x, pos.z), "{what} changed the packet at {pos.x}")
+            check(level.packet_evidence().0 == -1, "{what}: the packet at {pos.x} was worked out anew")
+        }
+    }
+    println("ok untouched plain")
+}
+
 pub fn main() {
     matches_packet()
+    untouched_rock()
+    untouched_plain()
+    own_stones()
     kept_packets()
     decoy_evidence(true)
     decoy_evidence(false)

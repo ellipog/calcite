@@ -1,0 +1,583 @@
+/// Checks a hot restart with a live instance (CAL-2676). A plugin changes its block entity, its
+/// entity and what it keeps for the world, sets a block and schedules a tick in the last tick before
+/// the freeze, and has more to write when it's asked to save. The next process must have all of it,
+/// from the same calls as after a stop:
+///
+/// - `stop`: the server stops, and the next starts in the world it left.
+/// - `freeze`: it's frozen for a hot restart, and its process ends as the old server's does.
+/// - `ahead`: the same, but the saves made while the new process prewarms were done before the
+///   changes.
+/// - `failed`: the freeze's restart fails, and the instance goes on with all it had in memory.
+///
+/// Then a client that has the plugin's mod and one that hasn't, taken over by the next process. In
+/// the same build both stay in play: the mod's client gets a block by the ID its mod has for it and
+/// the plugin's payload, and the other the block's stand-in. Of the plugin's two interceptions of
+/// that packet, each has the one it had (CAL-2759). The plugin's entity they stand by comes
+/// to the first with the plugin's own packet, once the new instance knows the entity and the player,
+/// and to the other as its stand-in. Where another block is registered
+/// before, so that the IDs shift, and where a registry the packs gave the client changed, both are
+/// configured again.
+module test.plugin_live_handover
+
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{Def}
+import protocol.codec.{Codec}
+import pack.resources.{KnownPack}
+import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.play.{ClientboundAddEntity}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
+import server.handoff.{HandedServer, Received, contract_changes, from_blob, needs_configuring}
+import server.i18n.{Locale}
+import server.restart.{plugins_carried}
+import std.env.{os, variable}
+import std.fs.{append_text, copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import test.support.hostile.{Client, Rig, answer, load_vanilla_data, packet, stopped}
+import test.support.live_probe.{lines, plugin_server, went}
+import test.support.plugin_fixture.{live_fixture}
+
+const ID: str = "keeper"
+
+// What the mod's client numbers the plugin's entity type.
+const CLIENT_CART: i32 = 500
+
+const KEEPER: str = #"
+import calcite.{AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_TICK, BlockPlaceCall, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_LIVE, CALL_KIND_MESSAGE, CALL_KIND_PACKET, ConfigTask, Connection, DATA_OWNER_WORLD, DIRECTION_CLIENTBOUND, Entity, GlobalCtx, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_SEEN, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_PLACE_SET, LOG_LEVEL_INFO, LiveCtx, LiveEntityCall, Location, NetCtx, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, Subscription, World}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le, u64_le}
+import std.env.{variable}
+import std.nbt.{decode_any, encode_any, parse_snbt}
+
+fn nbt(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(snbt)!, mut out)
+    return out
+}
+
+fn text(bytes: List<u8>) -> String {
+    if bytes.is_empty() { return String("nothing") }
+    var at: usize = 0
+    return decode_any(bytes, mut at)!.to_snbt()
+}
+
+// Play's clientbound packet in protocol 779.
+const BLOCK_UPDATE: u32 = 9
+
+// The interceptions of it, the first subscriptions made: one on for every client from the start, and
+// one off.
+const COMMON: u64 = 0
+const MODDED: u64 = 1
+
+fn sub(index: u64) -> Subscription {
+    return Subscription { raw: (14u64 << 56) | (1u64 << 32) | index }
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    for index in [COMMON, MODDED] {
+        let made = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, BLOCK_UPDATE, PRIORITY_OBSERVE)
+        if made.raw != sub(index).raw { fail AbiError { code: -1 } }
+    }
+    try ctx.packet_intercept_for(sub(MODDED), 0, false)
+    // Another build's, whose block comes before the others.
+    if variable("KEEPER_SHIFT") == some(String("1")) { _ = try ctx.registry_register(REGISTRY_BLOCK, "a_first", nbt("\{template:'minecraft:dirt',properties:\{lit:['false','true']\}\}")) }
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crank", nbt("\{blocks:['keeper:crank']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crank", nbt("\{template:'minecraft:stone',block_entity:'keeper:crank',callbacks:['place','tick']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "dark", nbt("\{template:'minecraft:stone'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", nbt("\{template:'minecraft:stone'\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "cart", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    _ = try ctx.command_register(nbt("\{path:['turn'],args:[],optional_from:-1,scope:'live'\}"))
+
+    _ = try ctx.config_task_register(String("ids"))
+    try ctx.channel_register(String("keeper:turns"), 1u32 << PROTOCOL_STATE_PLAY)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == CALL_KIND_CONFIG_TASK {
+        return match number(NetCtx { token: token }, ConfigTask { raw: target }) {
+            ok => 0,
+            err(e) => e.code,
+        }
+    }
+    // What a client sends on the plugin's channel, and a block update on its way to one.
+    if kind == CALL_KIND_MESSAGE or kind == CALL_KIND_PACKET {
+        let ctx = NetCtx { token: token }
+        let known = match ctx.connection_state_read(Connection { raw: 0x0900000000000000 }) {
+            ok(bytes) => String.from_utf8(bytes) ?? String("odd"),
+            err(e) => String(e.name()),
+        }
+        let what = if kind == CALL_KIND_MESSAGE { "asked by" } else if target == sub(MODDED).raw { "modded update to" } else { "update to" }
+        ctx.log(LOG_LEVEL_INFO, "{what} [{known}]")!
+        return 0
+    }
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+// A client that says it has the mod numbers its two plain blocks the other way round, and has its
+// block updates seen by the interception that's off for everyone else.
+fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
+    let current = Connection { raw: 0x0900000000000000 }
+    if try ctx.invocation_input() == "keeper:turns".to_bytes() {
+        let dark = u32.wrap((try ctx.id_resolve(REGISTRY_BLOCK, String("keeper:dark"))).raw)
+        let lamp = u32.wrap((try ctx.id_resolve(REGISTRY_BLOCK, String("keeper:lamp"))).raw)
+        var blocks = List<u8>()
+        for id in [dark, lamp, lamp, dark] { put_u32_le(mut blocks, id) }
+        try ctx.registry_remap(current, REGISTRY_BLOCK, blocks)
+        var types = List<u8>()
+        put_u32_le(mut types, u32.wrap((try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("keeper:cart"))).raw))
+        put_u32_le(mut types, 500)
+        try ctx.registry_remap(current, REGISTRY_ENTITY_TYPE, types)
+        try ctx.pack_registry_send(current, "keeper:fruit", "keeper/fruit")
+        try ctx.connection_state_write(current, "has the mod".to_bytes())
+        try ctx.packet_intercept_for(sub(COMMON), current.raw, false)
+        try ctx.packet_intercept_for(sub(MODDED), current.raw, true)
+    }
+    try ctx.config_task_finish(current, task, true, [])
+}
+
+struct Keeper {
+    world: u64 = 0
+    at: [i32; 3] = [0, 0, 0]
+    cart: u64 = 0
+    turns: i32 = 0
+    players: List<u64> = []
+    due: bool = false
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Keeper {}
+}
+
+fn say(ctx: LiveCtx, what: String) {
+    ctx.log(LOG_LEVEL_INFO, what)!
+}
+
+impl abi.LiveInstance for Keeper {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        return match self.run(LiveCtx { token: ctx }, kind, u32.wrap(target), input) {
+            ok => 0,
+            err(e) => {
+                say(LiveCtx { token: ctx }, "call {kind} {target}: {e.name()}")
+                0
+            },
+        }
+    }
+}
+
+impl Keeper {
+    fn run(mut self, ctx: LiveCtx, kind: u32, what: u32, input: List<u8>) ! AbiError {
+        let world = World { raw: self.world }
+        if kind == CALL_KIND_COMMAND {
+            // `turn`: with nobody there the next level tick does it.
+            if self.players.is_empty() { self.due = true } else { try self.tell(ctx) }
+        } else if kind == CALL_KIND_CALLBACK {
+            if u32_le(input, 0) == BLOCK_CALLBACK_PLACE {
+                let c = BlockPlaceCall.read(input, 4)
+                self.world = c.world
+                self.at = [c.x, c.y, c.z]
+                say(ctx, "place")
+            } else if u32_le(input, 0) == BLOCK_CALLBACK_TICK { say(ctx, "tick") }
+        } else if kind != CALL_KIND_LIVE {
+            return
+        } else if what == LIVE_CALL_START {
+            self.world = u64_le(try ctx.live_worlds(), 0)
+            say(ctx, "start with {self.record(ctx, "turns")} {self.record(ctx, "saved")}, turns {self.turns}")
+        } else if what == LIVE_CALL_STOP {
+            say(ctx, "stop")
+        } else if what == LIVE_CALL_CHUNK_LOAD {
+            self.at = [i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 20)), i32.wrap(u32_le(input, 24))]
+            say(ctx, "chunk_load {text(try ctx.live_block_entity_read(world, self.at[0], self.at[1], self.at[2]))}")
+        } else if what == LIVE_CALL_ENTITY_LOAD {
+            let c = LiveEntityCall.read(input, 0)
+            self.cart = c.entity
+            let e = try ctx.live_entity(Entity { raw: c.entity })
+            try ctx.live_entity_spawn_data(Entity { raw: c.entity }, "keeper:cart", [], true)
+            say(ctx, "entity_load {text(try ctx.live_entity_kept(Entity { raw: c.entity }))} at {e.x}")
+        } else if what == LIVE_CALL_ENTITY_SEEN {
+            let c = LiveEntityCall.read(input, 0)
+            say(ctx, "seen, loaded {c.entity == self.cart}, joined {self.players.contains(u64_le(input, 32))}")
+            _ = abi.invocation_output(ctx.token, [5, 4, 3])
+        } else if what == LIVE_CALL_ENTITY_SAVE {
+            say(ctx, "entity_save")
+            _ = abi.invocation_output(ctx.token, nbt("\{kept:{self.turns},saved:{self.turns}\}"))
+        } else if what == LIVE_CALL_SAVE {
+            say(ctx, "save")
+            // Nothing's put down yet as the server starts.
+            if self.turns > 0 {
+                try ctx.live_block_entity_write(world, self.at[0], self.at[1], self.at[2], nbt("\{turns:{self.turns},saved:{self.turns}\}"), [], false)
+                try ctx.data_write(DATA_OWNER_WORLD, self.world, LIFETIME_SAVED, "saved", nbt("\{turns:{self.turns}\}"))
+            }
+        } else if what == LIVE_CALL_PLAYER_JOIN {
+            self.players.push(u64_le(input, 0))
+        } else if what == LIVE_CALL_LEVEL_TICK and self.due and u64_le(input, 0) == self.world {
+            self.due = false
+            self.turns += 1
+            try ctx.live_block_entity_write(world, self.at[0], self.at[1], self.at[2], nbt("\{turns:{self.turns}\}"), [], false)
+            let cart = Entity { raw: self.cart }
+            try ctx.live_entity_place(cart, Location { x: 8.5 + f64(self.turns), y: -60.0, z: 8.5, yaw: 0.0f32, pitch: 0.0f32 }, LIVE_PLACE_SET)
+            try ctx.live_entity_keep(cart, nbt("\{kept:{self.turns}\}"))
+            try ctx.live_tick_schedule(world, self.at[0], self.at[1], self.at[2], 10, 0)
+            try ctx.data_write(DATA_OWNER_WORLD, self.world, LIFETIME_SAVED, "turns", nbt("\{turns:{self.turns}\}"))
+            _ = try ctx.live_block_set(world, self.turns, -60, 12, try ctx.block_state_resolve("gold_block"), 3)
+            say(ctx, "turned {self.turns}")
+        }
+    }
+
+    fn record(self, ctx: LiveCtx, name: String) -> String {
+        return match ctx.data_read(DATA_OWNER_WORLD, self.world, LIFETIME_SAVED, name) {
+            ok(bytes) => text(bytes),
+            err(e) => String(e.name()),
+        }
+    }
+
+    // Tells each player's client.
+    fn tell(self, ctx: LiveCtx) ! AbiError {
+        for p in self.players {
+            let connection = Connection { raw: (try ctx.live_player(Player { raw: p })).connection }
+            let sent = match ctx.custom_payload_send(connection, "keeper:turns", [7, 8, 9]) {
+                ok => String("sent"),
+                err(e) => String(e.name()),
+            }
+            say(ctx, sent)
+        }
+    }
+}
+"#
+
+const CAPABILITIES: str = "\"live\", \"registries\", \"commands\", \"persistence\", \"modded_clients\", \"raw_packets\""
+
+// How the cases that keep all of it end, whatever ended the old server.
+const TAKEN_UP: [str; 4] = [
+    "start with \{turns:2\} \{turns:2\}, turns 0",
+    "chunk_load \{id:\"keeper:crank\",saved:2,turns:2,x:5,y:-60,z:5\}",
+    "entity_load \{kept:2,saved:2\} at 10.5",
+    "tick",
+]
+
+// The server on the world in `dir`, started, or where `s` handed it over, about to take the players
+// over.
+fn served(dir: String, fresh: bool, s: HandedServer?) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    if let handed = s { settings.carried = plugins_carried(handed)! }
+    var host = PluginHost.boot(settings, [], some(load_vanilla_data().registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    if let handed = s { rig.server.continue_counts(handed) }
+    rig.console(String("gamerule spawn_mobs false"))
+    if s == none { rig.server.server_started() }
+    return rig
+}
+
+// Waits till `done`, for at most a minute.
+fn until(rig: mut Rig, what: str, done: fn(mut Rig) -> bool) {
+    let start = unsafe { Instant.now() }
+    while not done(mut rig) {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what} took too long")
+        rig.wait_step()
+    }
+}
+
+fn settled(rig: mut Rig) -> bool {
+    return rig.server.restart_settled()
+}
+
+fn lit(rig: mut Rig) -> bool {
+    return rig.server.preflush_lighting_done()
+}
+
+fn staged(rig: mut Rig) -> bool {
+    return rig.server.staged_ready()
+}
+
+fn freeze(rig: mut Rig) {
+    rig.server.freeze_for_restart(rig.now)
+    until(mut rig, "the freeze's saves", settled)
+    assert(rig.server.seal_world().is_empty(), "the world's stores are held on")
+}
+
+// The saves made while a new process prewarms.
+fn save_ahead(rig: mut Rig) {
+    var keys = rig.server.preflush_dirty_keys()
+    assert(not keys.is_empty(), "nothing's unsaved ahead of the freeze")
+    while not keys.is_empty() { _ = rig.server.preflush_chunk_batch(mut keys, 64) }
+    rig.server.preflush_finish_queuing()
+    until(mut rig, "the light", lit)
+    var probes = rig.server.preflush_io_probes()
+    while let (_, p) = probes.pop() {
+        var probe = p
+        assert(probe.wait() ?? false, "a save ahead failed")
+    }
+}
+
+// The server before, in the way `how`.
+fn before(dir: String, how: String) {
+    var rig = served(dir.copy(), true, none)
+    rig.console(String("forceload add 0 0"))
+    rig.tick_n(5)
+    rig.console(String("setblock 5 -60 5 keeper:crank"))
+    rig.console(String("summon keeper:cart 8.5 -60 8.5"))
+    rig.tick_n(3)
+    rig.console(String("turn"))
+    // Its scheduled tick comes too.
+    rig.tick_n(20)
+    went(lines(mut rig), ["start with nothing nothing, turns 0", "place", "entity_load nothing at 8.5", "turned 1", "tick"])
+    if how == "ahead" { save_ahead(mut rig) }
+    rig.console(String("turn"))
+    rig.tick()
+    went(lines(mut rig), ["turned 2"])
+    if how == "stop" {
+        stopped(mut rig)
+        went(lines(mut rig), ["entity_save", "save", "stop"])
+        return
+    }
+    freeze(mut rig)
+    went(lines(mut rig), ["entity_save", "save"])
+    if how == "failed" {
+        rig.server.unseal_world()
+        rig.tick_n(20)
+        rig.console(String("turn"))
+        rig.tick()
+        // No other instance, nor this one started again.
+        went(lines(mut rig), ["tick", "turned 3"])
+        stopped(mut rig)
+        return
+    }
+    // The old server's process ends without a stop.
+    exit(0)
+}
+
+fn after(dir: String) {
+    var rig = served(dir, false, none)
+    // The rig doesn't read the forced chunks.
+    rig.console(String("forceload add 0 0"))
+    var said = List<String>()
+    for _ in 0..200 {
+        rig.tick()
+        said.extend(lines(mut rig))
+        if said.contains(String("tick")) { break }
+    }
+    went(said, [TAKEN_UP[0], TAKEN_UP[1], TAKEN_UP[2], TAKEN_UP[3]])
+    for x in 1..3 {
+        let there = answer(mut rig, "execute if block {x} -60 12 gold_block")
+        assert(there.contains("passed"), "the block of turn {x} is gone: {there}")
+    }
+    stopped(mut rig)
+}
+
+// The packets' names a client's told while it plays, and the plugin's payloads.
+fn payloads(rig: Rig, at: usize) -> usize {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var n = 0usize
+    for (id, bytes) in rig.clients[at].play_bytes! {
+        if names[usize.wrap(id)] == "custom_payload" and bytes.len() > 3 and bytes[bytes.len() - 3..] == [7, 8, 9] { n += 1 }
+    }
+    return n
+}
+
+// What each client was sent of the cart they stand by: the mod's the plugin's packet and never
+// `add_entity`, which its mod can't read for this type, and the other its stand-in.
+fn carts(rig: Rig, changed: String) {
+    let stand_in = i32.wrap(builtin_entries(7).position(|n| n == "interaction")!)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var got = List<String>()
+    for at in 0usize..2 {
+        var mine = 0
+        var added = 0
+        var stood_in = 0
+        for (id, bytes) in rig.clients[at].play_bytes! {
+            let name = names[usize.wrap(id)].copy()
+            if name == "custom_payload" and bytes.len() > 3 and bytes[bytes.len() - 3..] == [5, 4, 3] { mine += 1 }
+            if name != "add_entity" { continue }
+            var r = Reader.new(bytes.copy())
+            var body = Reader.new(ClientboundAddEntity.read(mut r)!.body)
+            _ = body.i64()!
+            _ = body.i64()!
+            let kind = body.varint()!
+            if kind == CLIENT_CART { added += 1 }
+            if kind == stand_in { stood_in += 1 }
+        }
+        got.push("{mine > 0} {added > 0} {stood_in > 0}")
+    }
+    assert(got == ["true false false", "false false true"], "{changed}: the plugin's packet, add_entity and the stand-in came: {got}")
+}
+
+fn first_state(rig: Rig, block: str) -> i32 {
+    let d = rig.server.driver.value else panic("no plugins")
+    let e = d.host.bindings.custom.value.named(REGISTRY_BLOCK, String(block)) else panic("no {block}")
+    let Def.Block(b) = e.def else panic("{block} isn't a block")
+    return i32.wrap(b.first_state)
+}
+
+// What each client's told of a lamp put down, and what the plugin says as it tells them.
+fn looks(rig: mut Rig, shifted: bool) {
+    let stone = 1
+    for at in 0usize..2 {
+        rig.clients[at].listening = true
+        rig.clients[at].block_updates.clear()
+        rig.clients[at].play_bytes = some([])
+    }
+    _ = lines(mut rig)
+    rig.console(String("setblock 3 -60 3 keeper:lamp"))
+    rig.tick_n(2)
+    // The mod has the other's number for it.
+    let theirs = first_state(rig, "keeper:dark")
+    assert(rig.clients[0].block_updates == [theirs], "shifted {shifted}: the mod's client was told of {rig.clients[0].block_updates}, not {theirs}")
+    assert(rig.clients[1].block_updates == [stone], "shifted {shifted}: the client without it was told of {rig.clients[1].block_updates}")
+    var updates = lines(mut rig)
+    updates.sort()
+    assert(updates == ["modded update to [has the mod]", "update to []"], "shifted {shifted}: the interceptions were called for {updates}")
+    rig.console(String("turn"))
+    rig.tick_n(2)
+    went(lines(mut rig), ["sent", "sent"])
+    assert(payloads(rig, 0) == 1 and payloads(rig, 1) == 0, "shifted {shifted}: the payloads came {payloads(rig, 0)} and {payloads(rig, 1)} times")
+    // What the plugin keeps for each connection is there too.
+    for at in 0usize..2 {
+        rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("keeper:turns")!, payload: [1] }, State.Play))
+        rig.tick()
+    }
+    went(lines(mut rig), ["asked by [has the mod]", "asked by []"])
+    rig.console(String("setblock 3 -60 3 air"))
+    rig.tick_n(2)
+}
+
+fn fruit(dir: String, count: i32) {
+    let folder = join(dir, "plugins/{ID}/data/keeper/keeper/fruit")
+    make_dir_all(folder.copy())!
+    write_text(join(folder, "apple.json"), "\{\"count\":{count}\}")!
+}
+
+fn clients_before(dir: String) {
+    fruit(dir.copy(), 1)
+    var rig = served(dir.copy(), true, none)
+    rig.console(String("forceload add 0 0"))
+    rig.tick_n(5)
+    rig.console(String("summon keeper:cart 8.5 -60 8.5"))
+    rig.tick_n(3)
+    for name in ["Modded", "Plain"] {
+        let at = rig.begin_configuration(String(name))
+        rig.clients[at].play_bytes = some([])
+        if name == "Modded" {
+            rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "keeper:turns".to_bytes() }, State.Configuration))
+        }
+        rig.send(at, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+        rig.send(at, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+        rig.until_finished(at)
+        rig.finish_join(at)
+    }
+    rig.tick_n(5)
+    carts(rig, String("before"))
+    looks(mut rig, false)
+    freeze(mut rig)
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    assert(handed.players.len() == 2, "{handed.players.len()} players were handed over")
+    write(join(dir, "handed"), handed.to_blob())!
+    exit(0)
+}
+
+fn clients_after(dir: String, changed: String) {
+    if changed == "pack" { fruit(dir.copy(), 2) }
+    let Received.Handed(sent) = from_blob(read(join(dir.copy(), "handed"))!) else panic("the handoff doesn't read")
+    var handed = sent.copy()
+    var rig = served(dir, false, some(handed.copy()))
+    let now = rig.server.handoff_contract(handed.contract.copy())
+    let changes = contract_changes(handed.contract.copy(), now)
+    let want: List<String> = match changed {
+        "shift" => ["plugin registries"],
+        "pack" => ["pack registry keeper:fruit keeper/fruit"],
+        _ => [],
+    }
+    assert(changes == want and needs_configuring(changes) == not want.is_empty(), "changed: {changes}")
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), listening: true, play_bytes: some([]) })
+    }
+    rig.server.stage_handed(handed.players, rig.now)
+    until(mut rig, "the players' chunks", staged)
+    assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == 2, "the players weren't taken over")
+    rig.server.settle_carried_plugins()
+    rig.server.server_started()
+    rig.settle()
+    for at in 0usize..2 {
+        let asked = rig.clients[at].heard.contains(String("start_configuration"))
+        assert(asked == not want.is_empty(), "{changed}: {rig.clients[at].name} was asked back to configuration: {asked}")
+        if asked { rig.reconfigure(at) }
+    }
+    rig.tick_n(5)
+    carts(rig, changed.copy())
+    let seen = lines(mut rig).filter(|l| l.starts_with("seen"))
+    assert(not seen.is_empty() and not seen.any(|l| l != "seen, loaded true, joined true"), "{changed}: the plugin was asked {seen}")
+    looks(mut rig, changed == "shift")
+    stopped(mut rig)
+}
+
+// Runs one server in a process of its own, as one process loads a native plugin once.
+fn child(dir: String, role: str, shifted: bool = false) {
+    let ran = Command.new(current_exe()).arg("plugin_live_handover").env("CALCITE_LIVE_HANDOVER", dir).env("CALCITE_LIVE_HANDOVER_ROLE", String(role)).env("KEEPER_SHIFT", if shifted { "1" } else { "0" }).output()!
+    assert(ran.status.success(), "{role}: {ran.text()}{ran.error_text()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_HANDOVER") {
+        let role = variable("CALCITE_LIVE_HANDOVER_ROLE")!
+        match role {
+            "stop" | "freeze" | "ahead" | "failed" => before(dir, role),
+            "after" => after(dir),
+            "clients" => clients_before(dir),
+            _ => clients_after(dir, role),
+        }
+        return
+    }
+    let built = live_fixture("handover", ID, String(KEEPER), CAPABILITIES) else return
+    // Raw packets are only for a plugin made for this protocol.
+    append_text(join(built.copy(), "plugins/{ID}.toml"), "protocol = [{PROTOCOL_VERSION}]\n")!
+    for how in ["stop", "freeze", "ahead", "failed"] {
+        let dir = temp_dir()!
+        copy_dir_all(built.copy(), dir.copy())!
+        child(dir.copy(), how)
+        if how != "failed" { child(dir.copy(), "after") }
+        remove_dir_all(dir)!
+        println("ok {how}")
+    }
+    // `Net.pair` is Unix-only.
+    if os() != "windows" {
+        let old = temp_dir()!
+        copy_dir_all(built.copy(), old.copy())!
+        child(old.copy(), "clients")
+        for changed in ["same", "shift", "pack"] {
+            let dir = temp_dir()!
+            copy_dir_all(old.copy(), dir.copy())!
+            child(dir.copy(), changed, changed == "shift")
+            remove_dir_all(dir)!
+            println("ok {changed}")
+        }
+        remove_dir_all(old)!
+    }
+    remove_dir_all(built)!
+    println("ok")
+}

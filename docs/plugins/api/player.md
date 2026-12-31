@@ -1,6 +1,6 @@
 ---
 title: Players
-description: The calcite_v1 functions in the player group.
+description: Find players, read their name and location, and message, teleport, heal or change them.
 ---
 
 # Players
@@ -15,7 +15,7 @@ A player the server has seen, online or not, by UUID.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 25 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 25 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -33,7 +33,7 @@ A player the server has seen, by name, ignoring case.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 26 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -51,7 +51,7 @@ A player's name.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 27 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 27 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ A player's UUID.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 28 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 28 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ Whether a player is online, as of the start of this tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 29 | 1.0 | region, global, net | none | `core` | version-resilient |
+| 29 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
@@ -105,7 +105,7 @@ Sends a player a system message, or a line over the hotbar.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 30 | 1.0 | region | none | `core` | version-resilient |
+| 30 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
@@ -125,7 +125,7 @@ Where a player is and which way they face.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 31 | 1.0 | region | none | `core` | version-resilient |
+| 31 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -143,7 +143,7 @@ Asks to teleport a player. Within the region it happens at once; otherwise the p
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 32 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 32 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
@@ -162,7 +162,7 @@ A player's game mode.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 33 | 1.0 | region | none | `core` | version-resilient |
+| 33 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -180,7 +180,7 @@ Changes a player's game mode, as `/gamemode` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 34 | 1.0 | region | `player_admin` | `core` | version-resilient |
+| 34 | 1.0 | region, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
@@ -195,11 +195,11 @@ Returns 0 on success.
 
 ## player_kick
 
-Disconnects a player with a reason. Not in the host yet: it returns `unsupported`.
+Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `player_kick` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 35 | 1.0 | region, net | `player_admin` | `core` | version-resilient |
+| 35 | 1.0 | region, net, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
@@ -218,7 +218,7 @@ The language a player's client is set to.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 36 | 1.0 | region, net | none | `core` | version-resilient |
+| 36 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -236,7 +236,7 @@ A player's own inventory, 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 3
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 37 | 1.0 | region | none | `core` | version-resilient |
+| 37 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -254,7 +254,7 @@ A player's connection, for custom payloads and raw packets.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 38 | 1.0 | region, net | none | `core` | version-resilient |
+| 38 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -272,7 +272,7 @@ Sends a player to another server, as `/transfer` does. The send is queued: once 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 39 | 1.0 | region | `player_admin` | `core` | version-resilient |
+| 39 | 1.0 | region, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
@@ -292,7 +292,7 @@ Queue creation of a persistent scoreboard team if absent.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 137 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 137 | 1.0 | global, region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -310,7 +310,7 @@ Queue removal of a real team and its memberships if present.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 138 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 138 | 1.0 | global, region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -328,7 +328,7 @@ Queue a real team's formatting. Missing teams are ignored. Other team options st
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 139 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 139 | 1.0 | global, region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -349,7 +349,7 @@ Queue a real membership change, replacing any previous team. Missing teams are i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 140 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 140 | 1.0 | global, region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
@@ -368,7 +368,7 @@ Queue a session prefix for the chat sender, tab list and a separate overhead lab
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 141 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+| 141 | 1.0 | global, region, server, live | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -387,7 +387,7 @@ Queue a session-only operator level until cleared, disconnected or unloaded. Doe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 142 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+| 142 | 1.0 | global, region, server, live | `session_op` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
@@ -406,7 +406,7 @@ Queue removal of your override, restoring the current persistent operator level.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 143 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+| 143 | 1.0 | global, region, server, live | `session_op` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
@@ -420,11 +420,11 @@ Returns 0 on success.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region | none | `core` | version-resilient |
+| 144 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -442,7 +442,7 @@ A player's abilities: whether they may fly and are flying, whether they're invul
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 145 | 1.0 | region | none | `core` | version-resilient |
+| 145 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -460,7 +460,7 @@ Changes a player's abilities and sends them to their client on successful return
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 146 | 1.0 | region | `player_admin` | `core` | version-resilient |
+| 146 | 1.0 | region, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
@@ -479,7 +479,7 @@ Heals a living player in this region after a successful call, clamped to their c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 164 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 164 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
@@ -498,7 +498,7 @@ Sends a sound only to this player in the calling region, without a server-side d
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 166 | 1.0 | region | none | `core` | version-resilient |
+| 166 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -516,11 +516,11 @@ Returns 0 on success.
 
 ## player_particles
 
-Sends particles only to this player in the calling region, without a server-side distance check. Particle types that need options return `unsupported`.
+Sends particles only to this player in the calling region, without a server-side distance check. Particle types with options return `unsupported`: show those with `particle_show`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 167 | 1.0 | region | none | `core` | version-resilient |
+| 167 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -543,7 +543,7 @@ Reads the effective plugin prefix from the player snapshot, with temporary layer
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 172 | 1.0 | global, region | none | `core` | version-resilient |
+| 172 | 1.0 | global, region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_prefix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -561,7 +561,7 @@ Queues a temporary layer for the calling plugin. The most recently added layer i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 173 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+| 173 | 1.0 | global, region, server, live | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_prefix_layer(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -598,7 +598,7 @@ The merchant whose trading menu a player has open. `not_found` when they have no
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 175 | 1.0 | region | none | `core` | version-resilient |
+| 175 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_merchant(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -616,7 +616,7 @@ Draws new offers for the villager whose trading menu a player has open, as vanil
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 176 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 176 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
@@ -634,7 +634,7 @@ Gives a living player in this region experience points after a successful call, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 177 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 177 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_give_experience(uint64_t ctx, uint64_t player, int32_t points);
@@ -653,7 +653,7 @@ Sends title timings, then the subtitle and title, to one player after a successf
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 185 | 1.1 | region | none | `core` | version-resilient |
+| 185 | 1.1 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len, const uint8_t* subtitle_ptr, size_t subtitle_len, int32_t fade_in, int32_t stay, int32_t fade_out);
@@ -676,7 +676,7 @@ Clears one player's title and subtitle after a successful call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 186 | 1.1 | region | none | `core` | version-resilient |
+| 186 | 1.1 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_clear_title(uint64_t ctx, uint64_t player, uint32_t reset);
@@ -695,7 +695,7 @@ Reads a player's food level and saturation, including changes staged by this cal
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 187 | 1.1 | region | none | `core` | version-resilient |
+| 187 | 1.1 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_food(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -713,7 +713,7 @@ Sets food and saturation after a successful call and synchronizes the client. Do
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 188 | 1.1 | region | `world_write` | `core` | version-resilient |
+| 188 | 1.1 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_food(uint64_t ctx, uint64_t player, int32_t food, float saturation);
@@ -733,7 +733,7 @@ Opens a written book for one player after a successful call without changing the
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 189 | 1.1 | region | `virtual` | `core` | version-resilient |
+| 189 | 1.1 | region, server, live | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_open_book(uint64_t ctx, uint64_t player, const uint8_t* book_ptr, size_t book_len);
@@ -752,7 +752,7 @@ The hotbar slot the player currently has selected (0 to 8, matching the hotbar s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 198 | 1.1 | region | none | `core` | version-resilient |
+| 198 | 1.1 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
@@ -770,7 +770,7 @@ Creates a player ban after a successful global command or scheduled callback, an
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 202 | 1.1 | global | `moderation` | `core` | version-resilient |
+| 202 | 1.1 | global, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_ban_create(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, int64_t expires, const uint8_t* reason_ptr, size_t reason_len);
@@ -791,7 +791,7 @@ Reads the current active player ban during a global command or scheduled callbac
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 203 | 1.1 | global | `moderation` | `core` | version-resilient |
+| 203 | 1.1 | global, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_ban_read(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint8_t* out_ptr, size_t out_cap);
@@ -809,7 +809,7 @@ Removes a player ban after a successful global command or scheduled callback onl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 204 | 1.1 | global | `moderation` | `core` | version-resilient |
+| 204 | 1.1 | global, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_ban_pardon(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* entry_ptr, size_t entry_len);
@@ -828,7 +828,7 @@ Reads the visible textures property of an online player at the last snapshot. Qu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 234 | 1.6 | global, region | none | `core` | version-resilient |
+| 234 | 1.6 | global, region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +846,7 @@ Queues a temporary texture layer for this plugin. New layers go first. Updates k
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 235 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+| 235 | 1.6 | global, region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t* skin_ptr, size_t skin_len);
@@ -865,7 +865,7 @@ Removes only this plugin's texture layer. Layers also expire on disconnect, unlo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 236 | 1.6 | global, region | `virtual` | `virtual` | version-resilient |
+| 236 | 1.6 | global, region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_reset_skin(uint64_t ctx, uint64_t player);
@@ -883,7 +883,7 @@ Reads the player's committed experience at the start of this callback. Pending c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 241 | 1.6 | region | none | `core` | version-resilient |
+| 241 | 1.6 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_experience(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -901,7 +901,7 @@ Checks whether the player has completed an advancement. Returns `bad_argument` f
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 242 | 1.6 | region | none | `core` | version-resilient |
+| 242 | 1.6 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_done(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -920,7 +920,7 @@ Queues a teleport and charges levels only when the move succeeds. Zero uses `pla
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 243 | 1.6 | region | `world_write` | `core` | version-resilient |
+| 243 | 1.6 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_teleport_cost(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t levels);
@@ -940,7 +940,7 @@ Replace this plugin's passive bonuses for the current player_equipment_changed s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 247 | 1.7 | region | `world_write` | `core` | version-resilient |
+| 247 | 1.7 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_equipment_effects(uint64_t ctx, uint64_t player, int64_t revision, const uint8_t* rows_ptr, size_t rows_len);
@@ -960,7 +960,7 @@ Read up to 32 recent mining observations for one online player in this region. P
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 253 | 1.9 | region | `mining_observer` | `core` | version-resilient |
+| 253 | 1.9 | region, server, live | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_mining_views(uint64_t ctx, uint64_t player, int64_t after, uint8_t* out_ptr, size_t out_cap);
@@ -979,7 +979,7 @@ Read the active ore visibility settings without revealing world seeds or decoy k
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 254 | 1.9 | global, region | `mining_observer` | `core` | version-resilient |
+| 254 | 1.9 | global, region, server, live | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_mining_visibility_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -993,7 +993,7 @@ Read aggregate ore visibility counters, without player identities or positions.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 255 | 1.9 | global, region | `mining_observer` | `core` | version-resilient |
+| 255 | 1.9 | global, region, server, live | `mining_observer` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_mining_visibility_stats(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1007,7 +1007,7 @@ Read the current visibility lease and supported restrictions for one player in t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 256 | 1.9 | region | `visibility_control` | `core` | version-resilient |
+| 256 | 1.9 | region, server, live | `visibility_control` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_visibility_profile(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1025,7 +1025,7 @@ Queue a temporary stricter profile using the revision returned by player_visibil
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 257 | 1.9 | region | `visibility_control` | `core` | version-resilient |
+| 257 | 1.9 | region, server, live | `visibility_control` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_visibility_profile(uint64_t ctx, uint64_t player, int64_t revision, uint32_t profile, int32_t ticks);
@@ -1046,7 +1046,7 @@ Shows one player their own time of day, on the default clock of whichever world 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 265 | 1.11 | region | none | `core` | version-resilient |
+| 265 | 1.11 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_time(uint64_t ctx, uint64_t player, int32_t mode, int32_t ticks);
@@ -1066,7 +1066,7 @@ Shows one player their own weather, in worlds that have weather, after a success
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 266 | 1.11 | region | none | `core` | version-resilient |
+| 266 | 1.11 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t weather);
@@ -1078,3 +1078,617 @@ int32_t calcite_v1_player_set_weather(uint64_t ctx, uint64_t player, int32_t wea
 | `weather` | `i32` | 0 clear, 1 rain, 2 thunder, or -1 for the world's. |
 
 Returns 0 on success.
+
+## player_teleport_cost_points
+
+`player_teleport_cost` with a price in experience points, which are worth the same at every level. The player can spend the points up to their level and those in their bar, not the stored total. The points are taken only when the move succeeds. Zero uses `player_teleport`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 270 | 1.15 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_cost_points(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int32_t points);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `points` | `i32` | Points to charge. A negative cost returns `bad_argument`. |
+
+Returns 0 on success.
+
+## player_give_levels
+
+Gives a living player in this region whole levels after a successful call, as `/xp add <player> <levels> levels` does. The bar keeps how full it is.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 271 | 1.15 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_give_levels(uint64_t ctx, uint64_t player, int32_t levels);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `levels` | `i32` | Levels to add. A negative amount takes levels away. Taking more than they have leaves level 0 and an empty bar. |
+
+Returns 0 on success.
+
+## player_set_experience
+
+Replaces a living player's level, bar and stored total after a successful call and sends them to the client. What `player_experience` read earlier puts that experience back exactly. Plays no level-up sound.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 272 | 1.15 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_experience(uint64_t ctx, uint64_t player, const uint8_t* experience_ptr, size_t experience_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `experience` | [`layout:ExperienceStatus`](types.md#experiencestatus) | Level from 0 through 238609311, progress from 0 up to but not including 1, and a total of at least 0. |
+
+Returns 0 on success.
+
+## player_show_experience
+
+Shows a player another level and bar, such as a countdown, without changing their experience. It stays until their real experience is next sent, as when it changes or they respawn. Show what `player_experience` reads to put it back.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 273 | 1.15 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t level, float progress);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `level` | `i32` | The level shown, at least 0. 0 shows no number. |
+| `progress` | `f32` | How full the bar is shown, from 0 through 1. |
+
+Returns 0 on success.
+
+## player_has_played
+
+Whether a player has been on this server before, online or not: they have saved data, or did when they joined. `player_by_name` and `player_uuid` give the UUID of a player who's offline.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 282 | 1.20 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+
+Returns 1 for yes and 0 for no.
+
+## player_op_level
+
+A player's operator level, online or not.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 296 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+
+Returns the count. 1 to 4, or 0 for a player who isn't an operator.
+
+## player_sound
+
+Plays a sound to one player, named as `/playsound` names it, so one that only a resource pack has works too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 297 | 1.20 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `sound` | `str` | The sound's ID, such as `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+
+Returns 0 on success.
+
+## player_move_by
+
+Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client adds it to wherever it is by then, and keeps walking and looking around as it was, which `player_teleport` stops. Otherwise it works like `player_teleport`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `by` | [`layout:Vec3`](types.md#vec3) | How far along each axis. |
+
+Returns 0 on success.
+
+## player_set_suffix
+
+Queues markup to show after a player's name as chat's sender and in the tab list, after what a team adds to the name. In the label above the head, which is a line of its own over the name, it follows the prefix. Teams and signed messages stay as they are. One plugin's suffix shows at a time: setting one replaces another plugin's. It lasts through a reload of the plugin, and goes when the player disconnects or the plugin is disabled.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 429 | 1.29 | global, region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_suffix(uint64_t ctx, uint64_t player, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `suffix` | `str` | Markup up to 256 bytes without control characters, or empty to clear your suffix. Another plugin's stays. |
+
+Returns 0 on success.
+
+## player_suffix
+
+Reads the suffix plugins gave a player, from the player snapshot. Does not include what a team adds after the name or look at queued writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 430 | 1.29 | global, region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_suffix(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Result: `bytes`. The suffix as an NBT text component, or an empty text component if there is no suffix.
+
+## player_merchant_preview
+
+Reserves a villager's future trade batches and sends a preview to the player after the callback if the same merchant is still open and the client announced the channel. The payload is a byte, 0 if empty or 1 followed by the vanilla MerchantOffers stream encoding. The reserved batches are saved with the villager and become its real offers on level-up. Requires `protocol` in `plugin.toml` or returns `unsupported`. Offers are drawn at the villager's preview location, before reputation and Hero of the Village discounts. Reset can reroll vanilla explorer maps until their level unlocks. At unlock the server searches in the background from the villager's current position. Map offers appear when ready. If no destination is found, the server tries another unused trade from the same set. Only the vanilla explorer map modifier followed by its discard filter is deferred. Other datapack layouts can still search during the tick. Batches with existing maps stay unchanged. Oversized payloads are silently skipped. Request a fresh preview after each reset or level-up. `not_found` for no open merchant or unregistered channel. `bad_argument` for a wandering trader. `denied` for a channel the plugin cannot use.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.54 | region, server, live | `world_write` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose villager menu is open. |
+| `channel` | `str` | A play custom payload channel owned by this plugin. |
+
+Returns 0 on success.
+
+## player_enchantment_seed
+
+Reads the seed an enchanting table makes a player's offers from. It changes each time they enchant. Pending changes are excluded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: `i32`. The seed.
+
+## player_set_enchantment_seed
+
+Sets the seed an enchanting table makes a player's offers from, after a successful call. A table they have open makes its offers again on the next tick. The same item, seed and bookshelves always give the same offers. The seed they had already changes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `seed` | `i32` | The seed. A player saved with 0 gets a random one when they next join. |
+
+Returns 0 on success.
+
+## player_post_effects
+
+Lists the player's post effects in order, including changes staged by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT list of strings with the full effect IDs.
+
+## player_set_post_effects
+
+Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list clears all effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effects` | `bytes` | An unnamed NBT list of up to 1,024 strings. Both the input and the full IDs must fit in 1 MiB. |
+
+Result: `bool`. Whether the list changed.
+
+## player_change_post_effect
+
+Appends a missing post effect or removes the first match.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `effect` | `str` | An effect ID. Omit the namespace for `minecraft`. |
+| `add` | `bool` | True to add, false to remove. |
+
+Result: `bool`. Whether the list changed.
+
+## player_resend_post_effects
+
+Sends the current list again when this call succeeds, even if it has not changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Returns 0 on success.
+
+## player_chunk_sent
+
+Checks the sender for one chunk in the player's world. Never loads it. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `chunk_x` | `i32` | Chunk X. |
+| `chunk_z` | `i32` | Chunk Z. |
+
+Result: `bool`. True once the server has sent the chunk and until it leaves the sent set. This says nothing about receipt.
+
+## player_sent_chunks
+
+Copies the chunks the server has sent to the player and still counts as sent. Requires a call with the player at hand. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. All values are little-endian: the header's size as a `u32` (now 32), the view distance as an `i32`, the world handle as a `u64`, then the center X, the center Z and the width as `i32` values and 4 zero bytes. After the header comes one bit per chunk, the lowest bit of each byte first, padded to 8 bytes: rows by X and within a row by Z, each from the center minus half the width, rounded down. A set bit is a sent chunk. A width of 0 means there is no view yet. A later version may make the header longer, so skip as many bytes as it says. `SentChunks.read` reads this.
+
+## player_spin_attack
+
+Starts a player's spin attack after a successful call, or ends it. A trident's push, lift and sound are separate. Returns `denied` for a spectator or a riding player.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | A living player in this region. |
+| `ticks` | `i32` | Duration in ticks, 1 to 1200, or 0 to end the current spin. |
+| `damage` | `f32` | Finite, nonnegative base damage before cooldown and other modifiers. |
+| `item` | `bytes` | An NBT stack to use as a separate weapon, or empty bytes for an unarmed spin. |
+
+Returns 0 on success.
+
+## player_teleport_request
+
+Ask to teleport a player once the destination chunks are ready. Requires a `player_teleport_result` subscription. The request waits at the barrier even within one region. Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins counted.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `to` | [`layout:Location`](types.md#location) | The absolute destination. |
+
+Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_reconfigure
+
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a player who is dead or already configuring.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
+
+Returns 0 on success.
+
+## player_ally_rules
+
+Reads this plugin's temporary ally rules for a player, including edits in this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. A network NBT compound with one compound for each rule key, holding its `team`. Later versions may add fields.
+
+## player_set_ally_rule
+
+Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives `budget_exceeded`. Later versions may allow more. Rules expire on disconnect, plugin disable or reload, or server restart.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+| `team` | `str` | Team name, up to 128 bytes: ASCII letters, digits, dots, underscores, hyphens or plus signs, as `/team add` takes. |
+
+Returns 0 on success.
+
+## player_remove_ally_rule
+
+Removes this plugin's rule for a player. A missing key has no effect.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+
+Returns 0 on success.
+
+## player_change_server
+
+Sends a player to another server of the network, on the connection they have. The send is queued: once the handler or callback that made the call returns, `player_change_server` fires, and a cancel drops the send. The player plays on here until the other server has a place for them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or `player_change_server` handler.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `server` | `str` | The server's ID in `network.toml`. |
+
+Returns 0 on success.
+
+## player_menu_view
+
+Reads the committed menu during a region or server call with inventory access. Returns `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase` for tracked displays. Returns `denied` for an untracked display or one owned by another plugin, `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT compound. The optional `carried` stack accompanies `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). The sparse `contents` compound uses decimal indices. Extra fields depend on the menu. `MenuView.read` decodes it. Extra fields occur in one of these groups (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` is a menu ID, `mount` for a mount or `inventory` for the player's own crafting grid. A crafter has nine inputs here and no result slot. Later versions may add fields.
+
+## player_sound_with
+
+Like `player_sound` with optional playback settings. A fixed range travels in the packet. The server sends it to the target at any distance.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `sound` | `str` | The sound's ID, such as `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.
+
+## player_sky
+
+Read the time and weather set for one player, including this call's pending edits. Only the default clock takes the player's time override. A player of another region gives `out_of_region`. Later versions may add values for `mode` and `weather`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An NBT compound with `mode` and `ticks` from `player_set_time`, `weather` from `player_set_weather` (integers) and `has_weather` (byte). If a default clock exists, `clock` contains `name`, `ticks`, `fraction` and `rate` as the server would send them.
+
+## player_profile_by_name
+
+Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | One to sixteen ASCII letters, digits or underscores. A name lookup can read an unexpired UUID mapping. It creates no offline identities and leaves saved users and their last-use order unchanged. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.
+
+## player_profile_by_uuid
+
+Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The account UUID. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.
+
+## player_advancement
+
+Reads the player's progress in one advancement as it is now. In a live call that includes what the call has just granted or taken back. Returns `bad_argument` for a malformed ID, `not_found` for an unknown advancement, `budget_exceeded` over 1 MiB and `unsupported` in a call that can't reach their connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An unnamed NBT compound with the string `id`, the byte flag `done` and the list `criteria`. Each criterion is a compound with the string `name` and, if the player has it, the long `obtained` in milliseconds since 1970 UTC. The game saves whole seconds, so the milliseconds are gone once the progress has been loaded again. Later versions can add fields.

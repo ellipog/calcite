@@ -12,6 +12,8 @@ import { useStore } from '../context';
 import { SharpImage } from '../sharp-image';
 import { useStudio } from './shell';
 
+export { Prompt } from '../prompt';
+
 export function StatusMark({ status }: { status: ProjectStatus }) {
 	const { d } = useStore();
 	return (

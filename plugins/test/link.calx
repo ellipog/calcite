@@ -1,0 +1,171 @@
+/// A test's line to its server: the tools that AI agents have, called over HTTP with one agent's key.
+module link
+
+import std.fs.{append_text, read_text}
+import std.http.{Header, post}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.process.{attach}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+/// The server's own output, in its folder.
+pub const CONSOLE: str = "console.txt"
+/// What the test did, a line each, in the server's folder.
+pub const STEPS: str = "test-steps.txt"
+/// The server's process ID.
+pub const PID: str = "test-server.pid"
+/// The port its tools are on, which changes where another program took it before a start.
+pub const PORT: str = "test-server.port"
+/// The line in `STEPS` after which the test failed by a check of this package.
+pub const FAILED: str = "!"
+
+// A sprint of 72000 ticks, or a dig that takes as long as one may.
+const CALL_MS: u32 = 600000
+// The longest answer: a picture of the map.
+const ANSWER_MAX: usize = 64 * 1024 * 1024
+// How long the game's time may stand still before a wait is given up: the game is frozen, or the server hangs.
+const STILL_S: f64 = 5.0
+const STARTS_S: f64 = 60.0
+
+pub fn pause(ms: u64) { unsafe { sleep(ms * 1000000) } }
+
+/// A server's folder and the key that opens its tools.
+pub struct Link {
+    pub folder: String
+    pub key: String
+}
+
+/// Text that's only `text` in JSON.
+pub fn quoted(text: String) -> String { return "{Json.Str(text.copy())}" }
+
+/// The text at `path` in an answer, also where it's marked as a player's words.
+pub fn text_at(v: Json, path: str) -> String {
+    let found = v.pointer(path) else return String()
+    if let s = found.as_str() { return s.copy() }
+    return (found.get("from_player") ?? Json.Null).as_str() ?? String()
+}
+
+pub fn number_at(v: Json, path: str) -> f64 { return (v.pointer(path) ?? Json.Null).as_f64() ?? 0.0 }
+
+pub fn whole_at(v: Json, path: str) -> i64 { return (v.pointer(path) ?? Json.Null).as_i64() ?? 0 }
+
+/// The elements of the list at `path`.
+pub fn rows_at(v: Json, path: str) -> List<Json> {
+    if let Json.Array(rows) = v.pointer(path) ?? Json.Null { return rows }
+    return []
+}
+
+impl Link {
+    /// Calls a tool with `arguments`, a JSON object, and gives its answer, or why it has none.
+    pub fn call(self, tool: str, arguments: String) -> Json ! String {
+        let began = unsafe { Instant.now() }
+        loop {
+            match self.ask(tool, arguments) {
+                ok(came) => return came,
+                err(why) => {
+                    // It says it's done a moment before it answers.
+                    if not why.contains("server is still starting") or unsafe { Instant.now() }.secs_since(began) > STARTS_S { fail why }
+                    pause(20)
+                },
+            }
+        }
+    }
+
+    pub fn port(self) -> String {
+        let ok(some(text)) = read_text(join(self.folder.copy(), PORT)) else return String("0")
+        return text
+    }
+
+    fn ask(self, tool: str, arguments: String) -> Json ! String {
+        let body = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{tool}","arguments":#{arguments}}}"#
+        let headers: List<Header> = [Header { name: "Authorization", value: "Bearer {self.key}" }, Header { name: "Content-Type", value: "application/json" }]
+        var asked = post("http://127.0.0.1:{self.port()}/mcp", headers, body.to_bytes(), CALL_MS, ANSWER_MAX, redirects: 0)
+        let answer = match asked.wait() {
+            ok(r) => r,
+            err(e) => fail "the server doesn't answer, so it stopped or crashed ({e})",
+        }
+        let text = String.from_utf8(answer.body) ?? String()
+        let ok(all) = parse(text) else fail "the server answered {answer.status}: {text}"
+        if let why = all.pointer("/error/message") { fail "{tool}: {why}" }
+        let given = all.pointer("/result/structuredContent") else fail text_at(all, "/result/content/0/text")
+        return given
+    }
+
+    /// Runs a command as the console would.
+    pub fn run(self, command: String) -> Json ! String {
+        return try self.call("run_command", #"{"command":#{quoted(command)}}"#)
+    }
+
+    /// The game's time, which goes up by one each tick.
+    pub fn time(self) -> i64 ! String {
+        let said = try self.run("time query gametime")
+        return whole_at(said, "/result")
+    }
+
+    /// Writes down what the test does next, for when that fails.
+    pub fn step(self, what: String) { append_text(join(self.folder.copy(), STEPS), "{what.replace("\n", " ")}\n")! }
+
+    /// What the server has printed.
+    pub fn console(self) -> String {
+        let ok(some(text)) = read_text(join(self.folder.copy(), CONSOLE)) else return String()
+        return text
+    }
+
+    /// A wait of so many of the server's ticks.
+    @track_caller
+    pub fn waits(self, ticks: i32) -> Wait {
+        let now = match self.time() {
+            ok(t) => t,
+            err(why) => self.give_up(why),
+        }
+        return Wait { link: self.copy(), until: now + i64(ticks), last: now, moved: unsafe { Instant.now() } }
+    }
+
+    /// Has the server save and stop, and fails the test for `why`, at the test's own line.
+    @track_caller
+    pub fn give_up(self, why: String) -> never {
+        self.step(FAILED)
+        if let ok(_) = self.run("stop") {
+            let ok(some(id)) = read_text(join(self.folder.copy(), PID)) else panic(why)
+            for _ in 0..200 {
+                let server = attach(u32.parse(id) ?? 0) else break
+                if not server.running() { break }
+                pause(50)
+            }
+        }
+        panic(why)
+    }
+}
+
+/// A wait of so many of the server's ticks.
+pub struct Wait {
+    link: Link
+    until: i64
+    last: i64
+    moved: Instant
+    over: bool = false
+    /// Whether it ended with the game's time standing still, before the ticks had gone by.
+    pub stood_still: bool = false
+}
+
+impl Wait {
+    /// Waits a moment. False once the ticks have gone by and what's waited for was looked for once after.
+    @track_caller
+    pub fn again(mut self) -> bool {
+        if self.over { return false }
+        pause(20)
+        let now = match self.link.time() {
+            ok(t) => t,
+            err(why) => self.link.give_up(why),
+        }
+        let at = unsafe { Instant.now() }
+        if now != self.last {
+            self.last = now
+            self.moved = at
+        }
+        self.stood_still = now < self.until and at.secs_since(self.moved) > STILL_S
+        self.over = now >= self.until or self.stood_still
+        return true
+    }
+}

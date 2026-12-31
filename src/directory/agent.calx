@@ -1,6 +1,6 @@
 module directory.agent
 
-import directory.mcp.{BODY_MAX, BUNDLE_MAX, failure, success, tool_error}
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, failure, success, too_large, tool_error, tool_error_text}
 import plugin.directory_mcp.{field}
 import std.bytes.{base64}
 import std.env.{args}
@@ -15,6 +15,12 @@ import std.url.{Url}
 fn has_kind(path: String, expected: Kind) -> bool {
     if let ok(found) = kind(path.copy()) { return found == some(expected) }
     return false
+}
+
+// How long the directory may take to answer: half a minute, and as long as a line of 2 Mbit/s
+// needs to send `bytes`, in milliseconds.
+fn answer_ms(bytes: usize) -> u32 {
+    return u32.wrap(30000 + bytes / 250)
 }
 
 fn load_file(path: String, max: usize) -> List<u8>? {
@@ -99,7 +105,15 @@ fn proxy(line: own List<u8>, folder: String, address: String, token: String) -> 
             return body_text(tool_error(request_id, "invalid_tool_or_arguments").body)
         }
         if not has_kind(folder.copy(), Kind.Dir) { return body_text(tool_error(request_id, "invalid_bundle_file").body) }
-        let bytes = load_file(join(folder.copy(), name), BUNDLE_MAX) else return body_text(tool_error(request_id, "invalid_bundle_file").body)
+        let path = join(folder.copy(), name)
+        let bytes = load_file(path.copy(), BUNDLE_MAX) else {
+            if has_kind(path.copy(), Kind.File) {
+                if let ok(found) = metadata(path.copy()) {
+                    if found.size > u64(BUNDLE_MAX) { return body_text(tool_error_text(request_id, too_large(BUNDLE_MAX)).body) }
+                }
+            }
+            return body_text(tool_error(request_id, "invalid_bundle_file").body)
+        }
         if not has_kind(folder.copy(), Kind.Dir) { return body_text(tool_error(request_id, "invalid_bundle_file").body) }
         payload = #"{"jsonrpc":"2.0","id":#{request_id},"method":"tools/call","params":{"name":"upload_release","arguments":{"project":#{project},"revision":#{revision},"notes":#{notes ?? Json.Str(String())},"tag":#{tag ?? Json.Str(String())},"bundle":"#{base64(bytes)}"}}}"#
     }
@@ -108,7 +122,7 @@ fn proxy(line: own List<u8>, folder: String, address: String, token: String) -> 
         Header { name: "Accept", value: "application/json, text/event-stream" },
         Header { name: "Authorization", value: "Bearer {token}" },
     ]
-    var pending = post(address, headers, payload.to_bytes(), 30000, BODY_MAX, redirects: 0)
+    var pending = post(address, headers, payload.to_bytes(), answer_ms(payload.len()), BODY_MAX, redirects: 0)
     if let ok(reply) = pending.wait() {
         if reply.status == 202 { return none }
         if reply.status == 200 {

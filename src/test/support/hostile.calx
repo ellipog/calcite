@@ -1,7 +1,7 @@
 /// Shared vanilla-data server rig and hostile packet helpers for `play_hostile*` tests (CAL-1265).
 module test.support.hostile
 
-import auth.services.{Services}
+import auth.services.{KeySet, Services}
 import chat.chat_type.{Decoration, load_chat_types}
 import chat.component.{Component}
 import chat.language.{Language}
@@ -11,15 +11,16 @@ import nbt.tag.{Accounter, Tag, read_any}
 import pack.data.{Data}
 import pack.resources.{KnownPack, Resources}
 import pack.vanilla.{vanilla_jar, vanilla_only}
+import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
 import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.common.{ChatVisibility, ClientboundUpdateTags, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSound, PlayIn, ServerboundConfigurationAcknowledged}
+import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundGameEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSound, PlayIn, ServerboundConfigurationAcknowledged}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import random.legacy.{LegacyRandom}
@@ -41,6 +42,7 @@ import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Conn, Net}
 import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
+import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.world_gen.{WorldGenSettings}
 import test.support.loopback
 import test.support.loopback.{Peer}
@@ -52,6 +54,9 @@ import world.recipes.{Recipes}
 // Packets each client sends a seed, and the ticks between them.
 pub const PACKETS_PER_SEED: i32 = 400
 const TICK_EVERY: i32 = 8
+/// How many seconds a server may take to write all it saves. A disk can be very slow while other
+/// programs write to it, so it only has to catch a hang.
+pub const SAVES_S: f64 = 60.0
 
 // The folder a seed's world keeps its chunks in, new for each seed.
 pub const WORLDS: str = "build/hostile"
@@ -110,9 +115,11 @@ impl VanillaBoot {
         return self.world_with(self.registries, none)
     }
 
-    pub fn world_with(self, registries: Shared<Registries>, custom: Shared<PluginRegistries>?) -> Vanilla {
-        let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
-        var world = World.load_with_plugins(rig_properties(), RIG_SEED, registries.copy(), self.chat_types.copy(), gen.dimensions, some(self.data.copy()), self.lang.copy(), custom)!
+    pub fn world_with(self, registries: Shared<Registries>, custom: Shared<PluginRegistries>?, normal: bool = false) -> Vanilla {
+        var props = rig_properties()
+        if normal { props.level_type = String("minecraft:normal") }
+        let gen = WorldGenSettings.new_world(RIG_SEED, normal, props.level_type.copy())
+        var world = World.load_with_plugins(props, RIG_SEED, registries.copy(), self.chat_types.copy(), gen.dimensions, some(self.data.copy()), self.lang.copy(), custom)!
         world.set_data(self.data.copy())
         world.advancements = some(self.advancements.copy())
         world.recipes = some(self.recipes.copy())
@@ -131,7 +138,12 @@ impl VanillaBoot {
     pub fn for_host(self, host: own PluginHost) -> (Vanilla, PluginHost) {
         var bound = host
         bound.bind_registries(self.registries.copy())
-        return (self.world_with(self.registries, some(bound.bindings.custom.copy())), bound)
+        let custom = bound.bindings.custom.copy()
+        if custom.value.custom_count(REGISTRY_ENTITY_TYPE) == 0 { return (self.world_with(self.registries, some(custom)), bound) }
+        // The tags name its entity types, as the server's own load has them.
+        var registries = self.registries.value.copy()
+        custom.value.bind_tags(mut registries)
+        return (self.world_with(Shared(registries), some(custom)), bound)
     }
 }
 
@@ -188,7 +200,11 @@ pub fn with_registries(v: Vanilla, registries: own Registries) -> Vanilla {
 /// Vanilla's data with its world loaded with the plugins' `custom` blocks, as a server that loads
 /// plugins first loads it, so its levels hold their states.
 pub fn with_plugin_blocks(v: Vanilla, custom: Shared<PluginRegistries>) -> Vanilla {
-    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!))
+    return with_plugin_blocks_from(v, custom, Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)))
+}
+
+/// `with_plugin_blocks` with the worldgen files and block transformers of `data`.
+pub fn with_plugin_blocks_from(v: Vanilla, custom: Shared<PluginRegistries>, data: Shared<Data>) -> Vanilla {
     let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
     var world = World.load_with_plugins(rig_properties(), RIG_SEED, v.registries.copy(), v.chat_types.copy(), gen.dimensions, some(data.copy()), v.lang.copy(), some(custom.copy()))!
     world.set_data(data)
@@ -299,7 +315,7 @@ pub fn entity_tagged(v: Vanilla, tag: str, kind: str) -> Vanilla {
     return with_registries(v, registries)
 }
 
-fn core() -> KnownPack {
+pub fn core() -> KnownPack {
     return KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }
 }
 
@@ -326,6 +342,30 @@ pub fn open_server_on(v: Vanilla, link: own Link, folder: String, wipe: bool, st
 /// `open_server_on` with the random sequences `sequences`, as a restart reads them from the save,
 /// where given.
 pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String? = none, compression: i32 = -1, deterministic_saves: bool = false) -> Network {
+    return open_server_in(v, link, folder, wipe, stores, sequences, velocity, compression, deterministic_saves, none, none)
+}
+
+/// A new server with `host`'s plugins in before its world is open, as the server's own start has
+/// them, so a plugin that makes terrain makes the world's (CAL-2839).
+pub fn open_server_with_plugins(v: Vanilla, net: Net, host: own PluginHost, folder: String) -> Network {
+    return open_server_in(v, Link.live(net), folder, true, true, none, none, -1, false, none, some(host))
+}
+
+/// A new server in online mode, which has the services' keys and so enforces secure chat (CAL-3710).
+pub fn open_secure_server(v: Vanilla, net: Net, folder: String) -> Network {
+    let services = Services.with_keys(KeySet { profile_property: [], player_certificate: [[1, 2, 3]] })
+    return open_server_as(v, Link.live(net), folder, true, true, none, none, -1, false, none, none, 0, some(services))
+}
+
+/// `open_server_with`, with the chunks, entities and points of interest of the dimension `d`, the
+/// Overworld if it isn't given, kept in `kept`, where given, rather than in region files, and the
+/// plugins of `host`, where given.
+pub fn open_server_in(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String?, compression: i32, deterministic_saves: bool, kept: own DimensionStores?, host: own PluginHost?, d: usize = 0) -> Network {
+    return open_server_as(v, link, folder, wipe, stores, sequences, velocity, compression, deterministic_saves, kept, host, d, none)
+}
+
+// `open_server_in`, in online mode with `secure`, where given.
+fn open_server_as(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String?, compression: i32, deterministic_saves: bool, kept: own DimensionStores?, host: own PluginHost?, d: usize, secure: own Services?) -> Network {
     if wipe and is_dir(folder.copy()) {
         remove_dir_all(folder.copy())!
     }
@@ -334,20 +374,31 @@ pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, 
     // it (CAL-1386).
     world.sequences = some(if let s = sequences { s.copy() } else { RandomSequences() })
     let configuration = v.configuration.copy()
-    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: compression, log_ips: true, prevent_proxy_connections: false, velocity_secret: velocity.copy(), rate_limit: 0, login_throttle: 0 }
+    let online = secure != none
+    if online { world.settings.enforces_secure_chat = true }
+    let services = if let s = secure { s } else { Services.offline() }
+    let settings = LoginSettings { online_mode: online, accepts_transfers: false, compression_threshold: compression, log_ips: true, prevent_proxy_connections: false, velocity_secret: velocity.copy(), rate_limit: 0, login_throttle: 0 }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    var network = Network.new(link, status, settings, v.lang.value.copy(), Services.offline(), configuration, world)
+    var network = Network.new(link, status, settings, v.lang.value.copy(), services, configuration, world)
     network.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    if let given = host { network.install_plugins(given) }
     // Each dimension's folders, as the server's `WorldFolder` names them apart.
     var regions = List<String>()
     var entities = List<String>()
     var pois = List<String>()
-    for d in 0..(if stores { 3 } else { 0 }) {
-        let dim = "{folder}/dim{d}"
+    for i in 0..(if stores { 3 } else { 0 }) {
+        let dim = "{folder}/dim{i}"
         make_dir_all(dim.copy())!
         regions.push("{dim}/region")
         entities.push("{dim}/entities")
         pois.push("{dim}/poi")
+    }
+    if let given = kept {
+        var owners = StoreOwners.new()
+        var all = List<DimensionStores>()
+        for i in 0..d { all.push(owners.open_anvil(StoreId { world: folder.copy(), dimension: "{i}" }, "{folder}/dim{i}", false)!) }
+        all.push(given)
+        network.use_stores(all)
     }
     network.open_world(regions, deterministic_saves)
     network.open_entities(entities)
@@ -378,6 +429,10 @@ pub struct Client {
     pub login_finishes: usize = 0
     pub configuration_packets: List<String>? = none
     pub configuration_entries: List<String>? = none
+    // Opt in to keeping each `update_tags` it's sent, in configuration and in play.
+    pub tag_packets: List<ClientboundUpdateTags>? = none
+    // Opt in to keeping the bytes of each `registry_data` it's sent, its ID and body.
+    pub registry_packets: List<List<u8>>? = none
     // The packets it's been sent that show how deep the fuzz got, `DEEP`, each by its name.
     pub events: List<String> = List<String>()
     // Whether it's been teleported and hasn't yet said so, and where to.
@@ -389,6 +444,7 @@ pub struct Client {
     pub heard: List<String> = List<String>()
     pub sound_ids: List<i32> = List<i32>()
     pub level_event_ids: List<i32> = List<i32>()
+    pub game_events: List<ClientboundGameEvent> = []
     pub server_conn: Conn? = none
     pub sent_bytes: u64 = 0
     // Entity events and removals in wire order, keyed by network ID.
@@ -407,6 +463,9 @@ pub struct Client {
     // Opt in to keeping full raw level_chunk_with_light packet bytes for wire assertions.
     pub chunk_packets: List<List<u8>>? = none
     pub block_updates: List<i32> = List<i32>()
+    // Each block change it's been sent, by its place and state, also those that came several to a
+    // section.
+    pub changed_blocks: List<(i32, i32, i32, i32)> = []
     pub broken_states: List<i32> = List<i32>()
     // The sequences its block changes were acknowledged up to, in order.
     pub acks: List<i32> = List<i32>()
@@ -484,6 +543,7 @@ impl Peer for Client {
                 continue
             }
             self.got += 1
+            let whole = if self.registry_packets != none and self.state == State.Configuration { body.copy() } else { List<u8>() }
             var r = Reader.new(body)
             let id = match r.varint() {
                 ok(i) => usize.wrap(i),
@@ -498,7 +558,11 @@ impl Peer for Client {
                     }
                     if self.state == State.Configuration {
                         if let names = mut self.configuration_packets { names.push(before[id].copy()) }
+                        if before[id] == "update_tags" {
+                            if let kept = mut self.tag_packets { kept.push(ClientboundUpdateTags.read(mut r)!) }
+                        }
                         if before[id] == "registry_data" {
+                            if let kept = mut self.registry_packets { kept.push(whole.copy()) }
                             if let entries = mut self.configuration_entries {
                                 let registry = ClientboundRegistryData.read(mut r)!
                                 for entry in registry.entries { entries.push(entry.id.to_string()) }
@@ -528,6 +592,9 @@ impl Peer for Client {
                     packets.push((name.copy(), capture.rest()))
                 }
             }
+            if name == "update_tags" {
+                if let kept = mut self.tag_packets { kept.push(ClientboundUpdateTags.read(mut r)!) }
+            }
             if name == "light_update" {
                 if let packets = mut self.light_packets {
                     var capture = r.copy()
@@ -549,11 +616,24 @@ impl Peer for Client {
                     self.sound_ids.push(sound.sound.id - 1)
                     self.sounds.push(sound)
                 } else if name == "block_update" {
-                    self.block_updates.push(ClientboundBlockUpdate.read(mut r)!.state)
+                    let u = ClientboundBlockUpdate.read(mut r)!
+                    self.block_updates.push(u.state)
+                    self.changed_blocks.push((u.pos.x, u.pos.y, u.pos.z, u.state))
+                } else if name == "section_blocks_update" {
+                    let u = ClientboundSectionBlocksUpdate.read(mut r)!
+                    let x = i32.wrap(u.section >> 42) * 16
+                    let y = i32.wrap((u.section << 44) >> 44) * 16
+                    let z = i32.wrap((u.section << 22) >> 42) * 16
+                    for b in u.blocks {
+                        let place = i32.wrap(b & 4095)
+                        self.changed_blocks.push((x + (place >> 8), y + (place & 15), z + ((place >> 4) & 15), i32.wrap(b >> 12)))
+                    }
                 } else if name == "block_changed_ack" {
                     self.acks.push(varint_or(mut r, -1))
                 } else if name == "block_entity_data" {
                     self.block_entities.push(ClientboundBlockEntityData.read(mut r)!)
+                } else if name == "game_event" {
+                    self.game_events.push(ClientboundGameEvent.read(mut r)!)
                 } else if name == "level_event" {
                     let event = ClientboundLevelEvent.read(mut r)!
                     self.level_event_ids.push(event.kind)
@@ -590,7 +670,7 @@ impl Peer for Client {
                 self.pending = true
             } else if name == "open_screen" or name == "mount_screen_open" {
                 self.container = varint_or(mut r, self.container)
-            } else if name == "container_set_content" {
+            } else if name == "container_set_content" or name == "container_set_slot" {
                 let c = varint_or(mut r, -1)
                 if c == self.container {
                     self.state_id = varint_or(mut r, self.state_id)
@@ -666,6 +746,35 @@ impl Rig {
         _ = self.read_clients()
     }
 
+    /// Waits, without a tick, till all the server handed on to save is written.
+    pub fn finish_saves(mut self) {
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < SAVES_S, "{self.server.saves_away()} saves weren't written after {SAVES_S} s")
+            self.wait_step()
+        }
+    }
+
+    /// Waits till a halted server has written everything and let go of its connections.
+    pub fn finish_stop(mut self) {
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 or self.server.closing() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < SAVES_S, "the stop had {self.server.saves_away()} saves and {self.server.closing()} connections left after {SAVES_S} s")
+            self.wait_step()
+            self.server.settle_journal()
+        }
+    }
+
+    /// Waits till a server frozen for a restart is ready to hand its world on.
+    pub fn finish_freeze(mut self) {
+        let start = unsafe { Instant.now() }
+        while not self.server.restart_settled() {
+            assert(not self.server.restart_failed(), "the restart failed as its world was frozen")
+            assert(unsafe { Instant.now() }.secs_since(start) < SAVES_S, "the frozen world wasn't saved after {SAVES_S} s")
+            self.wait_step()
+        }
+    }
+
     pub fn write_raw(mut self, client: usize, wire: own List<u8>) {
         let net = self.net
         self.clients[client].send_raw(net, wire)
@@ -689,6 +798,16 @@ impl Rig {
         self.now += 50000000
         self.server.tick(self.now)
         self.settle(deadline)
+    }
+
+    /// Whether the server closes `client`'s connection, which it has 30 seconds for: the close comes after
+    /// the last packet, so on a busy machine `settle` can end between the two (CAL-3006).
+    pub fn closes(mut self, client: usize) -> bool {
+        let start = unsafe { Instant.now() }
+        while not self.clients[client].closed and unsafe { Instant.now() }.secs_since(start) < 30.0 {
+            self.settle()
+        }
+        return self.clients[client].closed
     }
 
     /// Advances one simulation tick without an idle poll sleep unless async chunk/send work is in
@@ -741,14 +860,14 @@ impl Rig {
     }
 
     /// A client that says hello as `name` on a connection of its own, without waiting for the
-    /// login: its place in `clients`.
-    pub fn hello(mut self, name: String) -> usize {
+    /// login: its place in `clients`. It says it connected to `host`.
+    pub fn hello(mut self, name: String, host: str = "localhost") -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: name.copy() })
         let at = self.clients.len() - 1
         let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
         self.clients[at].server_conn = some(peer)
-        let intention = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
+        let intention = ClientIntention { protocol_version: 779, host_name: String(host), port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
         self.send(at, packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
@@ -756,8 +875,8 @@ impl Rig {
     }
 
     /// Starts Configuration without waiting for the server's first packet.
-    pub fn begin_configuration(mut self, name: String) -> usize {
-        let at = self.hello(name)
+    pub fn begin_configuration(mut self, name: String, host: str = "localhost") -> usize {
+        let at = self.hello(name, host)
         self.until_finished(at)
         // Compression the server set up starts both ways once the login's acknowledged.
         let net = self.net
@@ -773,8 +892,8 @@ impl Rig {
     }
 
     /// Hold the last acknowledgement so another connection can join or leave first.
-    pub fn configure(mut self, name: String) -> usize {
-        let at = self.begin_configuration(name)
+    pub fn configure(mut self, name: String, host: str = "localhost") -> usize {
+        let at = self.begin_configuration(name, host)
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
         self.until_finished(at)
@@ -872,7 +991,7 @@ impl Rig {
     }
 }
 
-fn information() -> ClientInformation {
+pub fn information() -> ClientInformation {
     return ClientInformation { language: "en_us", view_distance: 2, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
 }
 
@@ -952,7 +1071,8 @@ pub fn stopped(rig: mut Rig) {
     rig.server.halt()
     let start = unsafe { Instant.now() }
     while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
-        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "shutdown timed out: {rig.server.saves_away()} saves, {rig.server.closing()} closing")
+        // Long, as a test machine's disk can stand still for more than a minute (CAL-2257).
+        assert(unsafe { Instant.now() }.secs_since(start) < 180.0, "shutdown timed out: {rig.server.closing()} connections closing, {rig.server.saves_away()} saves: {rig.server.saves_left_for_test()}")
         rig.wait_step()
     }
     rig.settle()
@@ -972,6 +1092,16 @@ pub fn answer_fast(rig: mut Rig, command: String) -> String {
     let reply = rig.server.rcon_reply()
     rig.drain()
     return reply
+}
+
+/// Loads the Nether's chunk at 0 0. Till it's loaded, nothing finds an entity that's put there, as in vanilla.
+pub fn load_nether(rig: mut Rig) {
+    rig.console(String("execute in minecraft:the_nether run forceload add 0 0"))
+    for _ in 0..1000 {
+        rig.tick()
+        if answer(mut rig, String("execute in minecraft:the_nether if loaded 0 65 0")).contains("Test passed") { return }
+    }
+    panic("the Nether's chunk didn't load")
 }
 
 /// The command's reply after a tick, ticking till it fails, as an entity looked for goes, at most 20

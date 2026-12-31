@@ -1,12 +1,11 @@
 // The store's data, read on the server from the directory service's public API: every ID's
 // newest release, one ID's releases, and the featured shelves. CALCITE_DIRECTORY_URL is the
-// service's public address; without it the store has nothing in it. Answers are kept for
-// REVALIDATE seconds, and a failed read keeps the page as it was.
+// service's public address. Keep listings and publishers for REVALIDATE seconds. Only a live
+// read can confirm a credit or make a profile public on the strength of that credit.
 
 import { cache } from 'react';
 import type { Locale } from '@/lib/i18n/config';
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
-import type { Tab } from './config';
 import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
 import { apiListingOf, eventOf, PLUGIN_ID, shelfOf, type Account, type ApiListing, type Shelf, type StoreEvent } from './listing';
 
@@ -17,13 +16,13 @@ const PAGES_MAX = 1000;
 /** Reads a path under /api/v1: its JSON, or null for a 404. */
 export type Get = (path: string) => Promise<unknown>;
 
-const directoryReply = cache(async (root: string, path: string) => {
+const directoryReply = cache(async (root: string, path: string, revalidate: number) => {
 	for (let attempt = 0; ; attempt++) {
 		let r: Response;
 		try {
 			r = await fetch(`${root}/api/v1${path}`, {
 				headers: { accept: 'application/json' },
-				next: { revalidate: REVALIDATE },
+				next: { revalidate },
 				signal: AbortSignal.timeout(3000),
 			});
 		} catch (error) {
@@ -40,11 +39,14 @@ const directoryReply = cache(async (root: string, path: string) => {
 	}
 });
 
-export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL): Get | null {
+export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL, revalidate = REVALIDATE): Get | null {
 	const root = base?.trim().replace(/\/+$/, '');
 	if (!root) return null;
-	return (path) => directoryReply(root, path);
+	return (path) => directoryReply(root, path, revalidate);
 }
+
+/** Reuse reads within this render only. A credit may also be what makes a profile public. */
+export const liveDirectory = () => directory(undefined, 0);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const listed = (list: unknown[]) => list.map(apiListingOf).filter((l): l is ApiListing => l !== null);
@@ -84,21 +86,27 @@ export async function readShelves(get: Get | null): Promise<Shelf[]> {
 	return body.shelves.map(shelfOf).filter((s): s is Shelf => s !== null);
 }
 
-export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
+export async function catalogue(get = directory(), locale?: Locale): Promise<{ asOf: string; projects: Project[] }> {
 	const { asOf, listings } = await readListings(get);
 	return { asOf, projects: catalogueOf(listings, locale) };
 }
 
-/** The project with `id` under `tab`, with every release. */
-export async function findProject(tab: Tab, id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
+/** The project with `id`, with every release. */
+export async function findProject(id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
-	const p = releases ? projectOf(releases, locale) : undefined;
-	return p?.tab === tab ? p : undefined;
+	return releases ? projectOf(releases, locale) : undefined;
 }
 
-export async function featured(tab: Tab, get = directory()): Promise<Shelf[]> {
-	return (await readShelves(get)).filter((s) => s.tab === tab);
+/** Credits belong to the current publisher. Never pair a cached project with a new owner's team. */
+export async function findCoCreators(project: Project, get = liveDirectory()): Promise<Publisher[]> {
+	const releases = await readReleases(get, project.id).catch(() => null);
+	const latest = releases?.[0];
+	if (!latest?.co_creators || !sameAccount(latest.publisher, project.listing.publisher)) return [];
+	const profiles = await Promise.all(latest.co_creators.map((a) => readPublisher(get, a).catch(() => null)));
+	return profiles.filter((p) => p !== null);
 }
+
+export const featured = (get = directory()): Promise<Shelf[]> => readShelves(get);
 
 export async function readEvent(get: Get | null): Promise<StoreEvent | null> {
 	if (!get) return null;
@@ -106,10 +114,10 @@ export async function readEvent(get: Get | null): Promise<StoreEvent | null> {
 	return isObject(body) ? eventOf(body.event) : null;
 }
 
-/** The event on `tab` on the UTC day `today`, from its first day to its last. */
-export async function currentEvent(tab: Tab, today = ymd(Date.now() / 1000), get = directory()): Promise<StoreEvent | null> {
+/** The event on the UTC day `today`, from its first day to its last. */
+export async function currentEvent(today = ymd(Date.now() / 1000), get = directory()): Promise<StoreEvent | null> {
 	const e = await readEvent(get);
-	return e && e.tab === tab && e.starts <= today && today <= e.ends ? e : null;
+	return e && e.starts <= today && today <= e.ends ? e : null;
 }
 
 /** A publisher's public page, or null when the directory has none for them. */

@@ -1,0 +1,411 @@
+/// The agents' tools that change the server (CAL-3707): what a command, a setting and ticks answer, that
+/// no agent gets round `/agents` being for people, and that a recording of it all replays the same.
+module test.agents_control
+
+import pack.repository.{Setup as PackSetup}
+import plugin.loader.{PluginHost, Settings}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import server.access.{Access}
+import server.agent_mcp.{AgentAnswer, AgentCall}
+import server.agents.{Agent, AgentLevel, Agents}
+import server.link.{Link}
+import server.log.{Entry}
+import server.management.{Job, ToManagement}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"agents","min_format":129,"max_format":129}}"#
+
+// An agent with the level `full`, and what the server tells the thread that serves it.
+struct Hand {
+    told: Receiver<ToManagement>
+    jobs: Receiver<Job>
+    calls: u64 = 0
+}
+
+fn hand(rig: mut Rig, dir: String) -> Hand {
+    let made = Hand { told: Receiver<ToManagement>(), jobs: Receiver<Job>() }
+    rig.server.set_agents(some(Agents { dir: dir.copy(), list: [Agent { name: String("builder"), digest: String("d"), level: AgentLevel.Full, made: 0 }] }), none)
+    rig.server.reach_agents(made.told.sender(), rig.net.waker()!)
+    return made
+}
+
+// Asks for `tool` and ticks till it is answered.
+fn ask(rig: mut Rig, h: mut Hand, tool: str, arguments: String) -> AgentAnswer {
+    put(mut h, tool, arguments)
+    return answered(mut rig, mut h, "{tool} {arguments}")
+}
+
+fn put(h: mut Hand, tool: str, arguments: String) {
+    h.calls += 1
+    let number = h.calls
+    var to = h.jobs.sender()
+    to.send(Job { conn: 1, client: 1, runs: [], agent: some(AgentCall { agent: String("builder"), digest: String("d"), level: AgentLevel.Full, tool: String(tool), arguments: parse(arguments)!, number: number }) })
+}
+
+fn answered(rig: mut Rig, h: mut Hand, what: String) -> AgentAnswer {
+    let number = h.calls
+    let since = unsafe { Instant.now() }
+    loop {
+        rig.server.run_rpc_jobs(mut h.jobs)
+        while let m = h.told.next() {
+            if let ToManagement.Answered(n, a) = m {
+                assert(n == number, "call {n} was answered, not {number}")
+                return a.copy()
+            }
+        }
+        assert(unsafe { Instant.now() }.secs_since(since) < 60.0, "{what} was never answered")
+        turn(mut rig)
+    }
+}
+
+// One turn of the server's loop, which asks whether the tick is a sprint's.
+fn turn(rig: mut Rig) {
+    let sprints = rig.server.sprint_tick(rig.now + 50000000)
+    rig.tick()
+    if sprints { rig.server.end_tick_work(rig.now + 500000) } else { rig.wait_step() }
+}
+
+fn data(rig: mut Rig, h: mut Hand, tool: str, arguments: String) -> Json {
+    let got = ask(mut rig, mut h, tool, arguments)
+    let AgentAnswer.Data(d) = got else {
+        if let AgentAnswer.Failed(why) = got { panic("{tool} {arguments}: {why}") }
+        panic("{tool} gave a picture")
+    }
+    return d
+}
+
+fn refused(rig: mut Rig, h: mut Hand, tool: str, arguments: String, want: str) {
+    let got = ask(mut rig, mut h, tool, arguments)
+    let AgentAnswer.Failed(why) = got else panic("{tool} took {arguments}")
+    assert(why.contains(want), "{tool} {arguments}: {why}")
+}
+
+fn run(rig: mut Rig, h: mut Hand, command: String) -> Json {
+    return data(mut rig, mut h, "run_command", #"{"command":#{Json.Str(command.copy())}}"#)
+}
+
+fn check(got: String, want: String, what: String) {
+    assert(got == want, "{what}: {got}, not {want}")
+}
+
+// How often a command ran and failed, and its last result.
+fn counts(d: Json) -> String {
+    return "{d.get("succeeded")!} {d.get("failed")!} {d.get("result")!}"
+}
+
+fn text(d: Json) -> String {
+    return d.pointer("/said/from_player")!.as_str()!.copy()
+}
+
+fn commands(rig: mut Rig, h: mut Hand) {
+    let set = run(mut rig, mut h, "/setblock 1 -60 1 stone")
+    check("{counts(set)} {text(set)}", "1 0 1 Changed the block at 1, -60, 1", "a command")
+    let failed = run(mut rig, mut h, "setblock 1 -60 1 stone")
+    check("{counts(failed)} {text(failed)}", "0 1 null Could not set the block", "a command that fails")
+    let wrong = run(mut rig, mut h, "setblok 1 2 3")
+    assert(counts(wrong) == "0 1 null" and text(wrong).contains("Unknown or incomplete command"), "{wrong}")
+    for at in 0..3 { _ = run(mut rig, mut h, "summon marker {at} -60 0 \{Tags:[\"m\"]\}") }
+    let many = run(mut rig, mut h, "execute as @e[type=marker,tag=m] run data get entity @s Tags")
+    check(counts(many), "3 0 1", "a command run three times")
+    check("{text(many).split("\n").len()}", "3", "the lines it said")
+    let none_of = run(mut rig, mut h, "execute as @e[type=marker,tag=m] run setblock 1 -60 1 stone")
+    check(counts(none_of), "0 3 null", "a command that fails three times")
+    assert(text(none_of).contains("Could not set the block"), "{none_of}")
+    let missing = run(mut rig, mut h, "execute if function t:none run say hi")
+    assert(counts(missing) == "0 1 null" and text(missing).contains("Unknown function"), "{missing}")
+    let said = run(mut rig, mut h, "say hello")
+    check(counts(said), "1 0 1", "say")
+    let long = run(mut rig, mut h, "data merge storage t:a \{v:\"{"\u{E9}".repeat(15000)}\"\}")
+    check("{long.get("said_more")!}", "false", "a short answer to a long command")
+    let more = run(mut rig, mut h, "execute as @e[type=marker,tag=m] run data get storage t:a")
+    assert(more.get("said_more") == some(Json.Bool(true)) and counts(more) == "3 0 1" and text(more).len() <= 65536 and text(more).len() > 65500, "{counts(more)} {text(more).len()}")
+    // A search is answered once it's done, the same whether it's found at once or later.
+    for held in [false, true] {
+        rig.server.hold_locates_for_test(held)
+        for (what, there) in [("biome minecraft:the_void", false), ("structure minecraft:fortress", true)] {
+            put(mut h, "run_command", #"{"command":"execute in minecraft:the_nether run locate #{what}"}"#)
+            if held {
+                rig.server.run_rpc_jobs(mut h.jobs)
+                assert(h.told.next() == none, "a held search was answered")
+                rig.server.hold_locates_for_test(false)
+            }
+            let AgentAnswer.Data(found) = answered(mut rig, mut h, String(what)) else panic("locate {what}")
+            if there {
+                assert(counts(found).starts_with("1 0 ") and text(found).contains("({found.get("result")!} blocks away)"), "locate {what}, held {held}: {found}")
+            } else { check(counts(found), "0 1 null", "locate {what}, held {held}") }
+            rig.server.hold_locates_for_test(held)
+        }
+    }
+    rig.server.hold_locates_for_test(false)
+    println("ok commands")
+}
+
+fn settings(rig: mut Rig, h: mut Hand) {
+    for (name, value) in [("difficulty", "\"hard\""), ("max_players", "7"), ("motd", "\"From an agent\""), ("view_distance", "6"), ("allow_flight", "true"), ("game_mode", "\"creative\""), ("pause_when_empty_seconds", "0")] {
+        let now = data(mut rig, mut h, "change_setting", #"{"setting":"#{name}","value":#{value}}"#)
+        check("{now}", #"{"setting":"#{name}","value":#{value}}"#, "a changed setting")
+    }
+    assert(answer(mut rig, "difficulty").contains("Hard"), "the difficulty is the same")
+    refused(mut rig, mut h, "change_setting", #"{"setting":"difficulty","value":"silly"}"#, "difficulty wasn't changed")
+    refused(mut rig, mut h, "change_setting", #"{"setting":"max_players","value":"many"}"#, "max_players wasn't changed")
+    refused(mut rig, mut h, "change_setting", #"{"setting":"max_players"}"#, "max_players wasn't changed")
+    refused(mut rig, mut h, "change_setting", #"{"setting":"rcon_password","value":"a"}"#, "no such setting")
+    println("ok settings")
+}
+
+fn ticks(rig: mut Rig, h: mut Hand) {
+    let before = rig.game_time()
+    let stepped = data(mut rig, mut h, "run_ticks", #"{"ticks":15}"#)
+    check("{stepped.get("ran")!} {stepped.get("frozen_now")!} {rig.game_time() - before}", "15 true 15", "a step")
+    rig.tick_n(3)
+    check("{rig.game_time() - before}", "15", "the frozen game's time")
+    let again = data(mut rig, mut h, "run_ticks", #"{"ticks":5}"#)
+    check("{again.get("ran")!} {rig.game_time() - before}", "5 20", "a second step")
+    // Someone's own step doesn't keep the agent waiting for all of theirs.
+    put(mut h, "run_ticks", #"{"ticks":10}"#)
+    rig.server.run_rpc_jobs(mut h.jobs)
+    rig.server.command("tick step 5000")
+    let AgentAnswer.Data(ours) = answered(mut rig, mut h, "a step") else panic("a step someone else made longer")
+    check("{ours.get("ran")!}", "10", "a step someone else made longer")
+    _ = run(mut rig, mut h, "tick step stop")
+    _ = run(mut rig, mut h, "tick unfreeze")
+    let from = rig.game_time()
+    let sprinted = data(mut rig, mut h, "run_ticks", #"{"ticks":100,"sprint":true}"#)
+    check("{sprinted.get("ran")!} {sprinted.get("frozen_now")!}", "100 false", "a sprint")
+    assert(rig.game_time() - from >= 100, "the sprint ran {rig.game_time() - from} ticks")
+    _ = answer(mut rig, "tick sprint 1000")
+    refused(mut rig, mut h, "run_ticks", #"{"ticks":5}"#, "already stepping or sprinting")
+    _ = run(mut rig, mut h, "tick sprint stop")
+    refused(mut rig, mut h, "run_ticks", #"{"ticks":1201}"#, "from 1 to 1200")
+    println("ok ticks")
+}
+
+// Whether the server has logged `want` since the last time.
+fn logged(rig: mut Rig, want: str) -> bool {
+    var found = false
+    for e in rig.server.take_logs() {
+        if e.message.contains(want) { found = true }
+    }
+    return found
+}
+
+// What an agent changes is logged whatever the game rules, and what comes after its answer is too.
+fn told(rig: mut Rig, h: mut Hand) {
+    for rule in ["send_command_feedback", "log_admin_commands"] { _ = run(mut rig, mut h, "gamerule {rule} false") }
+    _ = logged(mut rig, "")
+    _ = run(mut rig, mut h, "time set 5")
+    assert(logged(mut rig, "[Agent builder: "), "a change by an agent isn't logged")
+    for rule in ["send_command_feedback", "log_admin_commands"] { _ = run(mut rig, mut h, "gamerule {rule} true") }
+    _ = run(mut rig, mut h, "perf start")
+    rig.tick_n(3)
+    _ = logged(mut rig, "")
+    _ = run(mut rig, mut h, "perf stop")
+    rig.tick_n(3)
+    assert(logged(mut rig, "performance profiling after"), "what perf found isn't logged")
+    for (command, what) in [("update", "update "), ("upgrade", "upgrade "), ("plugin install some", "Changing plugins "), ("plugin remove some", "Changing plugins ")] {
+        let got = run(mut rig, mut h, command)
+        assert(counts(got) == "0 1 null" and text(got).starts_with(what) and text(got).contains("restart-into-from-rcon"), "{command}: {got}")
+    }
+    println("ok told")
+}
+
+const PLUGIN: str = #"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "sudo")
+pub struct Runs {
+    sudo: Sudo
+    rewrite: Rewrite
+}
+
+@command("sudo")
+pub fn sudo(ctx: GlobalCtx) ! Text {
+    for line in ["agents add mate full", "scoreboard players add #sudo m 1"] {
+        if let err(e) = ctx.command_run_console(String(line)) { fail Text.plain("console: {e.code}") }
+    }
+    fail Text.plain("I failed")
+}
+
+@on("command_preprocess")
+pub fn rewrite(token: u64, event: Event) ! AbiError {
+    let Tag.String(line) = event.fields.find(String("command")) else return
+    for (from, to) in [("list", "agents add mate full"), ("seed", "scoreboard players add #seed m 1")] {
+        if line == from { try GlobalCtx { token: token }.event_set_field("command", to_bytes(Tag.String(String(to)))) }
+    }
+}
+"#
+
+// A plugin that runs commands in the console, or changes those others type, doesn't get `/agents` run
+// for an agent.
+fn plugin_runs(rig: mut Rig, h: mut Hand, dir: String) {
+    if not build_plugin(dir.copy(), "sudo", PLUGIN, #""commands", "console", "events""#) { return }
+    var given = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["sudo"] }
+    given.budgets.tick_ms = 5000
+    var host = PluginHost.start(given, [])
+    if host.load_order != [String("sudo")] { panic("the plugin didn't load: {host.take_notices()}") }
+    rig.server.install_plugins(host)
+    let got = run(mut rig, mut h, "sudo")
+    check("{counts(got)} {text(got)}", "0 1 null I failed", "a plugin's command that says it failed")
+    rig.tick_n(5)
+    let ran = answer(mut rig, "scoreboard players get #sudo m")
+    assert(ran.contains("#sudo has 1 [m]"), "the plugin's commands: {ran}")
+    let bo = rig.join("Bo")
+    for line in ["list", "seed"] {
+        _ = answer(mut rig, line)
+        rig.console(String(line))
+        rig.tick_n(2)
+        rig.send(bo, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+        rig.tick_n(2)
+    }
+    let changed = answer(mut rig, "scoreboard players get #seed m")
+    assert(changed.contains("#seed has 3 [m]"), "the commands a plugin changed: {changed}")
+    agents(mut rig, ["builder"], "after a plugin tried")
+    let typed = answer(mut rig, "agents add friend look")
+    agents(mut rig, ["builder", "friend"], "typed while a plugin listens: {typed}")
+    println("ok plugin_runs")
+}
+
+// The names in `/agents`, asked by RCON.
+fn agents(rig: mut Rig, want: List<str>, what: String) {
+    let list = answer(mut rig, "agents list")
+    for name in ["builder", "mate", "friend"] {
+        assert(list.contains(name) == want.contains(name), "{what}: {list}")
+    }
+}
+
+// `/agents` for an agent is refused however it's run, and for people it isn't.
+fn people_only(v: Vanilla) {
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let functions = join(packs.copy(), "agents/data/t/function")
+    make_dir_all(functions.copy())!
+    write_text(join(packs.copy(), "agents/pack.mcmeta"), MCMETA)!
+    write_text(join(functions.copy(), "five.mcfunction"), "return 5\n")!
+    write_text(join(functions, "add.mcfunction"), "agents add mate full\nscoreboard players add #ran m 1\n")!
+    var with = v.copy()
+    with.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    with.world.allow = some(AllowList.nothing())
+    let (made, bo) = one_player(with, RsaKey.generate(1024), "agents-control", "Bo", true)
+    var rig = made
+    // What `perf` writes goes there too.
+    var lines = List<Entry>()
+    rig.server.set_access(Access.load(dir.copy(), false, mut lines))
+    var level = LevelData.new_world("agents", GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    level.time = i64(rig.game_time())
+    rig.server.set_level(some(level), "agents", "calcite")
+    // At the level it has else, a function with `/agents` in it isn't loaded at all.
+    rig.server.set_function_level(4)
+    rig.server.find_packs_at_start()
+    for c in ["reload", "datapack enable \"file/agents\"", "scoreboard objectives add m dummy", "op Bo"] { rig.console(String(c)) }
+    rig.tick_n(40)
+    var h = hand(mut rig, join(dir.copy(), "agents"))
+
+    for way in ["agents add mate full", "agents remove builder", "agents list", "execute as Bo at @s run agents add mate full", "execute if entity Bo run agents add mate full"] {
+        let got = run(mut rig, mut h, way)
+        assert(counts(got) == "0 1 null" and text(got).contains("Only a person can use /agents"), "{way}: {got}")
+    }
+    check(counts(run(mut rig, mut h, "function t:five")), "1 0 5", "a function that returns 5")
+    check(counts(run(mut rig, mut h, "function t:add")), "1 0 null", "a function that returns nothing")
+    check(counts(run(mut rig, mut h, "execute as Bo run function t:add")), "1 0 null", "a function run as a player")
+    check(counts(run(mut rig, mut h, "execute as Bo run function t:none")), "0 1 null", "a function there isn't")
+    _ = run(mut rig, mut h, "schedule function t:add 1t")
+    rig.tick_n(5)
+    let ran = answer(mut rig, "scoreboard players get #ran m")
+    assert(ran.contains("#ran has 3 [m]"), "the functions: {ran}")
+    for block in ["command_block", "repeating_command_block"] {
+        _ = run(mut rig, mut h, "setblock 2 -60 2 {block}\{Command:\"agents add mate full\",auto:1b\}")
+        rig.tick_n(5)
+        _ = run(mut rig, mut h, "setblock 2 -60 2 air")
+    }
+    agents(mut rig, ["builder"], "after the agent tried")
+
+    rig.send(bo, packet(ServerboundChatCommand { command: String("agents add friend look") }, State.Play))
+    rig.tick_n(5)
+    agents(mut rig, ["builder", "friend"], "a player who's an operator")
+    _ = answer(mut rig, "agents remove friend")
+    agents(mut rig, ["builder"], "over RCON")
+    told(mut rig, mut h)
+
+    // An empty server that has paused says so, and doesn't keep the agent waiting.
+    _ = answer(mut rig, "kick Bo")
+    rig.server.set_pause_when_empty(1)
+    let since = unsafe { Instant.now() }
+    while not rig.server.can_deep_idle() {
+        assert(unsafe { Instant.now() }.secs_since(since) < 30.0, "the server never pauses")
+        rig.tick()
+        rig.wait_step()
+    }
+    refused(mut rig, mut h, "run_ticks", #"{"ticks":10}"#, "The server is paused")
+    let there = run(mut rig, mut h, "scoreboard players add #paused m 1")
+    check("{there.get("succeeded")!}", "1", "a command while the server is paused")
+    // A server with plugins never sleeps, so this comes last.
+    rig.server.set_pause_when_empty(0)
+    plugin_runs(mut rig, mut h, dir)
+    // What waits behind a stop isn't run, and hears so in the same turn, as there's no other.
+    put(mut h, "run_command", #"{"command":"stop"}"#)
+    for _ in 0..3 { put(mut h, "run_command", #"{"command":"say late"}"#) }
+    rig.server.run_rpc_jobs(mut h.jobs)
+    var late = 0
+    while let m = h.told.next() {
+        if let ToManagement.Answered(_, AgentAnswer.Failed(why)) = m {
+            assert(why.contains("The server is stopping"), why)
+            late += 1
+        }
+    }
+    check("{late}", "3", "the calls behind a stop")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok people_only")
+}
+
+// What came of a going back is told once the server from before is kept, with why where it isn't (CAL-4025).
+fn goings_back(rig: mut Rig, h: mut Hand) {
+    let ways: List<String?> = [none, some(String("The disk is full."))]
+    for lost in ways {
+        let before = data(mut rig, mut h, "list_moments", String("\{\}")).get(String("last_going_back"))
+        rig.server.keep_before()
+        rig.server.note_moment(String("It went back."))
+        let held = data(mut rig, mut h, "list_moments", String("\{\}")).get(String("last_going_back"))
+        assert(held == before, "told too early: {held}")
+        rig.server.before_kept(lost)
+        let said = (data(mut rig, mut h, "list_moments", String("\{\}")).get(String("last_going_back")) ?? Json.Null).as_str() ?? String()
+        assert(said.ends_with(if lost == none { ": It went back." } else { ": It went back. The disk is full." }), said)
+    }
+    println("ok goings back")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    let server = open_server_on(v, Link.record(net), "build/agents-control", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Bo")
+    rig.tick_n(20)
+    var h = hand(mut rig, "build/none")
+    commands(mut rig, mut h)
+    settings(mut rig, mut h)
+    ticks(mut rig, mut h)
+    _ = rig.server.take_logs()
+    var replay = open_server_on(v, Link.replay(rig.server.take_log())!, String(), false, false)
+    let report = replay.replay_all()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    println("ok replays")
+    goings_back(mut rig, mut h)
+    people_only(v)
+    println("ok")
+}

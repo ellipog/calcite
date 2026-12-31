@@ -19,7 +19,7 @@ import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host}
+import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, MAX_RESEND_CHUNKS, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, apply_conn_actions, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ClientboundCustomPayload, ClientboundDisconnect, ServerboundCustomPayload, ServerboundKeepAlive}
@@ -262,6 +262,16 @@ fn handshakes() {
     var c3 = ConnHooks()
     check(observing.handshake(mut c3, client).host_name, client.host_name, "an observer can't change it")
 
+    // What a client says of the connection after its host is kept from the host, but for the one its
+    // player typed; the handshake goes on as it came (CAL-2805).
+    var quiet = NetHooks()
+    quiet.freeze()
+    var c5 = ConnHooks()
+    let looked_up = ClientIntention { protocol_version: 779, host_name: "node1.example.com?_o=play.example.com%3A25565\u{0}FML3\u{0}", port: 25565, intention: ClientIntent.Login }
+    check(quiet.handshake(mut c5, looked_up).host_name, looked_up.host_name, "a handshake with properties")
+    let info5 = c5.handshake else panic("no handshake")
+    check("{info5.host} {info5.typed_host} {info5.markers} {info5.replaced}", "node1.example.com play.example.com [FML3] false", "its host")
+
     // Behind Velocity the handshake names the proxy's host, which the hooks leave as it is; the
     // player's data comes in login on Velocity's channel, whose answers aren't the plugins'.
     var proxied = hooks(Scripted())
@@ -303,6 +313,7 @@ fn tasks() {
 
     // Task start input carries the channels the client announced so far, NUL-joined; and another
     // plugin's message call cannot finish or refuse this plugin's running task.
+    repeat_one_task()
     task_start_and_ownership()
 }
 
@@ -329,6 +340,29 @@ impl NetPlugins for TwoPlugins {
         _ = connection
         return out
     }
+}
+
+fn repeat_one_task() {
+    var h = NetHooks()
+    let (_, first) = h.register_task(1, "other", "login")
+    let (_, task) = h.register_task(3, "testmod", "detect")
+    let (_, last) = h.register_task(3, "testmod", "login")
+    yes(h.register_channel(3, "testmod:handshake", 1u32 << PROTOCOL_STATE_CONFIGURATION) == STATUS_OK, "configuration channel")
+    h.plugins = Scripted()
+    h.freeze()
+    var c = ConnHooks { handle: 7 }
+    yes(not h.repeat_task(mut c, 3, first) and not h.repeat_task(mut c, 3, AbiHandle { raw: 0 }), "only the owner can request an existing task")
+    c.pack_registries.insert("othermod:gem", "gems")
+    yes(h.repeat_task(mut c, 3, task) and not h.repeat_task(mut c, 3, last), "the first request wins")
+    yes(c.outbox.copy().any(|o| o.channel == "othermod:gem" and o.folder == some(String("gems"))), "the registries sent before go again")
+    yes(h.next_task(mut c, 10) == TaskStep.Waiting and c.running(h) == some(String("testmod:detect")), "no earlier login tasks")
+    yes(not h.repeat_task(mut c, 3, task), "a running task cannot be replaced")
+    let channel = Identifier { namespace: "testmod", path: "handshake" }
+    yes(h.payload(mut c, PROTOCOL_STATE_CONFIGURATION, channel, bytes("ok"), 11) == some(TaskStep.Done), "no later login tasks")
+    yes(c.running(h) == none and c.task_started_at == none, "no remaining hold")
+    yes(h.payload(mut c, PROTOCOL_STATE_CONFIGURATION, channel, bytes("ok"), 12) == none, "a late response cannot finish it again")
+    h.begin_configuration(mut c)
+    yes(h.next_task(mut c, 13) == TaskStep.Waiting and c.running(h) == some(String("other:login")), "a login keeps its normal order")
 }
 
 fn task_start_and_ownership() {
@@ -714,6 +748,8 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     }
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
     rig.tick(50)
+    // It changed the client's IDs of blocks, so the tags come once more (CAL-2676).
+    check(rig.clients[0].next(), "14:01{s("minecraft:item")}01{s("testmod:solid")}01{hex([1])}", "the tags again")
     check(rig.clients[0].next(), "3:", "the loaded task finished")
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
@@ -1656,7 +1692,25 @@ fn outbound_settings() {
     yes(rebuilt.out_version != 0, "hooks from frozen declarations")
 }
 
+// Chunks a plugin has sent once more by themselves wait once each, and with more than there's room
+// for, all the client has are sent.
+fn resent_chunks() {
+    var con = ConnHooks()
+    var asked = NetActions()
+    for i in 0..MAX_RESEND_CHUNKS {
+        asked.resend_chunks.push(i64.wrap(i))
+    }
+    apply_conn_actions(mut con, 0, asked)
+    apply_conn_actions(mut con, 0, asked)
+    var keys = List<i64>()
+    for a in con.resend_chunks { keys.push(a.key) }
+    assert(keys == asked.resend_chunks and not con.resend, "{keys.len()} wait, and all of them: {con.resend}")
+    apply_conn_actions(mut con, 0, NetActions { resend_chunks: [-1] })
+    assert(con.resend_chunks.len() == MAX_RESEND_CHUNKS and con.resend, "one too many didn't have all of them sent")
+}
+
 pub fn main() {
+    resent_chunks()
     registration()
     handshakes()
     tasks()

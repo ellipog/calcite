@@ -13,12 +13,13 @@ import chat.language.{Language}
 import pack.data.{Data}
 import pack.pin.{CLIENT_SIZE, DATA_LENGTH, DATA_OFFSET, JAR_SIZE, client_url, data_sha256, jar_sha1, jar_version}
 import pack.resources.{KnownPack, Pack, Resources}
+import pack.stretch.{stretch_files, stretch_zip}
 import std.zip.{Zip}
 import server.log.{Entry}
 import std.crypto.{random_bytes}
 import std.env.{variable}
-import std.fs.{is_file, make_dir_all, read, read_part, remove_file, rename, write}
-import std.hash.{sha1, sha256}
+import std.fs.{File, is_file, make_dir_all, open_read, read, read_part, remove_file, rename, write}
+import std.hash.{Algorithm, Digest, sha1, sha256}
 import std.http.{Header, get as http_get}
 
 /// Where the server keeps the stretch of the client jar that holds the vanilla data, in the folder
@@ -27,59 +28,72 @@ pub fn data_path() -> String {
     return "cache/vanilla-{jar_version()}.data"
 }
 
+/// Whether the file at `path` is vanilla's data, so that `vanilla_data` downloads nothing, and a start that knows
+/// where its files are from the boot cache reads them there. Read a piece at a time for its SHA-256.
+pub fn data_kept(path: String) -> bool {
+    let ok(file) = open_read(path) else return false
+    let right = holds_data(file)
+    // Not `file_digest`, which kept the file open before CLX-784: Windows then can't replace one that's
+    // wrong. It was only read, so nothing's lost if it doesn't close.
+    if let err(_) = file.close() {}
+    return right
+}
+
+fn holds_data(file: File) -> bool {
+    let ok(size) = file.size() else return false
+    if size != u64(DATA_LENGTH) { return false }
+    var sum = Digest.new(Algorithm.Sha256)
+    var at: u64 = 0
+    while at < size {
+        let ok(piece) = file.read_part(at, 1048576) else return false
+        if piece.is_empty() { return false }
+        at += u64(piece.len())
+        sum.add(piece)
+    }
+    return hex(sum.finish()) == data_sha256()
+}
+
 /// The archive of vanilla's data: the pinned stretch of Mojang's client jar, the one kept at
 /// `path` if it's there, or else read from a game installed on the machine, or else downloaded
 /// from Mojang, and then kept at `path`. What it does is said in `logs`. It holds the pack
 /// vanilla calls `vanilla`, which every client of the same version knows as `minecraft:core`,
 /// and its feature packs.
 pub fn vanilla_data(path: String, logs: mut List<Entry>) -> Zip ! String {
-    if is_file(path) {
-        match read(path) {
-            ok(b) => {
-                if pinned_data(b) {
-                    return try Zip.walk(b)
-                }
-                logs.push(Entry.warn("{path} isn't the vanilla {jar_version()} data, so it's read again"))
-            },
-            err(_) => logs.push(Entry.warn("Couldn't read {path}, so the vanilla data is read again")),
-        }
-    }
-    var stretch: List<u8>? = none
-    for jar in game_jars() {
-        if not is_file(jar) {
-            continue
-        }
-        match read_part(jar, DATA_OFFSET, DATA_LENGTH) {
-            ok(b) => {
-                if pinned_data(b) {
-                    logs.push(Entry.info("Reading the vanilla data from the game's {jar}"))
-                    stretch = some(b)
-                    break
-                }
-            },
-            err(_) => {},
-        }
-    }
-    let bytes = match stretch {
-        some(b) => b,
-        none => try download(mut logs),
-    }
-    match keep(path, bytes) {
-        ok => logs.push(Entry.info("Saved it to {path}")),
-        err(message) => logs.push(Entry.warn(message)),
-    }
-    return try Zip.walk(bytes)
+    let (bytes, _) = try pinned_stretch(path, mut logs)
+    let files = stretch_files(bytes)
+    return try stretch_zip(bytes, files)
 }
 
-/// Disk-backed vanilla data view: verifies or saves `path` on disk, then indexes local ZIP
-/// headers without retaining the 5.4 MiB raw archive in RAM.
+/// The same, and the world's own data as `vanilla_data_disk` gives it: for a start that needs both,
+/// which then gets the stretch once, also where it can't be kept at `path` (CAL-3146).
+pub fn vanilla_data_both(path: String, logs: mut List<Entry>) -> (Zip, Data) ! String {
+    let (bytes, kept) = try pinned_stretch(path, mut logs)
+    let files = stretch_files(bytes)
+    let zip = try stretch_zip(bytes, files)
+    if kept {
+        if let known = files { return (zip, Data.of_stretch(path, known)) }
+    }
+    let data = Data.of_zip(zip.copy())
+    return (zip, data)
+}
+
+/// The files of vanilla's data, read from the disk as they're asked for, so the archive isn't kept in
+/// memory.
 pub fn vanilla_data_disk(path: String, logs: mut List<Entry>) -> Data ! String {
+    let (bytes, kept) = try pinned_stretch(path, mut logs)
+    let files = stretch_files(bytes)
+    if kept {
+        if let known = files { return Data.of_stretch(path, known) }
+    }
+    return Data.of_zip(try stretch_zip(bytes, files))
+}
+
+// The pinned stretch, and whether it's at `path` now.
+fn pinned_stretch(path: String, logs: mut List<Entry>) -> (List<u8>, bool) ! String {
     if is_file(path) {
         match read(path) {
             ok(b) => {
-                if pinned_data(b) {
-                    return try Data.of_disk_zip(path, b)
-                }
+                if pinned_data(b) { return (b, true) }
                 logs.push(Entry.warn("{path} isn't the vanilla {jar_version()} data, so it's read again"))
             },
             err(_) => logs.push(Entry.warn("Couldn't read {path}, so the vanilla data is read again")),
@@ -105,18 +119,14 @@ pub fn vanilla_data_disk(path: String, logs: mut List<Entry>) -> Data ! String {
         some(b) => b,
         none => try download(mut logs),
     }
-    var saved = false
     match keep(path, bytes) {
         ok => {
-            saved = true
             logs.push(Entry.info("Saved it to {path}"))
+            return (bytes, true)
         },
         err(message) => logs.push(Entry.warn(message)),
     }
-    if saved and is_file(path) {
-        return try Data.of_disk_zip(path, bytes)
-    }
-    return Data.of_zip(try Zip.walk(bytes))
+    return (bytes, false)
 }
 
 /// The archive of vanilla's data in the server jar at `path`, which must be the pinned one: the

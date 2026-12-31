@@ -1,6 +1,6 @@
 /// Checks `world.arrow` and the clip its way takes, `world.clip` (CAL-159): a shape's faces met
 /// in `AABB.clip`'s order, from inside facing back the way the line goes, and missed; the
-/// nearest direction of a way, the first where they tie and north for none; an arrow read from
+/// nearest direction of a way, the first in a tie and down for zero; an arrow read from
 /// its tag and saved back the same; a hit's damage, its speed times its base damage rounded up,
 /// a crit's draw added, and a piercing arrow's hits, gone once it's hit one more than its level;
 /// what it may hit, not its owner till it's left them nor a player where its player owner may
@@ -18,12 +18,12 @@ import registry.builtin.{builtin_entries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import world.arrow.{ALLOWED, Arrow, CREATIVE_ONLY, DISALLOWED, OwnerView}
+import world.arrow.{ALLOWED, Arrow, CREATIVE_ONLY, DISALLOWED, OwnerView, default_item}
 import world.body.{BodyFacts, EntitySound}
 import world.chunk.{BlockStates}
-import world.clip.{BlockHit, border_hit, clip_collider, clip_outline, nearest_direction, shape_clip, widest_border}
+import world.clip.{BlockHit, border_hit, clip_collider, clip_outline, liquid_entries, nearest_direction, shape_clip, widest_border}
 import world.collision.{Aabb, CollisionBlocks}
-import world.entity_data.{CUSTOM_NAME}
+import world.entity_data.{CUSTOM_NAME, TICKS_FROZEN}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.loot.{LootEntity}
 import world.pos.{BlockPos}
@@ -101,6 +101,50 @@ impl Gateways for Air {
     }
 }
 
+// One block, `state`, at (1, 64, 0), and air elsewhere.
+struct Snow {
+    state: u32
+}
+
+impl CollisionBlocks for Snow {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if x == 1 and y == 64 and z == 0 { self.state } else { 0u32 })
+    }
+}
+
+impl Rain for Snow {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for Snow {
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+}
+
 // An arrow in water steps along the motion it had as its tick began, `AbstractArrow.tick`'s
 // `movement`, though the water slows the motion it keeps to 0.6 first (CAL-707).
 fn in_water() {
@@ -158,11 +202,14 @@ pub fn main() {
     check(shape_clip(whole(), (2.5, 2.0, 0.5), (2.5, 2.0001, 0.5), 2, 0, 0) == none, "too short a line")
     check(shape_clip(List<Aabb>(), (2.5, 2.0, 0.5), (2.5, 0.5, 0.5), 2, 0, 0) == none, "no shape")
 
-    // The nearest direction: down before up, the first of a tie, north for none.
+    // The nearest direction takes the first of a tie, even when all six tie.
     check(nearest_direction(0.0, -1.0, 0.0) == DOWN and nearest_direction(0.0, 1.0, 0.0) == UP, "down and up")
     check(nearest_direction(1.0, 0.2, 0.0) == EAST and nearest_direction(-1.0, 0.0, 0.9) == WEST, "east and west")
     check(nearest_direction(0.0, 1.0, 1.0) == UP, "a tie, the first")
-    check(nearest_direction(0.0, 0.0, 0.0) == NORTH, "none, north")
+    check(nearest_direction(0.0, 0.0, 0.0) == DOWN, "zero, down")
+    check(nearest_direction(f64(f32.from_bits(1u32)), 0.0, 0.0) == EAST, "the smallest positive float")
+    check(nearest_direction(1.0, f64.NAN, 0.0) == NORTH, "no comparable dot product")
+    check(nearest_direction(f64.INFINITY, 0.0, f64.INFINITY) == NORTH, "two infinite axes")
 
     // The world border, 10 out each way: a line from within it to past its east edge is held a
     // hair inside it, facing east, at the block there, neither missed nor a block's; one to its
@@ -319,10 +366,69 @@ pub fn main() {
     let reddened = Arrow.loaded(17, 1103, pos.copy(), some(red), none, none, mut lines) else panic("not loaded")
     let none_shown = Arrow.loaded(18, 1103, pos, some(empty), none, none, mut lines) else panic("not loaded")
     check(reddened.color() == 16711680 and none_shown.color() == -1, "its own colour, and an empty potion's none")
+    bytes_and_pickup()
+    freeze_saved(facts())
     in_water()
     interaction_faces()
+    liquid_crossings()
     named_and_stacked()
     println("ok")
+}
+
+// `getByteOr` fields (`shake`, `PierceLevel`) read float and double tags floored and clamped to
+// the byte range, while a codec byte (`pickup`) reads them through `Number.byteValue`: truncated
+// toward zero, then the low 8 bits. An empty stack set as the pickup item falls back to the
+// arrow its kind picks up, dropping a tipped arrow's colour.
+fn bytes_and_pickup() {
+    let wide = arrow(25, #"{Pos:[0.0d,0.0d,0.0d],shake:256.0f,PierceLevel:256.0f,pickup:258.0f}"#)
+    check(wide.shake == 127 and wide.pierce() == 127i8, "wide float shake and PierceLevel")
+    check(wide.pickup == CREATIVE_ONLY, "a float pickup's low byte")
+    let low = arrow(26, #"{Pos:[0.0d,0.0d,0.0d],shake:-256.0d,PierceLevel:-256.0d,pickup:-255.0f}"#)
+    check(low.shake == 128 and low.pierce() == -128i8, "low double shake and PierceLevel")
+    check(low.pickup == ALLOWED, "a negative float pickup's low byte")
+    var tipped = Arrow.fired(27, 1103, 0.5, 0.0, 0.5, (5i64, 6i64), snbt(#"{id:"minecraft:tipped_arrow",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:poison"}}}"#), snbt(#"{id:"minecraft:bow",count:1}"#))
+    check(tipped.color() == -7888029, "a tipped arrow's colour before setting it")
+    tipped.set_pickup_item(some(snbt(#"{id:"minecraft:air",count:1}"#)))
+    check(tipped.item == default_item() and tipped.color() == -1, "an air stack set as pickup item")
+    var zero = arrow(28, #"{Pos:[0.0d,0.0d,0.0d],pickup:1b}"#)
+    zero.set_pickup_item(some(snbt(#"{id:"minecraft:stone",count:0}"#)))
+    check(zero.item == default_item(), "an empty stack set as pickup item")
+    let stone = snbt(#"{id:"minecraft:stone",count:12}"#)
+    zero.set_pickup_item(some(stone.copy()))
+    check(zero.item == stone, "a stack set as pickup item")
+    println("bytes and pickup: getByteOr and codec byte reads, empty pickup stacks")
+}
+
+// Frozen in powder snow at 1, 64, 0, an arrow's ticks frozen are both its synced value and the
+// value it saves, as `Entity.getTicksFrozen` saves them; fire thaws it, the saved value cleared.
+fn freeze_saved(f: Facts) {
+    let t = BodyFacts.new(f)
+    let snow = Snow { state: f.default_state(f.block_named(String("minecraft:powder_snow")) ?? panic("no powder snow")) }
+    var a = arrow(29, #"{Pos:[1.5d,64.25d,0.5d]}"#)
+    var sounds = List<EntitySound>()
+    a.step_acts(f, t, snow, (1.5, 65.0, 0.5), mut sounds)
+    check(a.data.number(TICKS_FROZEN) == 1, "an arrow in powder snow didn't freeze")
+    check(a.body.frozen() == 1, "an arrow's saved freeze wasn't one")
+    let saved = compound(a.saved())
+    check(saved.contains("TicksFrozen") and saved["TicksFrozen"] == Tag.Int(1), "a frozen arrow's saved TicksFrozen")
+    let fire = Snow { state: f.default_state(f.block_named(String("minecraft:fire")) ?? panic("no fire")) }
+    var warm = arrow(30, #"{Pos:[1.5d,64.25d,0.5d],TicksFrozen:50}"#)
+    warm.step_acts(f, t, fire, (1.5, 65.0, 0.5), mut sounds)
+    check(warm.data.number(TICKS_FROZEN) == 0 and warm.body.frozen() == 0, "a burning arrow's freeze not cleared")
+    check(not compound(warm.saved()).contains("TicksFrozen"), "a thawed arrow's saved TicksFrozen")
+    // Set alight by a sitting dragon it hit, `igniteForSeconds`, it thaws the same.
+    var lit = arrow(31, #"{Pos:[1.5d,64.25d,0.5d],TicksFrozen:50}"#)
+    lit.kindle()
+    check(lit.data.number(TICKS_FROZEN) == 0 and not compound(lit.saved()).contains("TicksFrozen"), "a kindled arrow's saved TicksFrozen")
+    // On fire it doesn't freeze, `canFreeze`, and what it was frozen before stays.
+    var burning = arrow(32, #"{Pos:[1.5d,64.25d,0.5d],Fire:100s,TicksFrozen:7}"#)
+    burning.step_acts(f, t, snow, (1.5, 65.0, 0.5), mut sounds)
+    check(burning.data.number(TICKS_FROZEN) == 7 and compound(burning.saved())["TicksFrozen"] == Tag.Int(7), "an arrow on fire froze")
+    // Below 0 it's counted up from there, and not saved.
+    var below = arrow(33, #"{Pos:[1.5d,64.25d,0.5d],TicksFrozen:-5}"#)
+    below.step_acts(f, t, snow, (1.5, 65.0, 0.5), mut sounds)
+    check(below.data.number(TICKS_FROZEN) == -4 and not compound(below.saved()).contains("TicksFrozen"), "an arrow frozen for less than no time")
+    println("freeze: powder snow's ticks frozen saved, and cleared by fire")
 }
 
 // An arrow, a spectral arrow and a trident made from a renamed stack with custom data take its
@@ -378,6 +484,40 @@ impl CollisionBlocks for One {
     }
 }
 
+struct Column {
+    water: u32
+}
+
+impl CollisionBlocks for Column {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if x == 2 and y <= 0 and z == 0 { self.water } else { 0u32 })
+    }
+}
+
+// A centre line can cross a pool without either end being wet.
+fn liquid_crossings() {
+    let f = facts()
+    let slab = f.default_state(f.block_named(String("minecraft:oak_slab"))!)
+    let wet = One { state: f.with_waterlogged(slab, true)! }
+    let dry = One { state: slab }
+    let west = (-1.5, 0.75, 0.5)
+    let east = (4.5, 0.75, 0.5)
+    let middle = (2.25, 0.75, 0.5)
+    let here = (2, 0, 0)
+    check(liquid_entries(f, dry, west, east).is_empty(), "a dry slab")
+    check(liquid_entries(f, wet, west, east) == [(here, false)], "crossing a waterlogged slab")
+    check(liquid_entries(f, wet, east, west) == [(here, false)], "crossing westwards")
+    check(liquid_entries(f, wet, west, middle) == [(here, false)], "first tick")
+    check(liquid_entries(f, wet, middle, east).is_empty(), "the same water next tick")
+    check(liquid_entries(f, wet, (2.25, 0.95, 0.5), middle) == [(here, false)], "through the surface in one block")
+    check(liquid_entries(f, wet, (1.5, 0.95, 0.5), (3.5, 0.95, 0.5)).is_empty(), "above the surface")
+    check(liquid_entries(f, wet, (1.5, 0.75, 0.5), (2.5, 0.75, 1.5)).is_empty(), "only the corner")
+    let lava = One { state: f.default_state(f.block_named(String("minecraft:lava"))!) }
+    check(liquid_entries(f, lava, west, east) == [(here, true)], "lava")
+    let column = Column { water: f.default_state(f.block_named(String("minecraft:water"))!) }
+    check(liquid_entries(f, column, (2.5, -1.4, 0.5), (2.5, 1.0, 0.5)).is_empty(), "no rounding gap between full blocks")
+}
+
 // A clip's hit takes the face of the block's interaction shape where that's met nearer,
 // `clipWithInteractionOverride` (CAL-1094). A line south and down over a cauldron's, an empty
 // composter's or a hopper's rim, into its hollow, meets its far wall's inner face, but its
@@ -412,6 +552,8 @@ fn interaction_faces() {
     let side = clip_collider(f, m, cauldron, mover, (2.5, 0.5, -1.0), (2.5, 0.5, 1.0))
     check(side.face == NORTH and side.z == 0.0, "the cauldron's side, facing north")
     let stone = One { state: f.default_state(f.block_named(String("minecraft:stone")) ?? panic("no stone")) }
+    let still = clip_collider(f, m, stone, mover, from, from)
+    check(still.missed and still.face == DOWN, "a line of zero length misses facing down")
     let top = clip_collider(f, m, stone, mover, from, to)
     check(top.face == UP and top.z == 0.5 and top.y == 1.0, "stone's top")
     // A hopper facing east has its spout's box first, at its east side; one facing down only its

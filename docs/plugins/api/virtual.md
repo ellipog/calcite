@@ -1,6 +1,6 @@
 ---
 title: Virtual objects
-description: The calcite_v1 functions in the virtual group.
+description: Show holograms, fake blocks and other objects to chosen players without changing the world.
 ---
 
 # Virtual objects
@@ -15,7 +15,7 @@ Creates a packet-only object, shown to no one yet. Returns `not_found` for a wor
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 110 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 110 | 1.0 | region, global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -34,7 +34,7 @@ Changes a packet-only object, resending it to the players who see it. Fields lef
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 111 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 111 | 1.0 | region, global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* spec_ptr, size_t spec_len);
@@ -53,7 +53,7 @@ Shows a packet-only object to a player. Showing it again does nothing. Returns `
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 112 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 112 | 1.0 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
@@ -72,7 +72,7 @@ Hides a packet-only object from a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 113 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+| 113 | 1.0 | region, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
@@ -91,7 +91,7 @@ Destroys a packet-only object, removing it from every player who sees it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 114 | 1.0 | region, global | `virtual` | `virtual` | version-resilient |
+| 114 | 1.0 | region, global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
@@ -100,5 +100,42 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `object` | [`handle:virtual_object`](README.md#handles) | The object. |
+
+Returns 0 on success.
+
+## pause_dialog_set
+
+Sets the dialog this plugin shows from the pause screen, for players who join from now on, or takes it away. The client opens it by itself, from a button named by the dialog's `external_title` or with its quick actions key. With other dialogs there, from data packs or other plugins, one button leads to them all. Set it in `server_started`, before anyone can join, and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla can't read, and `wrong_phase` while the server starts, before the world has its registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `dialog` | `bytes` | The dialog, as an unnamed NBT compound with the fields a data pack's dialog has, or empty for none. |
+
+Returns 0 on success.
+
+## dialog_show
+
+Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin hears nothing of what they click: the buttons do what the dialog says, such as run a command as the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog vanilla can't read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 513 | 1.136 | region, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `dialog` | `bytes` | The dialog, as an unnamed NBT compound with the fields a data pack's dialog has. |
 
 Returns 0 on success.

@@ -1,0 +1,159 @@
+/// Checks that a live instance may take out what's being hit in the middle of the hit (CAL-2676): an
+/// armor stand once a player's blow or stab reached it, and a mob as its drops are asked for, whether
+/// a blow, a sweep, a stab, thorns or an explosion killed it, and a zombie that calls others as it
+/// dies. The rest of the hit does what it can without it, and the server goes on.
+module test.plugin_live_gone
+
+import protocol.play.{ServerboundAttack, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.digging.{STAB}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, Entity, EntityInteractCall, LIVE_CALL_ENTITY_HIT, LIVE_CALL_LIVING_DROPS, LIVE_REMOVE_DISCARD, LiveEntityCall, RegistryEntry"
+
+const CODE: str = #"
+struct Probe {
+    takes: bool = false
+}
+
+fn register(_: GlobalCtx) ! AbiError {}
+
+// Takes the entity out where it's to, and says what it was.
+fn taken(ctx: LiveCtx, what: str, raw: u64, takes: bool) ! AbiError {
+    let kind = (try ctx.id_name(RegistryEntry { raw: (try ctx.live_entity(Entity { raw: raw })).kind })).replace("minecraft:", "")
+    if takes { try ctx.live_entity_remove(Entity { raw: raw }, LIVE_REMOVE_DISCARD) }
+    say(ctx, "{what} {kind}")
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_HIT {
+            let hit = EntityInteractCall.read(input, 0).entity
+            if let ok(_) = ctx.live_entity(Entity { raw: hit }) { try taken(ctx, "hit", hit, self.takes) }
+        } else if what == LIVE_CALL_LIVING_DROPS {
+            try taken(ctx, "drops of", LiveEntityCall.read(input, 0).entity, self.takes)
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        _ = (ctx, world, player)
+        self.takes = n == 1
+    }
+}
+"#
+
+const SHARP: str = "[enchantments=\{sharpness:5\}]"
+const STAND: str = "armor_stand 2.5 -60 6.5 \{Tags:['target']\}"
+const STRAY: str = "stray 2.5 -60 5.5 \{NoAI:1b,Silent:1b,Health:1f,Tags:['target']\}"
+// Zombies that die of anything, and call others each time they're hurt.
+const ZOMBIE: str = "zombie 2.5 -60 5.5 \{NoAI:1b,Silent:1b,Health:1f,attributes:[\{id:'minecraft:spawn_reinforcements',base:1.0d\}],Tags:['target']\}"
+const HUNTER: str = "zombie 2.5 -60 8.5 \{Silent:1b,Health:1f,attributes:[\{id:'minecraft:spawn_reinforcements',base:1.0d\}],Tags:['target']\}"
+
+// Clears the ground and mends it, summons `mobs` and has Steve hold `weapon`, at rest and ready to strike.
+fn ready(rig: mut Rig, steve: usize, mobs: List<str>, weapon: String) {
+    rig.console("kill @e[type=!player]")
+    rig.console("fill -2 -61 -2 8 -61 10 grass_block")
+    rig.tick_n(2)
+    rig.console("tp Steve 2.5 -60 3.5 0 0")
+    rig.console("effect give Steve instant_health 1 20")
+    rig.accept_pending(steve)
+    for m in mobs { rig.console("summon {m}") }
+    rig.console("item replace entity Steve weapon.mainhand with {weapon}")
+    rig.tick_n(25)
+    _ = lines(mut rig)
+}
+
+// What's said of a hit and in the ticks after, and how many of `kind` are left with the tag `target`.
+fn after(rig: mut Rig, n: i32) -> String {
+    rig.tick_n(n)
+    let said = lines(mut rig)
+    assert(not rig.clients[0].closed, "Steve was kicked: {said}")
+    let left = answer(mut rig, "execute if entity @e[tag=target]").contains("passed")
+    return "{said}{if left { " left" } else { "" }}"
+}
+
+// Steve hits the first thing summoned with the tag `target`.
+fn strikes(rig: mut Rig, steve: usize, back: usize) -> String {
+    let seen = rig.clients[steve].seen.copy()
+    rig.send(steve, packet(ServerboundAttack { entity_id: seen[seen.len() - 1 - back] }, State.Play))
+    return after(mut rig, 2)
+}
+
+fn stabs(rig: mut Rig, steve: usize) -> String {
+    rig.send(steve, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    return after(mut rig, 2)
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_GONE") else {
+        let built = live_fixture("gone", ID, probe(IMPORTS, CODE), "\"live\"") else return
+        run_child("plugin_live_gone", "CALCITE_LIVE_GONE", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    rig.console("difficulty hard")
+    rig.console("time set midnight")
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("gamemode survival Steve")
+    rig.console("attribute Steve max_health base set 1000")
+    rig.console("attribute Steve knockback_resistance base set 1")
+    rig.tick_n(80)
+    var got = List<String>()
+    // Left alone first, then taken out.
+    for n in [0, 1] {
+        rig.console("kill @e[type=!player]")
+        rig.console("tp Steve 2.5 -60 3.5 0 0")
+        rig.accept_pending(steve)
+        _ = step(mut rig, steve, n)
+        ready(mut rig, steve, [STAND], "iron_sword{SHARP}")
+        got.push("blow on a stand: {strikes(mut rig, steve, 0)}")
+        ready(mut rig, steve, [STAND], "iron_spear{SHARP}")
+        got.push("stab at a stand: {stabs(mut rig, steve)}")
+        ready(mut rig, steve, [STRAY], "iron_sword{SHARP}")
+        got.push("blow on a stray: {strikes(mut rig, steve, 0)}")
+        ready(mut rig, steve, [STRAY], "iron_spear{SHARP}")
+        got.push("stab at a stray: {stabs(mut rig, steve)}")
+        ready(mut rig, steve, [ZOMBIE], "iron_sword{SHARP}")
+        got.push("blow on a zombie: {strikes(mut rig, steve, 0)}")
+        ready(mut rig, steve, [ZOMBIE], "iron_spear{SHARP}")
+        got.push("stab at a zombie: {stabs(mut rig, steve)}")
+        ready(mut rig, steve, [ZOMBIE, "iron_golem 1.5 -60 5.5 \{NoAI:1b,Silent:1b\}"], "iron_sword{SHARP}")
+        got.push("sweep: {strikes(mut rig, steve, 0)}")
+        ready(mut rig, steve, [STRAY, "tnt 2.5 -60 6.5 \{fuse:26\}"], "stick")
+        got.push("blast: {after(mut rig, 6)}")
+        ready(mut rig, steve, [HUNTER], "stick")
+        rig.console("item replace entity Steve armor.chest with diamond_chestplate[enchantments=\{thorns:255\}]")
+        got.push("thorns: {after(mut rig, 60)}")
+        rig.console("item replace entity Steve armor.chest with air")
+    }
+    stopped(mut rig)
+    went(got, [
+        "blow on a stand: [hit armor_stand] left",
+        "stab at a stand: [hit armor_stand] left",
+        "blow on a stray: [drops of stray, hit stray]",
+        "stab at a stray: [drops of stray, hit stray]",
+        "blow on a zombie: [drops of zombie, hit zombie]",
+        "stab at a zombie: [drops of zombie, hit zombie]",
+        "sweep: [drops of zombie, hit iron_golem]",
+        "blast: [drops of stray]",
+        "thorns: [drops of zombie]",
+        "blow on a stand: [hit armor_stand]",
+        "stab at a stand: [hit armor_stand]",
+        "blow on a stray: [drops of stray]",
+        "stab at a stray: [drops of stray]",
+        "blow on a zombie: [drops of zombie]",
+        "stab at a zombie: [drops of zombie]",
+        "sweep: [drops of zombie, hit iron_golem]",
+        "blast: [drops of stray]",
+        "thorns: [drops of zombie]",
+    ])
+}

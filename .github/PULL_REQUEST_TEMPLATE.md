@@ -22,6 +22,10 @@
 - [ ] Added or updated tests covering the change (or N/A for docs-only changes)
 - [ ] Ran the relevant tests and checks to verify nothing broke
 - [ ] `calx fmt --check` passes on changed Calx files (or N/A)
-- [ ] Updated all 7 languages (`en`, `zh`, `ja`, `es`, `pt`, `nb`, `sv`) for any new/changed Calcite commands, messages, logs, settings, or translated docs (`calx tools/check_i18n.calx`)
+- [ ] Updated all 9 server languages and included `ru` for website text, the README, operator guides, the plugin overview and setting descriptions (`calx tools/check_i18n.calx`)
 - [ ] Updated the docs, READMEs and website text this change makes wrong or incomplete (or N/A)
 - [ ] No Mojang code or assets included
+
+<!-- Last line of the description: `none` if no AI was used, or the model names separated by commas, e.g. `claude-opus-5-6, gpt-5.4`. -->
+
+AI-Models:

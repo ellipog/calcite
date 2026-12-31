@@ -29,8 +29,10 @@ import nbt.tag.{Accounter, FLIGHT, HIDDEN, Tag, calcite_mark, calcite_mark_of, f
 import math.mth.{round_float, table_cos, table_sin}
 import random.source.{RandomSource}
 import registry.components.{ItemCodecs}
+import registry.pending_enchantments.{INACTIVE}
 import std.java.math.{pow}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Tag as TagEntry}
 import resources.identifier.{Identifier}
 import world.be_components.{collect_components}
 import world.bundle_weight.{Weight, content_weight, item_weight, most_to_add, stacked_weight}
@@ -39,11 +41,12 @@ import world.block_level.{BlockLevel}
 import world.body.{Body}
 import world.lent_world.{LentWorld}
 import world.collision.{Aabb}
-import world.crafting.{dye_name, mixed_dyes}
+import world.crafting.{dye_name, mixed_dyes, pending_after_patch}
 import world.damage.{damage_tag_names}
-import world.digging.{CAN_BREAK, CAN_PLACE_ON, java_int, keeps_test, kept_for, kept_id, kept_mixed, kept_tag, nbt_holds, properties_match, stamped_kept, value_effect}
+import world.adventure_marks.{kept_tag}
+import world.digging.{CAN_BREAK, CAN_PLACE_ON, java_int, keeps_test, kept_for, kept_id, kept_mixed, nbt_holds, properties_match, stamped_kept, value_effect}
 import world.item.{is_item_enabled}
-import world.effects.{ActiveEffect, effect_facts, effect_id, effect_names, potion_effects}
+import world.effects.{ActiveEffect, effect_facts, effect_count, effect_id, effect_names, potion_effects}
 import world.enchanting.{Enchanting, enchanting_of, upgrade}
 import world.environment.{Environment, Reading, find as find_attribute, reading_float, reading_matches}
 import world.clocks.{Clocks}
@@ -52,6 +55,7 @@ import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
 import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
 import world.slots.{range_slots}
+import world.equal.{same_component, same_value}
 import world.strict_stack.{template_created, warning_marked}
 import worldgen.access.{BlockAccess}
 import worldgen.interval.{Thrown}
@@ -86,6 +90,22 @@ pub struct Loot {
     // Each registry's place among the reloadable ones, and its entries' places by name.
     places: List<usize?>
     names: List<JavaHashMap<String, usize>>
+    // Pre-decoded NBT trees for the 5 hot reloadable registries (TABLES..=FLOATS), read once at
+    // load time instead of re-decoding raw NBT on every roll, predicate, modifier or provider call.
+    decoded: List<List<Tag?>> = List<List<Tag?>>()
+    // Whether each decoded table or item modifier contains a `set_components` with a block-entity
+    // adventure predicate that needs epoch stamping at roll time.
+    table_stamps: List<bool> = List<bool>()
+    modifier_stamps: List<bool> = List<bool>()
+    // Self-verifying O(1) cooking recipe indices built from `cooking[0..cooking_indexed_len]`.
+    cooking_indexed_len: usize = 0
+    cooking_by_id: Map<String, usize> = Map<String, usize>()
+    cooking_smelt: Map<String, usize> = Map<String, usize>()
+    cooking_blast: Map<String, usize> = Map<String, usize>()
+    cooking_smoke: Map<String, usize> = Map<String, usize>()
+    cooking_camp: Map<String, usize> = Map<String, usize>()
+    // Cached list of all built-in potion IDs for `set_random_potion`.
+    all_potion_ids: List<i32> = List<i32>()
     simple_drops: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
     /// Which reading of the data this is, new each time it's read again, as a reload decodes the
     /// tables and item modifiers again, each `set_components`'s predicates new (CAL-665).
@@ -94,6 +114,11 @@ pub struct Loot {
     /// their union, read once with the data (CAL-825): what an enchantment's loot context gives
     /// its entities beyond what loot reads of them anyway. Nothing with vanilla's data.
     pub enchant_asks: Asks = Asks()
+    // The damage types in each of their tags, by `#` and its whole ID as a codec writes a holder
+    // set, a bit for each by its ID, which a hit's conditions ask for each time (CAL-2729).
+    damage_sets: JavaHashMap<String, List<u64>> = JavaHashMap<String, List<u64>>()
+    // Whether there's a damage type registry to ask at all.
+    damage_known: bool = false
 }
 
 pub struct SimpleBlockDrop {
@@ -126,18 +151,106 @@ impl Loot {
         let cooking = cooking_of(registries.value)
         let brewing = brewing_of(registries.value)
         let enchanting = enchanting_of(registries.value)
-        var loot = Loot { registries: registries, items: items, enchanting: enchanting, cooking: cooking, brewing: brewing, places: places, names: names, simple_drops: List<SimpleBlockDrop?>() }
+        var decoded = List<List<Tag?>>()
+        decoded.reserve(5usize)
+        for kind in 0usize..5usize {
+            var list = List<Tag?>()
+            if let a = places[kind] {
+                let n = registries.value.reloadable[a].contents.len()
+                list.reserve(n)
+                for i in 0..n {
+                    var pos: usize = 0
+                    var accounter = Accounter.unlimited()
+                    list.push(match read_any(registries.value.reloadable[a].contents[i], mut pos, mut accounter) {
+                        ok(t) => some(t),
+                        err(_) => none,
+                    })
+                }
+            }
+            decoded.push(list)
+        }
+        var table_stamps = List<bool>()
+        table_stamps.reserve(decoded[TABLES].len())
+        for i in 0..decoded[TABLES].len() {
+            let needs = if let t = decoded[TABLES][i] { stamps_any(t) } else { false }
+            table_stamps.push(needs)
+        }
+        var modifier_stamps = List<bool>()
+        modifier_stamps.reserve(decoded[MODIFIERS].len())
+        for i in 0..decoded[MODIFIERS].len() {
+            let needs = if let t = decoded[MODIFIERS][i] { stamps_any(t) } else { false }
+            modifier_stamps.push(needs)
+        }
+        var cooking_by_id = Map<String, usize>()
+        var cooking_smelt = Map<String, usize>()
+        var cooking_blast = Map<String, usize>()
+        var cooking_smoke = Map<String, usize>()
+        var cooking_camp = Map<String, usize>()
+        for i in 0..cooking.len() {
+            if not cooking_by_id.contains(cooking[i].id) {
+                cooking_by_id.insert(cooking[i].id.copy(), i)
+            }
+            if cooking[i].kind == "minecraft:smelting" {
+                for item in cooking[i].input.items {
+                    if not cooking_smelt.contains(item) {
+                        cooking_smelt.insert(item.copy(), i)
+                    }
+                }
+            } else if cooking[i].kind == "minecraft:blasting" {
+                for item in cooking[i].input.items {
+                    if not cooking_blast.contains(item) {
+                        cooking_blast.insert(item.copy(), i)
+                    }
+                }
+            } else if cooking[i].kind == "minecraft:smoking" {
+                for item in cooking[i].input.items {
+                    if not cooking_smoke.contains(item) {
+                        cooking_smoke.insert(item.copy(), i)
+                    }
+                }
+            } else if cooking[i].kind == "minecraft:campfire_cooking" {
+                for item in cooking[i].input.items {
+                    if not cooking_camp.contains(item) {
+                        cooking_camp.insert(item.copy(), i)
+                    }
+                }
+            }
+        }
+        var all_potion_ids = List<i32>()
+        var pn = 0
+        while items.builtin_name("potion", pn) != none {
+            all_potion_ids.push(pn)
+            pn += 1
+        }
+        let cooking_indexed_len = cooking.len()
+        var loot = Loot {
+            registries: registries,
+            items: items,
+            enchanting: enchanting,
+            cooking: cooking,
+            brewing: brewing,
+            places: places,
+            names: names,
+            decoded: decoded,
+            table_stamps: table_stamps,
+            modifier_stamps: modifier_stamps,
+            cooking_indexed_len: cooking_indexed_len,
+            cooking_by_id: cooking_by_id,
+            cooking_smelt: cooking_smelt,
+            cooking_blast: cooking_blast,
+            cooking_smoke: cooking_smoke,
+            cooking_camp: cooking_camp,
+            all_potion_ids: all_potion_ids,
+            simple_drops: List<SimpleBlockDrop?>(),
+        }
         var simple_drops = List<SimpleBlockDrop?>()
-        if let a = loot.places[TABLES] {
-            let n = loot.registries.value.reloadable[a].contents.len()
-            simple_drops.reserve(n)
-            for i in 0..n {
-                var pos: usize = 0
-                var accounter = Accounter.unlimited()
-                simple_drops.push(match read_any(loot.registries.value.reloadable[a].contents[i], mut pos, mut accounter) {
-                    ok(t) => compile_simple_drop(loot, t),
-                    err(_) => none,
-                })
+        let n_tables = loot.decoded[TABLES].len()
+        simple_drops.reserve(n_tables)
+        for i in 0..n_tables {
+            if let t = loot.decoded[TABLES][i] {
+                simple_drops.push(compile_simple_drop(loot, t))
+            } else {
+                simple_drops.push(none)
             }
         }
         loot.simple_drops = simple_drops
@@ -147,7 +260,36 @@ impl Loot {
             asks_in(loot, r, mut asks, mut seen)
         }
         loot.enchant_asks = asks
+        if let at = loot.registries.value.find(String("damage_type")) {
+            loot.damage_known = true
+            for tag in loot.registries.value.synced[at].tags {
+                var bits = List<u64>()
+                for v in tag.values {
+                    if v < 0 {
+                        continue
+                    }
+                    let word = usize.wrap(v / 64)
+                    while bits.len() <= word {
+                        bits.push(0u64)
+                    }
+                    bits[word] = bits[word] | (1u64 << u64.wrap(v % 64))
+                }
+                loot.damage_sets.insert("#{tag.name.to_string()}", bits)
+            }
+        }
         return loot
+    }
+
+    // Whether the damage type of the ID `kind` is in `set`, a `HolderSet` as its codec writes it:
+    // a tag's from `damage_sets`, anything else as `synced_set_has` finds it.
+    fn damage_set_has(self, set: Tag, kind: i32) -> bool {
+        if let Tag.Str(name) = set {
+            if let bits = self.damage_sets.find(name) {
+                let word = usize.wrap(kind / 64)
+                return kind >= 0 and word < bits.len() and bits[word] & (1u64 << u64.wrap(kind % 64)) != 0u64
+            }
+        }
+        return self.items.synced_set_has("damage_type", set, kind)
     }
 
     // A DeathLootTable override can name any table, including one that
@@ -156,20 +298,75 @@ impl Loot {
     pub fn combat_asks(self, criteria: List<Tag>) -> Asks {
         var asks = self.enchant_asks.copy()
         var seen = List<String>()
-        if let a = self.places[TABLES] {
-            let n = self.registries.value.reloadable[a].contents.len()
-            for i in 0..n {
-                var pos: usize = 0
-                var accounter = Accounter.unlimited()
-                if let ok(t) = read_any(self.registries.value.reloadable[a].contents[i], mut pos, mut accounter) {
-                    asks_in(self, t, mut asks, mut seen)
-                }
+        for i in 0..self.decoded[TABLES].len() {
+            if let t = self.decoded[TABLES][i] {
+                asks_in(self, t, mut asks, mut seen)
             }
         }
         for condition in criteria {
             asks_in(self, condition, mut asks, mut seen)
         }
         return asks
+    }
+
+    /// O(1) self-verifying lookup of the first cooking recipe of type `kind` matching `item_id`.
+    pub fn cooking_index_for(self, kind: str, item_id: String) -> usize? {
+        let indexed = self.cooking_indexed_len.min(self.cooking.len())
+        var stale = false
+        if indexed > 0 {
+            let hit: usize? = if kind == "minecraft:smelting" {
+                self.cooking_smelt.get(item_id)
+            } else if kind == "minecraft:blasting" {
+                self.cooking_blast.get(item_id)
+            } else if kind == "minecraft:smoking" {
+                self.cooking_smoke.get(item_id)
+            } else if kind == "minecraft:campfire_cooking" {
+                self.cooking_camp.get(item_id)
+            } else {
+                none
+            }
+            if let idx = hit {
+                if idx < indexed and self.cooking[idx].kind == kind and self.cooking[idx].input.items.contains(item_id) {
+                    return some(idx)
+                }
+                stale = true
+            }
+        }
+        let start = if not stale and (kind == "minecraft:smelting" or kind == "minecraft:blasting" or kind == "minecraft:smoking" or kind == "minecraft:campfire_cooking") { indexed } else { 0usize }
+        for i in start..self.cooking.len() {
+            if self.cooking[i].kind == kind and self.cooking[i].input.items.contains(item_id) {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    /// O(1) self-verifying lookup with a recipe ID `hint` tried first, then `cooking_index_for`.
+    pub fn cached_cooking_index(self, kind: str, item_id: String, hint: String?) -> usize? {
+        if let h = hint {
+            let indexed = self.cooking_indexed_len.min(self.cooking.len())
+            var stale = false
+            if let idx = self.cooking_by_id.get(h) {
+                if idx < indexed and self.cooking[idx].id == h {
+                    if self.cooking[idx].kind == kind and self.cooking[idx].input.items.contains(item_id) {
+                        return some(idx)
+                    }
+                    return self.cooking_index_for(kind, item_id)
+                }
+                stale = true
+            }
+            let start = if stale { 0usize } else { indexed }
+            for i in start..self.cooking.len() {
+                if self.cooking[i].id != h {
+                    continue
+                }
+                if self.cooking[i].kind == kind and self.cooking[i].input.items.contains(item_id) {
+                    return some(i)
+                }
+                break
+            }
+        }
+        return self.cooking_index_for(kind, item_id)
     }
 
     /// The structures of the world's structure tag `name`, a whole ID, by their IDs, as an
@@ -211,6 +408,18 @@ impl Loot {
     /// The loot table `name`, a whole ID, as its codec wrote it.
     pub fn table(self, name: String) -> Tag? {
         return self.entry(TABLES, name)
+    }
+
+    /// Has the loot table `name` be `as_table` where no pack has it, as a plugin's mob drops what
+    /// its base does (CAL-3389).
+    pub fn share_table(mut self, name: String, as_table: String) {
+        if self.names[TABLES].contains(name) { return }
+        if let at = self.names[TABLES].get(as_table) { self.names[TABLES].insert(name.copy(), at) }
+    }
+
+    /// Whether a pack has the loot table `name`, a whole ID.
+    pub fn has_table(self, name: String) -> bool {
+        return self.names[TABLES].contains(name)
     }
 
     pub fn simple_drop(self, name: String) -> SimpleBlockDrop? {
@@ -270,10 +479,8 @@ impl Loot {
 
     /// Whether the predicate `name`, a whole ID, is in the pack (D822).
     pub fn has_predicate(self, name: String) -> bool {
-        return match self.entry(PREDICATES, name) {
-            some(_) => true,
-            none => false,
-        }
+        let idx = self.names[PREDICATES].get(name) else return false
+        return idx < self.decoded[PREDICATES].len() and self.decoded[PREDICATES][idx] != none
     }
 
     // The members of `set`, a `HolderSet` of the registry `kind` as its codec writes it
@@ -305,11 +512,14 @@ impl Loot {
 
     // The entry `name` of the registry `kind`, read from its NBT.
     fn entry(self, kind: usize, name: String) -> Tag? {
-        let at = self.places[kind] else return none
-        if not self.names[kind].contains(name.copy()) {
+        let i = self.names[kind].get(name) else return none
+        if kind < self.decoded.len() {
+            if i < self.decoded[kind].len() {
+                return self.decoded[kind][i].copy()
+            }
             return none
         }
-        let i = self.names[kind][name]
+        let at = self.places[kind] else return none
         if i >= self.registries.value.reloadable[at].contents.len() {
             return none
         }
@@ -319,6 +529,13 @@ impl Loot {
             ok(t) => some(t),
             err(_) => none,
         }
+    }
+
+    /// Whether the loot table `name` may give an explorer map, `exploration_map`, itself or by a table
+    /// or an item modifier it names.
+    pub fn draws_maps(self, name: String) -> bool {
+        let table = self.entry(TABLES, name) else return false
+        return asks_of(self, table).maps
     }
 
     // Whether the enchantment `name` is in `set`, a `HolderSet` of the `enchantment` registry as
@@ -419,6 +636,10 @@ pub struct LootParams {
     /// What the level answered of the exploration maps a roll asked for, in the order it asked
     /// (CAL-167), as `roll_asking` asks and its caller answers.
     pub explored: List<Explored> = List<Explored>()
+    /// Reserve the map type now and locate its target when the trade unlocks.
+    pub defer_trade_maps: bool = false
+    /// Replacing one failed map draws from the remaining entries of its original set.
+    pub tried_trades: List<Tag>? = none
     /// The names of the context's entities as score holders, by the target that names each,
     /// `this` or `target_entity` (CAL-364).
     pub holders: List<(String, String)> = List<(String, String)>()
@@ -633,6 +854,8 @@ struct Stack {
     id: String
     count: i32
     patch: JavaHashMap<String, Tag>
+    // Unavailable levels follow copies and edits but are never active loot components.
+    inactive: Tag? = none
     kept: i64? = none
     // Its `can_place_on`'s, as `kept` is its `can_break`'s, each its own predicate (CAL-765).
     kept_place: i64? = none
@@ -643,31 +866,29 @@ impl Stack {
         return Stack { id: id.copy(), count: 1, patch: JavaHashMap<String, Tag>() }
     }
 
+    // `ItemStack.toString`, as a warning names it: its count, 0 where it's empty, and its item.
+    fn told(self) -> String {
+        return "{if self.empty() { 0 } else { self.count }} {self.id}"
+    }
+
     // `ItemStack.CODEC`'s form of a stack, or none for `ItemStack.EMPTY`, with the number of its
     // predicates where it has one.
     fn from(t: Tag?) -> Stack? {
-        let kept = kept_id(t.copy())
-        let kept_place = kept_for(t.copy(), CAN_PLACE_ON)
         let given = t else return none
         let Tag.Compound(m) = given else return none
-        if not m.contains("id") {
-            return none
-        }
-        let id = match m["id"] {
-            Tag.Str(s) => s.copy(),
-            _ => return none,
-        }
+        let Tag.Str(id_view) = m.find("id") else return none
         var count = 1
-        if m.contains("count") {
-            count = m["count"].number_int() ?? 1
+        if let c = m.find("count") {
+            count = c.number_int() ?? 1
         }
         var patch = JavaHashMap<String, Tag>()
-        if m.contains("components") {
-            if let Tag.Compound(c) = m["components"] {
-                patch = c.copy()
-            }
+        if let Tag.Compound(c) = m.find("components") {
+            patch = c.copy()
         }
-        return some(Stack { id: id, count: count, patch: patch, kept: kept, kept_place: kept_place })
+        let has_hidden = m.contains(HIDDEN)
+        let kept = if has_hidden { kept_id(some(given.copy())) } else { none }
+        let kept_place = if has_hidden { kept_for(some(given.copy()), CAN_PLACE_ON) } else { none }
+        return some(Stack { id: id_view.copy(), count: count, patch: patch, inactive: tag_at(m, INACTIVE), kept: kept, kept_place: kept_place })
     }
 
     // `isEmpty`.
@@ -687,6 +908,9 @@ impl Stack {
         if not self.patch.is_empty() {
             m.insert(String("components"), Tag.Compound(self.patch.copy()))
         }
+        if let levels = self.inactive {
+            m.insert(String(INACTIVE), levels.copy())
+        }
         if let t = kept_tag(self.kept, self.kept_place) {
             m.insert(String(HIDDEN), calcite_mark(t))
         }
@@ -705,7 +929,12 @@ impl Stack {
 
     // A copy of it with `count` of it, `copyWithCount`, its predicates' number kept.
     fn with_count(self, count: i32) -> Stack {
-        return Stack { id: self.id.copy(), count: count, patch: self.patch.copy(), kept: self.kept, kept_place: self.kept_place }
+        return Stack { id: self.id.copy(), count: count, patch: self.patch.copy(), inactive: self.inactive.copy(), kept: self.kept, kept_place: self.kept_place }
+    }
+
+    // Both bundle insertion and a slot edit must keep unlike inactive levels apart.
+    fn same_item(self, other: Stack) -> bool {
+        return self.id == other.id and self.inactive == other.inactive and Tag.Compound(self.patch.copy()) == Tag.Compound(other.patch.copy())
     }
 
     // Its component `name`, a whole ID: its patch's, none where its patch takes it away, or
@@ -746,7 +975,7 @@ impl Stack {
                 _ = patch.remove(k.copy())
             }
         }
-        return Stack { id: id, count: self.count, patch: patch, kept: self.kept, kept_place: self.kept_place }
+        return Stack { id: id, count: self.count, patch: patch, inactive: self.inactive.copy(), kept: self.kept, kept_place: self.kept_place }
     }
 
     // `remove(name)`: out of its patch, and marked taken away where its item has it.
@@ -804,6 +1033,9 @@ pub struct Rolled {
 struct Roll {
     missing: List<String>
     visited: List<String>
+    visited_tables: List<String> = List<String>()
+    visited_preds: List<usize> = List<usize>()
+    visited_mods: List<usize> = List<usize>()
     unpacking: (i32, i32, i32)? = none
     // How many exploration maps it's come to, and those it asked for past `params.explored`
     // (CAL-167).
@@ -851,8 +1083,20 @@ impl Roll {
 /// `isItemEnabled` first. What it met that Calcite hasn't yet goes in `missing`, once each. A
 /// table that isn't there gives nothing, as `getLootTable` gives `LootTable.EMPTY`.
 pub fn roll_table<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, name: String, missing: mut List<String>) -> List<Tag?> {
-    let table = loot.table(name.copy()) else return List<Tag?>()
-    return roll_given(loot, f, level, mut random, params, table, some(name.copy()), mut missing)
+    let idx = loot.names[TABLES].get(name) else return List<Tag?>()
+    if idx >= loot.decoded[TABLES].len() {
+        return List<Tag?>()
+    }
+    let table = loot.decoded[TABLES][idx] else return List<Tag?>()
+    let needs_stamp = idx < loot.table_stamps.len() and loot.table_stamps[idx]
+    let rolled = roll_asking_inner(loot, f, level, mut random, params, table, some(name.copy()), needs_stamp, mut missing)
+    if not rolled.asks.is_empty() {
+        missing.push(String("An exploration map rolled where its level can't make one, findNearestMapStructure"))
+    }
+    if rolled.thrown != none {
+        missing.push(String(ROLL_THROWN))
+    }
+    return rolled.items
 }
 
 /// `roll_table` of the table `table` as it's given, named `name` where it's one of the world's, as
@@ -877,29 +1121,56 @@ pub const ROLL_THROWN: str = "A loot table's roll whose modifier throws, which c
 /// for, unmade (CAL-167): its caller answers them and rolls again from the same random, which
 /// draws the same till the first it asked for.
 pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, table: Tag, name: String?, missing: mut List<String>) -> Rolled {
+    let needs_stamp = if let n = name {
+        if let idx = loot.names[TABLES].get(n) {
+            if idx < loot.table_stamps.len() and not loot.table_stamps[idx] {
+                if let cached = loot.decoded[TABLES][idx] {
+                    if cached == table {
+                        false
+                    } else {
+                        stamps_any(table)
+                    }
+                } else {
+                    stamps_any(table)
+                }
+            } else {
+                stamps_any(table)
+            }
+        } else {
+            stamps_any(table)
+        }
+    } else {
+        false
+    }
+    return roll_asking_inner(loot, f, level, mut random, params, table, name, needs_stamp, mut missing)
+}
+
+fn roll_asking_inner<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, table: Tag, name: String?, needs_stamp: bool, missing: mut List<String>) -> Rolled {
     var out = List<Tag?>()
     var r = Roll { missing: missing.copy(), visited: List<String>(), unpacking: params.unpacking }
     var made = List<Stack>()
     // One of the world's tables as it was decoded once, its `set_components` predicates told
     // apart by its ID; a command's own was decoded with the command, `command_read` (CAL-665).
-    var read: Tag? = none
-    if let n = name.copy() {
-        if stamps_any(table) {
-            read = some(stamped(table.copy(), named_read(loot.epoch, "table", n)))
+    if needs_stamp {
+        if let n = name {
+            let read = stamped(table.copy(), named_read(loot.epoch, "table", n.copy()))
+            table_items(loot, f, level, mut random, params, mut r, read, name, [], mut made)
+        } else {
+            table_items(loot, f, level, mut random, params, mut r, table, name, [], mut made)
         }
-    }
-    match read {
-        some(t) => table_items(loot, f, level, mut random, params, mut r, t, name, [], mut made),
-        none => table_items(loot, f, level, mut random, params, mut r, table, name, [], mut made),
+    } else {
+        table_items(loot, f, level, mut random, params, mut r, table, name, [], mut made)
     }
     let features = level.enabled_features()
+    out.reserve(made.len())
     for s in made {
-        if not is_item_enabled(s.tag(), features) {
+        let built = s.tag()
+        if not is_item_enabled(built, features) {
             continue
         }
-        let most = loot.items.max_stack_size(s.tag() ?? Tag.End).max(1)
-        if s.count < most {
-            out.push(s.tag())
+        let most = if let t = built { loot.items.max_stack_size(t).max(1) } else { 1 }
+        if s.count <= most {
+            out.push(built)
             continue
         }
         var count = s.count
@@ -994,13 +1265,13 @@ fn stamps_any(t: Tag) -> bool {
 // Whether the item modifier `m` is a `set_components` that sets a `can_break` or `can_place_on`
 // keeping what it tests, one with a predicate that reads a block entity.
 fn sets_kept(m: JavaHashMap<String, Tag>) -> bool {
-    if text_of(m, "type") != "minecraft:set_components" {
+    let Tag.Compound(patch) = m.find("components") else return false
+    let Tag.Str(kind) = m.find("type") else return false
+    if kind != "minecraft:set_components" {
         return false
     }
-    let Tag.Compound(patch) = tag_field(m, "components") ?? Tag.End else return false
     for (k, v) in patch {
-        let name = whole_name(k.copy())
-        if (name == "minecraft:can_break" or name == "minecraft:can_place_on") and keeps_test(v) {
+        if (k == "minecraft:can_break" or k == "can_break" or k == "minecraft:can_place_on" or k == "can_place_on") and keeps_test(v) {
             return true
         }
     }
@@ -1049,7 +1320,7 @@ pub fn enchanted_amount<R: RandomSource, V: RandomSource, B: BlockAccess + Block
 pub fn weapon_effects<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, name: str, params: LootParams, missing: mut List<String>) -> List<(Tag, i32)> {
     var out = List<(Tag, i32)>()
     var r = Roll { missing: missing.copy(), visited: List<String>() }
-    for (lv, definition) in loot.items.enchantments(stack) {
+    for (_, lv, definition) in loot.items.enchantments_with_effects(stack, name) {
         for m in effects_of(definition, name) {
             if m.contains("requirements") {
                 // Tested with the enchantment's level, `ENCHANTMENT_LEVEL`, as `damageContext`
@@ -1100,7 +1371,7 @@ pub fn worn_immune<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
     var immune = false
     for slot in 0..worn.len() {
         let stack = worn[slot].copy() else continue
-        for (lv, definition) in loot.items.enchantments(stack) {
+        for (_, lv, definition) in loot.items.enchantments_with_effects(stack, "minecraft:damage_immunity") {
             if immune or not in_slot(definition, slot) {
                 continue
             }
@@ -1131,7 +1402,7 @@ pub fn worn_immune<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: 
 // with `random`, drawing where they draw from `drawn` (D438, D439).
 fn stack_amount<R: RandomSource, V: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, drawn: mut V, stack: Tag, slot: usize?, name: str, params: LootParams, amount: f32, r: mut Roll) -> f32 {
     var value = amount
-    for (lv, definition) in loot.items.enchantments(stack) {
+    for (_, lv, definition) in loot.items.enchantments_with_effects(stack, name) {
         if let s = slot {
             if not in_slot(definition, s) {
                 continue
@@ -1332,9 +1603,9 @@ pub fn post_attack_until<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loo
 fn effects_until<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, slot: usize?, component: str, enchanted: str?, params: LootParams, cursor: mut EffectCursor, missing: mut List<String>) -> List<PostAttack> {
     var out = List<PostAttack>()
     var r = Roll { missing: missing.copy(), visited: List<String>() }
-    let enchantments = loot.items.enchantments(stack)
+    let enchantments = loot.items.enchantments_with_effects(stack, component)
     while cursor.enchantment < enchantments.len() {
-        let (lv, definition) = enchantments[cursor.enchantment].copy()
+        let (_, lv, definition) = enchantments[cursor.enchantment].copy()
         var fits = true
         if let s = slot {
             fits = in_slot(definition, s)
@@ -1615,10 +1886,10 @@ fn score_ranges(t: Tag) -> List<(String, Tag)> {
 }
 
 fn tag_field(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
-    if not m.contains(key) {
-        return none
+    if let v = m.find(key) {
+        return some(v.copy())
     }
-    return some(m[key].copy())
+    return none
 }
 
 // The boolean `key` of `m`, false where it hasn't one.
@@ -1644,7 +1915,9 @@ fn effect_choices(loot: Loot, set: Tag) -> List<i32> {
                 ok(t) => t,
                 err(_) => return out,
             }
-            return loot.registries.value.builtin[at].tag_ids(tag)
+            // A tag may name a plugin's effect, past vanilla's, which nothing here can give.
+            let known = effect_count()
+            return loot.registries.value.builtin[at].tag_ids(tag).filter(|id| id >= 0 and id < known)
         },
         Tag.List(l) => {
             for each in l {
@@ -1793,7 +2066,7 @@ pub fn equipment_drop_chance<R: RandomSource, E: RandomSource, B: BlockAccess + 
     for target in targets {
         for slot in 0..worn.len() {
             let stack = worn[slot].copy() else continue
-            for (_, lv, definition) in loot.items.named_enchantments(stack) {
+            for (_, lv, definition) in loot.items.enchantments_with_effects(stack, "minecraft:equipment_drops") {
                 if not in_slot(definition, slot) {
                     continue
                 }
@@ -1832,7 +2105,7 @@ pub fn mob_experience<R: RandomSource, E: RandomSource, B: BlockAccess + BlockLe
     var out = f32.nearest(f64(amount))
     for slot in 0..worn.len() {
         let stack = worn[slot].copy() else continue
-        for (_, lv, definition) in loot.items.named_enchantments(stack) {
+        for (_, lv, definition) in loot.items.enchantments_with_effects(stack, "minecraft:mob_experience") {
             if not in_slot(definition, slot) {
                 continue
             }
@@ -1866,7 +2139,7 @@ pub fn mob_experience<R: RandomSource, E: RandomSource, B: BlockAccess + BlockLe
 /// entity's own random, `theirs`. What they ask that loot can't tell is said to be missing.
 pub fn item_entity_value<R: RandomSource, E: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, theirs: mut E, stack: Tag, component: str, params: LootParams, start: f32, missing: mut List<String>) -> f32 {
     var out = start
-    for (_, lv, definition) in loot.items.named_enchantments(stack) {
+    for (_, lv, definition) in loot.items.enchantments_with_effects(stack, component) {
         for m in effects_of(definition, component) {
             if not m.contains("effect") {
                 continue
@@ -1897,7 +2170,7 @@ pub fn item_entity_value<R: RandomSource, E: RandomSource, B: BlockAccess + Bloc
 pub fn item_filtered_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, stack: Tag, component: str, item: Tag, start: f32, missing: mut List<String>) -> f32 {
     var out = start
     let params = LootParams { has_tool: true, tool: some(item.copy()) }
-    for (_, lv, definition) in loot.items.named_enchantments(stack) {
+    for (_, lv, definition) in loot.items.enchantments_with_effects(stack, component) {
         for m in effects_of(definition, component) {
             if not m.contains("effect") {
                 continue
@@ -1928,7 +2201,7 @@ fn slot_entries(loot: Loot, stack: Tag, slot: usize, component: str) -> List<Loc
         return out
     }
     let names = slot_names()
-    for (name, lv, definition) in loot.items.named_enchantments(stack) {
+    for (name, lv, definition) in loot.items.enchantments_with_effects(stack, component) {
         if not in_slot(definition, slot) {
             continue
         }
@@ -2030,11 +2303,11 @@ fn modified_and_thrown<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot,
 /// stack's item, as most criteria's are, so a trigger passes over those without resolving
 /// them (CAL-227); `true` for anything else, a tag among them, or no `items`.
 pub fn item_may_hold(predicate: Tag, stack: Tag?) -> bool {
-    let id = match stack {
-        some(Tag.Compound(s)) => text_of(s, "id"),
-        _ => String("minecraft:air"),
+    if let Tag.Compound(s) = stack {
+        if let Tag.Str(id) = s.find("id") { return may_be(predicate, id) }
+        return may_be(predicate, String())
     }
-    return may_be(predicate, id)
+    return may_be(predicate, String("minecraft:air"))
 }
 
 /// An item, by its whole ID and its ID in the item registry, with what tells which tags have it,
@@ -2095,6 +2368,16 @@ pub fn inventory_may_hold(conditions: Tag, key: ItemKey) -> bool {
 }
 
 impl ItemKey {
+    /// The item's whole ID.
+    pub fn name(self) -> String {
+        return self.id.copy()
+    }
+
+    /// Whether there's such an item.
+    pub fn known(self) -> bool {
+        return self.num >= 0
+    }
+
     // Whether a holder set's entry `one`, an ID or a tag, has the item.
     fn has(self, one: String) -> bool {
         if not one.starts_with("#") {
@@ -2131,6 +2414,11 @@ fn may_be(predicate: Tag, id: String) -> bool {
 fn names_item(one: String, id: String) -> bool {
     if one.starts_with("#") {
         return true
+    }
+    // Two explicit namespaces leave no shorthand to expand. Only reject mismatches
+    // here, so even identical malformed names still go through the codec.
+    if one != id and one.contains(":") and id.contains(":") and not one.starts_with(":") and not id.starts_with(":") {
+        return false
     }
     let ok(name) = Identifier.read_codec(one) else return false
     return name.is_named(id)
@@ -2607,6 +2895,12 @@ pub fn random_sequence(loot: Loot, name: String) -> String? {
     }
 }
 
+pub fn trade_allows_duplicates(loot: Loot, name: String) -> bool {
+    let Tag.Compound(set) = loot.entry(TRADE_SETS, name) else return false
+    let flag = set.find("allow_duplicates") else return false
+    return flag.number_bool() ?? false
+}
+
 /// The random sequence the trade set `name`, a whole ID, draws from, `TradeSet.randomSequence`,
 /// or none where it names none or isn't there (CAL-160).
 pub fn trade_sequence(loot: Loot, name: String) -> String? {
@@ -2647,14 +2941,15 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
         _ => return (out, List<ExploreAsk>()),
     }
     var roll = Roll { missing: List<String>(), visited: List<String>() }
-    let amount = if set.contains("amount") { int_value(loot, f, level, mut random, params, mut roll, set["amount"]) } else { 0 }
+    let amount = if params.tried_trades != none { 1 } else if set.contains("amount") { int_value(loot, f, level, mut random, params, mut roll, set["amount"]) } else { 0 }
     let again = if set.contains("allow_duplicates") { set["allow_duplicates"].number_bool() ?? false } else { false }
+    var tried = params.tried_trades.copy() ?? List<Tag>()
     var left = List<String>()
     if set.contains("trades") {
         if let Tag.List(ids) = set["trades"] {
             for t in ids {
                 if let Tag.Str(s) = t {
-                    left.push(s.copy())
+                    if not tried.contains(t) { left.push(s.copy()) }
                 }
             }
         }
@@ -2667,6 +2962,7 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
             _ = left.remove(at)
         }
         let had = roll.misses
+        if params.defer_trade_maps and not again { tried.push(Tag.Str(id.copy())) }
         let made = trade_offer(loot, f, level, mut random, params, mut roll, id)
         var offer: Tag? = made
         if roll.misses > had {
@@ -2679,6 +2975,7 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
             },
             none => {
                 if again {
+                    if params.defer_trade_maps { tried.push(Tag.Str(id.copy())) }
                     _ = left.remove(at)
                 }
             },
@@ -2690,7 +2987,44 @@ pub fn trade_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f:
     for w in roll.warned {
         warned.push(w.copy())
     }
+    // Carry the set of attempted entries across reloads and further failed searches.
+    if params.defer_trade_maps {
+        for i in 0..out.len() {
+            let Tag.Compound(fields) = out[i].copy() else continue
+            if not fields.contains("calcite:map_trade") and params.tried_trades == none { continue }
+            var offer = fields
+            offer.insert("calcite:tried", Tag.List(tried.copy()))
+            out[i] = Tag.Compound(offer)
+        }
+    }
     return (out, roll.asks.copy())
+}
+
+// Only defer the explorer map and its discard-on-miss filter. Other modifiers
+// can change the price or consume random draws during selection.
+fn explorer_trade(trade: JavaHashMap<String, Tag>) -> bool {
+    let Tag.List(steps) = trade.find("given_item_modifier") else return false
+    if steps.len() != 2 { return false }
+    let Tag.Compound(map) = steps[0] else return false
+    let Tag.Compound(filter) = steps[1] else return false
+    if text_of(map, "type") != "minecraft:exploration_map" or map.contains("condition") { return false }
+    if text_of(filter, "type") != "minecraft:filtered" or filter.contains("on_pass") { return false }
+    let Tag.Compound(fallback) = filter.find("on_fail") else return false
+    let Tag.Compound(item) = filter.find("item_filter") else return false
+    let Tag.Compound(predicates) = item.find("predicates") else return false
+    return predicates.contains("minecraft:map_id") and text_of(fallback, "type") == "minecraft:discard"
+}
+
+// Resolve saved references through the active trade set. Never execute a modifier from NBT.
+pub fn reserved_map_modifier(loot: Loot, name: String, id: String, sale: Tag) -> Tag? {
+    let Tag.Compound(set) = loot.entry(TRADE_SETS, name) else return none
+    let Tag.List(ids) = set.find("trades") else return none
+    if not ids.contains(Tag.Str(id.copy())) { return none }
+    let Tag.Compound(trade) = loot.entry(TRADES, id) else return none
+    let Tag.Compound(gives) = trade.find("gives") else return none
+    let Tag.Compound(stack) = sale else return none
+    if text_of(gives, "id") != text_of(stack, "id") or not explorer_trade(trade) { return none }
+    return some(trade["given_item_modifier"].copy())
 }
 
 // `VillagerTrade.getOffer` of the trade `id`: none where the merchant isn't what it must be;
@@ -2718,7 +3052,8 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let unmade = made == none
     var result = Stack.from(made) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     var extra = 0
-    if trade.contains("given_item_modifier") {
+    let deferred = params.defer_trade_maps and not unmade and explorer_trade(trade)
+    if not deferred and trade.contains("given_item_modifier") {
         result = modify(loot, f, level, mut random, params, mut roll, result, trade["given_item_modifier"])
         // What a modifier does to `ItemStack.EMPTY` leaves it empty (CAL-1234).
         if unmade or result.empty() {
@@ -2750,6 +3085,7 @@ fn trade_offer<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
     let xp = if trade.contains("xp") { int_value(loot, f, level, mut random, params, mut roll, trade["xp"]) } else { 1 }
     let discount = if trade.contains("reputation_discount") { float_value(loot, f, level, mut random, params, mut roll, trade["reputation_discount"]) } else { 0.0f32 }
     var o = JavaHashMap<String, Tag>()
+    if deferred { o.insert(String("calcite:map_trade"), Tag.Str(id.copy())) }
     o.insert(String("buy"), buy)
     if let b = buy_b {
         o.insert(String("buyB"), b)
@@ -2814,23 +3150,21 @@ fn trade_cost<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
 // tables` (CAL-1287).
 fn table_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, table: Tag, name: String?, chain: List<Tag>, out: mut List<Stack>) {
     let Tag.Compound(m) = table else return
-    let mark = match name {
-        some(n) => some("table {n}"),
-        none => none,
-    }
-    if let k = mark {
-        if roll.visited.contains(k) {
+    if let n = name {
+        if roll.visited_tables.contains(n) {
             roll.warn(String("Detected infinite loop in loot tables"))
             return
         }
-        roll.visited.push(k.copy())
+        roll.visited_tables.push(n.copy())
     }
-    var wrapped = chain.copy()
-    if m.contains("modifier") {
-        wrapped.insert(0, m["modifier"].copy())
-    }
-    if m.contains("pools") {
-        if let Tag.List(pools) = m["pools"] {
+    if let Tag.List(pools) = m.find("pools") {
+        if let md = m.find("modifier") {
+            var wrapped = List<Tag>()
+            wrapped.reserve(chain.len() + 1usize)
+            wrapped.push(md.copy())
+            for c in chain {
+                wrapped.push(c.copy())
+            }
             for pool in pools {
                 // Nothing more once a modifier threw, as vanilla's exception leaves the rest of
                 // the roll undone (CAL-818).
@@ -2839,17 +3173,17 @@ fn table_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
                 }
                 pool_items(loot, f, level, mut random, params, mut roll, pool, wrapped, mut out)
             }
-        }
-    }
-    if let k = mark {
-        var i = roll.visited.len()
-        while i > 0 {
-            i -= 1
-            if roll.visited[i] == k {
-                _ = roll.visited.remove(i)
-                break
+        } else {
+            for pool in pools {
+                if roll.thrown != none {
+                    break
+                }
+                pool_items(loot, f, level, mut random, params, mut roll, pool, chain, mut out)
             }
         }
+    }
+    if name != none {
+        _ = roll.visited_tables.pop()
     }
 }
 
@@ -2863,59 +3197,246 @@ struct Weighed {
     item: String? = none
 }
 
+fn entry_is_flat(e: Tag) -> bool {
+    let Tag.Compound(m) = e else return false
+    let Tag.Str(kind) = m.find("type") else return true
+    if kind == "minecraft:alternatives" or kind == "minecraft:sequence" or kind == "minecraft:group" {
+        return false
+    }
+    if (kind == "minecraft:tag" or kind == "minecraft:loot_table") and (if let ev = m.find("expand") { ev.number_bool() ?? false } else { false }) {
+        return false
+    }
+    return true
+}
+
+fn emit_flat<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, stack: own Stack, entry_mod: Tag?, chain: List<Tag>, out: mut List<Stack>) {
+    var s = stack
+    if let md = entry_mod {
+        s = modify(loot, f, level, mut random, params, mut roll, s, md)
+    }
+    for md in chain {
+        s = modify(loot, f, level, mut random, params, mut roll, s, md)
+    }
+    out.push(s)
+}
+
+fn create_flat<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, entry: Tag, chain: List<Tag>, out: mut List<Stack>) {
+    let Tag.Compound(m) = entry else return
+    let Tag.Str(kind) = m.find("type") else return
+    if kind == "minecraft:item" {
+        var s = Stack.of(text_of(m, "name"))
+        if let md = m.find("modifier") {
+            s = modify(loot, f, level, mut random, params, mut roll, s, md)
+        }
+        for md in chain {
+            s = modify(loot, f, level, mut random, params, mut roll, s, md)
+        }
+        out.push(s)
+    } else if kind == "minecraft:empty" {
+        return
+    } else if kind == "minecraft:loot_table" {
+        var owned_through: List<Tag>? = none
+        if let md = m.find("modifier") {
+            var combined = List<Tag>()
+            combined.reserve(chain.len() + 1usize)
+            combined.push(md.copy())
+            for c in chain {
+                combined.push(c.copy())
+            }
+            owned_through = some(combined)
+        }
+        for table in nested_tables(loot, m) {
+            match table {
+                Tag.Str(id) => {
+                    let idx = loot.names[TABLES].get(id) else continue
+                    if idx >= loot.decoded[TABLES].len() { continue }
+                    let nested = loot.decoded[TABLES][idx] else continue
+                    if idx < loot.table_stamps.len() and loot.table_stamps[idx] {
+                        let read = stamped(nested.copy(), named_read(loot.epoch, "table", id.copy()))
+                        if let through = owned_through {
+                            table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
+                        } else {
+                            table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), chain, mut out)
+                        }
+                    } else if let through = owned_through {
+                        table_items(loot, f, level, mut random, params, mut roll, nested, some(id.copy()), through, mut out)
+                    } else {
+                        table_items(loot, f, level, mut random, params, mut roll, nested, some(id.copy()), chain, mut out)
+                    }
+                },
+                other => {
+                    if let through = owned_through {
+                        table_items(loot, f, level, mut random, params, mut roll, other, none, through, mut out)
+                    } else {
+                        table_items(loot, f, level, mut random, params, mut roll, other, none, chain, mut out)
+                    }
+                },
+            }
+        }
+    } else if kind == "minecraft:dynamic" {
+        let entry_mod: Tag? = if let md = m.find("modifier") { some(md.copy()) } else { none }
+        let name = text_of(m, "name")
+        for (n, stacks) in params.dynamic {
+            if n != name {
+                continue
+            }
+            for s in stacks {
+                let given = Stack.from(s) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
+                emit_flat(loot, f, level, mut random, params, mut roll, given, entry_mod, chain, mut out)
+            }
+        }
+    } else if kind == "minecraft:tag" {
+        let entry_mod: Tag? = if let md = m.find("modifier") { some(md.copy()) } else { none }
+        for item in entry_items(loot, m) {
+            emit_flat(loot, f, level, mut random, params, mut roll, Stack.of(item), entry_mod, chain, mut out)
+        }
+    } else if kind == "minecraft:slots" {
+        let entry_mod: Tag? = if let md = m.find("modifier") { some(md.copy()) } else { none }
+        let source = tag_at(m, "slot_source") ?? Tag.End
+        for st in slot_stacks(loot, mut roll, params, source, 0) {
+            if let given = Stack.from(st) {
+                if not given.empty() {
+                    emit_flat(loot, f, level, mut random, params, mut roll, given, entry_mod, chain, mut out)
+                }
+            }
+        }
+    }
+}
+
 // `LootPool.addRandomItems`: if its condition holds, `rolls` and `bonus_rolls` times its luck
 // rolls, each a weighted pick of the entries that expand.
 fn pool_items<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, pool: Tag, chain: List<Tag>, out: mut List<Stack>) {
     let Tag.Compound(m) = pool else return
-    if m.contains("condition") {
-        let c = m["condition"].copy()
+    if let c = m.find("condition") {
         if not test(loot, f, level, mut random, params, mut roll, c) {
             return
         }
     }
-    var wrapped = chain.copy()
-    if m.contains("modifier") {
-        wrapped.insert(0, m["modifier"].copy())
-    }
-    let rolls = if m.contains("rolls") { int_value(loot, f, level, mut random, params, mut roll, m["rolls"]) } else { 0 }
-    let bonus = if m.contains("bonus_rolls") { float_value(loot, f, level, mut random, params, mut roll, m["bonus_rolls"]) } else { 0.0f32 }
+    let rolls = if let rv = m.find("rolls") { int_value(loot, f, level, mut random, params, mut roll, rv) } else { 0 }
+    let bonus = if let bv = m.find("bonus_rolls") { float_value(loot, f, level, mut random, params, mut roll, bv) } else { 0.0f32 }
     let count = rolls + floor_f32(bonus * params.luck)
+    if count <= 0 {
+        return
+    }
+    let Tag.List(entries) = m.find("entries") else return
+    if entries.is_empty() {
+        return
+    }
+    var owned_wrapped: List<Tag>? = none
+    if let md = m.find("modifier") {
+        var w = List<Tag>()
+        w.reserve(chain.len() + 1usize)
+        w.push(md.copy())
+        for c in chain {
+            w.push(c.copy())
+        }
+        owned_wrapped = some(w)
+    }
+    var all_flat = true
+    for e in entries {
+        if not entry_is_flat(e) {
+            all_flat = false
+            break
+        }
+    }
+    if all_flat {
+        var flat_picked = List<(usize, i32)>()
+        flat_picked.reserve(entries.len())
+        var i = 0
+        while i < count and roll.thrown == none {
+            i += 1
+            flat_picked.clear()
+            var total = 0
+            for ei in 0..entries.len() {
+                if roll.thrown != none {
+                    break
+                }
+                let Tag.Compound(em) = entries[ei] else continue
+                if let c = em.find("condition") {
+                    if not test(loot, f, level, mut random, params, mut roll, c) {
+                        continue
+                    }
+                }
+                let weight = weight_of(em, params.luck)
+                if weight > 0 {
+                    total += weight
+                    flat_picked.push((ei, weight))
+                }
+            }
+            if roll.thrown != none {
+                break
+            }
+            if total == 0 or flat_picked.is_empty() {
+                continue
+            }
+            var win = flat_picked[0].0
+            if flat_picked.len() > 1 {
+                var index = random.next_int_below(total)
+                for (ei, weight) in flat_picked {
+                    index -= weight
+                    if index < 0 {
+                        win = ei
+                        break
+                    }
+                }
+            }
+            if let wrapped = owned_wrapped {
+                create_flat(loot, f, level, mut random, params, mut roll, entries[win], wrapped, mut out)
+            } else {
+                create_flat(loot, f, level, mut random, params, mut roll, entries[win], chain, mut out)
+            }
+        }
+        return
+    }
+    var valid = List<Weighed>()
     var i = 0
     while i < count and roll.thrown == none {
         i += 1
-        var valid = List<Weighed>()
-        if m.contains("entries") {
-            if let Tag.List(entries) = m["entries"] {
-                for e in entries {
-                    _ = expand(loot, f, level, mut random, params, mut roll, e, mut valid)
-                }
-            }
+        valid.clear()
+        for e in entries {
+            _ = expand(loot, f, level, mut random, params, mut roll, e, mut valid)
         }
         // A condition that threw, `time_check`'s `/ by zero`, leaves the rest undone (CAL-818).
         if roll.thrown != none {
             break
         }
         var total = 0
-        var kept = List<Weighed>()
-        for w in valid {
-            let weight = w.weight
+        var pos_count = 0
+        var first_pos: usize = 0
+        for vi in 0..valid.len() {
+            let weight = valid[vi].weight
             if weight > 0 {
+                if pos_count == 0 {
+                    first_pos = vi
+                }
                 total += weight
-                kept.push(w.copy())
+                pos_count += 1
             }
         }
-        if total == 0 or kept.is_empty() {
+        if total == 0 or pos_count == 0 {
             continue
         }
-        if kept.len() == 1 {
-            create(loot, f, level, mut random, params, mut roll, kept[0], wrapped, mut out)
+        if pos_count == 1 {
+            if let wrapped = owned_wrapped {
+                create(loot, f, level, mut random, params, mut roll, valid[first_pos], wrapped, mut out)
+            } else {
+                create(loot, f, level, mut random, params, mut roll, valid[first_pos], chain, mut out)
+            }
             continue
         }
         var index = random.next_int_below(total)
-        for w in kept {
-            index -= w.weight
+        for vi in 0..valid.len() {
+            let weight = valid[vi].weight
+            if weight <= 0 {
+                continue
+            }
+            index -= weight
             if index < 0 {
-                create(loot, f, level, mut random, params, mut roll, w, wrapped, mut out)
+                if let wrapped = owned_wrapped {
+                    create(loot, f, level, mut random, params, mut roll, valid[vi], wrapped, mut out)
+                } else {
+                    create(loot, f, level, mut random, params, mut roll, valid[vi], chain, mut out)
+                }
                 break
             }
         }
@@ -2929,72 +3450,73 @@ fn expand<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
     if roll.thrown != none {
         return false
     }
-    if m.contains("condition") {
-        let c = m["condition"].copy()
+    if let c = m.find("condition") {
         if not test(loot, f, level, mut random, params, mut roll, c) {
             return false
         }
     }
+    let start = out.len()
     let kind = text_of(m, "type")
-    var mine = List<Weighed>()
     var expanded = false
     if kind == "minecraft:alternatives" or kind == "minecraft:sequence" or kind == "minecraft:group" {
-        let children = if m.contains("children") { m["children"].copy() } else { Tag.List([]) }
-        let Tag.List(each) = children else return false
-        // As `compose` has them: `alternatives` stops at the first child that expands, and with
-        // none expands nothing; `sequence` stops at the first that doesn't, and with none
-        // expands; `group` expands them all and says it did, but for one child, whose answer
-        // is its own.
-        if kind == "minecraft:alternatives" {
-            for c in each {
-                if expand(loot, f, level, mut random, params, mut roll, c, mut mine) {
-                    expanded = true
-                    break
+        if let Tag.List(each) = m.find("children") {
+            // As `compose` has them: `alternatives` stops at the first child that expands, and with
+            // none expands nothing; `sequence` stops at the first that doesn't, and with none
+            // expands; `group` expands them all and says it did, but for one child, whose answer
+            // is its own.
+            if kind == "minecraft:alternatives" {
+                for c in each {
+                    if expand(loot, f, level, mut random, params, mut roll, c, mut out) {
+                        expanded = true
+                        break
+                    }
                 }
-            }
-        } else if kind == "minecraft:sequence" {
-            expanded = true
-            for c in each {
-                if not expand(loot, f, level, mut random, params, mut roll, c, mut mine) {
-                    expanded = false
-                    break
+            } else if kind == "minecraft:sequence" {
+                expanded = true
+                for c in each {
+                    if not expand(loot, f, level, mut random, params, mut roll, c, mut out) {
+                        expanded = false
+                        break
+                    }
+                }
+            } else {
+                expanded = true
+                for c in each {
+                    let one = expand(loot, f, level, mut random, params, mut roll, c, mut out)
+                    if each.len() == 1 {
+                        expanded = one
+                    }
                 }
             }
         } else {
-            expanded = true
-            for c in each {
-                let one = expand(loot, f, level, mut random, params, mut roll, c, mut mine)
-                if each.len() == 1 {
-                    expanded = one
-                }
+            if m.contains("children") {
+                return false
             }
+            expanded = kind != "minecraft:alternatives"
         }
-    } else if kind == "minecraft:tag" and (if m.contains("expand") { m["expand"].number_bool() ?? false } else { false }) {
+    } else if kind == "minecraft:tag" and (if let ev = m.find("expand") { ev.number_bool() ?? false } else { false }) {
         // `addExpandedEntries`: each of the tag's items its own entry, of the entry's weight.
         let weight = weight_of(m, params.luck)
         for item in entry_items(loot, m) {
-            mine.push(Weighed { entry: entry.copy(), weight: weight, modifiers: [], item: some(item.copy()) })
+            out.push(Weighed { entry: entry.copy(), weight: weight, modifiers: [], item: some(item.copy()) })
         }
         expanded = true
-    } else if kind == "minecraft:loot_table" and (if m.contains("expand") { m["expand"].number_bool() ?? false } else { false }) {
+    } else if kind == "minecraft:loot_table" and (if let ev = m.find("expand") { ev.number_bool() ?? false } else { false }) {
         // `NestedLootTable.addExpandedEntries` (CAL-1085): each of its tables its own entry, of
         // the entry's weight.
         let weight = weight_of(m, params.luck)
         for table in nested_tables(loot, m) {
-            mine.push(Weighed { entry: one_table(m, table), weight: weight, modifiers: [] })
+            out.push(Weighed { entry: one_table(m, table), weight: weight, modifiers: [] })
         }
         expanded = true
     } else {
-        mine.push(Weighed { entry: entry.copy(), weight: weight_of(m, params.luck), modifiers: [] })
+        out.push(Weighed { entry: entry.copy(), weight: weight_of(m, params.luck), modifiers: [] })
         expanded = true
     }
-    let modifier: Tag? = if m.contains("modifier") { some(m["modifier"].copy()) } else { none }
-    for w in mine {
-        var adjusted = w.copy()
-        if let md = modifier {
-            adjusted.modifiers.push(md.copy())
+    if let md = m.find("modifier") {
+        for idx in start..out.len() {
+            out[idx].modifiers.push(md.copy())
         }
-        out.push(adjusted)
     }
     return expanded
 }
@@ -3085,18 +3607,30 @@ fn one_table(m: JavaHashMap<String, Tag>, table: Tag) -> Tag {
 
 // `getWeight(luck)`: `weight` and `quality` times the luck, rounded down, at least 0.
 fn weight_of(m: JavaHashMap<String, Tag>, luck: f32) -> i32 {
-    let weight = if m.contains("weight") { m["weight"].number_int() ?? 1 } else { 1 }
-    let quality = if m.contains("quality") { m["quality"].number_int() ?? 0 } else { 0 }
+    let weight = if let wv = m.find("weight") { wv.number_int() ?? 1 } else { 1 }
+    let quality = if let qv = m.find("quality") { qv.number_int() ?? 0 } else { 0 }
+    if quality == 0 and luck == luck and luck != f32.INFINITY and luck != -f32.INFINITY and weight >= -16777216 and weight <= 16777216 {
+        return weight.max(0)
+    }
     return floor_f32(f32.nearest(weight) + f32.nearest(quality) * luck).max(0)
 }
 
 // `createItemStack`: the stacks the picked entry makes, each through its modifiers and then
 // `chain`.
 fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, w: Weighed, chain: List<Tag>, out: mut List<Stack>) {
-    var through = w.modifiers.copy()
-    for c in chain {
-        through.push(c.copy())
+    var owned_through: List<Tag>? = none
+    if not w.modifiers.is_empty() and not chain.is_empty() {
+        var combined = List<Tag>()
+        combined.reserve(w.modifiers.len() + chain.len())
+        for md in w.modifiers {
+            combined.push(md.copy())
+        }
+        for c in chain {
+            combined.push(c.copy())
+        }
+        owned_through = some(combined)
     }
+    let through = if let combined = owned_through { combined } else if not w.modifiers.is_empty() { w.modifiers.copy() } else { chain.copy() }
     if let item = w.item {
         emit(loot, f, level, mut random, params, mut roll, Stack.of(item.copy()), through, mut out)
         return
@@ -3111,12 +3645,18 @@ fn create<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
         for table in nested_tables(loot, m) {
             match table {
                 Tag.Str(id) => {
-                    let nested = loot.table(id.copy()) else continue
+                    let idx = loot.names[TABLES].get(id) else continue
+                    if idx >= loot.decoded[TABLES].len() { continue }
+                    let nested = loot.decoded[TABLES][idx] else continue
                     // As it was decoded once, by its ID (CAL-665).
-                    let read = stamped(nested, named_read(loot.epoch, "table", id.copy()))
-                    table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
+                    if idx < loot.table_stamps.len() and loot.table_stamps[idx] {
+                        let read = stamped(nested.copy(), named_read(loot.epoch, "table", id.copy()))
+                        table_items(loot, f, level, mut random, params, mut roll, read, some(id.copy()), through, mut out)
+                    } else {
+                        table_items(loot, f, level, mut random, params, mut roll, nested, some(id.copy()), through, mut out)
+                    }
                 },
-                other => table_items(loot, f, level, mut random, params, mut roll, other.copy(), none, through, mut out),
+                other => table_items(loot, f, level, mut random, params, mut roll, other, none, through, mut out),
             }
         }
     } else if kind == "minecraft:dynamic" {
@@ -3408,18 +3948,25 @@ fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
                 }
                 return s
             }
-            let k = "modifier {id}"
-            for v in roll.visited {
-                if v == k {
+            let idx = loot.names[MODIFIERS].get(id) else return s
+            if idx >= loot.decoded[MODIFIERS].len() {
+                return s
+            }
+            for v in roll.visited_mods {
+                if v == idx {
                     return s
                 }
             }
-            let named = loot.entry(MODIFIERS, id.copy()) else return s
-            roll.visited.push(k.copy())
+            let named = loot.decoded[MODIFIERS][idx] else return s
+            roll.visited_mods.push(idx)
             // As it was decoded once, by its ID (CAL-665).
-            let read = stamped(named, named_read(loot.epoch, "item_modifier", id.copy()))
-            s = modify(loot, f, level, mut random, params, mut roll, s, read)
-            _ = roll.visited.pop()
+            if idx < loot.modifier_stamps.len() and loot.modifier_stamps[idx] {
+                let read = stamped(named.copy(), named_read(loot.epoch, "item_modifier", id.copy()))
+                s = modify(loot, f, level, mut random, params, mut roll, s, read)
+            } else {
+                s = modify(loot, f, level, mut random, params, mut roll, s, named)
+            }
+            _ = roll.visited_mods.pop()
             return s
         },
         Tag.List(each) => {
@@ -3429,8 +3976,7 @@ fn modify<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, le
             return s
         },
         Tag.Compound(m) => {
-            if m.contains("condition") {
-                let c = m["condition"].copy()
+            if let c = m.find("condition") {
                 if not test(loot, f, level, mut random, params, mut roll, c) {
                     return s
                 }
@@ -3446,9 +3992,9 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     var s = stack
     let kind = text_of(m, "type")
     if kind == "minecraft:set_count" {
-        let add = if m.contains("add") { m["add"].number_bool() ?? false } else { false }
+        let add = if let av = m.find("add") { av.number_bool() ?? false } else { false }
         let base = if add { s.count } else { 0 }
-        let n = if m.contains("count") { int_value(loot, f, level, mut random, params, mut roll, m["count"]) } else { 0 }
+        let n = if let cv = m.find("count") { int_value(loot, f, level, mut random, params, mut roll, cv) } else { 0 }
         s.count = base + n
     } else if kind == "minecraft:explosion_decay" {
         if let radius = params.explosion_radius {
@@ -3474,18 +4020,18 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         if let a = params.attacker {
             let lv = worn_level(loot, a, text_of(m, "enchantment"))
             if lv > 0 {
-                let per = if m.contains("count") { float_value(loot, f, level, mut random, params, mut roll, m["count"]) } else { 0.0f32 }
+                let per = if let cv = m.find("count") { float_value(loot, f, level, mut random, params, mut roll, cv) } else { 0.0f32 }
                 let extra = f32.nearest(f64(lv)) * per
                 s.count += i32.saturate((f64(extra) + 0.5).floor())
-                let limit = if m.contains("limit") { m["limit"].number_int() ?? 0 } else { 0 }
+                let limit = if let lv_t = m.find("limit") { lv_t.number_int() ?? 0 } else { 0 }
                 if limit > 0 {
                     s.count = s.count.min(limit)
                 }
             }
         }
     } else if kind == "minecraft:limit_count" {
-        if m.contains("limit") {
-            s.count = limited(loot, f, level, mut random, params, mut roll, m["limit"], s.count)
+        if let lv_t = m.find("limit") {
+            s.count = limited(loot, f, level, mut random, params, mut roll, lv_t, s.count)
         }
     } else if kind == "minecraft:copy_state" {
         if let state = params.state {
@@ -3494,24 +4040,30 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:copy_components" {
         s = copied_components(loot, params, mut roll, s, m)
     } else if kind == "minecraft:furnace_smelt" {
-        let each = if m.contains("use_input_count") { m["use_input_count"].number_bool() ?? true } else { true }
-        s = smelted(loot, s, each)
+        let each = if let uv = m.find("use_input_count") { uv.number_bool() ?? true } else { true }
+        s = smelted(loot, mut roll, s, each)
     } else if kind == "minecraft:sequence" {
         // `SequenceFunction.compose` over `functions`, `LootItemFunctions.LIST_CODEC`'s holder
         // set: a list, one alone, by its ID or whole, which the codec writes for a list of one,
         // or a `#` tag's modifiers (CAL-1153).
-        if m.contains("functions") {
-            for one in loot.holders_in(MODIFIERS, m["functions"]) {
-                s = modify(loot, f, level, mut random, params, mut roll, s, one)
+        if let fns = m.find("functions") {
+            if let Tag.List(items) = fns {
+                for one in items {
+                    s = modify(loot, f, level, mut random, params, mut roll, s, one)
+                }
+            } else {
+                for one in loot.holders_in(MODIFIERS, fns) {
+                    s = modify(loot, f, level, mut random, params, mut roll, s, one)
+                }
             }
         }
     } else if kind == "minecraft:filtered" {
         // `FilteredFunction` (CAL-160): `on_pass` where the stack is what `item_filter` asks,
         // else `on_fail`, where there's one.
-        let pass = if m.contains("item_filter") { item_matches(loot, mut roll, m["item_filter"], s.tag()) } else { false }
+        let pass = if let flt = m.find("item_filter") { item_matches(loot, mut roll, flt, s.tag()) } else { false }
         let then = if pass { "on_pass" } else { "on_fail" }
-        if m.contains(then) {
-            s = modify(loot, f, level, mut random, params, mut roll, s, m[then])
+        if let next = m.find(then) {
+            s = modify(loot, f, level, mut random, params, mut roll, s, next)
         }
     } else if kind == "minecraft:discard" {
         // `DiscardItem`: nothing, `ItemStack.EMPTY`.
@@ -3607,18 +4159,16 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:set_random_potion" {
         // `SetRandomPotionFunction` (D523): one of its `options` by an even draw, or of every
         // potion, `getRandom`, as its potion contents' potion; as it was where there's none.
-        var ids = List<i32>()
-        if m.contains("options") {
-            ids = loot.items.holder_set_entries("potion", m["options"])
-        } else {
-            var n = 0
-            while loot.items.builtin_name("potion", n) != none {
-                ids.push(n)
-                n += 1
+        if let opts = m.find("options") {
+            let ids = loot.items.holder_set_entries("potion", opts)
+            if not ids.is_empty() {
+                let id = ids[usize.wrap(random.next_int_below(i32.wrap(ids.len())))]
+                if let name = loot.items.builtin_name("potion", id) {
+                    s = with_potion(loot, s, name)
+                }
             }
-        }
-        if not ids.is_empty() {
-            let id = ids[usize.wrap(random.next_int_below(i32.wrap(ids.len())))]
+        } else if not loot.all_potion_ids.is_empty() {
+            let id = loot.all_potion_ids[usize.wrap(random.next_int_below(i32.wrap(loot.all_potion_ids.len())))]
             if let name = loot.items.builtin_name("potion", id) {
                 s = with_potion(loot, s, name)
             }
@@ -3670,8 +4220,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
         // `EnchantRandomlyFunction` (D522): one of its options, or of all the enchantments, that
         // goes on the item, `canEnchant`, unless it's a book or it's told not to look,
         // `only_compatible`, at a level drawn for it, a book made an enchanted book; where it adds
-        // the cost and may, a cost drawn from its level. With none to pick, it's as it was, which
-        // vanilla warns of.
+        // the cost and may, a cost drawn from its level. With none to pick, it's as it was, warned
+        // of (CAL-2784).
         let book = s.id == "minecraft:book"
         let only = if m.contains("only_compatible") { m["only_compatible"].number_bool() ?? true } else { true }
         let source = if m.contains("options") { loot.enchanting.set_ids(m["options"]) } else { loot.enchanting.all() }
@@ -3685,6 +4235,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 let cost = 2 + random.next_int_below(5 + lv * 10) + 3 * lv
                 s.set(loot.items, String("minecraft:additional_trade_cost"), Tag.Int(cost))
             }
+        } else {
+            roll.warn("Couldn't find a compatible enchantment for {s.told()}")
         }
     } else if kind == "minecraft:set_name" {
         // `SetNameFunction` (CAL-320): its `name`, where it has one, set as the stack's
@@ -3717,8 +4269,7 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
     } else if kind == "minecraft:set_damage" {
         // `SetItemDamageFunction` (CAL-320): on a stack that can be damaged, `isDamageableItem`,
         // its damage set to what's left of its most by `damage`, a fraction, added to what it has
-        // left where `add`, held between 0 and 1, `Mth.floor`; else as it was, which vanilla warns
-        // of.
+        // left where `add`, held between 0 and 1, `Mth.floor`; else as it was, warned of.
         if let most = damageable_most(loot.items, s) {
             let add = if m.contains("add") { m["add"].number_bool() ?? false } else { false }
             let had = match s.component(loot.items, String("minecraft:damage")) {
@@ -3730,6 +4281,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
             let pct = 1.0f32 - (given + base).max(0.0f32).min(1.0f32)
             let value = i32.saturate(f64(pct * f32.nearest(f64(most))).floor())
             s.set(loot.items, String("minecraft:damage"), Tag.Int(value.max(0).min(most)))
+        } else {
+            roll.warn("Couldn't set damage of loot item {s.told()}")
         }
     } else if kind == "minecraft:set_custom_data" {
         // `SetCustomDataFunction` (CAL-320): its `tag`, a compound or SNBT, merged into the stack's
@@ -3792,6 +4345,8 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 s.patch = old
                 s.kept = old_kept
                 s.kept_place = old_place
+            } else if let pending = s.inactive.take() {
+                s.inactive = pending_after_patch(pending, Tag.Compound(patch.copy()))
             }
         }
     } else if kind == "minecraft:set_item" {
@@ -4185,7 +4740,10 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                     var c = one.copy()
                     if not one.empty() {
                         c = modify(loot, f, level, mut random, params, mut roll, one.copy(), m["modifier"])
-                        let most = loot.items.max_stack_size(c.tag() ?? Tag.End)
+                        let tag = c.tag() ?? Tag.End
+                        // One over a limit that a plugin lowered keeps what it had.
+                        let had = if loot.items.reloadable_stack(tag) { one.count } else { 0 }
+                        let most = loot.items.max_stack_size(tag).max(had)
                         if c.count > most {
                             c.count = most
                         }
@@ -4807,38 +5365,41 @@ fn enchant_stack(loot: Loot, stack: own Stack, name: own String, level: i32) -> 
 // `SmeltItemFunction` on `stack` (D436): the first smelting recipe whose ingredient takes it, its
 // result, as many as the stack had where `each`, `use_input_count`, else one, times the result's
 // count, no more than the result's most; else, or where that recipe's result isn't valid,
-// `ItemStackTemplate.create` (CAL-1088), the stack as it was, which vanilla warns of.
-fn smelted(loot: Loot, stack: own Stack, each: bool) -> Stack {
+// `ItemStackTemplate.create` (CAL-1088), the stack as it was, warned of.
+fn smelted(loot: Loot, roll: mut Roll, stack: own Stack, each: bool) -> Stack {
     if stack.empty() {
         return stack
     }
-    for recipe in loot.cooking {
-        if recipe.kind != "minecraft:smelting" or not recipe.input.items.contains(stack.id) {
-            continue
+    if let idx = loot.cooking_index_for("minecraft:smelting", stack.id) {
+        var result = Stack.from(some(loot.cooking[idx].result.copy())) ?? Stack.of(String("minecraft:air"))
+        if not result.empty() and strictly_valid(loot.items, result) {
+            let n = (if each { stack.count } else { 1 }) * result.count
+            let most = match result.component(loot.items, String("minecraft:max_stack_size")) {
+                some(Tag.Int(k)) => k,
+                _ => 1,
+            }
+            result.count = n.min(most)
+            return result
         }
-        var result = Stack.from(some(recipe.result.copy())) ?? Stack.of(String("minecraft:air"))
-        if result.empty() or not strictly_valid(loot.items, result) {
-            break
-        }
-        let n = (if each { stack.count } else { 1 }) * result.count
-        let most = match result.component(loot.items, String("minecraft:max_stack_size")) {
-            some(Tag.Int(k)) => k,
-            _ => 1,
-        }
-        result.count = n.min(most)
-        return result
     }
+    roll.warn("Couldn't smelt {stack.told()} because there is no smelting recipe")
     return stack
 }
 
 // `ApplyBonusCount`'s formula on `count` at the enchantment's level `lv`.
 fn bonus_count<R: RandomSource>(m: JavaHashMap<String, Tag>, random: mut R, count: i32, lv: i32) -> i32 {
     let formula = whole_name(text_of(m, "formula"))
-    let parameters = if m.contains("parameters") { m["parameters"].copy() } else { Tag.End }
+    if formula == "minecraft:ore_drops" {
+        if lv <= 0 {
+            return count
+        }
+        let bonus = (random.next_int_below(lv + 2) - 1).max(0)
+        return count * (bonus + 1)
+    }
     if formula == "minecraft:binomial_with_bonus_count" {
-        let Tag.Compound(p) = parameters else return count
-        let extra = if p.contains("extra") { p["extra"].number_int() ?? 0 } else { 0 }
-        let probability = if p.contains("probability") { p["probability"].number_float() ?? 0.0f32 } else { 0.0f32 }
+        let Tag.Compound(p) = m.find("parameters") else return count
+        let extra = if let ev = p.find("extra") { ev.number_int() ?? 0 } else { 0 }
+        let probability = if let pv = p.find("probability") { pv.number_float() ?? 0.0f32 } else { 0.0f32 }
         var n = count
         var i = 0
         while i < lv + extra {
@@ -4849,16 +5410,9 @@ fn bonus_count<R: RandomSource>(m: JavaHashMap<String, Tag>, random: mut R, coun
         }
         return n
     }
-    if formula == "minecraft:ore_drops" {
-        if lv <= 0 {
-            return count
-        }
-        let bonus = (random.next_int_below(lv + 2) - 1).max(0)
-        return count * (bonus + 1)
-    }
     if formula == "minecraft:uniform_bonus_count" {
-        let Tag.Compound(p) = parameters else return count
-        let multiplier = if p.contains("bonusMultiplier") { p["bonusMultiplier"].number_int() ?? 0 } else { 0 }
+        let Tag.Compound(p) = m.find("parameters") else return count
+        let multiplier = if let mv = p.find("bonusMultiplier") { mv.number_int() ?? 0 } else { 0 }
         return count + random.next_int_below(multiplier * lv + 1)
     }
     return count
@@ -5044,12 +5598,28 @@ pub fn has_enchantment_of(loot: Loot, tool: Tag?, tag: str) -> bool {
 // for none or for no tool.
 fn enchantment_level(loot: Loot, tool: Tag?, name: String) -> i32 {
     let t = tool else return 0
+    if let Tag.Compound(m) = t {
+        if let Tag.Compound(patch) = m.find("components") {
+            if let Tag.Compound(levels) = patch.find("minecraft:enchantments") {
+                if let lv = levels.find(name) {
+                    return lv.number_int() ?? 0
+                }
+                return 0
+            }
+            if patch.contains("!minecraft:enchantments") {
+                return 0
+            }
+        }
+        if let Tag.Str(item_id) = m.find("id") {
+            if item_id.starts_with("minecraft:") and not loot.items.reloadable_stack(t) {
+                return 0
+            }
+        }
+    }
     let found = loot.items.component(t, String("minecraft:enchantments")) else return 0
     let Tag.Compound(levels) = found else return 0
-    if not levels.contains(name.copy()) {
-        return 0
-    }
-    return levels[name].number_int() ?? 0
+    let lv = levels.find(name) else return 0
+    return lv.number_int() ?? 0
 }
 
 // A condition, `LootItemCondition.test`: by its ID, a named predicate, or given whole. None once
@@ -5060,16 +5630,19 @@ fn test<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, leve
     }
     match c {
         Tag.Str(id) => {
-            let k = "predicate {id}"
-            for v in roll.visited {
-                if v == k {
+            let idx = loot.names[PREDICATES].get(id) else return false
+            if idx >= loot.decoded[PREDICATES].len() {
+                return false
+            }
+            for v in roll.visited_preds {
+                if v == idx {
                     return false
                 }
             }
-            let named = loot.entry(PREDICATES, id.copy()) else return false
-            roll.visited.push(k.copy())
+            let named = loot.decoded[PREDICATES][idx] else return false
+            roll.visited_preds.push(idx)
             let holds = test(loot, f, level, mut random, params, mut roll, named)
-            _ = roll.visited.pop()
+            _ = roll.visited_preds.pop()
             return holds
         },
         Tag.Compound(m) => return test_typed(loot, f, level, mut random, params, mut roll, m),
@@ -5084,20 +5657,27 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         return random.next_float() <= 1.0f32 / radius
     }
     if kind == "minecraft:inverted" {
-        if not m.contains("term") {
-            return true
-        }
-        let term = m["term"].copy()
+        let term = m.find("term") else return true
         return not test(loot, f, level, mut random, params, mut roll, term)
     }
     if kind == "minecraft:any_of" or kind == "minecraft:all_of" {
         let any = kind == "minecraft:any_of"
-        if not m.contains("terms") {
+        let terms = m.find("terms") else return not any
+        if let Tag.List(items) = terms {
+            for t in items {
+                let holds = test(loot, f, level, mut random, params, mut roll, t)
+                if any and holds {
+                    return true
+                }
+                if not any and not holds {
+                    return false
+                }
+            }
             return not any
         }
         // `terms`, a `HolderSet` of predicates: a list, one alone as the codec writes a list of
         // one, or a `#` tag's in its order (CAL-1340).
-        for t in loot.holders_in(PREDICATES, m["terms"].copy()) {
+        for t in loot.holders_in(PREDICATES, terms) {
             let holds = test(loot, f, level, mut random, params, mut roll, t)
             if any and holds {
                 return true
@@ -5109,12 +5689,12 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         return not any
     }
     if kind == "minecraft:random_chance" {
-        let p = if m.contains("chance") { float_value(loot, f, level, mut random, params, mut roll, m["chance"]) } else { 0.0f32 }
+        let p = if let cv = m.find("chance") { float_value(loot, f, level, mut random, params, mut roll, cv) } else { 0.0f32 }
         return random.next_float() < p
     }
     if kind == "minecraft:table_bonus" {
         let lv = if params.has_tool { enchantment_level(loot, params.tool, text_of(m, "enchantment")) } else { 0 }
-        let chances = if m.contains("chances") { m["chances"].floats() ?? List<f32>() } else { List<f32>() }
+        let chances = if let ch = m.find("chances") { ch.floats() ?? List<f32>() } else { List<f32>() }
         if chances.is_empty() {
             return false
         }
@@ -5131,10 +5711,8 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
         if not params.has_tool {
             return false
         }
-        if not m.contains("predicate") {
-            return true
-        }
-        return item_matches(loot, mut roll, m["predicate"], params.tool)
+        let pred = m.find("predicate") else return true
+        return item_matches(loot, mut roll, pred, params.tool)
     }
     if kind == "minecraft:environment_attribute_check" {
         // `EnvironmentAttributeCheck`: the attribute where the roll is, `getValue`, as the roll.s
@@ -5180,15 +5758,20 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
             return true
         }
         let target = text_of(m, "entity")
-        let known = looted_entity(params, target.copy())
-        if not entity_given(params, target) {
+        if not entity_given(params, target.copy()) {
             return false
         }
         let Tag.Compound(p) = m["predicate"] else return false
         if p.is_empty() {
             return true
         }
-        let e = known else {
+        // Read where it is, as a copy of it is most of the work of testing it.
+        if target == "this" {
+            if let e = params.this {
+                return entity_matches(loot, f, level, mut roll, p, e, params.origin)
+            }
+        }
+        let e = looted_entity(params, target) else {
             roll.miss(String("Entity predicates in loot"))
             return false
         }
@@ -5230,8 +5813,8 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
                     let Tag.Compound(t) = w else return false
                     let set = t.find("id") else return false
                     let expected = if t.contains("expected") { t["expected"].number_bool() ?? false } else { false }
-                    let held = if params.damage_kind >= 0 and loot.registries.value.find(String("damage_type")) != none {
-                        loot.items.synced_set_has("damage_type", set.copy(), params.damage_kind)
+                    let held = if params.damage_kind >= 0 and loot.damage_known {
+                        loot.damage_set_has(set, params.damage_kind)
                     } else {
                         // Only tag membership is available when the source has no registry ID.
                         let known = params.damage_tags else {
@@ -5360,10 +5943,25 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
 // `getOptionalParameter` finds it (CAL-494): `THIS_ENTITY`, `ATTACKING_ENTITY`,
 // `DIRECT_ATTACKING_ENTITY`, `LAST_DAMAGE_PLAYER`, `TARGET_ENTITY` or `INTERACTING_ENTITY`.
 fn entity_given(params: LootParams, target: String) -> bool {
-    if looted_entity(params, target.copy()) != none {
-        return true
+    if target == "this" {
+        return params.this != none or params.this_entity
     }
-    return (target == "this" and params.this_entity) or (target == "attacking_player" and params.killed_by_player)
+    if target == "attacker" {
+        return params.attacker != none
+    }
+    if target == "direct_attacker" {
+        return params.direct_attacker != none
+    }
+    if target == "target_entity" {
+        return params.target != none
+    }
+    if target == "attacking_player" {
+        return params.attacking_player != none or params.killed_by_player
+    }
+    if target == "interacting_entity" {
+        return params.interacting != none
+    }
+    return false
 }
 
 // `IntRangePredicate.test(context, input)` (CAL-494): a point, an int provider worked out and
@@ -5400,18 +5998,64 @@ fn float_range_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f
     return float_value(loot, f, level, mut random, params, mut roll, r) == input
 }
 
+fn worn_stack_level(loot: Loot, stack: Tag, slot: usize, name: String, best: i32) -> i32 {
+    if let Tag.Compound(m) = stack {
+        if let Tag.Compound(patch) = m.find("components") {
+            if let Tag.Compound(levels) = patch.find("minecraft:enchantments") {
+                if levels.is_empty() {
+                    return best
+                }
+                if let lv_tag = levels.find(name) {
+                    if (lv_tag.number_int() ?? 0) <= best {
+                        return best
+                    }
+                } else if name.starts_with("minecraft:") {
+                    if let lv_tag = levels.find(name[10..]) {
+                        if (lv_tag.number_int() ?? 0) <= best {
+                            return best
+                        }
+                    } else {
+                        return best
+                    }
+                } else {
+                    return best
+                }
+            } else if patch.contains("!minecraft:enchantments") {
+                return best
+            } else if let Tag.Str(item_id) = m.find("id") {
+                if item_id.starts_with("minecraft:") and not loot.items.reloadable_stack(stack) {
+                    return best
+                }
+            }
+        } else if let Tag.Str(item_id) = m.find("id") {
+            if item_id.starts_with("minecraft:") and not loot.items.reloadable_stack(stack) {
+                return best
+            }
+        }
+    }
+    var out = best
+    for (k, lv, definition) in loot.items.named_enchantments(stack) {
+        if k == name and lv > out and in_slot(definition, slot) {
+            out = lv
+        }
+    }
+    return out
+}
+
 // `EnchantmentHelper.getEnchantmentLevel(enchantment, entity)` (CAL-494): the most of the
 // enchantment `name` among what `e` wears and holds in the slots its definition is for,
 // `getSlotItems`, where what it wears is known, else its main hand's.
 fn worn_level(loot: Loot, e: LootEntity, name: String) -> i32 {
-    let worn: List<Tag?> = if e.worn.is_empty() { [e.hand.copy()] } else { e.worn.copy() }
     var best = 0
-    for n in 0..worn.len() {
-        let stack = worn[n].copy() else continue
-        for (k, lv, definition) in loot.items.named_enchantments(stack) {
-            if k == name and lv > best and in_slot(definition, n) {
-                best = lv
-            }
+    if e.worn.is_empty() {
+        if let stack = e.hand {
+            best = worn_stack_level(loot, stack, 0usize, name, best)
+        }
+        return best
+    }
+    for n in 0..e.worn.len() {
+        if let stack = e.worn[n] {
+            best = worn_stack_level(loot, stack, n, name, best)
         }
     }
     return best
@@ -5913,7 +6557,7 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
         } else if key == "minecraft:nbt" {
             // `EntityNbtPredicate`: its data, `getEntityTagToCompare`, holding what's given, as
             // `NbtPredicate` compares, lists partly (CAL-494).
-            let data = e.data.copy() else {
+            if e.data == none {
                 roll.miss(String("An entity's data, in loot, where it isn't known"))
                 return false
             }
@@ -5924,7 +6568,7 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
                 },
                 other => other.copy(),
             }
-            if not compare_nbt(expected, some(data), true) {
+            if not compare_nbt(expected, e.data, true) {
                 return false
             }
         } else if key == "minecraft:passenger" {
@@ -5965,7 +6609,7 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
                 }
             } else if let w = level.roll_world() {
                 let h = e.holder else return false
-                let team = w.value.teams.find(h) else return false
+                let team = w.value.board.value.team(h) else return false
                 if team != wanted {
                     return false
                 }
@@ -6107,7 +6751,9 @@ pub fn effect_list(effects: List<ActiveEffect>) -> List<(String, i32, i32, bool,
     let names = effect_names()
     var out = List<(String, i32, i32, bool, bool)>()
     for e in effects {
-        if e.id >= 0 and usize.wrap(e.id) < names.len() {
+        if not e.own_name.is_empty() {
+            out.push((e.own_name.copy(), e.now.amplifier, e.now.duration, e.now.ambient, e.now.visible))
+        } else if e.id >= 0 and usize.wrap(e.id) < names.len() {
             out.push(("minecraft:{names[usize.wrap(e.id)]}", e.now.amplifier, e.now.duration, e.now.ambient, e.now.visible))
         }
     }
@@ -6636,18 +7282,42 @@ fn block_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, roll
 // `component_predicate` tests it.
 fn item_matches(loot: Loot, roll: mut Roll, given: Tag, stack: Tag?) -> bool {
     let Tag.Compound(m) = given else return false
-    let s = Stack.from(stack.copy()) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
-    if m.contains("items") {
-        let id = loot.items.builtin_id("item", if s.empty() { String("minecraft:air") } else { s.id.copy() }) ?? -1
-        if not loot.items.holder_set_has("item", m["items"], id) {
+    var item_count = 0
+    var item_empty = true
+    if let s_tag = stack {
+        if let Tag.Compound(sm) = s_tag {
+            if let Tag.Str(sid) = sm.find("id") {
+                let c = if let cv = sm.find("count") { cv.number_int() ?? 1 } else { 1 }
+                if c > 0 and sid != "minecraft:air" {
+                    item_count = c
+                    item_empty = false
+                    if let items_filter = m.find("items") {
+                        let id = loot.items.builtin_id("item", sid) ?? -1
+                        if not loot.items.holder_set_has("item", items_filter, id) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if item_empty {
+        if let items_filter = m.find("items") {
+            let id = loot.items.builtin_id("item", String("minecraft:air")) ?? -1
+            if not loot.items.holder_set_has("item", items_filter, id) {
+                return false
+            }
+        }
+    }
+    if let count_filter = m.find("count") {
+        if not bounds_match(count_filter, item_count) {
             return false
         }
     }
-    if m.contains("count") {
-        if not bounds_match(m["count"], if s.empty() { 0 } else { s.count }) {
-            return false
-        }
+    if not m.contains("components") and not m.contains("predicates") {
+        return true
     }
+    let s = Stack.from(stack) ?? Stack { id: String("minecraft:air"), count: 0, patch: JavaHashMap<String, Tag>() }
     return components_match(loot, mut roll, m, s)
 }
 
@@ -6660,7 +7330,8 @@ fn components_match(loot: Loot, roll: mut Roll, m: JavaHashMap<String, Tag>, s: 
                 if s.empty() {
                     return false
                 }
-                if s.component(loot.items, k.copy()) != some(v.copy()) {
+                let had = s.component(loot.items, k.copy()) else return false
+                if not same_component(k, had, v) {
                     return false
                 }
             }
@@ -6738,13 +7409,13 @@ pub fn ints_hold(b: Tag, n: i32) -> bool {
 fn bounds_match(b: Tag, n: i32) -> bool {
     match b {
         Tag.Compound(m) => {
-            if m.contains("min") {
-                if (m["min"].number_int() ?? i32.MIN) > n {
+            if let lo = m.find("min") {
+                if (lo.number_int() ?? i32.MIN) > n {
                     return false
                 }
             }
-            if m.contains("max") {
-                if (m["max"].number_int() ?? i32.MAX) < n {
+            if let hi = m.find("max") {
+                if (hi.number_int() ?? i32.MAX) < n {
                     return false
                 }
             }
@@ -6806,13 +7477,15 @@ fn int_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts,
 fn int_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, t: Tag) -> i32? {
     match t {
         Tag.Str(id) => {
-            let named = loot.entry(INTS, id.copy()) else return some(0)
+            let idx = loot.names[INTS].get(id) else return some(0)
+            if idx >= loot.decoded[INTS].len() { return some(0) }
+            let named = loot.decoded[INTS][idx] else return some(0)
             return int_unsafe(loot, f, level, mut random, params, mut roll, named)
         },
         Tag.Compound(m) => {
             let kind = text_of(m, "type")
             if kind == "minecraft:constant" {
-                return some(if m.contains("value") { m["value"].number_int() ?? 0 } else { 0 })
+                return some(if let v = m.find("value") { v.number_int() ?? 0 } else { 0 })
             }
             if kind == "minecraft:uniform" {
                 let low = int_field(loot, f, level, mut random, params, mut roll, m, "min") else return none
@@ -7066,13 +7739,15 @@ fn float_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Fact
 fn float_unsafe<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, roll: mut Roll, t: Tag) -> f32? {
     match t {
         Tag.Str(id) => {
-            let named = loot.entry(FLOATS, id.copy()) else return some(0.0f32)
+            let idx = loot.names[FLOATS].get(id) else return some(0.0f32)
+            if idx >= loot.decoded[FLOATS].len() { return some(0.0f32) }
+            let named = loot.decoded[FLOATS][idx] else return some(0.0f32)
             return float_unsafe(loot, f, level, mut random, params, mut roll, named)
         },
         Tag.Compound(m) => {
             let kind = text_of(m, "type")
             if kind == "minecraft:constant" {
-                return some(if m.contains("value") { m["value"].number_float() ?? 0.0f32 } else { 0.0f32 })
+                return some(if let v = m.find("value") { v.number_float() ?? 0.0f32 } else { 0.0f32 })
             }
             if kind == "minecraft:uniform" {
                 // `Mth.nextFloat`, which draws nothing where the range is one number or none.
@@ -7326,13 +8001,10 @@ fn floor_f32(v: f32) -> i32 {
 
 // The string field `key` of `m`, empty where it isn't one.
 fn text_of(m: JavaHashMap<String, Tag>, key: str) -> String {
-    if not m.contains(key) {
-        return String()
+    if let Tag.Str(s) = m.find(key) {
+        return s.copy()
     }
-    return match m[key] {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
-    }
+    return String()
 }
 
 // The entity `target` names in the context, `LootContext.EntityTarget`: `this`, `attacker`,
@@ -7581,7 +8253,7 @@ fn contents_of(loot: Loot, s: Stack, component: String) -> List<(Stack, String?)
             continue
         }
         var warned = List<String>()
-        let made = template_created(loot.items, template, mut warned)
+        let made = template_created(loot.items, template, mut warned, kept: true)
         let why: String? = if warned.is_empty() { none } else { some(warned[0].copy()) }
         out.push((Stack.from(made) ?? empty_stack(), why))
     }
@@ -7706,7 +8378,7 @@ fn stackable(loot: Loot, s: Stack) -> bool {
 // has. What `getWeight`, `getMaxAmountToAdd` or `weight.add` throws where an int overflows, before
 // anything's put in (CAL-711, CAL-767).
 fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) -> Fraction ! String {
-    if s.empty() or s.id.ends_with("shulker_box") {
+    if s.empty() or not loot.items.fits_in_containers(s.id.copy()) {
         return weight
     }
     let w = try bundle_weight(loot, s) else return weight
@@ -7720,7 +8392,7 @@ fn bundle_insert(loot: Loot, held: mut List<Stack>, weight: Fraction, s: Stack) 
     if stackable(loot, s) {
         var k: usize = 0
         while k < held.len() {
-            if held[k].id == s.id and Tag.Compound(held[k].patch.copy()) == Tag.Compound(s.patch.copy()) {
+            if held[k].same_item(s) {
                 at = some(k)
                 break
             }
@@ -7777,7 +8449,8 @@ fn term_holds(loot: Loot, roll: mut Roll, t: ItemTerm, stack: Tag) -> bool {
         return loot.items.holder_set_has("item", Tag.Str("#{t.name}"), id)
     }
     if t.kind == VALUE_IS {
-        return s.component(loot.items, t.name.copy()) == some(t.value.copy())
+        let had = s.component(loot.items, t.name.copy()) else return false
+        return same_component(t.name, had, t.value)
     }
     if t.kind == HAS {
         return s.component(loot.items, t.name.copy()) != none
@@ -7842,6 +8515,19 @@ fn component_predicate(loot: Loot, roll: mut Roll, name: String, value: Tag, s: 
         }
         let data = s.component(loot.items, String("minecraft:custom_data")) ?? Tag.Compound(JavaHashMap<String, Tag>())
         return some(compare_nbt(expected, some(data), true))
+    }
+    if let (component, p) = loot.items.custom_predicate(name) {
+        // A plugin's: a field of its component against the value given (CAL-2676).
+        var has = p.default.copy()
+        if let Tag.Compound(m) = s.component(loot.items, component) ?? Tag.End {
+            if let v = m.find(p.field) { has = some(v.copy()) }
+        }
+        let mine = has else return some(false)
+        let wanted = match p.read(value) {
+            ok(v) => v,
+            err(_) => return some(false),
+        }
+        return some(mine == wanted)
     }
     let kinds = ["minecraft:potion_contents", "minecraft:jukebox_playable", "minecraft:trim", "minecraft:villager/variant", "minecraft:container", "minecraft:bundle_contents", "minecraft:firework_explosion", "minecraft:fireworks", "minecraft:writable_book_content", "minecraft:written_book_content", "minecraft:attribute_modifiers"]
     var known = false
@@ -8134,7 +8820,7 @@ fn element_holds(loot: Loot, roll: mut Roll, p: Tag, v: Tag, kind: i32) -> bool 
     }
     if kind == ELEMENT_WRITTEN_PAGE {
         // `WrittenBookPredicate.PagePredicate`: its raw text the component given.
-        return text_component(filtered_raw(v)) == text_component(p)
+        return same_value(text_component(filtered_raw(v)), text_component(p))
     }
     if kind == ELEMENT_EFFECT {
         // `MobEffectsPredicate.test` of one effect: the predicate of its kind there and holding
@@ -8314,7 +9000,7 @@ impl Loot {
     /// that isn't valid, `ItemStack.EMPTY`, whose warning goes in `warned`.
     pub fn template_made_in(self, template: Tag?, warned: mut List<String>) -> Tag? {
         let t = template else return none
-        let s = Stack.from(template_created(self.items, t, mut warned)) else return none
+        let s = Stack.from(template_created(self.items, t, mut warned, kept: true)) else return none
         return if s.empty() { none } else { s.tag() }
     }
 
@@ -8434,7 +9120,7 @@ impl Loot {
                 var k = i + 1
                 while k < held.len() {
                     if let other = held[k] {
-                        if other.id == one.id and Tag.Compound(other.patch.copy()) == Tag.Compound(one.patch.copy()) {
+                        if other.same_item(one) {
                             at = some(k)
                             break
                         }
@@ -8521,7 +9207,7 @@ impl Loot {
     // a bundle, `canItemBeInBundle`, its weight isn't an error and that's no more than 1. What
     // vanilla throws where an int overflows (CAL-711, CAL-767).
     fn weight_with(self, weight: Fraction, s: Stack) -> Fraction? ! String {
-        if s.empty() or s.id.ends_with("shulker_box") {
+        if s.empty() or not self.items.fits_in_containers(s.id.copy()) {
             return none
         }
         let w = try bundle_weight(self, s) else return none
@@ -8579,11 +9265,7 @@ fn score_of(params: LootParams, lent: Shared<LentWorld>?, holder: String, object
         }
     }
     if let w = params.world.copy() ?? lent.copy() {
-        if w.value.scores.contains(holder) {
-            if w.value.scores[holder].contains(objective) {
-                return some(w.value.scores[holder][objective])
-            }
-        }
+        return w.value.board.value.score(holder, objective)
     }
     return none
 }
@@ -8734,6 +9416,8 @@ pub struct Asks {
     pub components: bool = false
     /// Whether a player predicate asks what the player looks at, `looking_at` (CAL-674).
     pub looking: bool = false
+    /// Whether it makes an exploration map, whose search may read chunks.
+    pub maps: bool = false
 }
 
 impl Asks {
@@ -8750,6 +9434,104 @@ pub fn asks_of(loot: Loot, t: Tag) -> Asks {
     var seen = List<String>()
     asks_in(loot, t, mut asks, mut seen)
     return asks
+}
+
+/// Whether `condition` fails of an entity of the type `kind` as `this` by its type alone, before
+/// anything else is read: it's `entity_properties` of `this`, and the first thing its predicate asks,
+/// as `entity_matches` goes over it, is another type. What it asks before its type may read the
+/// world, so then it's left to the whole test, as false always means.
+pub fn refuses_kind(loot: Loot, condition: Tag, kind: String) -> bool {
+    let Tag.Compound(m) = condition else return false
+    let Tag.Compound(p) = m.find("predicate") else return false
+    let Tag.Str(sort) = m.find("type") else return false
+    let Tag.Str(target) = m.find("entity") else return false
+    if sort != "minecraft:entity_properties" or target != "this" {
+        return false
+    }
+    for (key, allowed) in p {
+        return key == "minecraft:entity_type" and not loot.items.entity_allowed(allowed, kind)
+    }
+    return false
+}
+
+/// Whether the condition `t`, or the predicate it names, reads nothing of its roll but where its
+/// `this` entity is and that entity's ticks: `entity_properties` of `this` with no more than
+/// `periodic_tick` and `location`, which `entity_matches` reads `at` and `tick_count` for.
+pub fn reads_place_alone(loot: Loot, t: Tag) -> bool {
+    let c = match t {
+        Tag.Str(id) => loot.entry(PREDICATES, id.copy()) ?? Tag.End,
+        _ => t.copy(),
+    }
+    let Tag.Compound(m) = c else return false
+    if text_of(m, "type") != "minecraft:entity_properties" or text_of(m, "entity") != "this" or not m.contains("predicate") {
+        return false
+    }
+    let Tag.Compound(p) = m["predicate"] else return false
+    for (key, _) in p {
+        if key != "minecraft:periodic_tick" and key != "minecraft:location" {
+            return false
+        }
+    }
+    return true
+}
+
+/// The fields, at its top, of the data of its `this` entity that the condition `t`, or the predicate
+/// it names, reads by `minecraft:nbt`; none where it may read data any other way. It only looks at
+/// the entity itself, so not where `t` asks of what's about it, `Asks.related`.
+pub fn nbt_fields(loot: Loot, t: Tag) -> JavaHashMap<String, Tag>? {
+    var fields = JavaHashMap<String, Tag>()
+    var seen = List<String>()
+    return if nbt_fields_in(loot, t, mut fields, mut seen) { some(fields) } else { none }
+}
+
+fn nbt_fields_in(loot: Loot, t: Tag, fields: mut JavaHashMap<String, Tag>, seen: mut List<String>) -> bool {
+    match t {
+        Tag.Str(id) => {
+            if seen.contains(id) {
+                return true
+            }
+            seen.push(id.copy())
+            let named = loot.entry(PREDICATES, id.copy()) else return false
+            return nbt_fields_in(loot, named, mut fields, mut seen)
+        },
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if kind == "minecraft:inverted" {
+                return m.contains("term") and nbt_fields_in(loot, m["term"], mut fields, mut seen)
+            }
+            if kind == "minecraft:any_of" or kind == "minecraft:all_of" {
+                if not m.contains("terms") {
+                    return false
+                }
+                for term in loot.holders_in(PREDICATES, m["terms"].copy()) {
+                    if not nbt_fields_in(loot, term, mut fields, mut seen) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if kind != "minecraft:entity_properties" or text_of(m, "entity") != "this" or not m.contains("predicate") {
+                return false
+            }
+            let Tag.Compound(p) = m["predicate"] else return false
+            if not p.contains("minecraft:nbt") {
+                return true
+            }
+            let wanted = match p["minecraft:nbt"] {
+                Tag.Str(text) => match parse_compound(text.copy()) {
+                    ok(c) => c,
+                    err(_) => return false,
+                },
+                other => other.copy(),
+            }
+            let Tag.Compound(each) = wanted else return false
+            for (name, _) in each {
+                fields.insert(name.copy(), Tag.End)
+            }
+            return true
+        },
+        _ => return false,
+    }
 }
 
 fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
@@ -8775,6 +9557,9 @@ fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {
             let kind = text_of(m, "type")
             if kind == "minecraft:entity_scores" or kind == "minecraft:score" {
                 asks.scores = true
+            }
+            if kind == "minecraft:exploration_map" or kind == "exploration_map" {
+                asks.maps = true
             }
             if kind == "minecraft:copy_custom_data" or kind == "copy_custom_data" {
                 asks.data = true
@@ -9419,4 +10204,14 @@ fn compile_simple_drop(loot: Loot, table: Tag) -> SimpleBlockDrop? {
         return parse_simple_item_entry(loot.items, c1, pool_survives, true, seq)
     }
     return none
+}
+
+@test
+fn effect_tags_leave_out_plugin_effects() {
+    var builtin = builtin_registries()
+    let at = builtin.position(|r| r.name.path == "mob_effect") ?? panic("no effects")
+    // IDs past vanilla's are plugins' effects.
+    builtin[at].tags.push(TagEntry { name: Identifier { namespace: "test", path: "glows" }, values: [effect_count() + 3, 4, effect_count()] })
+    let loot = Loot.new(Shared(Registries { synced: [], builtin: builtin }))
+    assert(effect_choices(loot, Tag.Str("#test:glows")) == [4])
 }

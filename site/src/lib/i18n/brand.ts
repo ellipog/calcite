@@ -1,0 +1,248 @@
+// The page with the logo's files, the colors and how they may be used, in every language.
+
+import type { Locale } from './config';
+
+export const BRAND = '/brand';
+
+export interface BrandDict {
+	title: string;
+	/** The title in a browser's tab and in search results. */
+	full: string;
+	description: string;
+	/** Downloads a zip with every file. */
+	all: string;
+	/** The symbol and the name together. */
+	logo: string;
+	symbol: string;
+	/** The name alone. */
+	wordmark: string;
+	/** The blue files. */
+	blue: string;
+	/** The light files. */
+	light: string;
+	colors: string;
+	paper: string;
+	paleBlue: string;
+	navy: string;
+	copy: string;
+	copied: string;
+	fonts: string;
+	use: string;
+	may: string;
+	mayNot: string;
+}
+
+const DICTS: Record<Locale, BrandDict> = {
+	en: {
+		title: 'Brand kit',
+		full: 'Calcite brand kit: logo and colors',
+		description: "Download Calcite's logo, symbol and wordmark as SVG and PNG, for light and dark backgrounds, and copy the brand's colors.",
+		all: 'Download everything',
+		logo: 'Logo',
+		symbol: 'Symbol',
+		wordmark: 'Wordmark',
+		blue: 'Blue',
+		light: 'Light',
+		colors: 'Colors',
+		paper: 'Paper',
+		paleBlue: 'Pale blue',
+		navy: 'Navy',
+		copy: 'Copy',
+		copied: 'Copied',
+		fonts: 'Fonts',
+		use: 'Using the logo',
+		may: 'You can use it when you write or talk about Calcite, and for servers, plugins and tools that run on it or work with it.',
+		mayNot: "Don't change it, use it as your own project's logo, or make it look like Calcite made or approved something it didn't.",
+	},
+	zh: {
+		title: '品牌素材',
+		full: 'Calcite 品牌素材：标志与配色',
+		description: '下载 Calcite 的标志、图标和文字标志，提供 SVG 和 PNG 格式，适用于浅色和深色背景，并可复制品牌配色。',
+		all: '下载全部',
+		logo: '标志',
+		symbol: '图标',
+		wordmark: '文字标志',
+		blue: '蓝色',
+		light: '浅色',
+		colors: '配色',
+		paper: '纸白',
+		paleBlue: '浅蓝',
+		navy: '深蓝',
+		copy: '复制',
+		copied: '已复制',
+		fonts: '字体',
+		use: '标志的使用',
+		may: '在撰写或谈论 Calcite 时可以使用，也可以用于在 Calcite 上运行或与其配合使用的服务器、插件和工具。',
+		mayNot: '请勿修改标志，勿将其用作自己项目的标志，也不要让人误以为某个项目由 Calcite 制作或认可。',
+	},
+	ja: {
+		title: 'ブランド素材',
+		full: 'Calcite のブランド素材：ロゴとカラー',
+		description: 'Calcite のロゴ、シンボル、ロゴタイプを SVG と PNG でダウンロードできます。明るい背景用と暗い背景用があり、ブランドカラーもコピーできます。',
+		all: 'すべてダウンロード',
+		logo: 'ロゴ',
+		symbol: 'シンボル',
+		wordmark: 'ロゴタイプ',
+		blue: '青',
+		light: 'ライト',
+		colors: 'カラー',
+		paper: 'ペーパー',
+		paleBlue: '淡い青',
+		navy: 'ネイビー',
+		copy: 'コピー',
+		copied: 'コピーしました',
+		fonts: 'フォント',
+		use: 'ロゴの使用',
+		may: 'Calcite について書いたり話したりするときや、Calcite で動く、または Calcite と連携するサーバー、プラグイン、ツールに使用できます。',
+		mayNot: 'ロゴを変更したり、自分のプロジェクトのロゴとして使ったり、Calcite が制作または承認したものだと誤解させたりしないでください。',
+	},
+	es: {
+		title: 'Kit de marca',
+		full: 'Kit de marca de Calcite: logotipo y colores',
+		description: 'Descarga el logotipo, el símbolo y el nombre de Calcite en SVG y PNG, para fondos claros y oscuros, y copia los colores de la marca.',
+		all: 'Descargar todo',
+		logo: 'Logotipo',
+		symbol: 'Símbolo',
+		wordmark: 'Nombre',
+		blue: 'Azul',
+		light: 'Claro',
+		colors: 'Colores',
+		paper: 'Papel',
+		paleBlue: 'Azul claro',
+		navy: 'Azul marino',
+		copy: 'Copiar',
+		copied: 'Copiado',
+		fonts: 'Tipografías',
+		use: 'Uso del logotipo',
+		may: 'Puedes usarlo cuando escribas o hables de Calcite, y para servidores, plugins y herramientas que funcionen con Calcite.',
+		mayNot: 'No lo modifiques, no lo uses como logotipo de tu propio proyecto ni des a entender que Calcite ha creado o aprobado algo que no es suyo.',
+	},
+	pt: {
+		title: 'Kit de marca',
+		full: 'Kit de marca do Calcite: logo e cores',
+		description: 'Baixe o logo, o símbolo e o nome do Calcite em SVG e PNG, para fundos claros e escuros, e copie as cores da marca.',
+		all: 'Baixar tudo',
+		logo: 'Logo',
+		symbol: 'Símbolo',
+		wordmark: 'Nome',
+		blue: 'Azul',
+		light: 'Claro',
+		colors: 'Cores',
+		paper: 'Papel',
+		paleBlue: 'Azul-claro',
+		navy: 'Azul-marinho',
+		copy: 'Copiar',
+		copied: 'Copiado',
+		fonts: 'Fontes',
+		use: 'Uso do logo',
+		may: 'Você pode usá-lo ao escrever ou falar sobre o Calcite, e em servidores, plugins e ferramentas que rodam nele ou funcionam com ele.',
+		mayNot: 'Não altere o logo, não o use como logo do seu próprio projeto e não dê a entender que o Calcite criou ou aprovou algo que não é dele.',
+	},
+	nb: {
+		title: 'Logo og farger',
+		full: 'Logoen og fargene til Calcite',
+		description: 'Last ned logoen, symbolet og navnetrekket til Calcite som SVG og PNG, for lyse og mørke bakgrunner, og kopier fargene.',
+		all: 'Last ned alt',
+		logo: 'Logo',
+		symbol: 'Symbol',
+		wordmark: 'Navnetrekk',
+		blue: 'Blå',
+		light: 'Lys',
+		colors: 'Farger',
+		paper: 'Papir',
+		paleBlue: 'Lyseblå',
+		navy: 'Marineblå',
+		copy: 'Kopier',
+		copied: 'Kopiert',
+		fonts: 'Skrifter',
+		use: 'Bruk av logoen',
+		may: 'Du kan bruke den når du skriver eller snakker om Calcite, og for servere, plugins og verktøy som kjører på eller fungerer med Calcite.',
+		mayNot: 'Ikke endre den, bruk den som logo for ditt eget prosjekt, eller få det til å se ut som om Calcite har laget eller godkjent noe når det ikke stemmer.',
+	},
+	sv: {
+		title: 'Logotyp och färger',
+		full: 'Calcites logotyp och färger',
+		description: 'Ladda ner Calcites logotyp, symbol och ordmärke som SVG och PNG, för ljusa och mörka bakgrunder, och kopiera färgerna.',
+		all: 'Ladda ner allt',
+		logo: 'Logotyp',
+		symbol: 'Symbol',
+		wordmark: 'Ordmärke',
+		blue: 'Blå',
+		light: 'Ljus',
+		colors: 'Färger',
+		paper: 'Papper',
+		paleBlue: 'Ljusblå',
+		navy: 'Marinblå',
+		copy: 'Kopiera',
+		copied: 'Kopierat',
+		fonts: 'Typsnitt',
+		use: 'Använda logotypen',
+		may: 'Du kan använda den när du skriver eller pratar om Calcite, och för servrar, plugins och verktyg som körs på eller fungerar med Calcite.',
+		mayNot: 'Ändra den inte, använd den inte som logotyp för ditt eget projekt och få det inte att se ut som att Calcite har gjort eller godkänt något som det inte har.',
+	},
+	de: {
+		title: 'Logo und Farben',
+		full: 'Logo und Farben von Calcite',
+		description: 'Lade Logo, Symbol und Schriftzug von Calcite als SVG und PNG herunter, für helle und dunkle Hintergründe, und kopiere die Farben.',
+		all: 'Alles herunterladen',
+		logo: 'Logo',
+		symbol: 'Symbol',
+		wordmark: 'Schriftzug',
+		blue: 'Blau',
+		light: 'Hell',
+		colors: 'Farben',
+		paper: 'Papier',
+		paleBlue: 'Hellblau',
+		navy: 'Marineblau',
+		copy: 'Kopieren',
+		copied: 'Kopiert',
+		fonts: 'Schriften',
+		use: 'Das Logo verwenden',
+		may: 'Du kannst es verwenden, wenn du über Calcite schreibst oder sprichst, und für Server, Plugins und Tools, die auf Calcite laufen oder damit funktionieren.',
+		mayNot: 'Verändere es nicht, verwende es nicht als Logo für dein eigenes Projekt und erwecke nicht den Eindruck, Calcite hätte etwas erstellt oder genehmigt, wenn das nicht stimmt.',
+	},
+	pl: {
+		title: 'Logo i kolory',
+		full: 'Logo i kolory Calcite',
+		description: 'Pobierz logo, symbol i logotyp Calcite w formatach SVG i PNG, na jasne i ciemne tło, oraz skopiuj kolory marki.',
+		all: 'Pobierz wszystko',
+		logo: 'Logo',
+		symbol: 'Symbol',
+		wordmark: 'Logotyp',
+		blue: 'Niebieski',
+		light: 'Jasny',
+		colors: 'Kolory',
+		paper: 'Papier',
+		paleBlue: 'Jasnoniebieski',
+		navy: 'Granatowy',
+		copy: 'Kopiuj',
+		copied: 'Skopiowano',
+		fonts: 'Kroje pisma',
+		use: 'Korzystanie z logo',
+		may: 'Możesz go używać, gdy piszesz lub mówisz o Calcite, oraz przy serwerach, pluginach i narzędziach, które działają na Calcite lub z nim współpracują.',
+		mayNot: 'Nie zmieniaj go, nie używaj go jako logo własnego projektu i nie sugeruj, że Calcite stworzyło lub zatwierdziło coś, z czym nie ma związku.',
+	},
+	ru: {
+		title: 'Логотип и цвета',
+		full: 'Логотип и цвета Calcite',
+		description: 'Скачайте логотип, символ и название Calcite в форматах SVG и PNG для светлого и тёмного фона и скопируйте фирменные цвета.',
+		all: 'Скачать всё',
+		logo: 'Логотип',
+		symbol: 'Символ',
+		wordmark: 'Название',
+		blue: 'Синий',
+		light: 'Светлый',
+		colors: 'Цвета',
+		paper: 'Бумага',
+		paleBlue: 'Светло-синий',
+		navy: 'Тёмно-синий',
+		copy: 'Копировать',
+		copied: 'Скопировано',
+		fonts: 'Шрифты',
+		use: 'Использование логотипа',
+		may: 'Его можно использовать, когда вы пишете или рассказываете о Calcite, а также для серверов, плагинов и инструментов, которые работают на Calcite или вместе с ним.',
+		mayNot: 'Не изменяйте логотип, не используйте его как логотип своего проекта и не создавайте впечатление, что Calcite создал или одобрил то, к чему он не имеет отношения.',
+	},
+};
+
+export const getBrandDict = (locale: Locale): BrandDict => DICTS[locale];

@@ -12,12 +12,12 @@
 /// biomes is when the chunk is written.
 module storage.chunk
 
-import nbt.tag.{Accounter, MAX_DEPTH, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
+import nbt.tag.{Accounter, CompoundScan, MAX_DEPTH, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed, skip_tag}
 import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
-import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
+import std.bytes.{put_u32_le, put_u64_le}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
 import storage.section_delta.{SectionState}
@@ -32,6 +32,13 @@ import worldgen.kept_data.{Kept, is_kept, take_kept}
 import world.states.{StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" fn memset(to: *u8, v: i32, n: usize) -> *u8
+
+@inline
+fn host_is_le() -> bool {
+    let probe: [u16; 1] = [1u16]
+    return unsafe { probe.as_ptr().cast<u8>().read() == 1u8 }
+}
 
 fn slice_metadata(bytes: List<u8>, spans: List<(str, usize)>, fields: mut Map<String, List<u8>>) {
     var start: usize = 0
@@ -50,25 +57,280 @@ fn slice_metadata(bytes: List<u8>, spans: List<(str, usize)>, fields: mut Map<St
     }
 }
 
+// How the root sections list was stored, kept in a normal byte field so that an older server that
+// appends metadata fields it doesn't know writes a valid field: 0 when there was no root list (a
+// pre-1.18 chunk with its data in `Level`), 1 for an empty list of type 0, and 11 for an empty
+// list of type 10. A non-empty compound list needs no marker.
+const LAYOUT_KEY: str = "calcite:layout"
+
+fn layout_key() -> String { return String(LAYOUT_KEY) }
+
+fn layout_field(value: u8) -> List<u8> {
+    var field = List<u8>()
+    put_byte_entry(mut field, LAYOUT_KEY, i8.wrap(value))
+    return field
+}
+
+fn layout_marker(state: SectionState) -> u8? {
+    if let found = state.metadata.find(layout_key()) {
+        if found.len() < 5 or found[0] != 1u8 { return none }
+        let name_len = usize(found[1]) * 256 + usize(found[2])
+        if found.len() == 3 + name_len + 1 { return some(found[found.len() - 1]) }
+    }
+    return none
+}
+
+// The light in a section of `keep_old_light`'s is of an earlier save, which no reader is to take for the
+// chunk's: a chunk whose light isn't on is given it anew.
+const OLD_LIGHT_KEY: str = "calcite:old_light"
+
+// A section's bytes as a provider has them, taken apart: all but its light, that light's entries, where
+// they go in the rest, and whether the rest is its height alone.
+struct SplitLight {
+    plain: List<u8>
+    sky: List<u8> = List<u8>()
+    block: List<u8> = List<u8>()
+    sky_at: usize = 0
+    block_at: usize = 0
+    height: i32 = 1000
+    height_alone: bool = true
+}
+
+// None where the bytes aren't a section as `write_section` writes it.
+fn split_light(section: List<u8>) -> SplitLight? {
+    var out = SplitLight { plain: List<u8>() }
+    out.plain.reserve(section.len())
+    var at = 0usize
+    var sky_placed = false
+    while at < section.len() and section[at] != 0 {
+        let start = at
+        let kind = section[at]
+        if section.len() - at < 3 { return none }
+        let name_at = at + 3
+        at = name_at + usize(section[start + 1]) * 256 + usize(section[start + 2])
+        if at > section.len() { return none }
+        let len = at - name_at
+        var acc = Accounter.unlimited()
+        if let err(_) = skip_tag(kind, section, mut at, mut acc) { return none }
+        if kind == 7 and eq_key(section, name_at, len, "SkyLight") {
+            if not out.sky.is_empty() { return none }
+            out.sky = section[start..at].copy()
+            continue
+        }
+        if kind == 7 and eq_key(section, name_at, len, "BlockLight") {
+            if not out.block.is_empty() { return none }
+            out.block = section[start..at].copy()
+            continue
+        }
+        if not sky_placed and (eq_key(section, name_at, len, "biomes") or eq_key(section, name_at, len, "Y")) {
+            out.sky_at = out.plain.len()
+            sky_placed = true
+        }
+        if kind == 1 and eq_key(section, name_at, len, "Y") {
+            out.block_at = out.plain.len()
+            out.height = i32(i8.wrap(section[at - 1]))
+        } else {
+            out.height_alone = false
+        }
+        out.plain.extend(section[start..at])
+    }
+    if at + 1 != section.len() or out.height == 1000 { return none }
+    out.plain.push(0)
+    return some(out)
+}
+
+/// A chunk's save without its light, `desired`, with the light that `from` has, the save before it, so that
+/// the next one with its light changes only what's new of it: a chunk is saved without it as the rescue
+/// journal asks for it, and with it a moment later. It's marked, and `join_chunk_sections` leaves such
+/// light out. Nothing is done where `desired` has light of its own, or `from` none.
+pub fn keep_old_light(from: SectionState, desired: mut SectionState) {
+    let on = String("isLightOn")
+    let mark = String(OLD_LIGHT_KEY)
+    if desired.metadata.contains(on) or desired.metadata.contains(mark) { return }
+    if not from.metadata.contains(on) and not from.metadata.contains(mark) { return }
+    // A slot is a section's place in the save. Where there's light below the world, that comes first, and each
+    // section of the world is one further on than in a save without it.
+    var on_by = 0u32
+    if let (lowest, first) = ends_of(from, desired) {
+        let below = split_light(lowest) else return
+        let bottom = split_light(first) else return
+        if below.height_alone and below.height + 1 == bottom.height { on_by = 1 }
+    }
+    var made = List<(u32, List<u8>)>()
+    var kept = false
+    for (at, now) in desired.sections {
+        let its = split_light(now) else return
+        if not its.sky.is_empty() or not its.block.is_empty() or its.height_alone { return }
+        let slot = at + on_by
+        let old = from.sections.find(slot) else {
+            if on_by != 0 { made.push((slot, now.copy())) }
+            continue
+        }
+        let before = split_light(old) else return
+        if before.sky.is_empty() and before.block.is_empty() {
+            if on_by != 0 { made.push((slot, now.copy())) }
+            continue
+        }
+        if before.height != its.height { return }
+        kept = true
+        if before.plain == now {
+            made.push((slot, old.copy()))
+            continue
+        }
+        var bytes = List<u8>()
+        bytes.reserve(now.len() + before.sky.len() + before.block.len())
+        bytes.extend(now[..its.sky_at])
+        bytes.extend(before.sky)
+        bytes.extend(now[its.sky_at..its.block_at])
+        bytes.extend(before.block)
+        bytes.extend(now[its.block_at..])
+        made.push((slot, bytes))
+    }
+    for (slot, old) in from.sections {
+        if slot >= on_by and desired.sections.contains(slot - on_by) { continue }
+        // Those above and below the world have light alone.
+        let before = split_light(old) else return
+        if not before.height_alone { return }
+        kept = true
+        made.push((slot, old.copy()))
+    }
+    if not kept { return }
+    if on_by != 0 { desired.sections.clear() }
+    while let (slot, bytes) = made.pop() { desired.sections.insert(slot, bytes) }
+    var field = List<u8>()
+    put_byte_entry(mut field, OLD_LIGHT_KEY, 1)
+    desired.metadata.insert(mark, field)
+}
+
+// The first section of each, where both have one.
+fn ends_of(from: SectionState, desired: SectionState) -> (List<u8>, List<u8>)? {
+    let lowest = from.sections.find(0) else return none
+    let first = desired.sections.find(0) else return none
+    return some((lowest.copy(), first.copy()))
+}
+
+/// Whether the light in `state` is an earlier save's, which `join_chunk_sections` leaves out.
+pub fn has_old_light(state: SectionState) -> bool { return state.metadata.contains(String(OLD_LIGHT_KEY)) }
+
+// `state` as it was before `keep_old_light`, but for the slots.
+fn without_old_light(state: SectionState) -> SectionState {
+    var out = SectionState { revision: state.revision }
+    for (slot, bytes) in state.sections {
+        if let its = split_light(bytes) {
+            if not its.height_alone { out.sections.insert(slot, its.plain) }
+        } else {
+            out.sections.insert(slot, bytes.copy())
+        }
+    }
+    for (name, value) in state.metadata {
+        if name != OLD_LIGHT_KEY { out.metadata.insert(name.copy(), value.copy()) }
+    }
+    return out
+}
+
+// A section as `write_section` orders it: its blocks, sky light, biomes, block light and height. What's
+// negative isn't there.
+fn put_test_section(y: i8, blocks: i32, sky: i32, biomes: i32, block: i32) -> List<u8> {
+    var out = List<u8>()
+    if blocks >= 0 { put_byte_entry(mut out, "block_states", i8.wrap(blocks)) }
+    if sky >= 0 { put_u8_array_entry(mut out, "SkyLight", [u8.wrap(sky); 2048].to_list()) }
+    if biomes >= 0 { put_byte_entry(mut out, "biomes", i8.wrap(biomes)) }
+    if block >= 0 { put_u8_array_entry(mut out, "BlockLight", [u8.wrap(block); 2048].to_list()) }
+    put_byte_entry(mut out, "Y", y)
+    put_end(mut out)
+    return out
+}
+
+@test
+fn a_save_without_its_light_keeps_the_last_ones_but_reads_without() ! String {
+    var on = List<u8>()
+    put_byte_entry(mut on, "isLightOn", 1)
+    var lit = SectionState { revision: 7 }
+    // Light alone below and above the world.
+    lit.sections.insert(0, put_test_section(-5, -1, -1, -1, 3))
+    lit.sections.insert(1, put_test_section(-4, 1, 4, 1, 5))
+    lit.sections.insert(2, put_test_section(-3, 2, 6, 1, -1))
+    lit.sections.insert(3, put_test_section(-2, 3, -1, 1, -1))
+    lit.sections.insert(4, put_test_section(-1, -1, 9, -1, -1))
+    lit.metadata.insert("isLightOn", on)
+    // Without it, and with a block changed in the first. Nothing is below the world here, so its slots begin
+    // with the world's.
+    var plain = SectionState { revision: 8 }
+    plain.sections.insert(0, put_test_section(-4, 9, -1, 1, -1))
+    plain.sections.insert(1, put_test_section(-3, 2, -1, 1, -1))
+    plain.sections.insert(2, put_test_section(-2, 3, -1, 1, -1))
+    var kept = plain.copy()
+    keep_old_light(lit, mut kept)
+    assert(kept.sections[1] == put_test_section(-4, 9, 4, 1, 5))
+    for slot in [0u32, 2, 3, 4] { assert(kept.sections[slot] == lit.sections[slot]) }
+    assert(kept.metadata.contains("calcite:old_light") and not kept.metadata.contains("isLightOn"))
+    // Nobody reads that light, not even after another such save.
+    assert(join_chunk_sections(kept) == join_chunk_sections(plain))
+    var again = plain.copy()
+    keep_old_light(kept, mut again)
+    assert(again == kept)
+    // With no light below the world, the slots are the same in both.
+    var above = SectionState { revision: 7, metadata: lit.metadata.copy() }
+    for slot in 1u32..5 { above.sections.insert(slot - 1, lit.sections[slot].copy()) }
+    var level = plain.copy()
+    keep_old_light(above, mut level)
+    assert(level.sections[0] == put_test_section(-4, 9, 4, 1, 5) and level.sections.len() == 4)
+    for slot in 1u32..4 { assert(level.sections[slot] == above.sections[slot]) }
+    assert(join_chunk_sections(level) == join_chunk_sections(plain))
+    // A save with its light is left alone, and so is one after a save that had none.
+    var whole = lit.copy()
+    keep_old_light(kept, mut whole)
+    assert(whole == lit)
+    var first = plain.copy()
+    keep_old_light(plain, mut first)
+    assert(first == plain)
+    // Where a slot has another height now, or its bytes aren't a section, nothing is kept.
+    var moved = plain.copy()
+    moved.sections[0] = put_test_section(-3, 9, -1, 1, -1)
+    let was = moved.copy()
+    keep_old_light(lit, mut moved)
+    assert(moved == was)
+    let good = plain.sections[0].copy()
+    for n in 0..good.len() {
+        var cut = plain.copy()
+        cut.sections[0] = good[..n].copy()
+        let before = cut.copy()
+        keep_old_light(lit, mut cut)
+        assert(cut == before)
+    }
+}
+
 pub fn join_chunk_sections(state: SectionState) -> List<u8> {
-    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
+    if has_old_light(state) { return join_chunk_sections(without_old_light(state)) }
+    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
     let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
+    let layout = layout_marker(state)
+    let no_root = if let marker = layout { marker == 0u8 and state.sections.is_empty() } else { false }
     var bytes: List<u8> = [10, 0, 0]
     for name in before {
         if let field = state.metadata.find(String(name)) { bytes.extend(field) }
     }
-    put_key(mut bytes, 9, "sections")
-    put_list_head(mut bytes, if state.sections.is_empty() { 0 } else { 10 }, state.sections.len())
-    var slots = List<u32>()
-    for (slot, _) in state.sections { slots.push(slot) }
-    slots.sort()
-    for slot in slots { bytes.extend(state.sections[slot]) }
+    if not no_root {
+        let item = if not state.sections.is_empty() {
+            10u8
+        } else if let marker = layout {
+            if marker == 11u8 { 10u8 } else { 0u8 }
+        } else {
+            0u8
+        }
+        put_key(mut bytes, 9, "sections")
+        put_list_head(mut bytes, item, state.sections.len())
+        var slots = List<u32>()
+        for (slot, _) in state.sections { slots.push(slot) }
+        slots.sort()
+        for slot in slots { bytes.extend(state.sections[slot]) }
+    }
     for name in after {
         if let field = state.metadata.find(String(name)) { bytes.extend(field) }
     }
     var extra = List<String>()
     for (name, _) in state.metadata {
-        if not before.any(|key| key == name) and not after.any(|key| key == name) {
+        if name != layout_key() and not before.any(|key| key == name) and not after.any(|key| key == name) {
             extra.push(name.copy())
         }
     }
@@ -76,6 +338,61 @@ pub fn join_chunk_sections(state: SectionState) -> List<u8> {
     for name in extra { bytes.extend(state.metadata[name]) }
     put_end(mut bytes)
     return bytes
+}
+
+/// Splits a chunk's saved NBT into its metadata fields and section payloads, as a section
+/// provider stores them: `join_chunk_sections` builds the same chunk again.
+pub fn split_chunk_sections(bytes: List<u8>) -> SectionState ! String {
+    if bytes.len() < 3 or bytes[0] != 10 or bytes[1] != 0 or bytes[2] != 0 {
+        fail "its NBT isn't a chunk's compound"
+    }
+    var state = SectionState()
+    var scan = match CompoundScan.open_file(bytes, 9223372036854775807) {
+        ok(s) => s,
+        err(e) => fail "its NBT doesn't read: {e.exception}: {e.message}",
+    }
+    var seen = false
+    loop {
+        let field_start = scan.position()
+        let next = match scan.next(bytes) {
+            ok(n) => n,
+            err(e) => fail "its NBT doesn't read: {e.exception}: {e.message}",
+        }
+        let (from, to) = next else break
+        let field_end = scan.position()
+        let name = match mutf8_decode(bytes, from, to) {
+            ok(s) => s,
+            err(_) => fail "its NBT has a field name that isn't UTF-8",
+        }
+        if name.is_empty() { fail "its NBT has an empty field name" }
+        if name == layout_key() { continue }
+        if bytes[field_start] == 9 and name == "sections" {
+            if seen { fail "it has more than one sections list" }
+            seen = true
+            if field_end - to < 5 { fail "its sections list is cut short" }
+            let item = bytes[to]
+            let count = rd_i32_at(bytes, to + 1)
+            if count < 0 { fail "its sections list has a negative length: {count}" }
+            if count > 0 and item != 10 { fail "its sections list doesn't hold compounds" }
+            if count == 0 and item != 0 and item != 10 { fail "its sections list doesn't hold compounds" }
+            var at = to + 5
+            var acc = Accounter.unlimited()
+            for i in 0..usize.wrap(count) {
+                let start = at
+                match skip_tag(item, bytes, mut at, mut acc) {
+                    ok => {},
+                    err(e) => fail "its sections list doesn't read: {e.exception}: {e.message}",
+                }
+                state.sections.insert(u32.wrap(i), bytes[start..at].copy())
+            }
+            if count == 0 { state.metadata.insert(layout_key(), layout_field(item + 1u8)) }
+            continue
+        }
+        if state.metadata.contains(name) { fail "it has more than one {name} field" }
+        state.metadata.insert(name, bytes[field_start..field_end].copy())
+    }
+    if not seen { state.metadata.insert(layout_key(), layout_field(0u8)) }
+    return state
 }
 
 /// The heightmaps' names in saves, in the order of `world.chunk`'s heightmap kinds, which is the
@@ -252,7 +569,10 @@ impl SaveCache {
     fn ensure_biome(mut self, format: ChunkFormat, v: u32) -> u8 {
         let vi = usize(v)
         if vi >= self.biome_tag.len() {
-            let cap = (vi + 1).max(256)
+            var cap = self.biome_tag.len().max(256)
+            while cap <= vi {
+                cap *= 2
+            }
             self.biome_tag.reserve(cap - self.biome_tag.len())
             self.biome_off.reserve(cap - self.biome_off.len())
             self.biome_len.reserve(cap - self.biome_len.len())
@@ -283,13 +603,19 @@ const LOAD_BS_LIMIT: usize = 4096
 const LOAD_BM_BUCKETS: usize = 512
 const LOAD_BM_MASK: usize = 511
 const LOAD_BM_LIMIT: usize = 256
+const LOAD_TK_BUCKETS: usize = 256
+const LOAD_TK_MASK: usize = 255
+const LOAD_TK_LIMIT: usize = 128
 const LOAD_MAX_ENTRY_BYTES: usize = 512
 const LOAD_MAX_ARENA_BYTES: usize = 1048576
 const LOAD_MAX_INFLATE_KEEP: usize = 524288
 
 /// Per-worker cache for direct binary NBT chunk decoding (`ChunkData.parse_bytes` and
-/// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state and
-/// biome IDs and reusing the inflate buffer across chunk reads (CAL-72).
+/// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state,
+/// biome, and tick IDs and reusing the inflate buffer across chunk reads (CAL-72).
+///
+/// Must only be reused with a single `ChunkFormat` / registry set; reset or discard across
+/// registry reloads or dimensions with different registries.
 pub struct LoadCache {
     caching: bool = true
     inflate: List<u8>? = none
@@ -305,6 +631,18 @@ pub struct LoadCache {
     bm_val: List<u32> = List<u32>()
     bm_arena: List<u8> = List<u8>()
     bm_count: usize = 0
+    tb_hash: List<u64> = List<u64>()
+    tb_off: List<u32> = List<u32>()
+    tb_len: List<u32> = List<u32>()
+    tb_val: List<u32> = List<u32>()
+    tb_arena: List<u8> = List<u8>()
+    tb_count: usize = 0
+    tf_hash: List<u64> = List<u64>()
+    tf_off: List<u32> = List<u32>()
+    tf_len: List<u32> = List<u32>()
+    tf_val: List<u32> = List<u32>()
+    tf_arena: List<u8> = List<u8>()
+    tf_count: usize = 0
 }
 
 impl LoadCache {
@@ -491,6 +829,123 @@ impl LoadCache {
         }
     }
 
+    fn init_tk(hash: mut List<u64>, off: mut List<u32>, len: mut List<u32>, val: mut List<u32>, arena: mut List<u8>) {
+        if not hash.is_empty() {
+            return
+        }
+        hash.reserve(LOAD_TK_BUCKETS)
+        off.reserve(LOAD_TK_BUCKETS)
+        len.reserve(LOAD_TK_BUCKETS)
+        val.reserve(LOAD_TK_BUCKETS)
+        unsafe {
+            hash.set_len(LOAD_TK_BUCKETS)
+            off.set_len(LOAD_TK_BUCKETS)
+            len.set_len(LOAD_TK_BUCKETS)
+            val.set_len(LOAD_TK_BUCKETS)
+            _ = memset(hash.as_mut_ptr().cast<u8>(), 0, LOAD_TK_BUCKETS * 8usize)
+            _ = memset(off.as_mut_ptr().cast<u8>(), 0, LOAD_TK_BUCKETS * 4usize)
+            _ = memset(len.as_mut_ptr().cast<u8>(), 0, LOAD_TK_BUCKETS * 4usize)
+            _ = memset(val.as_mut_ptr().cast<u8>(), 0, LOAD_TK_BUCKETS * 4usize)
+        }
+        arena.reserve(2048)
+    }
+
+    fn tick_name(mut self, is_block: bool, names: Names, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        if not is_plain_ascii(bytes, start, len) {
+            return none
+        }
+        let h = hash_slice(8u8, bytes, start, len)
+        if is_block {
+            if not self.tb_hash.is_empty() {
+                var slot = usize.wrap(h) & LOAD_TK_MASK
+                unsafe {
+                    let hp = self.tb_hash.as_ptr()
+                    let op = self.tb_off.as_ptr()
+                    let lp = self.tb_len.as_ptr()
+                    let vp = self.tb_val.as_ptr()
+                    loop {
+                        let eh = hp.add(slot).read()
+                        if eh == 0u64 { break }
+                        if eh == h and usize(lp.add(slot).read()) == len and slice_eq(self.tb_arena, usize(op.add(slot).read()), bytes, start, len) {
+                            return some(vp.add(slot).read())
+                        }
+                        slot = (slot + 1usize) & LOAD_TK_MASK
+                    }
+                }
+            }
+        } else if not self.tf_hash.is_empty() {
+            var slot = usize.wrap(h) & LOAD_TK_MASK
+            unsafe {
+                let hp = self.tf_hash.as_ptr()
+                let op = self.tf_off.as_ptr()
+                let lp = self.tf_len.as_ptr()
+                let vp = self.tf_val.as_ptr()
+                loop {
+                    let eh = hp.add(slot).read()
+                    if eh == 0u64 { break }
+                    if eh == h and usize(lp.add(slot).read()) == len and slice_eq(self.tf_arena, usize(op.add(slot).read()), bytes, start, len) {
+                        return some(vp.add(slot).read())
+                    }
+                    slot = (slot + 1usize) & LOAD_TK_MASK
+                }
+            }
+        }
+        let s = match mutf8_decode(bytes, start, start + len) {
+            ok(t) => t,
+            err(_) => return none,
+        }
+        let id = match names.parse(s) {
+            ok(v) => v,
+            err(_) => return none,
+        }
+        if self.caching and len <= LOAD_MAX_ENTRY_BYTES {
+            if is_block {
+                if self.tb_count < LOAD_TK_LIMIT and self.tb_arena.len() + len <= LOAD_MAX_ARENA_BYTES {
+                    LoadCache.init_tk(mut self.tb_hash, mut self.tb_off, mut self.tb_len, mut self.tb_val, mut self.tb_arena)
+                    var slot = usize.wrap(h) & LOAD_TK_MASK
+                    loop {
+                        let eh = self.tb_hash[slot]
+                        if eh == 0u64 {
+                            let off = self.tb_arena.len()
+                            append_bytes(mut self.tb_arena, bytes, start, len)
+                            self.tb_hash[slot] = h
+                            self.tb_off[slot] = u32.wrap(off)
+                            self.tb_len[slot] = u32.wrap(len)
+                            self.tb_val[slot] = id
+                            self.tb_count += 1
+                            break
+                        }
+                        if eh == h and usize(self.tb_len[slot]) == len and slice_eq(self.tb_arena, usize(self.tb_off[slot]), bytes, start, len) {
+                            break
+                        }
+                        slot = (slot + 1usize) & LOAD_TK_MASK
+                    }
+                }
+            } else if self.tf_count < LOAD_TK_LIMIT and self.tf_arena.len() + len <= LOAD_MAX_ARENA_BYTES {
+                LoadCache.init_tk(mut self.tf_hash, mut self.tf_off, mut self.tf_len, mut self.tf_val, mut self.tf_arena)
+                var slot = usize.wrap(h) & LOAD_TK_MASK
+                loop {
+                    let eh = self.tf_hash[slot]
+                    if eh == 0u64 {
+                        let off = self.tf_arena.len()
+                        append_bytes(mut self.tf_arena, bytes, start, len)
+                        self.tf_hash[slot] = h
+                        self.tf_off[slot] = u32.wrap(off)
+                        self.tf_len[slot] = u32.wrap(len)
+                        self.tf_val[slot] = id
+                        self.tf_count += 1
+                        break
+                    }
+                    if eh == h and usize(self.tf_len[slot]) == len and slice_eq(self.tf_arena, usize(self.tf_off[slot]), bytes, start, len) {
+                        break
+                    }
+                    slot = (slot + 1usize) & LOAD_TK_MASK
+                }
+            }
+        }
+        return some(id)
+    }
+
     fn block_state_str(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
         if not is_plain_ascii(bytes, start, len) {
             return none
@@ -603,6 +1058,16 @@ fn slice_eq(arena: List<u8>, off: usize, bytes: List<u8>, start: usize, len: usi
     unsafe {
         let ap = arena.as_ptr().add(off)
         let bp = bytes.as_ptr().add(start)
+        if len >= 16 {
+            // The last group ends at the slice boundary, even for a short tail.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if u8x16.load(ap.add(i)).ne(u8x16.load(bp.add(i))).any() { return false }
+                i += 16
+            }
+            return u8x16.load(ap.add(last)).eq(u8x16.load(bp.add(last))).all()
+        }
         for i in 0usize..len {
             if ap.add(i).read() != bp.add(i).read() {
                 return false
@@ -885,6 +1350,7 @@ pub struct PackedRest {
     entities_off: u32 = 0
     has_marks_cached: bool = false
     has_be_cached: bool = false
+    has_entities_cached: bool = false
     meta_ready: bool = false
     cached_index: StructureIndex? = none
 }
@@ -916,14 +1382,13 @@ impl PackedRest {
         for t in rest.block_entities {
             t.write_unnamed(mut out)
         }
-        let struct_off = out.len()
         rest.structures.write_unnamed(mut out)
         put_blending(mut out, rest.blending)
+        let any_ent = not rest.entities.is_empty()
         put_entities(mut out, rest.entities)
         let idx = StructureIndex.of(rest.structures)
         let cached_idx: StructureIndex? = if idx.is_empty() { none } else { some(idx) }
-        _ = struct_off
-        return PackedRest { bytes: out, entities_off: ent_off, has_marks_cached: any_marks, has_be_cached: any_be, meta_ready: true, cached_index: cached_idx }
+        return PackedRest { bytes: out, entities_off: ent_off, has_marks_cached: any_marks, has_be_cached: any_be, has_entities_cached: any_ent, meta_ready: true, cached_index: cached_idx }
     }
 
     /// A copy of the packed bytes.
@@ -943,6 +1408,11 @@ impl PackedRest {
         return structure_index_at(self.bytes, 0)
     }
 
+    /// Its `structures`, without unpacking the rest.
+    pub fn structures(self) -> Tag {
+        return structures_at(self.bytes, 0)
+    }
+
     /// The rest it was packed from.
     pub fn unpack(self) -> ChunkRest {
         return unpacked(self.bytes)
@@ -959,7 +1429,8 @@ impl PackedRest {
     }
 
     /// The rest with `entities` as its entities, in place of those it had, as a fresh chunk's
-    /// are given their UUIDs as the server takes it in (D589).
+    /// are given their UUIDs as the server takes it in (D589). They come last, so what's known of
+    /// the rest before them still holds.
     pub fn with_entities(self, entities: List<Tag>) -> PackedRest {
         let end = self.bytes.len()
         var keep = if end > 0 { end - 1 } else { 0 }
@@ -970,7 +1441,7 @@ impl PackedRest {
         out.reserve(keep + 1)
         out.extend(self.bytes[0..keep])
         put_entities(mut out, entities)
-        return PackedRest { bytes: out }
+        return PackedRest { bytes: out, entities_off: self.entities_off, has_marks_cached: self.has_marks_cached, has_be_cached: self.has_be_cached, has_entities_cached: not entities.is_empty(), meta_ready: self.meta_ready, cached_index: self.cached_index.copy() }
     }
 
     /// The block entities it saved, as `RestStore.block_entities` gives a held chunk's.
@@ -1021,36 +1492,73 @@ impl PackedRest {
         return PackedRest { bytes: out }
     }
 
-    /// Streams `block_entities` directly from packed NBT bytes into `out` without unpacking Tags.
-    pub fn write_block_entities_entry(self, out: mut List<u8>) {
-        let start = if self.meta_ready { usize(self.entities_off) } else { entities_start(self.bytes, 0) }
-        var at = start
+    /// Streams `block_entities` directly from packed NBT bytes at `at` (advancing `at` past them).
+    fn write_block_entities_at(self, at: mut usize, out: mut List<u8>) {
+        let start = at
         let count = usize(var_at(self.bytes, mut at))
         if count == 0usize {
             put_key(mut out, 9, "block_entities")
             put_list_head(mut out, 0, 0)
             return
         }
-        var scan = at
-        var all_compound = true
-        for _ in 0usize..count {
-            if scan + 3usize > self.bytes.len() or self.bytes[scan] != 10u8 or self.bytes[scan + 1usize] != 0u8 or self.bytes[scan + 2usize] != 0u8 {
-                all_compound = false
-                break
-            }
-            skip_unnamed(self.bytes, mut scan)
-        }
-        if not all_compound {
-            put_entry(mut out, "block_entities", Tag.List(read_block_entities_from(self.bytes, start)))
-            return
-        }
+        let saved_len = out.len()
         put_key(mut out, 9, "block_entities")
         put_list_head(mut out, 10, count)
+        let n = self.bytes.len()
         for _ in 0usize..count {
+            if at + 3usize > n or self.bytes[at] != 10u8 or self.bytes[at + 1usize] != 0u8 or self.bytes[at + 2usize] != 0u8 {
+                out.truncate(saved_len)
+                put_entry(mut out, "block_entities", Tag.List(read_block_entities_from(self.bytes, start)))
+                at = start
+                let cnt2 = usize(var_at(self.bytes, mut at))
+                for _ in 0usize..cnt2 {
+                    skip_unnamed(self.bytes, mut at)
+                }
+                return
+            }
             let el = at
             skip_unnamed(self.bytes, mut at)
             append_bytes(mut out, self.bytes, el + 3usize, at - el - 3usize)
         }
+    }
+
+    /// Streams `structures` directly from packed NBT bytes at `at` (advancing `at` past it).
+    fn write_structures_at(self, at: mut usize, out: mut List<u8>) {
+        if at + 3usize <= self.bytes.len() and self.bytes[at] == 10u8 and self.bytes[at + 1usize] == 0u8 and self.bytes[at + 2usize] == 0u8 {
+            let start = at
+            skip_unnamed(self.bytes, mut at)
+            put_key(mut out, 10, "structures")
+            append_bytes(mut out, self.bytes, start + 3usize, at - start - 3usize)
+            return
+        }
+        var accounter = Accounter.unlimited()
+        put_entry(mut out, "structures", read_unnamed(self.bytes, mut at, mut accounter)!)
+    }
+
+    /// Streams `blending_data` directly from packed NBT bytes at `at` when present.
+    fn write_blending_at(self, at: mut usize, out: mut List<u8>) {
+        if at >= self.bytes.len() or self.bytes[at] == 0u8 {
+            return
+        }
+        let bstart = at + 1usize
+        if bstart + 3usize <= self.bytes.len() and self.bytes[bstart] == 10u8 and self.bytes[bstart + 1usize] == 0u8 and self.bytes[bstart + 2usize] == 0u8 {
+            var bend = bstart
+            skip_unnamed(self.bytes, mut bend)
+            put_key(mut out, 10, "blending_data")
+            append_bytes(mut out, self.bytes, bstart + 3usize, bend - bstart - 3usize)
+            at = bend
+            return
+        }
+        var accounter = Accounter.unlimited()
+        if let b = blending_at(self.bytes, mut at, mut accounter) {
+            put_entry(mut out, "blending_data", blending_tag(b))
+        }
+    }
+
+    /// Streams `block_entities` directly from packed NBT bytes into `out` without unpacking Tags.
+    pub fn write_block_entities_entry(self, out: mut List<u8>) {
+        var at = if self.meta_ready { usize(self.entities_off) } else { entities_start(self.bytes, 0) }
+        self.write_block_entities_at(mut at, mut out)
     }
 
     /// Streams `structures` directly from packed NBT bytes into `out` without unpacking Tags.
@@ -1060,15 +1568,7 @@ impl PackedRest {
         for _ in 0usize..count {
             skip_unnamed(self.bytes, mut at)
         }
-        if at + 3usize <= self.bytes.len() and self.bytes[at] == 10u8 and self.bytes[at + 1usize] == 0u8 and self.bytes[at + 2usize] == 0u8 {
-            var end = at
-            skip_unnamed(self.bytes, mut end)
-            put_key(mut out, 10, "structures")
-            append_bytes(mut out, self.bytes, at + 3usize, end - at - 3usize)
-            return
-        }
-        var accounter = Accounter.unlimited()
-        put_entry(mut out, "structures", read_unnamed(self.bytes, mut at, mut accounter)!)
+        self.write_structures_at(mut at, mut out)
     }
 
     /// Streams `blending_data` directly from packed NBT bytes when present, without unpacking Tags.
@@ -1079,21 +1579,7 @@ impl PackedRest {
             skip_unnamed(self.bytes, mut at)
         }
         skip_unnamed(self.bytes, mut at)
-        if at >= self.bytes.len() or self.bytes[at] == 0u8 {
-            return
-        }
-        let bstart = at + 1usize
-        if bstart + 3usize <= self.bytes.len() and self.bytes[bstart] == 10u8 and self.bytes[bstart + 1usize] == 0u8 and self.bytes[bstart + 2usize] == 0u8 {
-            var bend = bstart
-            skip_unnamed(self.bytes, mut bend)
-            put_key(mut out, 10, "blending_data")
-            append_bytes(mut out, self.bytes, bstart + 3usize, bend - bstart - 3usize)
-            return
-        }
-        var accounter = Accounter.unlimited()
-        if let b = blending_at(self.bytes, mut at, mut accounter) {
-            put_entry(mut out, "blending_data", blending_tag(b))
-        }
+        self.write_blending_at(mut at, mut out)
     }
 
     /// Streams `entities` directly from packed NBT bytes into `out` without unpacking Tags.
@@ -1111,25 +1597,37 @@ impl PackedRest {
             put_list_head(mut out, 0, 0)
             return
         }
-        var scan = at
-        var all_compound = true
-        for _ in 0usize..count {
-            if scan + 3usize > self.bytes.len() or self.bytes[scan] != 10u8 or self.bytes[scan + 1usize] != 0u8 or self.bytes[scan + 2usize] != 0u8 {
-                all_compound = false
-                break
-            }
-            skip_unnamed(self.bytes, mut scan)
-        }
-        if not all_compound {
-            put_entry(mut out, "entities", Tag.List(entities_in(self.bytes, 0, self.bytes.len())))
-            return
-        }
+        let saved_len = out.len()
         put_key(mut out, 9, "entities")
         put_list_head(mut out, 10, count)
+        let n = self.bytes.len()
         for _ in 0usize..count {
+            if at + 3usize > n or self.bytes[at] != 10u8 or self.bytes[at + 1usize] != 0u8 or self.bytes[at + 2usize] != 0u8 {
+                out.truncate(saved_len)
+                put_entry(mut out, "entities", Tag.List(entities_in(self.bytes, 0, self.bytes.len())))
+                return
+            }
             let el = at
             skip_unnamed(self.bytes, mut at)
             append_bytes(mut out, self.bytes, el + 3usize, at - el - 3usize)
+        }
+    }
+
+    fn write_post_processing_at(self, at: mut usize, out: mut List<u8>) {
+        let sections = usize(var_at(self.bytes, mut at))
+        put_key(mut out, 9, "PostProcessing")
+        put_list_head(mut out, if sections == 0usize { 0 } else { 9 }, sections)
+        for _ in 0usize..sections {
+            let n = usize(var_at(self.bytes, mut at))
+            if n == 0usize {
+                put_list_head(mut out, 0, 0)
+            } else {
+                let m = n - 1usize
+                put_list_head(mut out, if m == 0usize { 0 } else { 2 }, m)
+                for _ in 0usize..m {
+                    put_short(mut out, i16.wrap(var_at(self.bytes, mut at)))
+                }
+            }
         }
     }
 
@@ -1151,21 +1649,7 @@ impl PackedRest {
         var at: usize = 0
         skip_ticks(self.bytes, mut at)
         skip_ticks(self.bytes, mut at)
-        let sections = usize(var_at(self.bytes, mut at))
-        put_key(mut out, 9, "PostProcessing")
-        put_list_head(mut out, if sections == 0usize { 0 } else { 9 }, sections)
-        for _ in 0usize..sections {
-            let n = usize(var_at(self.bytes, mut at))
-            if n == 0usize {
-                put_list_head(mut out, 0, 0)
-            } else {
-                let m = n - 1usize
-                put_list_head(mut out, if m == 0usize { 0 } else { 2 }, m)
-                for _ in 0usize..m {
-                    put_short(mut out, i16.wrap(var_at(self.bytes, mut at)))
-                }
-            }
-        }
+        self.write_post_processing_at(mut at, mut out)
     }
 }
 
@@ -1178,9 +1662,10 @@ impl PackedRest {
 /// size.
 pub struct RestStore {
     bytes: List<u8> = List<u8>()
-    // Each chunk's rest, by its packed position: where it starts in `bytes`, in the high half,
-    // and how long it is.
-    spans: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
+    // Each chunk's packed span and the serial of the rest put there (CAL-1748). The high
+    // half of the span is the start in `bytes`, the low half its length and compression flag.
+    // Moving the span or taking the entities off its end keeps the serial.
+    spans: OpenHashMap<i64, (u64, u64)> = OpenHashMap<i64, (u64, u64)>()
     // How many of the bytes are no chunk's.
     loose: usize = 0
     // The chunks whose marks for post-processing were taken out, which their rests keep until
@@ -1190,9 +1675,10 @@ pub struct RestStore {
     entity_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     // Chunks currently holding at least one post-processing mark, for O(1) `marked(k)`.
     marked_keys: OpenHashSet<i64> = OpenHashSet<i64>()
-    // Relative byte offset of block entities inside each chunk's span when precomputed, and
-    // whether the chunk has any block entities at all (O(1) fast path for empty chunks).
+    // Only rests with block entities have an entry. The offset is in the unpacked bytes,
+    // relative to the start of the rest, so it stays valid when the span moves.
     be_offs: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    // Most rests have no block entities. A hit here avoids a miss in the offset table.
     no_be_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     /// What each chunk's saved `structures` hold that spawning looks up, read as its rest is kept,
     /// for those whose aren't empty (CAL-570). Natural spawning asks for the starts at each step of
@@ -1207,10 +1693,10 @@ pub struct RestStore {
     index_log: bool = false
     index_changes: List<i64> = List<i64>()
     index_reset: bool = false
-    // Which rest each chunk's is, a number no rest kept before had, so a copy of its block
-    // entities made for an earlier one is known to be of another (CAL-1748).
-    serials: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     next_serial: u64 = 0
+    comp_buf: List<u8> = List<u8>()
+    comp_tab: List<u32> = List<u32>()
+    comp_gen: u32 = 0u32
 }
 
 // The least that moves the rests up, so a small store isn't copied over and over.
@@ -1220,6 +1706,600 @@ const SPAN_COMPRESSED: u64 = 0x80000000
 const SPAN_LEN_MASK: u64 = 0x7FFFFFFF
 const REST_COMPRESS_MIN: usize = 192
 const REST_DECOMPRESS_LIMIT: usize = 33554432
+const REST_LZ4_HASH_BITS: u32 = 11u32
+const REST_LZ4_HASH_SIZE: usize = 2048
+
+@inline
+unsafe fn rd_u32_raw(p: *const u8) -> u32 {
+    var v: [u32; 1] = [0u32]
+    unsafe { _ = memcpy(v.as_mut_ptr().cast<u8>(), p, 4usize) }
+    return v[0]
+}
+
+@inline
+unsafe fn copy_disjoint(dst: *u8, src: *const u8, len: usize) {
+    unsafe {
+        if len <= 16usize {
+            if len >= 8usize {
+                _ = memcpy(dst, src, 8usize)
+                _ = memcpy(dst.add(len - 8usize), src.add(len - 8usize), 8usize)
+            } else if len >= 4usize {
+                _ = memcpy(dst, src, 4usize)
+                _ = memcpy(dst.add(len - 4usize), src.add(len - 4usize), 4usize)
+            } else if len >= 2usize {
+                _ = memcpy(dst, src, 2usize)
+                dst.add(len - 1usize).write(src.add(len - 1usize).read())
+            } else if len == 1usize {
+                dst.write(src.read())
+            }
+            return
+        }
+        if len <= 32usize {
+            _ = memcpy(dst, src, 16usize)
+            _ = memcpy(dst.add(len - 16usize), src.add(len - 16usize), 16usize)
+            return
+        }
+        _ = memcpy(dst, src, len)
+    }
+}
+
+// Checksum-free raw LZ4 block compressor for in-memory `RestStore` entries.
+// Layout: 4-byte LE uncompressed length followed by raw LZ4 block sequences.
+// Uses a generation-tagged 2048-entry hash table for <= 64 KiB inputs to avoid a `memset`
+// on every `RestStore.put()`.
+// Returns `true` when compressed output fits strictly inside `max_out` bytes.
+fn rest_lz4_compress(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, gen: mut u32, max_out: usize) -> bool {
+    let n = src.len()
+    if n < 16usize or max_out <= 8usize {
+        return false
+    }
+    if tab.len() != REST_LZ4_HASH_SIZE {
+        tab.clear()
+        tab.reserve(REST_LZ4_HASH_SIZE)
+        unsafe {
+            tab.set_len(REST_LZ4_HASH_SIZE)
+            _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize)
+        }
+        gen = 0u32
+    }
+    if n <= 65535usize {
+        gen = (gen + 1u32) & 0xFFFFu32
+        if gen == 0u32 {
+            unsafe { _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize) }
+            gen = 1u32
+        }
+        return rest_lz4_compress_core(src, mut out, mut tab, gen << 16u32, true, max_out)
+    }
+    unsafe { _ = memset(tab.as_mut_ptr().cast<u8>(), 0, REST_LZ4_HASH_SIZE * 4usize) }
+    gen = 0xFFFFu32
+    return rest_lz4_compress_core(src, mut out, mut tab, 0u32, false, max_out)
+}
+
+@inline
+fn rest_lz4_compress_core(src: List<u8>, out: mut List<u8>, tab: mut List<u32>, gbits: u32, small: bool, max_out: usize) -> bool {
+    let n = src.len()
+    out.clear()
+    out.reserve(max_out + 16usize)
+    unsafe {
+        let sp = src.as_ptr()
+        let dp = out.as_mut_ptr()
+        let tp = tab.as_mut_ptr()
+        let n32 = u32.wrap(n)
+        dp.write(u8.wrap(n32))
+        dp.add(1usize).write(u8.wrap(n32 >> 8u32))
+        dp.add(2usize).write(u8.wrap(n32 >> 16u32))
+        dp.add(3usize).write(u8.wrap(n32 >> 24u32))
+        var op = 4usize
+        var anchor = 0usize
+        let mflimit = n - 12usize
+        let matchlimit = n - 5usize
+        var ip = 1usize
+        var step_miss: usize = 64usize
+        while ip < mflimit {
+            let v = rd_u32_raw(sp.add(ip))
+            let h = usize((v.wrapping_mul(2654435761u32)) >> (32u32 - REST_LZ4_HASH_BITS))
+            let raw_cand = tp.add(h).read()
+            var cand = 0usize
+            if small {
+                tp.add(h).write(gbits | u32.wrap(ip))
+                if (raw_cand & 0xFFFF0000u32) != gbits {
+                    let step = step_miss >> 6usize
+                    step_miss += 1usize
+                    ip += step
+                    continue
+                }
+                cand = usize(raw_cand & 0xFFFFu32)
+            } else {
+                tp.add(h).write(u32.wrap(ip))
+                cand = usize(raw_cand)
+            }
+            if cand >= ip or ip - cand > 65535usize or rd_u32_raw(sp.add(cand)) != v {
+                let step = step_miss >> 6usize
+                step_miss += 1usize
+                ip += step
+                continue
+            }
+            let dist = ip - cand
+            // Extend match forward.
+            var mlen = 4usize
+            while ip + mlen + 8usize <= matchlimit {
+                var a: [u64; 1] = [0u64]
+                var b: [u64; 1] = [0u64]
+                _ = memcpy(a.as_mut_ptr().cast<u8>(), sp.add(ip + mlen), 8usize)
+                _ = memcpy(b.as_mut_ptr().cast<u8>(), sp.add(cand + mlen), 8usize)
+                let diff = a[0] ^ b[0]
+                if diff != 0u64 {
+                    if host_is_le() {
+                        mlen += usize.wrap(diff.trailing_zeros() >> 3)
+                    } else {
+                        while ip + mlen < matchlimit and sp.add(ip + mlen).read() == sp.add(cand + mlen).read() {
+                            mlen += 1usize
+                        }
+                    }
+                    break
+                }
+                mlen += 8usize
+            }
+            while ip + mlen < matchlimit and sp.add(ip + mlen).read() == sp.add(cand + mlen).read() {
+                mlen += 1usize
+            }
+            let lit_len = ip - anchor
+            let m_extra = mlen - 4usize
+            let worst = op + 1usize + (lit_len / 255usize) + 1usize + lit_len + 2usize + (m_extra / 255usize) + 1usize
+            if worst >= max_out {
+                return false
+            }
+            let lit_tok = if lit_len < 15usize { lit_len } else { 15usize }
+            let mat_tok = if m_extra < 15usize { m_extra } else { 15usize }
+            dp.add(op).write(u8.wrap((lit_tok << 4usize) | mat_tok))
+            op += 1usize
+            if lit_len >= 15usize {
+                var rem = lit_len - 15usize
+                while rem >= 255usize {
+                    dp.add(op).write(255u8)
+                    op += 1usize
+                    rem -= 255usize
+                }
+                dp.add(op).write(u8.wrap(rem))
+                op += 1usize
+            }
+            if lit_len > 0usize {
+                copy_disjoint(dp.add(op), sp.add(anchor), lit_len)
+                op += lit_len
+            }
+            dp.add(op).write(u8.wrap(dist))
+            dp.add(op + 1usize).write(u8.wrap(dist >> 8usize))
+            op += 2usize
+            if m_extra >= 15usize {
+                var rem = m_extra - 15usize
+                while rem >= 255usize {
+                    dp.add(op).write(255u8)
+                    op += 1usize
+                    rem -= 255usize
+                }
+                dp.add(op).write(u8.wrap(rem))
+                op += 1usize
+            }
+            ip += mlen
+            anchor = ip
+            step_miss = 64usize
+            if ip < mflimit {
+                let prev_v = rd_u32_raw(sp.add(ip - 2usize))
+                let prev_h = usize((prev_v.wrapping_mul(2654435761u32)) >> (32u32 - REST_LZ4_HASH_BITS))
+                if small {
+                    tp.add(prev_h).write(gbits | u32.wrap(ip - 2usize))
+                } else {
+                    tp.add(prev_h).write(u32.wrap(ip - 2usize))
+                }
+            }
+        }
+        // Final literal run.
+        let last_lit = n - anchor
+        let final_worst = op + 1usize + (last_lit / 255usize) + 1usize + last_lit
+        if final_worst >= max_out {
+            return false
+        }
+        let lit_tok = if last_lit < 15usize { last_lit } else { 15usize }
+        dp.add(op).write(u8.wrap(lit_tok << 4usize))
+        op += 1usize
+        if last_lit >= 15usize {
+            var rem = last_lit - 15usize
+            while rem >= 255usize {
+                dp.add(op).write(255u8)
+                op += 1usize
+                rem -= 255usize
+            }
+            dp.add(op).write(u8.wrap(rem))
+            op += 1usize
+        }
+        if last_lit > 0usize {
+            copy_disjoint(dp.add(op), sp.add(anchor), last_lit)
+            op += last_lit
+        }
+        out.set_len(op)
+    }
+    return out.len() < max_out
+}
+
+fn rest_lz4_first_two_zero(src: List<u8>, from: usize, to: usize) -> bool {
+    if to > src.len() or to < from or to - from < 7usize {
+        return false
+    }
+    let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
+    if raw_len < 2usize or raw_len > REST_DECOMPRESS_LIMIT {
+        return false
+    }
+    let tok = usize(src[from + 4usize])
+    var ip = from + 5usize
+    var lit_len = tok >> 4usize
+    if lit_len == 15usize {
+        var done = false
+        while ip < to {
+            let b = usize(src[ip])
+            ip += 1usize
+            lit_len += b
+            if b != 255usize {
+                done = true
+                break
+            }
+        }
+        if not done {
+            return false
+        }
+    }
+    if lit_len > to - ip or lit_len > raw_len {
+        return false
+    }
+    if lit_len >= 2usize {
+        return src[ip] == 0u8 and src[ip + 1usize] == 0u8
+    }
+    if lit_len == 1usize {
+        if raw_len < 5usize or to - ip < 3usize or src[ip] != 0u8 or src[ip + 1usize] != 1u8 or src[ip + 2usize] != 0u8 {
+            return false
+        }
+        if (tok & 15usize) == 15usize {
+            var mp = ip + 3usize
+            var m_done = false
+            while mp < to {
+                let b = usize(src[mp])
+                mp += 1usize
+                if b != 255usize {
+                    m_done = true
+                    break
+                }
+            }
+            if not m_done {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn rest_lz4_decompress_prefix(src: List<u8>, from: usize, to: usize, want: usize) -> List<u8> {
+    if to < from or to - from < 4usize or want == 0usize {
+        return List<u8>()
+    }
+    let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
+    if raw_len == 0usize or raw_len > REST_DECOMPRESS_LIMIT {
+        return List<u8>()
+    }
+    let limit = if want < raw_len { want } else { raw_len }
+    var out = List<u8>()
+    out.reserve(limit)
+    unsafe {
+        let sp = src.as_ptr()
+        let dp = out.as_mut_ptr()
+        var ip = from + 4usize
+        var op = 0usize
+        while ip < to and op < limit {
+            let tok = usize(sp.add(ip).read())
+            ip += 1usize
+            var lit_len = tok >> 4usize
+            if lit_len == 15usize {
+                var lit_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    lit_len += b
+                    if b != 255usize {
+                        lit_done = true
+                        break
+                    }
+                }
+                if not lit_done {
+                    return List<u8>()
+                }
+            }
+            if lit_len > to - ip or lit_len > raw_len - op {
+                return List<u8>()
+            }
+            if lit_len > 0usize {
+                let take = if lit_len <= limit - op { lit_len } else { limit - op }
+                copy_disjoint(dp.add(op), sp.add(ip), take)
+                ip += lit_len
+                op += take
+                if op >= limit {
+                    break
+                }
+            }
+            if ip >= to {
+                break
+            }
+            if to - ip < 2usize {
+                return List<u8>()
+            }
+            let dist = usize(sp.add(ip).read()) | (usize(sp.add(ip + 1usize).read()) << 8usize)
+            ip += 2usize
+            if dist == 0usize or dist > op {
+                return List<u8>()
+            }
+            var mlen = (tok & 15usize) + 4usize
+            if (tok & 15usize) == 15usize {
+                var m_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    mlen += b
+                    if b != 255usize {
+                        m_done = true
+                        break
+                    }
+                }
+                if not m_done {
+                    return List<u8>()
+                }
+            }
+            if mlen > raw_len - op {
+                return List<u8>()
+            }
+            let take = if mlen <= limit - op { mlen } else { limit - op }
+            if dist >= take {
+                copy_disjoint(dp.add(op), dp.add(op - dist), take)
+                op += take
+            } else if dist == 1usize {
+                _ = memset(dp.add(op), i32(dp.add(op - 1usize).read()), take)
+                op += take
+            } else if dist >= 8usize {
+                var rem = take
+                while rem >= dist {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), dist)
+                    op += dist
+                    rem -= dist
+                }
+                if rem > 0usize {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), rem)
+                    op += rem
+                }
+            } else {
+                for _ in 0usize..take {
+                    dp.add(op).write(dp.add(op - dist).read())
+                    op += 1usize
+                }
+            }
+        }
+        if op != limit {
+            return List<u8>()
+        }
+        out.set_len(limit)
+    }
+    return out
+}
+
+fn rest_lz4_decompress(src: List<u8>, from: usize, to: usize) -> List<u8> {
+    if to < from or to - from < 4usize {
+        return List<u8>()
+    }
+    let raw_len = usize(u32(src[from]) | (u32(src[from + 1usize]) << 8u32) | (u32(src[from + 2usize]) << 16u32) | (u32(src[from + 3usize]) << 24u32))
+    if raw_len == 0usize or raw_len > REST_DECOMPRESS_LIMIT {
+        return List<u8>()
+    }
+    var out = List<u8>()
+    out.reserve(raw_len)
+    unsafe {
+        let sp = src.as_ptr()
+        let dp = out.as_mut_ptr()
+        var ip = from + 4usize
+        var op = 0usize
+        while ip < to {
+            let tok = usize(sp.add(ip).read())
+            ip += 1usize
+            var lit_len = tok >> 4usize
+            if lit_len == 15usize {
+                var lit_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    lit_len += b
+                    if b != 255usize {
+                        lit_done = true
+                        break
+                    }
+                }
+                if not lit_done {
+                    return List<u8>()
+                }
+            }
+            if lit_len > to - ip or lit_len > raw_len - op {
+                return List<u8>()
+            }
+            if lit_len > 0usize {
+                copy_disjoint(dp.add(op), sp.add(ip), lit_len)
+                ip += lit_len
+                op += lit_len
+            }
+            if ip >= to {
+                break
+            }
+            if to - ip < 2usize {
+                return List<u8>()
+            }
+            let dist = usize(sp.add(ip).read()) | (usize(sp.add(ip + 1usize).read()) << 8usize)
+            ip += 2usize
+            if dist == 0usize or dist > op {
+                return List<u8>()
+            }
+            var mlen = (tok & 15usize) + 4usize
+            if (tok & 15usize) == 15usize {
+                var m_done = false
+                while ip < to {
+                    let b = usize(sp.add(ip).read())
+                    ip += 1usize
+                    mlen += b
+                    if b != 255usize {
+                        m_done = true
+                        break
+                    }
+                }
+                if not m_done {
+                    return List<u8>()
+                }
+            }
+            if mlen > raw_len - op {
+                return List<u8>()
+            }
+            if dist >= mlen {
+                copy_disjoint(dp.add(op), dp.add(op - dist), mlen)
+                op += mlen
+            } else if dist == 1usize {
+                _ = memset(dp.add(op), i32(dp.add(op - 1usize).read()), mlen)
+                op += mlen
+            } else if dist >= 8usize {
+                var rem = mlen
+                while rem >= dist {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), dist)
+                    op += dist
+                    rem -= dist
+                }
+                if rem > 0usize {
+                    copy_disjoint(dp.add(op), dp.add(op - dist), rem)
+                    op += rem
+                }
+            } else {
+                for _ in 0usize..mlen {
+                    dp.add(op).write(dp.add(op - dist).read())
+                    op += 1usize
+                }
+            }
+        }
+        if op != raw_len {
+            return List<u8>()
+        }
+        out.set_len(raw_len)
+    }
+    return out
+}
+
+@test
+fn rest_lz4_roundtrip_edge_cases() {
+    var comp = List<u8>()
+    var tab = List<u32>()
+    var gen = 65533u32
+    // Repeating patterns with periods 1, 2, 3, 5, 7, 8, 17, crossing 16-bit gen wraparound.
+    for period in [1usize, 2usize, 3usize, 5usize, 7usize, 8usize, 17usize] {
+        var data = List<u8>()
+        for i in 0usize..2048usize {
+            data.push(u8.wrap((i % period) * 19usize + 3usize))
+        }
+        assert(rest_lz4_compress(data, mut comp, mut tab, mut gen, data.len() - 16usize), "expected compression for period {period}")
+        let back = rest_lz4_decompress(comp, 0usize, comp.len())
+        assert(back == data, "roundtrip mismatch for period {period}")
+        let pref = rest_lz4_decompress_prefix(comp, 0usize, comp.len(), 73usize)
+        assert(pref == data[0..73], "prefix mismatch for period {period}")
+    }
+    // Zero-prefixed buffer must trigger rest_lz4_first_two_zero.
+    var zbuf = List<u8>()
+    zbuf.push(0u8)
+    zbuf.push(0u8)
+    for i in 2usize..512usize {
+        zbuf.push(u8.wrap((i & 7usize) + 1usize))
+    }
+    assert(rest_lz4_compress(zbuf, mut comp, mut tab, mut gen, zbuf.len() - 16usize), "expected compression for zero-prefixed buffer")
+    assert(rest_lz4_first_two_zero(comp, 0usize, comp.len()), "first two zero bytes should be detected")
+    assert(rest_lz4_decompress(comp, 0usize, comp.len()) == zbuf, "zero-prefixed roundtrip mismatch")
+    // All-zero prefix exercises `lit_len == 1, dist == 1` branch of `rest_lz4_first_two_zero`.
+    var zrun = List<u8>()
+    for _ in 0usize..128usize {
+        zrun.push(0u8)
+    }
+    for i in 0usize..128usize {
+        zrun.push(u8.wrap((i & 7usize) + 1usize))
+    }
+    assert(rest_lz4_compress(zrun, mut comp, mut tab, mut gen, zrun.len() - 16usize), "expected compression for zero-run buffer")
+    assert(rest_lz4_first_two_zero(comp, 0usize, comp.len()), "zero-run first two bytes should be detected")
+    assert(rest_lz4_decompress(comp, 0usize, comp.len()) == zrun, "zero-run roundtrip mismatch")
+    // Large >64 KiB buffer with distant and overlapping matches, followed by a small compressible buffer.
+    var big = List<u8>()
+    for i in 0usize..70000usize {
+        big.push(u8.wrap((i * 7usize + (i >> 6usize)) & 31usize))
+    }
+    assert(rest_lz4_compress(big, mut comp, mut tab, mut gen, big.len() - 16usize), "expected compression for 70KB buffer")
+    let big_back = rest_lz4_decompress(comp, 0usize, comp.len())
+    assert(big_back == big, "70KB roundtrip mismatch")
+    assert(rest_lz4_compress(zbuf, mut comp, mut tab, mut gen, zbuf.len() - 16usize), "small buffer after >64KB must compress cleanly")
+    assert(rest_lz4_decompress(comp, 0usize, comp.len()) == zbuf, "small buffer after >64KB roundtrip mismatch")
+    // Incompressible pseudo-random bytes should cleanly return false.
+    var rnd = List<u8>()
+    var st = 0x123456789ABCDEF0u64
+    for _ in 0usize..512usize {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        rnd.push(u8.wrap(st >> 56u64))
+    }
+    assert(not rest_lz4_compress(rnd, mut comp, mut tab, mut gen, rnd.len() - 16usize), "random bytes should not claim savings")
+    // Truncated 0xFF match-length extension must be rejected even if op + mlen == raw_len.
+    let trunc_match: List<u8> = [20u8, 0u8, 0u8, 0u8, 0x1Fu8, 65u8, 1u8, 0u8, 255u8]
+    assert(rest_lz4_decompress(trunc_match, 0usize, trunc_match.len()).is_empty(), "truncated match extension must fail")
+    // Truncated 0xFF literal-length extension must be rejected.
+    let trunc_lit: List<u8> = [20u8, 0u8, 0u8, 0u8, 0xF0u8, 255u8]
+    assert(rest_lz4_decompress(trunc_lit, 0usize, trunc_lit.len()).is_empty(), "truncated literal extension must fail")
+    // Reversed slice bounds must be rejected.
+    assert(rest_lz4_decompress(trunc_lit, 4usize, 2usize).is_empty(), "reversed bounds must fail")
+}
+
+@test
+fn packed_rest_with_entities_sets_has_entities() {
+    var ent = JavaHashMap<String, Tag>()
+    ent.insert("id", Tag.Str(String("minecraft:pig")))
+    let packed = PackedRest.of(ChunkRest.empty(24)).with_entities([Tag.Compound(ent)])
+    var store = RestStore {}
+    store.put(123i64, packed)
+    assert(store.has_entities(123i64), "RestStore.has_entities must be true after PackedRest.with_entities")
+    let cleared = PackedRest.of(ChunkRest.empty(24)).with_entities([Tag.Compound(JavaHashMap<String, Tag>())]).with_entities([])
+    store.put(124i64, cleared)
+    assert(not store.has_entities(124i64), "RestStore.has_entities must be false after clearing entities")
+}
+
+@test
+fn fast_skip_payload_deep_nesting() {
+    // 100 nested compounds (> 64 fixed stack frames, <= MAX_DEPTH) must skip cleanly without recursion.
+    var deep = List<u8>()
+    for _ in 0..100 {
+        deep.push(10u8)
+        deep.push(0u8)
+        deep.push(1u8)
+        deep.push(97u8)
+    }
+    for _ in 0..101 {
+        deep.push(0u8)
+    }
+    var at = 0usize
+    assert(fast_skip_payload(10u8, deep, mut at, 1), "100-deep compound should skip cleanly")
+    assert(at == deep.len(), "100-deep compound should consume all bytes")
+    // Exceeding MAX_DEPTH (512) must be rejected.
+    var too_deep = List<u8>()
+    for _ in 0..513 {
+        too_deep.push(10u8)
+        too_deep.push(0u8)
+        too_deep.push(1u8)
+        too_deep.push(97u8)
+    }
+    for _ in 0..514 {
+        too_deep.push(0u8)
+    }
+    var at2 = 0usize
+    assert(not fast_skip_payload(10u8, too_deep, mut at2, 1), "513-deep compound must exceed MAX_DEPTH")
+}
 
 impl RestStore {
     fn raw_span(self, span: u64) -> List<u8> {
@@ -1228,28 +2308,27 @@ impl RestStore {
         if span & SPAN_COMPRESSED == 0 {
             return self.bytes[start..start + len]
         }
-        var out = List<u8>()
-        match lz4_decompress(self.bytes, start, start + len, REST_DECOMPRESS_LIMIT, mut out) {
-            ok(_) => return out,
-            err(_) => return List<u8>(),
-        }
+        return rest_lz4_decompress(self.bytes, start, start + len)
     }
 
-    fn append_rest(mut self, k: i64, raw: List<u8>) {
+    fn append_rest(mut self, k: i64, raw: List<u8>, serial: u64) {
         let start = self.bytes.len()
         if raw.len() >= REST_COMPRESS_MIN and raw.len() <= REST_DECOMPRESS_LIMIT {
-            var comp = List<u8>()
-            lz4_compress(raw, 0, raw.len(), mut comp)
-            if comp.len() + 16 < raw.len() {
-                let len = comp.len()
-                self.bytes.extend(comp)
-                self.spans.insert(k, (u64(start) << 32) | SPAN_COMPRESSED | u64(len))
+            let min_save = (raw.len() >> 3usize).max(32usize)
+            if raw.len() > min_save and rest_lz4_compress(raw, mut self.comp_buf, mut self.comp_tab, mut self.comp_gen, raw.len() - min_save) {
+                let len = self.comp_buf.len()
+                self.bytes.reserve(len)
+                unsafe {
+                    _ = memcpy(self.bytes.as_mut_ptr().add(start), self.comp_buf.as_ptr(), len)
+                    self.bytes.set_len(start + len)
+                }
+                self.spans.insert(k, ((u64(start) << 32) | SPAN_COMPRESSED | u64(len), serial))
                 return
             }
         }
         let len = raw.len()
         self.bytes.extend(raw)
-        self.spans.insert(k, (u64(start) << 32) | u64(len))
+        self.spans.insert(k, ((u64(start) << 32) | u64(len), serial))
     }
     /// The chunks it keeps rests for, by their packed positions (CAL-449).
     pub fn keys(self) -> List<i64> {
@@ -1264,10 +2343,10 @@ impl RestStore {
     pub fn put(mut self, k: i64, rest: own PackedRest) {
         self.forget(k)
         var r = rest
-        if entities_span(r.bytes, 0, r.bytes.len()) != none {
-            self.entity_keys.insert(k)
-        }
         if r.meta_ready {
+            if r.has_entities_cached {
+                self.entity_keys.insert(k)
+            }
             if let idx = r.cached_index.take() {
                 self.index.insert(k, idx)
                 self.index_changed(k)
@@ -1281,6 +2360,9 @@ impl RestStore {
                 self.no_be_keys.insert(k)
             }
         } else {
+            if entities_span(r.bytes, 0, r.bytes.len()) != none {
+                self.entity_keys.insert(k)
+            }
             let ent_off = entities_start(r.bytes, 0)
             var scan = ent_off
             let count = usize(var_at(r.bytes, mut scan))
@@ -1302,9 +2384,9 @@ impl RestStore {
                 self.marked_keys.insert(k)
             }
         }
-        self.append_rest(k, r.bytes)
         self.next_serial += 1
-        self.serials.insert(k, self.next_serial)
+        let serial = self.next_serial
+        self.append_rest(k, r.bytes, serial)
     }
 
     /// Whether it keeps a rest for the chunk at `k`.
@@ -1342,7 +2424,7 @@ impl RestStore {
             return
         }
         self.bytes = List<u8>()
-        self.spans = OpenHashMap<i64, u64>()
+        self.spans = OpenHashMap<i64, (u64, u64)>()
         self.loose = 0
         self.taken = OpenHashSet<i64>()
         self.entity_keys = OpenHashSet<i64>()
@@ -1350,18 +2432,19 @@ impl RestStore {
         self.be_offs = OpenHashMap<i64, u32>()
         self.no_be_keys = OpenHashSet<i64>()
         self.index = OpenHashMap<i64, StructureIndex>()
+        self.comp_buf = List<u8>()
+        self.comp_tab = List<u32>()
+        self.comp_gen = 0u32
         self.index_gen += 1
         if self.index_log {
             self.index_changes.clear()
             self.index_reset = true
         }
-        self.serials = OpenHashMap<i64, u64>()
     }
 
     /// Takes the chunk at `k`'s rest out, if it has one, without the marks taken from it.
     pub fn take(mut self, k: i64) -> PackedRest? {
-        let span = self.spans.remove(k) else return none
-        _ = self.serials.remove(k)
+        let (span, _) = self.spans.remove(k) else return none
         self.entity_keys.remove(k)
         self.marked_keys.remove(k)
         _ = self.be_offs.remove(k)
@@ -1393,7 +2476,7 @@ impl RestStore {
     /// A copy of the chunk at `k`'s rest, if it has one, without the marks taken from it, which
     /// stays: what a chunk saved while it's held saves (CAL-145).
     pub fn copied(self, k: i64) -> PackedRest? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
@@ -1423,7 +2506,7 @@ impl RestStore {
     /// none in it. Its span's cut short to its byte of 0, from the end, so nothing moves (D588).
     pub fn take_entities(mut self, k: i64) -> List<Tag> {
         self.entity_keys.remove(k)
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, serial) = self.spans.get(k) else return List<Tag>()
         let start = usize.wrap(span >> 32)
         let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
@@ -1433,7 +2516,7 @@ impl RestStore {
             raw[from] = 0
             let trimmed = raw[..from + 1]
             self.loose += len
-            self.append_rest(k, trimmed)
+            self.append_rest(k, trimmed, serial)
             self.tidy()
             return out
         }
@@ -1441,7 +2524,7 @@ impl RestStore {
         let out = entities_in(self.bytes, start, start + len)
         self.bytes[from] = 0
         let kept = from + 1 - start
-        self.spans.insert(k, (u64(start) << 32) | u64(kept))
+        self.spans.insert(k, ((u64(start) << 32) | u64(kept), serial))
         self.loose += taken - 1
         self.tidy()
         return out
@@ -1450,20 +2533,20 @@ impl RestStore {
     /// Takes the records worldgen providers kept with the chunk at `k` out from among its rest's
     /// entities, which stay (CAL-2663).
     pub fn take_kept(mut self, k: i64) -> List<Kept> {
-        let span = self.spans.get(k) else return List<Kept>()
         if not self.entity_keys.contains(k) { return List<Kept>() }
+        let (span, _) = self.spans.get(k) else return List<Kept>()
         let held = self.raw_span(span)
         if not entities_in(held, 0, held.len()).any(|t| is_kept(t)) { return List<Kept>() }
         var entities = self.take_entities(k)
         let kept = take_kept(mut entities)
         if entities.is_empty() { return kept }
         // Its rest ends with the byte for none now, which they take the place of.
-        let cut = self.spans.get(k)!
+        let (cut, serial) = self.spans.get(k)!
         var raw = self.raw_span(cut)
         _ = raw.pop()
         put_entities(mut raw, entities)
         self.loose += usize.wrap(cut & SPAN_LEN_MASK)
-        self.append_rest(k, raw)
+        self.append_rest(k, raw, serial)
         self.entity_keys.insert(k)
         self.tidy()
         return kept
@@ -1472,15 +2555,33 @@ impl RestStore {
     /// The block and fluid ticks the chunk at `k`'s rest has, if it has one, which come first in
     /// it (D322).
     pub fn ticks(self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
+        let start = usize.wrap(span >> 32)
+        let len = usize.wrap(span & SPAN_LEN_MASK)
         if span & SPAN_COMPRESSED != 0 {
-            let raw = self.raw_span(span)
+            if rest_lz4_first_two_zero(self.bytes, start, start + len) {
+                return some((List<SavedTick>(), List<SavedTick>()))
+            }
+            let raw = if let be_off = self.be_offs.get(k) {
+                let want = usize(be_off)
+                if want > 0usize {
+                    let pref = rest_lz4_decompress_prefix(self.bytes, start, start + len, want)
+                    if not pref.is_empty() { pref } else { self.raw_span(span) }
+                } else {
+                    self.raw_span(span)
+                }
+            } else {
+                self.raw_span(span)
+            }
             var at = 0usize
             let block = ticks_at(raw, mut at)
             let fluid = ticks_at(raw, mut at)
             return some((block, fluid))
         }
-        var at = usize.wrap(span >> 32)
+        if len >= 2usize and self.bytes[start] == 0u8 and self.bytes[start + 1usize] == 0u8 {
+            return some((List<SavedTick>(), List<SavedTick>()))
+        }
+        var at = start
         let block = ticks_at(self.bytes, mut at)
         let fluid = ticks_at(self.bytes, mut at)
         return some((block, fluid))
@@ -1499,7 +2600,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return none
         }
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1510,13 +2611,48 @@ impl RestStore {
         return block_entity_in(self.bytes, from, x, y, z)
     }
 
+    /// `block_entities` with nothing in each but its type, its place and its loot table,
+    /// `packed_block_entity_stubs`.
+    pub fn block_entity_stubs(self, k: i64) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
+        let (span, _) = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return stubs_from(raw, from)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return stubs_from(self.bytes, from)
+    }
+
+    /// Whether `wanted` has the type, the `id`, of any block entity the chunk at `k`'s rest saved, as
+    /// `block_entities` gives them: only their types are read, whatever else they hold passed over by
+    /// its bytes, so no tag is made of a chest's items.
+    pub fn any_block_entity<F: FnMut(String) -> bool>(self, k: i64, wanted: F) -> bool {
+        if self.no_be_keys.contains(k) {
+            return false
+        }
+        let (span, _) = self.spans.get(k) else return false
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return any_kind_in(raw, from, wanted)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return any_kind_in(self.bytes, from, wanted)
+    }
+
     /// The block entities the chunk at `k`'s rest saved, as they were saved, which come after
     /// its ticks and marks, none if it has no rest (CAL-115).
     pub fn block_entities(self, k: i64) -> List<Tag> {
         if self.no_be_keys.contains(k) {
             return List<Tag>()
         }
-        let span = self.spans.get(k) else return List<Tag>()
+        let (span, _) = self.spans.get(k) else return List<Tag>()
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             if let off = self.be_offs.get(k) {
@@ -1531,10 +2667,27 @@ impl RestStore {
         return block_entities_at(self.bytes, start)
     }
 
+    /// `block_entities` without the `Items` of each whose type `lean` takes, passed over by their
+    /// bytes, for what reads no container's items.
+    pub fn block_entities_without_items<F: Fn(String) -> bool>(self, k: i64, lean: F) -> List<Tag> {
+        if self.no_be_keys.contains(k) {
+            return List<Tag>()
+        }
+        let (span, _) = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return without_items_from(raw, from, lean)
+        }
+        let start = usize.wrap(span >> 32)
+        let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
+        return without_items_from(self.bytes, from, lean)
+    }
+
     /// The structures' starts and references the chunk at `k`'s rest saved, as they were saved,
     /// which come after its block entities, none if it has no rest (CAL-221).
     pub fn structures(self, k: i64) -> Tag? {
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             return some(structures_at(raw, 0))
@@ -1560,7 +2713,7 @@ impl RestStore {
         if self.taken.contains(k) {
             return out
         }
-        let span = self.spans.get(k) else return out
+        let (span, _) = self.spans.get(k) else return out
         let compressed = span & SPAN_COMPRESSED != 0
         let raw_buf = if compressed { self.raw_span(span) } else { List<u8>() }
         var at = if compressed { 0usize } else { usize.wrap(span >> 32) }
@@ -1609,8 +2762,7 @@ impl RestStore {
         if self.index.remove(k) != none {
             self.index_changed(k)
         }
-        _ = self.serials.remove(k)
-        let span = self.spans.remove(k) else return
+        let (span, _) = self.spans.remove(k) else return
         self.loose += usize.wrap(span & SPAN_LEN_MASK)
         self.tidy()
     }
@@ -1627,7 +2779,8 @@ impl RestStore {
     /// Which rest the chunk at `k`'s is, if it has one: another rest kept for it has another
     /// number, and the bytes of its block entities don't change while it's kept (CAL-1748).
     pub fn serial(self, k: i64) -> u64? {
-        return self.serials.get(k)
+        let (_, serial) = self.spans.get(k) else return none
+        return some(serial)
     }
 
     /// The bytes of the block entities the chunk at `k`'s rest saved, their count and each, as
@@ -1637,7 +2790,7 @@ impl RestStore {
         if self.no_be_keys.contains(k) {
             return none
         }
-        let span = self.spans.get(k) else return none
+        let (span, _) = self.spans.get(k) else return none
         if span & SPAN_COMPRESSED != 0 {
             let raw = self.raw_span(span)
             let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
@@ -1682,12 +2835,12 @@ impl RestStore {
         }
         var out = List<u8>()
         out.reserve(self.bytes.len() - self.loose)
-        var spans = OpenHashMap<i64, u64>()
-        for (k, span) in self.spans {
+        var spans = OpenHashMap<i64, (u64, u64)>()
+        for (k, (span, serial)) in self.spans {
             let start = usize.wrap(span >> 32)
             let len = usize.wrap(span & SPAN_LEN_MASK)
             let flag = span & SPAN_COMPRESSED
-            spans.insert(k, (u64(out.len()) << 32) | flag | u64(len))
+            spans.insert(k, ((u64(out.len()) << 32) | flag | u64(len), serial))
             out.extend(self.bytes[start..start + len])
         }
         self.bytes = out
@@ -1958,11 +3111,12 @@ fn skip_payload(kind: u8, b: List<u8>, at: mut usize) {
 /// A structure start a chunk holds, as spawning and loot read it each time (CAL-570): its
 /// structure's ID, the references it has, the boxes of its pieces, each its least x, y, z then its
 /// most, as `BB` saves them, and the box about them all, `calculateBoundingBox`, none where it has
-/// no pieces, as a start that isn't valid.
+/// no pieces, as a start that isn't valid. The pieces are shared, as each look takes a copy and a
+/// trial chambers or a mineshaft has hundreds.
 pub struct HeldStart {
     pub structure: String
     pub references: i32
-    pub pieces: List<i32>
+    pub pieces: Shared<List<i32>>
     pub whole: List<i32>?
 }
 
@@ -1970,8 +3124,8 @@ impl HeldStart {
     /// Whether one of its pieces holds the block, edges too, `structureHasPieceAt`.
     pub fn piece_at(self, x: i32, y: i32, z: i32) -> bool {
         var i: usize = 0
-        while i + 6 <= self.pieces.len() {
-            if x >= self.pieces[i] and x <= self.pieces[i + 3] and y >= self.pieces[i + 1] and y <= self.pieces[i + 4] and z >= self.pieces[i + 2] and z <= self.pieces[i + 5] {
+        while i + 6 <= self.pieces.value.len() {
+            if x >= self.pieces.value[i] and x <= self.pieces.value[i + 3] and y >= self.pieces.value[i + 1] and y <= self.pieces.value[i + 4] and z >= self.pieces.value[i + 2] and z <= self.pieces.value[i + 5] {
                 return true
             }
             i += 6
@@ -2044,7 +3198,7 @@ pub fn piece_box(p: JavaHashMap<String, Tag>) -> List<i32>? {
 /// A saved start: its references, and its pieces' boxes and the box about them, from those of its
 /// `Children` with a box, `piece_box` (CAL-1183).
 pub fn held_start(id: String, start: Tag) -> HeldStart {
-    var out = HeldStart { structure: id.copy(), references: 0, pieces: [], whole: none }
+    var out = HeldStart { structure: id.copy(), references: 0, pieces: Shared(List<i32>()), whole: none }
     let Tag.Compound(m) = start else return out
     if m.contains("references") {
         if let Tag.Int(r) = m["references"] {
@@ -2055,17 +3209,19 @@ pub fn held_start(id: String, start: Tag) -> HeldStart {
         return out
     }
     let Tag.List(children) = m["Children"] else return out
+    var pieces = List<i32>()
     for c in children {
         let Tag.Compound(p) = c else continue
         let pb = piece_box(p) else continue
         for v in pb {
-            out.pieces.push(v)
+            pieces.push(v)
         }
         out.whole = some(match out.whole {
             some(o) => [o[0].min(pb[0]), o[1].min(pb[1]), o[2].min(pb[2]), o[3].max(pb[3]), o[4].max(pb[4]), o[5].max(pb[5])],
             none => pb.copy(),
         })
     }
+    out.pieces = Shared(pieces)
     return out
 }
 
@@ -2093,6 +3249,53 @@ pub fn packed_block_entities(b: List<u8>) -> List<Tag> {
     return read_block_entities_from(b, 0)
 }
 
+/// `packed_block_entities` with nothing in each but its `id` and its `LootTable`, where they're
+/// strings, and its `x`, `y` and `z` as ints, as `place_of` reads them, for what asks only where those of a type are: what
+/// chests hold is passed over by its bytes. One that isn't a compound is an end tag, so each is
+/// still where it was among them.
+pub fn packed_block_entity_stubs(b: List<u8>) -> List<Tag> {
+    return stubs_from(b, 0)
+}
+
+fn stubs_from(b: List<u8>, from: usize) -> List<Tag> {
+    var at = from
+    let count = usize(var_at(b, mut at))
+    var out = List<Tag>()
+    for _ in 0..count {
+        if b[at] != 10 {
+            skip_unnamed(b, mut at)
+            out.push(Tag.End)
+            continue
+        }
+        at += 1
+        at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+        var tags = JavaHashMap<String, Tag>()
+        loop {
+            let kind = b[at]
+            at += 1
+            if kind == 0 {
+                break
+            }
+            let n = usize(b[at]) << 8 | usize(b[at + 1])
+            at += 2
+            if n == 1 and b[at] >= 120u8 and b[at] <= 122u8 {
+                let name = if b[at] == 120u8 { "x" } else if b[at] == 121u8 { "y" } else { "z" }
+                tags.insert(String(name), Tag.Int(placed_number(kind, b, at + 1) ?? 0))
+            } else if kind == 8 and ((n == 2 and b[at] == 105u8 and b[at + 1] == 100u8) or (n == 9 and b[at] == 76u8 and b[at..at + n] == "LootTable".to_bytes())) {
+                let from_text = at + n + 2
+                let len = usize(b[from_text - 2]) << 8 | usize(b[from_text - 1])
+                if let text = String.from_utf8(b[from_text..from_text + len].copy()) {
+                    tags.insert(if n == 2 { String("id") } else { String("LootTable") }, Tag.Str(text))
+                }
+            }
+            at += n
+            skip_payload(kind, b, mut at)
+        }
+        out.push(Tag.Compound(tags))
+    }
+    return out
+}
+
 // The block entities of the rest packed in `b` from `start`.
 fn block_entities_at(b: List<u8>, start: usize) -> List<Tag> {
     return read_block_entities_from(b, entities_start(b, start))
@@ -2107,6 +3310,71 @@ fn read_block_entities_from(b: List<u8>, from: usize) -> List<Tag> {
         out.push(read_unnamed(b, mut at, mut accounter)!)
     }
     return out
+}
+
+// `read_block_entities_from`, each whose type `lean` takes without its `Items`.
+fn without_items_from<F: Fn(String) -> bool>(b: List<u8>, from: usize, lean: F) -> List<Tag> {
+    var at = from
+    var accounter = Accounter.unlimited()
+    let count = usize(var_at(b, mut at))
+    var out = List<Tag>()
+    for _ in 0..count {
+        let start = at
+        if let t = without_items(b, mut at, mut accounter, lean) {
+            out.push(t)
+        } else {
+            at = start
+            out.push(read_unnamed(b, mut at, mut accounter)!)
+        }
+    }
+    return out
+}
+
+// The block entity at `at` without its `Items`, or none where it's to be read whole: one with
+// `Items` and a type `lean` doesn't take, or that isn't a compound. Its keys are read as UTF-8, so
+// one that Java's own form writes another way is read whole too.
+fn without_items<F: Fn(String) -> bool>(b: List<u8>, at: mut usize, accounter: mut Accounter, lean: F) -> Tag? {
+    if b[at] != 10 {
+        return none
+    }
+    at += 1
+    at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+    var tags = JavaHashMap<String, Tag>()
+    var holds = false
+    while b[at] != 0 {
+        let kind = b[at]
+        let n = usize(b[at + 1]) << 8 | usize(b[at + 2])
+        let name = at + 3
+        if named(b, name, n, "Items") {
+            holds = true
+            at = name + n
+            skip_payload(kind, b, mut at)
+            continue
+        }
+        let key = String.from_utf8(b[name..name + n].copy()) else return none
+        tags.insert(key, read_unnamed(b, mut at, mut accounter)!)
+    }
+    at += 1
+    if holds {
+        let Tag.Str(id) = tags.find("id") else return none
+        if not lean(id) {
+            return none
+        }
+    }
+    return some(Tag.Compound(tags))
+}
+
+// Whether the name of `n` bytes at `at` is `name`.
+fn named(b: List<u8>, at: usize, n: usize, name: str) -> bool {
+    if n != name.len() {
+        return false
+    }
+    for i in 0..n {
+        if b[at + i] != name.byte_at(i) {
+            return false
+        }
+    }
+    return true
 }
 
 // The block entity of those packed in `b` from `from`, as `read_block_entities_from` reads them,
@@ -2125,6 +3393,44 @@ fn block_entity_in(b: List<u8>, from: usize, x: i32, y: i32, z: i32) -> Tag? {
     var start = found else return none
     var accounter = Accounter.unlimited()
     return some(read_unnamed(b, mut start, mut accounter)!)
+}
+
+// Whether `wanted` has the string `id` at the top of any compound of the block entities packed in
+// `b` from `from`, as `read_block_entities_from` reads them. A packed rest's bytes are its own, so
+// they're well formed and no compound has a name twice.
+fn any_kind_in<F: FnMut(String) -> bool>(b: List<u8>, from: usize, wanted: F) -> bool {
+    var at = from
+    let count = usize(var_at(b, mut at))
+    for _ in 0..count {
+        if b[at] != 10 {
+            skip_unnamed(b, mut at)
+            continue
+        }
+        at += 1
+        at += 2 + (usize(b[at]) << 8 | usize(b[at + 1]))
+        loop {
+            let kind = b[at]
+            at += 1
+            if kind == 0 {
+                break
+            }
+            let n = usize(b[at]) << 8 | usize(b[at + 1])
+            at += 2
+            let is_id = kind == 8 and n == 2 and b[at] == 105u8 and b[at + 1] == 100u8
+            at += n
+            if is_id {
+                let len = usize(b[at]) << 8 | usize(b[at + 1])
+                // A type's name is ASCII; one that isn't UTF-8 is none of them.
+                if let id = String.from_utf8(b[at + 2..at + 2 + len].copy()) {
+                    if wanted(id) {
+                        return true
+                    }
+                }
+            }
+            skip_payload(kind, b, mut at)
+        }
+    }
+    return false
 }
 
 // Whether the tag packed in `b` at `at`, as `write_unnamed` wrote it, is a compound whose `x`,
@@ -2234,6 +3540,10 @@ pub struct Retrogen {
     /// The columns whose bedrock is missing, a bit each, as `BitSet.toLongArray` gives them:
     /// with no zero words at the end.
     pub missing_bedrock: List<i64> = List<i64>()
+    /// Whether `target_status` is `minecraft:features` or past it, and `minecraft:spawn` or past it,
+    /// worked out as it's read, not saved (CAL-3243).
+    pub past_features: bool = false
+    pub past_spawn: bool = false
 }
 
 impl Retrogen {
@@ -2326,12 +3636,18 @@ pub struct SectionData {
     /// Uniform 0-bit block state ID (`>= 0`) for allocation-free single-entry `write_bytes_cached`.
     single_block: i32 = -1
     /// Its light, 2,048 bytes of 4 bits each, if it's saved.
+    /// Note: `lit_for_save` and `lit_for_save_packed` populate the private `*_u8` buffers directly
+    /// for save serialization, leaving `block_light` and `sky_light` as `none`.
     pub block_light: List<i8>?
     pub sky_light: List<i8>?
+    block_light_u8: List<u8>? = none
+    sky_light_u8: List<u8>? = none
     // What vanilla throws when it writes the biomes, for biomes with a value past their palette's
     // end, which are plains here.
-    broken: ChunkError?
-    noise_broken: ChunkError? = none
+    // Allocate only for malformed sections. Successful loads need no
+    // storage for the exception and its message.
+    broken: Box<ChunkError>?
+    noise_broken: Box<ChunkError>? = none
 }
 
 /// A chunk as a save holds it, vanilla's `SerializableChunkData`.
@@ -2364,6 +3680,9 @@ pub struct ChunkData {
     pub structures: Tag
     /// Preserve in-memory `BiomeContainer` palette order on save for parked `ProtoChunk`s (CAL-1524).
     pub preserve_biome_palette: bool = false
+    /// Retained flat biomes before the chunk's first FULL step. The rescue
+    /// journal drops light even from finished chunks, so light can't tell us.
+    pub flat_noise: bool = false
     /// Decoration inputs, distinct from vanilla noise biomes and the upscaled blocks.
     pub provider_biomes: Shared<List<PalettedContainer>>? = none
     /// Optional packed rest streamed straight to NBT bytes without unpacking `Tag` trees.
@@ -2390,6 +3709,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -2430,7 +3750,7 @@ impl ChunkData {
                     blocks = some(chunk.section_blocks(i))
                 }
             }
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
         }
         let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
@@ -2442,6 +3762,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -2462,9 +3783,11 @@ impl ChunkData {
     }
 
     /// Like `lit`, using `generated_for_save` to avoid copying `PalettedContainer` when cached.
+    /// Stores light internally as raw `u8` slices for serialization (`SectionData.block_light` and
+    /// `sky_light` stay `none`).
     pub fn lit_for_save(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, rest: own ChunkRest, sky: own List<List<u8>?>, block: own List<List<u8>?>) -> ChunkData {
         var data = ChunkData.generated_for_save(format, pos, chunk, rest)
-        data.add_light(sky, block)
+        data.add_light_u8(sky, block)
         data.light_correct = true
         return data
     }
@@ -2490,7 +3813,7 @@ impl ChunkData {
                     blocks = some(chunk.section_blocks(i))
                 }
             }
-            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
+            sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
         }
         var heightmaps = List<List<i64>?>()
         heightmaps.reserve(6usize)
@@ -2501,6 +3824,7 @@ impl ChunkData {
         return ChunkData {
             pos: pos,
             min_section: min_section,
+            flat_noise: chunk.flat_noise,
             provider_biomes: chunk.provider_biomes.copy(),
             last_update: 0,
             inhabited_time: 0,
@@ -2522,9 +3846,11 @@ impl ChunkData {
     }
 
     /// Like `lit_for_save`, streaming `packed_rest` directly during `write_bytes_cached`.
+    /// Stores light internally as raw `u8` slices for serialization (`SectionData.block_light` and
+    /// `sky_light` stay `none`).
     pub fn lit_for_save_packed(format: ChunkFormat, pos: ChunkPos, chunk: Chunk, packed_rest: own PackedRest, upgrade: own Upgrade?, sky: own List<List<u8>?>, block: own List<List<u8>?>) -> ChunkData {
         var data = ChunkData.generated_for_save_packed(format, pos, chunk, packed_rest, upgrade)
-        data.add_light(sky, block)
+        data.add_light_u8(sky, block)
         data.light_correct = true
         return data
     }
@@ -2561,6 +3887,27 @@ impl ChunkData {
         let above_s = signed_layer(mut sky_layers, count + 1)
         if above_b != none or above_s != none {
             self.sections.push(SectionData { y: self.min_section + i32.wrap(count), blocks: none, biomes: none, block_light: above_b, sky_light: above_s, broken: none })
+        }
+    }
+
+    fn add_light_u8(mut self, sky: own List<List<u8>?>, block: own List<List<u8>?>) {
+        var sky_layers = sky
+        var block_layers = block
+        let count = self.sections.len()
+        for i in 0..count {
+            let idx = i + 1usize
+            self.sections[i].block_light_u8 = if idx < block_layers.len() { block_layers[idx].take() } else { none }
+            self.sections[i].sky_light_u8 = if idx < sky_layers.len() { sky_layers[idx].take() } else { none }
+        }
+        let below_b = if not block_layers.is_empty() { block_layers[0].take() } else { none }
+        let below_s = if not sky_layers.is_empty() { sky_layers[0].take() } else { none }
+        if below_b != none or below_s != none {
+            self.sections.insert(0, SectionData { y: self.min_section - 1, blocks: none, biomes: none, block_light: none, sky_light: none, block_light_u8: below_b, sky_light_u8: below_s, broken: none })
+        }
+        let above_b = if count + 1usize < block_layers.len() { block_layers[count + 1usize].take() } else { none }
+        let above_s = if count + 1usize < sky_layers.len() { sky_layers[count + 1usize].take() } else { none }
+        if above_b != none or above_s != none {
+            self.sections.push(SectionData { y: self.min_section + i32.wrap(count), blocks: none, biomes: none, block_light: none, sky_light: none, block_light_u8: above_b, sky_light_u8: above_s, broken: none })
         }
     }
 
@@ -2797,7 +4144,15 @@ impl ChunkData {
         var pos_x: i32 = 0
         var pos_z: i32 = 0
         var structures: Tag? = none
-        var secs_off: usize? = none
+        let count = usize.wrap(sections)
+        var listed: List<bool> = [false; count]
+        var placed = List<Section?>()
+        placed.reserve(count)
+        for _ in 0..count {
+            placed.push(none)
+        }
+        let empty_sec = Section.new(table, format.plains)
+        let bcount = table.biome_count()
         let n = bytes.len()
         loop {
             if at >= n {
@@ -2892,9 +4247,154 @@ impl ChunkData {
                     return none
                 }
                 seen |= 32u32
-                secs_off = some(at)
-                if not safe_skip_payload(9u8, bytes, mut at, 1) {
+                if n - at < 5 {
                     return none
+                }
+                let elem_kind = bytes[at]
+                let elem_count = rd_i32_at(bytes, at + 1)
+                at += 5
+                if elem_count < 0 {
+                    return none
+                }
+                if elem_count > 0 and (elem_kind != 10u8 or usize.wrap(elem_count) > n - at) {
+                    return none
+                }
+                for _ in 0..usize.wrap(elem_count) {
+                    var sseen: u32 = 0u32
+                    var sy: i32 = 0
+                    var bs_off: usize? = none
+                    var bs_pal_len: usize = 0usize
+                    var bs_has_poi = false
+                    var bs_data_span: (usize, usize)? = none
+                    loop {
+                        if at >= n {
+                            return none
+                        }
+                        let sk = bytes[at]
+                        at += 1
+                        if sk == 0u8 {
+                            break
+                        }
+                        let sklen = rd_u16_safe(bytes, mut at) else return none
+                        if n - at < sklen {
+                            return none
+                        }
+                        let skstart = at
+                        at += sklen
+                        // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
+                        if sklen == 0usize or not is_plain_ascii(bytes, skstart, sklen) {
+                            return none
+                        }
+                        if eq_key(bytes, skstart, sklen, "Y") {
+                            if (sseen & 1u32) != 0u32 or sk != 1u8 or at >= n {
+                                return none
+                            }
+                            sseen |= 1u32
+                            sy = i32(i8.wrap(bytes[at]))
+                            at += 1
+                        } else if eq_key(bytes, skstart, sklen, "BlockLight") {
+                            if (sseen & 2u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 2u32
+                            if sk == 7u8 {
+                                let blen = rd_i32_safe(bytes, mut at) else return none
+                                if blen != 2048 or n - at < 2048 {
+                                    return none
+                                }
+                                at += 2048
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "SkyLight") {
+                            if (sseen & 4u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 4u32
+                            if sk == 7u8 {
+                                let slen = rd_i32_safe(bytes, mut at) else return none
+                                if slen != 2048 or n - at < 2048 {
+                                    return none
+                                }
+                                at += 2048
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "biomes") {
+                            if (sseen & 8u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 8u32
+                            if sk == 10u8 {
+                                if not validate_biome_container_bytes_at(format, bytes, mut at, 4096usize, mut cache) {
+                                    return none
+                                }
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "noise_biomes") {
+                            if (sseen & 64u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 64u32
+                            if sk == 10u8 {
+                                if not validate_biome_container_bytes_at(format, bytes, mut at, 64usize, mut cache) {
+                                    return none
+                                }
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else if eq_key(bytes, skstart, sklen, "block_states") {
+                            if (sseen & 16u32) != 0u32 {
+                                return none
+                            }
+                            sseen |= 16u32
+                            if sk == 10u8 {
+                                bs_off = some(at)
+                                let (pl, hp, ds) = scan_proto_block_states_at(format, table, bytes, mut at, mut cache) else return none
+                                bs_pal_len = pl
+                                bs_has_poi = hp
+                                bs_data_span = ds
+                            } else if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        } else {
+                            if not safe_skip_payload(sk, bytes, mut at, 3) {
+                                return none
+                            }
+                        }
+                    }
+                    let idx = sy - min_section
+                    if idx < 0 or usize.wrap(idx) >= count {
+                        if bs_has_poi {
+                            if let bso = bs_off {
+                                var vo = bso
+                                if not safe_skip_payload(10u8, bytes, mut vo, 3) {
+                                    return none
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    let iu = usize.wrap(idx)
+                    listed[iu] = true
+                    let bso = bs_off else {
+                        placed[iu] = some(empty_sec.copy())
+                        continue
+                    }
+                    if not bs_has_poi {
+                        if bs_pal_len > 1usize {
+                            let bits = if bs_pal_len <= 16usize { 4 } else if bs_pal_len <= 32usize { 5 } else if bs_pal_len <= 64usize { 6 } else if bs_pal_len <= 128usize { 7 } else { 8 }
+                            let (data_off, data_len) = bs_data_span else return none
+                            if not validate_packed_indices_bytes(bytes, data_off, data_len, bits, 4096usize, bs_pal_len) {
+                                return none
+                            }
+                        }
+                        placed[iu] = some(empty_sec.copy())
+                    } else {
+                        let blocks = read_container_bytes(format, true, bytes, bso, mut cache) else return none
+                        placed[iu] = some(Section.from(table, blocks, BiomeContainer.new(format.plains, bcount)))
+                    }
                 }
             } else {
                 if not safe_skip_payload(kind, bytes, mut at, 1) {
@@ -2902,164 +4402,8 @@ impl ChunkData {
                 }
             }
         }
-        if data_version != DATA_VERSION or not has_status or pos_x != expected.x or pos_z != expected.z {
+        if data_version != DATA_VERSION or not has_status or pos_x != expected.x or pos_z != expected.z or (seen & 32u32) == 0u32 {
             return none
-        }
-        let sec_list_at = secs_off else return none
-        let count = usize.wrap(sections)
-        var listed: List<bool> = [false; count]
-        var placed = List<Section?>()
-        for _ in 0..count {
-            placed.push(none)
-        }
-        let empty_sec = Section.new(table, format.plains)
-        let bcount = table.biome_count()
-        var sat = sec_list_at
-        if n - sat < 5 {
-            return none
-        }
-        let elem_kind = bytes[sat]
-        let elem_count = rd_i32_at(bytes, sat + 1)
-        sat += 5
-        if elem_count < 0 {
-            return none
-        }
-        if elem_count > 0 and (elem_kind != 10u8 or usize.wrap(elem_count) > n - sat) {
-            return none
-        }
-        for _ in 0..usize.wrap(elem_count) {
-            var sseen: u32 = 0u32
-            var sy: i32 = 0
-            var bs_off: usize? = none
-            var bi_off: usize? = none
-            var nb_off: usize? = none
-            loop {
-                if sat >= n {
-                    return none
-                }
-                let sk = bytes[sat]
-                sat += 1
-                if sk == 0u8 {
-                    break
-                }
-                let sklen = rd_u16_safe(bytes, mut sat) else return none
-                if n - sat < sklen {
-                    return none
-                }
-                let skstart = sat
-                sat += sklen
-                // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
-                if sklen == 0usize or not is_plain_ascii(bytes, skstart, sklen) {
-                    return none
-                }
-                if eq_key(bytes, skstart, sklen, "Y") {
-                    if (sseen & 1u32) != 0u32 or sk != 1u8 or sat >= n {
-                        return none
-                    }
-                    sseen |= 1u32
-                    sy = i32(i8.wrap(bytes[sat]))
-                    sat += 1
-                } else if eq_key(bytes, skstart, sklen, "BlockLight") {
-                    if (sseen & 2u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 2u32
-                    if sk == 7u8 {
-                        let blen = rd_i32_safe(bytes, mut sat) else return none
-                        if blen != 2048 or n - sat < 2048 {
-                            return none
-                        }
-                        sat += 2048
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "SkyLight") {
-                    if (sseen & 4u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 4u32
-                    if sk == 7u8 {
-                        let slen = rd_i32_safe(bytes, mut sat) else return none
-                        if slen != 2048 or n - sat < 2048 {
-                            return none
-                        }
-                        sat += 2048
-                    } else if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "biomes") {
-                    if (sseen & 8u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 8u32
-                    if sk == 10u8 {
-                        bi_off = some(sat)
-                    }
-                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "noise_biomes") {
-                    if (sseen & 64u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 64u32
-                    if sk == 10u8 {
-                        nb_off = some(sat)
-                    }
-                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else if eq_key(bytes, skstart, sklen, "block_states") {
-                    if (sseen & 16u32) != 0u32 {
-                        return none
-                    }
-                    sseen |= 16u32
-                    if sk == 10u8 {
-                        bs_off = some(sat)
-                    }
-                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                } else {
-                    if not safe_skip_payload(sk, bytes, mut sat, 3) {
-                        return none
-                    }
-                }
-            }
-            let idx = sy - min_section
-            if idx < 0 or usize.wrap(idx) >= count {
-                continue
-            }
-            let iu = usize.wrap(idx)
-            listed[iu] = true
-            if let bio = bi_off {
-                if not validate_biome_container_bytes(format, bytes, bio, 4096usize, mut cache) {
-                    return none
-                }
-            }
-            if let nb = nb_off {
-                if not validate_biome_container_bytes(format, bytes, nb, 64usize, mut cache) {
-                    return none
-                }
-            }
-            let bso = bs_off else {
-                placed[iu] = some(empty_sec.copy())
-                continue
-            }
-            let (pal_len, has_poi, data_span) = scan_proto_block_states(format, table, bytes, bso, mut cache) else return none
-            if not has_poi {
-                if pal_len > 1usize {
-                    let bits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
-                    let (data_off, data_len) = data_span else return none
-                    if not validate_packed_indices_bytes(bytes, data_off, data_len, bits, 4096usize, pal_len) {
-                        return none
-                    }
-                }
-                placed[iu] = some(empty_sec.copy())
-            } else {
-                let blocks = read_container_bytes(format, true, bytes, bso, mut cache) else return none
-                placed[iu] = some(Section.from(table, blocks, BiomeContainer.new(format.plains, bcount)))
-            }
         }
         var out_secs = List<Section>()
         out_secs.reserve(count)
@@ -3089,6 +4433,8 @@ impl ChunkData {
         var last_update: i64 = 0
         var inhabited_time: i64 = 0
         var light_correct = false
+        var old_light = false
+        var flat_noise = false
         var heightmaps: List<List<i64>?> = [none, none, none, none, none, none]
         var raw_block_ticks = List<SavedTick>()
         var raw_fluid_ticks = List<SavedTick>()
@@ -3150,6 +4496,11 @@ impl ChunkData {
                     }
                 }
                 has_status = true
+            } else if eq_key(bytes, kstart, klen, "calcite:flat_noise") {
+                if (seen & 32768u32) != 0u32 or kind != 1u8 or at >= n { return none }
+                seen |= 32768u32
+                flat_noise = bytes[at] == 1u8
+                at += 1
             } else if eq_key(bytes, kstart, klen, "calcite:provider_biomes") {
                 // Only parked provider chunks need the extra palettes.
                 return none
@@ -3187,6 +4538,12 @@ impl ChunkData {
                 }
                 seen |= 64u32
                 light_correct = bytes[at] != 0u8
+                at += 1
+            } else if eq_key(bytes, kstart, klen, OLD_LIGHT_KEY) {
+                if kind != 1u8 or at >= n {
+                    return none
+                }
+                old_light = true
                 at += 1
             } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, "retrogen") {
                 return none
@@ -3238,7 +4595,7 @@ impl ChunkData {
                 if kind != 9u8 {
                     return none
                 }
-                let ts = read_ticks_bytes(bytes, mut at, format.states.blocks) else return none
+                let ts = read_ticks_bytes(bytes, mut at, format.states.blocks, true, mut cache) else return none
                 raw_block_ticks = ts
             } else if eq_key(bytes, kstart, klen, "fluid_ticks") {
                 if (seen & 1024u32) != 0u32 {
@@ -3248,7 +4605,7 @@ impl ChunkData {
                 if kind != 9u8 {
                     return none
                 }
-                let ts = read_ticks_bytes(bytes, mut at, format.fluids) else return none
+                let ts = read_ticks_bytes(bytes, mut at, format.fluids, false, mut cache) else return none
                 raw_fluid_ticks = ts
             } else if eq_key(bytes, kstart, klen, "PostProcessing") {
                 if (seen & 2048u32) != 0u32 {
@@ -3278,9 +4635,10 @@ impl ChunkData {
                 }
                 seen |= 8192u32
                 if kind == 9u8 {
-                    let raw_bes = read_compound_list_bytes(bytes, mut at) else return none
-                    var rest_bes = reversed(raw_bes)
-                    while let be = rest_bes.pop() {
+                    var raw_bes = read_compound_list_bytes(bytes, mut at) else return none
+                    raw_bes.reverse()
+                    block_entities.reserve(raw_bes.len())
+                    while let be = raw_bes.pop() {
                         block_entities.push(loaded_gateway(loaded_crafter(loaded_vault(loaded_beacon(be)))))
                     }
                 } else if not safe_skip_payload(kind, bytes, mut at, 1) {
@@ -3310,6 +4668,7 @@ impl ChunkData {
         if data_version != DATA_VERSION or not has_status {
             return none
         }
+        if old_light { drop_light(mut section_list) }
         let pos = ChunkPos { x: pos_x, z: pos_z }
         let block_ticks = in_chunk(raw_block_ticks, pos)
         let fluid_ticks = in_chunk(raw_fluid_ticks, pos)
@@ -3332,6 +4691,7 @@ impl ChunkData {
             entities: entities,
             block_entities: block_entities,
             structures: structs,
+            flat_noise: flat_noise,
         })
     }
     /// The chunk `root` holds, as vanilla's `parse` reads it for a world of `sections` sections
@@ -3425,6 +4785,7 @@ impl ChunkData {
             },
             _ => {},
         }
+        if tags.contains(OLD_LIGHT_KEY) { drop_light(mut section_list) }
         return some(ChunkData {
             pos: pos,
             min_section: min_section,
@@ -3432,6 +4793,7 @@ impl ChunkData {
             inhabited_time: inhabited_time,
             status: status,
             blending: blending,
+            flat_noise: byte_or(tags, "calcite:flat_noise", 0) == 1,
             provider_biomes: read_provider_biomes(format, tags, pos, min_section, sections, mut lines),
             retrogen: retrogen,
             upgrade: upgrade,
@@ -3520,13 +4882,86 @@ impl ChunkData {
         return state
     }
 
+    /// Writes a canonical section snapshot (`base = 0, revision = 1`, sections sorted by ascending
+    /// slot, metadata sorted by UTF-8 key) directly into `out`, reusing `meta_buf` and `cache`
+    /// without allocating intermediate `SectionState` maps or per-section byte buffers.
+    pub fn write_section_snapshot_cached(own self, format: ChunkFormat, out: mut List<u8>, meta_buf: mut List<u8>, cache: mut SaveCache) ! ChunkError {
+        var me = self
+        try me.check_saved_sections()
+        if out.is_empty() {
+            out.reserve(32768)
+        }
+        put_u64_le(mut out, 0u64)
+        put_u64_le(mut out, 1u64)
+        var sec_count: u32 = 0
+        for i in 0..me.sections.len() {
+            if saves_something(me.sections[i]) {
+                sec_count += 1
+            }
+        }
+        put_u32_le(mut out, sec_count)
+        for i in 0..me.sections.len() {
+            if not saves_something(me.sections[i]) { continue }
+            put_u32_le(mut out, u32.wrap(i))
+            let len_off = out.len()
+            put_u32_le(mut out, 0u32)
+            let val_start = out.len()
+            write_section(mut me.sections[i], format, me.preserve_biome_palette, mut out, mut cache)
+            let val_len = u32.wrap(out.len() - val_start)
+            out[len_off] = u8.wrap(val_len)
+            out[len_off + 1] = u8.wrap(val_len >> 8)
+            out[len_off + 2] = u8.wrap(val_len >> 16)
+            out[len_off + 3] = u8.wrap(val_len >> 24)
+        }
+        meta_buf.clear()
+        var spans = List<(str, usize)>()
+        spans.reserve(20)
+        let block_entities = me.block_entities
+        me.block_entities = []
+        me.write_metadata_before_sections(format, Tag.List(block_entities), mut meta_buf, true, mut spans)
+        let entities = me.entities
+        me.entities = []
+        me.write_metadata_after_sections(format, Tag.List(entities), mut meta_buf, true, mut spans)
+        var fields = List<(str, usize, usize)>()
+        fields.reserve(spans.len())
+        var start: usize = 0
+        for (name, end) in spans {
+            fields.push((name, start, end))
+            start = end
+        }
+        fields.sort_by(|a, b| a.0.cmp(b.0))
+        put_u32_le(mut out, u32.wrap(fields.len()))
+        for (name, fstart, fend) in fields {
+            let klen = name.len()
+            put_u32_le(mut out, u32.wrap(klen))
+            if klen > 0 {
+                let dst_off = out.len()
+                out.reserve(klen)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(dst_off), name.as_ptr(), klen)
+                    out.set_len(dst_off + klen)
+                }
+            }
+            let vlen = fend - fstart
+            put_u32_le(mut out, u32.wrap(vlen))
+            if vlen > 0 {
+                let dst_off = out.len()
+                out.reserve(vlen)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(dst_off), meta_buf.as_ptr().add(fstart), vlen)
+                    out.set_len(dst_off + vlen)
+                }
+            }
+        }
+    }
+
     fn check_saved_sections(mut self) ! ChunkError {
         for i in 0..self.sections.len() {
             if self.sections[i].biomes != none {
-                if let e = self.sections[i].broken.take() { fail e }
+                if let e = self.sections[i].broken.take() { fail e.value.copy() }
             }
             if self.sections[i].noise_biomes != none {
-                if let e = self.sections[i].noise_broken.take() { fail e }
+                if let e = self.sections[i].noise_broken.take() { fail e.value.copy() }
             }
         }
     }
@@ -3539,26 +4974,35 @@ impl ChunkData {
             if record { spans.push(("calcite:provider_biomes", out.len())) }
         }
         if let pr = self.raw_rest {
-            pr.write_block_entities_entry(mut out)
+            var cur = if pr.meta_ready { usize(pr.entities_off) } else { entities_start(pr.bytes, 0) }
+            pr.write_block_entities_at(mut cur, mut out)
             if record { spans.push(("block_entities", out.len())) }
             put_int_entry(mut out, "yPos", self.min_section)
             if record { spans.push(("yPos", out.len())) }
+            if self.flat_noise {
+                put_byte_entry(mut out, "calcite:flat_noise", 1)
+                if record { spans.push(("calcite:flat_noise", out.len())) }
+            }
             put_long_entry(mut out, "LastUpdate", self.last_update)
             if record { spans.push(("LastUpdate", out.len())) }
-            pr.write_structures_entry(mut out)
+            pr.write_structures_at(mut cur, mut out)
             if record { spans.push(("structures", out.len())) }
             put_long_entry(mut out, "InhabitedTime", self.inhabited_time)
             if record { spans.push(("InhabitedTime", out.len())) }
             put_int_entry(mut out, "xPos", self.pos.x)
             if record { spans.push(("xPos", out.len())) }
             let before_blend = out.len()
-            pr.write_blending_entry(mut out)
+            pr.write_blending_at(mut cur, mut out)
             if record and out.len() != before_blend { spans.push(("blending_data", out.len())) }
         } else {
             put_entry(mut out, "block_entities", block_entities)
             if record { spans.push(("block_entities", out.len())) }
             put_int_entry(mut out, "yPos", self.min_section)
             if record { spans.push(("yPos", out.len())) }
+            if self.flat_noise {
+                put_byte_entry(mut out, "calcite:flat_noise", 1)
+                if record { spans.push(("calcite:flat_noise", out.len())) }
+            }
             put_long_entry(mut out, "LastUpdate", self.last_update)
             if record { spans.push(("LastUpdate", out.len())) }
             put_entry(mut out, "structures", self.structures)
@@ -3632,13 +5076,16 @@ impl ChunkData {
             }
         }
         if let pr = self.raw_rest {
-            pr.write_block_ticks_entry(mut out, format.states.blocks)
+            var cur: usize = 0
+            stream_tick_list(pr.bytes, mut cur, "block_ticks", format.states.blocks, mut out)
             if record { spans.push(("block_ticks", out.len())) }
-            pr.write_post_processing_entry(mut out)
+            var fluid_off = cur
+            skip_ticks(pr.bytes, mut cur)
+            pr.write_post_processing_at(mut cur, mut out)
             if record { spans.push(("PostProcessing", out.len())) }
             put_int_entry(mut out, "DataVersion", DATA_VERSION)
             if record { spans.push(("DataVersion", out.len())) }
-            pr.write_fluid_ticks_entry(mut out, format.fluids)
+            stream_tick_list(pr.bytes, mut fluid_off, "fluid_ticks", format.fluids, mut out)
             if record { spans.push(("fluid_ticks", out.len())) }
         } else {
             put_tick_list(mut out, "block_ticks", self.block_ticks, format.states.blocks)
@@ -3661,7 +5108,7 @@ impl ChunkData {
             put_tick_list(mut out, "fluid_ticks", self.fluid_ticks, format.fluids)
             if record { spans.push(("fluid_ticks", out.len())) }
         }
-        put_entry(mut out, "status", format.statuses.encode(self.status))
+        format.statuses.write_entry(mut out, "status", self.status)
         if record { spans.push(("status", out.len())) }
     }
 
@@ -3685,6 +5132,7 @@ impl ChunkData {
         root.insert("LastUpdate", Tag.Long(me.last_update))
         root.insert("InhabitedTime", Tag.Long(me.inhabited_time))
         root.insert("status", format.statuses.encode(me.status))
+        if me.flat_noise { root.insert("calcite:flat_noise", Tag.Byte(1)) }
         if let quarts = me.provider_biomes {
             root.insert("calcite:provider_biomes", provider_tag(format, quarts.value))
         }
@@ -3713,22 +5161,26 @@ impl ChunkData {
             }
             if let biomes = me.sections[i].biomes.take() {
                 if let e = me.sections[i].broken.take() {
-                    fail e
+                    fail e.value.copy()
                 }
                 let packed = if me.preserve_biome_palette { biomes.pack_preserving() } else { biomes.pack() }
                 fields.insert("biomes", container_tag(format, false, packed))
             }
             if let nb = me.sections[i].noise_biomes.take() {
                 if let e = me.sections[i].noise_broken.take() {
-                    fail e
+                    fail e.value.copy()
                 }
                 fields.insert("noise_biomes", container_tag(format, false, nb.pack()))
             }
             if let bytes = me.sections[i].block_light.take() {
                 fields.insert("BlockLight", Tag.ByteArray(bytes))
+            } else if let u8_bytes = me.sections[i].block_light_u8.take() {
+                fields.insert("BlockLight", Tag.ByteArray(u8_to_i8_list(u8_bytes)))
             }
             if let bytes = me.sections[i].sky_light.take() {
                 fields.insert("SkyLight", Tag.ByteArray(bytes))
+            } else if let u8_bytes = me.sections[i].sky_light_u8.take() {
+                fields.insert("SkyLight", Tag.ByteArray(u8_to_i8_list(u8_bytes)))
             }
             if not fields.is_empty() {
                 fields.insert("Y", Tag.Byte(i8.wrap(me.sections[i].y)))
@@ -3829,7 +5281,7 @@ fn read_section(format: ChunkFormat, min_section: i32, sections: i32, fields: ow
     }
     let block_light = try light(tags.remove("BlockLight"))
     let sky_light = try light(tags.remove("SkyLight"))
-    return SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: broken, noise_broken: noise_broken }
+    return SectionData { y: y, blocks: blocks, biomes: biomes, noise_biomes: noise_biomes, block_light: block_light, sky_light: sky_light, broken: if let e = broken { some(Box(e.copy())) } else { none }, noise_broken: if let e = noise_broken { some(Box(e.copy())) } else { none } }
 }
 
 // Light as vanilla's `DataLayer` takes it: a byte array of 2,048 bytes, and nothing for anything
@@ -4096,6 +5548,8 @@ fn write_section(section: mut SectionData, format: ChunkFormat, preserve_biome_p
     }
     if let bytes = section.sky_light.take() {
         put_byte_array_entry(mut out, "SkyLight", bytes)
+    } else if let u8_bytes = section.sky_light_u8.take() {
+        put_u8_array_entry(mut out, "SkyLight", u8_bytes)
     }
     if let biomes = section.biomes.take() {
         if biomes.bits() == 0 {
@@ -4109,14 +5563,52 @@ fn write_section(section: mut SectionData, format: ChunkFormat, preserve_biome_p
     }
     if let bytes = section.block_light.take() {
         put_byte_array_entry(mut out, "BlockLight", bytes)
+    } else if let u8_bytes = section.block_light_u8.take() {
+        put_u8_array_entry(mut out, "BlockLight", u8_bytes)
     }
     put_byte_entry(mut out, "Y", i8.wrap(section.y))
     put_end(mut out)
 }
 
+fn put_u8_array_entry(out: mut List<u8>, name: str, bytes: List<u8>) {
+    put_key(mut out, 7, name)
+    put_be_u32(mut out, u32.wrap(bytes.len()))
+    let n = bytes.len()
+    if n > 0usize {
+        let start = out.len()
+        out.reserve(n)
+        unsafe {
+            _ = memcpy(out.as_mut_ptr().add(start), bytes.as_ptr(), n)
+            out.set_len(start + n)
+        }
+    }
+}
+
+fn u8_to_i8_list(bytes: List<u8>) -> List<i8> {
+    let n = bytes.len()
+    var out = List<i8>()
+    out.reserve(n)
+    unsafe {
+        if n > 0usize {
+            _ = memcpy(out.as_mut_ptr().cast<u8>(), bytes.as_ptr(), n)
+        }
+        out.set_len(n)
+    }
+    return out
+}
+
+// Takes the light out of sections as they were read, where it's an earlier save's, `keep_old_light`. An
+// older Calcite that converts such a world leaves it in the region file, with its mark.
+fn drop_light(sections: mut List<SectionData>) {
+    for i in 0..sections.len() {
+        sections[i].block_light = none
+        sections[i].sky_light = none
+    }
+}
+
 // Whether `write` makes a compound of the section: whether it has anything but its height.
 fn saves_something(s: SectionData) -> bool {
-    return s.blocks != none or s.packed_blocks != none or s.blocks_direct != none or s.single_block >= 0 or s.biomes != none or s.noise_biomes != none or s.block_light != none or s.sky_light != none
+    return s.blocks != none or s.packed_blocks != none or s.blocks_direct != none or s.single_block >= 0 or s.biomes != none or s.noise_biomes != none or s.block_light != none or s.sky_light != none or s.block_light_u8 != none or s.sky_light_u8 != none
 }
 
 fn put_be_u32(out: mut List<u8>, v: u32) {
@@ -4146,7 +5638,7 @@ fn stream_tick_list(b: List<u8>, at: mut usize, name: str, names: Names, out: mu
         put_int_entry(mut out, "p", priority)
         put_int_entry(mut out, "t", delay)
         put_int_entry(mut out, "x", x)
-        put_entry(mut out, "i", names.encode(kind))
+        names.write_entry(mut out, "i", kind)
         put_int_entry(mut out, "y", y)
         put_int_entry(mut out, "z", z)
         put_end(mut out)
@@ -4210,41 +5702,39 @@ unsafe fn put_palette_entries_cached(out: mut List<u8>, format: ChunkFormat, blo
         put_list_head(mut out, 0, 0)
         return
     }
-    var use_shared = false
     if let st = cache.shared {
         let tbl_len = if blocks { st.value.state_tag.len() } else { st.value.biome_tag.len() }
-        use_shared = true
+        var use_shared = true
+        var kind: u8 = 0u8
+        var non_compound: usize = 0
+        var total: usize = 0
         unsafe {
+            let tp = if blocks { st.value.state_tag.as_ptr() } else { st.value.biome_tag.as_ptr() }
+            let op = if blocks { st.value.state_off.as_ptr() } else { st.value.biome_off.as_ptr() }
+            let lp = if blocks { st.value.state_len.as_ptr() } else { st.value.biome_len.as_ptr() }
+            let src = if blocks { st.value.state_arena.as_ptr() } else { st.value.biome_arena.as_ptr() }
             for i in 0usize..n {
                 let vi = usize(ids.read_at(i))
-                if vi >= tbl_len or (if blocks { st.value.state_tag[vi] } else { st.value.biome_tag[vi] }) == 0u8 {
+                if vi >= tbl_len {
                     use_shared = false
                     break
                 }
-            }
-        }
-        if use_shared {
-            var kind: u8 = 0u8
-            var non_compound: usize = 0
-            var total: usize = 0
-            unsafe {
-                let tp = if blocks { st.value.state_tag.as_ptr() } else { st.value.biome_tag.as_ptr() }
-                let op = if blocks { st.value.state_off.as_ptr() } else { st.value.biome_off.as_ptr() }
-                let lp = if blocks { st.value.state_len.as_ptr() } else { st.value.biome_len.as_ptr() }
-                let src = if blocks { st.value.state_arena.as_ptr() } else { st.value.biome_arena.as_ptr() }
-                for i in 0usize..n {
-                    let vi = usize(ids.read_at(i))
-                    let id = tp.read_at(vi)
-                    total += usize(lp.read_at(vi))
-                    if id != 10u8 {
-                        non_compound += 1usize
-                    }
-                    if kind == 0u8 {
-                        kind = id
-                    } else if kind != id {
-                        kind = 10u8
-                    }
+                let id = tp.read_at(vi)
+                if id == 0u8 {
+                    use_shared = false
+                    break
                 }
+                total += usize(lp.read_at(vi))
+                if id != 10u8 {
+                    non_compound += 1usize
+                }
+                if kind == 0u8 {
+                    kind = id
+                } else if kind != id {
+                    kind = 10u8
+                }
+            }
+            if use_shared {
                 put_list_head(mut out, kind, n)
                 let extra = if kind == 10u8 { non_compound * 4usize } else { 0usize }
                 out.reserve(total + extra + 1usize)
@@ -4272,8 +5762,8 @@ unsafe fn put_palette_entries_cached(out: mut List<u8>, format: ChunkFormat, blo
                     }
                 }
                 out.set_len(cur)
+                return
             }
-            return
         }
     }
     var kind: u8 = 0u8
@@ -4450,7 +5940,7 @@ fn put_tick_list(out: mut List<u8>, name: str, ticks: List<SavedTick>, names: Na
         put_int_entry(mut out, "p", t.priority)
         put_int_entry(mut out, "t", t.delay)
         put_int_entry(mut out, "x", t.x)
-        put_entry(mut out, "i", names.encode(t.kind))
+        names.write_entry(mut out, "i", t.kind)
         put_int_entry(mut out, "y", t.y)
         put_int_entry(mut out, "z", t.z)
         put_end(mut out)
@@ -4751,7 +6241,7 @@ fn read_retrogen(format: ChunkFormat, tag: Tag, lines: mut List<Entry>) -> Retro
             }
             if let s = status {
                 if statuses_ok {
-                    return some(Retrogen { target_status: s, statuses_to_rerun: rerun, has_below_zero_retrogen: has_below_zero, missing_bedrock: bedrock })
+                    return some(Retrogen { target_status: s, statuses_to_rerun: rerun, has_below_zero_retrogen: has_below_zero, missing_bedrock: bedrock, past_features: format.has_features(s), past_spawn: format.has_spawned(s) })
                 }
             }
             return none
@@ -5043,6 +6533,16 @@ fn rd_i64_safe(b: List<u8>, at: mut usize) -> i64? {
 fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
     unsafe {
         let bp = b.as_ptr().add(start)
+        if len >= 16 {
+            // Signed bytes greater than zero are precisely 0x01 through 0x7f.
+            let last = len - 16
+            var i = 0usize
+            while i < last {
+                if not u8x16.load(bp.add(i)).bitcast<i8x16>().gt(i8x16.zero()).all() { return false }
+                i += 16
+            }
+            return u8x16.load(bp.add(last)).bitcast<i8x16>().gt(i8x16.zero()).all()
+        }
         for i in 0usize..len {
             let c = bp.add(i).read()
             if c == 0u8 or c >= 128u8 {
@@ -5051,6 +6551,31 @@ fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
         }
     }
     return true
+}
+
+// The last group may overlap the one before it. Check every possible bad byte,
+// including zeros and high bytes, with different offsets in the two buffers.
+@test
+fn chunk_key_spans() {
+    for len in 0usize..66 {
+        let off = len % 11
+        let start = len % 7 + 1
+        var a: List<u8> = [0; off + len]
+        var b: List<u8> = [255; start + len]
+        for i in 0usize..len {
+            a[off + i] = if i % 2 == 0 { 1u8 } else { 127u8 }
+            b[start + i] = a[off + i]
+        }
+        assert(slice_eq(a, off, b, start, len) and is_plain_ascii(b, start, len))
+        for i in 0usize..len {
+            for c in [0u8, 128u8, 255u8] {
+                b[start + i] = c
+                assert(not slice_eq(a, off, b, start, len))
+                assert(not is_plain_ascii(b, start, len))
+            }
+            b[start + i] = a[off + i]
+        }
+    }
 }
 
 fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
@@ -5213,6 +6738,179 @@ fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
     }
 }
 
+// Iterative structural skip for NBT payloads that will be parsed and validated immediately after.
+// Enforces `MAX_DEPTH` without re-running `is_plain_ascii` on inner keys/strings, using a small
+// fixed stack (64 frames) with heap spillover past 64 so debug stack depth stays flat (CAL-3925).
+fn fast_skip_payload(kind0: u8, b: List<u8>, at: mut usize, depth0: i32) -> bool {
+    let n = b.len()
+    var stk_is_list: [u8; 64] = [0u8; 64]
+    var stk_kind: [u8; 64] = [0u8; 64]
+    var stk_rem: [usize; 64] = [0usize; 64]
+    var ovf_is_list = List<u8>()
+    var ovf_kind = List<u8>()
+    var ovf_rem = List<usize>()
+    var sp = 0usize
+    var kind = kind0
+    var cur_depth = depth0
+    loop {
+        match kind {
+            0 => {},
+            1 => {
+                if n - at < 1usize { return false }
+                at += 1usize
+            },
+            2 => {
+                if n - at < 2usize { return false }
+                at += 2usize
+            },
+            3 | 5 => {
+                if n - at < 4usize { return false }
+                at += 4usize
+            },
+            4 | 6 => {
+                if n - at < 8usize { return false }
+                at += 8usize
+            },
+            7 => {
+                let count = rd_i32_safe(b, mut at) else return false
+                if count < 0 or n - at < usize.wrap(count) { return false }
+                at += usize.wrap(count)
+            },
+            8 => {
+                let slen = rd_u16_safe(b, mut at) else return false
+                if n - at < slen { return false }
+                at += slen
+            },
+            9 => {
+                if cur_depth >= MAX_DEPTH or n - at < 5usize { return false }
+                let item = b[at]
+                let count = rd_i32_at(b, at + 1usize)
+                at += 5usize
+                if count < 0 or (item == 0u8 and count > 0) { return false }
+                let c = usize.wrap(count)
+                if c > 0usize {
+                    if item == 1u8 {
+                        if n - at < c { return false }
+                        at += c
+                    } else if item == 2u8 {
+                        if (n - at) / 2usize < c { return false }
+                        at += c * 2usize
+                    } else if item == 3u8 or item == 5u8 {
+                        if (n - at) / 4usize < c { return false }
+                        at += c * 4usize
+                    } else if item == 4u8 or item == 6u8 {
+                        if (n - at) / 8usize < c { return false }
+                        at += c * 8usize
+                    } else if item == 8u8 {
+                        for _ in 0usize..c {
+                            let slen = rd_u16_safe(b, mut at) else return false
+                            if n - at < slen { return false }
+                            at += slen
+                        }
+                    } else if sp < 64usize {
+                        stk_is_list[sp] = 1u8
+                        stk_kind[sp] = item
+                        stk_rem[sp] = c
+                        sp += 1usize
+                        cur_depth += 1
+                    } else {
+                        ovf_is_list.push(1u8)
+                        ovf_kind.push(item)
+                        ovf_rem.push(c)
+                        cur_depth += 1
+                    }
+                }
+            },
+            10 => {
+                if cur_depth >= MAX_DEPTH { return false }
+                if sp < 64usize {
+                    stk_is_list[sp] = 0u8
+                    stk_rem[sp] = 0usize
+                    sp += 1usize
+                    cur_depth += 1
+                } else {
+                    ovf_is_list.push(0u8)
+                    ovf_kind.push(0u8)
+                    ovf_rem.push(0usize)
+                    cur_depth += 1
+                }
+            },
+            11 => {
+                let count = rd_i32_safe(b, mut at) else return false
+                if count < 0 or (n - at) / 4usize < usize.wrap(count) { return false }
+                at += usize.wrap(count) * 4usize
+            },
+            12 => {
+                let count = rd_i32_safe(b, mut at) else return false
+                if count < 0 or (n - at) / 8usize < usize.wrap(count) { return false }
+                at += usize.wrap(count) * 8usize
+            },
+            _ => return false,
+        }
+        loop {
+            if not ovf_is_list.is_empty() {
+                let otop = ovf_is_list.len() - 1usize
+                if ovf_is_list[otop] == 0u8 {
+                    if at >= n { return false }
+                    let k = b[at]
+                    at += 1usize
+                    if k == 0u8 {
+                        _ = ovf_is_list.pop()
+                        _ = ovf_kind.pop()
+                        _ = ovf_rem.pop()
+                        cur_depth -= 1
+                        continue
+                    }
+                    let klen = rd_u16_safe(b, mut at) else return false
+                    if n - at < klen { return false }
+                    at += klen
+                    kind = k
+                    break
+                } else {
+                    if ovf_rem[otop] == 0usize {
+                        _ = ovf_is_list.pop()
+                        _ = ovf_kind.pop()
+                        _ = ovf_rem.pop()
+                        cur_depth -= 1
+                        continue
+                    }
+                    ovf_rem[otop] -= 1usize
+                    kind = ovf_kind[otop]
+                    break
+                }
+            }
+            if sp == 0usize {
+                return true
+            }
+            let top = sp - 1usize
+            if stk_is_list[top] == 0u8 {
+                if at >= n { return false }
+                let k = b[at]
+                at += 1usize
+                if k == 0u8 {
+                    sp -= 1usize
+                    cur_depth -= 1
+                    continue
+                }
+                let klen = rd_u16_safe(b, mut at) else return false
+                if n - at < klen { return false }
+                at += klen
+                kind = k
+                break
+            } else {
+                if stk_rem[top] == 0usize {
+                    sp -= 1usize
+                    cur_depth -= 1
+                    continue
+                }
+                stk_rem[top] -= 1usize
+                kind = stk_kind[top]
+                break
+            }
+        }
+    }
+}
+
 fn read_long_array_fast(b: List<u8>, at: mut usize) -> List<i64>? {
     let count = rd_i32_safe(b, mut at) else return none
     if count < 0 {
@@ -5227,11 +6925,31 @@ fn read_long_array_fast(b: List<u8>, at: mut usize) -> List<i64>? {
     unsafe {
         let sp = b.as_ptr().add(at)
         let dp = out.as_mut_ptr()
-        for i in 0usize..c {
-            let p = i * 8usize
-            let hi = (u64(sp.add(p).read()) << 56) | (u64(sp.add(p + 1).read()) << 48) | (u64(sp.add(p + 2).read()) << 40) | (u64(sp.add(p + 3).read()) << 32)
-            let lo = (u64(sp.add(p + 4).read()) << 24) | (u64(sp.add(p + 5).read()) << 16) | (u64(sp.add(p + 6).read()) << 8) | u64(sp.add(p + 7).read())
-            dp.add(i).write(i64.wrap(hi | lo))
+        if host_is_le() {
+            let dst = dp.cast<u8>()
+            var i = 0usize
+            while i + 4usize <= c {
+                let off = i << 3usize
+                let v = u8x32.load(sp.add(off))
+                let swapped = u8x32.shuffle(
+                    v, v,
+                    7, 6, 5, 4, 3, 2, 1, 0,
+                    15, 14, 13, 12, 11, 10, 9, 8,
+                    23, 22, 21, 20, 19, 18, 17, 16,
+                    31, 30, 29, 28, 27, 26, 25, 24
+                )
+                swapped.store(dst.add(off))
+                i += 4usize
+            }
+            while i < c {
+                let p = i << 3usize
+                let hi = (u64(sp.add(p).read()) << 56) | (u64(sp.add(p + 1).read()) << 48) | (u64(sp.add(p + 2).read()) << 40) | (u64(sp.add(p + 3).read()) << 32)
+                let lo = (u64(sp.add(p + 4).read()) << 24) | (u64(sp.add(p + 5).read()) << 16) | (u64(sp.add(p + 6).read()) << 8) | u64(sp.add(p + 7).read())
+                dp.add(i).write(i64.wrap(hi | lo))
+                i += 1usize
+            }
+        } else if c > 0usize {
+            _ = memcpy(dp.cast<u8>(), sp, c << 3usize)
         }
         out.set_len(c)
     }
@@ -5304,6 +7022,65 @@ fn read_heightmaps_bytes(b: List<u8>, at: mut usize, heightmaps: mut List<List<i
     }
 }
 
+// Fast structural skip for block/biome palette compound entries (`{"Name": ..., "Properties": {...}}`).
+// Every cache hit in `LoadCache` matches a slice already validated by `read_payload`, and cache misses
+// validate via `read_payload` (or `block_state_str`/`biome_str`).
+fn fast_skip_palette_compound(b: List<u8>, at: mut usize) -> bool {
+    let n = b.len()
+    unsafe {
+        let bp = b.as_ptr()
+        var p = at
+        loop {
+            if p >= n { return false }
+            let k = bp.add(p).read()
+            p += 1usize
+            if k == 0u8 {
+                at = p
+                return true
+            }
+            if n - p < 2usize { return false }
+            let klen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+            p += 2usize
+            if n - p < klen { return false }
+            p += klen
+            if k == 8u8 {
+                if n - p < 2usize { return false }
+                let slen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                p += 2usize
+                if n - p < slen { return false }
+                p += slen
+            } else if k == 10u8 {
+                loop {
+                    if p >= n { return false }
+                    let pk = bp.add(p).read()
+                    p += 1usize
+                    if pk == 0u8 { break }
+                    if n - p < 2usize { return false }
+                    let pklen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                    p += 2usize
+                    if n - p < pklen { return false }
+                    p += pklen
+                    if pk == 8u8 {
+                        if n - p < 2usize { return false }
+                        let pslen = (usize(bp.add(p).read()) << 8usize) | usize(bp.add(p + 1usize).read())
+                        p += 2usize
+                        if n - p < pslen { return false }
+                        p += pslen
+                    } else {
+                        at = p
+                        if not fast_skip_payload(pk, b, mut at, 7) { return false }
+                        p = at
+                    }
+                }
+            } else {
+                at = p
+                if not fast_skip_payload(k, b, mut at, 6) { return false }
+                p = at
+            }
+        }
+    }
+}
+
 fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut usize, cache: mut LoadCache) -> List<u32>? {
     let n = b.len()
     if n - at < 5 {
@@ -5343,7 +7120,7 @@ fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut 
     if ek == 10u8 {
         for _ in 0..count {
             let cstart = at
-            if not safe_skip_payload(10u8, b, mut at, 5) {
+            if not fast_skip_palette_compound(b, mut at) {
                 return none
             }
             let clen = at - cstart
@@ -5363,6 +7140,10 @@ fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut 
 
 fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: usize, cache: mut LoadCache) -> PalettedContainer? {
     var at = start
+    return read_container_bytes_at(format, blocks, b, mut at, mut cache)
+}
+
+fn read_container_bytes_at(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut usize, cache: mut LoadCache) -> PalettedContainer? {
     let n = b.len()
     var seen: u32 = 0u32
     var entries: List<u32>? = none
@@ -5408,8 +7189,7 @@ fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: u
     }
 }
 
-fn read_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, cache: mut LoadCache) -> BiomeContainer? {
-    var at = start
+fn read_biome_container_bytes_at(format: ChunkFormat, b: List<u8>, at: mut usize, cache: mut LoadCache) -> BiomeContainer? {
     let n = b.len()
     var seen: u32 = 0u32
     var entries: List<u32>? = none
@@ -5458,9 +7238,9 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
     let n = b.len()
     var seen: u32 = 0u32
     var y: i32 = 0
-    var bs_off: usize? = none
-    var bi_off: usize? = none
-    var nb_off: usize? = none
+    var blocks: PalettedContainer? = none
+    var biomes: BiomeContainer? = none
+    var noise_biomes: PalettedContainer? = none
     var bl_off: usize? = none
     var sl_off: usize? = none
     loop {
@@ -5492,9 +7272,9 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 2u32
             if k == 10u8 {
-                bs_off = some(at)
-            }
-            if not safe_skip_payload(k, b, mut at, 3) {
+                let c = read_container_bytes_at(format, true, b, mut at, mut cache) else return none
+                blocks = some(c)
+            } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
         } else if eq_key(b, kstart, klen, "biomes") {
@@ -5503,9 +7283,9 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 4u32
             if k == 10u8 {
-                bi_off = some(at)
-            }
-            if not safe_skip_payload(k, b, mut at, 3) {
+                let c = read_biome_container_bytes_at(format, b, mut at, mut cache) else return none
+                biomes = some(c)
+            } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
         } else if eq_key(b, kstart, klen, "noise_biomes") {
@@ -5514,9 +7294,9 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             }
             seen |= 8u32
             if k == 10u8 {
-                nb_off = some(at)
-            }
-            if not safe_skip_payload(k, b, mut at, 3) {
+                let c = read_container_bytes_at(format, false, b, mut at, mut cache) else return none
+                noise_biomes = some(c)
+            } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
         } else if eq_key(b, kstart, klen, "BlockLight") {
@@ -5526,8 +7306,12 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             seen |= 16u32
             if k == 7u8 {
                 bl_off = some(at)
-            }
-            if not safe_skip_payload(k, b, mut at, 3) {
+                let cnt = rd_i32_safe(b, mut at) else return none
+                if cnt < 0 or n - at < usize.wrap(cnt) {
+                    return none
+                }
+                at += usize.wrap(cnt)
+            } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
         } else if eq_key(b, kstart, klen, "SkyLight") {
@@ -5537,36 +7321,29 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             seen |= 32u32
             if k == 7u8 {
                 sl_off = some(at)
-            }
-            if not safe_skip_payload(k, b, mut at, 3) {
+                let cnt = rd_i32_safe(b, mut at) else return none
+                if cnt < 0 or n - at < usize.wrap(cnt) {
+                    return none
+                }
+                at += usize.wrap(cnt)
+            } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }
         } else if not safe_skip_payload(k, b, mut at, 3) {
             return none
         }
     }
-    var blocks: PalettedContainer? = none
-    var biomes: BiomeContainer? = none
-    var noise_biomes: PalettedContainer? = none
     if y >= min_section and y < min_section + sections {
-        let bv = if let off = bs_off {
-            let c = read_container_bytes(format, true, b, off, mut cache) else return none
-            c
-        } else {
-            PalettedContainer.new(AIR_STATE, format.block_strategy())
+        if blocks == none {
+            blocks = some(PalettedContainer.new(AIR_STATE, format.block_strategy()))
         }
-        let bm = if let off = bi_off {
-            let c = read_biome_container_bytes(format, b, off, mut cache) else return none
-            c
-        } else {
-            BiomeContainer.new(format.plains, format.biomes.len())
+        if biomes == none {
+            biomes = some(BiomeContainer.new(format.plains, format.biomes.len()))
         }
-        if let off = nb_off {
-            let nb = read_container_bytes(format, false, b, off, mut cache) else return none
-            noise_biomes = some(nb)
-        }
-        blocks = some(bv)
-        biomes = some(bm)
+    } else {
+        blocks = none
+        biomes = none
+        noise_biomes = none
     }
     let block_light: List<i8>? = if let off = bl_off {
         let layer = read_light_layer_fast(b, off) else return none
@@ -5593,70 +7370,121 @@ fn ceil_log2_proto(n: usize) -> i32 {
     return bits
 }
 
+// A proto read falls back on any invalid index. Check all the indices in a long
+// together, leaving out the unused bits at the top of each long.
+struct PackedLimit {
+    whole: usize = 0
+    tail: u64 = 0
+    low: u64 = 0
+    high: u64 = 0
+    bias: u64 = 0
+    upper: bool = false
+}
+
+impl PackedLimit {
+    fn new(words: usize, bits: i32, entries: usize, count: usize) -> PackedLimit? {
+        if bits <= 0 or bits > 32 { return none }
+        let per = usize.wrap(64 / bits)
+        if words != (entries + per - 1usize) / per { return none }
+        let width = u64.wrap(bits)
+        let size = 1u64 << width
+        if entries == 0 or u64(count) >= size { return some(PackedLimit()) }
+        if count == 0 { return none }
+
+        // One at the bottom of each complete index. Reserve its high bit so the
+        // addition below can never carry into the next index.
+        let ones = (u64.MAX >> (64u64 % width)) / (size - 1)
+        let half = size >> 1
+        return some(PackedLimit {
+            whole: entries / per,
+            tail: (1u64 << (u64(entries % per) * width)) - 1,
+            low: ones * (half - 1),
+            high: ones * half,
+            bias: ones * ((size - u64(count)) & (half - 1)),
+            upper: u64(count) > half,
+        })
+    }
+
+    fn accepts(self, word: u64) -> bool {
+        // Below half the range, either an existing high bit or a carry makes an
+        // index too large. Above half it takes both. At half the bias is zero.
+        let sum = (word & self.low) + self.bias
+        let bad = if self.upper { word & sum } else { word | sum }
+        return (bad & self.high) == 0
+    }
+}
+
 fn validate_packed_indices_longs(ls: List<i64>, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
+    let limit = PackedLimit.new(ls.len(), bits, entries, pal_len) else return false
+    for i in 0..limit.whole {
+        if not limit.accepts(u64.wrap(ls[i])) { return false }
     }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if ls.len() != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
-        return true
-    }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
-    for raw in ls {
-        var w = u64.wrap(raw)
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-    }
-    return true
+    return limit.tail == 0 or limit.accepts(u64.wrap(ls[limit.whole]) & limit.tail)
 }
 
 fn validate_packed_indices_bytes(b: List<u8>, data_off: usize, data_len: usize, bits: i32, entries: usize, pal_len: usize) -> bool {
-    if bits <= 0 or bits > 32 {
-        return false
-    }
-    let per_long = usize.wrap(64 / bits)
-    let expected_longs = (entries + per_long - 1usize) / per_long
-    if data_len != expected_longs {
-        return false
-    }
-    if bits < 32 and pal_len == (1usize << usize.wrap(bits)) {
+    let limit = PackedLimit.new(data_len, bits, entries, pal_len) else return false
+    if limit.whole == 0usize and limit.tail == 0u64 {
         return true
     }
-    let step = u64.wrap(bits)
-    let mask = (1u64 << step) - 1u64
-    let limit = u64(pal_len)
-    var slot = 0usize
-    var p = data_off
-    for _ in 0usize..expected_longs {
-        let hi = (u64(b[p]) << 56) | (u64(b[p + 1]) << 48) | (u64(b[p + 2]) << 40) | (u64(b[p + 3]) << 32)
-        let lo = (u64(b[p + 4]) << 24) | (u64(b[p + 5]) << 16) | (u64(b[p + 6]) << 8) | u64(b[p + 7])
-        var w = hi | lo
-        var j = 0usize
-        while j < per_long and slot < entries {
-            if (w & mask) >= limit {
-                return false
-            }
-            w = w >> step
-            j += 1usize
-            slot += 1usize
-        }
-        p += 8usize
+    if data_off > b.len() or (b.len() - data_off) / 8usize < data_len {
+        return false
     }
-    return true
+    let whole = limit.whole
+    let low = limit.low
+    let high = limit.high
+    let bias = limit.bias
+    let upper = limit.upper
+    unsafe {
+        let bp = b.as_ptr().add(data_off)
+        var i = 0usize
+        if host_is_le() {
+            var tmp: [u64; 4] = [0u64; 4]
+            let tp = tmp.as_mut_ptr().cast<u8>()
+            while i + 4usize <= whole {
+                let v = u8x32.load(bp.add(i << 3usize))
+                let swapped = u8x32.shuffle(
+                    v, v,
+                    7, 6, 5, 4, 3, 2, 1, 0,
+                    15, 14, 13, 12, 11, 10, 9, 8,
+                    23, 22, 21, 20, 19, 18, 17, 16,
+                    31, 30, 29, 28, 27, 26, 25, 24
+                )
+                swapped.store(tp)
+                let w0 = tmp[0]
+                let w1 = tmp[1]
+                let w2 = tmp[2]
+                let w3 = tmp[3]
+                let s0 = (w0 & low) + bias
+                let s1 = (w1 & low) + bias
+                let s2 = (w2 & low) + bias
+                let s3 = (w3 & low) + bias
+                let bad = if upper {
+                    (w0 & s0) | (w1 & s1) | (w2 & s2) | (w3 & s3)
+                } else {
+                    (w0 | s0) | (w1 | s1) | (w2 | s2) | (w3 | s3)
+                }
+                if (bad & high) != 0u64 {
+                    return false
+                }
+                i += 4usize
+            }
+        }
+        while i < whole {
+            let off = i << 3usize
+            let hi = (u64(bp.add(off).read()) << 56) | (u64(bp.add(off + 1usize).read()) << 48) | (u64(bp.add(off + 2usize).read()) << 40) | (u64(bp.add(off + 3usize).read()) << 32)
+            let lo = (u64(bp.add(off + 4usize).read()) << 24) | (u64(bp.add(off + 5usize).read()) << 16) | (u64(bp.add(off + 6usize).read()) << 8) | u64(bp.add(off + 7usize).read())
+            if not limit.accepts(hi | lo) { return false }
+            i += 1usize
+        }
+        if limit.tail == 0u64 {
+            return true
+        }
+        let off = whole << 3usize
+        let hi = (u64(bp.add(off).read()) << 56) | (u64(bp.add(off + 1usize).read()) << 48) | (u64(bp.add(off + 2usize).read()) << 40) | (u64(bp.add(off + 3usize).read()) << 32)
+        let lo = (u64(bp.add(off + 4usize).read()) << 24) | (u64(bp.add(off + 5usize).read()) << 16) | (u64(bp.add(off + 6usize).read()) << 8) | u64(bp.add(off + 7usize).read())
+        return limit.accepts((hi | lo) & limit.tail)
+    }
 }
 
 fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String, Tag>, entries: usize) -> bool {
@@ -5694,8 +7522,7 @@ fn validate_biome_container_tag(format: ChunkFormat, fields: JavaHashMap<String,
     return true
 }
 
-fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, entries: usize, cache: mut LoadCache) -> bool {
-    var at = start
+fn validate_biome_container_bytes_at(format: ChunkFormat, b: List<u8>, at: mut usize, entries: usize, cache: mut LoadCache) -> bool {
     let n = b.len()
     var seen: u32 = 0u32
     var pal_len: usize = 0
@@ -5745,7 +7572,7 @@ fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize
             } else if ek == 10u8 {
                 for _ in 0..pal_len {
                     let cstart = at
-                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                    if not fast_skip_palette_compound(b, mut at) {
                         return false
                     }
                     if cache.biome_compound(format, b, cstart, at - cstart) == none {
@@ -5780,8 +7607,7 @@ fn validate_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize
     return validate_packed_indices_bytes(b, data_off, data_len, ceil_log2_proto(pal_len), entries, pal_len)
 }
 
-fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>, start: usize, cache: mut LoadCache) -> (usize, bool, (usize, usize)?)? {
-    var at = start
+fn scan_proto_block_states_at(format: ChunkFormat, table: BlockStates, b: List<u8>, at: mut usize, cache: mut LoadCache) -> (usize, bool, (usize, usize)?)? {
     let n = b.len()
     var seen: u32 = 0u32
     var pal_len: usize = 0
@@ -5836,7 +7662,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
             } else if ek == 10u8 {
                 for _ in 0..pal_len {
                     let cstart = at
-                    if not safe_skip_payload(10u8, b, mut at, 5) {
+                    if not fast_skip_palette_compound(b, mut at) {
                         return none
                     }
                     if not has_poi {
@@ -5870,7 +7696,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
     return some((pal_len, has_poi, data_span))
 }
 
-fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>? {
+fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names, is_block: bool, cache: mut LoadCache) -> List<SavedTick>? {
     let n = b.len()
     if n - at < 5 {
         return none
@@ -5916,59 +7742,58 @@ fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>
             }
             let kstart = at
             at += klen
-            if eq_key(b, kstart, klen, "i") {
-                if (seen & 1u32) != 0u32 or k != 8u8 {
+            if klen == 1usize {
+                let c0 = b[kstart]
+                if c0 == 105u8 { // 'i'
+                    if (seen & 1u32) != 0u32 or k != 8u8 {
+                        return none
+                    }
+                    seen |= 1u32
+                    let slen = rd_u16_safe(b, mut at) else return none
+                    if n - at < slen {
+                        return none
+                    }
+                    let id = cache.tick_name(is_block, names, b, at, slen) else return none
+                    at += slen
+                    kind_id = id
+                } else if c0 == 120u8 { // 'x'
+                    if (seen & 2u32) != 0u32 or k != 3u8 {
+                        return none
+                    }
+                    seen |= 2u32
+                    let vx = rd_i32_safe(b, mut at) else return none
+                    tx = vx
+                } else if c0 == 121u8 { // 'y'
+                    if (seen & 4u32) != 0u32 or k != 3u8 {
+                        return none
+                    }
+                    seen |= 4u32
+                    let vy = rd_i32_safe(b, mut at) else return none
+                    ty = vy
+                } else if c0 == 122u8 { // 'z'
+                    if (seen & 8u32) != 0u32 or k != 3u8 {
+                        return none
+                    }
+                    seen |= 8u32
+                    let vz = rd_i32_safe(b, mut at) else return none
+                    tz = vz
+                } else if c0 == 116u8 { // 't'
+                    if (seen & 16u32) != 0u32 or k != 3u8 {
+                        return none
+                    }
+                    seen |= 16u32
+                    let vt = rd_i32_safe(b, mut at) else return none
+                    delay = vt
+                } else if c0 == 112u8 { // 'p'
+                    if (seen & 32u32) != 0u32 or k != 3u8 {
+                        return none
+                    }
+                    seen |= 32u32
+                    let vp = rd_i32_safe(b, mut at) else return none
+                    priority = vp
+                } else if not safe_skip_payload(k, b, mut at, 3) {
                     return none
                 }
-                seen |= 1u32
-                let slen = rd_u16_safe(b, mut at) else return none
-                if n - at < slen or not is_plain_ascii(b, at, slen) {
-                    return none
-                }
-                let s = match mutf8_decode(b, at, at + slen) {
-                    ok(t) => t,
-                    err(_) => return none,
-                }
-                at += slen
-                kind_id = match names.parse(s) {
-                    ok(v) => v,
-                    err(_) => return none,
-                }
-            } else if eq_key(b, kstart, klen, "x") {
-                if (seen & 2u32) != 0u32 or k != 3u8 {
-                    return none
-                }
-                seen |= 2u32
-                let vx = rd_i32_safe(b, mut at) else return none
-                tx = vx
-            } else if eq_key(b, kstart, klen, "y") {
-                if (seen & 4u32) != 0u32 or k != 3u8 {
-                    return none
-                }
-                seen |= 4u32
-                let vy = rd_i32_safe(b, mut at) else return none
-                ty = vy
-            } else if eq_key(b, kstart, klen, "z") {
-                if (seen & 8u32) != 0u32 or k != 3u8 {
-                    return none
-                }
-                seen |= 8u32
-                let vz = rd_i32_safe(b, mut at) else return none
-                tz = vz
-            } else if eq_key(b, kstart, klen, "t") {
-                if (seen & 16u32) != 0u32 or k != 3u8 {
-                    return none
-                }
-                seen |= 16u32
-                let vt = rd_i32_safe(b, mut at) else return none
-                delay = vt
-            } else if eq_key(b, kstart, klen, "p") {
-                if (seen & 32u32) != 0u32 or k != 3u8 {
-                    return none
-                }
-                seen |= 32u32
-                let vp = rd_i32_safe(b, mut at) else return none
-                priority = vp
             } else if not safe_skip_payload(k, b, mut at, 3) {
                 return none
             }

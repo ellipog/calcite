@@ -1,0 +1,377 @@
+/// A start that's cut off as it puts the rescue journal into a world's own region files is remembered
+/// (CAL-2980). A child recovers a world with players' files, saved data, a file to be made, and chunks
+/// and entity chunks of over 255 sectors before and after, and ends before each change it makes in
+/// turn, as a crash there would. The next start fails for a while, as a disk without room does. It may
+/// only set the journal aside where the world is all as it was last saved. Otherwise the server doesn't
+/// start, and once there's room the journal is applied, all of it. It's the same where the first start
+/// fails as well and is cut off as it puts back what it changed, and where the crash came inside the
+/// region writer, after a region file said a chunk has a file of its own and before that file was there.
+///
+/// Also that a copy that's cut short, as one that fills the disk is, isn't left behind (CAL-2940).
+module test.cal_2980
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{exists, list, make_dir_all, metadata, read, remove_dir_all, set_mode, temp_dir, write}
+import std.process.{Command, current_exe, exit}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+const OTHER: str = "11111111-2222-4333-8444-555555555555"
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTS: str = "dimensions/minecraft/overworld/entities"
+// What takes a file of its own.
+const LARGE: usize = 260 * 4096
+
+// The status a child ends with where it's cut off.
+const KILLED: u8 = 77
+
+fn check(good: bool, what: String) {
+    if not good { panic("cal_2980: {what}") }
+}
+
+// A world's own region files, and the `die_at`th change ends the process, as a crash there would, or where
+// there's a folder to `lock`, nothing in that can be made, moved or removed from then on.
+struct Cut {
+    die_at: u32 = 0
+    steps: u32 = 0
+    lock: String? = none
+}
+
+impl RecoveryStores for Cut {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    // What fails here does so for good.
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if self.steps != self.die_at { return }
+        if let folder = self.lock { set_mode(folder, 0o555)! } else { exit(KILLED) }
+    }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn player(uuid: str, health: f32) -> List<u8> {
+    let id = Uuid.parse(String(uuid)) ?? Uuid.new(0, 0)
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", Tag.Int(DATA_VERSION)), ("Health", Tag.Float(health))]))
+}
+
+fn saved(score: i32) -> List<u8> {
+    return gzipped(compound([("data", compound([("score", Tag.Int(score))])), ("DataVersion", Tag.Int(DATA_VERSION))]))
+}
+
+// `entries` as a region file holds them, not compressed, with filler up to `total` bytes where that's more.
+fn record(entries: List<(str, Tag)>, total: usize) -> List<u8> {
+    let bare = encode_tag(compound(entries), Compression.Stored)
+    if bare.len() + 13 >= total { return bare }
+    var filler = List<i8>()
+    // The name and the length take 13 bytes.
+    for _ in 0..total - bare.len() - 13 { filler.push(7) }
+    var all = entries.copy()
+    all.push(("filler", Tag.ByteArray(filler)))
+    return encode_tag(compound(all), Compression.Stored)
+}
+
+fn chunk(pos: ChunkPos, last: i64, total: usize = 0) -> List<u8> {
+    return record([("xPos", Tag.Int(pos.x)), ("zPos", Tag.Int(pos.z)), ("LastUpdate", Tag.Long(last)), ("DataVersion", Tag.Int(DATA_VERSION))], total)
+}
+
+fn entities(pos: ChunkPos, time: i64, total: usize = 0) -> List<u8> {
+    let xz: List<i32> = [pos.x, pos.z]
+    return record([("Position", Tag.IntArray(xz)), ("DataVersion", Tag.Int(DATA_VERSION)), ("LastUpdate", Tag.Long(time))], total)
+}
+
+fn at(x: i32) -> ChunkPos { return ChunkPos { x: x, z: 0 } }
+
+// The `LastUpdate` of what the region files in `folder` hold at `x`, 0, or -1 for nothing. A chunk that
+// can't be read is nothing too, as it is to the server.
+fn time_of(folder: String, x: i32) -> i64 {
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = match storage.read(at(x), mut lines) {
+        ok(t) => t,
+        err(_) => none,
+    }
+    storage.close()!
+    let t = found else return -1
+    let Tag.Compound(m) = t else return -2
+    let Tag.Long(n) = m["LastUpdate"] else return -3
+    return n
+}
+
+// Saves `records` in the world's `folder`.
+fn save(folder: String, records: List<(ChunkPos, List<u8>?)>) {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder, true)
+    storage.write(records, 1, mut lines)!
+    storage.close()!
+}
+
+// The world in `case` as it was last saved, and the journal beside it. Chunk 0 has a file of its own before
+// and none after, 1 the other way, and 2 is new. The last entity chunk is in a region file of its own.
+fn set_up(case: String) {
+    let w = "{case}/world"
+    make_dir_all("{w}/players/data")!
+    make_dir_all("{w}/data/minecraft")!
+    write("{w}/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION))]))])))!
+    write("{w}/players/data/{UUID}.dat", player(UUID, 20.0))!
+    write("{w}/data/minecraft/scoreboard.dat", saved(0))!
+    save("{w}/{REGION}", [(at(0), some(chunk(at(0), 100, LARGE))), (at(1), some(chunk(at(1), 100)))])
+    save("{w}/{ENTS}", [(at(0), some(entities(at(0), 100, LARGE)))])
+    var lines = List<Entry>()
+    var j = Journal.open(JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("journal") }, w, mut lines)
+    var batch = List<(String, u64, List<u8>)>()
+    batch.push(("players/data/{UUID}.dat", 150, player(UUID, 5.0)))
+    batch.push(("players/data/{OTHER}.dat", 150, player(OTHER, 7.0)))
+    batch.push((String("data/minecraft/scoreboard.dat"), 150, saved(9)))
+    for (x, total) in [(0, 0usize), (1, LARGE), (2, 0)] { batch.push((spatial_key(String(REGION), at(x)), 150, chunk(at(x), 150, total))) }
+    for x in [0, 40] { batch.push((spatial_key(String(ENTS), at(x)), 150, entities(at(x), 150))) }
+    j.add(150, batch, mut lines)
+    j.close()
+    check(lines.is_empty(), "the journal wasn't written: {lines}")
+}
+
+// What `case`'s world is: "saved", "journal", or what's of each.
+fn state(case: String) -> String {
+    let w = "{case}/world"
+    let score = read("{w}/data/minecraft/scoreboard.dat")!
+    let mine = read("{w}/players/data/{UUID}.dat")!
+    var got = List<String>()
+    got.push(String(if mine == player(UUID, 5.0) { "journal" } else if mine == player(UUID, 20.0) { "saved" } else { "?" }))
+    got.push(String(if exists("{w}/players/data/{OTHER}.dat") { "journal" } else { "saved" }))
+    got.push(String(if score == saved(9) { "journal" } else if score == saved(0) { "saved" } else { "?" }))
+    for (folder, x, before) in [(REGION, 0, 100i64), (REGION, 1, 100), (REGION, 2, -1), (ENTS, 0, 100), (ENTS, 40, -1)] {
+        let time = time_of("{w}/{folder}", x)
+        got.push(if time == 150 { String("journal") } else if time == before { String("saved") } else { "{folder} {x}: {time}" })
+    }
+    for all in ["saved", "journal"] {
+        if not got.any(|g| g != all) { return String(all) }
+    }
+    return "{got}"
+}
+
+fn outcome(r: Recovery) -> String {
+    return match r {
+        Recovery.Nothing => String("nothing"),
+        Recovery.Matched => String("matched"),
+        // The log says all that came back, whatever a start that was cut off had put back already.
+        Recovery.Done(d) => if d.players == 2 and d.saved == 1 and d.chunks == 3 and d.entities == 2 {
+            String("applied")
+        } else {
+            "applied with {d.players} players, {d.saved} data files, {d.chunks} chunks and {d.entities} entity chunks"
+        },
+        Recovery.Refused(_) => String("refused"),
+        Recovery.Retry(_) => String("retry"),
+    }
+}
+
+// A start on `case`, cut off at its `die_at`th change, or none with 0. Then what it ended with.
+fn start(case: String, stamp: str, die_at: u32 = 0) -> String {
+    var lines = List<Entry>()
+    var stores = Cut { die_at: die_at }
+    let got = outcome(recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(stamp), none, Locale.En, mut stores, mut lines))
+    for l in lines { println("{stamp}: {l.message}") }
+    return got
+}
+
+// A start in a process of its own, with a change that fails in the way where `blocked`: what it ended with,
+// or "cut" where it was cut off.
+fn child(case: String, die_at: u32, small: bool = false) -> String {
+    let out = Command.new(current_exe()).arg("cal_2980").env("CAL_2980_CASE", case).env("CAL_2980_DIE", "{die_at}").env("CAL_2980_SMALL", "{small}").output()!
+    if out.status.code == some(i32(KILLED)) { return String("cut") }
+    check(out.status.code == some(0), "{case}: a start ended with {out.status}: {out.text()}{out.error_text()}")
+    let said = out.text()
+    return said.trim()[(said.trim().find_last("\n") ?? 0)..].trim().copy()
+}
+
+// What fails the starts for a while: a folder where the last region file goes. False where that's there.
+fn block(case: String) -> bool {
+    let file = "{case}/world/{ENTS}/r.1.0.mca"
+    if exists(file.copy()) { return false }
+    make_dir_all("{file}/in the way")!
+    return true
+}
+
+fn unblock(case: String) { remove_dir_all("{case}/world/{ENTS}/r.1.0.mca")! }
+
+// The journals still in `case`'s rescue folder, or in the folder of a recovery that's begun.
+fn waiting(case: String) -> usize {
+    var n = journal_files("{case}/rescue", String("journal")).len()
+    for name in list("{case}/rescue")! {
+        if name.starts_with("recovering-") { n += journal_files("{case}/rescue/{name}", String("journal")).len() }
+    }
+    return n
+}
+
+// The next starts on `case`, which `how` left: one that fails, then one with nothing in its way.
+fn next_starts(case: String, how: String) {
+    let left = state(case.copy())
+    if block(case.copy()) {
+        let got = start(case.copy(), "2026-12-23_12-00-01")
+        let after = state(case.copy())
+        unblock(case.copy())
+        check(got == "retry" and waiting(case.copy()) == 1, "{how}: a start that can't write a region file ended {got}, with {waiting(case.copy())} journals waiting")
+        let goes_on = list("{case}/rescue")!.any(|name| name.starts_with("recovering-"))
+        check(goes_on or after == "saved" or after == left, "{how}: a start that can't write a region file gave up with the world {after}, after {left}")
+    }
+    let marked = list("{case}/rescue")!.any(|name| name.starts_with("recovering-"))
+    let got = start(case.copy(), "2026-12-23_12-00-02")
+    let after = state(case.copy())
+    // One cut off as it let go of the journal had applied all of it, and ended its mark. The next start
+    // finds the journal like any other, and counts no file that's already the journal's.
+    let whole = left == "journal" and not marked
+    check(after == "journal" and (got == "applied" or (whole and (got == "nothing" or got.starts_with("applied")))), "{how}: the last start ended {got}, and the world is {after}, after {left}")
+    check(waiting(case.copy()) == 0, "{how}: a journal is still there")
+    for name in list("{case}/rescue")! {
+        check(name.starts_with("applied-"), "{how}: {name} is left in the rescue folder")
+    }
+}
+
+// Every point a start can be cut off at. With `failing` it fails at the last region file, so it's cut off
+// as it puts things back too.
+fn cut_everywhere(dir: String, failing: bool) {
+    let tag = if failing { "failing" } else { "applying" }
+    var states = Map<String, i32>()
+    var k: u32 = 1
+    loop {
+        let case = "{dir}/{tag}-{k}"
+        set_up(case.copy())
+        if failing { _ = block(case.copy()) }
+        let got = child(case.copy(), k)
+        if failing { unblock(case.copy()) }
+        if got != "cut" {
+            // One that fails puts back what it changed, and leaves the journal for the next (CAL-3141).
+            let want = if failing { ("retry", "saved") } else { ("applied", "journal") }
+            check(got == want.0 and state(case.copy()) == want.1, "{tag}: a start that isn't cut off ended {got}, and the world is {state(case.copy())}")
+            if failing { check(list("{case}/rescue")! == [String("journal-1.bin")], "{tag}: the rescue folder has {list("{case}/rescue")!}") }
+            remove_dir_all(case)!
+            break
+        }
+        let was = state(case.copy())
+        let kind = if was == "saved" or was == "journal" { was.copy() } else { String("part way") }
+        states.insert(kind.copy(), (states.get(kind) ?? 0) + 1)
+        next_starts(case.copy(), "{tag}: cut off at change {k}")
+        remove_dir_all(case)!
+        k += 1
+        check(k < 100, "{tag}: a start never finished")
+    }
+    println("{tag}: cut off at {k - 1} changes, the world {states}")
+    check((states.get(String("part way")) ?? 0) >= 4, "{tag}: too few starts were cut off part way: {states}")
+}
+
+// A crash inside the region writer: the region file says that chunk 1 has a file of its own, which isn't
+// there yet.
+fn cut_in_a_region(dir: String) {
+    let whole = "{dir}/whole"
+    set_up(whole.copy())
+    check(start(whole.copy(), "2026-12-23_12-00-00") == "applied", String("a journal with nothing in its way"))
+    var k: u32 = 1
+    var torn = 0
+    loop {
+        let case = "{dir}/torn-{k}"
+        set_up(case.copy())
+        let cut = child(case.copy(), k) == "cut"
+        // Each start cut off between the copy of the region file and that folder's end.
+        let begun = list("{case}/rescue")!.any(|name| name.starts_with("recovering-") and exists("{case}/rescue/{name}/replaced/{REGION}/r.0.0.mca"))
+        if cut and begun and not exists("{case}/world/{REGION}/c.1.0.mcc") {
+            write("{case}/world/{REGION}/r.0.0.mca", read("{whole}/world/{REGION}/r.0.0.mca")!)!
+            check(time_of("{case}/world/{REGION}", 1) == -1, String("a chunk whose own file isn't there was read"))
+            next_starts(case.copy(), "cut off in the region writer, {k}")
+            torn += 1
+        }
+        remove_dir_all(case)!
+        if not cut { break }
+        k += 1
+    }
+    check(torn > 0, String("no start was cut off before its region files were written"))
+}
+
+// The rescue folder can't be changed any more from each point of a start on, so the attempt's folder can't be
+// let go of. The world is whole then, but the server doesn't start, as a later start would find the attempt
+// and put this journal over what was played since.
+fn folder_locked(dir: String) {
+    if os() == "windows" { return }
+    var k: u32 = 1
+    loop {
+        let case = "{dir}/locked-{k}"
+        set_up(case.copy())
+        var lines = List<Entry>()
+        var stores = Cut { die_at: k, lock: some("{case}/rescue") }
+        let got = outcome(recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String("2026-12-23_12-00-00"), none, Locale.En, mut stores, mut lines))
+        let reached = stores.steps >= k
+        set_mode("{case}/rescue", 0o755)!
+        if reached and got != "applied" {
+            let was = state(case.copy())
+            check(got == "retry" and (was == "saved" or was == "journal"), "locked from change {k} on: the start ended {got}, and the world is {was}")
+            next_starts(case.copy(), "locked from change {k} on")
+        }
+        remove_dir_all(case)!
+        // Locked as the last journal is let go of, it's too late for anything to fail.
+        if not reached { break }
+        k += 1
+        check(k < 100, String("a start in a locked folder never finished"))
+    }
+    check(k > 10, "a start was locked at only {k - 1} changes")
+}
+
+// A disk with room for all but the copy of the region file, which is the largest: the copy is cut short and
+// removed, so what's been changed can be put back, and the world is as it was.
+fn copy_cut_short(dir: String) {
+    if os() != "linux" { return }
+    let case = "{dir}/small"
+    set_up(case.copy())
+    let got = child(case.copy(), 0, true)
+    check(got == "retry" and state(case.copy()) == "saved", "with a copy cut short the start ended {got}, and the world is {state(case.copy())}")
+    check(list("{case}/rescue")! == [String("journal-1.bin")], "the rescue folder has {list("{case}/rescue")!}")
+}
+
+// No file of this process may be over `most` bytes: writing more fails, as on a full disk.
+fn limit_files(most: u64) {
+    unsafe {
+        let libc = CLibrary.open(String("libc.so.6"))!
+        let signal = libc.symbol("signal").to_fn<extern "C" fn(i32, usize) -> usize>()
+        let setrlimit = libc.symbol("setrlimit").to_fn<extern "C" fn(i32, *const u64) -> i32>()
+        // SIGXFSZ ignored, so the write past RLIMIT_FSIZE fails and doesn't end the process.
+        _ = signal(25, 1)
+        let small: List<u64> = [most, most]
+        check(setrlimit(1, small.as_ptr()) == 0, String("the limit wasn't set"))
+    }
+}
+
+pub fn main() {
+    if let case = variable("CAL_2980_CASE") {
+        if variable("CAL_2980_SMALL") == some(String("true")) {
+            limit_files(metadata("{case}/world/{REGION}/c.0.0.mcc")!.size - 4096)
+        }
+        println(start(case, "2026-12-23_12-00-00", u32.parse(variable("CAL_2980_DIE") ?? String())!))
+        return
+    }
+    let dir = temp_dir()!
+    cut_everywhere(dir.copy(), false)
+    cut_everywhere(dir.copy(), true)
+    cut_in_a_region(dir.copy())
+    folder_locked(dir.copy())
+    copy_cut_short(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

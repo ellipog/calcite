@@ -1,9 +1,9 @@
 ---
-title: Eventos
-description: Funções de calcite_v1 do grupo de eventos.
+title: Funções de eventos
+description: Inscreva-se nos eventos do servidor, altere-os ou cancele-os e defina eventos próprios de um plugin.
 ---
 
-# Eventos
+# Funções de eventos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
@@ -11,7 +11,7 @@ Assinatura de eventos, alteração e cancelamento do evento atual e eventos defi
 
 ## event_subscribe
 
-Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`.
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`. `player_teleport_result`, `player_drop_result` e `terrain_result` também exigem `world_write`. `plugin_broadcast` exige `broadcast_filter`. A inscrição em `service_change` também requer `messaging`. `player_profile_result` também precisa de `net_http`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -30,11 +30,11 @@ Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## event_cancel
 
-Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check` ou `block_break_check` é definitivo, e tentar desfazê-lo retorna `denied`.
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado. O veto em `player_break_check`, `block_break_check` ou `player_sign_command` é definitivo, e tentar desfazê-lo retorna `denied`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 75 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 75 | 1.0 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
@@ -52,7 +52,7 @@ Se o evento atual está cancelado até o momento.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 76 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 76 | 1.0 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_cancelled(uint64_t ctx);
@@ -62,11 +62,11 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## event_set_field
 
-Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
+Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos nativos, retorna `bad_argument` se o valor for de outro tipo ou estiver fora do intervalo do campo, e também se um item, sozinho ou em uma lista, não for válido ou não puder ser salvo, como um sem `id`, um desconhecido ou um com dados aninhados fundo demais. Os `drops` de `block_break` também não podem ter uma ferramenta sem durabilidade restante. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 77 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+| 77 | 1.0 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
@@ -104,7 +104,7 @@ Dispara um evento definido pelo plugin. Antes do retorno, executa os assinantes 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 79 | 1.0 | region, global | `messaging` | `plugin_events` | independente da versão do protocolo |
+| 79 | 1.0 | region, global, server, live | `messaging` | `plugin_events` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
@@ -135,3 +135,71 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 | `name` | `str` | O nome do evento. |
 
 Resultado: `u32`. O ID do evento.
+
+## event_flags
+
+O que o manipulador pode fazer com o evento atual: se pode cancelá-lo ou alterar um dos campos, e se ele está cancelado até o momento. Leia antes de um efeito que dependa do cancelamento, já que alguns eventos nem sempre podem ser cancelados, como `block_break`. Um manipulador `observe` não recebe `cancellable` nem `writable`. Retorna `wrong_phase` fora de um manipulador de eventos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 275 | 1.17 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: [`enum:EventFlag`](types.md#eventflag). Os bits de `EventFlag`.
+
+## event_subscribe_filtered
+
+Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` e `portal_exit`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 439 | 1.43 | global, somente durante o carregamento | `events` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `event` | O ID do evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Quando o manipulador executa. |
+| `filter` | [`handle:filter`](README.md#handles) | O filtro, um dos deste plugin. |
+
+Resultado: [`handle:subscription`](README.md#handles). A inscrição.
+
+## event_set_required
+
+Define se os jogadores podem continuar quebrando blocos sem o manipulador de `player_break_check` deste plugin com a prioridade `priority` depois que o plugin é desativado. Um manipulador é obrigatório, a menos que esta chamada diga o contrário: enquanto o plugin dele estiver desativado, toda quebra é negada até o servidor reiniciar. Com `required` em false, as quebras continuam sem ele. Enquanto o plugin está em execução, uma chamada do manipulador que falha ainda nega aquela quebra. Retorna `unsupported` para outro evento, `bad_argument` para `observe`, que nunca impede uma quebra, e `not_found` se o plugin não assina o evento com `priority`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.47 | global, somente durante o carregamento | `events` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t priority, uint32_t required);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `event` | O ID de `player_break_check`. |
+| `priority` | [`enum:Priority`](types.md#priority) | A prioridade com que o manipulador foi assinado. |
+| `required` | `bool` | Se as quebras são negadas sem o manipulador. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## event_mend_plan
+
+Durante `item_mend`, consulte a proposta atual com as alterações de alvo, quantidade e experiência restante. Se houver cancelamento ou o alvo for inválido, não há gasto de experiência. Fora desse evento retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com os campos Int `target`, `amount`, `spent` e `left`, e o Byte `cancelled`. O reparo é limitado ao dano do alvo. Os próximos manipuladores ainda podem alterar a proposta.

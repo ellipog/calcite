@@ -1,0 +1,53 @@
+/// Checks that what the directory service is asked to save after a rollback failed in each of its databases is
+/// saved, and not lost with the transaction that's still open there (CAL-2816).
+module test.directory_failed_rollback
+
+import directory.service.{Service}
+import std.fs.{remove_dir_all, temp_dir}
+import std.json.{Json}
+import test.support.directory_uploads.{upload}
+import test.support.directory_web.{ADMIN, DISK_BLOBS, json_of, send, service_settings, session_of, signed_in, started, write_headers}
+import test.support.fake_github.{FakeGitHub}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// How many items the list `member` of the answer to `path` has.
+fn count(port: u16, path: str, admin: (String, String), member: str) -> usize {
+    let (session, form) = admin
+    let resp = send("GET", port, String(path), write_headers(session.copy(), form.copy()), [])
+    check(resp.status == 200, "{path}: HTTP {resp.status}")
+    let Json.Array(items) = json_of(resp).get(String(member)) ?? Json.Null else panic("{path} has no `{member}`")
+    return items.len()
+}
+
+pub fn main() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    let jammed = match Service.start(settings.copy(), jammed: true) {
+        ok(s) => s,
+        err(e) => panic("the service didn't start: {e}"),
+    }
+    // One write to each database: the session, the webhook and the upload. The webhook hears of
+    // rejections only, so nothing is sent.
+    let admin = signed_in(jammed.port, ADMIN)
+    let (session, form) = admin
+    let hook = send("POST", jammed.port, String("/api/v1/admin/webhooks"), write_headers(session.copy(), form.copy()), String(#"{"name":"Kept","url":"https://hooks.example.com/calcite","events":["review.rejected"]}"#).to_bytes())
+    check(hook.status == 201, "a webhook: HTTP {hook.status}")
+    let staged = send("POST", jammed.port, String("/api/v1/uploads"), write_headers(session.copy(), form.copy()), upload("sample", "1.0.0", "kept"))
+    check(staged.status == 202, "an upload: HTTP {staged.status}")
+    jammed.stop()
+
+    let svc = started(settings)
+    check(session_of(svc.port, session.copy()).get(String("form_token")) == some(Json.Str(form.copy())), "the session is kept")
+    check(count(svc.port, "/api/v1/admin/webhooks", admin, "hooks") == 1, "the webhook is kept")
+    check(count(svc.port, "/api/v1/admin/pending", admin, "pending") == 1, "the upload is kept")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

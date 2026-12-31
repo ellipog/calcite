@@ -10,11 +10,11 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 ## Qué pasa {#what-happens}
 
 1. El comando responde al momento. La nueva versión se prepara fuera del tick: el host encuentra el archivo del plugin por su ID, lo comprueba y decide sus capacidades como hace un arranque, y extrae, compila o copia su biblioteca nativa, o compila su módulo WASM.
-2. Al final de un tick se ejecuta el `on_unload` de la versión antigua y luego el `on_load` de la nueva.
+2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva.
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 
-Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
+Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente. Su instancia live recibe `start` de nuevo.
 
 ## Qué conserva la nueva versión {#what-the-new-version-keeps}
 
@@ -26,6 +26,7 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
 | Las metas que vuelve a añadir en `on_load` como las añadió la versión antigua, con la misma prioridad y los mismos controles y en el mismo orden. Conservan su lugar en los mobs, estén en marcha o no, y la nueva versión responde a sus llamadas. | Los cambios de metas y de rutas. La nueva versión hace los suyos en `on_load`. Una meta que ya no añade, o que añade de otra forma, se quita de sus mobs en el siguiente tick sin una llamada a `stop`, y un malus o un tipo de ruta que ya no fija vuelve al de vanilla en el siguiente tick. |
 | Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
+| | La memoria de su [instancia live](live-instance.md#the-life-of-an-instance), a la que antes se avisa para que guarde. |
 | | Sus objetos virtuales. Se quitan a cada jugador en cuanto la nueva versión ha cargado. |
 
 La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo. Los valores por defecto que la nueva versión escribe en él se guardan cuando toma el relevo, así que una versión rechazada después de su `on_load` deja el archivo como estaba.
@@ -65,8 +66,8 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - el plugin es el proveedor de identidad local en uso, o está traduciendo una conexión activa;
 - los fallos del servidor han puesto el plugin en cuarentena, o un plugin nativo ya se ha recargado 32 veces en esta ejecución;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
-- el plugin genera terreno, cambia hooks de red, elimina o sustituye entradas de registros personalizados, o añade entradas con la política predeterminada;
-- a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
+- el plugin genera terreno, cambia hooks de red o modifica el registro de una forma que no permite la política del operador.
+- a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, indica otra carpeta de datos, o su paquete trae otro paquete de datos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
 - la nueva versión quita un campo de un evento que define el plugin, o cambia el tipo de un campo o si es modificable;
@@ -74,9 +75,11 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 
 Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
 
+Con `reconfigure`, `/plugin reload` permite al plugin añadir, cambiar o eliminar sus propias [recetas](registries.md#recipes). Si solo cambian las recetas, los jugadores siguen jugando sin pasar por la configuración del cliente.
+
 La versión antigua ejecuta `on_unload` antes de que la nueva ejecute `on_load`. Si los registros o los servicios exportados no son compatibles, o los procesos de trabajo no pueden cambiar a los registros nuevos, la versión antigua reanuda su ejecución con sus registros y servicios.
 
-El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Las eliminaciones, las sustituciones y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
+El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas y hacer [cambios compatibles en los objetos](registries.md#items-on-vanilla-clients) sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. El plugin también puede sustituir, retirar o restaurar sus propios objetos con base de vanilla. Los demás cambios en las entradas existentes, salvo las recetas del propio plugin, y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
 
 ## Bibliotecas nativas {#native-libraries}
 

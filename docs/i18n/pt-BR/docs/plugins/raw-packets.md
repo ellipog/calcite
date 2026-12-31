@@ -9,14 +9,15 @@ Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os
 
 ## Exemplo {#example}
 
-Um mod anuncia o canal `hello_mod:version`. Os clientes que o têm recebem a versão do mod do servidor durante a configuração.
+Um cliente que anuncia `hello_mod:version` deve devolver o byte de versão do servidor no mesmo canal. Os outros podem entrar diretamente.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`. Um cliente com o mod recebe um byte, a versão do mod no servidor, e todo cliente segue para o jogo. O SDK ainda não tem atributo para chamadas net, então a parte implementa `Part` à mão.
+O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`.
+
+Passe os bytes originais de `Part.part_call` para `NetPayload.from_input(ctx, data)` ou leia os dados do host com `NetPayload.read(ctx)`. Os mesmos bytes podem representar uma lista de canais ou uma resposta. Use `current_connection()` apenas durante a chamada de rede.
 
 ## O escopo net {#the-net-scope}
 
@@ -77,7 +79,8 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | Chamadas | Capacidade | Recurso |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
 
@@ -108,11 +111,17 @@ Uma substituição de um pacote que um cliente envia precisa ser lida como exata
 
 As substituições de pacotes do jogo também passam pelas verificações normais do codec, incluindo cliques em contêineres e pilhas do inventário criativo. As interceptações seguintes veem o último corpo aceito.
 
-Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
+Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`, e retira as propriedades de conexão que clientes a partir da 26.4 colocam depois de um `?`. `connection_info` dá o resto como `host`, e o host que o jogador digitou como `typed_host`. `packet_read` dá o nome do host como o cliente o enviou. Um cliente pode enviar qualquer nome, então não o use para decidir quem pode entrar. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
 
 As interceptações do que um cliente envia usam o orçamento para clientes do plugin, como toda chamada net para um cliente. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
 
 Se um plugin intercepta handshakes, o Calcite executa a cadeia de interceptações para no máximo 16 handshakes por tick de jogo, somando todos os clientes. Quando o limite é atingido, os handshakes restantes e os pacotes seguintes aguardam. Nos ticks seguintes, os handshakes pendentes são processados na ordem em que suas conexões foram aceitas. Sem interceptação de handshakes, esse limite não se aplica.
+
+Para escolher um host virtual, use `calcite.handshake` ao interceptar o handshake com `raw_packets` e com a versão de protocolo correspondente fixada. `server_hostname(ctx)` lê o nome antes da consulta ou do primeiro marcador. `set_server_hostname(ctx, name)` altera apenas esse nome e preserva a consulta, os marcadores, o protocolo, a porta e a intenção. O endereço, a identidade e a sessão do cliente permanecem iguais. Observadores não podem mudar o nome.
+
+`server_hostname` dá o endereço ao qual o cliente se conectou. Se o domínio tiver um registro SRV, esse é o destino do registro, e `typed_host` de `connection_info` é o nome que o jogador digitou. Mudar o nome não muda `typed_host`. Os nomes mantêm as maiúsculas e o ponto final que o cliente enviou, então ignore ambos ao compará-los. `set_server_hostname` parte do handshake como a chamada o recebeu e substitui um `handshake_replace` anterior na mesma chamada.
+
+Use um nome não vazio que contenha apenas letras e números Unicode, `.`, `-` ou `_`. O campo inteiro, incluindo o sufixo existente, deve ter no máximo 1024 unidades de código UTF-16. Um novo nome inválido retorna `bad_argument` e um handshake malformado retorna `bad_layout`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
@@ -180,18 +189,71 @@ Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual
 | `bad_handle` | `connection` não é um handle de conexão. |
 | `budget_exceeded` | As alterações na fila da chamada passam de 8 MiB. |
 
+### Desenhar em um mapa {#drawing-on-a-map}
+
+Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio exige `raw_packets` e o protocolo 779. `Patch.send` sempre preserva os marcadores. O mapa salvo fica intacto. As próximas atualizações do servidor podem cobrir o desenho. `filled_map(id)` cria um item para um ID existente. `map_id(ctx, item)` lê esse ID. Obtenha a escala e o estado de bloqueio com `live_map` em uma instância ao vivo.
+
+Use `send_markers` para enviar apenas marcadores. Para enviar também os pixels na mesma atualização, passe `markers: list` a `Patch.send_with_markers`. As duas listas substituem todos os marcadores que esse jogador vê no mapa, inclusive os do servidor. Uma lista vazia apaga todos eles. Outra atualização do mapa pode substituí-los novamente. Use `live_map_mark` para salvar uma marca.
+
+`MarkerKind.named` aceita as 40 chaves do jogo original que `marker_names()` retorna como `List<String>`. As coordenadas `x` e `y` de um `Marker` vão de -128 a 127 em meios pixels a partir do centro. Valores positivos de `x` apontam para a direita e os de `y` para baixo. Em cada eixo, o pixel `p` do canvas corresponde à coordenada `2 * p - 128` do marcador. `rotation` vai de 0 a 15 em passos de um dezesseis avos de volta. O campo opcional `label` contém texto simples. O SDK aceita até 256 marcadores e um total de 65.535 bytes em UTF-8 modificado para todos os rótulos. Entradas inválidas retornam `bad_argument` sem enviar nenhuma parte da atualização.
+
+Mantenha um `Canvas` para cada visualização distinta. `Canvas.new()` começa transparente. `Canvas.new(base)` recebe 16.384 bytes em ordem de linhas. Em `put` e `fill`, `none` revela o fundo. Os bytes 0–3 desenham pixels transparentes e 248–255 são inválidos. `draw` verifica toda a origem antes de recortar nas coordenadas 0–127. `packed` combina o `map_color` de um bloco com um tom de 0 a 3. Forneça a `Palette.from_rgb` suas 244 cores na ordem dos bytes 4–247. `nearest` compara no máximo 244 cores e retorna 0 para alfa abaixo de 128.
+
+Se você tiver o tom claro de cada cor base, passe a `Palette.from_bases` 61 valores no formato `0xRRGGBB`, na ordem das cores base de 1 a 61. Assim você obtém os quatro tons. Para pixels no formato `0xAARRGGBB`, `nearest_argb`, `pack_argb` e `draw_argb` usam por padrão os mesmos pesos RGB fixos de `nearest` (`ColorMatch.Fixed`). Escolha `ColorMatch.RedMean` para ajustar os pesos do vermelho e do azul de acordo com o valor médio de vermelho em cada par de cores. Em caso de empate, vence o menor byte.
+
+Mesmo com o uso de cache, converter uma imagem detalhada de 128 por 128 pixels com muitas cores distintas pode exceder o orçamento do plugin para um tick. Converta a imagem em `on_load` se puder guardar o resultado ou divida a conversão em faixas ao longo de vários ticks.
+
+As duas operações com listas aceitam até 16.384 pixels. Para desenhar, use dimensões positivas e exatamente um pixel por posição em ordem de linhas, inclusive fora da tela. Um alfa abaixo de 128 oculta o fundo com o byte 0. `Palette.argb` e `Patch.argb` exportam os bytes 0–3 como zero e as cores opacas com alfa 255. A prévia abaixo coloca um ícone de 8 × 8 no centro de um mapa inteiro.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
+}
+```
+
+`snapshot()` fornece a visualização completa. Envie-a primeiro, mesmo quando o canvas tem um fundo. `changes()` fornece um retângulo que inclui também os pixels entre as mudanças. O canvas não conhece os pixels do mapa salvo, então sem um fundo eles ficam transparentes. Chame `acknowledge(patch)` quando todos os envios previstos desse retângulo estiverem na fila. Os pixels alterados depois de `changes()` continuam pendentes.
+
+Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` de um plugin Wasm. A memória de um plugin nativo comum é limpa após cada chamada. Nesse caso, crie o canvas de novo e envie `snapshot()`.
+
 ## Canais de payload personalizado {#custom-payload-channels}
 
 `channel_register(channel, states)` registra um canal no carregamento, aberto nos estados de protocolo que `states` nomeia, um bit por estado: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` ou `PROTOCOL_STATE_PLAY`. O Calcite anuncia os canais abertos na configuração e no jogo a cada cliente em `minecraft:register` quando ele entra nesses estados, e guarda os canais que cada cliente anuncia (até 256, de até 128 bytes cada).
 
 Um payload que o cliente envia no canal do plugin, em um estado em que o canal está aberto, chega como uma chamada `CALL_KIND_MESSAGE` no escopo net, com o payload como entrada. Enquanto a própria tarefa de configuração do plugin roda, ele vai para a tarefa (veja abaixo). Os payloads em canais que ninguém registrou são descartados, como o vanilla os descarta.
 
-No login, um payload que o plugin envia sai como uma consulta de login. A resposta do cliente chega como uma chamada de mensagem no mesmo canal, com uma entrada vazia quando o cliente não entendeu a consulta.
+No login, o servidor envia os dados como consulta. Se o cliente recusar, você recebe `NetPayload.LoginDeclined`. Uma resposta, mesmo com zero bytes, gera `NetPayload.LoginReply`. Ambos contêm o nome do canal.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra um canal, no carregamento. Um nome sem namespace recebe `minecraft:`. Registrar o mesmo canal de novo com os mesmos estados não faz nada. | `bad_argument` para um nome que não é um ID com namespace, nenhum estado, ou um estado que não seja login, configuração ou jogo. `conflict` para o canal de outro plugin, o mesmo canal com outros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` e `velocity:player_info`. `wrong_phase` depois do carregamento. |
 | `custom_payload_channel()` | Lê o nome completo do canal da mensagem recebida. O destino numérico e os bytes continuam iguais. | `wrong_phase` fora de uma mensagem de rede do próprio canal do plugin. |
+| `net_payload_kind()` | Identifica início ou resposta de tarefa, resultado de consulta de login ou mensagem de configuração ou jogo sem alterar a entrada. | `wrong_phase` fora de uma tarefa ou mensagem do próprio plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envia um payload em um dos canais do plugin. Em uma chamada net, ele sai quando a chamada retorna. | `bad_argument` acima de 1 MiB. `not_found` para um canal que nenhum plugin registrou. `denied` para o canal de outro plugin. Em uma chamada net, `wrong_phase` para um canal que não está aberto no estado da conexão, e `stale_handle` para outra conexão. |
 | `connection_player(connection)` | Retorna o jogador da conexão atual durante o jogo, como quem enviou um payload. | `wrong_phase` fora do jogo. `stale_handle` para outra conexão. |
 
@@ -199,9 +261,47 @@ Em uma região ou na instância global, sucesso significa que o payload entrou n
 
 Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um payload, o handler obtém quem o enviou com `connection_player` e manda uma mensagem para a região desse jogador com `message_send` (veja [Tarefas e mensagens](tasks-and-messages.md)). A mensagem só sai se a chamada tiver sucesso, e a região a recebe na próxima barreira. O NBT e o canal de uma struct `@message` servem como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Ler e escrever campos {#reading-and-writing-fields}
+
+`calcite.payloads` lê e escreve os campos de um payload como o `FriendlyByteBuf` do Minecraft (`PacketByteBuf` nos nomes do Yarn), para que um plugin possa se comunicar com a parte cliente de um mod. Use os campos na mesma ordem do codec do mod.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. Um cliente pode enviar qualquer coisa, então capture esses erros no handler, descarte o payload e retorne 0. Um status negativo conta como falha (fault), e falhas demais desativam o plugin. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. A entrada bruta das chamadas seguintes de uma tarefa de configuração começa com o nome do canal, que `text` lê. `NetPayload.TaskReply` já traz o canal e o conteúdo separados. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
+
+Leia uma tag NBT sem nome com `try r.nbt()` e grave-a com `try w.nbt(value)`. O valor é do tipo `std.nbt.Tag?`, e `none` é um zero isolado. No mod, `FriendlyByteBuf.readNbt()` só aceita um composto ou `none`, e `ByteBufCodecs.TAG` aceita qualquer tag, mas não `none`. Cada campo permite 65536 bytes, 4096 tags e 32 contêineres aninhados, incluindo os invólucros de listas mistas. Se uma tag estiver malformada ou passar desses limites, `r.nbt()` falha com `bad_layout` e o leitor fica onde estava. Se uma tag não puder ser gravada, `w.nbt` falha com `bad_argument` e não acrescenta nada.
+
 ## Tarefas de configuração {#configuration-tasks}
 
-`config_task_register(name)` registra uma tarefa no carregamento. Toda conexão põe as tarefas dos plugins na fila quando entra na configuração, executa-as na ordem em que foram registradas assim que os registros do servidor estão sincronizados com o cliente, e não termina a configuração até que cada uma seja concluída.
+`config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.
+
+Para repetir uma tarefa para um jogador que já está em jogo, chame `player_reconfigure(player, task)` no escopo da região do jogador ou do servidor com `player_admin` e `modded_clients`. A tarefa deve ter sido registrada pelo seu plugin. O sucesso indica que a solicitação entrou na fila, e a própria chamada da tarefa mostra que ela foi atendida. Um jogador ocupado resulta em `conflict`: dormindo, com um menu aberto, com itens no cursor ou na grade de criação, ou logo depois de entrar ou de se teletransportar. Peça de novo um pouco depois. Um cliente que um plugin traduz ou que veio por um gateway resulta em `unsupported`, assim como qualquer solicitação enquanto o servidor grava ou reproduz. A barreira do tick ainda pode descartar uma solicitação se o jogador ficou ocupado no mesmo tick, se outro plugin pediu antes ou se o servidor está desligando, reiniciando ou trocando de registros.
+
+O jogador permanece no mundo e outros podem entrar. Depois que o cliente confirma a mudança e sincroniza os registros, só a tarefa escolhida é executada. Use `connection_state_write` e `connection_state_read` para lembrar uma execução anterior. Responda com `config_task_finish` no callback da tarefa. A aceitação inicia a confirmação final do cliente. O jogador é desconectado se houver recusa ou falha, se o plugin responsável for desativado ou substituído ou se a troca inteira passar de 30 segundos. Os prazos normais de confirmação do cliente continuam valendo. Até lá, o jogador não pode agir, mas ainda pode sofrer dano, então escolha um momento seguro.
 
 Uma tarefa começa como uma chamada `CALL_KIND_CONFIG_TASK` no escopo net, cujo alvo é o handle da tarefa e cuja entrada são os canais que o cliente anunciou até então, unidos por bytes NUL. A tarefa pode ser concluída nessa chamada ou esperar pelo cliente: enquanto ela espera, cada payload que o cliente envia em um dos canais do plugin chega à tarefa como outra chamada, cuja entrada é o nome do canal como uma string de protocolo (o comprimento como VarInt, depois UTF-8), seguido do payload.
 
@@ -214,12 +314,24 @@ Uma tarefa que não é concluída em 30 segundos, ou cujo plugin é desativado e
 
 ## Remapeamento de registros {#registry-remapping}
 
-Um cliente cujos mods adicionam entradas de registro pode numerá-las de forma diferente do servidor. `registry_remap(connection, registry, mapping)` informa ao Calcite como o cliente dessa conexão numera um registro, e a partir daí os IDs que o servidor envia a esse cliente são traduzidos. `mapping` são pares de `u32` little-endian, o ID do servidor e depois o do cliente. Os IDs que ele não lista saem sem alteração. Um mapeamento vazio remove o remapeamento da conexão para esse registro.
+Um cliente cujos mods adicionam entradas de registro pode numerá-las de forma diferente do servidor. `registry_remap(connection, registry, mapping)` informa ao Calcite como o cliente dessa conexão numera um registro, e a partir daí os IDs que o servidor envia a esse cliente são traduzidos. `mapping` são pares de `u32` little-endian, o ID do servidor e depois o do cliente. Os IDs que ele não lista saem sem alteração. Um mapeamento vazio remove o remapeamento da conexão para esse registro. Quando uma tarefa de configuração remapeia um registro que tem tags, o cliente recebe as tags mais uma vez no fim das tarefas, com os blocos dos próprios plugins se ele agora os conhece.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remapeia os IDs de rede de um registro para uma conexão. Funciona em qualquer chamada net, menos em uma chamada de pacote. | `bad_argument` para um registro desconhecido, um comprimento que não é múltiplo de 8, um ID do servidor listado duas vezes, dois IDs do servidor mapeados para um mesmo ID do cliente, um ID do cliente fora do intervalo, ou um registro definido por dados cujos pares não trocam IDs apenas entre si. Para blocos, também `bad_argument` para um ID que não é um bloco, um bloco que não seja ar mapeado para ar (0), ou um bloco mapeado sobre outro com um número diferente de estados, a menos que os blocos troquem IDs em um ciclo. `wrong_phase` em uma chamada de pacote. `stale_handle` para outra conexão. |
 | `registry_remap_fallback(connection, registry, mapping)` | Define um mapeamento de fallback de saída muitos-para-um para uma conexão (por exemplo, mapear estados de blocos mais novos para pedra). Requer `raw_packets`. Para `block`, os pares são `(server_block_state_id, client_block_state_id)`; para outros registros, `(server_id, client_id)`. Vazio limpa o mapeamento. | `bad_argument` para um registro desconhecido, comprimento não divisível por 8, ID do servidor duplicado ou ID do cliente fora do intervalo. `stale_handle` para outra conexão. |
+
+## Registros de pacotes de dados {#data-pack-registries}
+
+Um mod pode adicionar um registro próprio de pacotes de dados que o servidor envia a cada cliente, como o vanilla faz com os biomas e os encantamentos: no Fabric e no NeoForge, um que o mod sincroniza. Um cliente assim espera o registro de qualquer servidor e falha no primeiro ID que procura em um que nunca recebeu. `pack_registry_send(connection, registry, folder)` o envia a partir dos pacotes de dados ativados, entre eles a [pasta `data`](packaging.md) do próprio plugin. Chame-a em uma tarefa de configuração, para um cliente cujos canais indicam que ele tem o mod.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | Envia o registro `registry`, como `mymod:gem_type`, quando a chamada termina, na ordem com os payloads personalizados dela. As entradas são os arquivos `.json` em `data/<namespace>/<folder>/` e nas pastas abaixo dela. Chamá-la de novo para o mesmo registro em uma mesma configuração não faz nada. | `bad_argument` para um registro ou uma pasta que não pode ser um nome. `denied` para um registro que o próprio servidor envia. `wrong_phase` fora da configuração. `stale_handle` para outra conexão. `budget_exceeded` quando as alterações enfileiradas da chamada passam de 8 MiB. |
+
+O ID de uma entrada é `<namespace>:<path>`, sem a pasta e sem `.json`. Quando mais de um pacote tem um arquivo, vale o do último pacote. As entradas são ordenadas por ID, que é também a ordem em que o cliente as numera. Cada uma é o JSON do arquivo como NBT: os números inteiros no menor tipo que os comporta, `true` e `false` como bytes, e sem os campos nulos. O codec de um mod lê isso como leria o arquivo. Um arquivo que não é JSON, tem um nulo em uma lista ou passa de 1 MiB fica de fora, e o log do servidor diz por quê. Um registro sem arquivos é enviado vazio.
+
+O servidor lê os arquivos para o primeiro cliente e de novo a cada `/reload`. Os clientes conectados ficam com o que receberam até passarem pela configuração de novo.
 
 ## Tradução de protocolo e estado da conexão {#protocol-translation-and-connection-state}
 
@@ -232,8 +344,16 @@ Um plugin tradutor de protocolo pode assumir uma conexão durante a chamada de p
 - Durante chamadas `CALL_KIND_FRAME` de login (exceto `closed` e `accepted`), um plugin tradutor pode iniciar operações `async_http` e `async_sql`. Passar `TRANSLATE_FLAG_OWN_LOGIN` entrega toda a troca de rede do login ao plugin: o Calcite encaminha os quadros de login para `CALL_KIND_FRAME` e deixa o plugin controlar `connection_set_encryption`, `connection_set_compression` (aplicadas na ordem exata de chamada com `frame_emit`) e `connection_login_complete`.
 - Combine `TRANSLATE_FLAG_OWN_LOGIN` e `TRANSLATE_FLAG_NOTIFY_ACCEPTED` para adiar a resposta. Após `connection_login_complete`, as verificações e a espera pela sessão anterior, o plugin recebe uma chamada `FRAME_DIRECTION_ACCEPTED` em login com ID de pacote zero. Leia o perfil final com `packet_read()` (NBT sem nome com `name`, `uuid` como quatro inteiros e `properties` opcionais). Use `frame_emit` `clientbound` antes da configuração ou da espera pela confirmação. O aviso não tem pacote associado (`frame_emit` `serverbound`, `packet_cancel`, `packet_replace` e `frame_replace` retornam `wrong_phase`) e não é enviado se o acesso for negado ou interrompido.
 - Para as versões estáveis de 1.8 a 26.3, o tradutor pode solicitar `TRANSLATE_FLAG_LEGACY_LOGIN` ao iniciar a sessão. O protocolo precisa corresponder ao que o cliente anunciou na conexão inicial. No modo online, o Calcite cuida da troca de chaves, da criptografia e da verificação da sessão. Repasse os dois pacotes `key` sem alterações. De 1.19 a 1.19.2, o Calcite lê as credenciais antes da tradução de `hello` e verifica os desafios assinados e os certificados. O tradutor continua adaptando a compressão e a resposta de login bem-sucedido. Não combine essa opção com `own_login`. Com `velocity-forwarding=true` não há troca de chaves: o Calcite pergunta ao proxy pelo jogador com um `custom_query` em `velocity:player_info`, como faz com um cliente nativo, então repasse esse pacote e a resposta sem alterações. Clientes anteriores à 1.13 não têm esse pacote e são recusados na conexão inicial.
+- Com `TRANSLATE_FLAG_RESUME` o jogador continua conectado durante um reinício sem queda (versão secundária 21). O plugin antigo segue traduzindo até o processo novo assumir, também depois do seu `on_unload`. O processo novo então mostra o handshake original do cliente aos seus próprios plugins, e quem reivindica a conexão com esta opção assume. Os primeiros quadros vão para o cliente em `play` e tiram as barras de chefe (`boss_event`) e a lista de jogadores (`player_info_remove`); depois vem o `start_configuration`. Do que veio antes, o plugin só conhece o que o plugin com o mesmo ID salvou por último com `connection_state_write` no processo antigo: `connection_state_read` devolve isso a partir da chamada `handshake`. Pode vir de outra versão do plugin. Depois vêm a configuração, o `login` e o mundo como para um jogador que entra. Para um cliente anterior à 1.20.2, que não tem configuração, o próprio plugin responde ao `start_configuration` e ao que vem depois, e precisa fazer o cliente começar de novo no novo `login`. Se nenhum plugin reivindicar a conexão, ela é fechada. Sem a opção, o jogador é avisado para entrar de novo quando o servidor congela. Um crash fecha uma conexão reivindicada nos dois casos, e o jogador pode entrar de novo.
 - `connection_state_read` e `connection_state_write` armazenam até 256 KiB de estado privado do plugin por conexão entre chamadas (liberado ao desconectar), `connection_info` retorna metadados da conexão e do protocolo do servidor (incluindo o handle ativo da conexão), `connection_disconnect` envia um pacote de desconexão adequado ao estado (incluindo recusas personalizadas no handshake), `config_read` funciona no escopo net e `status_ping` pode alterar seu campo `protocol`.
 - Alguns clientes antigos, como o 1.8, deixam para o servidor mover o que montam, enquanto um cliente atual o move por conta própria e envia `move_vehicle`. `connection_server_steers(connection, true)` faz o Calcite mover isso para uma conexão assumida: o cavalo, camelo, porco, lavagante, náutilo, ghast feliz, barco ou jangada que o jogador conduz é movido pelas teclas do último `player_input`, pelo olhar e pelos saltos de montaria (`player_command`), como um cliente atual o teria movido. O jogador recebe os movimentos como todos que o veem, e o `move_vehicle` dele é ignorado nesse caso. Chame em play, por exemplo no quadro do `login` clientbound. Fica desativado até ser definido, e é mantido até ser definido de novo ou a conexão fechar. Nenhuma outra conexão é afetada.
+- `connection_clicks_by_item(connection, true)` é para um cliente assumido cujos componentes de itens não podem ser descritos como os do servidor. Um `container_click` diz o que o cliente tem em cada espaço que mudou, e o Calcite envia de novo cada espaço que difere. Com isso ativo, uma pilha em um clique sem componentes, nem definidos nem removidos, é comparada só pelo item e pela quantidade, então uma pilha encantada ou com nome não é enviada de novo a cada clique. Repasse os hashes dos componentes de uma pilha onde estiverem certos e omita todos onde não puderem estar: uma pilha com algum continua sendo comparada por completo. Nos dois casos o servidor move as próprias pilhas, e um clique com um ID de estado antigo ainda recebe o menu inteiro de volta. Chame em play. Fica desativado até ser definido, e é mantido até ser definido de novo ou a conexão fechar.
+- `connection_use_once(connection, true)` é para um cliente assumido que vê outro bloco ou item no lugar de um que não conhece. Um clique são até quatro usos: a mão principal no bloco ou na entidade, a mão principal sozinha e depois a outra mão da mesma forma. Um cliente da versão do servidor para no primeiro que é aceito. Um mais antigo, que acha que nada aconteceu, continua, então, depois de colocar uma pérola em um vaso decorado, ele arremessa outra, e, depois de encerar cobre com um favo de mel, coloca a tocha da outra mão. Com isso ativo, os usos que vêm depois do aceito não fazem nada, e o cliente recebe de novo o inventário e os blocos clicados. Enquanto um menu está aberto, o slot da outra mão chega como `set_player_inventory`. Se nada foi aceito, é a vez do próximo uso. Passe tudo adiante como o cliente envia, inclusive os movimentos e os fins de tick: qualquer coisa além de um movimento do braço ou de uma resposta ao servidor encerra o clique, e mais de um tick também. A única exceção é um movimento que só repete a posição, ou que dá qualquer uma enquanto o jogador está montado em algo, logo antes de um `use_item`, como enviam os clientes da 1.17 à 1.20.6. Chame em play. Fica desativado até ser definido, e é mantido até ser definido de novo ou a conexão fechar.
+- `connection_resend(connection)` é para um cliente assumido que passa a ver os mesmos blocos e itens de outra forma, por exemplo quando aceitou um pacote de recursos enquanto jogava. O Calcite envia mais uma vez os chunks que ele já tem, do mais próximo ao mais distante, no ritmo em que ele os aceita e depois dos que ainda faltam. Cada um chega como um frame igual a qualquer outro, então traduza-o como deve ser agora. Enquanto isso o cliente mantém os chunks dele, e o que muda e se move neles é enviado como antes, então até um chunk chegar o cliente pode ver nele blocos traduzidos das duas formas. Os itens do inventário dele e os de um menu que estiver aberto vão na hora. Entidades não são enviadas de novo. Chame em play, uma vez para cada mudança, pois uma chamada enquanto ainda faltam alguns recomeça do início.
+- `connection_resend_chunk(connection, chunk_x, chunk_z)` é para um cliente assumido que fica melhor com um chunk inteiro do que com a lista do que mudou nele. Um jogo até a 1.13.2 calcula sozinho a luz de cada bloco de um `section_blocks_update`, então um piso grande muito acima do solo o deixa parado por segundos, enquanto um chunk já traz a luz. Cancele a mudança, chame esta função e traduza o chunk quando ele chegar, quase sempre em poucos ticks, pois ele espera a luz do que mudou antes da chamada. Ele contém tudo o que mudou até ser enviado.
+- `connection_resend_light(connection, chunk_x, chunk_z, lowest_section, highest_section)` é para um cliente assumido que vê outro bloco no lugar de um que não conhece. Um cliente calcula sozinho a luz em volta de um bloco que muda, então uma lâmpada mostrada como um bloco sem luz continua apagada até o chunk chegar de novo. Chame esta função ao traduzir uma mudança dessas, para cada chunk que a luz alcança, também os vizinhos, com as seções que a luz alcança, e o cliente recebe um `light_update` com a luz do servidor assim que ela estiver calculada, quase sempre no tick seguinte. Não há nada para cancelar.
 - Passar `TRANSLATE_FLAG_CONNECTION_HEAP` (apenas plugins nativos do SDK do Calx; outros ambientes e plugins em C sem `calcite_sdk_frame_root` recebem `unsupported`) executa as chamadas `CALL_KIND_FRAME` de cada conexão assumida em um heap persistente por conexão limitado pelo orçamento `heap-mb` do plugin. Despache os quadros por `calcite.abi.connection_frame` com um manipulador `ConnectionFrames`: o SDK cria o manipulador no primeiro quadro, reutiliza-o entre quadros e libera o heap dessa conexão ao fechar, em caso de falha ou ao descarregar ou desativar o plugin. Fechar uma conexão que nunca executou um quadro não aloca um heap de conexão. No máximo 256 heaps de conexão persistentes podem ficar ativos em todo o servidor; conexões excedentes falham em modo fechado com um aviso no log, sem contar falha nem desativar o plugin. A primeira é registrada na hora, e as do minuto seguinte, em uma única linha com a quantidade.
+
+O lado do servidor de um mod com blocos, menus e payloads próprios costuma precisar de uma [instância live](live-instance.md#clients-with-the-mod), que também recebe o que os clientes enviam em qualquer canal do namespace do plugin.
 
 Referência (em inglês): [net](../../../../../docs/plugins/api/net.md).

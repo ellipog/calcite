@@ -22,6 +22,12 @@ export function age(intl: string, ymd: string, asOf: string): string {
 	return new Intl.RelativeTimeFormat(intl, { numeric: 'auto' }).format(-days, 'day');
 }
 
+/** Splits `text` around `shown`, the part of it that a page shows. */
+export function around(text: string, shown: string): [before: string, after: string] {
+	const at = text.indexOf(shown);
+	return at < 0 ? ['', ''] : [text.slice(0, at), text.slice(at + shown.length)];
+}
+
 export const date = (intl: string, ymd: string) => new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(utc(ymd));
 /** The UTC days from `starts` to `ends` as one range. The server and the browser space its dash
  *  with different characters, so every space is made the same one. */

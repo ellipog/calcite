@@ -8,20 +8,106 @@
 module chat.language
 
 import json.tree.{Json, get, parse_object}
+import std.bytes.{put_u32_le, u32_le}
+
+// The texts one after another, each key and then its text, in the keys' order. The server's 6,500 or so
+// take a third of the memory they'd take in a map, and are read from the boot cache in one piece.
+struct Texts {
+    bytes: List<u8> = List<u8>()
+    /// Where each key and each text ends, by turns.
+    ends: List<u32> = List<u32>()
+}
+
+impl Texts {
+    fn of(table: Map<String, String>) -> Texts {
+        var pairs = List<(String, String)>()
+        pairs.reserve(table.len())
+        for (k, text) in table { pairs.push((k.copy(), text.copy())) }
+        pairs.sort()
+        var out = Texts()
+        out.ends.reserve(pairs.len() * 2)
+        for (k, text) in pairs {
+            out.bytes.extend(k.to_bytes())
+            out.ends.push(u32.wrap(out.bytes.len()))
+            out.bytes.extend(text.to_bytes())
+            out.ends.push(u32.wrap(out.bytes.len()))
+        }
+        return out
+    }
+
+    fn len(self) -> usize {
+        return self.ends.len() / 2
+    }
+
+    // The `n`th piece, a key and its text by turns.
+    fn piece(self, n: usize) -> String {
+        let from = if n == 0 { 0usize } else { usize(self.ends[n - 1]) }
+        return String.from_utf8(self.bytes[from..usize(self.ends[n])].copy()) ?? String()
+    }
+
+    fn key(self, i: usize) -> String {
+        return self.piece(i * 2)
+    }
+
+    fn text(self, i: usize) -> String {
+        return self.piece(i * 2 + 1)
+    }
+
+    // Which has `key`.
+    fn find(self, key: String) -> usize? {
+        var low: usize = 0
+        var high = self.len()
+        while low < high {
+            let mid = (low + high) / 2
+            let from = if mid == 0 { 0usize } else { usize(self.ends[mid * 2 - 1]) }
+            let n = usize(self.ends[mid * 2]) - from
+            var i: usize = 0
+            while i < n and i < key.len() and self.bytes[from + i] == key.byte_at(i) { i += 1 }
+            if i == n and i == key.len() { return some(mid) }
+            // The shorter one comes first where one starts with the other.
+            if i == n or (i < key.len() and self.bytes[from + i] < key.byte_at(i)) { low = mid + 1 } else { high = mid }
+        }
+        return none
+    }
+}
 
 pub struct Language {
-    table: Shared<Map<String, String>>
+    table: Shared<Texts>
 }
 
 impl Language {
     /// No translations, so every key is its own text.
     pub fn empty() -> Language {
-        return Language { table: Shared(Map<String, String>()) }
+        return Language { table: Shared(Texts()) }
     }
 
-    /// Wraps an already-built translation map.
+    /// The language of the texts in `table`, by their keys.
     pub fn from_map(table: own Map<String, String>) -> Language {
-        return Language { table: Shared(table) }
+        return Language { table: Shared(Texts.of(table)) }
+    }
+
+    /// What the boot cache keeps of it: where each key and each text ends, and all of them.
+    pub fn to_bytes(self) -> (List<u8>, List<u8>) {
+        var ends = List<u8>()
+        ends.reserve(self.table.value.ends.len() * 4)
+        for e in self.table.value.ends { put_u32_le(mut ends, e) }
+        return (ends, self.table.value.bytes.copy())
+    }
+
+    /// The language `to_bytes` gave, or why it isn't one.
+    pub fn from_bytes(given: List<u8>, texts: own List<u8>) -> Language ! String {
+        if given.len() % 8 != 0 { fail "{given.len()} bytes of texts' ends" }
+        var ends = List<u32>()
+        ends.reserve(given.len() / 4)
+        var last: u32 = 0
+        for i in 0..given.len() / 4 {
+            let end = u32_le(given, i * 4)
+            if end < last { fail String("a text that ends before it starts") }
+            ends.push(end)
+            last = end
+        }
+        if usize(last) != texts.len() { fail "{texts.len()} bytes of texts, not {last}" }
+        return Language { table: Shared(Texts { bytes: texts, ends: ends }) }
     }
 
     /// The language vanilla's `Language.loadDefault` makes from the text of en_us.json and
@@ -73,22 +159,21 @@ impl Language {
                 },
             }
         }
-        return Language { table: Shared(table) }
+        return Language.from_map(table)
     }
 
     /// Sets the text of `key`.
     pub fn add(mut self, key: own String, text: own String) {
-        var next = self.table.value.copy()
+        var next = Map<String, String>()
+        for (k, t) in self.texts() { next.insert(k.copy(), t.copy()) }
         next.insert(key, text)
-        self.table = Shared(next)
+        self.table = Shared(Texts.of(next))
     }
 
     /// The text of `key`, or `fallback` if there's none, as vanilla's `getOrDefault`.
     pub fn get_or_default(self, key: String, fallback: String) -> String {
-        if self.table.value.contains(key) {
-            return self.table.value[key].copy()
-        }
-        return fallback.copy()
+        let i = self.table.value.find(key) else return fallback.copy()
+        return self.table.value.text(i)
     }
 
     /// How many keys have text.
@@ -96,13 +181,11 @@ impl Language {
         return self.table.value.len()
     }
 
-    /// Each key and its text, in no set order, as the boot cache keeps them.
+    /// Each key and its text, in the keys' order.
     pub fn texts(self) -> List<(String, String)> {
         var out = List<(String, String)>()
         out.reserve(self.table.value.len())
-        for (k, text) in self.table.value {
-            out.push((k.copy(), text.copy()))
-        }
+        for i in 0..self.table.value.len() { out.push((self.table.value.key(i), self.table.value.text(i))) }
         return out
     }
 }

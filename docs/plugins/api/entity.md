@@ -1,6 +1,6 @@
 ---
 title: Entities
-description: The calcite_v1 functions in the entity group.
+description: Spawn, move, damage, heal and remove entities, read their data, and tell mobs where to go and what to attack.
 ---
 
 # Entities
@@ -15,7 +15,7 @@ An entity's position, motion, health and flags. Players are served everywhere. M
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region | none | `core` | version-resilient |
+| 40 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -33,7 +33,7 @@ Spawns an entity, as `/summon` does, once the call returns. It takes its ID and 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 41 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 41 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
@@ -54,7 +54,7 @@ Removes an entity without killing it, dropping nothing. Normal region calls queu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 42 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 42 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
@@ -72,7 +72,7 @@ Asks to teleport an entity, handed over at the barrier when it leaves the region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 43 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 43 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
@@ -91,7 +91,7 @@ Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `st
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 44 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 44 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
@@ -110,7 +110,7 @@ Damages an entity, running vanilla's damage rules and any combat provider. Serve
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 45 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 45 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
@@ -131,7 +131,7 @@ Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 46 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 46 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
@@ -150,7 +150,7 @@ Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 47 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 47 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
@@ -172,7 +172,7 @@ An entity's full NBT, as `/data get entity` shows it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region | none | `core` | version-resilient |
+| 48 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -190,7 +190,7 @@ Merges NBT into an entity, as `/data merge entity` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 49 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 49 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -209,7 +209,7 @@ Snapshots of every entity whose position is in a box, in one call. Served in `mo
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 50 | 1.0 | region | none | `core` | version-resilient |
+| 50 | 1.0 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -224,11 +224,11 @@ Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per en
 
 ## mob_navigate
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`, and so does a mob that follows no paths: a slime, magma cube, sulfur cube, ghast, happy ghast, phantom, vex, bat, squid, glow squid or shulker. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 147 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 147 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
@@ -236,7 +236,7 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 | `to` | [`layout:Vec3`](types.md#vec3) | Where to: finite, within 30,000,000 blocks across, and with y between -4,096 and 4,096. |
 | `speed` | `f64` | Its speed modifier, finite and between 0 and 10 inclusive. 1 is its normal walking speed. |
 
@@ -244,11 +244,11 @@ Returns 0 on success.
 
 ## mob_stop
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to drop its path. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 148 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 148 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
@@ -256,17 +256,17 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 
 Returns 0 on success.
 
 ## mob_look_at
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to turn its head toward a point at its usual speed. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 149 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 149 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
@@ -274,18 +274,18 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
 | `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
 
 Returns 0 on success.
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 150 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 150 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -293,18 +293,18 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. May be the null handle. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the mob itself, or null for none. May be the null handle. |
 
 Returns 0 on success.
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+Orders a mob to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing. In `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, it takes only the acting mob, with `denied` for another. In `sense`, `can_use` and `can_continue` it returns `wrong_phase`. Hosts from 1.45 on take it in other region calls too, for any mob in the region, which follows it once, the next time it thinks. There, something that isn't a mob, an ender dragon or a mannequin returns `unsupported`. Earlier hosts return `denied`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 151 | 1.0 | region | `providers` | `providers` | version-resilient |
+| 151 | 1.0 | region, live | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
@@ -312,8 +312,8 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | The mob, in this region. |
+| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the mob itself. |
 
 Returns 0 on success.
 
@@ -323,7 +323,7 @@ Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the actin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 152 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 152 | 1.0 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
@@ -335,3 +335,273 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 | `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
 
 Returns 0 on success.
+
+## entity_world
+
+The world an entity is in. A player's entity works too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 280 | 1.20 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+
+Result: [`handle:world`](README.md#handles). The world.
+
+## entity_by_uuid
+
+A loaded entity of any world, by its UUID. An online player's UUID gives their entity. Returns `not_found` where none is loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 281 | 1.20 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
+
+Result: [`handle:entity`](README.md#handles). The entity.
+
+## entity_filter
+
+Makes a filter for entities while the plugin loads, or finds the one it made then from the same `spec`. An entity passes when it meets every key given. `types` is a list of entity type IDs, any of which will do. `type_tag` is an entity type tag, without its `#`. `category` is a mob category, such as `monster`, `creature` or `misc`. Without keys every entity passes. IDs without a namespace are vanilla's. A type or tag the server doesn't have matches nothing, and is logged once. Tags are read again after `/reload`. Returns `bad_argument` for a key or category it doesn't know, `budget_exceeded` past 64 filters in one plugin, and after load `not_found` for a filter the plugin never made. Another plugin's filter is `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 438 | 1.43 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `spec` | `bytes` | An NBT compound of what to look for: `types`, `type_tag` and `category`, all optional. |
+
+Result: [`handle:filter`](README.md#handles). The filter. The same `spec` always gives the same one.
+
+## entity_matches
+
+Whether an entity, a player or not, passes a filter.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 440 | 1.43 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `filter` | [`handle:filter`](README.md#handles) | The filter, one of this plugin's. |
+
+Result: `bool`. Whether it passes.
+
+## entity_swing
+
+Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack strength alone. Nothing happens during the first half of an earlier swing, or if the item in a player's hand doesn't swing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
+| `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
+| `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
+| `duration` | `i32` | Base duration in ticks, zero or more. A swing can't be ended early. |
+| `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
+
+Returns 0 on success.
+
+## entity_hurt_animation
+
+Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only players tracking the entity see it, unless the player is shown their own animation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 466 | 1.79 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
+
+## projectile_hit_entity
+
+Queues an entity hit for a projectile. A successful request can still be cancelled in `projectile_hit`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 475 | 1.86 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | An arrow, a thrown item, a fishing hook, a fireball or another projectile in flight. |
+| `target` | [`handle:entity`](README.md#handles) | Another entity in the same world. |
+| `use_point` | `bool` | Use `at` for the landing game event. Otherwise use the projectile's position when the hit is dealt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
+
+Returns 0 on success.
+
+## entity_nbt_remove
+
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.
+
+## entity_damage_with
+
+Queues one hit with a source and a plugin's data. The server determines the damage rules. The hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity to hurt. |
+| `amount` | `f32` | Finite damage of at least zero, before armor. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Only flag 512 for an origin is accepted. An attacker needs a direct entity. Neither can be a player or an owned animal. |
+| `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. Empty bytes count as an empty compound. |
+
+Returns 0 on success.
+
+## entity_weapon
+
+Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in this region or a loaded entity with `whole_world`. |
+
+Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` or `ice_ball`) and an optional `item` stack. `AttackWeapon.read` checks the stack.
+
+## entities_in_box_filtered
+
+Read the same positions in the same order as `entities_in_box`, keeping only entities that pass a registered filter. This tests the snapshots themselves.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | The inclusive block bounds. |
+| `filter` | [`handle:filter`](README.md#handles) | A filter registered by this plugin. |
+
+Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matching snapshots, in query order.
+
+## entity_active_item
+
+Reads the item in use at the last update. The callback must have access to the local entity. Pending slot edits have no effect on this read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, living mob or armor stand. |
+
+Result: `bytes`. An unnamed NBT compound, at most 1 MiB. Empty when idle or without a usable stack. Otherwise it holds `hand` (Int, 0 main or 1 off), `item` (Compound), `duration` and `remaining` (Int), and optionally `block_delay` (Int, players only). Times are signed ticks. `remaining` can be negative.
+
+## entity_display_update
+
+Change settings on an existing display without reloading its content. Only an explicit start delay restarts interpolation. Without one, changing the transformation, billboard, brightness, shadow settings or interpolation duration makes a running animation jump.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `nbt` | `bytes` | The settings as an NBT compound. |
+
+Returns 0 on success.
+
+## entity_display_delay
+
+Read the start delay tracked by a display.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+
+Result: `i32`. The signed delay in ticks.

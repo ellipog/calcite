@@ -1,10 +1,20 @@
 // The docs pages, their addresses, and where links between the repo's files go on the site.
 
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
 import { docs, GUIDE, type Doc } from '@/lib/repo';
 import { PLUGIN_DOCS } from '@/lib/site';
 
 export const docHref = (d: Doc, locale: Locale = DEFAULT_LOCALE) => localePath(locale, d.slug ? `/docs/${d.slug}` : '/docs');
+
+/** The page's title where it stands alone, as in a search result. A page of the plugin API reference
+ *  says so, and so does a page of the plugin guide that shares its title with one of those. */
+export function searchTitle(d: Doc, locale: Locale = DEFAULT_LOCALE): string {
+	const { search } = getServerDict(locale);
+	const inReference = (x: Doc) => x.slug.startsWith('plugin-api-');
+	if (inReference(d)) return search.reference.replace('{title}', d.title);
+	return docs(locale).some((x) => inReference(x) && x.title === d.title) ? search.guide.replace('{title}', d.title) : d.title;
+}
 
 /** Repo files that are pages here; a link to any other file goes to it on GitHub. */
 export function routes(locale: Locale = DEFAULT_LOCALE): Record<string, string> {

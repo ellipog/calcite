@@ -5,7 +5,7 @@
 // every call, so a key stops working when its account stops being an admin.
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { ADMIN_KEYS_MAX, ADMIN_MCP_TOOLS, adminKeys, issueAdminKey, revokeAdminKey, utc, type AdminKey } from '@/lib/store/admin';
+import { ADMIN_KEYS_MAX, ADMIN_MCP_TOOLS, adminKeys, issueAdminKey, revokeAdminKey, formatTimestamp, type AdminKey } from '@/lib/store/admin';
 import { mcpUrl } from '@/lib/store/publishing';
 import { useStore } from '../context';
 import { CopyField } from '../parts';
@@ -22,10 +22,10 @@ function KeyRow({ k, reload }: { k: AdminKey; reload: () => Promise<void> }) {
 	return (
 		<li>
 			<span>
-				{p.created} {utc(intl, k.created)}
+				{p.created} {formatTimestamp(intl, k.created)}
 			</span>
 			<span>
-				{d.admin.expires} {utc(intl, k.expires)}
+				{d.admin.expires} {formatTimestamp(intl, k.expires)}
 			</span>
 			<div className="row-actions">
 				{confirming ? (

@@ -5,7 +5,9 @@
 /// tasks last through a change of dimension; they go with it when it's killed, and only the saved
 /// ones stay when it or a chunk unloads. With split region owners, a message to a chunk no region
 /// has gives the same packets on 1 worker and on 4, and leaves both players' regions as they are
-/// without it. A session of it all, recorded with 1 worker and with 4, replays the same.
+/// without it. A task watching its owner runs once globally after the owner goes, on the
+/// same handle and with the same captures. A session recorded with 1 worker and with 4
+/// replays the same.
 module test.plugin_owners
 
 import java.uuid.{Uuid}
@@ -43,17 +45,23 @@ const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"world_write\", \"persistence\""
 
 const KEEPER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, Task, Uuid, Vec3, World}
 import calcite.attrs.{command, message, plugin, task}
-import calcite.kit.{Delivery, Source, TaskOn, Text, To, from_bytes, schedule, to_bytes}
+import calcite.regions.{entities, nearest, owns_block, owns_chunk, owns_entity, owns_location}
+import calcite.dropped_items.{DropEdit, DropState, FROZEN_AGE, NEVER_PICKUP}
+import calcite.geometry.{block_at, block_bounds, position}
+import calcite.gossip.{VillagerGossip}
+import calcite.kit.{Delivery, Source, TaskOn, Text, To, from_bytes, schedule, schedule_until_leave, to_bytes}
 import std.bytes.{i32_le, put_i32_le}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "keeper", name: "Keeper", version: "1.0.0", api: "1.6")
+@plugin(id: "keeper", name: "Keeper", version: "1.0.0", api: "1.159")
 pub struct Keeper {
     hold: Hold
+    gossip: Gossip
     find: Find
     me: Me
+    checked_drop: CheckedDrop
     keep: Keep
     look: Look
     drop_saved: DropSaved
@@ -61,10 +69,14 @@ pub struct Keeper {
     letter: Letter
     timer: Timer
     ring: Ring
+    watch: Watch
+    unwatch: Unwatch
+    pulse: Pulse
+    departed: Departed
     spawn: Spawn
 }
 
-// What a slot holds: a chunk's, an entity's or a player's handle, with the chunk's place.
+// A chunk, entity, player or task handle, with the chunk's place for a chunk.
 struct Held {
     raw: u64
     x: i32
@@ -77,7 +89,11 @@ fn put_slot(ctx: RegionCtx, slot: i32, raw: u64, x: i32, z: i32) ! AbiError {
 }
 
 fn slot_of(ctx: RegionCtx, slot: i32) -> Held ! AbiError {
-    let Tag.Compound(m) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "slot {slot}")) else panic("an empty slot")
+    return try unpack_slot(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "slot {slot}"))
+}
+
+fn unpack_slot(data: List<u8>) -> Held ! AbiError {
+    let Tag.Compound(m) = try from_bytes(data) else panic("an empty slot")
     let Tag.Long(raw) = m["raw"] else panic("no handle")
     let Tag.Int(x) = m["x"] else panic("no x")
     let Tag.Int(z) = m["z"] else panic("no z")
@@ -126,12 +142,93 @@ pub fn find(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> T
     return Text.plain(match find_at(ctx, src, slot, x, y, z) { ok(s) => s, err(e) => "error {e.code}." })
 }
 
+// Saved gossip can include a single point or a value above the cap for new gossip.
+fn reputation_at(ctx: RegionCtx, slot: i32) -> String ! AbiError {
+    let entity = Entity { raw: (try slot_of(ctx, slot)).raw }
+    let heard = (try VillagerGossip.read(ctx, entity)) else return String("no gossip field.")
+    let id = Uuid { most: 0xfffffffffffffffeu64, least: 0xfffffffd00000004u64 }
+    let mine = heard.by_target.get(id) else panic("lost the target")
+    assert(id.to_nbt() == Tag.IntArray([-1, -2, -3, 4]))
+    assert(mine.major_negative == 2 and mine.minor_negative == 3)
+    assert(mine.minor_positive == 26 and mine.major_positive == 4 and mine.trading == 1)
+    let other = heard.by_target.get(Uuid { least: 7 }) else panic("lost the second target")
+    assert(other.trading == 6 and other.weighted() == 6 and heard.by_target.get(Uuid {}) == none)
+    return "{heard.by_target.len()} targets, score {mine.weighted()}."
+}
+
+@command("kgossip")
+pub fn gossip(ctx: RegionCtx, slot: i32) -> Text {
+    return Text.plain(match reputation_at(ctx, slot) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+// One item in a chunk about to unload. The same player comes back and can collect it
+// only after both the delay has elapsed and the stored owner has changed.
+fn dropped(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> String ! AbiError {
+    let item = Entity { raw: (try slot_of(ctx, slot)).raw }
+    let sender_id = try ctx.player_uuid(src.player()!)
+    let other = Uuid { most: 0x8123456789abcdefu64, least: 0xff22446688224466u64 }
+    let before = try DropState.read(ctx, item)
+    if stage == 0 {
+        assert(before.health == 5 and before.owner == none and before.thrower == none and before.ready_for(sender_id))
+        for edit in [DropEdit {}, DropEdit { health: some(0) }, DropEdit { health: some(32768) }, DropEdit { age: some(-32769) }, DropEdit { age: some(32768) }, DropEdit { pickup_delay: some(-1) }, DropEdit { owner: some(sender_id), pickup_delay: some(32768) }, DropEdit { owner: some(sender_id), clear_owner: true }, DropEdit { thrower: some(sender_id), clear_thrower: true }] {
+            let err(bad) = edit.apply(ctx, item) else panic("accepted an invalid edit")
+            assert(bad.name() == "bad_argument")
+        }
+        let freeze = DropEdit { health: some(11), age: some(FROZEN_AGE), pickup_delay: some(NEVER_PICKUP), owner: some(other), thrower: some(sender_id) }
+        try freeze.apply(ctx, item)
+        assert((try DropState.read(ctx, item)) == before)
+        return String("frozen.")
+    }
+    if stage == 4 {
+        assert(before.health == 11 and before.owner == none and before.thrower == some(sender_id))
+        try (DropEdit { clear_thrower: true }).apply(ctx, item)
+        return String("forgot.")
+    }
+    if stage == 5 {
+        assert(before.health == 11 and before.owner == none and before.thrower == none)
+        try (DropEdit { owner: some(other), thrower: some(sender_id) }).apply(ctx, item)
+        return String("reserved.")
+    }
+    assert(before.health == 11 and before.owner == some(other) and before.thrower == some(sender_id))
+    if stage == 3 {
+        try (DropEdit { clear_owner: true }).apply(ctx, item)
+        return String("freed.")
+    }
+    if stage == 1 {
+        assert(not before.will_age() and before.pickup_delay == NEVER_PICKUP)
+        assert(not before.timers_allow_merge() and not before.ready_for(other))
+        try (DropEdit { age: some(0), pickup_delay: some(5) }).apply(ctx, item)
+        return String("resumed.")
+    }
+    assert(before.age > 0 and before.timers_allow_merge())
+    assert(before.ready_for(other) and not before.ready_for(sender_id))
+    try (DropEdit { owner: some(sender_id) }).apply(ctx, item)
+    return String("reassigned.")
+}
+
+@command("kitem")
+pub fn checked_drop(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> Text {
+    return Text.plain(match dropped(ctx, src, slot, stage) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
 // The sender's own handle in `slot`, and their entity's in the next.
 fn me_at(ctx: RegionCtx, src: Source, slot: i32) -> String ! AbiError {
     let player = src.player() else return String("no player.")
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
     let mine = (try entity_at(ctx, world, i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()), true)) else return String("no entity.")
+    let block = block_at(position(at)) else return String("no block.")
+    assert(try owns_location(ctx, at))
+    assert(try owns_block(ctx, world, block))
+    assert(try owns_entity(ctx, mine))
+    let bounds = block_bounds(block)
+    let first = (try nearest(ctx, world, bounds, position(at))) else return String("nobody here.")
+    assert(first.entity == mine.raw)
+    assert((try entities(ctx, world, bounds)).len() >= 1)
+    for r in [-1, 16] {
+        let err(bad) = owns_chunk(ctx, world, 0, 0, r) else return String("accepted the radius.")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
     try put_slot(ctx, slot, player.raw, 0, 0)
     try put_slot(ctx, slot + 1, mine.raw, 0, 0)
     return String("found.")
@@ -221,6 +318,8 @@ pub fn got(ctx: RegionCtx, m: Letter) ! AbiError {
     let drawn = try ctx.random_u64()
     if m.kind == 0 {
         let world = try ctx.world_by_name(String("minecraft:overworld"))
+        // A message can lend this call a chunk between two regions.
+        assert(try owns_chunk(ctx, world, m.x, m.z))
         assert((try ctx.chunk_at(world, m.x, m.z)).raw == u64.wrap(m.raw), "the chunk's handle changed")
         try ctx.block_set(world, BlockPos { x: m.x * 16 + 3, y: -50, z: m.z * 16 + 3 }, try ctx.block_state_resolve(String("minecraft:stone")), 3u32)
         try ctx.log(LOG_LEVEL_INFO, "got {m.n} in chunk {m.x} {m.z}, drew {drawn}")
@@ -232,8 +331,14 @@ pub fn got(ctx: RegionCtx, m: Letter) ! AbiError {
     }
 }
 
+fn timer_owner(raw: u64, kind: i32) -> TaskOn {
+    if kind == 0 { return TaskOn.Chunk(Chunk { raw: raw }) }
+    if kind == 1 { return TaskOn.Entity(Entity { raw: raw }) }
+    return TaskOn.Player(Player { raw: raw })
+}
+
 fn ring_later(ctx: RegionCtx, raw: u64, kind: i32, delay: i32, period: i32, n: i32) ! AbiError {
-    let on = if kind == 0 { TaskOn.Chunk(Chunk { raw: raw }) } else if kind == 1 { TaskOn.Entity(Entity { raw: raw }) } else { TaskOn.Player(Player { raw: raw }) }
+    let on = timer_owner(raw, kind)
     var captures = List<u8>()
     put_i32_le(mut captures, n)
     _ = try schedule(ctx, on, u32.wrap(delay), u32.wrap(period), Ring.callback(), captures)
@@ -254,18 +359,66 @@ pub fn ring(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "ring {i32_le(captures, 0)}, drew {drawn}")
 }
 
+// Slot n holds the handle the command got, independently of the bytes the task receives.
+fn watch_on(ctx: RegionCtx, on: TaskOn, delay: i32, period: i32, n: i32) ! AbiError {
+    var captures = List<u8>()
+    put_i32_le(mut captures, n)
+    captures.extend([0u8, 255, 0])
+    let watched = try schedule_until_leave(ctx, on, u32.wrap(delay), u32.wrap(period), Pulse.callback(), Departed.callback(), captures)
+    try put_slot(ctx, n, watched.raw, 0, 0)
+}
+
+@command("kwatch")
+pub fn watch(ctx: RegionCtx, slot: i32, kind: i32, delay: i32, period: i32, n: i32) -> Text ! Text {
+    let held = try slot_of(ctx, slot)
+    let on = if kind == 3 { TaskOn.Global } else { timer_owner(held.raw, kind) }
+    return said("set", match watch_on(ctx, on, delay, period, n) { ok => none, err(e) => some(e) })
+}
+
+@command("kunwatch")
+pub fn unwatch(ctx: RegionCtx, n: i32) -> Text ! Text {
+    let watched = Task { raw: (try slot_of(ctx, n)).raw }
+    try ctx.task_cancel(watched)
+    assert(not (try ctx.task_queued(watched)))
+    return Text.plain("cancelled.")
+}
+
+fn watch_number(captures: List<u8>) -> i32 {
+    assert(captures.len() == 7 and captures[4] == 0 and captures[5] == 255 and captures[6] == 0)
+    return i32_le(captures, 0)
+}
+
+@task
+pub fn pulse(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    assert(((ctx.token >> 56) & 15) == u64(SCOPE_REGION))
+    let n = watch_number(captures)
+    assert((try ctx.task_current()).raw == (try slot_of(ctx, n)).raw)
+    try ctx.log(LOG_LEVEL_INFO, "pulse {n}.")
+}
+
+@task
+pub fn departed(ctx: GlobalCtx, captures: List<u8>) ! AbiError {
+    assert(((ctx.token >> 56) & 15) == u64(SCOPE_GLOBAL))
+    let n = watch_number(captures)
+    let held = try unpack_slot(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "slot {n}"))
+    let watched = try ctx.task_current()
+    assert(watched.raw == held.raw and not (try ctx.task_queued(watched)))
+    try ctx.log(LOG_LEVEL_INFO, "left {n}.")
+}
+
 // Spawns an entity and, before it's in the world, keeps `n` on it, sends it a letter and sets a
 // timer on it.
 fn spawn_at(ctx: RegionCtx, src: Source, kind: i32, x: i32, y: i32, z: i32, n: i32) -> String ! AbiError {
     let player = src.player() else return String("no player.")
     let world = World { raw: (try ctx.player_location(player)).world }
-    let names: List<str> = ["minecraft:pig", "minecraft:item", "minecraft:armor_stand", "minecraft:marker", "minecraft:text_display", "minecraft:tnt", "minecraft:ender_dragon", "minecraft:pig"]
-    let nbt: List<str> = ["\{NoAI:1b\}", "\{Item:\{id:\"minecraft:stone\",count:1\}\}", "\{\}", "\{\}", "\{\}", "\{fuse:200s\}", "\{NoAI:1b\}", "\{NoAI:1b,UUID:[I;1,2,3,4]\}"]
+    let names: List<str> = ["minecraft:pig", "minecraft:item", "minecraft:armor_stand", "minecraft:marker", "minecraft:text_display", "minecraft:tnt", "minecraft:ender_dragon", "minecraft:pig", "minecraft:item"]
+    let nbt: List<str> = ["\{NoAI:1b\}", "\{Item:\{id:\"minecraft:stone\",count:1\}\}", "\{\}", "\{\}", "\{\}", "\{fuse:200s\}", "\{NoAI:1b\}", "\{NoAI:1b,UUID:[I;1,2,3,4]\}", "\{\}"]
     let i = usize.wrap(kind)
     let entity = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(names[i])), Vec3 { x: f64(x) + 0.5, y: f64(y), z: f64(z) + 0.5 }, to_bytes(parse_snbt(nbt[i])!))
     try keep_on(ctx, 1, entity.raw, n)
     try post(ctx, Held { raw: entity.raw, x: 0, z: 0 }, 1, 0, n)
     try ring_later(ctx, entity.raw, 1, 3, 0, n)
+    if kind == 8 { try watch_on(ctx, TaskOn.Entity(entity), 3, 0, 68) }
     return String("spawned.")
 }
 
@@ -442,6 +595,9 @@ fn saved(rig: mut Rig) {
 // The far chunk, which only a player there or a ticket loads.
 const FAR: i32 = 256
 
+// The pig that outlives the server that has the plugin.
+const LASTING: str = "\{NoAI:1b,PersistenceRequired:1b,UUID:[I;5,6,7,8]\}"
+
 fn chunk_mail(rig: mut Rig, steve: usize) {
     _ = logged(mut rig)
     // A chunk of the sender's own region.
@@ -483,19 +639,24 @@ fn chunk_records(rig: mut Rig, dir: String, steve: usize) {
     wait_chunk(mut rig, FAR, 0, true)
     expect(mut rig, steve, String("kkeep 1 0 5"), String("kept."))
     expect(mut rig, steve, String("ktimer 1 0 1 5 6"), String("set."))
+    runs(mut rig, steve, String("kwatch 1 0 1 5 66"), String("set."))
     expect(mut rig, steve, String("klook 1 0"), String("saved 5, session 5."))
     let here = logged(mut rig)
     check(heard(here, String("ring 6")) >= 3, "the chunk's task: {here}")
+    check(heard(here, String("pulse 66.")) >= 3 and heard(here, String("left ")) == 0, "watching the chunk: {here}")
     saved(mut rig)
     check(files(dir, "chunks") == 1, "the chunk's saved files: {files(dir, "chunks")}")
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
-    _ = logged(mut rig)
+    rig.tick_n(2)
+    let unloaded = logged(mut rig)
+    check(heard(unloaded, String("left 66.")) == 1, "the chunk unloaded: {unloaded}")
     go(mut rig, steve, "{FAR * 16 + 8}.5 -60 8.5")
     wait_chunk(mut rig, FAR, 0, true)
     expect(mut rig, steve, String("klook 1 0"), String("saved 5, session none."))
     let back = logged(mut rig)
     check(heard(back, String("ring 6")) == 0, "an unloaded chunk's task went on: {back}")
+    check(heard(back, String("pulse ")) == 0 and heard(back, String("left ")) == 0, "the chunk reloaded: {back}")
     expect(mut rig, steve, String("kdrop 1 0"), String("dropped."))
     expect(mut rig, steve, String("klook 1 0"), String("saved none, session none."))
     go(mut rig, steve, String("0.5 -60 0.5"))
@@ -526,24 +687,41 @@ fn entity_records(rig: mut Rig, dir: String, steve: usize) {
     rig.console("summon armor_stand 5.5 -60 7.5 \{Tags:[\"brief\"]\}")
     rig.tick_n(2)
     expect(mut rig, steve, String("kfind 8 5 -60 7"), String("found."))
+    // Only the first watch should survive until the stand goes. The second runs to
+    // completion, the third is cancelled after it commits and the fourth has no owner.
+    runs(mut rig, steve, String("kwatch 8 1 2000 0 61"), String("set."))
+    runs(mut rig, steve, String("kwatch 8 1 1 0 62"), String("set."))
+    runs(mut rig, steve, String("kwatch 8 1 2000 3 63"), String("set."))
+    runs(mut rig, steve, String("kunwatch 63"), String("cancelled."))
+    runs(mut rig, steve, String("kwatch 8 3 1 0 64"), String("error -1."))
     expect(mut rig, steve, String("kmail 8 1 3 10"), String("sent."))
     let there = logged(mut rig)
     check(heard(there, String("got 10")) == 1, "an armour stand's message: {there}")
+    check(heard(there, String("pulse 62.")) == 1 and heard(there, String("pulse ")) == 1 and heard(there, String("left ")) == 0, "the stand's one-shot: {there}")
     runs(mut rig, steve, String("kmail 8 1 3 11"), String("sent."))
-    check(heard(logged(mut rig), String("got 11")) == 0, String("the message came in the tick it was sent in"))
+    var gone = logged(mut rig)
+    check(heard(gone, String("got 11")) == 0, String("the message came in the tick it was sent in"))
     rig.console(String("kill @e[tag=brief]"))
-    rig.tick_n(20)
-    let gone = logged(mut rig)
+    rig.tick()
+    gone.extend(logged(mut rig))
+    check(heard(gone, String("left ")) == 0, "a callback ran during owner cleanup: {gone}")
+    rig.tick()
+    gone.extend(logged(mut rig))
+    check(heard(gone, String("left 61.")) == 1, "no callback the tick after cleanup: {gone}")
+    rig.tick_n(18)
+    gone.extend(logged(mut rig))
+    check(heard(gone, String("left ")) == 1 and heard(gone, String("pulse ")) == 0, "the stand's watches: {gone}")
     check(heard(gone, String("got 11")) == 0, "a message to an armour stand that's gone: {gone}")
 
     // A killed pig's records and its task go with it, off the disk too.
     rig.console(String("kill @e[tag=doomed]"))
     rig.tick_n(40)
-    _ = logged(mut rig)
+    let dying = logged(mut rig)
+    check(heard(dying, String("left ")) == 0, "a task without a watch: {dying}")
     rig.tick_n(20)
     let dead = logged(mut rig)
     check(dead.is_empty(), "a dead pig's task: {dead}")
-    for line in ["kkeep 2 1 1", "klook 2 1", "kdrop 2 1", "kmail 2 1 0 1", "ktimer 2 1 1 0 1"] {
+    for line in ["kkeep 2 1 1", "klook 2 1", "kdrop 2 1", "kmail 2 1 0 1", "ktimer 2 1 1 0 1", "kwatch 2 1 1 0 64"] {
         expect(mut rig, steve, String(line), String("error -3."))
     }
     saved(mut rig)
@@ -555,22 +733,29 @@ fn dimension_change(rig: mut Rig, dir: String, steve: usize) {
     expect(mut rig, steve, String("kfind 3 5 -60 9"), String("found."))
     expect(mut rig, steve, String("kkeep 3 1 12"), String("kept."))
     expect(mut rig, steve, String("ktimer 3 1 1 5 13"), String("set."))
+    runs(mut rig, steve, String("kwatch 3 1 1 5 65"), String("set."))
     rig.console(String("execute in minecraft:the_nether run forceload add 0 0"))
     rig.tick_n(40)
     rig.console(String("execute in minecraft:the_nether run setblock 5 100 5 minecraft:stone"))
     rig.console(String("execute in minecraft:the_nether run fill 4 101 4 8 103 8 minecraft:air"))
     rig.console(String("execute in minecraft:the_nether run tp @e[tag=traveller] 5.5 101 5.5"))
     rig.tick_n(5)
-    _ = logged(mut rig)
+    let crossing = logged(mut rig)
+    check(heard(crossing, String("left ")) == 0, "the traveller changed dimension: {crossing}")
     rig.tick_n(20)
     let lines = logged(mut rig)
     check(heard(lines, String("ring 13")) >= 3, "the task of a pig in the nether: {lines}")
+    check(heard(lines, String("pulse 65.")) >= 3 and heard(lines, String("left ")) == 0, "the watch followed the pig: {lines}")
     go(mut rig, steve, String("6.5 101 6.5"), some(String("minecraft:the_nether")))
     rig.tick_n(20)
     expect(mut rig, steve, String("kfind 3 5 101 5"), String("found."))
     expect(mut rig, steve, String("klook 3 1"), String("saved 12, session 12."))
+    let still = logged(mut rig)
+    check(heard(still, String("left ")) == 0, "the traveller was still alive: {still}")
     rig.console(String("kill @e[tag=traveller]"))
     rig.tick_n(30)
+    let death = logged(mut rig)
+    check(heard(death, String("left 65.")) == 1, "the traveller died: {death}")
     saved(mut rig)
     check(files(dir, "entities") == 0, "saved files after the traveller died: {files(dir, "entities")}")
     rig.console(String("execute in minecraft:the_nether run forceload remove 0 0"))
@@ -585,11 +770,32 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     summon(mut rig, "sleeper", "{far}.5 -60 5.5")
     expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
     expect(mut rig, steve, String("kkeep 4 1 14"), String("kept."))
+    let who = "[I;-1,-2,-3,4]"
+    let rows = [
+        "\{Target:{who},Type:'major_negative',Value:2\}",
+        "\{Target:{who},Type:'minor_negative',Value:3\}",
+        "\{Target:{who},Type:'minor_positive',Value:26\}",
+        "\{Target:{who},Type:'major_positive',Value:4\}",
+        "\{Target:{who},Type:'trading',Value:1\}",
+        "\{Target:[I;0,0,0,7],Type:'trading',Value:6\}",
+    ]
+    rig.console("summon villager {far}.5 -60 12.5 \{NoAI:1b,Tags:['sleeper'],Gossips:[{rows.join(",")}]\}")
+    let drop_x = FAR * 16 + 12
+    rig.console("summon item {drop_x}.5 -60 12.5 \{Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Item:\{id:'minecraft:brick',count:1,components:\{'minecraft:custom_data':\{kept:718\}\}\}\}")
+    rig.tick_n(2)
+    expect(mut rig, steve, String("kgossip 4"), String("error -1."))
+    expect(mut rig, steve, "kfind 10 {far} -60 12", String("found."))
+    expect(mut rig, steve, String("kgossip 10"), String("2 targets, score 34."))
+    expect(mut rig, steve, String("kitem 4 0"), String("error -1."))
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 0"), String("frozen."))
     expect(mut rig, steve, String("ktimer 4 1 1 5 15"), String("set."))
+    runs(mut rig, steve, String("kwatch 4 1 2000 0 67"), String("set."))
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
     rig.tick_n(5)
-    _ = logged(mut rig)
+    let unloaded = logged(mut rig)
+    check(heard(unloaded, String("left 67.")) == 1 and heard(unloaded, String("pulse ")) == 0, "the sleeper unloaded: {unloaded}")
     // An entity that isn't loaded is as one that's gone, whatever the flags.
     expect(mut rig, steve, String("kmail 4 1 2 16"), String("error -3."))
     check(tickets(rig) == 0, String("a message to an entity took a ticket"))
@@ -597,14 +803,28 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     wait_chunk(mut rig, FAR, 0, true)
     rig.tick_n(20)
     expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
+    expect(mut rig, steve, "kfind 10 {far} -60 12", String("found."))
+    expect(mut rig, steve, String("kgossip 10"), String("2 targets, score 34."))
     expect(mut rig, steve, String("klook 4 1"), String("saved 14, session none."))
     let lines = logged(mut rig)
     check(heard(lines, String("ring 15")) == 0, "an unloaded pig's task went on: {lines}")
+    check(heard(lines, String("pulse ")) == 0 and heard(lines, String("left ")) == 0, "the sleeper returned: {lines}")
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 1"), String("resumed."))
+    // Freed, then without its thrower, then reserved as before.
+    expect(mut rig, steve, String("kitem 9 3"), String("freed."))
+    expect(mut rig, steve, String("kitem 9 4"), String("forgot."))
+    expect(mut rig, steve, String("kitem 9 5"), String("reserved."))
+    go(mut rig, steve, "{drop_x}.5 -60 12.5")
+    expect(mut rig, steve, String("kitem 9 2"), String("reassigned."))
+    let took = answer(mut rig, String("execute if items entity Steve container.* brick[custom_data~\{kept:718\}]"))
+    check(took.contains("Test passed"), "the owner collecting the same item after a reload: {took}")
+    expect(mut rig, steve, String("kitem 9 2"), String("error -3."))
     // Discarded, not killed, it's gone for good all the same.
     rig.console("tp @e[tag=sleeper] {far}.5 -200 5.5")
     rig.tick_n(40)
     saved(mut rig)
-    check(files(dir, "entities") == 0, "saved files after the sleeper fell out of the world: {files(dir, "entities")}")
+    check(files(dir, "entities") == 0, "saved files after the sleepers fell out of the world: {files(dir, "entities")}")
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
 }
@@ -623,6 +843,27 @@ fn same_call_spawns(rig: mut Rig, steve: usize) {
         rig.console(String("kill @e[type=!player]"))
         rig.tick_n(30)
     }
+}
+
+// A call saves records on what it spawns before its world adds it, which discards an item entity
+// with no item. They go with the rest once it hasn't come for 30 seconds (CAL-2746).
+fn discarded_spawn(rig: mut Rig, dir: String, steve: usize) {
+    rig.console(String("kill @e[type=item]"))
+    runs(mut rig, steve, String("kspawn 8 9 -60 9 35"), String("spawned."))
+    rig.tick_n(20)
+    let there = answer(mut rig, String("execute if entity @e[type=item]"))
+    check(there.contains("Test failed"), "an item entity with no item: {there}")
+    saved(mut rig)
+    check(files(dir, "entities") == 1, "the discarded item's saved files at first: {files(dir, "entities")}")
+    let waiting = logged(mut rig)
+    check(heard(waiting, String("left ")) == 0 and heard(waiting, String("pulse ")) == 0, "the spawn can still arrive: {waiting}")
+    rig.tick_n(600)
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "the discarded item's saved files: {files(dir, "entities")}")
+    var lines = waiting
+    lines.extend(logged(mut rig))
+    check(heard(lines, String("left 68.")) == 1 and heard(lines, String("pulse ")) == 0, "the spawn never arrived: {lines}")
+    check(heard(lines, String("got 35")) == 0 and heard(lines, String("ring 35")) == 0, "the discarded item's message and task: {lines}")
 }
 
 // A player's entity is the player to the services, by their own handle or their entity's.
@@ -650,10 +891,20 @@ fn pearl_leaves(rig: mut Rig, dir: String, steve: usize) {
     expect(mut rig, steve, String("kfind 8 4 -58 4"), String("found."))
     expect(mut rig, steve, String("kkeep 8 1 34"), String("kept."))
     expect(mut rig, steve, String("klook 8 1"), String("saved 34, session 34."))
+    // The player and the player's entity follow the same session. Neither watch
+    // belongs to a later connection, even one with the same UUID.
+    runs(mut rig, steve, String("kwatch 6 2 2000 0 69"), String("set."))
+    expect(mut rig, steve, String("kwatch 7 1 1 5 70"), String("set."))
+    let playing = logged(mut rig)
+    check(heard(playing, String("pulse 70.")) >= 3 and heard(playing, String("left ")) == 0, "before logout: {playing}")
     rig.net.close(rig.clients[steve].conn)
     rig.clients[steve].closed = true
     rig.settle()
+    let closing = logged(mut rig)
+    check(heard(closing, String("left ")) == 0, "a callback ran while closing the connection: {closing}")
     rig.tick_n(20)
+    let quit = logged(mut rig)
+    check(heard(quit, String("left 69.")) == 1 and heard(quit, String("left 70.")) == 1 and heard(quit, String("left ")) == 2, "both player handles: {quit}")
     check(rig.server.chunk_full_for_test(0, 0, 0), String("the pearl's chunk went"))
     let left = answer(mut rig, String("execute if entity @e[type=ender_pearl]"))
     check(left.contains("Test failed"), "the pearl stayed as its player left: {left}")
@@ -662,6 +913,8 @@ fn pearl_leaves(rig: mut Rig, dir: String, steve: usize) {
     let back = joined(mut rig, String("Steve"), 0, 0)
     expect(mut rig, back, String("kfind 8 4 -58 4"), String("found."))
     expect(mut rig, back, String("klook 8 1"), String("saved 34, session none."))
+    let again = logged(mut rig)
+    check(heard(again, String("left ")) == 0 and heard(again, String("pulse ")) == 0, "a new session: {again}")
     rig.console(String("kill @e[type=ender_pearl]"))
     rig.tick_n(5)
     saved(mut rig)
@@ -679,6 +932,7 @@ fn session(rig: mut Rig, dir: String) {
     entity_records(mut rig, dir, steve)
     dimension_change(mut rig, dir, steve)
     entity_unload(mut rig, dir, steve)
+    discarded_spawn(mut rig, dir, steve)
     same_call_spawns(mut rig, steve)
     player_entity(mut rig, dir, steve)
     pearl_leaves(mut rig, dir, steve)
@@ -696,6 +950,41 @@ fn exercise(dir: String) {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     session(mut rig, dir)
+    let alex = joined(mut rig, String("Alex"), 0, 0)
+    rig.console("summon pig 5.5 -60 5.5 {LASTING}")
+    rig.tick_n(2)
+    expect(mut rig, alex, String("kfind 2 5 -60 5"), String("found."))
+    expect(mut rig, alex, String("kkeep 2 1 36"), String("kept."))
+    saved(mut rig)
+    check(files(dir, "entities") == 1, "the lasting pig's saved files: {files(dir, "entities")}")
+    stopped(mut rig)
+    without_plugins(dir)
+}
+
+// The server run again with no plugin: what the one there was has saved of an entity still goes
+// with it (CAL-2746).
+fn without_plugins(dir: String) {
+    var tape = LiveInputs {}
+    let settings = Settings { dir: join(dir.copy(), "no-plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.before_packs_with_inputs(settings, mut tape))
+    let net = Net.new()!
+    let world = join(dir.copy(), "world-without")
+    var server = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    open_save(mut server, world)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "forceload add 0 0"] { rig.console(String(c)) }
+    wait_chunk(mut rig, 0, 0, true)
+    rig.tick_n(20)
+    rig.console("summon pig 5.5 -60 5.5 {LASTING}")
+    rig.tick_n(20)
+    saved(mut rig)
+    check(files(dir, "entities") == 1, "a living pig's saved files with no plugin: {files(dir, "entities")}")
+    rig.console(String("kill @e[type=pig]"))
+    rig.tick_n(40)
+    saved(mut rig)
+    check(files(dir, "entities") == 0, "a dead pig's saved files with no plugin: {files(dir, "entities")}")
     stopped(mut rig)
 }
 
@@ -857,7 +1146,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(KEEPER), CAPABILITIES, runtime == "wasm", "1.6"), String("building keeper needs calx"))
+            check(build_plugin(dir.copy(), ID, String(KEEPER), CAPABILITIES, runtime == "wasm", "1.159"), String("building keeper needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

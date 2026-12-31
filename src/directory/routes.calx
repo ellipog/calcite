@@ -2,12 +2,13 @@
 /// answers every route shares. Nothing here touches the store, the network or the clock.
 ///
 /// The signed documents and blobs are public and cached: `GET /keys.json` and `GET /index.json`
-/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes, but only
-/// by the client, since the service counts each blob it serves whole as a download. `HEAD` of a
-/// blob gives its length from the store's catalog without reading it, and isn't counted. Everything under
-/// `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request gets
+/// for a minute, with gzip for a client that takes it, and `GET /blobs/<sha256>.calcite` for a
+/// year, since a blob never changes, but only by the client, since the service counts a blob it
+/// serves whole as a download, once per `downloader` in `DOWNLOAD_DAYS` days. `HEAD` of a blob gives
+/// its length from the store's catalog, 404 when its file is gone, and isn't counted.
+/// Everything under `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request gets
 /// `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language` asks
-/// for, of the five Calcite speaks. Past the service's caps on calls to the sign-in provider
+/// for, of the nine Calcite speaks. Past the service's caps on calls to the sign-in provider
 /// and on requests with no account waiting for the store, a request is refused with `busy`
 /// (503) and a `Retry-After`.
 ///
@@ -16,31 +17,60 @@
 /// `same-origin`, and its `X-Form-Token` is the session's form token. CI uploads carry a token of
 /// their own instead of a session.
 ///
-/// Writes other than uploads take a JSON object of at most `BODY_MAX` bytes. `ACCOUNT` is
-/// `{"provider": "github", "account_id": "<digits>"}`.
+/// Unless stated otherwise, writes other than uploads take a JSON object of at most
+/// `BODY_MAX` bytes. `ACCOUNT` is `{"provider": "github", "account_id": "<digits>"}`.
 ///
 /// - `POST /api/v1/ids/<id>/handover`: `{"to": ACCOUNT}`.
 /// - `PUT /api/v1/ids/<id>/ci-repositories`: `{"repositories": [<repository ID>, ...]}`.
 /// - `POST /api/v1/admin/reviews/<sha256>`: `{"decision": "approve" | "reject", "official":
-///   BOOL, "feedback": TEXT}`, where `official` confirms a port official and is false when left
-///   out, and `feedback`, kept for the publisher and the admins, is none when left out or empty.
-///   It's refused with `bad_feedback` (400) when the store can't keep it.
-/// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
-///   "account_compromised" | "bad_faith"}`.
+///   BOOL, "feedback": TEXT, "publisher": ACCOUNT, "staged_at"}`, where `official` confirms a port
+///   official and is false when left out, and `feedback`, kept for the publisher and the admins, is
+///   none when left out or empty. It's refused with `bad_feedback` (400) when the store can't keep
+///   it. `publisher` and `staged_at` are the upload's as the admin saw them, given together: another
+///   account can withdraw or send the same bytes meanwhile, and then nothing is decided and it's
+///   refused with `changed` (409).
+/// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"from": ACCOUNT, "to": ACCOUNT, "reason":
+///   "account_lost" | "account_compromised" | "bad_faith"}`, `from` being its owner as the admin saw
+///   it: it's refused with `changed` (409) when that's another account now. It answers `{"changed":
+///   true, "from", "to"}`, each an `ACCOUNT` with its `login` and `verified`.
+/// - `GET /api/v1/admin/uploads/<sha256>`: `{"upload": DETAILS}`.
+/// - `GET /api/v1/admin/ids/<id>`: `{"id", "owner", "releases": [RELEASE, ...], "more"}`, its uploads,
+///   newest first, whatever became of them. `owner` is an `ACCOUNT` with its `login` and `verified`,
+///   or null before the first approval. `RELEASE` is `REVIEW` with `publisher`, `staged_at`,
+///   `decided_at`, `official`, `published_at`, `revoked_at`, `revoked_reason`, `taken_down` and
+///   `by_creator`, as `DETAILS` has them.
+/// - `GET /api/v1/admin/creators/github/<account ID>`, or `/@<login>` as for `verified` below:
+///   `{"account": ACCOUNT, "login", "verified", "plugins": [{"id", "owned", "published",
+///   "pending"}, ...], "more"}`, the plugins they own or have an upload in review for, with how many
+///   releases are published and how many of their uploads wait.
 /// - `POST /api/v1/admin/revoke/<sha256>`: no body, or `{"reason"}`, kept with the revoke. The
 ///   release is withdrawn and its bytes are kept.
 /// - `POST /api/v1/admin/takedown/<sha256>`: `{"reason"}`. The release is withdrawn as a revoke
 ///   withdraws it, or stays withdrawn when it was revoked, its bytes are removed, and the same
-///   bytes are never kept again (CAL-2284).
-/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...], "event": EVENT}`, `event` left out
-///   or null for none, as `plugin.directory_featured` reads it, refused with `bad_shelves` (400)
-///   and what's wrong. `GET /api/v1/featured` gives `{"shelves", "event"}` as set last.
+///   bytes are never kept again (CAL-2284). While the storage of its public bytes is away, their
+///   removal is tried again until they're gone.
+/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...], "event": EVENT, "set_at"}`, `event`
+///   left out or null for none, as `plugin.directory_featured` reads it, refused with
+///   `bad_shelves` (400), what's wrong, and as `field` the part it's wrong in, `shelves.` and a
+///   place from 0, or `event`. It replaces everything, so `set_at` is the one `GET` of the same
+///   address gave with `{"shelves", "event", "set_at"}`, null before anything was set, and it's
+///   refused with `changed` (409) when it has been set since. It answers `{"changed": true,
+///   "set_at"}`. `GET /api/v1/featured` gives anyone `{"shelves", "event"}`.
+/// - `GET /api/v1/admin/plugins?q=<text>`: `{"plugins": [FOUND, ...], "more"}`, the listed plugins
+///   and Mod Ports with every word of the text in their name, ID, creator, summary or tags. A `FOUND` has `id`,
+///   `name`, `summary`, `version`, `port`, `downloads` and `creator`, an `ACCOUNT` with its `login`
+///   and `name`, null when the directory has none, and `verified`.
+/// - `PUT` and `DELETE /api/v1/admin/verified/github/<account ID>`, or `/@<login>` for the account
+///   that last signed in with that login: `{"verified", "changed", "account": ACCOUNT, "login"}`.
+///   A login nobody has here is refused with `unknown_login` (404), and one that several accounts
+///   have with `shared_login` (409), since a login can be renamed and taken by somebody else.
 /// - `POST /api/v1/admin/webhooks`: `{"name", "url", "events": [TYPE, ...]}`, which answers 201
 ///   with `{"hook": HOOK, "secret"}`, the only time the secret is given, or is refused with
 ///   `bad_webhook` (400) and what's wrong. `POST .../webhooks/<id>/rotate` gives a new secret as
 ///   `{"secret"}`, `.../pause` and `.../resume` pause and resume it, `.../retry` takes
 ///   `{"event": ID}` and tries a delivery that's waiting for a Retry once more, and `DELETE
-///   .../webhooks/<id>` deletes it and its deliveries.
+///   .../webhooks/<id>` deletes it and its deliveries. `GET /api/v1/admin/webhooks` takes
+///   `?limit=<n>`, how many deliveries and events it gives.
 ///
 /// Writes to the featured shelves and the decisions with feedback take up to `LONG_BODY_MAX`
 /// bytes. A write that changes something answers `{"changed": true}`, and one that changes
@@ -54,7 +84,11 @@
 /// `GET /api/v1/uploads/<sha256>` gives the same, with `"feedback"` (the text an admin gave with
 /// its decision, or null), to the publisher the store holds it for: the plugin ID's owner for an
 /// upload from one of the ID's CI repositories, or once the owner has sent the same bytes, and
-/// otherwise its uploader. An upload the store refuses gets `refused`
+/// otherwise its uploader. `DELETE /api/v1/uploads/<sha256>` takes it back while it's pending
+/// (CAL-3352), for that publisher or the ID's owner, and answers `{"withdrawn": true}`: its bytes
+/// are removed, and can be uploaded again, and a publisher with no draft of the ID and nothing of
+/// it approved gets one that says what the upload did. It's refused with `decided` (409) once an admin has
+/// decided it, and is `not_found` (404) for anyone else. An upload the store refuses gets `refused`
 /// (409) with `"reasons"`, the list of what keeps it out. `REVIEW` is `{"id", "version",
 /// "sha256", "state"}`, `state` being `pending`, `approved` or `rejected`. Pages take
 /// `?after=<key>&limit=<n>` and give `next`, the `after` of the next page, or null on the last:
@@ -65,11 +99,23 @@
 ///   is signed.
 /// - `GET /api/v1/uploads`: `{"uploads": [UPLOAD, ...], "next"}`, by SHA-256, the uploads the
 ///   store holds for the signed-in publisher, as `GET /api/v1/uploads/<sha256>` gives each, for
-///   the creator pages (CAL-1931).
+///   the creator pages (CAL-1931). The approved releases of the plugins they own are there too when
+///   another account uploaded them (CAL-3362), without the `feedback` that account got, its CI run
+///   and the notes and tag it sent.
 /// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
+///   Each release adds `"co_creators": [ACCOUNT, ...]` when anyone has accepted a credit for
+///   this plugin. Credits are unsigned and grant no rights to edit or publish.
+/// - `GET /api/v1/search?q=<text>&limit=<n>`: `{"as_of", "listings": [LISTING, ...], "more"}`, the
+///   newest release of each plugin ID with every word of the text in its name, ID, creator,
+///   summary or tags (CAL-3663). One whose name or ID is the text comes first, then matches in the
+///   name, ID or creator, then the rest, each with the most downloaded first. It gives
+///   at most `limit`, up to 50, with no pages, and `more` is whether it left any out.
 ///
-/// `GET /api/v1/admin/decisions` gives `{"decided": [DETAILS, ...]}`, the reviews decided last,
-/// newest first, and `GET /api/v1/admin/webhooks` gives `{"hooks": [HOOK, ...], "deliveries":
+/// A page of any site may read what `Route.any_site` names from a browser (CAL-3663): the signed
+/// documents and the reads that need no account. Nothing that takes a session or a key is among them.
+///
+/// `GET /api/v1/admin/decisions` gives `{"decided": [DETAILS, ...]}`, the reviews decided or
+/// withdrawn last, newest first, and `GET /api/v1/admin/webhooks` gives `{"hooks": [HOOK, ...], "deliveries":
 /// [DELIVERY, ...], "events": [EVENT, ...]}`, as `directory.webhooks` words them.
 ///
 /// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME},
@@ -85,17 +131,66 @@
 /// `pixels` is how wide it is in pixels of its own when it's pixel art, and null when it isn't.
 /// `DETAILS` is `REVIEW` with what an admin reviews it by: `{..., "size", "route", "ci", "entry",
 /// "notes", "publisher": ACCOUNT, "staged_at", "decided_by", "decided_at", "feedback", "official",
-/// "published_at", "revoked_at", "revoked_by", "revoked_reason", "taken_down", "release_notes",
+/// "published_at", "revoked_at", "revoked_by", "revoked_reason", "taken_down", "by_creator", "release_notes",
 /// "tag"}`, and `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry", "staged_at",
-/// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "release_notes",
-/// "tag"}`, `DETAILS` without what only admins read.
+/// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "by_creator", "another_owns",
+/// "own_upload", "release_notes", "tag"}`, `DETAILS` without what only admins read, whether another
+/// account owns the plugin ID now, as then only that one can take the release out, and whether the
+/// publisher uploaded it, rather than another account before a hand-over.
 /// `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came from or null, `entry`
 /// the inspection's unsigned entry, `notes` the inspection's notes, `revoked_by` the admin who
-/// revoked it or took it down, `revoked_reason` their reason, `taken_down` whether it was taken
-/// down, `release_notes` and `tag` the release notes and Git tag its publisher sent with it, and
+/// revoked it or took it down, or the owner who took it out of the store, `revoked_reason` an admin's
+/// reason, `taken_down` whether it was taken down, `by_creator` whether its owner took it out
+/// (CAL-3353), `release_notes` and `tag` the release notes and Git tag its publisher sent with it, and
 /// the rest null until they apply. For admins, `publisher`, `decided_by` and `revoked_by` each add
 /// whether that account is `verified`, and the `login` it last signed in with, when the directory
 /// has one.
+///
+/// `GET /api/v1/forum/status` gives `{"mode":"off"}`, `"read_only"` or `"on"`. Off (the default)
+/// refuses other forum routes with `not_found` (404). Read-only refuses every forum write
+/// with `forum_read_only` (403), including moderation. The mode is set at service start.
+///
+/// Posts are public. Signed-in readers also see their votes and saved threads. Other than
+/// status, forum answers are for the directory's own pages only. Each write takes up to
+/// `LONG_BODY_MAX` bytes so an edit can include both versions of a post.
+///
+/// - `GET /api/v1/forum`: `{"threads": [THREAD, ...], "next", "viewer_blocked"}`, newest activity first.
+///   Filters are `area` (general, guide or release outside a plugin), `plugin`, `version`, `kind`,
+///   `q` (3 to 200 characters) and `filter` (solved, unanswered, mine, following, reported,
+///   hidden or blocked). Mine and following need a session. Reported, hidden and blocked need
+///   an admin. Blocked returns `blocked_accounts` (accounts with logins) and an empty thread list.
+/// - `GET /api/v1/forum/<thread>`: `{"thread": THREAD, "replies": [POST, ...], "next", "viewer_blocked"}`.
+///   Both reads take an opaque `after` from `next`, and `limit` from 1 to 50, default 20.
+/// - `POST /api/v1/forum`: `{"area", "kind", "plugin", "version", "title", "body", "nonce"}` for a
+///   question, discussion, suggestion or comment. A title takes up to 110 characters and is
+///   empty for a comment. A post or reply takes up to 4000 characters, 100 lines and two
+///   consecutive blank lines. Admins can also send `{"action","provider":"github","account_id"}`
+///   with `block`, `unblock` or `erase_account` and a GitHub ID as decimal text. Erasure removes posts,
+///   votes, saves, reports and rate history even for an account with no surviving posts. A
+///   moderation block stays in effect until an admin explicitly lifts it.
+/// - `POST /api/v1/forum/<thread>`: `{"action": "reply", "body", "nonce"}` to reply. A new thread
+///   or reply answers `{"id"}`. Give each a nonce of 8 to 64 ASCII letters, digits, hyphens or
+///   underscores. Keep it when retrying. Other actions answer `{"changed": BOOL}`, false when
+///   already done. `edit` takes `post`, `original` and `body`, `solve` takes `post` and `enabled`,
+///   `vote` and `follow` (save) take `enabled`, `report` takes `post` and `reason` (1 to 300
+///   characters). Authors and admins may `delete` with `post`. The first post's ID is the thread's.
+///   Admins may `lock` a thread with `enabled`, `moderate` a post (true hides) or `block` its author
+///   with `post` and `enabled`. `dismiss` clears reports for a `post`. `hide_all` and `erase_account`
+///   apply to every post by the author of `post`. When an author deletes a reported post, only
+///   admins can still see the author and snapshots, until dismissal or permanent erasure.
+///
+/// `POST` has `id`, `author`, `body`, `created_at`, `edited_at`, `developer` and `deleted`. `THREAD` adds
+/// `title`, `area`, `plugin`, `version`, `kind`, `replies`, `updated_at`, `solution`, `votes`, `voted`,
+/// `following` and `locked`. Admins also see `archived` on threads, `moderation_post` for reports or
+/// hidden posts, and `hidden`, `blocked`, `protected`, `reported`, `report_count` and `reports` (up to
+/// 20 recent reasons and snapshots) on posts. Report webhooks carry IDs, plugin and count only.
+///
+/// Each account may make 20 changes a minute. For seven days from its first post, it may post
+/// 5 times an hour and 20 a day, then 30 an hour and 100 a day. Of the shared 20 posts per
+/// minute and 200 per hour, new contributors can use up to half. Posts from admins and blocked
+/// accounts do not count toward shared limits. Moderation is exempt. A stale edit returns
+/// `changed` (409). A personal limit returns `rate_limited`, a shared one `forum_full`
+/// (both 429 with `Retry-After`).
 ///
 /// Images (CAL-1954) need the settings' `[media]`, and are refused with `media_off` (404)
 /// without it. Each is sent as its file's bytes, at most 2 MiB for an icon and 8 MiB for a
@@ -125,8 +220,9 @@
 /// - `POST /api/v1/admin/media/<sha256>`: `{"id", "decision": "approve" | "reject", "reason"}`,
 ///   the reason needed to reject.
 /// - `POST /api/v1/admin/media/<sha256>/takedown`: `{"reason"}`. The image leaves every
-///   listing, its files are removed, and it, and each file it was made from, can't be uploaded
-///   again.
+///   listing and the media host, its files are removed, and it, and each file it was made from,
+///   can't be uploaded again. While the storage of its public file is away, that file's removal is
+///   tried again until it's gone.
 ///
 /// `MEDIA` is `{"id", "sha256", "kind", "type": "png" | "jpg" | "webm", "width", "height", "size",
 /// "alt", "position", "focus", "pixels", "state", "reason", "url"}`, `state` being `pending`, `approved`, `rejected` or
@@ -137,26 +233,59 @@
 /// The creator pages keep the signed-in publisher's draft listings and profile in the directory
 /// (CAL-2248). They're theirs alone: nothing public shows them, and a listing still comes only
 /// from an uploaded bundle. A project write takes up to `PROJECT_BODY_MAX` bytes; a profile
-/// write takes up to `LONG_BODY_MAX`.
+/// write takes up to `BODY_MAX`.
 ///
-/// - `GET /api/v1/projects`: `{"projects": [PROJECT, ...]}`, at most 100, the newest first.
+/// - `GET /api/v1/projects`: `{"drafts": [PROJECT, ...]}`, at most 100, the newest first, each
+///   without its `description` and `translations`. They aren't named `projects`, as they were while
+///   they were whole: a page loaded before that takes a text that's missing for one that's empty,
+///   and would clear it.
+/// - `GET /api/v1/projects/<id>`: `{"project": PROJECT}`, or `not_found` (404).
 /// - `PUT /api/v1/projects/<id>`: the draft's fields, as the MCP tools' `create_project` takes
 ///   them with `kind`, or as `update_project` does with the `revision` it was read at, and
 ///   answers `{"project": PROJECT}`. It's refused with `bad_request` (400) when a field isn't one
-///   a listing takes, `project_exists` (409) when the ID has a draft or the publisher has 100,
-///   `revision_conflict` (409) when the draft changed since that revision, and `not_found` (404)
-///   when there's none to update. Any field but `kind` and `name` sent as null is cleared.
-/// - `DELETE /api/v1/projects/<id>`: `{"removed": true}`, or `not_found` (404). Its uploads stay.
+///   a listing takes, and `field_refusal` says which and why, `project_exists` (409) when the ID
+///   has a draft or the publisher has 100, `revision_conflict` (409) when the draft changed since
+///   that revision, and `not_found` (404) when there's none to update. Any field but `kind` and
+///   `name` sent as null is cleared. An update takes a new `kind` until the publisher has a release
+///   of the ID approved.
+/// - `DELETE /api/v1/projects/<id>`: `{"removed": true}`, or `not_found` (404). The publisher's
+///   uploads of the ID in review are withdrawn with the draft, and their rejected ones leave their
+///   lists (CAL-3352). Once they have a release of it approved, only the draft goes, answered
+///   `{"removed": "draft"}`, or `approved` (409) when there's none.
+/// - `POST /api/v1/ids/<id>/removal/<sha256>` takes the approved release out of the store for good
+///   (CAL-3353), and `POST /api/v1/ids/<id>/removal` every one the ID has with its uploads in
+///   review, for the ID's owner, answered `{"removal": REMOVAL}`. A `GET` of either answers what the
+///   `POST` would do. `not_found` (404) when the ID is another's or nothing of it is left to take out.
 /// - `GET /api/v1/profile`, and `PUT` with the same: `{"profile": PROFILE}`, empty text before
 ///   one is set. A `PUT` is refused with `bad_request` (400) when a member isn't as `profile_in`
-///   takes it.
+///   takes it, and `field_refusal` says which and why.
 /// - `GET /api/v1/publishers/<provider>/<account>`, with no session: `{"publisher": ACCOUNT,
-///   "login", "profile": PROFILE}`, the publisher's public page (CAL-1930), or `not_found` (404)
-///   unless they own a plugin ID with a published release not revoked, so a profile is public
-///   only once its publisher has a listing. `login` is the one they last signed in with, or null.
+///   "login", "verified", "profile": PROFILE}`, the account's public page (CAL-1930), or
+///   `not_found` (404) unless they own a listed plugin or have accepted a credit on one.
+///   `login` is the one they last signed in with, or null.
+/// - `GET /api/v1/ids/<id>/credits` gives the plugin owner's invitations and accepted credits.
+///   `GET /api/v1/credits` gives those addressed to the signed-in account. Both answer
+///   `{"credits": [{"credit", "id", "publisher": ACCOUNT, "creator": ACCOUNT, "accepted"}, ...]}`.
+///   Each account includes `login` and `verified`. The number `credit` identifies one invitation.
+/// - `POST /api/v1/ids/<id>/credits` takes `{"login": "<GitHub login>"}` from the owner of a
+///   listed plugin. A login must name exactly one account that has signed in here, or the
+///   invitation is refused with `unknown_login` (404). Only the owner can list or send these
+///   invitations (`not_owner`, 403). Inviting oneself gets `self_invite` (409) and exceeding
+///   the limit of 8 per plugin or 100 received per account gets `credit_limit` (409).
+/// - Only the invitee can make the credit public with `POST /api/v1/credits/<credit>/accept`.
+///   Either party can decline, cancel or remove it with `DELETE /api/v1/credits/<credit>`.
+///   Other accounts get `not_found` (404). A repeated invitation or acceptance gets
+///   `credit_conflict` (409). Each successful write answers `{"changed": true}`.
 ///
-/// `PROJECT` is the draft's fields with its `id`, its `revision`, and `updated`, when it last
-/// changed. `PROFILE` is `{"name", "bio", "website", "discord", "x"}`, each text.
+/// `REMOVAL` is `{"versions", "uploads", "needed_by", "offered"}`: the versions taken out and those in
+/// review that went with them, the plugins whose newest release needs one and can use none that's
+/// left, each `{"id", "name"}`, and the version the store offers then, or null. After a `POST` whose
+/// index couldn't be signed it has `"served": false` too: they're taken out, and the index served may
+/// list them until a signing works.
+///
+/// `PROJECT` is the draft's fields with its `id`, its `revision`, `updated`, when it last
+/// changed, and `another_owns`, whether another account owns the plugin ID now. `PROFILE` is
+/// `{"name", "bio", "website", "discord", "x"}`, each text.
 ///
 /// The store's pages count each listing's page views and saves (CAL-2310), by plugin ID and
 /// Unix day only: nothing about the reader, their session, address or referrer is kept. A count
@@ -182,27 +311,36 @@
 module directory.routes
 
 import directory.blobs.{canonical_digest}
+import directory.forum.{ForumQuery, ForumResult}
 import directory.limits.{Over}
 import directory.media.{MediaKind}
 import plugin.directory_canonical.{SAFE_INTEGER}
+import plugin.directory_featured.{ShelfProblem}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
-import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverPage, HeldPlugin, Listed, MediaRow, ReviewDetails, TakenOut, Source, route_name, source_named}
+import plugin.directory_listing.{FieldProblem, NOT_TEXT, characters, field_problem, link_problem, long_text, text_problem, unknown_field}
+import plugin.directory_members.{Creator, github_login_ok}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
-import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
-import std.http.server.{Response}
+import server.i18n.{Locale, directory_account_busy, directory_bad_field, directory_bad_request, directory_busy, directory_daily, directory_forum_changed, directory_forum_forbidden, directory_forum_full, directory_forum_limited, directory_hourly, directory_not_found, directory_service_busy, directory_storage, directory_too_large}
+import std.bytes.{hex}
+import std.http.{Header}
+import std.http.server.{Request, Response}
 import std.json
 import std.json.{Json}
+import std.net.{Ip}
 import std.url.{form_decode}
+import std.zlib.{Format, compress}
 
 /// How long, in seconds, a cache may keep keys.json and index.json.
 pub const DOCUMENT_MAX_AGE: i64 = 60
-/// The most bytes the JSON body of a route other than an upload may have.
+/// How long a request the service is too busy for is asked to wait, in seconds.
+pub const BUSY_SECONDS: i64 = 10
+/// The usual limit on a JSON request body, in bytes.
 pub const BODY_MAX: usize = 16384
-/// The most bytes a decision with feedback, or the featured shelves, may have.
+/// The most bytes a forum write, a decision with feedback or the featured shelves may have.
 pub const LONG_BODY_MAX: usize = 65536
 pub const PROJECT_BODY_MAX: usize = 524288
 /// The most bytes the reason for an image's rejection or takedown, or a release's revoke or
@@ -224,12 +362,18 @@ pub enum Route {
     /// `GET /api/v1/listings`, `GET /api/v1/listings/<id>`.
     Listings
     Listing(String)
+    /// `GET` and `POST /api/v1/forum` (0) or `/api/v1/forum/<thread>` (its positive ID).
+    ForumStatus
+    Forum(i64)
+    PostForum(i64)
+    /// `GET /api/v1/search` (CAL-3663).
+    Search
     /// `POST /api/v1/listings/<id>/view` and `POST /api/v1/listings/<id>/save` (CAL-2310).
     CountView(String)
     CountSave(String)
     // A publisher's page, by provider and account.
     Publisher(String, String)
-    /// `GET /api/v1/session`: who is signed in, and the form token.
+    /// `GET /api/v1/session`: who is signed in, their login or null, and the form token.
     Session
     CreatorKeys
     IssueCreatorKey
@@ -240,20 +384,30 @@ pub enum Route {
     Callback
     SignOut
     /// `POST /api/v1/uploads?notes=<text>&tag=<tag>`, the body being the bundle and both
-    /// optional, as `valid_said` checks them; `GET /api/v1/uploads/<sha256>`, and
+    /// optional, as `valid_said` checks them; `GET` and `DELETE /api/v1/uploads/<sha256>`, and
     /// `GET /api/v1/uploads`, the signed-in publisher's.
     Upload
     UploadState(String)
+    WithdrawUpload(String)
+    /// `GET` and `POST /api/v1/ids/<id>/removal` and `/api/v1/ids/<id>/removal/<sha256>` (CAL-3353).
+    Removal(String, String?)
+    TakeOut(String, String?)
     Uploads
     /// `GET /api/v1/activity`, the signed-in publisher's (CAL-2310).
     Activity
-    /// `GET /api/v1/projects`, `PUT` and `DELETE /api/v1/projects/<id>`; `GET` and `PUT
+    /// `GET /api/v1/projects`; `GET`, `PUT` and `DELETE /api/v1/projects/<id>`; `GET` and `PUT
     /// /api/v1/profile` (CAL-2248).
     Projects
+    Project(String)
     SaveProject(String)
     RemoveProject(String)
     Profile
     SetProfile
+    /// Credits received when the ID is empty, or sent for this plugin ID by its owner.
+    Credits(String)
+    InviteCredit(String)
+    AcceptCredit(i64)
+    RemoveCredit(i64)
     /// `POST /api/v1/ci/uploads`, with the CI token as a bearer token.
     CiUpload
     /// `POST /api/v1/ids/<id>/handover`, `.../handover/accept`, `PUT .../ci-repositories`.
@@ -264,17 +418,25 @@ pub enum Route {
     Handovers(String)
     /// `GET /api/v1/admin/pending`, `POST /api/v1/admin/reviews/<sha256>`,
     /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../takedown/<sha256>`,
-    /// `.../ids/<id>/force-handover`.
+    /// `.../ids/<id>/force-handover`, `GET /api/v1/admin/uploads/<sha256>`, `.../ids/<id>`,
+    /// `.../creators/<provider>/<account>` and `.../creators/github/@<login>`.
+    AdminUpload(String)
+    AdminPlugin(String)
+    AdminCreator(String, String)
+    AdminCreatorLogin(String)
     Pending
     Decide(String)
     Publish(String)
     Revoke(String)
     TakeDown(String)
     ForceHandover(String)
-    /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `PUT /api/v1/admin/featured`.
+    /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `GET` and `PUT
+    /// /api/v1/admin/featured`, `GET /api/v1/admin/plugins`.
     Featured
     Decisions
+    AdminFeatured
     SetFeatured
+    FindPlugins
     /// `GET` and `POST /api/v1/admin/webhooks`, and for the webhook with this ID `DELETE
     /// .../webhooks/<id>` and `POST .../webhooks/<id>/pause`, `.../resume`, `.../rotate`,
     /// `.../retry`.
@@ -306,6 +468,9 @@ pub enum Route {
     Verified
     Verify(String, String)
     Unverify(String, String)
+    /// The same by a GitHub login.
+    VerifyLogin(String)
+    UnverifyLogin(String)
     /// `GET` and `POST /api/v1/admin/mcp-keys`, `DELETE /api/v1/admin/mcp-keys/<id>`: the
     /// signed-in admin's MCP keys.
     AdminKeys
@@ -323,12 +488,16 @@ impl Route {
     pub fn writes(self) -> bool {
         return match self {
             Route.SignOut => true,
+            Route.PostForum(_) => true,
             Route.IssueCreatorKey => true,
             Route.RevokeCreatorKey(_) => true,
             Route.Upload => true,
+            Route.WithdrawUpload(_) => true,
+            Route.TakeOut(_, _) => true,
             Route.SaveProject(_) => true,
             Route.RemoveProject(_) => true,
             Route.SetProfile => true,
+            Route.InviteCredit(_) | Route.AcceptCredit(_) | Route.RemoveCredit(_) => true,
             Route.Handover(_) => true,
             Route.HandoverAccept(_) => true,
             Route.CiRepositories(_) => true,
@@ -338,6 +507,8 @@ impl Route {
             Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.SetFeatured => true,
+            Route.VerifyLogin(_) => true,
+            Route.UnverifyLogin(_) => true,
             Route.AddWebhook => true,
             Route.DeleteWebhook(_) => true,
             Route.PauseWebhook(_) => true,
@@ -354,6 +525,23 @@ impl Route {
             Route.Unverify(_, _) => true,
             Route.IssueAdminKey => true,
             Route.RevokeAdminKey(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a page of any site may read its answer from a browser. Only reads that need no
+    /// account are, so no answer has anything of whoever is signed in.
+    pub fn any_site(self) -> bool {
+        return match self {
+            Route.Keys => true,
+            Route.IndexDoc => true,
+            Route.Listings => true,
+            Route.Listing(_) => true,
+            Route.Search => true,
+            Route.ForumStatus => true,
+            Route.Publisher(_, _) => true,
+            Route.Handovers(_) => true,
+            Route.Featured => true,
             _ => false,
         }
     }
@@ -377,6 +565,10 @@ impl Route {
     /// Whether only an admin may send it.
     pub fn admins_only(self) -> bool {
         return match self {
+            Route.AdminUpload(_) => true,
+            Route.AdminPlugin(_) => true,
+            Route.AdminCreator(_, _) => true,
+            Route.AdminCreatorLogin(_) => true,
             Route.Pending => true,
             Route.Decide(_) => true,
             Route.Publish(_) => true,
@@ -384,7 +576,11 @@ impl Route {
             Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.Decisions => true,
+            Route.AdminFeatured => true,
             Route.SetFeatured => true,
+            Route.FindPlugins => true,
+            Route.VerifyLogin(_) => true,
+            Route.UnverifyLogin(_) => true,
             Route.Webhooks => true,
             Route.AddWebhook => true,
             Route.DeleteWebhook(_) => true,
@@ -453,11 +649,21 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     let parts = path[8..].split("/")
     let n = parts.len()
     let p0 = parts[0].copy()
+    if p0 == "forum" and n == 2 and parts[1] == "status" {
+        return some((Route.ForumStatus, "GET"))
+    }
+    if p0 == "forum" and n <= 2 {
+        let thread = (if n == 1 { some(0i64) } else { positive_decimal(parts[1].copy()) }) else return none
+        if thread > SAFE_INTEGER { return none }
+        return some((if method == "POST" { Route.PostForum(thread) } else { Route.Forum(thread) }, "GET, POST"))
+    }
     if n == 1 {
         return match p0.copy() {
             "listings" => some((Route.Listings, "GET")),
+            "search" => some((Route.Search, "GET")),
             "featured" => some((Route.Featured, "GET")),
             "activity" => some((Route.Activity, "GET")),
+            "credits" => some((Route.Credits(String()), "GET")),
             "session" => some((Route.Session, "GET")),
             "creator-keys" => some((if method == "POST" { Route.IssueCreatorKey } else { Route.CreatorKeys }, "GET, POST")),
             "sign-in" => some((Route.SignIn, "GET")),
@@ -469,6 +675,13 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         }
     }
     let p1 = parts[1].copy()
+    if p0 == "credits" {
+        let credit = positive_decimal(p1) else return none
+        if credit > SAFE_INTEGER { return none }
+        if n == 2 { return some((Route.RemoveCredit(credit), "DELETE")) }
+        if n == 3 and parts[2] == "accept" { return some((Route.AcceptCredit(credit), "POST")) }
+        return none
+    }
     if n == 2 and p0 == "creator-keys" and p1.len() == 43 {
         return some((Route.RevokeCreatorKey(p1), "DELETE"))
     }
@@ -487,13 +700,20 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return if owner.problem() == none { some((Route.Publisher(owner.provider, owner.account), "GET")) } else { none }
     }
     if n == 2 and p0 == "uploads" and canonical_digest(p1.copy()) {
-        return some((Route.UploadState(p1), "GET"))
+        return some((if method == "DELETE" { Route.WithdrawUpload(p1) } else { Route.UploadState(p1) }, "GET, DELETE"))
     }
     if n == 2 and p0 == "ci" and p1 == "uploads" {
         return some((Route.CiUpload, "POST"))
     }
     if n == 2 and p0 == "projects" and id_problem(p1.copy()) == none {
-        return some((if method == "DELETE" { Route.RemoveProject(p1) } else { Route.SaveProject(p1) }, "PUT, DELETE"))
+        let found = if method == "PUT" {
+            Route.SaveProject(p1)
+        } else if method == "DELETE" {
+            Route.RemoveProject(p1)
+        } else {
+            Route.Project(p1)
+        }
+        return some((found, "GET, PUT, DELETE"))
     }
     if p0 == "ids" and n >= 3 and id_problem(p1.copy()) == none {
         if n == 4 and parts[2] == "media" and canonical_digest(parts[3].copy()) {
@@ -507,8 +727,13 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
             }
             return some((found, "GET, PUT, DELETE"))
         }
+        if parts[2] == "removal" and (n == 3 or (n == 4 and canonical_digest(parts[3].copy()))) {
+            let digest: String? = if n == 4 { some(parts[3].copy()) } else { none }
+            return some((if method == "POST" { Route.TakeOut(p1, digest) } else { Route.Removal(p1, digest) }, "GET, POST"))
+        }
         let rest = parts[2..].join("/")
         return match rest {
+            "credits" => some((if method == "POST" { Route.InviteCredit(p1) } else { Route.Credits(p1) }, "GET, POST")),
             "handover" => some((Route.Handover(p1), "POST")),
             "handover/accept" => some((Route.HandoverAccept(p1), "POST")),
             "ci-repositories" => some((Route.CiRepositories(p1), "PUT")),
@@ -524,7 +749,8 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return match p1.copy() {
             "pending" => some((Route.Pending, "GET")),
             "decisions" => some((Route.Decisions, "GET")),
-            "featured" => some((Route.SetFeatured, "PUT")),
+            "featured" => some((if method == "PUT" { Route.SetFeatured } else { Route.AdminFeatured }, "GET, PUT")),
+            "plugins" => some((Route.FindPlugins, "GET")),
             "webhooks" => some((if method == "POST" { Route.AddWebhook } else { Route.Webhooks }, "GET, POST")),
             "media" => some((Route.PendingMedia, "GET")),
             "verified" => some((Route.Verified, "GET")),
@@ -535,15 +761,28 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     if n == 3 and p1 == "mcp-keys" and parts[2].len() == 43 {
         return some((Route.RevokeAdminKey(parts[2].copy()), "DELETE"))
     }
-    if n == 4 and p1 == "verified" {
+    if n == 4 and (p1 == "verified" or p1 == "creators") and parts[2] == "github" and parts[3].starts_with("@") {
+        let login = parts[3][1..].copy()
+        if not github_login_ok(login.copy()) {
+            return none
+        }
+        if p1 == "creators" {
+            return some((Route.AdminCreatorLogin(login), "GET"))
+        }
+        return some((if method == "DELETE" { Route.UnverifyLogin(login) } else { Route.VerifyLogin(login) }, "PUT, DELETE"))
+    }
+    if n == 4 and (p1 == "verified" or p1 == "creators") {
         let who = Owner { provider: parts[2].copy(), account: parts[3].copy() }
         if who.problem() != none {
             return none
         }
+        if p1 == "creators" {
+            return some((Route.AdminCreator(who.provider, who.account), "GET"))
+        }
         return some((if method == "DELETE" { Route.Unverify(who.provider, who.account) } else { Route.Verify(who.provider, who.account) }, "PUT, DELETE"))
     }
     if p1 == "webhooks" and (n == 3 or n == 4) {
-        let id = hook_id(parts[2].copy()) else return none
+        let id = positive_decimal(parts[2].copy()) else return none
         if n == 3 {
             return some((Route.DeleteWebhook(id), "DELETE"))
         }
@@ -558,6 +797,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     if n == 3 and canonical_digest(parts[2].copy()) {
         let digest = parts[2].copy()
         return match p1.copy() {
+            "uploads" => some((Route.AdminUpload(digest), "GET")),
             "reviews" => some((Route.Decide(digest), "POST")),
             "publish" => some((Route.Publish(digest), "POST")),
             "revoke" => some((Route.Revoke(digest), "POST")),
@@ -568,6 +808,9 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if n == 4 and p1 == "media" and parts[3] == "takedown" and canonical_digest(parts[2].copy()) {
         return some((Route.Takedown(parts[2].copy()), "POST"))
+    }
+    if n == 3 and p1 == "ids" and id_problem(parts[2].copy()) == none {
+        return some((Route.AdminPlugin(parts[2].copy()), "GET"))
     }
     if n == 4 and p1 == "ids" and parts[3] == "force-handover" and id_problem(parts[2].copy()) == none {
         return some((Route.ForceHandover(parts[2].copy()), "POST"))
@@ -611,7 +854,7 @@ pub fn same_site(origin: String?, fetch_site: String?, public_url: String) -> bo
     return true
 }
 
-/// The language an `Accept-Language` header asks for first, of the five Calcite speaks, or
+/// The language an `Accept-Language` header asks for first, of the nine Calcite speaks, or
 /// English. Tags are taken by their `q`, highest first, and in their order between equals; one
 /// with `q=0` isn't wanted.
 pub fn locale_of(accept: String?) -> Locale {
@@ -685,6 +928,64 @@ pub fn refusal(status: u16, code: str, message: own String) -> Response {
     return answer(status, Json.Object(body))
 }
 
+/// What's wrong with a body that isn't a JSON object of at most `max` bytes.
+pub fn body_problem(max: usize) -> FieldProblem {
+    return field_problem(String(), "it isn't a JSON object of at most {max} bytes")
+}
+
+/// A refused draft or profile: `{"error": "bad_request", "message", "field", "reason"}`. `field`
+/// is the one at fault by its name in the request, with a `.` before each part of one, as in
+/// `translations.nb.name`, and left out when it's the body as a whole. `reason` is in English.
+pub fn field_refusal(problem: FieldProblem, loc: Locale) -> Response {
+    var body = LinkedMap<String, Json>()
+    body.insert(String("error"), Json.Str(String("bad_request")))
+    body.insert(String("message"), Json.Str(if problem.at.is_empty() { directory_bad_request(loc) } else { directory_bad_field(loc, problem.at) }))
+    if not problem.at.is_empty() {
+        body.insert(String("field"), Json.Str(problem.at.copy()))
+    }
+    body.insert(String("reason"), Json.Str(problem.why.copy()))
+    return answer(400, Json.Object(body))
+}
+
+/// The answer to what's featured being refused, for `problem`.
+pub fn featured_refusal(problem: ShelfProblem, loc: Locale) -> Response {
+    if problem == ShelfProblem.Changed {
+        return refusal(409, "changed", problem.describe(loc))
+    }
+    var body = LinkedMap<String, Json>()
+    body.insert(String("error"), Json.Str(String("bad_shelves")))
+    body.insert(String("message"), Json.Str(problem.describe(loc)))
+    let place = problem.place()
+    if not place.is_empty() {
+        body.insert(String("field"), Json.Str(place))
+    }
+    return answer(400, Json.Object(body))
+}
+
+/// A listed plugin as a `FOUND`, by the creator the store has for it, who's `verified` or not.
+pub fn found_json(l: Listed, creator: Creator?, verified: bool) -> Json {
+    let Json.Object(account) = account_json(l.owner.copy()) else return Json.Null
+    var by = account.copy()
+    var login = Json.Null
+    var called = Json.Null
+    if let c = creator {
+        login = if let text = c.login { Json.Str(text.copy()) } else { Json.Null }
+        called = if let text = c.name { Json.Str(text.copy()) } else { Json.Null }
+    }
+    by.insert(String("login"), login)
+    by.insert(String("name"), called)
+    by.insert(String("verified"), Json.Bool(verified))
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(l.id.copy()))
+    m.insert(String("name"), l.entry.get(String("name")) ?? Json.Null)
+    m.insert(String("summary"), l.entry.get(String("summary")) ?? Json.Null)
+    m.insert(String("version"), Json.Str(l.release.copy()))
+    m.insert(String("port"), Json.Bool(l.entry.get(String("port")) != none))
+    m.insert(String("downloads"), Json.Int(l.downloads))
+    m.insert(String("creator"), Json.Object(by))
+    return Json.Object(m)
+}
+
 /// An upload the store refused: `{"error": "refused", "message", "reasons": [TEXT, ...]}`, the
 /// message being the reasons on one line. The store words them, with what came from the upload
 /// escaped.
@@ -714,27 +1015,94 @@ pub fn over_limit(over: Over, loc: Locale) -> Response {
     return r.with_header(String("Retry-After"), "{wait}")
 }
 
-/// The answer past one of the service's caps on calls to the sign-in provider and on requests
-/// waiting for the store.
+/// The answer past one of the service's caps on calls to the sign-in provider, on requests
+/// waiting for the store and on long bodies.
 pub fn too_busy(loc: Locale) -> Response {
-    return refusal(503, "busy", directory_service_busy(loc)).with_header(String("Retry-After"), String("10"))
+    return refusal(503, "busy", directory_service_busy(loc, BUSY_SECONDS)).with_header(String("Retry-After"), "{BUSY_SECONDS}")
 }
 
-/// keys.json or index.json, as signed, for caches to keep `DOCUMENT_MAX_AGE` seconds.
-pub fn document(bytes: own List<u8>) -> Response {
-    return Response.new(200, String("application/json"), bytes).with_header(String("Cache-Control"), "public, max-age={DOCUMENT_MAX_AGE}").with_header(String("X-Content-Type-Options"), String("nosniff"))
+/// keys.json or index.json as signed, and with gzip. It's compressed once, when it's made, not for
+/// each request.
+pub struct Document {
+    plain: List<u8>
+    gzip: List<u8>
 }
 
-/// A published blob, which never changes, for caches to keep a year.
-pub fn blob(bytes: own List<u8>, id: String, version: String) -> Response {
-    let response = Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("private, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+impl Document {
+    pub fn new(plain: own List<u8>) -> Document {
+        let gzip = compress(plain, Format.Gzip, 6)
+        return Document { plain: plain, gzip: gzip }
+    }
+
+    /// The answer to a request whose `Accept-Encoding` is `accept`, for caches to keep
+    /// `DOCUMENT_MAX_AGE` seconds.
+    pub fn answer(self, accept: String?) -> Response {
+        let zipped = self.gzip.len() < self.plain.len() and takes_gzip(accept)
+        let body = if zipped { self.gzip.copy() } else { self.plain.copy() }
+        let r = Response.new(200, String("application/json"), body).with_header(String("Cache-Control"), "public, max-age={DOCUMENT_MAX_AGE}").with_header(String("Vary"), String("Accept-Encoding")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+        return if zipped { r.with_header(String("Content-Encoding"), String("gzip")) } else { r }
+    }
+}
+
+/// Whether an `Accept-Encoding` header takes gzip: by name, or else by `*`, and not with `q=0`.
+pub fn takes_gzip(accept: String?) -> bool {
+    let header = accept else return false
+    var any = false
+    for item in header.to_lower_root().split(",") {
+        let parts = item.split(";")
+        let coding = parts[0].trim().copy()
+        var q: i64 = 1000
+        for p in parts[1..] {
+            let kv = p.trim().copy()
+            if kv.starts_with("q=") {
+                q = weight(kv[2..].copy())
+            }
+        }
+        if coding == "gzip" or coding == "x-gzip" {
+            return q > 0
+        }
+        if coding == "*" {
+            any = q > 0
+        }
+    }
+    return any
+}
+
+/// The headers of a published blob, which never changes, for its client to keep a year.
+pub fn blob_headers(id: String, version: String) -> List<Header> {
+    var headers = [
+        Header { name: "Content-Type", value: "application/octet-stream" },
+        Header { name: "Cache-Control", value: "private, max-age=31536000, immutable" },
+        Header { name: "X-Content-Type-Options", value: "nosniff" },
+    ].to_list()
     let filename = "{id}-{version}.calcite"
     for c in filename.to_bytes() {
         if not ((c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'.' or c == b'-' or c == b'_') {
-            return response
+            return headers
         }
     }
-    return response.with_header(String("Content-Disposition"), #"attachment; filename="#{filename}""#)
+    headers.push(Header { name: "Content-Disposition", value: #"attachment; filename="#{filename}""# })
+    return headers
+}
+
+/// A published blob from its bytes.
+pub fn blob(bytes: own List<u8>, id: String, version: String) -> Response {
+    return Response { status: 200, headers: blob_headers(id, version), body: bytes }
+}
+
+/// `req` without the headers that ask for a part of a file, or for it only if it changed. Each
+/// blob served counts as a download, so it's always served whole.
+pub fn asking_for_all(req: own Request) -> Request {
+    var all = req
+    var kept: List<Header> = []
+    for h in all.headers {
+        match h.name.to_lower_root() {
+            "range" | "if-range" | "if-none-match" | "if-modified-since" => {},
+            _ => kept.push(h.copy()),
+        }
+    }
+    all.headers = kept
+    return all
 }
 
 /// The answer to `HEAD` of a published blob of `size` bytes: its headers, without its bytes.
@@ -793,6 +1161,18 @@ pub fn decision_in(doc: Json) -> (Decision, bool, String)? {
     return some((decision, official, feedback))
 }
 
+/// Whose the upload was and when it was staged, as the admin who decides on it saw it: none when a
+/// review's body gives neither, and fails when it doesn't give both as they should be.
+pub fn seen_in(doc: Json) -> (Owner, i64)? ! BadSeen {
+    if doc.get(String("publisher")) == none and doc.get(String("staged_at")) == none { return none }
+    let publisher = owner_in(doc, "publisher") else fail BadSeen {}
+    let Json.Int(at) = doc.get(String("staged_at")) ?? Json.Null else fail BadSeen {}
+    return some((publisher, at))
+}
+
+/// A review's body names an upload's publisher or time, and not both as they should be.
+pub struct BadSeen {}
+
 /// The name, destination and event kinds a new webhook's body gives, or none when a member is
 /// missing or names an event kind there's none of.
 pub fn hook_in(doc: Json) -> (String, String, List<EventKind>)? {
@@ -814,8 +1194,16 @@ pub fn event_in(doc: Json) -> String? {
     return some(id)
 }
 
-// The webhook ID a path gives: a positive decimal, without leading zeros.
-fn hook_id(text: String) -> i64? {
+/// The GitHub login in an invitation. The service resolves the account itself.
+pub fn credit_login(doc: Json) -> String? {
+    let Json.Object(fields) = doc else return none
+    if fields.len() != 1 { return none }
+    let Json.Str(login) = doc.get(String("login")) ?? Json.Null else return none
+    return if github_login_ok(login.copy()) { some(login) } else { none }
+}
+
+// A positive decimal in a path or query, without a sign or leading zeros.
+fn positive_decimal(text: String) -> i64? {
     if text.is_empty() or text.len() > 18 or text.starts_with("0") {
         return none
     }
@@ -844,39 +1232,45 @@ pub const PROFILE_BIO_MAX: usize = 300
 
 /// The profile a `PUT /api/v1/profile` body gives: each member text, a name and bio as a listing
 /// shows text, empty or an `https` link for the website and Discord invite, and empty or an X
-/// handle of 1 to 15 letters, digits and `_`. A member left out is empty.
-pub fn profile_in(doc: Json) -> Json? {
-    let Json.Object(given) = doc else return none
+/// handle of 1 to 15 letters, digits and `_`. A member left out is empty. It fails with the first
+/// member that isn't.
+pub fn profile_in(doc: Json) -> Json ! FieldProblem {
+    let Json.Object(given) = doc else fail body_problem(BODY_MAX)
     var out = LinkedMap<String, Json>()
     for key in ["name", "bio", "website", "discord", "x"] {
         out.insert(String(key), Json.Str(String()))
     }
     for (key, value) in given {
-        let text = value.as_str() else return none
-        let empty = text.is_empty()
-        let good = match key {
-            "name" => empty or (characters(text.copy()) <= PROFILE_NAME_MAX and text_problem(text.copy()) == none),
-            "bio" => empty or profile_bio(text.copy()),
-            "website" | "discord" => empty or (text.starts_with("https://") and link_problem(text.copy()) == none),
-            "x" => empty or handle(text.copy()),
-            _ => false,
+        if not out.contains(key.copy()) {
+            fail unknown_field(key)
         }
-        if not good {
-            return none
+        let text = value.as_str() else fail field_problem(key, String(NOT_TEXT))
+        if not text.is_empty() {
+            let problem = match key {
+                "name" => if characters(text.copy()) > PROFILE_NAME_MAX { some("it's over {PROFILE_NAME_MAX} characters") } else { text_problem(text.copy()) },
+                "bio" => profile_bio(text.copy()),
+                "website" | "discord" => link_problem(text.copy()),
+                _ => if handle(text.copy()) { none } else { some(String("it isn't an X handle without its @")) },
+            }
+            if let why = problem {
+                fail field_problem(key, why)
+            }
         }
         out.insert(key.copy(), Json.Str(text))
     }
-    return some(Json.Object(out))
+    return Json.Object(out)
 }
 
 /// A profile with nothing set, as `GET /api/v1/profile` gives it before one is.
 pub fn empty_profile() -> Json {
-    return profile_in(Json.Object(LinkedMap<String, Json>())) ?? Json.Null
+    let ok(profile) = profile_in(Json.Object(LinkedMap<String, Json>())) else return Json.Null
+    return profile
 }
 
-fn profile_bio(text: String) -> bool {
-    if let ok(_) = long_text(text, PROFILE_BIO_MAX) { return true }
-    return false
+// Why `text` can't be a bio, or none.
+fn profile_bio(text: String) -> String? {
+    if let err(why) = long_text(text, PROFILE_BIO_MAX) { return some(why) }
+    return none
 }
 
 // Whether `text` is an X handle: at most 15 letters, digits and `_`.
@@ -892,11 +1286,12 @@ fn handle(text: String) -> bool {
 }
 
 /// Whom a forced hand-over's body moves the ID to, and why.
-pub fn forced_in(doc: Json) -> (Owner, ForcedReason)? {
+pub fn forced_in(doc: Json) -> (Owner, Owner, ForcedReason)? {
+    let from = owner_in(doc.copy(), "from") else return none
     let to = owner_in(doc.copy(), "to") else return none
     let Json.Str(name) = doc.get(String("reason")) ?? Json.Null else return none
     let reason = forced_reason(name) else return none
-    return some((to, reason))
+    return some((from, to, reason))
 }
 
 /// A page of a list: the key it starts after, and how many it gives at most.
@@ -956,10 +1351,106 @@ fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
     return some(Page { after: after, limit: limit })
 }
 
+/// Filters belong to the thread list. Both the list and a single thread take a page.
+/// Reject ambiguous or unknown keys instead of silently showing a different set of posts.
+pub fn forum_query(query: String, thread: i64) -> ForumQuery? {
+    var page = ForumQuery {}
+    var seen = Set<String>()
+    for (k, v) in form_decode(query) {
+        if seen.contains(k.copy()) { return none }
+        seen.insert(k.copy())
+        if k == "limit" {
+            let limit = positive_decimal(v.copy()) else return none
+            if limit > 50 { return none }
+            page.limit = limit
+        } else if k == "after" {
+            page.after = v.copy()
+        } else if thread != 0 {
+            return none
+        } else {
+            match k.copy() {
+                "area" => page.area = v.copy(),
+                "plugin" => page.plugin = v.copy(),
+                "version" => page.version = v.copy(),
+                "kind" => page.kind = v.copy(),
+                "filter" => page.filter = v.copy(),
+                "q" => {
+                    let text = v.trim().copy()
+                    if text.len() > 800 { return none }
+                    let length = characters(text)
+                    if length < 3 or length > 200 { return none }
+                    page.q = text
+                },
+                _ => return none,
+            }
+        }
+    }
+    return some(page)
+}
+
+/// The store's answer to a forum request, with any refusal in the reader's language.
+pub fn forum_answer(result: own ForumResult, loc: Locale) -> Response {
+    return match result {
+        ForumResult.Data(doc) => answer(200, doc),
+        ForumResult.Reported(_) => answer(200, wrapped("changed", Json.Bool(true))),
+        ForumResult.Busy => too_busy(loc),
+        ForumResult.Invalid => refusal(400, "bad_request", directory_bad_request(loc)),
+        ForumResult.Missing => refusal(404, "not_found", directory_not_found(loc)),
+        ForumResult.Forbidden => refusal(403, "forbidden", directory_forum_forbidden(loc)),
+        ForumResult.Conflict => refusal(409, "changed", directory_forum_changed(loc)),
+        ForumResult.Limited(seconds) => refusal(429, "rate_limited", directory_forum_limited(loc)).with_header(String("Retry-After"), "{seconds}"),
+        ForumResult.Full(seconds) => refusal(429, "forum_full", directory_forum_full(loc)).with_header(String("Retry-After"), "{seconds}"),
+    }
+}
+
+/// The most bytes a search's text may have, and the most plugins it finds.
+pub const FIND_BYTES_MAX: usize = 200
+pub const FOUND_MAX: usize = 50
+
+/// The text and how many plugins at most `query` searches for, `?q=<text>&limit=<n>`: `FOUND_MAX`
+/// when it doesn't say, and every plugin for no text. None when the text is too long or the limit
+/// isn't one from 1 to `FOUND_MAX`.
+pub fn search_of(query: String) -> (String, usize)? {
+    let page = page_of(query.copy(), false, FOUND_MAX, FOUND_MAX) else return none
+    var text = String()
+    for (k, v) in form_decode(query) {
+        if k == "q" { text = v.copy() }
+    }
+    if text.len() > FIND_BYTES_MAX { return none }
+    return some((text, page.limit))
+}
+
 // Whether `key` is a pending image's page key, `<sha256>/<id>`.
 fn media_after(key: String) -> bool {
     let slash = key.find("/") else return false
     return canonical_digest(key[..slash].copy()) and id_problem(key[slash + 1..].copy()) == none
+}
+
+/// Who a download counts for: the address the client of the proxy connected from, or `peer`, the
+/// service's own client, with no proxy in front. The proxy puts that address last in
+/// `X-Forwarded-For`, and what's before it is only what the client says. An IPv6 address is cut to
+/// its /64, as one machine often has all of it to pick addresses from.
+pub fn downloader(headers: List<Header>, peer: String) -> String {
+    var last = peer.copy()
+    for h in headers {
+        if h.name.to_lower_root() == "x-forwarded-for" {
+            let hops = h.value.split(",")
+            last = hops[hops.len() - 1].trim().copy()
+        }
+    }
+    let ip = Ip.parse(last) else return peer.copy()
+    return match ip {
+        Ip.V4(b) => "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
+        Ip.V6(b, _) => {
+            let head = hex(b[..8])
+            // ::ffff:0:0/96, an IPv4 address as a socket for both kinds gives it.
+            if head == "0000000000000000" and hex(b[8..12]) == "0000ffff" {
+                "{b[12]}.{b[13]}.{b[14]}.{b[15]}"
+            } else {
+                "{head}/64"
+            }
+        },
+    }
 }
 
 /// The most days `GET /api/v1/activity` gives, all the catalog keeps: two of the performance
@@ -1064,6 +1555,9 @@ pub fn mine_json(d: ReviewDetails) -> Json {
     out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
     out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
     out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
+    out.insert(String("another_owns"), Json.Bool(d.another_owns))
+    out.insert(String("own_upload"), Json.Bool(d.own_upload))
     said(mut out, d.submission.copy())
     return Json.Object(out)
 }
@@ -1075,6 +1569,25 @@ fn said(out: mut LinkedMap<String, Json>, submission: own Json?) {
         let text = (sent.get(String(name)) ?? Json.Null).as_str() ?? String()
         out.insert(String(key), if text.is_empty() { Json.Null } else { Json.Str(text) })
     }
+}
+
+/// What taking releases out of the store does, as `REMOVAL`, and whether the index served says so.
+pub fn taken_out_json(t: TakenOut, served: bool) -> Json {
+    let versions = |rs: List<Review>| Json.Array(rs.map(|r| Json.Str(r.version.copy())))
+    var needed: List<Json> = []
+    for (id, name) in t.needed_by {
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(id.copy()))
+        m.insert(String("name"), Json.Str(name.copy()))
+        needed.push(Json.Object(m))
+    }
+    var out = LinkedMap<String, Json>()
+    out.insert(String("versions"), versions(t.releases))
+    out.insert(String("uploads"), versions(t.uploads))
+    out.insert(String("needed_by"), Json.Array(needed))
+    out.insert(String("offered"), if let v = t.offered { Json.Str(v.copy()) } else { Json.Null })
+    if not served { out.insert(String("served"), Json.Bool(false)) }
+    return Json.Object(out)
 }
 
 /// A review as `DETAILS`.
@@ -1102,8 +1615,35 @@ pub fn details_json(d: ReviewDetails) -> Json {
     out.insert(String("revoked_by"), if let o = d.revoked_by { account_json(o.copy()) } else { Json.Null })
     out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
     out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
     said(mut out, d.submission.copy())
     return Json.Object(out)
+}
+
+/// An upload in a plugin's list, as an admin reads it: `RELEASE`.
+pub fn release_json(d: ReviewDetails) -> Json {
+    let Json.Object(m) = review_json(d.review.copy()) else return Json.Null
+    var out = m.copy()
+    out.insert(String("publisher"), account_json(d.publisher.copy()))
+    out.insert(String("staged_at"), Json.Int(d.staged_at))
+    out.insert(String("decided_at"), if let t = d.decided_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("official"), Json.Bool(d.official))
+    out.insert(String("published_at"), if let t = d.published_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
+    out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    out.insert(String("by_creator"), Json.Bool(d.by_creator))
+    return Json.Object(out)
+}
+
+/// A creator's plugin, as an admin reads it.
+pub fn held_json(p: HeldPlugin) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(p.id.copy()))
+    m.insert(String("owned"), Json.Bool(p.owned))
+    m.insert(String("published"), Json.Int(p.published))
+    m.insert(String("pending"), Json.Int(p.pending))
+    return Json.Object(m)
 }
 
 /// `DETAILS` with `verified`, and `login` when there's one, added to its `key` account.
@@ -1159,6 +1699,9 @@ pub fn listed_json(l: Listed, media_url: String?, described: bool) -> Json {
     m.insert(String("id"), Json.Str(l.id.copy()))
     m.insert(String("entry"), l.entry.copy())
     m.insert(String("publisher"), account_json(l.owner.copy()))
+    if described and not l.co_creators.is_empty() {
+        m.insert(String("co_creators"), Json.Array(l.co_creators.map(|creator| account_json(creator))))
+    }
     m.insert(String("order"), Json.Int(l.order))
     m.insert(String("published"), Json.Object(published))
     m.insert(String("icon"), icon)

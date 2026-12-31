@@ -9,7 +9,8 @@ function isAssetOrSystem(pathname: string): boolean {
 		pathname.startsWith('/_next') ||
 		pathname.startsWith('/api') ||
 		pathname.startsWith('/download/archive') ||
-		pathname.startsWith('/brand') ||
+		pathname.startsWith('/brand-files') ||
+		pathname.startsWith('/brand-guide') ||
 		pathname.startsWith('/components')
 	) {
 		return true;

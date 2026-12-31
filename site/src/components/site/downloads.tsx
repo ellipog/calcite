@@ -10,6 +10,7 @@ import { Button, buttonClass } from '@/components/ui/button';
 import { Disclosure, Table } from '@/components/ui/feedback';
 import { Select } from '@/components/ui/form';
 import { CodeBlock, useToast } from '@/components/ui/overlay';
+import { cn } from '@/lib/cn';
 import {
 	detectTarget,
 	mb,
@@ -42,6 +43,34 @@ function cpuNote(target: BuildTarget, d: ClientDict['downloads']): string | null
 	return null;
 }
 
+// The nightly or the stable release, side by side with what each is.
+export function BuildChoice({ version, stable, onChange }: { version: string; stable: boolean; onChange: (stable: boolean) => void }) {
+	const { dict } = useLocale();
+	const d = dict.downloads;
+	const choices = [
+		{ value: 'nightly', checked: !stable, title: d.nightly, note: d.nightlyNote },
+		{ value: 'stable', checked: stable, title: tpl(d.stable, { version }), note: d.stableNote },
+	];
+	return (
+		<div role="radiogroup" aria-label={d.build} className="mb-7 grid rule sm:grid-cols-2 lg:mb-10">
+			{choices.map((c, i) => (
+				<label key={c.value} className="relative grid cursor-pointer">
+					<input type="radio" name="build" value={c.value} checked={c.checked} onChange={() => onChange(c.value === 'stable')} data-ring="next" className="peer absolute m-0 size-px opacity-0" />
+					<span
+						className={cn(
+							'grid content-start gap-1.5 bg-size-[8px_8px] px-5 py-4 peer-checked:bg-(image:--solid) peer-checked:text-paper sm:px-7 sm:py-5 [:not(:checked)+&]:hover:underline [:not(:checked)+&]:hover:decoration-2 [:not(:checked)+&]:hover:underline-offset-4',
+							i > 0 && 'rule-t sm:rule-l sm:border-t-0',
+						)}
+					>
+						<span className="font-display text-2xl leading-none font-bold tracking-tight">{c.title}</span>
+						<span className="text-sm leading-normal">{c.note}</span>
+					</span>
+				</label>
+			))}
+		</div>
+	);
+}
+
 export function Downloads({
 	selected,
 	setupTitle,
@@ -49,6 +78,7 @@ export function Downloads({
 	archives,
 	releaseKnown,
 	release,
+	stable,
 	versions,
 	onReleaseChange,
 	onTargetChange,
@@ -59,6 +89,7 @@ export function Downloads({
 	archives: ReadonlySet<string> | null;
 	releaseKnown: boolean;
 	release: ReleaseLine;
+	stable: boolean;
 	versions: ReturnType<typeof downloadVersionOptions>;
 	onReleaseChange: (tag: string) => void;
 	onTargetChange: (id: TargetId) => void;
@@ -109,8 +140,8 @@ export function Downloads({
 		}
 	};
 
-	// The installers take the newest nightly, so an older release goes without.
-	const install = versions.length === 0 || release.tag === versions[0].tag ? installCommand(target) : null;
+	// The installers take the newest nightly or stable release, so an older one goes without.
+	const install = versions.length === 0 || release.tag === versions[0].tag ? installCommand(target, stable) : null;
 	const activeIndex = TARGET_LIST.findIndex((t) => t.id === selected);
 
 	return (
