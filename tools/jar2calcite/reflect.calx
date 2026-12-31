@@ -108,6 +108,9 @@ const MANY: usize = 40
 const PLAIN: [str; 9] = ["(I)V", "(J)V", "(D)V", "(Z)V", "(Ljava/lang/String;)V", "(Ljava/lang/Integer;)V", "(Ljava/lang/Long;)V", "(Ljava/lang/Double;)V", "(Ljava/lang/Boolean;)V"]
 /// How many of the library's get their methods looked through for a name that's only known in part.
 const FEW: usize = 12
+/// How many of the library's classes may have a method for it to be kept on all of them, where a plugin looks for it on an object of a class that the
+/// converter can't tell. A `run` or a `get` has far more.
+const ELSEWHERE: usize = 8
 /// How many names are said to be missing at one place.
 const MOST_MISSING: usize = 24
 /// How many times it looks again, as what's kept leads to more.
@@ -1069,6 +1072,12 @@ impl Keeper {
         if s.name != none or s.asks == Asks.Field or s.asks == Asks.Method {
             let wanted = self.called(s.name)
             self.add_called(mut m, wanted)
+            // `keep_lost` goes by who has it in the program by now.
+            if s.asks == Asks.Method or s.asks == Asks.Field {
+                let counts = self.counts(s.takes)
+                let kind = if s.asks == Asks.Field { ":" } else { "(" }
+                for name in wanted.names { add_numbers(mut m, self.elsewhere(p, name, counts, kind)) }
+            }
         }
         if let counts = self.counts(s.takes) { add_numbers(mut m, counts) } else { m.push(1) }
         // `keep_compared` looks for the texts of the code.
@@ -1870,10 +1879,60 @@ impl Keeper {
         }
     }
 
+    // Whether the converter surely lost sight of what a name is looked for on: nothing is known, or so many classes are possible that it's a helper that's
+    // handed anything, or an object that another method found by its name gave.
+    fn is_lost(who: Who) -> bool {
+        return who.others.len() > 3 or who.kin.len() > 3 or (who.plugins.is_empty() and who.kin.is_empty() and who.others.is_empty())
+    }
+
+    // The classes of the library's in the program that have a method of the name, or a field where `kind` is `:`.
+    fn elsewhere(self, p: Program, name: String, counts: List<i32>?, kind: str) -> List<i32> {
+        var out: List<i32> = []
+        let all = self.library.value.find(name) else return out
+        for (owner, desc) in all {
+            if not desc.starts_with(kind) or (kind == "(" and not takes_one_of(desc, counts)) { continue }
+            let id = p.class_ids.get(owner) else continue
+            if plugin_file(p, id) == none and not out.contains(id) { out.push(id) }
+        }
+        return out
+    }
+
+    // A plugin asks a method it found by its name for an object, and that object's class for the next one, as those do that make a player's head on any
+    // version (round 210). Nothing says what class that is, and a helper that's handed such an object may be handed others that are known. So it's done for
+    // each name that nobody known has. Where few classes have such a method, each keeps it. Where many do, the owner is told if it `tells`.
+    fn keep_lost(self, p: mut Program, name: String, counts: List<i32>?, bits: i32, where_at: String, kind: str, tells: bool = true) -> bool {
+        let all = self.elsewhere(p, name, counts, kind)
+        let (what, thrown) = if kind == ":" { ("field", "NoSuchFieldException") } else { ("method", "NoSuchMethodException") }
+        if all.is_empty() { return false }
+        // Any object has a `toString`.
+        if let object = p.class_ids.get("java/lang/Object") { if all.contains(object) { return true } }
+        if all.len() > ELSEWHERE {
+            if not tells { return false }
+            note(mut p, About.Names, "{dotted(where_at)} looks for the {what} {name} by its name, and the converter can't tell on what. {all.len()} of the library's classes have one. If the plugin gets there, it can fail with a {thrown}")
+            return true
+        }
+        var over = Over { of: all }
+        return self.keep_known(mut p, mut over, name, counts, kind, bits)
+    }
+
     // What the library has of the `wanted` names, on the classes that aren't the plugin's. Those it
     // hasn't got are missing.
     fn keep_library(self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, kind: str, bits: i32, where_at: String) {
+        let is_lost = kind != ":" and Keeper.is_lost(who)
         if who.others.is_empty() {
+            // The plugin's own classes may have it.
+            let theirs = own_names(p, who.plugins)
+            var nowhere: List<String> = []
+            for name in wanted.names {
+                if can_be_a_name(name) and not theirs.contains(name) and not self.keep_lost(mut p, name, counts, bits, where_at, kind) { nowhere.push(name.copy()) }
+            }
+            // A library that came with the plugin does without what it doesn't find, as it's made for more than one Java.
+            if not nowhere.is_empty() and not p.reflected.in_library {
+                nowhere.sort()
+                let what = if kind == ":" { "field" } else { "method" }
+                let more = if nowhere.len() > MOST_MISSING { " and {nowhere.len() - MOST_MISSING} more" } else { String() }
+                note(mut p, About.Names, "{dotted(where_at)} looks for a {what} by its name, and the converter can't tell on what. None of the library's classes in it has {nowhere[..nowhere.len().min(MOST_MISSING)].join(", ")}{more}. Where the plugin needs it, it fails")
+            }
             return
         }
         var missing: List<String> = []
@@ -1925,6 +1984,12 @@ impl Keeper {
                 if let all = theirs {
                     is_there = all.contains(name)
                 }
+            }
+            if not is_there and kind != ":" and can_be_a_name(name) {
+                // One that isn't on the few classes it's surely looked for on is still missing there.
+                let is_helper = who.others.len() + who.plugins.len() > 1
+                let is_kept = self.keep_lost(mut p, name, counts, bits, where_at, kind, is_lost or is_helper)
+                is_there = is_lost and is_kept
             }
             // What Java or Paper hasn't got either isn't missing.
             is_there = is_there or self.is_nowhere(p, who.others, name, kind)
