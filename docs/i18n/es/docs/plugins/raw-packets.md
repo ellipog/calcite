@@ -261,6 +261,38 @@ Desde una región o la instancia global, el éxito significa que el payload est�
 
 Una llamada de red no puede tocar el mundo. Para actuar en el juego a partir de un payload, el manejador obtiene quién lo envió con `connection_player` y manda un mensaje a la región de ese jugador con `message_send` (consulta [Tareas y mensajes](tasks-and-messages.md)). El mensaje solo sale si la llamada termina con éxito, y la región lo recibe en la siguiente barrera. El NBT y el canal de una struct `@message` sirven como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Leer y escribir campos {#reading-and-writing-fields}
+
+`calcite.payloads` lee y escribe los campos de un payload igual que `FriendlyByteBuf` de Minecraft (`PacketByteBuf` en los nombres de Yarn), para que un plugin pueda comunicarse con la parte cliente de un mod. Usa los campos en el mismo orden que el códec del mod.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Un campo que falta o está mal formado falla con `bad_layout`, y un texto que no es UTF-8, con `bad_utf8`. Un cliente puede enviar cualquier cosa, así que captura estos errores en el manejador, descarta el payload y devuelve 0. Un estado negativo cuenta como fallo, y demasiados fallos desactivan el plugin. `count` rechaza una lista más larga de lo que cabe en los bytes restantes; pásale el mínimo de bytes que ocupa un elemento, como `count(8)` para valores long. `finish` falla si sobran bytes. La entrada sin procesar de las llamadas posteriores de una tarea de configuración empieza por el nombre del canal, que se lee con `text`. `NetPayload.TaskReply` ya da el canal y el contenido por separado. Aquí no hay lectura de pilas de objetos, componentes de texto ni entradas de registro.
+
 ## Tareas de configuración {#configuration-tasks}
 
 `config_task_register(name)` registra una tarea al cargar. Al iniciar sesión, la conexión ejecuta todas las tareas en orden de registro tras sincronizar los registros y espera a que termine cada una.

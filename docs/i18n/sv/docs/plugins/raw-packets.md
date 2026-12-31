@@ -261,6 +261,38 @@ Från en region eller den globala instansen betyder framgång att payloaden har 
 
 Ett nätanrop kan inte röra världen. För att agera på en payload i spelet hämtar en hanterare dess avsändare med `connection_player` och skickar ett meddelande till den spelarens region med `message_send` (se [Uppgifter och meddelanden](tasks-and-messages.md)). Meddelandet går ut bara om anropet lyckas, och regionen får det vid nästa barriär. En `@message`-structs NBT och kanal fungerar som payloaden: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Läsa och skriva fält {#reading-and-writing-fields}
+
+`calcite.payloads` läser och skriver fälten i en payload som Minecrafts `FriendlyByteBuf` (`PacketByteBuf` med Yarns namn) gör, så att en plugin kan prata med klientdelen av en modd. Använd fälten i samma ordning som i moddens codec.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Ett fält som saknas eller är felaktigt misslyckas med `bad_layout`, och text som inte är UTF-8 med `bad_utf8`. En klient kan skicka vad som helst, så fånga felen i hanteraren, släng payloaden och returnera 0. En negativ status räknas som en krasch, och för många krascher stänger av pluginen. `count` avvisar en lista som är längre än vad de återstående byten rymmer. Ange det minsta antalet byte ett element tar, till exempel `count(8)` för long-värden. `finish` misslyckas om det finns byte kvar. Den råa indatan i senare anrop till en konfigurationsuppgift börjar med kanalens namn, som `text` läser. `NetPayload.TaskReply` har redan kanalen och innehållet var för sig. Här finns ingen läsning av föremålstravar, textkomponenter eller registerposter.
+
 ## Konfigurationsuppgifter {#configuration-tasks}
 
 `config_task_register(name)` registrerar en uppgift vid laddningen. Vid inloggning kör anslutningen alla uppgifter i registreringsordning efter registersynkroniseringen och väntar tills var och en är klar.
