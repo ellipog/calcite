@@ -320,6 +320,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | O que um plugin coloca no inventário de um jogador quando um item dele se desgasta ou é reparado | Nesse momento ele não pode colocar nada | Já está lá antes de o item se desgastar ou ser reparado |
 | O que um item arremessado, uma bola de fogo, um projétil de shulker ou um foguete faz em um bloco quando um plugin assim cancela o impacto | Some sem seu efeito, e um foguete segue voando | Tem seu efeito, e só o bloco fica como está |
 | Os tempos de uma fornalha ou de um suporte de poções que um plugin define pelo menu que um jogador tem aberto | Só são mostrados, até o bloco enviar os seus um tick depois | São definidos no bloco, que continua a partir daí |
+| O que os outros recebem de uma caixa de shulker, um baú, uma trouxa ou uma besta carregada que alguém segura ou veste, ou que está no chão ou em uma moldura | Tudo o que há dentro | Uma caixa vazia, uma trouxa com papel conforme o quanto está cheia e uma besta com uma flecha ou um foguete comum. Quem tem o item no inventário vê tudo |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 
