@@ -256,6 +256,107 @@ pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, hit
     return out
 }
 
+/// The most a chunk's packet has of its block entities' data, in bytes. A packet can be 8 MiB, and
+/// 2 MiB once it's compressed, and a client that's sent a chunk past either is disconnected each time
+/// it comes near it. This leaves room for the blocks and the light (D3037).
+pub const CHUNK_DATA_MOST: usize = 1048576
+/// The most data one block entity is sent with in a packet of its own, which then fits a frame however
+/// badly it compresses (D3037).
+pub const BLOCK_DATA_MOST: usize = 2000000
+/// The most of what a chunk's packet held back that's sent after it: this many, and as many bytes.
+pub const HELD_BACK_MOST: usize = 4096
+pub const HELD_BACK_BYTES: usize = 16777216
+
+/// How many bytes `tag` takes as a packet writes it, `writeAnyTag`'s type aside.
+pub fn tag_size(tag: Tag) -> usize {
+    return match tag {
+        Tag.End => 0,
+        Tag.Byte(_) => 1,
+        Tag.Short(_) => 2,
+        Tag.Int(_) | Tag.Float(_) => 4,
+        Tag.Long(_) | Tag.Double(_) => 8,
+        Tag.ByteArray(b) => 4 + b.len(),
+        Tag.IntArray(b) => 4 + b.len() * 4,
+        Tag.LongArray(b) => 4 + b.len() * 8,
+        Tag.Str(s) => text_size(s),
+        Tag.List(items) => {
+            // One of different types is written as compounds: each other element, and each compound
+            // that looks like one that holds such an element, goes in one of its own.
+            var mixed = false
+            for i in 1..items.len() {
+                if items[i].id() != items[0].id() {
+                    mixed = true
+                    break
+                }
+            }
+            var n: usize = 5
+            for t in items {
+                n += tag_size(t)
+                if let Tag.Compound(m) = t {
+                    if m.len() == 1 and m.contains("") { n += 4 }
+                } else if mixed {
+                    n += 4
+                }
+            }
+            n
+        },
+        Tag.Compound(m) => {
+            var n: usize = 1
+            for (key, value) in m {
+                n += 1 + text_size(key) + tag_size(value)
+            }
+            n
+        },
+    }
+}
+
+// A string's bytes as `writeUTF` writes it: its length, NUL in two bytes, and a character past
+// U+FFFF as two of three bytes.
+fn text_size(s: String) -> usize {
+    var n = 2 + s.len()
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        if b == 0 { n += 1 } else if b >= 0xF0 { n += 2 }
+    }
+    return n
+}
+
+/// Takes the data out of the block entities in `infos` that have the most, till the rest fit in
+/// their chunk's packet, `CHUNK_DATA_MOST`, and gives what it took, the smallest first, to go after
+/// the packet. They stay in `infos` without it, so the client still has each block entity. None is
+/// given that wouldn't fit a packet of its own, nor any past `HELD_BACK_MOST` and
+/// `HELD_BACK_BYTES`: the client shows those as new ones (D3037).
+pub fn hold_back(infos: mut List<BlockEntityInfo>) -> (List<BlockEntityInfo>, bool) {
+    var sizes = List<(usize, usize)>()
+    var total: usize = 0
+    for i in 0..infos.len() {
+        let tag = infos[i].data else continue
+        let n = tag_size(tag)
+        total += n
+        sizes.push((n, i))
+    }
+    var out = List<BlockEntityInfo>()
+    if total <= CHUNK_DATA_MOST {
+        return (out, false)
+    }
+    sizes.sort()
+    var from = sizes.len()
+    while total > CHUNK_DATA_MOST {
+        from -= 1
+        total -= sizes[from].0
+    }
+    var bytes: usize = 0
+    for j in from..sizes.len() {
+        let (n, i) = sizes[j]
+        let data = infos[i].data.take()
+        bytes += n
+        if n <= BLOCK_DATA_MOST and out.len() < HELD_BACK_MOST and bytes <= HELD_BACK_BYTES {
+            out.push(BlockEntityInfo { packed_xz: infos[i].packed_xz, y: infos[i].y, kind: infos[i].kind, data: data })
+        }
+    }
+    return (out, true)
+}
+
 /// The key a custom block entity keeps what clients get of it under, where that isn't what it
 /// saves, as `live_block_entity_write` sets it.
 pub const CLIENT_DATA: str = "calcite:client"

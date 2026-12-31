@@ -54,7 +54,7 @@ import server.contain.{Budget, ContainTest, Site, contained_report}
 import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.holding.{HELD_ENTRY, Holding, PASSED, REFUSED, Retry}
-import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher}
+import server.i18n.{CardLine, Locale, ParkEvent, ParkFailure, ParkLine, SearchState, Searcher, StoreEvent, StoreLine}
 import server.log.{Entry, Look}
 import server.search_wait.{SearchLog}
 import server.thread_cpus.{pin_coordinator_pcore, restore_full_affinity, set_bg_worker_priority}
@@ -1669,7 +1669,7 @@ fn read_again(context: ChunkContext, pos: ChunkPos, stored: Stored, has_entities
 ///
 /// - a file that can't be read, or a chunk whose bytes or NBT can't be, logs "Failed to read
 ///   chunk [x, z]" on the IO thread and "Failed to load chunk x,z" on the server's, and is
-///   generated;
+///   generated; one that only has more data than the server reads isn't saved over (D3037);
 /// - a chunk with no `Status` logs "Chunk file at [x, z] is missing level data, skipping" on the
 ///   background executor, and is generated, as is one that isn't saved at all;
 /// - a chunk vanilla can't read logs "Failed to load chunk x,z", and is generated;
@@ -6400,6 +6400,7 @@ impl Task for ChunkWorker {
                     }
                     var lines = logged
                     var p = got
+                    if not p.started { lines.extend(too_large_kept(shared.value, pos, read, mut to_io)) }
                     states = some(made)
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     if not p.started and not p.unavailable {
@@ -6429,6 +6430,12 @@ impl Task for ChunkWorker {
                                 self.waker.wake()
                                 (Saved.Nothing, none, none, none)
                             },
+                        }
+                        if let Saved.Nothing = saved {
+                            for e in too_large_kept(shared.value, pos, ChunkRead.Stored(stored.copy()), mut to_io) {
+                                done.send(Done.Logged(e.copy()))
+                                self.waker.wake()
+                            }
                         }
                         g.send(GenIn.Peeked(pos.x, pos.z, saved, starts, some(stored), old, refs, read_gen))
                         generate = some(g)
@@ -6478,6 +6485,7 @@ impl Task for ChunkWorker {
                         },
                     }
                     var lines = logged
+                    if let Loaded.Generate = loaded { lines.extend(too_large_kept(shared.value, pos, read, mut to_io)) }
                     states = some(made)
                     var handed = false
                     var ask_done_sent = false
@@ -6571,6 +6579,7 @@ fn proto_done(context: Shared<ChunkContext>, pos: ChunkPos, io: List<Entry>, rea
     }
     var lines = logged
     var p = got
+    if not p.started { lines.extend(too_large_kept(context.value, pos, read, mut to_io)) }
     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
     p.starts = proto_starts(mut generate, context.value, pos, p.starts.copy(), mut lines)
     // Its starts, where it's to have them and has none saved, the generator's.
@@ -7083,6 +7092,36 @@ fn not_encoded(context: ChunkContext, pos: ChunkPos, p: Panic, budget: mut Budge
     done.send(Done.NotSaved(pos))
     waker.wake()
     return none
+}
+
+// The least bytes a chunk with too much data to read, `ReadError.too_large`, takes compressed: LZ4
+// and deflate make at most 255 and 1,032 bytes of one.
+const LEAST_TOO_LARGE: usize = 130000
+
+// Whether the chunk stored as `stored` isn't damaged and only has more data in it than the server
+// reads. One that isn't is told from its size, without a look inside.
+fn past_limit(pos: ChunkPos, stored: Stored) -> bool {
+    let n = if let External.Bytes(b) = stored.external { b.len() } else { stored.sectors.len() }
+    if n < LEAST_TOO_LARGE { return false }
+    var ignored = List<Entry>()
+    var out = List<u8>()
+    return match unpack_cut_into(pos, stored, mut ignored, mut out) {
+        err(e) => e.too_large(),
+        _ => false,
+    }
+}
+
+// What the chunk at `pos`, of which nothing could be used, logs where that's as it has more data in
+// it than the server reads (D3037). Vanilla would generate a chunk and save it over this one. Here
+// the IO thread is told never to write it while the server runs, as for one that panicked
+// (`quarantined`), so everything in it stays in the world's files.
+fn too_large_kept(context: ChunkContext, pos: ChunkPos, read: ChunkRead, to_io: mut Sender<Ask>) -> List<Entry> {
+    let ChunkRead.Stored(stored) = read else return List<Entry>()
+    if not past_limit(pos, stored) { return List<Entry>() }
+    to_io.send(Ask.Hold(pos))
+    let world = if let r = context.io_report { r.level.copy() } else { String() }
+    let line = StoreLine { event: StoreEvent.ChunkTooLarge(pos.x, pos.z), kind: String("region"), dimension: context.dimension.copy() ?? String("minecraft:overworld"), world: world }
+    return [Entry.error(line.words(Locale.En)).calcite(Look.Store(line))]
 }
 
 // What a chunk that panicked as it was read comes to (CAL-1046), deliberately unlike vanilla,

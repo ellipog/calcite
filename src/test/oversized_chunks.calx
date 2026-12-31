@@ -1,0 +1,190 @@
+/// A chunk with very much in it is kept (D3037): the world's chunk threads save it, read it and save
+/// it again through a real region file.
+///
+/// - `books`: chests with six shulker boxes full of long books come to about 50 MB. Read back, they
+///   have every page. With a limit of 32 MiB the chunk was generated again and saved without them.
+/// - `past_limit`: a chunk with more than the server reads, `INFLATE_LIMIT`, isn't written over. A
+///   chunk generated in its place isn't saved, the log says so, and one beside it saves as always.
+module test.oversized_chunks
+
+import nbt.tag.{Tag}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Whole}
+import server.i18n.{Locale, StoreEvent, StoreLine}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{is_dir, make_dir_all, read, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.region.{INFLATE_LIMIT}
+import world.chunk.{Chunk, Section}
+import world.pos.{ChunkPos}
+
+const MIN_SECTION: i32 = -4
+const SECTIONS: i32 = 24
+// What a client may write in a book: 100 pages of 1,024 characters, each up to 3 bytes.
+const PAGES: usize = 100
+const PAGE: usize = 1024
+
+fn context() -> ChunkContext {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let regs = Registries { synced: [biomes], builtin: builtin_registries(), world: [] }
+    return ChunkContext { format: ChunkFormat.new(regs)!, table: block_states(regs)!, min_section: MIN_SECTION, sections: SECTIONS, sky_light: true }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn stack(slot: i32, id: str, components: Tag) -> Tag {
+    return compound([("Slot", Tag.Byte(i8.wrap(slot))), ("id", Tag.Str(String(id))), ("count", Tag.Int(1)), ("components", components.copy())])
+}
+
+// A chest at x, 64, 0 with a shulker box of 27 books, `n` on each page.
+fn chest(x: i32, n: i32) -> Tag {
+    let page = Tag.Str("{n}{"\u{20AC}".repeat(PAGE - 1)}")
+    var pages = List<Tag>()
+    for _ in 0..PAGES { pages.push(compound([("raw", page.copy())])) }
+    let book = compound([("minecraft:writable_book_content", compound([("pages", Tag.List(pages))]))])
+    var inside = List<Tag>()
+    for slot in 0..27 { inside.push(compound([("slot", Tag.Int(slot)), ("item", compound([("id", Tag.Str(String("minecraft:writable_book"))), ("count", Tag.Int(1)), ("components", book.copy())]))])) }
+    let box = stack(0, "minecraft:shulker_box", compound([("minecraft:container", Tag.List(inside))]))
+    return compound([("id", Tag.Str(String("minecraft:chest"))), ("x", Tag.Int(x)), ("y", Tag.Int(64)), ("z", Tag.Int(0)), ("Items", Tag.List([box]))])
+}
+
+// A full chunk with `entities`.
+fn whole(ctx: ChunkContext, entities: List<Tag>) -> Whole {
+    var secs = List<Section>()
+    for _ in 0..SECTIONS { secs.push(Section.new(ctx.table, ctx.format.plains)) }
+    var rest = ChunkRest.empty(usize.wrap(SECTIONS))
+    rest.block_entities = entities.copy()
+    return Whole { chunk: Shared(Chunk.of(MIN_SECTION * 16, secs)), rest: PackedRest.of(rest), light_on: true }
+}
+
+fn opened(dir: String, ctx: ChunkContext, net: Net) -> ChunkJobs {
+    var jobs = ChunkJobs.new(dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    jobs.close_permanently_on_stop()
+    _ = jobs.gate()
+    return jobs
+}
+
+fn close(net: Net, jobs: mut ChunkJobs, what: str) {
+    jobs.close()
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "{what}: the jobs didn't close")
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            match d {
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_, durable) => {
+                    assert(durable, "{what}: the last flush failed")
+                    return
+                },
+                Done.NotSaved(_) => panic("{what}: a chunk wasn't saved"),
+                _ => {},
+            }
+        }
+        net.poll(50, mut events)
+    }
+}
+
+// What the chunk at `pos` comes to, and what its read logs.
+fn loaded(net: Net, jobs: mut ChunkJobs, pos: ChunkPos, what: str) -> (Loaded, List<Entry>) {
+    jobs.ask_chunk(pos)
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "{what}: the chunk wasn't read")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let d = pending.pop_first() {
+            if let Done.Chunk(p, _, _, lines, got) = d {
+                if p == pos { return (got, lines) }
+            }
+        }
+    }
+}
+
+fn entities_of(got: Loaded, what: String) -> List<Tag> {
+    let Loaded.Saved(s) = got else panic("{what}: the chunk is generated again")
+    let rest = s.rest else panic("{what}: the chunk has no block entities")
+    return rest.unpack().block_entities.copy()
+}
+
+fn save(dir: String, ctx: ChunkContext, pos: ChunkPos, entities: List<Tag>, what: str) {
+    let net = Net.new()!
+    var jobs = opened(dir, ctx, net)
+    jobs.save_chunk(pos, whole(ctx, entities), none)
+    close(net, mut jobs, what)
+}
+
+fn books(dir: String, ctx: ChunkContext) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var chests = List<Tag>()
+    for x in 0..6 { chests.push(chest(x, x)) }
+    save(dir, ctx, pos, chests, "books")
+    // Read, saved as it was read, and read again.
+    for round in 0..2 {
+        let net = Net.new()!
+        var jobs = opened(dir, ctx, net)
+        let (got, lines) = loaded(net, mut jobs, pos, "books")
+        let found = entities_of(got, "books, read {round + 1}")
+        assert(lines.is_empty(), "books: the read logs {lines}")
+        assert(found.len() == 6 and chests.all(|c| found.any(|f| f.java_equals(c))), "books: read {round + 1} lost some of the chests")
+        if round == 0 { jobs.save_chunk(pos, whole(ctx, found), none) }
+        close(net, mut jobs, "books")
+    }
+    println("ok books")
+}
+
+fn past_limit(dir: String, ctx: ChunkContext) {
+    let (pos, beside) = (ChunkPos { x: 3, z: 2 }, ChunkPos { x: 4, z: 2 })
+    let much = compound([("id", Tag.Str(String("minecraft:chest"))), ("x", Tag.Int(48)), ("y", Tag.Int(64)), ("z", Tag.Int(32)), ("pad", Tag.ByteArray([1; INFLATE_LIMIT]))])
+    save(dir, ctx, pos, [much], "past limit")
+    let file = "{dir}/r.0.0.mca"
+    let place = 8192usize
+    let before = read(file.copy())!
+
+    let net = Net.new()!
+    var jobs = opened(dir, ctx, net)
+    let (got, lines) = loaded(net, mut jobs, pos, "past limit")
+    assert(if let Loaded.Generate = got { true } else { false }, "past limit: the chunk was read")
+    let said = StoreLine { event: StoreEvent.ChunkTooLarge(3, 2), kind: String("region"), dimension: String("minecraft:overworld"), world: String() }.words(Locale.En)
+    var told = 0
+    for l in lines { if l.message == said { told += 1 } }
+    assert(told == 1, "past limit: it's told {told} times: {lines}")
+    // What's generated in its place, and an ordinary chunk.
+    jobs.save_chunk(pos, whole(ctx, [chest(0, 1)]), none)
+    jobs.save_chunk(beside, whole(ctx, [chest(1, 1)]), none)
+    close(net, mut jobs, "past limit")
+
+    let after = read(file)!
+    let index = 4usize * (3 + 2 * 32)
+    assert(before[index..index + 4] == after[index..index + 4] and before[place..] == after[place..before.len()], "past limit: the chunk was written over")
+    let again = Net.new()!
+    var reader = opened(dir, ctx, again)
+    let (near, _) = loaded(again, mut reader, beside, "past limit")
+    assert(entities_of(near, String("the chunk beside it")).len() == 1, "past limit: the chunk beside it wasn't saved")
+    close(again, mut reader, "past limit")
+    println("ok past_limit")
+}
+
+pub fn main() {
+    let root = join(temp_dir()!, "calcite-test-oversized-chunks")
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    let ctx = context()
+    for name in ["books", "past-limit"] { make_dir_all(join(root.copy(), name))! }
+    books(join(root.copy(), "books"), ctx)
+    past_limit(join(root.copy(), "past-limit"), ctx)
+    remove_dir_all(root)!
+    println("ok")
+}

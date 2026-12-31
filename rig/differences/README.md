@@ -33,11 +33,12 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | --- | --- | --- |
 | [`ban-ended.md`](ban-ended.md) | bug | A ban that has ended lets the player in, where vanilla's login throws once |
 | [`brand.md`](brand.md) | identity | The server's brand, which a client shows, is `calcite` |
-| [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 32 MiB to stop zip-bomb `.mca` files from exhausting memory |
+| [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 128 MiB to stop zip-bomb `.mca` files from exhausting memory |
 | [`chunk-generation-pipeline.md`](chunk-generation-pipeline.md) | performance | Cell-based chunk generation saves fewer intermediate and unused spawn-search chunks on disk |
 | [`chunk-sending.md`](chunk-sending.md) | feature | Chunks load and are sent to players faster than vanilla's limits let them be |
 | [`container-viewers.md`](container-viewers.md) | bug | A chest whose viewer is teleported away counts them out once, so its lid isn't left the wrong way round |
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
+| [`crowded-chunk-packet.md`](crowded-chunk-packet.md) | bug | A chunk with too much block data for a packet doesn't disconnect players |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
 | [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
