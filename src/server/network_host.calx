@@ -282,6 +282,15 @@ enum Doing {
     Asleep
 }
 
+// Whether a server is to restart for an update that another server runs already, and which is there now.
+enum Due {
+    No
+    // For one that can still be undone, and with it this.
+    Tried
+    // For one that lasts, whatever comes of another after it.
+    Lasting
+}
+
 // Where what's typed to a server goes. Its supervisor says so with the first it says, `console` or anything
 // else, and till then the lines wait.
 enum Typing {
@@ -320,8 +329,8 @@ struct Hosted {
     // Whether it's stopping, and whether a restart it was asked for since starts it once it has.
     leaving: bool = false
     returns: bool = false
-    // Whether it's to restart for an update that another server runs already, once it's up if it's starting.
-    outdated: bool = false
+    // Its restart for an update, once it's up if it's starting.
+    due: Due = Due.No
     // Whether it was told to stop from here, and not only said that it's stopping, as one that restarts may.
     told: bool = false
     // The server's process, which a restart changes, or 0 till it's said.
@@ -373,8 +382,10 @@ struct Host {
     // over to. The program that's asked whether it can go on from here, which file that was, whether it said
     // so, and when one was last asked.
     trying: usize? = none
-    // Whether that one's old process has ended, so that the update lasts once the server is up again.
+    // Whether that one's old process has ended, so that the update lasts once the server is up again, and which
+    // process put it there.
     unproven: bool = false
+    tried_by: u32 = 0
     renews: bool = false
     asking: Child? = none
     asked: (u64, i64) = (0, 0)
@@ -512,7 +523,7 @@ impl Host {
         self.servers[i].doing = Doing.Down
         self.servers[i].slept = none
         self.servers[i].failed = false
-        self.servers[i].outdated = false
+        self.servers[i].due = Due.No
         self.fell.retain(|f| f.0 != i)
         let id = self.servers[i].plan.id.copy()
         let setup = self.servers[i].plan.setup.copy()
@@ -564,6 +575,7 @@ impl Host {
             self.servers[i].failed = true
             self.fell.push((i, 1))
             self.gate.server_gone(i)
+            self.still_waits()
             return
         }
         if let ok(waker) = self.net.waker() { child.wake_on(waker) }
@@ -659,11 +671,12 @@ impl Host {
             self.updating = some(i)
             self.trying = some(i)
             self.unproven = false
+            self.tried_by = self.servers[i].pid
         } else if line == "lasts" {
             if self.trying == some(i) { self.lasts() }
         } else if line == "undone" {
-            // The one before it is back, so the others stay on that.
-            self.drop_update()
+            // The one before it is back, so the others stay on that, or restart for it if they still have to.
+            self.drop_update(false)
         } else if line.starts_with("pid ") {
             let pid = u32.parse(line[4..]) ?? 0
             self.servers[i].pid = pid
@@ -765,14 +778,14 @@ impl Host {
         self.servers[i].leaving = false
         self.servers[i].returns = false
         self.servers[i].told = false
-        if self.trying == some(i) {
-            if self.updating == none and not self.servers[i].failed {
+        if self.updating == some(i) or self.trying == some(i) {
+            if self.updating == none and code == 0 and self.servers[i].pid != self.tried_by {
                 // The others are following it already, and it ended well, leaving none to undo it.
                 self.lasts()
             } else {
                 // What's there now never ran for certain, so it's for no one else to go over to, even where
                 // an update before it lasted.
-                self.drop_update()
+                self.drop_update(true)
                 self.gives_up()
                 self.say(Level.Warn, log_network_update_ended(loc, id.copy()))
             }
@@ -886,10 +899,10 @@ impl Host {
         }
         if self.servers[i].doing != Doing.Up {
             // One that has only just been started is new already, but for one from before an update.
-            if self.servers[i].outdated { self.to_restart.push(i) }
+            if self.servers[i].due != Due.No { self.to_restart.push(i) }
             return
         }
-        self.servers[i].outdated = false
+        self.servers[i].due = Due.No
         self.restarting = some((i, self.servers[i].pid, unsafe { Instant.now() }))
         self.type_to(i, String("restart"))
     }
@@ -924,7 +937,11 @@ impl Host {
         var others = List<String>()
         for at in 0..self.servers.len() {
             if at == i or not self.servers[at].runs() or self.servers[at].leaving { continue }
-            self.servers[at].outdated = true
+            if self.trying == none {
+                self.servers[at].due = Due.Lasting
+            } else if self.servers[at].due == Due.No {
+                self.servers[at].due = Due.Tried
+            }
             if not self.to_restart.contains(at) { self.to_restart.push(at) }
             others.push(self.servers[at].plan.id.copy())
         }
@@ -936,6 +953,9 @@ impl Host {
     // run it too.
     fn lasts(mut self) {
         self.trying = none
+        for at in 0..self.servers.len() {
+            if self.servers[at].due == Due.Tried { self.servers[at].due = Due.Lasting }
+        }
         self.renews = true
         self.told_old = false
         self.asks_no_more()
@@ -957,13 +977,13 @@ impl Host {
         self.asks_no_more()
     }
 
-    // No server restarts any more for the program that an update has put there.
-    fn drop_update(mut self) {
+    // No server restarts any more for the program that an update has put there, nor with `all` for one before it.
+    fn drop_update(mut self, all: bool) {
         self.updating = none
         self.trying = none
         for at in 0..self.servers.len() {
-            if not self.servers[at].outdated { continue }
-            self.servers[at].outdated = false
+            if self.servers[at].due == Due.No or (self.servers[at].due == Due.Lasting and not all) { continue }
+            self.servers[at].due = Due.No
             self.to_restart.retain(|waits| waits != at)
         }
     }
