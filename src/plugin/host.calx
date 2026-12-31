@@ -6207,6 +6207,15 @@ pub struct CoreHost {
     state: u64
 }
 
+// Whether `ops` had the player learn the recipe `name` last, or forget it. None where they did neither.
+fn learned_last(ops: List<MenuOp>, player: u64, name: String) -> bool? {
+    for i in 0..ops.len() {
+        let MenuOp.Book(who, names, learn) = ops[ops.len() - 1 - i] else continue
+        if who == player and names.contains(name) { return some(learn) }
+    }
+    return none
+}
+
 // `container_steps` in one list of them.
 fn steps_of(ops: List<MenuOp>, key: (u32, u64, i64)) -> (bool, i64) {
     let bag = BagKey.Container(key.0, key.1, key.2)
@@ -7212,6 +7221,22 @@ impl CoreHost {
             let e = s.value.changes()
             let (opens, puts) = steps_of(e.value.menus, key)
             out = (out.0 or opens, out.1 + puts)
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return out
+    }
+
+    // Whether the calls before this one, or this one, had the player learn the recipe `name` last or forget it. None where they did neither.
+    fn book_step(self, player: u64, name: String) -> bool? {
+        var s = unsafe { state_at(self.state) }
+        var out: bool? = none
+        if let b = s.value.bindings {
+            if let ops = b.menu_ops { out = learned_last(ops.value, player, name) }
+        }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            if let last = learned_last(e.value.menus, player, name) { out = some(last) }
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
@@ -16080,22 +16105,25 @@ impl HostV1 for CoreHost {
     }
 
     fn recipe_book_change(mut self, ctx: CtxToken, player: AbiHandle, recipes: List<u8>, learn: bool, out: mut i32) -> i32 {
-        let known = match self.known_recipes(player) { ok(v) => v, err(e) => return e }
+        // One recipe at a time is how a plugin has somebody learn thousands of them as they join, so nothing here goes through the whole book (CAL-2839).
+        let p = match self.own_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing and not self.follows() { return STATUS_STALE_HANDLE }
+        let lent = match self.menus_alone() { ok(v) => v, err(e) => return e }
         let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
-        let changed = changed_by(now.value, ops)
         var at = 0usize
         var limit = Accounter.new(2097152, MAX_DEPTH)
         let ok(given) = read_any(recipes, mut at, mut limit) else return STATUS_BAD_LAYOUT
         let Tag.List(names) = given else return STATUS_BAD_ARGUMENT
-        var have = Set<String>()
-        for name in known { have.insert(name.copy()) }
+        var done = Set<String>()
         var wanted = List<String>()
         for one in names {
             let Tag.Str(name) = one else return STATUS_BAD_ARGUMENT
             let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
             let whole = id.to_string()
-            if not changed.has(now.value, whole) or have.contains(whole) == learn { continue }
-            if learn { have.insert(whole.copy()) } else { have.remove(whole) }
+            if done.contains(whole) or not has_recipe(now.value, ops, id) { continue }
+            let had = if let last = self.book_step(player.raw, whole) { last } else { lent.knows(player.raw, whole) ?? false }
+            if had == learn { continue }
+            done.insert(whole.copy())
             wanted.push(whole)
         }
         out = i32.wrap(wanted.len())
