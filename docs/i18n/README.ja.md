@@ -19,14 +19,13 @@ Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft
 - **アカウントとチャット：** Mojang アカウントによるオンラインモード、署名付きチャット、Velocity プロキシに対応しています。
 - **再起動：** Linux と macOS では、サーバーの再起動中や新しいビルドへの切り替え中も、プレイヤーは接続したままです。
 - **クラッシュ：** Linux と macOS では、サーバーが自動で起動し直し、プレイヤーは参加し直すことなく[約 1 秒後](https://calcitemc.com/ja/docs/hosting#what-a-crash-costs-a-player)にワールドへ戻ります。
-- **プラグイン：** Calcite 独自の API で、ネイティブプラグインと、サンドボックス内で動く WebAssembly プラグインを使えます。サーバーを動かしたまま再読み込みできます。
+- **プラグイン：** Calcite 独自の API で、ネイティブプラグインと、サンドボックス内で動く WebAssembly プラグインを使えます。ブロック、アイテム、ワールドを追加したり、[地形、モブの AI、戦闘などを置き換えたり](ja/docs/plugins/providers.md)できます。サーバーを動かしたまま再読み込みでき、Calcite 1.0 向けに作ったプラグインは、どの 1.x でも引き続き動きます。
 - **ホスティング：** Windows、Linux、macOS 用のビルド、Docker イメージ、Pterodactyl と Pelican の egg、チャンクの事前生成、プロファイラーがあります。
 
 ## 制限
 
 - **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。[`parallel-regions=false`](https://calcitemc.com/ja/docs/configuration#multithreading) にすると、これらも 1 つのスレッドで処理します。
 - **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
-- **プラグイン API の一部のイベントと関数は[まだ動きません](https://calcitemc.com/ja/docs/host-api#status)。** Calcite 1.0 向けに作ったプラグインは、どの 1.x でも引き続き動きます。
 - **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
 
 ## サーバーを動かす

@@ -90,6 +90,27 @@ Calcite lädt die Datenpakete aus dem Ordner `datapacks` der Welt samt Overlays 
 
 ## Bewusste Abweichungen {#deliberate-differences}
 
+Calcite soll sich genauso spielen wie Vanilla. Was bewusst anders ist, steht unten in der Liste. Das meste davon betrifft Sicherheit, Abstürze, das Speichern, Logs und das System, auf dem der Server läuft. Nichts davon ändert Redstone, Kampf oder die KI der Mobs. Jeder andere Unterschied ist ein Fehler. Bitte [melde ihn](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### Was sich im Spiel ändert {#what-changes-in-the-game}
+
+Diese Punkte können etwas am Spiel selbst ändern:
+
+| Was | Standard | Wie in Vanilla |
+| --- | --- | --- |
+| Natürliches Spawnen von Mobs, zufällige Ticks (etwa beim Pflanzenwachstum), Regen und Schnee laufen auf mehreren Threads, solange die Spieler weit voneinander entfernt sind. Die Regeln sind die von Vanilla, aber der Zufall fällt anders aus. Außerdem zählt jedes Gebiet das Mob-Limit während eines Ticks für sich, sodass es mehr Mobs geben kann, als das Limit erlaubt. Siehe [Spawnen](../../../../../rig/differences/split-natural-spawning.md), [zufällige Ticks](../../../../../rig/differences/split-random-ticks.md) und [volle Gebiete](../../../../../rig/differences/split-hot-regions.md) | An ab 3 Prozessoren | `parallel-regions=false` |
+| Chunks [werden schneller geladen und gesendet](../../../../../rig/differences/chunk-sending.md). Einer kann deshalb früher oder später anfangen zu ticken | An | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` und `chunk-send-batches=1` |
+| `/locate` findet das nächste [Bauwerk](../../../../../rig/differences/locate-nearest.md), das nächste [Biom](../../../../../rig/differences/locate-biome-nearest.md) oder den nächsten [Point of Interest](../../../../../rig/differences/locate-poi-anywhere.md) in jeder Entfernung und auch in anderen Dimensionen. Enderaugen und Delfine suchen wie in Vanilla | An | Keine Einstellung |
+| Der Deckel einer Truhe [bleibt nicht falsch herum stehen](../../../../../rig/differences/container-viewers.md), wenn ein Spieler wegteleportiert wird, der sie offen hat | An | Keine Einstellung |
+| Schnelle Spieler, etwa mit Sog, [werden nicht zurückgesetzt](../../../../../rig/differences/moves-after-hitch.md), wenn ihre Bewegungen nach einem Ruckler auf einmal ankommen. Im Log steht auch weniger über zu schnelle Bewegungen | An | `late-move-ticks=0` prüft Bewegungen wie Vanilla |
+| Viel TNT, das auf einmal explodiert, [lässt sich auf mehrere Ticks verteilen](../../../../../rig/differences/tnt-max-tick-time.md) | Aus | `tnt-max-tick-time=0`, der Standard |
+| In Haufen von Loren und Booten [kann jedes Fahrzeug weniger andere schieben](../../../../../rig/differences/vehicle-crowd-limit.md) | Aus | `vehicle-crowd-limit=0`, der Standard |
+| Viele Blöcke, die auf einmal fallen, [können aufeinander warten](../../../../../rig/differences/falling-block-limit.md) | Aus | `falling-block-limit=0`, der Standard |
+
+Die Einstellungen stehen in `calcite.properties`. Starte den Server neu, nachdem du sie geändert hast. Wo sich Bäume, Erze oder Bauwerke benachbarter Chunks überschneiden, [können die Blöcke ebenfalls abweichen](../../../../../rig/differences/chunk-generation-pipeline.md), so wie zwischen zwei Vanilla-Servern mit demselben Seed.
+
+### Die ganze Liste {#the-whole-list}
+
 Jede bewusste Abweichung von Vanilla ist zusammen mit den zugehörigen Testfällen dokumentiert. So kann keine Korrektur einen fehlgeschlagenen Test verdecken und kein fehlgeschlagener Test als Korrektur durchgehen. Jede Abweichung gehört zu einer Kategorie. Calcite behebt einen Vanilla-Fehler (`bug`), schließt eine ausnutzbare Lücke (`exploit`), bietet zusätzliche Funktionen (`feature`), gibt sich als Calcite zu erkennen (`identity`) oder nutzt eine Optimierung, die nur das Testsystem bemerkt (`performance`). Unter `platform` fallen Fälle, in denen Vanillas Verhalten von der JVM oder dem System abhängt.
 
 <!-- differences -->

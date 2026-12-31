@@ -19,14 +19,13 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 - **Cuentas y chat:** modo online con cuentas de Mojang, chat firmado y proxies Velocity.
 - **Reinicios:** los jugadores siguen conectados mientras el servidor se reinicia o cambia a una compilación nueva, en Linux y macOS.
 - **Fallos:** el servidor vuelve a arrancar solo, y los jugadores están de nuevo en el mundo [alrededor de un segundo después](https://calcitemc.com/es/docs/hosting#what-a-crash-costs-a-player) sin tener que volver a entrar, en Linux y macOS.
-- **Plugins:** plugins nativos y plugins de WebAssembly en un entorno aislado, mediante la API propia de Calcite. Se pueden recargar con el servidor en marcha.
+- **Plugins:** plugins nativos y plugins de WebAssembly en un entorno aislado, mediante la API propia de Calcite. Pueden añadir bloques, objetos y mundos, y [sustituir el terreno, la IA de los mobs, el combate y más](es/docs/plugins/providers.md). Se pueden recargar con el servidor en marcha, y uno hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **Alojamiento:** compilaciones para Windows, Linux y macOS, una imagen de Docker, eggs para Pterodactyl y Pelican, pregeneración de chunks y un profiler.
 
 ## Límites
 
 - **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros. Con [`parallel-regions=false`](https://calcitemc.com/es/docs/configuration#multithreading), eso también se hace en un solo hilo.
 - **Los plugins y mods de otros servidores no funcionan en Calcite.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge.
-- **Algunos eventos y funciones de la API de plugins [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status).** Un plugin hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
 
 ## Pon en marcha un servidor

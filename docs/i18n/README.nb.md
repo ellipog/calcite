@@ -19,14 +19,13 @@ Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i
 - **Kontoer og chat:** online-modus med Mojang-kontoer, signert chat og Velocity-proxyer.
 - **Omstart:** spillerne er fortsatt tilkoblet mens serveren starter på nytt eller bytter til en ny versjon, på Linux og macOS.
 - **Krasj:** serveren starter seg selv igjen, og spillerne er tilbake i verdenen [omtrent ett sekund senere](https://calcitemc.com/nb/docs/hosting#what-a-crash-costs-a-player) uten å koble til på nytt, på Linux og macOS.
-- **Plugins:** native plugins (som kjører direkte på maskinen) og WebAssembly-plugins i sandbox, gjennom Calcites eget API. De kan lastes inn på nytt mens serveren kjører.
+- **Plugins:** native plugins (som kjører direkte på maskinen) og WebAssembly-plugins i sandbox, gjennom Calcites eget API. De kan legge til blokker, items og verdener, og [bytte ut terreng, mob-AI, kamp og mer](nb/docs/plugins/providers.md). De kan lastes inn på nytt mens serveren kjører, og en plugin laget for Calcite 1.0 fortsetter å virke i alle 1.x-versjoner.
 - **Drift:** versjoner for Windows, Linux og macOS, et Docker-image, egg for Pterodactyl og Pelican, forhåndsgenerering av chunker og en profiler.
 
 ## Begrensninger
 
 - **Én tråd kjører ticken for alle entitetene**, som i vanilla. Generering, lysberegning, lasting og lagring av chunker, og koding og komprimering av pakker, skjer på andre tråder. Med minst tre prosessorer gjelder det også naturlig spawning, tilfeldige tick, regn og snø når spillerne er langt fra hverandre. Med [`parallel-regions=false`](https://calcitemc.com/nb/docs/configuration#multithreading) kjører også dette på én tråd.
 - **Plugins og mods for andre servere virker ikke på Calcite.** Det gjelder blant annet plugins for Bukkit, Spigot og Paper, og mods for Fabric, Forge og NeoForge.
-- **Noen få av hendelsene og funksjonene i plugin-API-et [virker ikke ennå](https://calcitemc.com/nb/docs/host-api#status).** En plugin laget for Calcite 1.0 fortsetter å virke i alle 1.x-versjoner.
 - **På Windows** må alle spillerne koble til på nytt når serveren starter på nytt, og krasjer den, er den nede til du starter den igjen.
 
 ## Kjør en server

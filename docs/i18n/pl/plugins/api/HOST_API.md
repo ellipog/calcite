@@ -1,11 +1,24 @@
 ---
 title: API hosta dla wtyczek
-description: Jak wtyczka wywołuje funkcje Calcite przez calcite_v1, co oferuje oparte na nim SDK i gdzie znaleźć poradniki na poszczególne tematy.
+description: Co potrafią wtyczki do Calcite, od nowych bloków i światów po własne AI mobów i walkę, oraz z jakiego API i SDK korzystają.
 ---
 
 # API hosta dla wtyczek
 
 Wtyczka Calcite to natywna biblioteka napisana w języku Calx lub moduł WebAssembly. Oba rodzaje wtyczek wywołują funkcje serwera przez ten sam płaski interfejs binarny (ABI) o nazwie `calcite_v1`. Jego definicję znajdziesz w pliku [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml). Na podstawie tego pliku powstaje [dokumentacja API](../../docs/plugins/api/README.md) z wykazem wszystkich funkcji, zdarzeń, dostawców, kodów statusu i układów danych. Z poradników dowiesz się, jak z nich korzystać.
+
+## Co potrafią wtyczki {#what-plugins-can-do}
+
+- **Dodawać nowe rzeczy do gry:** własne [bloki, przedmioty, moby, płyny i receptury](../../docs/plugins/registries.md).
+- **Tworzyć światy:** [nowe światy](../../docs/plugins/worlds-and-blocks.md) w trakcie gry oraz [ich teren](../../docs/plugins/worldgen.md), cały lub tylko jeden etap jego generowania.
+- **Zmieniać działanie gry:** [zastępować lub dostosowywać](../../docs/plugins/providers.md) walkę, AI mobów, wyszukiwanie ścieżek, pojawianie się mobów, zachowanie bloków, płyny, łupy, handel i uprawnienia.
+- **Reagować na to, co się dzieje:** [zdarzenia](../../docs/plugins/events.md) powiadamiają wtyczkę, a wiele z nich można zmienić lub anulować.
+- **Pokazywać coś tylko wybranym graczom:** [hologramy, paski bossów i fałszywe bloki](../../docs/plugins/virtual-objects.md), których nie ma w świecie.
+- **Komunikować się z modami graczy:** przez [własne dane i surowe pakiety](../../docs/plugins/raw-packets.md).
+- **Udostępniać strony internetowe:** [pod adresem, przez który dołączają gracze](../../docs/plugins/web-pages.md).
+- **Przeładowywać się w trakcie gry:** [nowa wersja przejmuje działanie](../../docs/plugins/reloading.md), a zapisane dane wtyczki zostają.
+
+[Create Onward](https://calcitemc.com/pl/plugins/create) z maszynami, pociągami i konstrukcjami z Create oraz [Sunstone](https://calcitemc.com/pl/plugins/sunstone), mapa 3D na żywo w przeglądarce, to właśnie wtyczki.
 
 ## SDK {#the-sdk}
 
@@ -104,7 +117,7 @@ Od Calcite 1.0 API wtyczek jest już tylko rozszerzane, więc wtyczka stworzona 
 
 ## Stan implementacji {#status}
 
-Te strony opisują ABI w wersji 1.178. Host nie obsługuje jeszcze wszystkich funkcji i nie wywołuje wszystkich zdarzeń. Funkcja, której jeszcze nie zaimplementowano, zwraca `unsupported`. Na każdej stronie znajdziesz krótką informację o tym, które wywołania, zdarzenia i dostawcy jeszcze nie działają.
+Te strony opisują ABI w wersji 1.178, a host obsługuje wszystkie jego funkcje i zdarzenia. Wtyczka nie może jeszcze przejąć [receptur ani tego, co jest wysyłane do każdego gracza](../../docs/plugins/providers.md#providers). Próba przejęcia jednego z nich kończy się błędem `unsupported`.
 
 ## Rozdziały poradnika {#pages}
 

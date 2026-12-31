@@ -7,7 +7,7 @@ description: Guías para llevar un servidor de Minecraft con Calcite. Instalaci�
 
 ## Qué funciona hoy {#what-works-today}
 
-Calcite ha superado las metas de las Fases 0 a 6 de su [plan](../../../../PLAN.md). A la Fase 7, plugins, le quedan dos metas: las fichas de ports de mods del lado del servidor en el directorio de plugins, y los plugins que guardan los mundos por sí mismos. Un cliente de Minecraft: Java Edition puede:
+Un cliente de Minecraft: Java Edition puede:
 
 - encontrarlo en la lista de servidores y unirse, en modo online con cuentas de Mojang o en modo offline, directamente o a través de un proxy Velocity;
 - chatear, con chat firmado verificado igual que en vanilla;

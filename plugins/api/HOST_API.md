@@ -1,11 +1,24 @@
 ---
 title: Plugin host API
-description: How a plugin calls Calcite through calcite_v1, the SDK over it, and the guide pages by area.
+description: What Calcite's plugins can do, from new blocks and worlds to their own mob AI and combat, and the API and SDK they use.
 ---
 
 # Plugin host API
 
 A Calcite plugin is a native Calx library or a WebAssembly module. Both call the server through one flat ABI, `calcite_v1`, defined in [`plugins/api/v1/calcite_v1.toml`](v1/calcite_v1.toml). The [reference](../../docs/plugins/api/README.md) is generated from that file and lists every function, event, provider, status and layout. These pages explain how to use them.
+
+## What plugins can do
+
+- **Add to the game:** [blocks, items, mobs, fluids and recipes](../../docs/plugins/registries.md) of their own.
+- **Make worlds:** [create worlds](../../docs/plugins/worlds-and-blocks.md) while people play, and [generate their terrain](../../docs/plugins/worldgen.md), whole or one step of it.
+- **Change how the game plays:** [replace or adjust](../../docs/plugins/providers.md) combat, mob AI, pathfinding, spawning, block behavior, fluids, loot, trades and permissions.
+- **React to what happens:** [events](../../docs/plugins/events.md) tell a plugin about it, and many can be changed or cancelled.
+- **Show things to only some players:** [holograms, boss bars and fake blocks](../../docs/plugins/virtual-objects.md) that aren't in the world.
+- **Talk to players' mods:** with [custom payloads and raw packets](../../docs/plugins/raw-packets.md).
+- **Serve web pages:** [on the address players join by](../../docs/plugins/web-pages.md).
+- **Reload while people play:** [the new version takes over](../../docs/plugins/reloading.md), and what the plugin saved stays.
+
+[Create Onward](https://calcitemc.com/plugins/create), with Create's machines, trains and contraptions, and [Sunstone](https://calcitemc.com/plugins/sunstone), a live 3D map in the browser, are both plugins.
 
 ## The SDK
 
@@ -104,7 +117,7 @@ From Calcite 1.0 on, the plugin API only gets additions, so a plugin made for 1.
 
 ## Status
 
-The pages describe ABI 1.178. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe ABI 1.178, and the host has every function and event in it. A plugin can't take over [recipe matching or what each player is sent](../../docs/plugins/providers.md#providers) yet: claiming either one fails with `unsupported`.
 
 ## Pages
 

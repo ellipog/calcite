@@ -1,11 +1,24 @@
 ---
 title: 插件宿主 API
-description: 插件如何通过 calcite_v1 调用 Calcite，基于它的 SDK，以及按领域划分的指南页面。
+description: Calcite 插件能做什么：从新方块、新世界到自定义生物 AI 和战斗，以及它们使用的 API 和 SDK。
 ---
 
 # 插件宿主 API
 
 Calcite 插件可以是原生 Calx 库，也可以是 WebAssembly 模块。两者都通过同一个扁平 ABI `calcite_v1` 调用服务器，该 ABI 定义在 [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml) 中。[参考文档](../../../../../docs/plugins/api/README.md)（英文）由该文件生成，列出了所有函数、事件、提供者、状态码和数据布局。本组页面说明如何使用它们。
+
+## 插件能做什么 {#what-plugins-can-do}
+
+- **为游戏添加内容：** 插件自己的[方块、物品、生物、流体和配方](../../docs/plugins/registries.md)。
+- **创建世界：** 在玩家游戏时[创建世界](../../docs/plugins/worlds-and-blocks.md)，并[生成地形](../../docs/plugins/worldgen.md)，可以生成全部，也可以只替换其中一步。
+- **改变玩法：** [替换或调整](../../docs/plugins/providers.md)战斗、生物 AI、寻路、生物生成、方块行为、流体、战利品、交易和权限。
+- **响应游戏中发生的事：** [事件](../../docs/plugins/events.md)会通知插件，其中许多可以修改或取消。
+- **只向部分玩家显示内容：** 不存在于世界中的[全息文字、Boss 栏和假方块](../../docs/plugins/virtual-objects.md)。
+- **与玩家的模组通信：** 使用[自定义负载和原始数据包](../../docs/plugins/raw-packets.md)。
+- **提供网页：** [使用玩家加入服务器的同一地址](../../docs/plugins/web-pages.md)。
+- **在玩家游戏时重新加载：** [新版本直接接替旧版本](../../docs/plugins/reloading.md)，插件保存的数据会保留。
+
+[Create Onward](https://calcitemc.com/zh/plugins/create)（机械动力的机器、列车和装置）和 [Sunstone](https://calcitemc.com/zh/plugins/sunstone)（浏览器中的实时 3D 地图）都是插件。
 
 ## SDK {#the-sdk}
 
@@ -104,7 +117,7 @@ ABI 的当前版本为 1.178。为 `calcite_v1` 构建的插件可以在 ABI 主
 
 ## 状态 {#status}
 
-这些页面描述的是 ABI 1.178。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是 ABI 1.178，宿主已实现其中的所有函数和事件。插件目前还不能接管[配方匹配，也不能接管发送给每个玩家的内容](../../docs/plugins/providers.md#providers)：申请其中任何一项都会返回 `unsupported`。
 
 ## 页面 {#pages}
 

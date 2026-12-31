@@ -11,8 +11,8 @@ import { SITE } from '@/lib/site';
 type Destination = { url: string } | { id: string };
 type ScenarioView = { title: string; detail?: ScenarioDetail; failed?: boolean };
 
-export function Compatibility({ index, title, notes, children }: {
-	index: ReturnType<typeof compatibilityIndex>; title: string; notes: string; children: ReactNode;
+export function Compatibility({ index, title, notes, differences, children }: {
+	index: ReturnType<typeof compatibilityIndex>; title: string; notes: string; differences: { text: string; link: string }; children: ReactNode;
 }) {
 	const { dict, href, intl } = useLocale();
 	const d = dict.tools;
@@ -91,6 +91,10 @@ export function Compatibility({ index, title, notes, children }: {
 						))}
 					</div>
 				</div>
+				<p className="mt-5 max-w-lg">
+					{differences.text}{' '}
+					<Link className="link" href={href('/docs/vanilla#what-changes-in-the-game')}>{differences.link}</Link>
+				</p>
 				<Link className="link mt-5 inline-block" href={href('/docs#what-works-today')}>{notes}</Link>
 			</div>
 			{!active ? children : (
