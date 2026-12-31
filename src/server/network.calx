@@ -17915,8 +17915,10 @@ impl Network {
         var all = true
         var staged = List<Connection>()
         var fresh = List<usize>()
-        while self.hot.staged.len() > 0 {
-            var con = self.hot.staged.remove(0)
+        // Keep handoff order without shifting every remaining connection on each poll.
+        self.hot.staged.reverse()
+        while let next = self.hot.staged.pop() {
+            var con = next
             if not con.prepare.found {
                 self.search_spawn(mut con)
             }
@@ -198603,6 +198605,62 @@ fn transfers_translated_clients_that_can_be() {
         let sent = server.send_restart_transfers(String("a test"))
         assert(sent == want, "protocol {protocol}: {sent} sent on, not {want}")
     }
+}
+
+@test
+fn staged_ready_keeps_handoff_order_across_polls() {
+    let net = Net.new()!
+    let (made, slot) = ticking_server(net)
+    var server = made
+    let original = server.take_conn(slot)!
+    for n in [0, 1, 4] {
+        var expected = server.levels[0].spawn_order_for_test()
+        for i in 0..n {
+            var con = original.copy()
+            con.profile = some(GameProfile.offline("Player{i}"))
+            con.prepare = Prepare()
+            // Two new tickets around a player still searching and one already ticketed.
+            if i != 1 {
+                con.prepare.place(f64((10 + i) * 16), 64.0, 0.0)
+                con.prepare.ticketed = n == 1 or i == 2
+                if not con.prepare.ticketed { expected.push(con.prepare.chunk().pack()) }
+            }
+            con.latency = 10 + i
+            server.hot.staged.push(con)
+        }
+        for _ in 0..3 {
+            let ready = server.staged_ready()
+            if n == 4 { assert(not ready) }
+            assert(server.levels[0].spawn_order_for_test() == expected)
+            assert(server.hot.staged.len() == usize.wrap(n))
+            for i in 0..server.hot.staged.len() {
+                assert(server.hot.staged[i].latency == 10 + i32.wrap(i))
+                assert(server.hot.staged[i].prepare.ticketed == (i != 1))
+            }
+        }
+        if n == 4 {
+            // Progress can arrive in a different order from the joins.
+            assert(server.hot.progress_due == 0)
+            let inbox = Receiver<(Uuid, PlayerAdvancements, List<Entry>)>()
+            var sender = inbox.sender()
+            for i in [3, 0] {
+                var made_progress = PlayerAdvancements()
+                made_progress.last_tab = some("tab{i}")
+                sender.send((GameProfile.offline("Player{i}").id, made_progress, []))
+            }
+            server.hot.progress = some(inbox)
+            server.hot.progress_due = 2
+            assert(not server.staged_ready())
+            assert(server.hot.progress_due == 0)
+            for i in [3usize, 0usize] {
+                let (progress, _) = server.hot.staged[i].carried.advancements else panic("missing progress")
+                assert(progress.last_tab == some("tab{i}"))
+            }
+        }
+        server.discard_staged()
+        assert(server.hot.staged.is_empty())
+    }
+    server.put_conn(slot, original)
 }
 
 @test
