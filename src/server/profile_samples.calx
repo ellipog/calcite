@@ -1,0 +1,297 @@
+/// How the server and its world changed over a profile (CAL-4085): every few seconds, how much there is
+/// of the world, the memory and what holds it, and what the process has done with the disk so far. Beside
+/// each is what the ticks' phases had taken by then, so a cost can be held against what it's for.
+///
+/// A sample is taken on the tick thread, in a tick, and only while a profile is.
+module server.profile_samples
+
+import json.gson.{JsonWriter}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{read_text}
+import storage.sync_times.{SyncTimes}
+
+/// How long after a sample the next is taken, till there are `MOST`. Then every other goes, and they're
+/// taken half as often.
+pub const EVERY_NS: u64 = 5000000000
+pub const MOST: usize = 240
+
+/// What the world has, and what's known to hold memory.
+pub struct WorldSize {
+    pub chunks: u64 = 0
+    pub ticking: u64 = 0
+    pub entities: u64 = 0
+    pub block_entities: u64 = 0
+    pub players: u64 = 0
+    /// About how many bytes the loaded chunks' blocks, biomes and heightmaps take.
+    pub chunk_bytes: u64 = 0
+    /// The most each plugin's heap has held, added up.
+    pub plugin_bytes: u64 = 0
+    pub xray_bytes: u64 = 0
+}
+
+/// What the whole process has done since it started, each none where the system doesn't say.
+pub struct ProcessUse {
+    /// Bytes that came from the disk and went to it. What the system had in memory isn't in them.
+    pub read: u64? = none
+    pub written: u64? = none
+    /// Pages of memory it touched that weren't there yet, those that had to come from the disk, and how
+    /// often its threads gave up a processor, by waiting and by being made to.
+    pub faults: u64? = none
+    pub disk_faults: u64? = none
+    pub waits: u64? = none
+    pub forced: u64? = none
+}
+
+/// The memory in use that is files mapped into it, the program itself among them, none where the system
+/// doesn't say.
+pub fn mapped_bytes() -> u64? {
+    if os() != "linux" { return none }
+    let status = small("/proc/self/status") else return none
+    let kib = field(status, "RssFile:") else return none
+    return some(kib * 1024)
+}
+
+/// What the process has done so far.
+pub fn process_use() -> ProcessUse {
+    var use_now = ProcessUse()
+    if os() != "linux" { return use_now }
+    if let io = small("/proc/self/io") {
+        use_now.read = field(io, "read_bytes:")
+        use_now.written = field(io, "write_bytes:")
+    }
+    if let r = resources() {
+        use_now.faults = some(r[MINOR_FAULTS])
+        use_now.disk_faults = some(r[MAJOR_FAULTS])
+        use_now.waits = some(r[WAITS])
+        use_now.forced = some(r[FORCED])
+    }
+    return use_now
+}
+
+/// The number after `name` at the start of a line of `text`.
+pub fn field(text: String, name: str) -> u64? {
+    for line in text.lines() {
+        if not line.starts_with(name) { continue }
+        let words = line[name.len()..].split_whitespace()
+        return if words.is_empty() { none } else { u64.parse(words[0].copy()) }
+    }
+    return none
+}
+
+// Where `struct rusage` has them, in 8 bytes each: after two times of two each come 14 counts.
+const MINOR_FAULTS: usize = 8
+const MAJOR_FAULTS: usize = 9
+const WAITS: usize = 16
+const FORCED: usize = 17
+const RUSAGE_WORDS: usize = 18
+
+// `getrusage` of the process, its ended threads among it. It's looked up, as Windows has none to link to.
+fn resources() -> List<u64>? {
+    let library = match unsafe { CLibrary.open(String("libc.so.6")) } {
+        ok(l) => l,
+        err(_) => return none,
+    }
+    var words = List<u64>()
+    for _ in 0..RUSAGE_WORDS { words.push(0) }
+    var worked = false
+    if library.has(String("getrusage")) {
+        let ask = unsafe { library.symbol(String("getrusage")).to_fn<extern "C" fn(i32, *u64) -> i32>() }
+        worked = unsafe { ask(0, words.as_mut_ptr()) } == 0
+    }
+    unsafe { library.close() }
+    return if worked { some(words) } else { none }
+}
+
+fn small(path: str) -> String? {
+    return match read_text(String(path)) {
+        ok(t) => t,
+        err(_) => none,
+    }
+}
+
+/// How things were at one time in a profile.
+pub struct Sample {
+    /// Since the profile started, and how many ticks it had counted.
+    pub at_ns: u64
+    pub ticks: u64
+    pub world: WorldSize
+    pub memory: u64
+    pub mapped: u64? = none
+    pub process: ProcessUse = ProcessUse()
+    /// The files forced to the disk since it started.
+    pub syncs: SyncTimes? = none
+    /// What each phase had taken by then.
+    pub phases: List<u64>
+}
+
+/// A profile's samples, the first as it started.
+pub struct Samples {
+    pub list: List<Sample> = List<Sample>()
+    every: u64 = EVERY_NS
+}
+
+impl Samples {
+    /// Whether it's time for another, `at_ns` after the start.
+    pub fn is_due(self, at_ns: u64) -> bool {
+        if self.list.is_empty() { return true }
+        return at_ns >= self.list[self.list.len() - 1].at_ns + self.every
+    }
+
+    pub fn add(mut self, s: own Sample) {
+        self.list.push(s)
+        if self.list.len() < MOST { return }
+        var kept = List<Sample>()
+        for i in 0usize..self.list.len() { if i % 2 == 0 { kept.push(self.list[i].copy()) } }
+        self.list = kept
+        self.every *= 2
+    }
+}
+
+/// A cost that grew faster than what it's for: from the first third of a profile to the last.
+pub struct Growth {
+    /// A phase, for its nanoseconds a tick, or `memory`, for its bytes.
+    pub cost: String
+    /// What it's for, a name of `write_samples`'.
+    pub per: String
+    pub cost_before: u64
+    pub cost_after: u64
+    pub size_before: f64
+    pub size_after: f64
+}
+
+// Fewer samples than this say nothing of a trend.
+const ENOUGH: usize = 9
+// How much faster a cost has to grow than what it's for, in percent, and by how much at least.
+const FASTER_PERCENT: f64 = 125.0
+const LEAST_NS: f64 = 500000.0
+const LEAST_BYTES: f64 = 67108864.0
+
+// Which of a sample's counts a cost is for.
+fn size_of(w: WorldSize, name: str) -> f64 {
+    return f64.nearest(match name {
+        "chunks" => w.chunks,
+        "ticking" => w.ticking,
+        "entities" => w.entities,
+        "block_entities" => w.block_entities,
+        _ => w.players,
+    })
+}
+
+// The mean of a count over the samples `from` up to `to`.
+fn mean_size(list: List<Sample>, from: usize, to: usize, name: str) -> f64 {
+    var sum = 0.0
+    for i in from..to { sum += size_of(list[i].world, name) }
+    return sum / f64.nearest(u64(to - from))
+}
+
+fn mean_memory(list: List<Sample>, from: usize, to: usize) -> f64 {
+    var sum = 0.0
+    for i in from..to { sum += f64.nearest(list[i].memory) }
+    return sum / f64.nearest(u64(to - from))
+}
+
+// What the phase `p` took a tick between two samples.
+fn per_tick(list: List<Sample>, from: usize, to: usize, p: usize) -> f64 {
+    let ticks = list[to].ticks.saturating_sub(list[from].ticks)
+    return if ticks == 0 { 0.0 } else { f64.nearest(list[to].phases[p].saturating_sub(list[from].phases[p])) / f64.nearest(ticks) }
+}
+
+/// The costs in `list` that grew by a quarter more than what they're for. `phases` are the phases to look
+/// at, by their place, each with its name and what it's for.
+pub fn faster_than_the_world(list: List<Sample>, phases: [(usize, str, str); 4]) -> List<Growth> {
+    var out = List<Growth>()
+    if list.len() < ENOUGH { return out }
+    let third = list.len() / 3
+    let last = list.len() - third
+    var costs = List<(str, str, f64, f64, f64)>()
+    for (p, name, per) in phases {
+        costs.push((name, per, per_tick(list, 0, third, p), per_tick(list, last - 1, list.len() - 1, p), LEAST_NS))
+    }
+    costs.push(("memory", "chunks", mean_memory(list, 0, third), mean_memory(list, last, list.len()), LEAST_BYTES))
+    for (name, per, before, after, least) in costs {
+        let size_before = mean_size(list, 0, third, per)
+        let size_after = mean_size(list, last, list.len(), per)
+        let grew = (size_after.max(1.0) / size_before.max(1.0)).max(1.0)
+        if after - before < least or after * 100.0 < before * grew * FASTER_PERCENT { continue }
+        out.push(Growth { cost: String(name), per: String(per), cost_before: u64.wrap(i64.saturate(before)), cost_after: u64.wrap(i64.saturate(after)), size_before: size_before, size_after: size_after })
+    }
+    return out
+}
+
+fn count(w: mut JsonWriter, name: str, v: u64) {
+    w.name(String(name))
+    w.i64(i64.wrap(v))
+}
+
+fn tenths(v: f64) -> f64 {
+    return (v * 10.0 + 0.5).floor() / 10.0
+}
+
+// What was done from the first sample to this one, left out where the system doesn't say.
+fn since(w: mut JsonWriter, name: str, now: u64?, first: u64?) {
+    let n = now else return
+    let f = first else return
+    count(mut w, name, n.saturating_sub(f))
+}
+
+/// Writes `samples`, each with what there was then, and what the process and each phase had done since
+/// the first; and `growth`, the costs that grew faster than what they're for.
+pub fn write_samples(w: mut JsonWriter, list: List<Sample>, growth: List<Growth>) {
+    if list.is_empty() { return }
+    let first = list[0].process
+    w.name(String("samples"))
+    w.begin_array()
+    for s in list {
+        w.begin_object()
+        count(mut w, "at_ms", s.at_ns / 1000000)
+        count(mut w, "ticks", s.ticks)
+        count(mut w, "chunks", s.world.chunks)
+        count(mut w, "ticking", s.world.ticking)
+        count(mut w, "entities", s.world.entities)
+        count(mut w, "block_entities", s.world.block_entities)
+        count(mut w, "players", s.world.players)
+        count(mut w, "memory_bytes", s.memory)
+        w.name(String("held_by"))
+        w.begin_object()
+        count(mut w, "chunks", s.world.chunk_bytes)
+        count(mut w, "plugins", s.world.plugin_bytes)
+        count(mut w, "anti_xray", s.world.xray_bytes)
+        if let m = s.mapped { count(mut w, "files", m) }
+        w.end_object()
+        since(mut w, "read_bytes", s.process.read, first.read)
+        since(mut w, "written_bytes", s.process.written, first.written)
+        since(mut w, "page_faults", s.process.faults, first.faults)
+        since(mut w, "disk_faults", s.process.disk_faults, first.disk_faults)
+        since(mut w, "waits", s.process.waits, first.waits)
+        since(mut w, "forced_off", s.process.forced, first.forced)
+        if let y = s.syncs {
+            count(mut w, "syncs", y.times)
+            count(mut w, "sync_ns", y.ns)
+            count(mut w, "sync_max_ns", y.longest_ns)
+        }
+        w.name(String("p"))
+        w.begin_array()
+        for p in s.phases { w.i64(i64.wrap(p)) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.name(String("growth"))
+    w.begin_array()
+    for g in growth {
+        w.begin_object()
+        w.name(String("cost"))
+        w.string(g.cost.copy())
+        w.name(String("per"))
+        w.string(g.per.copy())
+        count(mut w, "cost_before", g.cost_before)
+        count(mut w, "cost_after", g.cost_after)
+        w.name(String("size_before"))
+        w.f64(tenths(g.size_before))
+        w.name(String("size_after"))
+        w.f64(tenths(g.size_after))
+        w.end_object()
+    }
+    w.end_array()
+}

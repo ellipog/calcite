@@ -3,21 +3,24 @@ module test.profiler
 
 import chat.language.{Language}
 import java.text.{format_fixed}
+import json.gson.{JsonWriter}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, ready_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
 import server.pool_use.{CHUNKS_LIT, POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_COUNT, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profile_samples.{EVERY_NS, MOST, ProcessUse, Sample, Samples, WorldSize, faster_than_the_world, field, mapped_bytes, process_use, write_samples}
 import server.profile_summary.{summary_text}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{create, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
 import std.thread.{Task}
 import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
+import storage.sync_times.{SyncTimes, counted, start_counting, stop_counting, sync_counted}
 import world.entity_classes.{entity_type_index}
 
 fn check(got: String, want: String, label: String) {
@@ -564,10 +567,80 @@ fn chunk_spikes() {
     _ = p.finish(6080000000, ServerSnapshot { mc_version: String("26.4.1") }, none, none)
 }
 
+// How things changed over a profile (CAL-4085): entities cost four times as much a tick for twice as many,
+// chunks and memory grew as the world did, and the network's cost grew too little to say.
+fn samples_and_growth() {
+    var list = List<Sample>()
+    var phases = List<u64>()
+    for _ in 0..PHASE_COUNT { phases.push(0) }
+    for i in 0u64..12 {
+        let late = i >= 6
+        list.push(Sample {
+            at_ns: i * 5000000000,
+            ticks: i * 100,
+            world: WorldSize { chunks: if late { 2000 } else { 1000 }, ticking: if late { 800 } else { 400 }, entities: if late { 200 } else { 100 }, players: 2, chunk_bytes: 1048576 * i },
+            memory: if late { 2147483648 } else { 1073741824 },
+            process: ProcessUse { read: some(5000 + i), written: some(7000 + i * 1048576) },
+            syncs: some(SyncTimes { times: i, ns: i * 3000000, longest_ns: 4000000 }),
+            phases: phases.copy(),
+        })
+        phases[PHASE_ENTITIES] += if late { 800000000 } else { 200000000 }
+        phases[PHASE_CHUNKS] += if late { 400000000 } else { 200000000 }
+        phases[PHASE_NETWORK] += if late { 30000000 } else { 10000000 }
+    }
+    let per: [(usize, str, str); 4] = [(PHASE_ENTITIES, "entities", "entities"), (PHASE_BLOCK_ENTITIES, "block_entities", "block_entities"), (PHASE_CHUNKS, "chunks", "ticking"), (PHASE_NETWORK, "network", "players")]
+    let growth = faster_than_the_world(list, per)
+    check("{growth.len()} {growth[0].cost} for {growth[0].per}: {growth[0].cost_before} to {growth[0].cost_after}, {growth[0].size_before} to {growth[0].size_after}", "1 entities for entities: 2000000 to 8000000, 100.0 to 200.0", "a cost that grew faster than the world")
+    check("{faster_than_the_world(list[..8].copy(), per).len()}", "0", "too few samples to say")
+    var leaks = list.copy()
+    for i in 0usize..leaks.len() { leaks[i].world.chunks = 1000 }
+    check("{faster_than_the_world(leaks, per).last()!.cost}", "memory", "memory that grew while the world didn't")
+
+    var w = JsonWriter.new()
+    w.begin_object()
+    w.name(String("format"))
+    w.string(String("calcite-profile"))
+    write_samples(mut w, list, growth)
+    w.end_object()
+    let j = parse(w.into_string())!
+    check("{json_num(j, "/samples/0/written_bytes")} {json_num(j, "/samples/11/written_bytes")} {json_num(j, "/samples/11/read_bytes")} {j.pointer(String("/samples/11/page_faults")) == none}", "0 11534336 11 true", "the disk since the first sample, and nothing the system doesn't say")
+    let said = summary_text("{j}")
+    for line in ["- memory: 1024 MB to 2048 MB, 2048 MB at most in 12 samples", "- entities: 100 to 200, 200 at most", "Written to it: 11 MB", "forced to the disk: 11 times, 33.0 ms added up over the threads, longest 4.000 ms", "- entities: 2.000 ms to 8.000 ms a tick, while entities went from 100.0 to 200.0"] {
+        assert(said.contains(line), "profiler: no `{line}` in {said}")
+    }
+
+    // Every other goes once there are too many, and they come half as often.
+    var many = Samples()
+    for i in 0u64..u64(MOST) { many.add(Sample { at_ns: i * EVERY_NS, ticks: i, world: WorldSize(), memory: 0, phases: [] }) }
+    let end = many.list[many.list.len() - 1].at_ns
+    check("{many.list.len()} {many.list[1].ticks} {many.is_due(end + EVERY_NS)} {many.is_due(end + EVERY_NS * 2)}", "120 2 false true", "thinned samples")
+
+    // What the system says, and the syncs counted while a profile is taken and not after.
+    let kept = "build/profiler_sync_test"
+    make_dir_all(String(kept))!
+    let f = create("{kept}/f")!
+    sync_counted(f)!
+    check("{counted() == none}", "true", "a sync that nobody counts")
+    start_counting()
+    sync_counted(f)!
+    sync_counted(f)!
+    let t = counted() ?? panic("profiler: nothing was counted")
+    check("{t.times} {t.longest_ns <= t.ns}", "2 true", "the syncs counted")
+    stop_counting()
+    check("{counted() == none}", "true", "the counting ended")
+    f.close()!
+    remove_dir_all(String(kept))!
+    let used = process_use()
+    let linux = os() == "linux"
+    check("{(used.faults ?? 0) > 0} {(used.waits ?? 0) > 0} {(mapped_bytes() ?? 0) > 0} {(used.read != none)}", "{linux} {linux} {linux} {linux}", "what the process has done")
+    check("{field("a: 1\nRssFile:\t  20 kB\n", "RssFile:") ?? 0} {field("RssFile: x", "RssFile:") == none}", "20 true", "a field of a status")
+}
+
 pub fn main() {
     chunk_spikes()
     spreads_and_summary()
     pools_and_waits()
+    samples_and_growth()
     says_it_in_every_language()
     // Duration parsing
     check("{parse_duration_ns(String("30")) ?? 0}", "30000000000", "plain seconds")
