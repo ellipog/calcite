@@ -7,7 +7,8 @@
 ///   so, and puts back the rest.
 /// - `crashes`: a journal gets random changes of large and small chunks, entity chunks and a player's file,
 ///   among full saves, prunes, merges and batches that fail. After each step a copy of it and its world is
-///   recovered, as after a crash there, and has the last of everything.
+///   recovered, as after a crash there, and has the last of everything. A store opened there, as where a world
+///   is opened while the server runs, reads each chunk that isn't saved yet as it last was.
 module test.journal_pieces
 
 import java.uuid.{Uuid}
@@ -19,7 +20,8 @@ import std.fs.{copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, remove_
 import storage.journal_pieces.{FROM, cut, given_plain, is_list, packed, piece_of, read_list}
 import storage.region.{Compression, encode}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, Recovery, journal_files, recover, spatial, spatial_key}
+import storage.store.{RecordKind, StoreId}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
 
@@ -169,6 +171,9 @@ struct Case {
     dir: String
     things: List<Thing>
     journal: Journal
+    live: LiveJournal
+    // How many times each thing had changed as it was last saved in the world.
+    saved: Map<String, i32>
     tick: u64 = 0
     lines: List<Entry> = List<Entry>()
 }
@@ -200,8 +205,12 @@ fn begin(dir: String, things: own List<Thing>, max: u64, merge_from: u64) -> Cas
     save(world, things)
     save_player(world, things)
     var lines = List<Entry>()
-    let journal = Journal.open(setup(dir, max, merge_from), world, mut lines)
-    return Case { dir: dir.copy(), things: things, journal: journal, lines: lines }
+    var journal = Journal.open(setup(dir, max, merge_from), world, mut lines)
+    let live = LiveJournal.new(String("world"), String("world"))
+    journal.publish_to(live.copy())
+    var saved = Map<String, i32>()
+    for t in things { saved.insert(t.key.copy(), t.n) }
+    return Case { dir: dir.copy(), things: things, journal: journal, live: live, saved: saved, lines: lines }
 }
 
 impl Case {
@@ -217,8 +226,27 @@ impl Case {
         panic("the journal doesn't take a batch: {self.lines}")
     }
 
+    // What a store opened now reads of the journal: no older chunk, and each that isn't saved.
+    fn opened(self, what: String) {
+        let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+        var found = Map<String, List<u8>>()
+        for w in self.live.snapshot(id)! {
+            let folder = if w.kind == RecordKind.Chunk { REGION } else { ENTITIES }
+            found.insert(spatial_key(String(folder), w.pos), w.nbt.copy() ?? panic("{what}: {w.pos.x} has nothing in it"))
+        }
+        for t in self.things {
+            if t.key == PLAYER { continue }
+            let nbt = found.find(t.key) else {
+                assert(self.saved[t.key] == t.n, "{what}: a store doesn't find {t.key}, which isn't saved")
+                continue
+            }
+            assert(nbt == encode_tag(t.tag(), Compression.Stored)[5..].copy(), "{what}: a store doesn't read {t.key} as it last was, at {t.n}")
+        }
+    }
+
     // A crash here: a copy of all there is, recovered, has the last of each thing.
     fn crash(self, what: String) {
+        self.opened(what)
         let there = "{self.dir}-crash"
         if is_dir(there.copy()) { remove_dir_all(there.copy())! }
         copy_dir_all(self.dir.copy(), there.copy())!
@@ -337,6 +365,7 @@ fn crashes(dir: String, seed: u64, steps: i32, max: u64, merge_from: u64) {
             2 | 3 => if let (its, then) = unwritten.take() {
                 did = String("a prune")
                 save("{c.dir}/world", then)
+                for t in then { c.saved.insert(t.key.copy(), t.n) }
                 c.journal.prune(its, mut c.lines)
             },
             4 => {

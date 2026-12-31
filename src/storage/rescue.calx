@@ -231,7 +231,7 @@ import std.zstd
 import storage.check.{Checked, RegionChecks, RegionToCheck, RegionKind, check_json, check_nbt, check_region}
 import storage.journal_pieces.{FROM as PIECES_FROM, cut, is_list, packed as packed_chunk, piece_of, read_list}
 import storage.pin.{pin_read}
-import storage.region.{External, Stored, reads_whole, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
+import storage.region.{Compression, External, Stored, encode, reads_whole, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, decode_section_entry, validate_section_entry, validate_zstd_frame, wire_section_revision}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
 import storage.store.{BatchSync, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, SectionJournalItem, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
@@ -6779,6 +6779,10 @@ impl LiveJournal {
         sort_journals(mut journals)
         var records = List<JournalWrite>()
         var latest = Map<(String, i64), usize>()
+        // The pieces of its records that are cut, and where the list of one is the last, by its place in
+        // `records` (D3040).
+        var pieces = Map<String, List<u8>>()
+        var lists = Map<usize, (String, List<u8>)>()
         for (prefix, number, _) in journals {
             let f = files[prefix].find(|file| file.number == number) else continue
             let bytes = match read_part(f.path.copy(), 0, usize.wrap(f.size)) {
@@ -6794,7 +6798,8 @@ impl LiveJournal {
             for batch in parsed.batches {
                 for i in 0..batch.records.len() {
                     let r = batch.records[i].copy()
-                    let target = target_of(r.key)
+                    let its = piece_of(r.key)
+                    let target = target_of(its.copy() ?? r.key.copy())
                     if f.format == POI_FORMAT {
                         if r.kind != KIND_POI { fail "invalid record kind in {r.key}" }
                         if let problem = journal_record_problem(r.key, r.payload, DATA_VERSION, true) { fail problem.copy() }
@@ -6809,9 +6814,17 @@ impl LiveJournal {
                         continue
                     }
                     if self.provider_only and not shared_kind(r.kind) { continue }
+                    if its != none {
+                        if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
+                        if not pieces.contains(r.key) { pieces.insert(r.key.copy(), r.payload.copy()) }
+                        continue
+                    }
+                    let in_parts = f.format == FORMAT and not shared_kind(r.kind) and is_cut(r.key) and is_list(r.payload)
                     if f.format == FORMAT and not self.provider_only {
                         if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
-                        if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
+                        if not in_parts {
+                            if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
+                        }
                     }
                     let revision = JournalRevision { tick: r.tick, saver: prefix == SAVER, prefix: prefix.copy(), file: f.number, batch: batch.seq, index: i }
                     if f.format == PROVIDER_FORMAT or f.format == SECTION_FORMAT or (self.provider_only and shared_kind(r.kind)) {
@@ -6841,7 +6854,8 @@ impl LiveJournal {
                         if revision.precedes(records[prev].revision) { continue }
                     }
                     var ignored = List<Entry>()
-                    let nbt: List<u8>? = if r.payload.is_empty() { none } else {
+                    if in_parts { lists.insert(records.len(), (r.key.copy(), r.payload.copy())) }
+                    let nbt: List<u8>? = if r.payload.is_empty() or in_parts { none } else {
                         let b = r.payload.copy()
                         match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut ignored) {
                             ok(some(n)) => some(n),
@@ -6863,6 +6877,12 @@ impl LiveJournal {
         chosen.sort()
         var out = List<JournalWrite>()
         for i in chosen {
+            if let (key, its) = lists.find(i) {
+                let parts = read_list(key, its) else fail "{key}: its list of pieces doesn't read"
+                let plain = parts.plain(pieces) else fail "{key}: the journal has only a part of it"
+                if let problem = record_problem(key, encode(plain, Compression.Stored), DATA_VERSION) { fail problem.copy() }
+                records[i].nbt = some(plain)
+            }
             if records[i].kind == RecordKind.Chunk and records[i].nbt == none and records[i].sections == none { continue }
             out.push(records[i].copy())
         }
