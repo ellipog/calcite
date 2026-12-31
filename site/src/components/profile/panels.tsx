@@ -11,10 +11,11 @@ import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNoun, profileNumbers, profileText, profileTickTotal, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
 import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { samplesText, type SamplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse, type ProfileSample } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -877,6 +878,18 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 	const work = profile.chunk_work ?? [];
 	const chunksDone = work.filter((c) => c.total !== undefined), chunksLeft = work.filter((c) => c.mean !== undefined);
 	if (profile.chunks_away && work.length === 0) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	const over = samplesText(locale), samples = profile.samples ?? [];
+	const first = samples[0], last = samples[samples.length - 1];
+	const ram = (n: number) => fmtRam(n, locale), ms = (n: number) => fmtMs(n, locale), plain = (n: number) => fixed(n);
+	const changes = ([
+		['memory', ram, (s) => s.memory_bytes],
+		...(['chunks', 'plugins', 'anti_xray', 'files'] as const).map((k) => [`held_${k}`, ram, (s: ProfileSample) => s.held_by[k]] as const),
+		...(['chunks', 'ticking', 'entities', 'block_entities', 'players'] as const).map((k) => [k, plain, (s: ProfileSample) => s[k]] as const),
+	] as [keyof SamplesText, (n: number) => string, (s: ProfileSample) => number | undefined][])
+		.map(([key, show, of]) => ({ key, show, values: samples.map((s) => of(s) ?? 0) }))
+		.filter((r) => r.values.length > 1 && (!r.key.startsWith('held_') || r.values.some((v) => v > 0)));
+	const disk = ([['read_bytes', ram], ['written_bytes', ram], ['syncs', plain], ['sync_ns', ms], ['sync_max_ns', ms], ['page_faults', plain], ['disk_faults', plain], ['waits', plain], ['forced_off', plain]] as const)
+		.flatMap(([key, show]) => (last?.[key] === undefined || last === first ? [] : [{ key, cells: [over[key], show(last[key])] }]));
 	// A pool's threads as the server is set up, and what they did.
 	const uses = profile.pools ?? [], waits = profile.waits ?? [];
 	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
@@ -908,6 +921,23 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 							cells: [shortId(d.id), fixed(d.loaded_chunks), fixed(d.ticking_chunks), fixed(d.entities), fixed(d.block_entities), `${fixed(d.pending_block_ticks)} / ${fixed(d.pending_fluid_ticks)}`, fixed(d.chunks_away)],
 						}))}
 					/>
+				</section>
+			)}
+
+			{changes.length > 0 && (
+				<section>
+					<Head level={3} title={over.title} />
+					<DataTable
+						cols={[{ label: '' }, { label: over.start, num: true }, { label: over.end, num: true }, { label: over.most, num: true }]}
+						rows={changes.map(({ key, show, values }) => ({ key, cells: [over[key], show(values[0]), show(values[values.length - 1]), show(Math.max(...values))] }))}
+					/>
+				</section>
+			)}
+
+			{disk.length > 0 && (
+				<section>
+					<Head level={3} title={over.disk} />
+					<DataTable cols={[{ label: '' }, { label: run.inAll, num: true }]} rows={disk} />
 				</section>
 			)}
 

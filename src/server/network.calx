@@ -342,6 +342,7 @@ import server.live_spawners.{can_reset_spawner, running_spawner, spawner_changes
 import server.post_effects.{PostEffects}
 import plugin.abi_v1.{EVENT_LOG_LINES, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN}
 import server.log.{Entry, Level as LogLevel, Log, Look, ToldLine}
+import server.profile_samples.{WorldSize}
 import server.pool_use.{CHUNKS_ASKED, CHUNKS_SENT, CHUNKS_UNSENT, LIGHT_ASKED, POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, SpikeEntry, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
@@ -23190,6 +23191,7 @@ impl Network {
                 self.pools_ticked()
                 if self.profiler.active and self.levels_ready {
                     _ = self.profiler.end_tick_with(took, plugin_ns, between, top)
+                    self.sample_profile()
                 } else {
                     self.profiler.plugins_outside(plugin_ns + between)
                 }
@@ -28892,6 +28894,7 @@ impl Network {
                 }
             }
         }
+        self.sample_profile()
         if not self.halted and self.profiler.should_auto_stop(self.now) {
             let src = self.live_profile_source()
             let outer = self.open_card(src)
@@ -139841,9 +139844,13 @@ impl Network {
 
     // Every chunk forced in the level `d` let go, as a batch done lets them go (CAL-365).
     fn unforce_all(mut self, d: usize) {
-        for k in self.levels[d].forced_chunks() {
-            _ = self.levels[d].set_forced(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }, false)
+        let keys = self.levels[d].forced_chunks()
+        if keys.is_empty() { return }
+        _ = self.levels[d].dm.tickets.begin_clearing_forced()
+        for k in keys {
+            _ = self.levels[d].set_forced(forced_chunk(k), false)
         }
+        self.levels[d].dm.tickets.end_clearing_forced()
     }
 
     // `TestSummaryDisplayer.showTestSummaryIfAllDone` (CAL-365): once every test tracked is done,
@@ -164774,6 +164781,25 @@ impl Network {
         // till now was in its time.
         self.tick_waits.restart()
         for d in self.all_levels() { self.levels[d].restart_waits() }
+        self.profiler.sample(self.world_size())
+    }
+
+    // How much there is of the world, and what's known to hold memory, for a profile's samples (CAL-4085).
+    fn world_size(self) -> WorldSize {
+        var size = WorldSize { players: u64(self.players_online()) }
+        for d in self.all_levels() {
+            size.chunks += u64(self.levels[d].chunk_count().0)
+            size.ticking += u64(self.levels[d].ticking_chunk_count())
+            size.block_entities += u64(self.levels[d].active_be_count())
+            size.chunk_bytes += self.levels[d].chunk_bytes()
+            if d >= self.entities.len() { continue }
+            if let cx = self.entities[d] {
+                if let es = cx.value { size.entities += u64(es.list.live_count()) }
+            }
+        }
+        if let d = self.driver.value { size.plugin_bytes = d.host.heap_peaks() }
+        if self.world.settings.anti_xray.on { size.xray_bytes = self.xray_memory().bytes() }
+        return size
     }
 
     // How long the tick thread has waited since this was last asked, by `WAIT_*`, none where no profile
@@ -164818,6 +164844,12 @@ impl Network {
             if in_world(c) and not c.player.removed { work[CHUNKS_UNSENT] += u64(c.player.sender.unsent()) }
         }
         self.profiler.pools_ticked(waited, queued, work)
+    }
+
+    // Takes a sample for the profile being taken where one is due, once a tick's own time on a CPU has
+    // been taken, so it's in no tick's (CAL-4085).
+    fn sample_profile(mut self) {
+        if self.profiler.sample_due() { self.profiler.sample(self.world_size()) }
     }
 
     // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
@@ -164914,6 +164946,7 @@ impl Network {
             plugin_pending: self.plugins_pending(),
             xray: self.xray_report(Locale.En),
             run: self.run_facts(),
+            size: self.world_size(),
         }
     }
 
@@ -179072,10 +179105,7 @@ impl Network {
             ForceLoadAction.RemoveAll => {
                 // `removeAll`: each forced chunk let go, in their set's order; told to all the
                 // operators; it gives 0.
-                for k in self.levels[d].forced_chunks() {
-                    let c = forced_chunk(k)
-                    _ = self.levels[d].set_forced(ChunkPos { x: c.x, z: c.z }, false)
-                }
+                self.unforce_all(d)
                 self.level_lines()
                 self.levels[d].dispatch()
                 self.success(source, Component.translatable_args(String("commands.forceload.removed.all"), [Argument.Text(Component.literal(dimension))]), true)
