@@ -1,0 +1,117 @@
+/// A converted plugin that shoots a player's bow and crossbow by Minecraft's own methods, on a live server (CAL-2839). Those
+/// aren't open, so a plugin finds them among all that the class has. What's told of a shot, in which order, what's taken and
+/// how the weapon wears are those Paper 26.4.1 was seen with (round 198).
+module test.plugin_java_shooting
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+import java/lang/reflect/Method
+import java/lang/reflect/Modifier
+field ServerPlayer ann
+field boolean refuses
+field boolean keeps
+command found
+  for Method m : Arrays.asList(ProjectileWeaponItem.class.getDeclaredMethods())
+    log m.getName(), m.getParameterCount(), Modifier.isStatic(m.getModifiers())
+  end
+command bow
+  Player p = Bukkit.getPlayer("Ann")
+  (p.getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.BOW))
+  p.getInventory().setItem(9, new ItemStack(Material.ARROW, 9))
+  CraftPlayer c = p as CraftPlayer
+  ann = c.getHandle()
+  refuses = false
+  keeps = false
+command crossbow
+  ItemStack three = new ItemStack(Material.CROSSBOW)
+  three.addEnchantment(Enchantment.MULTISHOT, 1)
+  (Bukkit.getPlayer("Ann").getInventory() as PlayerInventory).setItemInMainHand(three)
+command refusing
+  refuses = true
+command keeping
+  refuses = false
+  keeps = true
+command letting
+  refuses = false
+  keeps = false
+command shoots
+  List all = ProjectileWeaponItem.draw(ann.getMainHandItem(), ann.getProjectile(ann.getMainHandItem()), ann)
+  log "draws", all.size()
+  (ann.getMainHandItem().getItem() as ProjectileWeaponItem).shoot(ann.level(), ann, InteractionHand.MAIN_HAND, ann.getMainHandItem(), all, 3.0f, 0.0f, true, null, 1.0f)
+  log "after", ann.getMainHandItem().getDamageValue(), Bukkit.getPlayer("Ann").getInventory().getItem(9).getAmount()
+on EntityShootBowEvent
+  AbstractArrow a = e.getProjectile() as AbstractArrow
+  log "shot", a.getType(), e.getConsumable().getAmount(), e.getForce(), a.isCritical(), a.getPickupStatus()
+  e.setCancelled(refuses)
+on ProjectileLaunchEvent
+  log "launch", e.getEntity().getType()
+  e.setCancelled(keeps)
+on PlayerItemDamageEvent
+  log "wear", e.getDamage()
+"#
+
+// What the plugin logs of one command.
+fn said(s: mut Server, command: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(2)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[shooting] ")).map(|l| l.trim_prefix("[shooting] ").copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Shooting.jar")
+    write(jar, jar_of(class_text("Shooting", PLUGIN)))!
+    let told = convert(calx.copy(), [jar], join(plugins.copy(), "shooting.calcite"))
+    assert(not told.contains("it calls aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    _ = s.join("Ann")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(5)
+    var found = said(mut s, "found")
+    found.sort()
+    s.want(found == ["draw 3 true", "shoot 10 false"], "it finds {found}")
+    _ = said(mut s, "bow")
+    let plain = "shot ARROW 1 1.0 true ALLOWED"
+    let free = "shot ARROW 1 1.0 true CREATIVE_ONLY"
+    let steps: List<(str, List<str>)> = [
+        ("letting", ["draws 1", plain, "launch ARROW", "wear 1", "after 1 8"]),
+        // The arrow is gone all the same, and the bow doesn't wear.
+        ("refusing", ["draws 1", plain, "after 1 7"]),
+        ("keeping", ["draws 1", plain, "launch ARROW", "after 1 6"]),
+        ("letting", ["draws 1", plain, "launch ARROW", "wear 1", "after 2 5"]),
+    ]
+    for (command, wants) in steps {
+        _ = said(mut s, command)
+        let got = said(mut s, "shoots")
+        s.want(got.join(" | ") == wants.join(" | "), "a bow, {command}: {got}, not {wants}")
+    }
+    _ = said(mut s, "crossbow")
+    let three = said(mut s, "shoots")
+    let wants = ["draws 3", plain, "launch ARROW", "wear 1", free, "launch ARROW", "wear 1", free, "launch ARROW", "wear 1", "after 3 4"]
+    s.want(three.join(" | ") == wants.join(" | "), "a crossbow: {three}, not {wants}")
+    // Refusing the first ends it for all.
+    _ = said(mut s, "refusing")
+    let none_of_them = said(mut s, "shoots")
+    s.want(none_of_them.join(" | ") == "draws 3 | {plain} | after 3 3", "a crossbow, refused: {none_of_them}")
+    s.stop()
+    s.listen()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
