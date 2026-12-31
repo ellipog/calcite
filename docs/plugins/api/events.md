@@ -260,7 +260,9 @@ A player broke a block. Cancelling keeps the block. A break that updates a block
 | `input_flags` | `i32` | no | Last movement controls reported by the client on the break's execution tick (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared. These are inputs, not physical key codes or proof of movement. Optional. |
 | `drop_data` | `list:nbt` | yes | What a plugin gave the item entities that drop, one compound for each of `drops`, in the same order. Each is merged into its item as it spawns, as `nbt` of `item_drop` is, and its `UUID` is the one the item gets. It's left out until a plugin sets it, and a list of another length than `drops` does nothing. Added in Calcite 1.900. Optional. |
 | `stays` | `bool` | no | Whether the block stays whatever comes of the event, as a command block does for a player who may not touch it. Only plugins made for Paper hear of those; left out otherwise. Since 1.900. Optional. |
-| `told` | `bool` | no | Whether the plugin itself had the player break it with `break_block` and knows of that already, so it's only about what drops. Left out otherwise. Since 1.900. Optional. |
+| `told` | `bool` | no | Whether it's only about what drops, as the plugin knows of the break already: it had the player break the block with `break_block`, or the event comes a second time as `drops_later` asked. Left out otherwise. Since 1.900. Optional. |
+| `drops_later` | `i32` | yes | Given as 1 where plugins with `follows = "paper"` can hear of the drops later. Once one sets 2, all of them get the event again when the block is gone and the tool has worn, with `told`. Then `drops` is what's about to fall. After 0 nobody is told, and with `told`, 0 has no item fall. Left out otherwise. Since 1.900. Optional. |
+| `data` | `nbt` | no | The block entity as it was, where the event comes again as `drops_later` asked. Left out otherwise. Since 1.900. Optional. |
 
 ## block_place
 

@@ -2656,6 +2656,14 @@ fn held_stacks(drops: List<Dropped>, items: ItemCodecs?) -> List<Tag> {
     return out
 }
 
+// `drops_later` of a `block_break`: whether plugins made for Paper can be told of the drops later, and whether one is to be.
+const DROPS_OFFERED: i32 = 1
+const DROPS_WANTED: i32 = 2
+
+fn is_empty_compound(tag: Tag) -> bool {
+    return if let Tag.Compound(m) = tag { m.is_empty() } else { true }
+}
+
 // What plugins left a player who died of what they had, for their respawn (CAL-2835): their experience as it
 // was, where `level`, else the level `at_level` and `total` in all, with `xp` points more given then. Saved with
 // them, as they may leave before.
@@ -16771,6 +16779,8 @@ pub struct Network {
     struck_by: i32 = -1
     // What the plugins made for Paper made of the break that goes on, where they were asked before the others (CAL-2839).
     papers_left: EventOutcome? = none
+    // Whether those that asked for it are told what drops from the block that breaks next once it's gone and the tool has worn (D3132).
+    tells_after: bool = false
     // The break that goes on, where its plugin hears of what drops before it does, and those whose plugins haven't said yet what's left of it
     // (CAL-2839). What's in there is in no level's queue.
     holding: HeldBreak? = none
@@ -52748,8 +52758,10 @@ impl Network {
 
     // `block_break` for everybody who's to hear of it, and then, where a plugin had the player break it and its own listeners heard of that in its
     // call, for that plugin, `told`, about what's left to drop.
-    fn ask_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String>) -> EventOutcome {
-        let first = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy())
+    // Where it `offers`, plugins made for Paper can have themselves told of the drops later, `drops_later`.
+    fn ask_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String>, offers: bool = false) -> EventOutcome {
+        let more: List<(str, Tag)> = if offers { [("drops_later", Tag.Int(DROPS_OFFERED))] } else { [] }
+        let first = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy(), more: more)
         let owner = self.break_owner.copy() else return first
         let at = self.plugin_at(owner) else return first
         // Nor does it hear of the drops where it has none come.
@@ -52763,7 +52775,7 @@ impl Network {
 
     // With `papers` it's only for the plugins made for Paper: `refused`, cancelled to begin with, or one that `stays` in any case. Once they have
     // been asked, it's only for the others, and gives what both made of it.
-    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false, told: usize? = none) -> EventOutcome {
+    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false, told: usize? = none, more: List<(str, Tag)> = []) -> EventOutcome {
         let lent = self.lend_player(con)
         if not lent { return EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
         let before = if event == EVENT_BLOCK_BREAK and not papers { self.papers_left.copy() } else { none }
@@ -52801,6 +52813,7 @@ impl Network {
                     if let b = before { for name in ["drops", "xp"] { if let tag = b.field(name) { if b.changed(name) { fields.insert(String(name), tag) } } } }
                     if stays { fields.insert(String("stays"), Tag.Byte(1)) }
                     if told != none { fields.insert(String("told"), Tag.Byte(1)) }
+                    for (name, tag) in more { fields.insert(String(name), tag.copy()) }
                 } else {
                     fields.insert(String("world"), Tag.Long(i64.wrap(world_handle)))
                     fields.insert(String("op"), Tag.Long(op))
@@ -146290,6 +146303,10 @@ impl Network {
             pos: BlockPos { x: x, y: y, z: z }, state: state, correct: correct, held: held,
             operation: if receipts { attempt.op } else { 0 }, origin: attempt.origin,
         }
+        // A break by hand that nobody counts the drops of as they fall can have them told of after the tool's wear, as Paper does (D3132).
+        let offers = attempt.op == 0 and attempt.origin == 0 and not attempt.is_freed and not instabuild and self.holding == none and self.break_owner == none and
+            self.owner_left == none and self.papers_left == none and self.papers_hear(EVENT_BLOCK_BREAK)
+        var tells_after = false
         // What the block drops may be refused where it's rolled, a double plant's as it goes.
         let plant = f.is_a(block, "DoublePlantBlock")
         let checks = self.cancellable_loot() and not instabuild and (correct or plant) and self.levels[d].drops_on()
@@ -146310,7 +146327,8 @@ impl Network {
                     dispatched = true
                     // A search for a map holds on to what others would make their own.
                     if random != none and not staged and searches.is_empty() and attempt.origin == 0 { self.within = some(BreaksWithin { dim: d, target: target.copy(), random: random, sequences: sequences }) }
-                    let result = self.ask_break(mut con, x, y, z, state, rewards, true, [])
+                    let result = self.ask_break(mut con, x, y, z, state, rewards, true, [], offers: offers)
+                    tells_after = offers and result.field("drops_later") == some(Tag.Int(DROPS_WANTED))
                     var again: (BreakTarget, BreakRewards)? = none
                     let broke_others = if let w = self.within { w.has_begun } else { false }
                     if broke_others {
@@ -146364,7 +146382,9 @@ impl Network {
         // It drops what its trial rolled, whatever was broken since, and the world goes on from where those left it.
         if replaced { others = none }
         if let w = mut others { self.turn_randoms(mut w) }
+        self.tells_after = tells_after
         let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op, attempt.op)
+        self.tells_after = false
         if let w = mut others { self.turn_randoms(mut w) }
         self.levels[d].done_mined()
         if self.mining_clock != 0 and self.dry == none and mined and attempt.harvested and con.player.dim == d {
@@ -146540,6 +146560,9 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let block = f.block(state)
         let instabuild = con.player.abilities.instabuild
+        // This one's only: a plugin that's called as it breaks may have another break.
+        let tells_after = not preview and self.tells_after
+        if tells_after { self.tells_after = false }
         // A custom block's `before_break`, and what it drops, each while it's still there. The
         // plugin may have the block stay.
         var stays = false
@@ -146557,7 +146580,7 @@ impl Network {
                 }
             }
         }
-        let first = if edits != none or late { self.levels[d].dropped.len() } else { 0usize }
+        let first = if edits != none or late or tells_after { self.levels[d].dropped.len() } else { 0usize }
         // Container unpacking and removal have a map loan. Direct survival
         // drops after release have only a pre-existing outer loan, if any.
         let outer_maps = self.levels[d].mining_maps
@@ -146763,6 +146786,8 @@ impl Network {
             if edit.items == none { shaped = self.levels[d].shape_rewards(first, edit.was, edit.shapes, 0) }
             if not drops_later { self.emit_break_edits(d, x, y, z, edit) }
         }
+        // What was in it waits for its drops, and all of it for the wear. From here on nothing leaves this without `drops_after`, so it's never lost.
+        var waiting = if tells_after { self.levels[d].hold_rewards(first) } else { List<Dropped>() }
         // Ice and turtle eggs can replace the air in playerDestroy. These
         // blocks have no container spills to link before the tool wears.
         let after_destroy = watched and drops_later and be == none and (f.is_a(f.block(adjusted), "IceBlock") or f.is_a(f.block(adjusted), "TurtleEggBlock"))
@@ -146846,6 +146871,7 @@ impl Network {
                     self.emit_break_edits(d, x, y, z, edit)
                 }
             }
+            if tells_after { waiting.extend(self.levels[d].hold_rewards(direct)) }
             // Only this phase's direct reward is eligible. Earlier spills,
             // neighbor effects and cooking XP may have spawned before wear.
             if reward_op > 0 and drops_later and self.levels[d].drops_on() {
@@ -146909,10 +146935,75 @@ impl Network {
                 self.send_level_events_with(d, mut con)
                 self.bee_nest_trigger(mut con, f, adjusted, held.copy(), left)
             }
+            if tells_after { self.drops_after(mut con, d, pos, state, be, waiting, true) }
             // A custom block's `break`, after its template's `playerDestroy` (CAL-2160, D2371).
             _ = self.block_break_callback(mut con, d, adjusted, x, y, z, BLOCK_BREAK)
-        }
+        } else if tells_after { self.drops_after(mut con, d, pos, state, be, waiting, changed) }
         return true
+    }
+
+    // Tells the plugins made for Paper what drops from the block at `at`, `state` with the block entity `entity`, which they heard break, `told`, now
+    // that it's gone and the tool has worn, as recorded on Paper 26.4.1 (rounds 163 and 169). Then what they leave of `held` falls: the items, and
+    // the experience after them. All of it falls as it was where nobody `hears`, as of a block that stayed, or nobody can be told any more, as the
+    // player has left or the plugin was stopped or ran out of time (D3132).
+    fn drops_after(mut self, con: mut Connection, d: usize, at: BlockPos, state: u32, entity: Tag?, held: List<Dropped>, hears: bool) {
+        var items = List<Dropped>()
+        var rest = List<Dropped>()
+        var stacks = List<Tag>()
+        var shapes = List<Tag>()
+        var is_shaped = false
+        var xp = 0
+        for drop in held {
+            var shape = Tag.Compound(JavaHashMap<String, Tag>())
+            var one = drop.copy()
+            if let Dropped.Shaped(inner, given) = drop {
+                one = inner.value.copy()
+                shape = given.copy()
+                is_shaped = true
+            }
+            if let Dropped.Orb(_, _, _, amount, _) = one { xp += amount }
+            let its = held_stacks([one.copy()], self.items)
+            if its.is_empty() {
+                rest.push(drop.copy())
+                continue
+            }
+            items.push(one)
+            stacks.push(its[0].copy())
+            shapes.push(shape)
+        }
+        var left = EventOutcome()
+        if hears and con.player.dim == d and not con.closing and not con.gone {
+            var more: List<(str, Tag)> = [("told", Tag.Byte(1)), ("drops_later", Tag.Int(DROPS_WANTED))]
+            if let tag = entity { more.push(("data", tag.copy())) }
+            if is_shaped { more.push(("drop_data", Tag.List(shapes.copy()))) }
+            left = self.break_event(EVENT_BLOCK_BREAK, mut con, at.x, at.y, at.z, state, BreakRewards { items: stacks.copy(), xp: xp }, true, papers: true, more: more)
+        }
+        // Refused, none of the items falls. The experience does, as recorded there.
+        if left.field("drops_later") == some(Tag.Int(0)) {
+            self.levels[d].fall_rewards(rest)
+            return
+        }
+        var now = stacks.copy()
+        if left.changed("drops") and (self.levels[d].drops_on() or not stacks.is_empty()) {
+            if let Tag.List(all) = left.field("drops") ?? Tag.End { now = all }
+        }
+        if left.changed("drop_data") {
+            if let Tag.List(all) = left.field("drop_data") ?? Tag.End {
+                if all.len() == now.len() {
+                    shapes = all
+                    is_shaped = true
+                }
+            }
+        }
+        if Tag.List(now.copy()).java_equals(Tag.List(stacks)) {
+            // The very ones that were to fall, where they were to.
+            var same = List<Dropped>()
+            for (i, one) in items.enumerate() { same.push(if is_shaped and not is_empty_compound(shapes[i]) { Dropped.Shaped(Shared(one.copy()), shapes[i].copy()) } else { one.copy() }) }
+            self.levels[d].fall_rewards(same)
+        } else {
+            self.emit_break_edits(d, at.x, at.y, at.z, BreakEdits { items: some(now.copy()), shapes: if is_shaped and shapes.len() == now.len() { shapes } else { [] } })
+        }
+        self.levels[d].fall_rewards(rest)
     }
 
     // The callback `bit`, `break` or `before_break`, of the custom block `state` the player of

@@ -260,7 +260,9 @@ En spelare bröt ett block. Att avbryta behåller blocket. Ett brytande som uppd
 | `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
 | `drop_data` | `list:nbt` | ja | Det ett plugin har gett föremålsentiteterna som faller, en compound för varje i `drops`, i samma ordning. Var och en slås ihop med sitt föremål när det spawnar, som `nbt` i `item_drop`, och föremålet får dess `UUID`. Saknas tills ett plugin sätter det. En lista med en annan längd än `drops` gör ingenting. Tillagt i Calcite 1.900. Valfritt. |
 | `stays` | `bool` | nej | Om blocket står kvar vad som än händer med händelsen, som ett kommandoblock för en spelare utan behörighet. Bara plugin gjorda för Paper får veta det; utelämnas annars. Sedan 1.900. Valfritt. |
-| `told` | `bool` | nej | Om pluginen själv lät spelaren ha sönder blocket med `break_block` och redan vet om det, så att det bara gäller det som faller. Utelämnas annars. Sedan 1.900. Valfritt. |
+| `told` | `bool` | nej | Om det bara gäller det som faller, för att pluginen redan vet att blocket går sönder: Den lät spelaren ha sönder blocket med `break_block`, eller så kommer händelsen en gång till som `drops_later` bad om. Utelämnas annars. Sedan 1.900. Valfritt. |
+| `drops_later` | `i32` | ja | Är 1 när plugin med `follows = "paper"` kan få veta senare vad som faller. Sätter ett av dem 2 får alla dessa händelsen en gång till, med `told`, när blocket är borta och verktyget har slitits. Då är `drops` det som är på väg att falla. Med 0 får ingen veta det, och tillsammans med `told` gör 0 att inget föremål faller. Utelämnas annars. Sedan 1.900. Valfritt. |
+| `data` | `nbt` | nej | Blockentiteten som den var, när händelsen kommer en gång till som `drops_later` bad om. Utelämnas annars. Sedan 1.900. Valfritt. |
 
 ## block_place
 

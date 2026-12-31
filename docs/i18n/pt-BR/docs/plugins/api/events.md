@@ -260,7 +260,9 @@ Um jogador quebrou um bloco. Cancelar mantém o bloco. Não é possível cancela
 | `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 | `drop_data` | `list:nbt` | sim | O que um plugin deu às entidades de item que caem, um compound para cada item de `drops`, na mesma ordem. Cada um é mesclado ao seu item quando ele surge, como o `nbt` de `item_drop`, e o item recebe o `UUID` dele. Fica ausente até um plugin definir. Uma lista com tamanho diferente de `drops` não faz nada. Adicionado no Calcite 1.900. Opcional. |
 | `stays` | `bool` | não | Se o bloco fica, aconteça o que acontecer com o evento, como um bloco de comando para um jogador sem permissão. Só os plugins feitos para o Paper ficam sabendo; nos demais casos é omitido. Desde 1.900. Opcional. |
-| `told` | `bool` | não | Se o próprio plugin fez o jogador quebrá-lo com `break_block` e já sabe disso, então é só sobre o que cai. Nos demais casos é omitido. Desde 1.900. Opcional. |
+| `told` | `bool` | não | Se é só sobre o que cai, porque o plugin já sabe da quebra: ele fez o jogador quebrar o bloco com `break_block`, ou o evento chega pela segunda vez, como `drops_later` pediu. Nos demais casos é omitido. Desde 1.900. Opcional. |
+| `drops_later` | `i32` | sim | Vale 1 quando os plugins com `follows = "paper"` podem saber mais tarde o que cai. Se um deles definir 2, todos eles recebem o evento de novo, com `told`, quando o bloco já não está lá e a ferramenta se desgastou. Então `drops` é o que está prestes a cair. Com 0 ninguém é avisado e, junto com `told`, 0 faz com que nenhum item caia. Nos demais casos é omitido. Desde 1.900. Opcional. |
+| `data` | `nbt` | não | A entidade de bloco como era, quando o evento chega de novo, como `drops_later` pediu. Nos demais casos é omitido. Desde 1.900. Opcional. |
 
 ## block_place
 

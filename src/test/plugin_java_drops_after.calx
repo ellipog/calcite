@@ -1,0 +1,243 @@
+/// What drops from a block that a player breaks by hand is told of in a call of its own, once the block is gone and the tool has worn, as on Paper
+/// (D3132). Two bundles hear of it in turns by priority, each with what the others made of the drops before it. And what drops is never lost: it
+/// falls where a bundle is stopped as the tool wears, where its call about the drops takes too long, where nobody's left to tell, and where the
+/// player is gone by then.
+module test.plugin_java_drops_after
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const FIRST: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.swallows()V
+field String way
+enable
+  way = "looks"
+command first
+  way = Arrays.asList(args).get(0) as String
+on BlockBreakEvent MONITOR
+  log "breaks", e.getBlock().getType()
+on PlayerItemDamageEvent
+  log "wears", e.getItem().getType()
+  if way.equals("kicks")
+    e.getPlayer().kickPlayer("Bye")
+  end
+  if way.equals("hangs")
+    Loops.swallows()
+  end
+on BlockDropItemEvent LOW
+  log "low", e.getBlock().getType(), e.getItems().size()
+  if way.equals("shares")
+    (e.getItems().get(0) as Item).setItemStack(new ItemStack(Material.STICK, 2))
+  end
+  if way.equals("dawdles")
+    Loops.swallows()
+  end
+  if way.equals("reads")
+    log "was", (e.getBlockState() as Chest).getCustomName()
+  end
+on BlockDropItemEvent HIGHEST
+  for Item item : e.getItems()
+    log "highest", item.getItemStack().getType(), item.getItemStack().getAmount()
+  end
+on BlockDropItemEvent MONITOR
+  log "monitor", e.getItems().size(), e.isCancelled()
+"#
+
+const SECOND: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.swallows()V
+field String way
+enable
+  way = "looks"
+command second
+  way = Arrays.asList(args).get(0) as String
+command swallows
+  Loops.swallows()
+on BlockDropItemEvent NORMAL
+  for Item item : e.getItems()
+    log "normal", item.getItemStack().getType(), item.getItemStack().getAmount()
+  end
+  if way.equals("shares")
+    (e.getItems().get(0) as Item).setItemStack(new ItemStack(Material.DIAMOND, 5))
+  end
+  if way.equals("cancels")
+    e.setCancelled(true)
+  end
+on BlockDropItemEvent MONITOR
+  log "monitor", e.getItems().size(), e.isCancelled()
+"#
+
+/// It takes the error that ends a call for one of its own, so only the end for all plugins stops it.
+const LOOPS: str = #"
+class stuck/Loops
+method swallows ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Throwable
+end
+endclass
+"#
+
+/// How long a call may work here, and how long plugins may hold a tick up in all, in milliseconds.
+const CALL_MS: i32 = 300
+const END_MS: u64 = 700
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // Ann breaks `block` by hand, with the bundles set to `first` and `second`. Gives what both logged, in their order.
+    fn breaks(mut self, block: str, first: str, second: str) -> List<String> {
+        for l in ["kill @e[type=minecraft:item]", "setblock 2 -60 0 air", "item replace entity Ann weapon.mainhand with iron_axe"] { self.s.rig.console(l) }
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.console("first {first}")
+        self.s.rig.console("second {second}")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[first] ") or l.starts_with("[second] "))
+    }
+
+    fn is_so(mut self, what: str, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // The oak log fell, and nothing else.
+    fn fell(mut self, what: str) {
+        self.is_so(what, "block 2 -60 0 air")
+        self.is_so(what, "entity @e[type=item,nbt=\{Item:\{id:\"minecraft:oak_log\",count:1\}\}]")
+        let all = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+        self.s.want(all.contains("Count: 1"), "{what}: one thing lies there: {all}")
+    }
+
+    fn runs(self, id: str) -> bool {
+        let d = self.s.rig.server.driver.value else panic("no plugins")
+        return d.host.plugin_enabled(String(id))
+    }
+
+    // Calls of the bundles end soon, however long they'd go on.
+    fn short(mut self) {
+        if let d = mut self.s.rig.server.driver.value {
+            d.host.settings.paper_end_ns = END_MS * 1000000
+            for i in 0..d.host.plugins.len() {
+                d.host.plugins[i].guard.budgets.tick_ms = CALL_MS
+                d.host.plugins[i].guard.budgets.hold_ms = CALL_MS
+            }
+        }
+    }
+
+    fn starts_again(mut self, id: str) {
+        self.s.rig.console("plugin reload {id}")
+        let start = unsafe { Instant.now() }
+        while (if let d = self.s.rig.server.driver.value { d.host.reloading() } else { false }) and unsafe { Instant.now() }.secs_since(start) < 60.0 { self.s.rig.tick_n(1) }
+        self.s.rig.tick_n(1)
+        let on = self.runs(id)
+        self.s.want(on, "{id} runs again")
+        self.short()
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for (name, lines) in [("First", FIRST), ("Second", SECOND)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), jar_of("{class_text(name, lines)}{LOOPS}"))!
+        _ = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+    }
+    // One fault stops them.
+    write_text(join(plugins, "capabilities.toml"), "[plugins.first]\nfault-limit = 1\n\n[plugins.second]\nfault-limit = 1\n")!
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2), ann: 0 }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    // Too far away to pick up what falls in these few ticks.
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 6", "tp Ann -1.5 -60 0.5 -90 25"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+
+    let looked = t.breaks("oak_log", "looks", "looks")
+    let plain: List<String> = ["[first] breaks OAK_LOG", "[first] wears IRON_AXE", "[first] low AIR 1", "[second] normal OAK_LOG 1", "[first] highest OAK_LOG 1", "[first] monitor 1 false", "[second] monitor 1 false"]
+    t.s.want(looked == plain, "in turns: {looked}, not {plain}")
+    t.fell("in turns")
+
+    // Each finds what the one before made of it.
+    let shared = t.breaks("oak_log", "shares", "shares")
+    let both: List<String> = ["[first] breaks OAK_LOG", "[first] wears IRON_AXE", "[first] low AIR 1", "[second] normal STICK 2", "[first] highest DIAMOND 5", "[first] monitor 1 false", "[second] monitor 1 false"]
+    t.s.want(shared == both, "each changes it: {shared}, not {both}")
+    t.is_so("each changes it", String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:diamond\",count:5\}\}]"))
+
+    let off = t.breaks("oak_log", "looks", "cancels")
+    t.s.want(off[off.len() - 2..] == ["[first] monitor 1 true", "[second] monitor 1 true"], "one cancels it, and the others see that: {off}")
+    let none_there = answer_fast(mut t.s.rig, "execute if entity @e[type=item]")
+    t.s.want(not none_there.contains("passed"), "one cancels it, and nothing falls: {none_there}")
+
+    // The block is gone, and its state still has what the block had.
+    let read = t.breaks("chest\{CustomName:\"Treasure\"\}", "reads", "looks")
+    t.s.want(read.contains("[first] was Treasure"), "what the chest was called: {read}")
+
+    // The first is stopped as the tool wears. The second hears of the drops all the same.
+    t.short()
+    let stuck = t.breaks("oak_log", "hangs", "looks")
+    let (first, second) = (t.runs("first"), t.runs("second"))
+    t.s.want(not first and second and stuck.filter(|l| l.starts_with("[second] ")) == ["[second] normal OAK_LOG 1", "[second] monitor 1 false"] and not stuck.any(|l| l.starts_with("[first] low")), "stopped in between: {first}, {second}, {stuck}")
+    t.fell("stopped in between")
+
+    // The first takes too long over the drops themselves.
+    t.starts_again("first")
+    let slow = t.breaks("oak_log", "dawdles", "looks")
+    let gone = not t.runs("first")
+    t.s.want(gone and slow.contains("[first] low AIR 1") and slow.contains("[second] normal OAK_LOG 1"), "it takes too long: {gone}, {slow}")
+    t.fell("it takes too long")
+
+    // Nobody's left to hear of them.
+    t.starts_again("first")
+    t.s.rig.console("swallows")
+    let alone = t.breaks("oak_log", "hangs", "looks")
+    let (last, other) = (t.runs("first"), t.runs("second"))
+    t.s.want(not last and not other and not alone.any(|l| l.contains(" low ") or l.contains(" normal ")), "nobody is left: {last}, {other}, {alone}")
+    t.fell("nobody is left")
+
+    // Ann is kicked as her tool wears.
+    t.starts_again("first")
+    t.starts_again("second")
+    let kicked = t.breaks("oak_log", "kicks", "looks")
+    let there = not t.s.rig.clients[t.ann].closed
+    t.s.want(not there and kicked.contains("[first] wears IRON_AXE"), "she's gone: {there}, {kicked}")
+    t.fell("she's gone")
+
+    t.s.stop()
+    t.s.faults.clear()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

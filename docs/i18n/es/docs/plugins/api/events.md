@@ -260,7 +260,9 @@ Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar 
 | `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 | `drop_data` | `list:nbt` | sí | Lo que un plugin dio a las entidades de objeto que caen, un compound por cada elemento de `drops`, en el mismo orden. Cada uno se combina con su objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Una lista de longitud distinta a la de `drops` no hace nada. Añadido en Calcite 1.900. Opcional. |
 | `stays` | `bool` | no | Si el bloque se queda pase lo que pase con el evento, como un bloque de comandos con un jugador sin permiso. Solo lo reciben los plugins hechos para Paper; si no, se omite. Desde 1.900. Opcional. |
-| `told` | `bool` | no | Si el propio plugin hizo que el jugador lo rompiera con `break_block` y ya lo sabe, de modo que solo se trata de lo que cae. Si no, se omite. Desde 1.900. Opcional. |
+| `told` | `bool` | no | Si solo se trata de lo que cae, porque el plugin ya sabe que el bloque se rompe: hizo que el jugador lo rompiera con `break_block`, o el evento llega por segunda vez como pidió `drops_later`. Si no, se omite. Desde 1.900. Opcional. |
+| `drops_later` | `i32` | sí | Vale 1 cuando los plugins con `follows = "paper"` pueden saber más tarde qué cae. Si uno pone 2, todos ellos reciben otra vez el evento, con `told`, cuando el bloque ya no está y la herramienta se ha desgastado. Entonces `drops` es lo que está a punto de caer. Con 0 no se avisa a nadie y, junto con `told`, 0 hace que no caiga ningún objeto. Si no, se omite. Desde 1.900. Opcional. |
+| `data` | `nbt` | no | La entidad de bloque como era, cuando el evento llega otra vez como pidió `drops_later`. Si no, se omite. Desde 1.900. Opcional. |
 
 ## block_place
 

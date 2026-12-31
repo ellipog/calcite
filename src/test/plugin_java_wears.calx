@@ -1,0 +1,140 @@
+/// What a converted plugin hears as a block broken by hand wears the tool, and what drops then, where the wear or the hand is changed as it's told of,
+/// against what Paper 26.4.1 was recorded to do (round 186, D3132). What drops is always what the tool made drop as it was before.
+module test.plugin_java_wears
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const WEARS: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on BlockBreakEvent
+  if way.equals("bares")
+    e.setDropItems(false)
+  end
+on PlayerItemDamageEvent
+  if way.equals("spares")
+    e.setCancelled(true)
+  end
+  if way.equals("much")
+    e.setDamage(5000)
+  end
+  if way.equals("empties")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(null)
+  end
+  if way.equals("swaps")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.IRON_PICKAXE))
+  end
+on PlayerItemDamageEvent MONITOR
+  log "wears", e.getItem().getType(), e.getDamage(), Bukkit.getWorld("world").getBlockAt(2, -60, 0).getType(), e.isCancelled()
+on PlayerItemBreakEvent
+  if way.equals("replaces")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.IRON_PICKAXE))
+  end
+on PlayerItemBreakEvent MONITOR
+  log "snaps", e.getBrokenItem().getType()
+on BlockDropItemEvent
+  if way.equals("keeps")
+    e.setCancelled(true)
+  end
+on BlockDropItemEvent MONITOR
+  log "drops", e.getBlock().getType(), e.getBlockState().getType(), "in hand", (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand().getType(), e.isCancelled()
+  for Item item : e.getItems()
+    log "has", item.getItemStack().getType(), item.getItemStack().getAmount()
+  end
+on ItemSpawnEvent MONITOR
+  log "falls", e.getEntity().getItemStack().getType(), e.getEntity().getItemStack().getAmount()
+"#
+
+const CHEST: str = "chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\},\{Slot:1b,id:\"minecraft:stick\",count:2\}]\}"
+const PICK: str = "diamond_pickaxe[enchantments=\{silk_touch:1\}]"
+const LAST: str = "diamond_pickaxe[enchantments=\{silk_touch:1\},damage=1560]"
+
+struct Case {
+    way: str
+    tool: str
+    want: List<str>
+    /// What she holds in the end, or nothing.
+    left: str
+    block: str = "diamond_ore"
+}
+
+fn cases() -> List<Case> {
+    let wear = "wears DIAMOND_PICKAXE 1 AIR false"
+    let spared = "wears DIAMOND_PICKAXE 1 AIR true"
+    let snap = "snaps DIAMOND_PICKAXE"
+    let falls: [str; 2] = ["has DIAMOND_ORE 1", "falls DIAMOND_ORE 1"]
+    return [
+        Case { way: "looks", tool: PICK, want: [wear, "drops AIR DIAMOND_ORE in hand DIAMOND_PICKAXE false", falls[0], falls[1]], left: "diamond_pickaxe[damage=1]" },
+        Case { way: "looks", tool: LAST, want: [wear, snap, "drops AIR DIAMOND_ORE in hand AIR false", falls[0], falls[1]], left: "" },
+        Case { way: "spares", tool: PICK, want: [spared, "drops AIR DIAMOND_ORE in hand DIAMOND_PICKAXE false", falls[0], falls[1]], left: "diamond_pickaxe[damage=0]" },
+        Case { way: "spares", tool: LAST, want: [spared, "drops AIR DIAMOND_ORE in hand DIAMOND_PICKAXE false", falls[0], falls[1]], left: "diamond_pickaxe[damage=1560]" },
+        Case { way: "much", tool: PICK, want: ["wears DIAMOND_PICKAXE 5000 AIR false", snap, "drops AIR DIAMOND_ORE in hand AIR false", falls[0], falls[1]], left: "" },
+        Case { way: "empties", tool: PICK, want: [wear, "drops AIR DIAMOND_ORE in hand AIR false", falls[0], falls[1]], left: "" },
+        Case { way: "swaps", tool: PICK, want: [wear, "drops AIR DIAMOND_ORE in hand IRON_PICKAXE false", falls[0], falls[1]], left: "iron_pickaxe[damage=0]" },
+        Case { way: "replaces", tool: LAST, want: [wear, snap, "drops AIR DIAMOND_ORE in hand IRON_PICKAXE false", falls[0], falls[1]], left: "iron_pickaxe[damage=0]" },
+        Case { way: "spares", tool: PICK, want: [spared, "drops AIR CHEST in hand DIAMOND_PICKAXE false", "has APPLE 3", "has STICK 2", "has CHEST 1", "falls APPLE 3", "falls STICK 2", "falls CHEST 1"], left: "diamond_pickaxe[damage=0]", block: CHEST },
+        Case { way: "looks", tool: "wooden_pickaxe", want: ["wears WOODEN_PICKAXE 1 AIR false", "drops AIR DIAMOND_ORE in hand WOODEN_PICKAXE false"], left: "wooden_pickaxe[damage=1]" },
+        Case { way: "bares", tool: PICK, want: [wear], left: "diamond_pickaxe[damage=1]" },
+        Case { way: "keeps", tool: PICK, want: [wear, "drops AIR DIAMOND_ORE in hand DIAMOND_PICKAXE true", falls[0]], left: "diamond_pickaxe[damage=1]" },
+    ]
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Wears.jar")
+    write(jar.copy(), plugin_jar("Wears", WEARS))!
+    let made = convert(calx, [jar], join(plugins, "wears.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    // Too far away to pick up what falls in these few ticks.
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 6", "tp Ann -1.5 -60 0.5 -90 25"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+
+    var sequence = 1
+    for c in cases() {
+        for l in [String("kill @e[type=item]"), "does {c.way}", "clear Ann", "item replace entity Ann weapon.mainhand with {c.tool}", "setblock 2 -60 0 air", "setblock 2 -60 0 {c.block}"] { s.rig.console(l) }
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: sequence }, State.Play))
+        sequence += 1
+        s.rig.tick_n(2)
+        s.listen()
+        let what = "{c.block.split("\{")[0]} with {c.tool}, it {c.way}"
+        let heard = s.log.map(|l| l.trim_prefix("[wears] ").copy())
+        let want = c.want.map(|l| String(l))
+        s.want(heard == want, "{what}: {heard}, not {want}")
+        let hand = answer_fast(mut s.rig, if c.left.is_empty() { "execute unless items entity Ann weapon.mainhand *" } else { "execute if items entity Ann weapon.mainhand {c.left}" })
+        s.want(hand.contains("passed"), "{what}, what she holds then isn't {c.left}: {hand}")
+        let falls = c.want.count(|l| l.starts_with("falls "))
+        let lies = answer_fast(mut s.rig, "execute if entity @e[type=item]")
+        s.want(if falls == 0 { not lies.contains("passed") } else { lies.contains("Count: {falls}") }, "{what}, {falls} things lie there: {lies}")
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
