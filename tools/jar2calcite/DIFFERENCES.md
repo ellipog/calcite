@@ -17,7 +17,6 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| A player has places 41 and 42 for what's worn on the body and for a saddle, and keeps what a plugin puts there. | They're there and always empty. | The server having those two for players. |
 | `getItem` of an inventory a plugin made gives another object for the same place each time. Of two for the same place, `setType(AIR)` empties only the one it's called on. | It gives the same one until something else is there. Both change what's in the inventory. | Another object for each call, of which a menu's listeners make a lot. |
 | An item a plugin got from a slot and keeps is the slot's own: when the game uses the last of it or a player moves it away, it becomes air, and it has what a command enchants it with. | It follows how many there are and how worn it is, from one call of the plugin's to the next. When it's used up or moved away it stays as it was, and it doesn't follow an enchantment. What the plugin changes on it then doesn't go to the slot. | The server knowing its stacks one from another, instead of by what they are. |
 | An item a plugin keeps from a slot isn't what a command puts there in its place, even one of the same kind. | If the new one differs only in how many there are or how worn it is, it's taken for the same. | The same. |
