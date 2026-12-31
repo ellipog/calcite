@@ -79,7 +79,8 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`、`UseItemCallback`、`UseEntityCallback` | `"player_interact_block"`、`"player_use_item"`、`"player_interact_entity"` |
 | `AttackBlockCallback`、`AttackEntityCallback` | `"player_attack_block"`、`"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`、`AFTER` | `"block_break"`，其中 `AFTER` 对应 `Observe` 处理函数。如果需要等方块消失后再处理，请用 `"block_break_committed"`，需要 `action_audit` 能力。 |
+| `PlayerBlockBreakEvents.BEFORE` | 要阻止破坏方块，请取消 X。这需要 `protect_mining`。使用 `"block_break"` 修改掉落物和经验值。 |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"`，其中 `AFTER` 对应 `Observe` 处理函数。如果需要等方块消失后再处理，请用 `"block_break_committed"`，需要 `action_audit` 能力。 |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`，还可以更改伤害值 |
 | `ServerLivingEntityEvents.AFTER_DEATH` | 生物用 `"entity_death"`，玩家用 `"player_death"` |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +96,11 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | --- | --- |
 | 用 `Registry.register` 注册方块、物品、实体类型和流体 | [`@block`、`@item`、`@entity` 和 `@fluid`](registries.md#example)，其他键和注册表用 `registry_register` |
 | 重写 `Block`、`Item` 或 `Entity` 的方法 | 用 `template` 或 `base` 沿用原版行为，用[回调](registries.md#callbacks)实现自定义行为 |
-| `FlammableBlockRegistry` | 方块的 `ignite` 和 `burn` 键 |
+| `FlammableBlockRegistry` | 方块的 `ignite` 和 `burn` 键 (仅限自定义方块) |
 | `data/` 中的配方、标签、进度和战利品表 | 将相同的文件放在[插件的 `data/`](registries.md#in-a-data-pack) 中 |
 | 在代码中添加的配方 | [`recipe_register`](registries.md#recipes) |
 | 更改原版配方 | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | 加载战利品表时追加池，使用 [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | 加载战利品表时追加池，使用 [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` 和 `"entity_death"` 中的 `drops`，或用 [`"loot"` 提供者](providers.md#loot)处理其支持的战利品表 |
 | 为自定义生物调用 `BiomeModifications.addSpawn` | 在生物定义中设置 [`spawns`](entities.md#spawning-by-itself) |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

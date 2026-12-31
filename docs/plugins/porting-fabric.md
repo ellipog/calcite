@@ -79,7 +79,8 @@ A Fabric callback that returns `false` or `InteractionResult.FAIL` becomes a han
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"`, with an `Observe` handler for `AFTER`. If the block has to be gone, use `"block_break_committed"`, which needs `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | To stop a break, cancel `"player_break_check"`. This requires `protect_mining`. Use `"block_break"` to change drops and XP. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"`, with an `Observe` handler for `AFTER`. If the block has to be gone, use `"block_break_committed"`, which needs `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, which can also change the amount |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` for mobs, `"player_death"` for players |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +96,11 @@ A Fabric callback that returns `false` or `InteractionResult.FAIL` becomes a han
 | --- | --- |
 | `Registry.register` for blocks, items, entity types and fluids | [`@block`, `@item`, `@entity` and `@fluid`](registries.md#example), or `registry_register` for the other keys and registries |
 | Overriding methods of `Block`, `Item` or `Entity` | A `template` or `base` for vanilla behavior, and [callbacks](registries.md#callbacks) for your own |
-| `FlammableBlockRegistry` | The `ignite` and `burn` keys of the block |
+| `FlammableBlockRegistry` | The `ignite` and `burn` keys of the block (Only for your own blocks) |
 | Recipes, tags, advancements and loot tables in `data/` | The same files in the [plugin's `data/`](registries.md#in-a-data-pack) |
 | Recipes added in code | [`recipe_register`](registries.md#recipes) |
 | Changing vanilla recipes | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Append pools when tables load with [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Append pools when tables load with [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` in `"block_break"` and `"entity_death"`, or a [`"loot"` provider](providers.md#loot) for the tables it covers |
 | `BiomeModifications.addSpawn` for a mob of your own | [`spawns`](entities.md#spawning-by-itself) in its definition |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

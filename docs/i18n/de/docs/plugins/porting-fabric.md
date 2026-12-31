@@ -79,7 +79,8 @@ Aus einem Fabric-Callback, der `false` oder `InteractionResult.FAIL` zurückgibt
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"` mit einem `Observe`-Handler für `AFTER`. Muss der Block bereits entfernt sein, verwende `"block_break_committed"`. Dafür brauchst du `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | Um den Abbau zu verhindern, brich `"player_break_check"` ab. Dafür brauchst du `protect_mining`. Mit `"block_break"` änderst du Drops und Erfahrungspunkte. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"` mit einem `Observe`-Handler für `AFTER`. Muss der Block bereits entfernt sein, verwende `"block_break_committed"`. Dafür brauchst du `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, womit du auch die Schadenshöhe ändern kannst |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` für Mobs, `"player_death"` für Spieler |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +96,11 @@ Für `ServerEntityEvents.ENTITY_LOAD` gibt es keine genaue Entsprechung. `"entit
 | --- | --- |
 | `Registry.register` für Blöcke, Gegenstände, Entitätstypen und Flüssigkeiten | [`@block`, `@item`, `@entity` und `@fluid`](registries.md#example) oder `registry_register` für die übrigen Schlüssel und Registries |
 | Methoden von `Block`, `Item` oder `Entity` überschreiben | `template` oder `base` für das Vanilla-Verhalten und [Callbacks](registries.md#callbacks) für eigenes Verhalten |
-| `FlammableBlockRegistry` | Die Schlüssel `ignite` und `burn` des Blocks |
+| `FlammableBlockRegistry` | Die Schlüssel `ignite` und `burn` des Blocks (Nur für eigene Blöcke) |
 | Rezepte, Tags, Fortschritte und Beutetabellen in `data/` | Dieselben Dateien im [Ordner `data/` des Plugins](registries.md#in-a-data-pack) |
 | Im Code hinzugefügte Rezepte | [`recipe_register`](registries.md#recipes) |
 | Vanilla-Rezepte ändern | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Beim Laden der Tabellen Pools hinzufügen mit [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Beim Laden der Tabellen Pools hinzufügen mit [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` in `"block_break"` und `"entity_death"` oder ein [`"loot"`-Provider](providers.md#loot) für die Tabellen, die er abdeckt |
 | `BiomeModifications.addSpawn` für einen eigenen Mob | [`spawns`](entities.md#spawning-by-itself) in der Definition des Mobs |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

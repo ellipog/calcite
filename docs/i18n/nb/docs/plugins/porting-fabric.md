@@ -79,7 +79,8 @@ En Fabric-callback som returnerer `false` eller `InteractionResult.FAIL`, blir e
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"` med en `Observe`-håndterer for `AFTER`. Hvis blokken må være borte, bruker du `"block_break_committed"`, som krever `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | Avbryt `"player_break_check"` for å hindre at blokken knuses. Det krever `protect_mining`. Bruk `"block_break"` for å endre hva som slippes og hvor mye erfaring spilleren får. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"` med en `Observe`-håndterer for `AFTER`. Hvis blokken må være borte, bruker du `"block_break_committed"`, som krever `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, der du også kan endre skademengden |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` for mobs, `"player_death"` for spillere |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +96,11 @@ En Fabric-callback som returnerer `false` eller `InteractionResult.FAIL`, blir e
 | --- | --- |
 | `Registry.register` for blokker, items, entitetstyper og væsker | [`@block`, `@item`, `@entity` og `@fluid`](registries.md#example), eller `registry_register` for de andre nøklene og registrene |
 | Overstyre metoder i `Block`, `Item` eller `Entity` | `template` eller `base` for vanilla-oppførsel og [callbacks](registries.md#callbacks) for egen oppførsel |
-| `FlammableBlockRegistry` | Nøklene `ignite` og `burn` på blokken |
+| `FlammableBlockRegistry` | Nøklene `ignite` og `burn` på blokken (Bare for egne blokker) |
 | Oppskrifter, tagger, advancements og loot tables i `data/` | De samme filene i [pluginens `data/`](registries.md#in-a-data-pack) |
 | Oppskrifter som legges til i kode | [`recipe_register`](registries.md#recipes) |
 | Endre oppskrifter fra vanilla | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Legg til grupper når tabellene lastes med [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Legg til puljer når tabellene lastes med [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` i `"block_break"` og `"entity_death"`, eller en [`"loot"`-leverandør](providers.md#loot) for tabellene den dekker |
 | `BiomeModifications.addSpawn` for en egen mob | [`spawns`](entities.md#spawning-by-itself) i definisjonen av moben |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
