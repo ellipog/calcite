@@ -378,7 +378,7 @@ import world.anti_xray.{Scratch as HideScratch}
 import world.biome_palette.{BiomeContainer}
 import server.status.{Crowd, PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
-import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
+import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, display_name, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityFlush, EntityIoDiag, EntityJobs, decode_entity_chunk}
 import server.alloc_trim.{BgTrim}
 import server.agent_mcp.{AgentAnswer}
@@ -7941,6 +7941,16 @@ fn is_unknown_command(f: Failure) -> bool {
     return false
 }
 
+// What `unknown_command` begins with: both lines in one, as Paper has them.
+fn unknown_message(f: Failure) -> Component {
+    var parts: List<Component> = [f.message.copy()]
+    if let c = failure_context(f) {
+        parts.push(Component.literal("\n"))
+        parts.push(c)
+    }
+    return Component { contents: Contents.Text(""), extra: parts }.colored("red")
+}
+
 // The settings plugins read, and those of them they change, by their names in server.properties.
 fn plugin_settings() -> List<(str, Setting)> {
     return [
@@ -14523,10 +14533,21 @@ struct Pending {
     then: Then
 }
 
+// How long what a plugin has a player say may be, in UTF-16 units: as text in NBT, which has 65,535 bytes at most.
+const MOST_SAID: usize = 16384
+
+// The plugin that had a player say something in chat (CAL-2839). One that `is_told` has asked its own listeners already, and
+// `made` is what they left of the fields of `player_chat`.
+struct SaidBy {
+    plugin: String
+    is_told: bool = false
+    made: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+}
+
 // What a player's texts are filtered for (CAL-506).
 enum Then {
-    // A chat message, broadcast once it's filtered, `handleChat`.
-    Chat(ChatMessage, bool)
+    // A chat message, broadcast once it's filtered, `handleChat`, and the plugin that had them say it, if one did.
+    Chat(ChatMessage, bool, SaidBy?)
     // A sign's side's lines, without their formatting codes, `updateSignText`.
     Sign(ServerboundSignUpdate)
     // A book's pages, and its title where it's signed, `updateBookContents` or `signBook`.
@@ -16767,6 +16788,8 @@ pub struct Network {
     answers_now: bool = false
     place_refused: bool = false
     turn_refused: bool = false
+    // And whether only what it turned into was refused, so that it has gone all the same.
+    turn_emptied: bool = false
     // Who throws what's added next, and whether plugins kept that from flying or from using one up; and
     // the spawner whose tries go on, with which kind it is.
     throw_asked: ThrowAsk? = none
@@ -59863,7 +59886,10 @@ impl Network {
     // A line that can't be read: there's no such command for whoever runs it, or what's wrong with the rest, as
     // vanilla's exception says it.
     fn line_fault(mut self, source: Source, input: String, f: Failure) -> LiveRun {
-        if is_unknown_command(f) and not self.has_command(source, input) { return LiveRun.Queued(false) }
+        if is_unknown_command(f) {
+            let fault: String? = if self.has_command(source, input) { some(exception_message(f, self.lang)) } else { none }
+            return LiveRun.Unknown(unknown_message(f).to_nbt(), fault)
+        }
         return LiveRun.Faulty(exception_message(f, self.lang))
     }
 
@@ -60832,6 +60858,8 @@ impl Network {
             _ => {},
         }
         let Picked.Player(slot) = picked else return refused
+        // Told with them in their place, as others are asked.
+        if what == "unknown_command" { return self.unknown_typed(slot, m, plugin) }
         return self.plugin_player_act(slot, what, m, plugin)
     }
 
@@ -62525,11 +62553,19 @@ impl Network {
             // Said in chat as if they'd typed it, so plugins hear of it, and in the call's own tick.
             "say" => {
                 let text = text_field(m, "text") ?? String()
-                if text.is_empty() or text.utf16_len() > 256 {
-                    answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "a message is of 1 to 256 characters")
+                if text.is_empty() or text.utf16_len() > MOST_SAID {
+                    answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "a message is of 1 to {MOST_SAID} characters")
                 } else {
-                    let message = ChatMessage.unsigned(player_id(con), text, self.clock.unix_ms)
-                    self.queue_chat(con, message, false)
+                    let message = ChatMessage.system(text, self.clock.unix_ms)
+                    var by = SaidBy { plugin: plugin.copy(), is_told: int_or(m, "told", 0) != 0 }
+                    for name in ["shown", "excluded_recipients"] { if by.is_told and m.contains(name) { by.made.insert(String(name), m[name].copy()) } }
+                    // Once its plugin's own listeners have heard of it, it's said there and then, as on Paper, but where it goes
+                    // through the text filter first.
+                    if by.is_told and self.filtering == none {
+                        if in_world(con) and not self.chat_filtered(mut con, message, false, some(by)) { self.close(mut con) }
+                    } else {
+                        self.queue_chat(con, message, false, some(by))
+                    }
                 }
             },
             "respawn" => answer = self.plugin_respawn(mut con, m, plugin),
@@ -66166,6 +66202,14 @@ impl Network {
         shown.extra.push(name)
         if let (_, suffix) = rb.value.suffix { shown.extra.push(suffix.copy()) }
         return shown
+    }
+
+    // Who a chat message is from, as its line has it. On Paper that's their name alone, with nothing to click or hover, whether they wrote it or a
+    // plugin has them say it: recorded on 26.4.1 of players in no team (rounds 93, 97 and 154). Every other line has both there too.
+    fn name_on(self, c: Connection, profile: GameProfile) -> Component {
+        let named = self.ranked_name(c, profile)
+        if self.follows_paper() and named == display_name(profile) { return Component.literal(profile.name) }
+        return named
     }
 
     fn tab_rank(mut self, c: mut Connection, name: Component?) {
@@ -109910,7 +109954,12 @@ impl Network {
             }
         }
         let new_id = c.living.body.id
-        if self.mob_turned(d, id, c, "sheared") { return }
+        var is_seen = false
+        if let held = self.entities[d] { if let es = held.value { is_seen = es.trackers.contains(id) and es.trackers[id].seen_by.contains(me) } }
+        if self.mob_turned(d, id, c, "sheared") {
+            if self.turn_emptied and is_seen { self.send_to_seen_with([me], encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con) }
+            return
+        }
         self.item_sees(d, new_id, mut con)
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
@@ -119799,7 +119848,11 @@ impl Network {
         let (old, dropper) = (self.turns_from, self.dropped_by)
         self.turns_from = -1
         self.dropped_by = -1
-        if old >= 0 and self.still_told(d, old) { fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old)))) }
+        var is_emptied = false
+        if old >= 0 and self.still_told(d, old) {
+            fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old))))
+            fields.insert(String("old_goes"), Tag.Byte(0))
+        }
         if dropper >= 0 and self.still_told(d, dropper) { fields.insert(String("dropper"), Tag.Long(i64.wrap(mob_handle(dropper)))) }
         let bolt = self.struck_by
         self.struck_by = -1
@@ -119824,6 +119877,7 @@ impl Network {
         if not refused and self.entity_present(d, id) and self.plugins_listen(EVENT_ENTITY_COMING) {
             let outcome = self.located_region_event(d, EVENT_ENTITY_COMING, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)])
             refused = outcome.cancelled
+            if let Tag.Byte(b) = outcome.field("old_goes") ?? Tag.End { is_emptied = refused and b != 0i8 }
             if thrown != none { self.throw_spends = if let Tag.Byte(b) = outcome.field("spends") ?? Tag.Byte(1i8) { b != 0i8 } else { true } }
         }
         self.launch_refused = refused
@@ -119835,7 +119889,10 @@ impl Network {
             es.list.refuse(id)
             if placed != none { self.place_refused = true }
             if thrown != none { self.throw_refused = true }
-            if old >= 0 { self.turn_refused = true }
+            if old >= 0 {
+                self.turn_refused = true
+                self.turn_emptied = is_emptied
+            }
         }
         self.put_entities(d, es)
         return left
@@ -119929,12 +119986,19 @@ impl Network {
     // the old one stays as it is, `Mob.stays`: whether it does (CAL-2835).
     fn mob_turned(mut self, d: usize, id: i32, m: own Mob, why: str) -> bool {
         self.turn_refused = false
+        self.turn_emptied = false
         self.turns_from = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
         self.add_mob_as(d, m, why)
         self.turns_from = -1
-        if not self.turn_refused {
+        if not self.turn_refused or self.turn_emptied {
             if self.telling_ways { if let held = mut self.entities[d] { if let es = mut held.value { es.list.turned = id } } }
-            return false
+            if not self.turn_refused { return false }
+            // `convertTo` has it go whether what it made could be added or not, as recorded on Paper 26.4.1 of a mooshroom (round 154).
+            self.turn_refused = false
+            let after = self.take_entities(d)
+            let gone = self.gone_now(after, d, id)
+            self.put_entities(d, gone)
+            return true
         }
         self.turn_refused = false
         var es = self.take_entities(d)
@@ -156915,20 +156979,20 @@ impl Network {
         let con = self.take_conn(slot) else return
         if self.local_chat_active(con) {
             let message = ChatMessage.unsigned(player_id(con), text, self.clock.unix_ms)
-            self.queue_chat(con, message, true)
+            self.queue_chat(con, message, true, none)
         }
         self.put_conn(slot, con)
     }
 
-    fn queue_chat(mut self, con: Connection, message: own ChatMessage, relay: bool) {
+    fn queue_chat(mut self, con: Connection, message: own ChatMessage, relay: bool, by: SaidBy?) {
         if self.filtering != none {
             // The text's copied before the call that moves the message: a call's arguments
             // aren't evaluated in order on Windows, where the move went first and the filter
             // was sent an empty text (CAL-1248, CLX-572).
             let text = message.body.content.copy()
-            self.filter_then(con.conn, con.filter_key, [text], true, Then.Chat(message, relay))
+            self.filter_then(con.conn, con.filter_key, [text], true, Then.Chat(message, relay, by.copy()))
         } else if not con.closing and not con.gone {
-            self.queued.push_last(Queued.Link(con.conn, Then.Chat(message, relay)))
+            self.queued.push_last(Queued.Link(con.conn, Then.Chat(message, relay, by.copy())))
         }
     }
 
@@ -156945,7 +157009,7 @@ impl Network {
         let slot = conn.slot()
         var con = self.take_conn(slot) else return
         if let message = self.unpack(mut con, signature, body) {
-            self.queue_chat(con, message, false)
+            self.queue_chat(con, message, false, none)
         }
         self.put_conn(slot, con)
     }
@@ -156974,7 +157038,7 @@ impl Network {
         self.playing_slot = some(slot)
         var open = true
         match then {
-            Then.Chat(m, relay) => open = self.chat_filtered(mut con, m, relay),
+            Then.Chat(m, relay, by) => open = self.chat_filtered(mut con, m, relay, by.copy()),
             Then.Session(s) => self.tell_session(mut con, s),
             _ => {},
         }
@@ -157005,10 +157069,10 @@ impl Network {
 
     // A chat message once it's filtered, `broadcastChatMessage`: to every player, then counted
     // toward the sender's spam. False where the sender's connection is to close.
-    fn chat_filtered(mut self, con: mut Connection, message: ChatMessage, relay: bool) -> bool {
+    fn chat_filtered(mut self, con: mut Connection, message: ChatMessage, relay: bool, by: SaidBy?) -> bool {
         if relay and not self.local_chat_active(con) { return not con.closing }
         if self.plugins_listen(EVENT_PLAYER_CHAT) {
-            self.broadcast_plugin_chat(mut con, message, relay)
+            self.broadcast_plugin_chat(mut con, message, relay, by)
         } else {
             self.deliver_chat(mut con, message, false, Set<u64>(), relay)
         }
@@ -157016,19 +157080,33 @@ impl Network {
         if con.closing {
             return false
         }
-        return self.spam(mut con, false)
+        // What a plugin has them say never counts, recorded on Paper 26.4.1 (round 161).
+        return message.is_system() or self.spam(mut con, false)
     }
 
-    fn broadcast_plugin_chat(mut self, con: mut Connection, message: ChatMessage, relay: bool) {
+    fn broadcast_plugin_chat(mut self, con: mut Connection, message: ChatMessage, relay: bool, by: SaidBy?) {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("message"), Tag.Str(message.body.content.copy()))
         if let mask = chat_mask_tag(message.filter_mask) {
             fields.insert(String("filter_mask"), mask)
         }
-        let lent = self.lend_player(con)
-        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, true)
-        self.take_lent(mut con, lent)
+        var is_asked = true
+        if let b = by {
+            fields.insert(String("by_plugin"), Tag.Byte(1))
+            for (name, tag) in b.made { fields.insert(name.copy(), tag.copy()) }
+            is_asked = not b.is_told or self.others_listen(EVENT_PLAYER_CHAT, b.plugin)
+        }
+        let is_shown = fields.contains("shown")
+        var outcome = EventOutcome { fields: some(fields.copy()) }
+        if is_asked {
+            if let b = by { if b.is_told { self.unheard_by(EVENT_PLAYER_CHAT, b.plugin) } }
+            let lent = self.lend_player(con)
+            // Their client didn't send what a plugin has them say, so that takes nothing of what it may ask of plugins.
+            outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, by == none)
+            self.take_lent(mut con, lent)
+            self.heard_by_all()
+        }
         if outcome.cancelled or con.closing or con.gone { return }
         let excluded = excluded_players(outcome)
         var said = message.copy()
@@ -157041,7 +157119,7 @@ impl Network {
                 }
             }
         }
-        if not relay and outcome.changed("shown") {
+        if not relay and (is_shown or outcome.changed("shown")) {
             if let Tag.Compound(shown) = outcome.field("shown") ?? Tag.End {
                 self.broadcast_shown_chat(mut con, said, shown, is_masked, excluded)
                 return
@@ -157054,7 +157132,7 @@ impl Network {
     // text its sender sent, which stays as it was signed (D3009).
     fn broadcast_shown_chat(mut self, con: mut Connection, message: ChatMessage, shown: JavaHashMap<String, Tag>, force_mask: bool, excluded: Set<u64>) {
         let profile = con.profile.copy() else return
-        let sender = self.ranked_name(con, profile)
+        let sender = self.name_on(con, profile)
         var words = Map<u64, Component>()
         if let Tag.List(lines) = (if shown.contains("lines") { shown["lines"].copy() } else { Tag.End }) {
             for line in lines {
@@ -157098,7 +157176,7 @@ impl Network {
             let filtered = not is_sender and (force_mask or con.information.text_filtering_enabled or other.information.text_filtering_enabled)
             let text: Component? = if let t = words.find(raw) { some(t.copy()) } else { none }
             let is_shown = words.contains(raw)
-            if kept.contains(i) or (is_shown and other.local_chat_owner != none) {
+            if (message.is_system() and (other.local_chat_owner == none or not message.fits_sender())) or kept.contains(i) or (is_shown and other.local_chat_owner != none) {
                 // They get the words and nothing else of the sender, and so does a client that's translated for.
                 let mask = if filtered { message.filter_mask.copy() } else { FilterMask.PassThrough }
                 if let plain = apply_mask(mask, message.body.content) {
@@ -157106,7 +157184,9 @@ impl Network {
                     self.send(mut other, ClientboundDisguisedChat { message: text ?? Component.literal(plain), chat_type: chat }, State.Play)
                 }
             } else {
-                self.player_chat_filtered(mut other, message, text, if is_shown { whole.copy() } else { usual.copy() }, filtered)
+                var theirs = message.copy()
+                if message.is_system() { theirs.sender = profile.id }
+                self.player_chat_filtered(mut other, theirs, text, if is_shown { whole.copy() } else { usual.copy() }, filtered)
                 fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
             }
             self.put_conn(i, other)
@@ -157282,10 +157362,10 @@ impl Network {
         self.playing_slot = some(slot)
         var open = true
         match p.then {
-            Then.Chat(m, relay) => {
+            Then.Chat(m, relay, by) => {
                 var message = m.copy()
                 message.filter_mask = mask
-                open = self.chat_filtered(mut con, message, relay)
+                open = self.chat_filtered(mut con, message, relay, by.copy())
             },
             Then.Sign(s) => {
                 let d = con.player.dim
@@ -159999,12 +160079,7 @@ impl Network {
             self.command_failed(source, f)
             return
         }
-        var parts: List<Component> = [f.message.copy()]
-        if let c = failure_context(f) {
-            parts.push(Component.literal("\n"))
-            parts.push(c)
-        }
-        let said = Component { contents: Contents.Text(""), extra: parts }.colored("red")
+        let said = unknown_message(f)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("command"), Tag.Str(input.copy()))
         fields.insert(String("message"), said.to_nbt())
@@ -160039,6 +160114,31 @@ impl Network {
                 self.put_conn(at, con)
             },
         }
+    }
+
+    // What the plugin `owner` had the player in `slot` type is no command, and its own listeners have heard so: `message` of `m` is what they
+    // left to say of it, or nothing. The others are asked, and then the player's told (CAL-2839).
+    fn unknown_typed(mut self, slot: usize, m: JavaHashMap<String, Tag>, owner: String) -> LiveAnswer {
+        var left: Tag? = if m.contains("message") { some(m["message"].copy()) } else { none }
+        if self.others_listen(EVENT_UNKNOWN_COMMAND, owner) {
+            let raw = self.plugin_argument_handle(some(slot)) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("command"), Tag.Str(text_field(m, "line") ?? String()))
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            if let t = left { fields.insert(String("message"), t.copy()) }
+            self.unheard_by(EVENT_UNKNOWN_COMMAND, owner)
+            let outcome = self.slot_event(slot, EVENT_UNKNOWN_COMMAND, fields, client: raw)
+            self.heard_by_all()
+            if outcome.changed("message") { left = outcome.field("message") }
+        }
+        if let t = left {
+            if let ok(said) = Component.from_nbt(t) {
+                var con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+                self.system_message(mut con, said)
+                self.put_conn(slot, con)
+            }
+        }
+        return LiveAnswer.Done(Tag.End)
     }
 
     // A command that panicked as it was parsed (CAL-1046): its source is told `command.failed`,
@@ -183030,7 +183130,7 @@ impl Network {
             found = some(p.copy())
         }
         let profile = found else return
-        let sender = self.ranked_name(con, profile)
+        let sender = self.name_on(con, profile)
         let shown = self.world.chat_decoration().decorate(Component.literal(message.body.content), sender, none)
         let signed = message.trusted(self.clock.unix_ms)
         let look = Look.Chat { name: profile.name.copy(), words: message.body.content.copy(), signed: signed }
@@ -183047,9 +183147,23 @@ impl Network {
         let skip_sender = not excluded.is_empty() and excluded.contains(plugin_player(con))
         // Those a plugin hides the sender from, who get the words with their name and nothing else
         // of them (CAL-2835, D2585).
-        let kept = self.kept_from_sender(message.sender)
+        var kept = self.kept_from_sender(message.sender)
         var fully = false
-        if message.signature == none and message.body.last_seen.is_empty() {
+        if message.is_system() {
+            // So does everybody of what a plugin has them say, as recorded on Paper 26.4.1 (round 154).
+            kept = []
+            for i in 0..self.connections.len() {
+                if not self.playing(i) { continue }
+                var other = self.take_conn(i) else continue
+                if not excluded.contains(plugin_player(other)) {
+                    let filtered = filtering or other.information.text_filtering_enabled
+                    self.said_to(mut other, message, profile.id, chat, filtered)
+                    fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
+                }
+                self.put_conn(i, other)
+            }
+            if not skip_sender { self.said_to(mut con, message, profile.id, chat, false) }
+        } else if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
             var pid_w = Writer.new()
             pid_w.varint(pid)
@@ -183228,6 +183342,21 @@ impl Network {
         if fully {
             self.system_message(mut con, Component.translatable("chat.filtered_full", []))
         }
+    }
+
+    // What a plugin has the player of the UUID `who` say, to the player in `con`: from nobody, as on Paper. Only a client that's translated for
+    // is told who says it, as it goes by that to mute them.
+    fn said_to(mut self, con: mut Connection, message: ChatMessage, who: Uuid, chat: ChatTypeBound, filtered: bool) {
+        if con.local_chat_owner != none and message.fits_sender() {
+            var theirs = message.copy()
+            theirs.sender = who
+            self.player_chat_filtered(mut con, theirs, none, chat, filtered)
+            return
+        }
+        if con.information.chat_visibility != ChatVisibility.Full { return }
+        let mask = if filtered { message.filter_mask.copy() } else { FilterMask.PassThrough }
+        let text = apply_mask(mask, message.body.content) else return
+        self.send(mut con, ClientboundDisguisedChat { message: Component.literal(text), chat_type: chat.copy() }, State.Play)
     }
 
     // The slots of the players a plugin hides the player of the UUID `sender` from.
@@ -219834,6 +219963,50 @@ fn local_chat_is_not_player_chat() {
     assert(viewer.player.next_chat_index == index and viewer.player.last_seen.tracked_count() == pending)
 }
 
+@test
+fn said_by_plugin_is_from_nobody() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var viewer = server.take_conn(slot)!
+    viewer.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    viewer.carried.adopting = true
+    viewer.carried.captured.clear()
+    let index = viewer.player.next_chat_index
+    var message = ChatMessage.system("cat", 123)
+    server.broadcast_chat(mut viewer, message, false, Set<u64>())
+    var r = Reader.new(viewer.carried.captured[0].copy())
+    assert(r.varint()! == ClientboundDisguisedChat.id(State.Play))
+    let got = ClientboundDisguisedChat.read(mut r)!
+    assert(got.message.get_string(server.lang) == "cat" and got.chat_type.chat_type == server.world.chat and got.chat_type.name.get_string(server.lang) == "Steve")
+    assert(viewer.player.next_chat_index == index)
+    // Without a plugin made for Paper their name has the click and hover it has in vanilla.
+    assert(server.name_on(viewer, viewer.profile!) == server.player_name(viewer.profile!) and got.chat_type.name == server.player_name(viewer.profile!))
+    // Nobody who hides chat gets it, nor whom it's kept from.
+    viewer.information.chat_visibility = ChatVisibility.System
+    server.broadcast_chat(mut viewer, message, false, Set<u64>())
+    viewer.information.chat_visibility = ChatVisibility.Full
+    var out = Set<u64>()
+    out.insert(plugin_player(viewer))
+    server.broadcast_chat(mut viewer, message, false, out)
+    assert(viewer.carried.captured.len() == 1)
+    // A client that's translated for hears who says it, to go by its own list of whom it mutes.
+    viewer.local_chat_owner = some((1, 2))
+    server.broadcast_chat(mut viewer, message, false, Set<u64>())
+    var theirs = Reader.new(viewer.carried.captured[1].copy())
+    assert(theirs.varint()! == ClientboundPlayerChat.id(State.Play))
+    let known = ClientboundPlayerChat.read(mut theirs)!
+    assert(known.sender == Uuid.new(1, 2) and known.signature == none and known.body.content == "cat")
+    message.filter_mask = FilterMask.FullyFiltered
+    server.said_to(mut viewer, message, Uuid.new(1, 2), known.chat_type, true)
+    assert(viewer.carried.captured.len() == 2)
+    // One that's too long for a packet with a sender goes whole without one.
+    server.broadcast_chat(mut viewer, ChatMessage.system("a".repeat(300), 123), false, Set<u64>())
+    var long = Reader.new(viewer.carried.captured[2].copy())
+    assert(long.varint()! == ClientboundDisguisedChat.id(State.Play))
+    assert(ClientboundDisguisedChat.read(mut long)!.message.get_string(server.lang).len() == 300)
+}
+
 fn install_local_owner(server: mut Network) {
     let dir = temp_dir()!
     write_bytes("{dir}/bridge.wasm", [0, 97, 115, 109])!
@@ -220604,7 +220777,7 @@ fn local_chat_keeps_its_owner_and_respects_exclusions() {
     // the same plugin index is registered again before the task runs.
     if let d = mut server.driver.value { d.host.auth_revision += 1 }
     assert(not server.local_chat_active(sender))
-    assert(server.chat_filtered(mut sender, m, true))
+    assert(server.chat_filtered(mut sender, m, true, none))
     assert(server.logs.len() == before + 1 and sender.carried.captured.len() == 1)
     assert(server.connections[others[0]]!.value!.carried.captured.len() == 1)
 }

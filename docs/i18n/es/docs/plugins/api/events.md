@@ -191,6 +191,7 @@ Un jugador envió un mensaje de chat firmado. Se puede cancelar u ocultar con la
 | `filter_mask` | `nbt` | sí | La máscara de filtro de vanilla: `type` y, si es parcial, `mask` como arreglo de enteros largos. Opcional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Identificadores de jugadores que no deben recibir el mensaje. Una lista ausente o vacía no excluye a nadie. Reemplazarla sustituye las exclusiones anteriores. Se puede excluir al remitente. Los identificadores duplicados, caducados o que no correspondan a jugadores no tienen efecto. Opcional. |
 | `shown` | `nbt` | sí | Lo que se muestra en lugar del texto, que se sigue enviando tal como lo firmó su remitente. `lines` es una lista de compounds con `to`, una lista de identificadores de jugadores, y `text`, un componente de texto. Con `whole` en 1, `text` es la línea entera; si no, lo que va después del nombre del remitente. `console` es el componente de texto que recibe la consola. Si está vacío, no se registra nada. Quien no esté en ninguna línea recibe el mensaje tal cual. Desde 1.900. Opcional. |
+| `by_plugin` | `bool` | no | Si un plugin hizo que lo dijera. Se omite si lo escribió él mismo. Opcional. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa `placer`. Opcional. |
 | `stack` | `item` | no | El objeto que sostiene `placer`. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | no | La entidad que se convierte en esta. `why` dice cómo: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` o `sheared`. Sigue ahí, y se queda si se cancela. Opcional. |
+| `old_goes` | `bool` | sí | Si `made_of` desaparece igualmente al cancelar, de modo que no queda ninguna de las dos. Al principio es falso, y solo está junto con `made_of`. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | La entidad que lo suelta, si es un objeto. Opcional. |
 | `bolt` | [`handle:entity`](README.md#handles) | no | El rayo que hace que `made_of` se convierta en esta. Opcional. |
 | `spawner` | `block_pos` | no | El generador o el generador de desafío del que sale, cuando es un bloque. Opcional. |

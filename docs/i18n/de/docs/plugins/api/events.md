@@ -191,6 +191,7 @@ Ein Spieler hat eine signierte Chatnachricht gesendet. Du kannst die Zustellung 
 | `filter_mask` | `nbt` | ja | Vanilla-Filtermaske mit `type` und bei teilweiser Maskierung auch `mask` als Long-Array. Optional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Handles der Spieler, die diese Nachricht nicht erhalten dürfen. Fehlt die Liste oder ist sie leer, wird niemand ausgeschlossen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Auch der Absender kann ausgeschlossen werden. Doppelte oder veraltete Handles und Handles anderer Entitäten bleiben wirkungslos. Optional. |
 | `shown` | `nbt` | ja | Was statt des Textes zu sehen ist. Der Text selbst geht so mit, wie ihn sein Absender signiert hat. `lines` ist eine Liste von Compounds mit `to`, einer Liste von Handles der Spieler, und `text`, einer Textkomponente. Mit `whole` gleich 1 ist `text` die ganze Zeile, sonst nur das, was nach dem Namen des Absenders steht. `console` ist die Textkomponente für die Konsole. Eine leere wird nicht protokolliert. Wer in keiner Zeile steht, erhält die Nachricht unverändert. Seit 1.900. Optional. |
+| `by_plugin` | `bool` | nein | Ob ein Plugin ihn das sagen ließ. Entfällt, wenn er es selbst geschrieben hat. Optional. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfern
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.900 senden es. Optional. |
 | `stack` | `item` | nein | Der Gegenstand, den `placer` hält. Hosts ab 1.900 senden es. Optional. |
 | `made_of` | [`handle:entity`](README.md#handles) | nein | Die Entität, die sich in sie verwandelt. `why` sagt, wie: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` oder `sheared`. Sie ist noch da und bleibt bei einem Abbruch. Hosts ab 1.900 senden es. Optional. |
+| `old_goes` | `bool` | ja | Ob `made_of` bei einem Abbruch trotzdem verschwindet, sodass es keine von beiden mehr gibt. Anfangs falsch und nur zusammen mit `made_of` vorhanden. Hosts ab 1.900 senden es. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | nein | Die Entität, die ihn fallen lässt, bei einem Gegenstand. Hosts ab 1.900 senden es. Optional. |
 | `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz, durch den sich `made_of` in sie verwandelt. Hosts ab 1.900 senden es. Optional. |
 | `spawner` | `block_pos` | nein | Der Spawner oder Prüfungsspawner, aus dem sie kommt, sofern das ein Block ist. Hosts ab 1.900 senden es. Optional. |

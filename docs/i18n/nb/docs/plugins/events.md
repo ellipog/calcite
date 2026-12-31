@@ -277,7 +277,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_change_world"` | nei | `player`, `from`, `to` |
 | `"player_respawn"` | nei | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
+| `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*?, `by_plugin`? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"block_command"` | ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | nei | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -816,7 +816,7 @@ Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_o
 | `"player_natural_spawning"` | ja | `player`, `world`, `radius`* |
 | `"entity_construct"` | ja | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | ja | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | nei | `entity`, `world` |
 | `"entity_shear"` | ja | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

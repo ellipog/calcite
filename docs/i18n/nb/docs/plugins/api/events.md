@@ -191,6 +191,7 @@ En spiller sendte en signert chatmelding. For å bevare signaturen kan du bare a
 | `filter_mask` | `nbt` | ja | Vanillas filtermaske med `type` og, ved delvis maskering, `mask` som en tabell av typen long. Valgfritt. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Handles til spillere som ikke skal få meldingen. Et tomt eller utelatt felt utelukker ingen. En ny liste erstatter tidligere unntak. Du kan også utelukke avsenderen. Duplikater, utdaterte handles og handles til annet enn spillere ignoreres. Valgfritt. |
 | `shown` | `nbt` | ja | Det som vises i stedet for teksten, som likevel sendes med slik avsenderen signerte den. `lines` er en liste med compounds med `to`, en liste med handles til spillere, og `text`, en tekstkomponent. Med `whole` lik 1 er `text` hele linjen, ellers det som kommer etter navnet på avsenderen. `console` er tekstkomponenten konsollen får. En tom logges ikke. Den som ikke står i noen linje, får meldingen som den er. Siden 1.900. Valgfritt. |
+| `by_plugin` | `bool` | nei | Om en plugin fikk spilleren til å si det. Utelates når spilleren skrev det selv. Valgfritt. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Valgfritt. |
 | `stack` | `item` | nei | Gjenstanden `placer` holder. Valgfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Valgfritt. |
+| `old_goes` | `bool` | ja | Om `made_of` forsvinner selv om dette avbrytes, så det ikke blir noen av dem. Usant til å begynne med, og bare med når `made_of` er det. Valgfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Valgfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Valgfritt. |
 | `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Valgfritt. |

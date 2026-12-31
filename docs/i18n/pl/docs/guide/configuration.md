@@ -296,6 +296,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Co | W grze | Tak jak w Paper |
 | --- | --- | --- |
 | Co widzą inni, gdy gracz zostaje wyrzucony | Nazwę można kliknąć | Nazwa jest zwykłym tekstem |
+| Nazwa gracza, który pisze na czacie | Nazwę można kliknąć | Nazwa jest zwykłym tekstem |
 | Kiedy gracz dołączył po raz pierwszy i kiedy ostatnio się zalogował | Nie jest zapisywane | Zapisywane w pliku gracza, w `bukkit` i `Paper` |
 | Slot paska szybkiego dostępu trzymany przez gracza po śmierci i odrodzeniu | Pierwszy | Ten, który trzymał |
 | Droga gracza od ostatniego odgłosu kroku, po śmierci i odrodzeniu | Liczona od zera | Liczona dalej |

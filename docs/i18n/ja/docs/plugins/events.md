@@ -277,7 +277,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
 | `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | はい | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
+| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*?, `by_plugin`? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
 | `"block_command"` | はい | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -816,7 +816,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"player_natural_spawning"` | はい | `player`, `world`, `radius`* |
 | `"entity_construct"` | はい | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | はい | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | いいえ | `entity`, `world` |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

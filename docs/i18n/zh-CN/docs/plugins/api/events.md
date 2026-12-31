@@ -191,6 +191,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `filter_mask` | `nbt` | 是 | 原版过滤掩码：`type`；部分遮盖时还包含长整数数组 `mask`。 可选。 |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 不应收到此消息的玩家句柄。缺省或空列表不会排除任何玩家。替换列表会覆盖先前的排除项。可以排除发送者。重复、失效或非玩家句柄不会产生影响。 可选。 |
 | `shown` | `nbt` | 是 | 代替文本显示的内容。原文仍按发送者签名时的样子一并发送。`lines` 是复合标签列表，其中 `to` 为玩家句柄列表，`text` 为文本组件。`whole` 为 1 时，`text` 是整行内容，否则是发送者名字之后的部分。`console` 是发给控制台的文本组件，为空则不记录。未列入任何一行的玩家会收到原消息。自 1.900 起提供。 可选。 |
+| `by_plugin` | `bool` | 否 | 是否由插件让玩家说出；玩家自己写的则省略。 可选。 |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。 可选。 |
 | `stack` | `item` | 否 | `placer` 手持的物品。 可选。 |
 | `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。 可选。 |
+| `old_goes` | `bool` | 是 | 取消后 `made_of` 是否仍会消失，即两者都不再存在。初始为 false，仅在有 `made_of` 时出现。 可选。 |
 | `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。 可选。 |
 | `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。 可选。 |
 | `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。 可选。 |

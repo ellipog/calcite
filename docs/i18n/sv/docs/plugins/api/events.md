@@ -191,6 +191,7 @@ En spelare skickade ett signerat chattmeddelande. Det kan avbrytas eller maskera
 | `filter_mask` | `nbt` | ja | Vanillas filtermask: `type`, och `mask` som en long-array för en partiell mask. Valfritt. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Spelarhandtag som inte får ta emot meddelandet. Saknas eller tom utesluter ingen. Att ersätta listan ersätter tidigare uteslutningar. Avsändaren kan uteslutas. Dubbletter, inaktuella handtag och handtag som inte är spelare har ingen effekt. Valfritt. |
 | `shown` | `nbt` | ja | Det som visas i stället för texten, som ändå skickas med så som avsändaren signerade den. `lines` är en lista med compounds med `to`, en lista med spelarhandtag, och `text`, en textkomponent. Med `whole` satt till 1 är `text` hela raden, annars det som kommer efter avsändarens namn. `console` är textkomponenten som konsolen får. En tom loggas inte. Den som inte finns på någon rad får meddelandet som det är. Sedan 1.900. Valfritt. |
+| `by_plugin` | `bool` | nej | Om ett plugin lät spelaren säga det. Utelämnas när spelaren skrev det själv. Valfritt. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Valfritt. |
 | `stack` | `item` | nej | Föremålet som `placer` håller. Valfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Valfritt. |
+| `old_goes` | `bool` | ja | Om `made_of` försvinner även om detta avbryts, så att det inte blir någon av dem. Falskt från början, och finns bara tillsammans med `made_of`. Valfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Valfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Valfritt. |
 | `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Valfritt. |

@@ -591,7 +591,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 操作 | 作用 | 接受 |
 | --- | --- | --- |
 | `kick` | 断开玩家的连接。 | `reason`。 |
-| `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
+| `say` | 以玩家的名义在聊天中发言，插件会得知，并带有 `by_plugin`。客户端收到的是没有发送者的消息，也从不计入刷屏。有 `told` 时不会询问该插件自己的 `"player_chat"` 处理函数；若没有其他插件监听，会在调用继续之前发出。 | `text`，最多 16,384 个字符；为 0 或 1 的 `told`；以及与它一起使用、和事件中相同的 `shown` 与 `excluded_recipients`。 |
+| `unknown_command` | 告知玩家：让其输入的命令不存在或不完整。有 `told` 时不会询问该插件自己的 `"unknown_command"` 处理函数，并会先询问其他插件。 | 不含 `/` 的 `line`；为 0 或 1 的 `told`；以及文本组件 `message`，与 `command_check` 在 `unknown` 中给出的相同。没有它则什么都不说。 |
 | `respawn` | 在调用结束后让死亡的玩家重生。要在调用期间完成，先使用 `ask`：它会找出位置，并像 `player_respawn` 那样返回 `world`、`at`、`yaw`、`pitch`、`kind` 和 `missing`；如果必须等到调用结束，则返回 `later`。然后用 `go` 让玩家出现在那里。这样不会询问你自己的 `player_respawn` 处理程序，只会询问其他插件的。 | `ask` 或 `go`。使用 `go` 时还可以有 `world`、`at`、`yaw` 和 `pitch`，让玩家出现在别处。 |
 | `respawn_point` | 设置重生位置，或清除它。有 `told` 时，会先用 `"player_spawn_set"` 询问其他插件。 | `pos`、`dimension`、`yaw`、`pitch`、`forced` 和 `told`。 |
 | `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |

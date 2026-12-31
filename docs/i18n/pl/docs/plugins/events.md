@@ -277,7 +277,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_change_world"` | Nie | `player`, `from`, `to` |
 | `"player_respawn"` | Nie | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | Tak | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
+| `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*?, `by_plugin`? |
 | `"command_preprocess"` | Tak | `player`?, `command`*, `rcon`? |
 | `"block_command"` | Tak | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | Nie | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -816,7 +816,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"player_natural_spawning"` | Tak | `player`, `world`, `radius`* |
 | `"entity_construct"` | Tak | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | Tak | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | Tak | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | Tak | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | Nie | `entity`, `world` |
 | `"entity_shear"` | Tak | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | Tak | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

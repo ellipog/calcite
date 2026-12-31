@@ -296,6 +296,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | What | In the game | As on Paper |
 | --- | --- | --- |
 | What the others are told when a player is kicked | The name can be clicked | The name is plain text |
+| The name of who writes in the chat | The name can be clicked | The name is plain text |
 | When a player first joined and last logged in | Not saved | Saved in the player's file, in `bukkit` and `Paper` |
 | The hotbar slot a player holds after they die and respawn | The first | The one they held |
 | The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |

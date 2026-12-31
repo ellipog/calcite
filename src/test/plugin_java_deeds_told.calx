@@ -6,8 +6,9 @@
 module test.plugin_java_deeds_told
 
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import protocol.wire.{Writer}
 import std.path.{join}
-import test.support.hostile.{answer_fast}
+import test.support.hostile.{answer_fast, named}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
@@ -52,6 +53,14 @@ on ItemSpawnEvent
   log "falls", e.getEntity().getItemStack().getType()
 on PlayerShearEntityEvent
   log "never", e.getEntity().getType()
+on EntityTransformEvent
+  log "turns", e.getEntityType(), e.getTransformReason(), e.getTransformedEntity().getType()
+on CreatureSpawnEvent
+  log "comes", e.getEntityType(), e.getSpawnReason()
+on EntityRemoveEvent
+  if e.getEntityType().equals(EntityType.MOOSHROOM)
+    log "goes", e.getEntityType(), e.getCause()
+  end
 "#
 
 const DOER: str = #"
@@ -59,6 +68,7 @@ field LivingEntity pig
 field LivingEntity cow
 field LivingEntity hen
 field Snowman snow
+field MushroomCow moo
 command born
   World w = Bukkit.getWorld("world")
   pig = w.spawnEntity(new Location(w, 2.5, -60.0, 6.5), EntityType.PIG) as LivingEntity
@@ -102,8 +112,15 @@ command silent
   log "ran", Bukkit.getPlayer("Ann").performCommand("hello quietly"), Bukkit.getPlayer("Ann").performCommand("nosuch")
 command speaks
   Bukkit.getPlayer("Ann").chat("good day")
+  log "after"
 command mutters
   Bukkit.getPlayer("Ann").chat("bad day")
+command hushes
+  Bukkit.getPlayer("Ann").chat("no day")
+on AsyncPlayerChatEvent LOWEST
+  if e.getMessage().equals("no day")
+    e.setCancelled(true)
+  end
 command keep
   Bukkit.getWorld("world").save()
   log "after"
@@ -119,6 +136,22 @@ command golem
   snow = w.spawnEntity(new Location(w, 8.5, -60.0, 6.5), EntityType.SNOW_GOLEM) as Snowman
 command shear
   snow.shear()
+command moo
+  World w = Bukkit.getWorld("world")
+  moo = w.spawnEntity(new Location(w, 20.5, -60.0, 20.5), EntityType.MOOSHROOM) as MushroomCow
+  moo.setAI(false)
+command crop
+  moo.shear()
+command glow
+  moo.setGlowing(true)
+command hush
+  moo.setGlowing(false)
+  moo.setSilent(true)
+command duel
+  Bukkit.getPlayer("Ann").attack(Bukkit.getPlayer("Bob"))
+command dress
+  Bukkit.getPlayer("Ann").damageItemStack(EquipmentSlot.CHEST, 5)
+  log "after"
 command wear
   Bukkit.getPlayer("Ann").damageItemStack(EquipmentSlot.HAND, 5)
   log "after"
@@ -184,10 +217,19 @@ on PrePlayerAttackEntityEvent HIGH
   if e.getAttacked().getType().equals(EntityType.COW)
     e.setCancelled(true)
   end
+on EntityTransformEvent HIGH
+  if e.getEntity().isGlowing()
+    e.setCancelled(true)
+  end
+on CreatureSpawnEvent HIGH
+  if e.getEntity().isSilent()
+    e.setCancelled(true)
+  end
 "#
 
 // Runs `line` and gives what the doer and the other logged of it.
 fn told(s: mut Server, line: str) -> (List<String>, List<String>) {
+    s.listen()
     s.log.clear()
     s.rig.console(line)
     s.rig.tick_n(3)
@@ -223,6 +265,9 @@ pub fn main() {
     var s = Server.start(dir.copy(), plugins: 2, saves: true)
     for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:natural_health_regeneration false"] { s.rig.console(l) }
     _ = s.join("Ann")
+    let bob = s.join("Bob")
+    s.rig.accept_pending(bob)
+    s.rig.send(bob, named("player_loaded", Writer.new()))
     s.rig.tick_n(5)
     for l in ["gamemode survival Ann", "tp Ann 2.5 -60 0.5", "setblock 5 -60 0 minecraft:stone", "setblock 5 -60 1 minecraft:gold_block", "setblock 5 -60 2 minecraft:dirt"] { s.rig.console(l) }
     s.rig.tick_n(3)
@@ -280,11 +325,15 @@ pub fn main() {
     // Nobody's asked about `performCommand`.
     let (silent, silent_beside) = told(mut s, "silent")
     s.want(silent == ["ran true false", "hello from Ann [quietly]"] and silent_beside.is_empty(), "one that isn't typed: {silent}, {silent_beside}")
-    // And a message, on the server's thread. One that's refused in the first event is still told of in the second.
+    // And a message, on the server's thread for both of them. One that's refused in the first event is still told of in the second, and one
+    // that the plugin's own listeners refuse goes no further.
     let (speaks, speaks_beside) = told(mut s, "speaks")
-    s.want(speaks == ["says good day false", "said false false"] and speaks_beside.len() == 2, "what she says: {speaks}, {speaks_beside}")
-    let (_, mutters_beside) = told(mut s, "mutters")
-    s.want(mutters_beside.len() == 2 and mutters_beside[0].starts_with("says bad day") and mutters_beside[1].ends_with("true"), "what she isn't let say: {mutters_beside}")
+    let hears: List<String> = ["says good day false", "said false false"]
+    s.want(speaks == ["says good day false", "said false false", "after"] and speaks_beside == hears, "what she says: {speaks}, {speaks_beside}")
+    let (mutters, mutters_beside) = told(mut s, "mutters")
+    s.want(mutters == ["says bad day false", "said false false"] and mutters_beside == ["says bad day false", "said false true"], "what the other won't have: {mutters}, {mutters_beside}")
+    let (hushes, hushes_beside) = told(mut s, "hushes")
+    s.want(hushes == ["says no day false", "said false true"] and hushes_beside.is_empty(), "what it won't have itself: {hushes}, {hushes_beside}")
 
     // An item it wears down, as recorded on Paper 26.4.1: a creative player's too, and one that breaks is told of. The other leaves the golden
     // one as it is and has less taken from the diamond one.
@@ -304,6 +353,16 @@ pub fn main() {
     s.want(armed == ["a mob's wears IRON_SWORD 4"] and armed_beside == armed, "a mob's: {armed}, {armed_beside}")
     holds(mut s, "the pig's sword", "if items entity @e[type=minecraft:pig,limit=1] weapon.mainhand minecraft:iron_sword[damage=3]")
 
+    // So does what she wears, till it breaks.
+    s.rig.console("item replace entity Ann armor.chest with iron_chestplate[damage=230]")
+    s.rig.tick_n(2)
+    let (dressed, dressed_beside) = told(mut s, "dress")
+    s.want(dressed == ["wears IRON_CHESTPLATE 5 5", "after"] and dressed_beside == ["wears IRON_CHESTPLATE 5 5"], "her chestplate: {dressed}, {dressed_beside}")
+    holds(mut s, "her chestplate after it", "if items entity Ann armor.chest minecraft:iron_chestplate[damage=235]")
+    let (undressed, undressed_beside) = told(mut s, "dress")
+    s.want(undressed == ["wears IRON_CHESTPLATE 5 5", "breaks IRON_CHESTPLATE", "after"] and undressed_beside == ["wears IRON_CHESTPLATE 5 5", "breaks IRON_CHESTPLATE"], "her last chestplate: {undressed}, {undressed_beside}")
+    holds(mut s, "nothing on her", "unless items entity Ann armor.chest *")
+
     // A world it has saved, as recorded on Paper 26.4.1: that one, once. The console's `/save-all` is each of them.
     for line in ["keep", "flush"] {
         let (saved, saved_beside) = told(mut s, line)
@@ -318,12 +377,44 @@ pub fn main() {
     let (spared, spared_beside) = told(mut s, "spare")
     s.want(spared == ["strikes COW true"] and spared_beside == spared, "a refused hit: {spared}, {spared_beside}")
 
+    // And one on another player. Where players can't hurt each other they're asked before it and no more (round 154).
+    s.rig.console("effect clear Bob")
+    s.rig.console("gamemode survival Bob")
+    let (duel, duel_beside) = told(mut s, "duel")
+    s.want(duel == ["strikes PLAYER true", "damage PLAYER ENTITY_ATTACK"] and duel_beside == duel, "a hit on another player: {duel}, {duel_beside}")
+    holds(mut s, "Bob's health", "if entity @a[name=Bob,nbt=\{Health:19.0f\}]")
+    s.rig.console("gamerule minecraft:pvp false")
+    s.rig.tick_n(20)
+    let (peace, peace_beside) = told(mut s, "duel")
+    s.want(peace == ["strikes PLAYER true"] and peace_beside == peace, "with no fights between players: {peace}, {peace_beside}")
+    holds(mut s, "Bob's health still", "if entity @a[name=Bob,nbt=\{Health:19.0f\}]")
+
     // What it shears, as recorded on Paper 26.4.1: no player did it, but what falls is told of, and it's shorn.
     s.rig.console("golem")
     s.rig.tick_n(2)
     let (shorn, shorn_beside) = told(mut s, "shear")
     s.want(shorn == ["drops SNOW_GOLEM CARVED_PUMPKIN", "falls CARVED_PUMPKIN"] and shorn_beside == shorn, "what it shears: {shorn}, {shorn_beside}")
     holds(mut s, "the golem without its pumpkin", "if entity @e[type=minecraft:snow_golem,nbt=\{Pumpkin:0b\}]")
+
+    // A mooshroom leaves five mushrooms and turns into a cow after them. Refused, it stays one, and the mushrooms are there all the same. If
+    // only the cow is refused there's neither (round 154). What's refused at a later level by a plugin in another file has been told of
+    // whole by then, so the cow too.
+    var fallen = List<String>()
+    for _ in 0..5 { fallen.extend(["drops MOOSHROOM RED_MUSHROOM", "falls RED_MUSHROOM"]) }
+    let turns: List<str> = ["turns MOOSHROOM SHEARED COW", "comes COW SHEARED", "goes MOOSHROOM TRANSFORMATION"]
+    for (what, before, seen, is_there, is_cow) in [
+        ("one that may not turn", ["moo", "glow"].to_list(), 2usize, true, false), ("one whose cow is refused", ["hush"], 3, false, false), ("one", ["moo"], 3, false, true),
+    ] {
+        s.rig.console("kill @e[type=minecraft:item]")
+        for l in before { s.rig.console(l) }
+        s.rig.tick_n(2)
+        let (cropped, cropped_beside) = told(mut s, "crop")
+        var want = fallen.copy()
+        for l in turns[..seen] { want.push(String(l)) }
+        s.want(cropped == want and cropped_beside == want, "{what}: {cropped}, {cropped_beside}")
+        holds(mut s, "the mooshroom, {what}", "{if is_there { "if" } else { "unless" }} entity @e[type=minecraft:mooshroom]")
+        holds(mut s, "its cow, {what}", "positioned 20.5 -60 20.5 {if is_cow { "if" } else { "unless" }} entity @e[type=minecraft:cow,distance=..2]")
+    }
 
     // No health at all: it dies, and nobody hears of a hurt.
     let (dead, dead_beside) = told(mut s, "end")

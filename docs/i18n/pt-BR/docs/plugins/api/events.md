@@ -191,6 +191,7 @@ Um jogador enviou uma mensagem de chat assinada. É possível cancelá-la ou ocu
 | `filter_mask` | `nbt` | sim | A máscara de filtro do jogo vanilla: `type` e, se a máscara for parcial, `mask` como array de inteiros longos. Opcional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Identificadores de jogadores que não devem receber a mensagem. Uma lista ausente ou vazia não exclui ninguém. Substituir a lista substitui as exclusões anteriores. O remetente pode ser excluído. Identificadores duplicados, expirados ou que não sejam de jogadores não têm efeito. Opcional. |
 | `shown` | `nbt` | sim | O que aparece no lugar do texto, que continua sendo enviado como o remetente o assinou. `lines` é uma lista de compounds com `to`, uma lista de identificadores de jogadores, e `text`, um componente de texto. Com `whole` em 1, `text` é a linha inteira; caso contrário, é o que vem depois do nome do remetente. `console` é o componente de texto que o console recebe. Se estiver vazio, nada é registrado. Quem não está em nenhuma linha recebe a mensagem como ela é. Desde 1.900. Opcional. |
+| `by_plugin` | `bool` | não | Se um plugin fez o jogador dizer isso. É omitido quando ele mesmo escreveu. Opcional. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Opcional. |
 | `stack` | `item` | não | O item que `placer` segura. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Opcional. |
+| `old_goes` | `bool` | sim | Se `made_of` some mesmo que isto seja cancelado, de modo que não resta nenhuma das duas. No início é falso, e só existe junto com `made_of`. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Opcional. |
 | `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Opcional. |
 | `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Opcional. |

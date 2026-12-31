@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Wer sie ausführen würde, wie bei `command_run_now`, oder `player`, ein Handle, für einen Spieler. |
 | `line` | `str` | Der Befehl ohne führendes `/`. |
 
-Ergebnis: `bytes`. Ein NBT-Compound: `known`, ob er den Befehl hat, und `fault`, was an der Zeile falsch ist, wenn sie nicht lesbar ist.
+Ergebnis: `bytes`. Ein NBT-Compound: `known`, ob er den Befehl hat, und `fault`, was an der Zeile falsch ist, wenn sie nicht lesbar ist. Gibt es den Befehl nicht oder nur zur Hälfte, ist `unknown` die Textkomponente, die er dazu bekäme.

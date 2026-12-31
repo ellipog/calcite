@@ -191,6 +191,7 @@ Gracz wysłał podpisaną wiadomość na czacie. Można anulować jej wysłanie 
 | `filter_mask` | `nbt` | tak | Standardowa maska filtra gry zawiera pole `type`, a przy częściowym maskowaniu także pole `mask` w postaci tablicy liczb typu long. Opcjonalne. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Uchwyty graczy, którzy nie mogą otrzymać tej wiadomości. Brak pola lub pusta lista oznacza brak wykluczeń. Nowa lista zastępuje wcześniejsze wykluczenia. Można wykluczyć nadawcę. Powtórzone i nieaktualne uchwyty oraz uchwyty obiektów innych niż gracze są ignorowane. Opcjonalne. |
 | `shown` | `nbt` | tak | To, co widać zamiast tekstu. Sam tekst jest nadal wysyłany tak, jak podpisał go nadawca. `lines` to lista compoundów z polem `to`, czyli listą uchwytów graczy, i polem `text`, czyli komponentem tekstowym. Gdy `whole` ma wartość 1, `text` jest całym wierszem, a w przeciwnym razie tym, co następuje po nazwie nadawcy. `console` to komponent tekstowy dla konsoli. Pusty nie trafia do dziennika. Kto nie występuje w żadnym wierszu, dostaje wiadomość bez zmian. Od 1.900. Opcjonalne. |
+| `by_plugin` | `bool` | nie | Czy to wtyczka kazała graczowi to powiedzieć. Pole pomijane, jeśli gracz napisał to sam. Opcjonalne. |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ Byt ma się pojawić w swoim świecie. Zapobiega temu anulowanie zdarzenia, a ta
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka, której używa `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `stack` | `item` | nie | Przedmiot trzymany przez `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `made_of` | [`handle:entity`](README.md#handles) | nie | Byt, który się w niego zmienia. Sposób określa `why`: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` lub `sheared`. Nadal istnieje i pozostaje, jeśli zdarzenie zostanie anulowane. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
+| `old_goes` | `bool` | tak | Czy `made_of` znika mimo anulowania zdarzenia, tak że nie zostaje żaden z nich. Początkowo fałsz; pole występuje tylko razem z `made_of`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `dropper` | [`handle:entity`](README.md#handles) | nie | W przypadku przedmiotu byt, który go upuszcza. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `bolt` | [`handle:entity`](README.md#handles) | nie | Piorun, przez który `made_of` zmienia się w ten byt. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `spawner` | `block_pos` | nie | Spawner lub spawner prób, z którego pochodzi, jeśli jest to blok. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |

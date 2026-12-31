@@ -191,6 +191,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `filter_mask` | `nbt` | はい | バニラのフィルターマスク。`type` と、部分的に伏字にする場合は long 配列の `mask` が含まれます。 省略できます。 |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | はい | このメッセージを受け取らないプレイヤーのハンドル。省略時や空のリストでは誰も除外しません。リストを置き換えると以前の除外も置き換わります。送信者も除外できます。重複、期限切れ、プレイヤー以外のハンドルは無視されます。 省略できます。 |
 | `shown` | `nbt` | はい | 本文の代わりに表示する内容。本文は送信者が署名したまま一緒に送られます。`lines` は `to`（プレイヤーのハンドルのリスト）と `text`（テキストコンポーネント）を持つコンパウンドのリストです。`whole` が 1 なら `text` は行全体、そうでなければ送信者の名前に続く部分です。`console` はコンソールに出すテキストコンポーネントで、空なら何も記録しません。どの行にも含まれないプレイヤーには元のメッセージが届きます。1.900 以降。 省略できます。 |
+| `by_plugin` | `bool` | いいえ | プラグインが発言させたかどうか。本人が書いた場合は省略されます。 省略できます。 |
 
 ## command_preprocess
 
@@ -5110,6 +5111,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。 省略できます。 |
 | `stack` | `item` | いいえ | `placer` が持つアイテム。 省略できます。 |
 | `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。 省略できます。 |
+| `old_goes` | `bool` | はい | キャンセルされても `made_of` が消えるかどうか。消える場合はどちらも残りません。最初は false で、`made_of` があるときだけ含まれます。 省略できます。 |
 | `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。 省略できます。 |
 | `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。 省略できます。 |
 | `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。 省略できます。 |

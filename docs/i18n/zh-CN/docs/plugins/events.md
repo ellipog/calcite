@@ -277,7 +277,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`*、`yaw`*、`pitch`*、`kind`、`missing`、`ends`、`asked` |
 | `"player_death"` | 是 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`?、`message`*?、`screen_message`*?、`show_messages`*?、`keep_inventory`*?、`keep_level`*?、`keep_items`*?、`respawn_xp`*?、`respawn_level`*?、`respawn_total_xp`*?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*?、`by`?、`dealt_by`?、`gone`? |
-| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*?、`shown`*? |
+| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*?、`shown`*?、`by_plugin`? |
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"block_command"` | 是 | `world`、`pos`?、`minecart`?、`name`、`command`* |
 | `"unknown_command"` | 否 | `player`?、`command`、`message`*?、`rcon`?、`world`?、`pos`?、`minecart`?、`name`? |
@@ -816,7 +816,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"player_natural_spawning"` | 是 | `player`、`world`、`radius`* |
 | `"entity_construct"` | 是 | `entity`、`world`、`blocks`、`states` |
 | `"entity_spawn"` | 是 | `entity`、`reason`、`parent`?、`orb_source`? |
-| `"entity_coming"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | 否 | `entity`, `world` |
 | `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

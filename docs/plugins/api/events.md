@@ -191,6 +191,7 @@ A player sent a signed chat message. It can be cancelled or masked with vanilla'
 | `filter_mask` | `nbt` | yes | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Player handles that must not receive this message. Absent or empty excludes nobody. Replacing the list replaces earlier exclusions. The sender can be excluded. Duplicate, stale and non-player handles have no effect. Optional. |
 | `shown` | `nbt` | yes | What's shown in place of the text, which is still sent beside it as its sender signed it. `lines` is a list of compounds with `to`, a list of player handles, and `text`, a text component. With `whole` at 1, `text` is the whole line, else what comes after the sender's name. `console` is the text component the console gets. An empty one logs nothing. Whoever isn't in a line gets the message as it is. Since 1.900. Optional. |
+| `by_plugin` | `bool` | no | Whether a plugin had them say it, left out where they wrote it themselves. Since 1.900. Optional. |
 
 ## command_preprocess
 
@@ -5109,7 +5110,8 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.900 on send it. Optional. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.900 on send it. Optional. |
 | `stack` | `item` | no | The item `placer` holds. Hosts from 1.900 on send it. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.900 on send it. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled, unless `old_goes` says otherwise. Hosts from 1.900 on send it. Optional. |
+| `old_goes` | `bool` | yes | Whether `made_of` goes all the same if this is cancelled, so there's neither. It's false to begin with, and there only with `made_of`. Hosts from 1.900 on send it. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.900 on send it. Optional. |
 | `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.900 on send it. Optional. |
 | `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.900 on send it. Optional. |

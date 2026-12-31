@@ -277,7 +277,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_change_world"` | Nein | `player`, `from`, `to` |
 | `"player_respawn"` | Nein | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | Ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
+| `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*?, `by_plugin`? |
 | `"command_preprocess"` | Ja | `player`?, `command`*, `rcon`? |
 | `"block_command"` | Ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | Nein | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
@@ -816,7 +816,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"player_natural_spawning"` | Ja | `player`, `world`, `radius`* |
 | `"entity_construct"` | Ja | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | Ja | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | Ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | Ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | Nein | `entity`, `world` |
 | `"entity_shear"` | Ja | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | Ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

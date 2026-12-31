@@ -591,7 +591,8 @@ These are for players:
 | Act | Does | Takes |
 | --- | --- | --- |
 | `kick` | Disconnects them. | `reason`. |
-| `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
+| `say` | Says something in chat in their name, so plugins hear of it, with `by_plugin`. Clients get it as a message without a sender, and it never counts as spam. With `told`, the plugin's own handlers of `"player_chat"` aren't asked, and where no other plugin listens it's said before the call goes on. | `text`, up to 16,384 characters, `told`, 0 or 1, and with it `shown` and `excluded_recipients` as the event has them. |
+| `unknown_command` | Tells them of a line they were given to type that no command has, or only half of. With `told`, the plugin's own handlers of `"unknown_command"` aren't asked, and the others are asked first. | `line`, without the `/`, `told`, 0 or 1, and `message`, a text component, as `command_check` gives it in `unknown`. Without it nothing's said. |
 | `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
 | `respawn_point` | Sets where they respawn, or forgets it. With `told`, the other plugins are asked first with `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` and `told`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
