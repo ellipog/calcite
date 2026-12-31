@@ -668,7 +668,7 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.179 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);

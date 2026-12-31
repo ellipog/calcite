@@ -668,7 +668,7 @@ Says that a translated client begins to load a resource pack that this plugin of
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.179 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);

@@ -668,7 +668,7 @@ Informuje, że klient z translacją protokołu zaczyna wczytywać paczkę zasob�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.179 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
