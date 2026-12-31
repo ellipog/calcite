@@ -95,6 +95,7 @@ fn known(name: String) -> Known? {
 fn named(b: List<u8>) -> List<String>? {
     if b.len() < 10 or u32_be(b, 0) != 0xCAFEBABE { return none }
     let count = usize(u16_be(b, 8))
+    if count == 0 { return none }
     var offsets = List<usize>()
     for _ in 0..count { offsets.push(0) }
     var at: usize = 10
@@ -114,7 +115,7 @@ fn named(b: List<u8>) -> List<String>? {
         // A long and a double take two places.
         i += if tag == 5 or tag == 6 { 2 } else { 1 }
     }
-    if at > b.len() { return none }
+    if at > b.len() or i != count { return none }
     var out = List<String>()
     for start in offsets {
         if start == 0 { continue }
@@ -170,12 +171,23 @@ struct Report {
     unread: usize = 0
 }
 
+fn metadata(zip: Zip, name: String) -> List<u8> ! String {
+    for (i, e) in zip.entries().enumerate() {
+        if e.name == name {
+            if e.size > MAX_CLASS { fail "metadata too large" }
+            return try zip.read(i)
+        }
+    }
+    fail "missing metadata"
+}
+
 fn scan(bytes: own List<u8>) -> Report ! String {
     let zip = try Zip.open(bytes)
-    let ok(raw) = zip.read_named("fabric.mod.json") else fail "it has no fabric.mod.json, so it isn't a Fabric mod"
+    let ok(raw) = metadata(zip, "fabric.mod.json") else fail "it has no fabric.mod.json, so it isn't a Fabric mod"
     let source = String.from_utf8(raw) else fail "its fabric.mod.json isn't UTF-8"
     let ok(meta) = parse(source) else fail "its fabric.mod.json isn't JSON"
-    var r = Report { id: word(meta, "id") ?? "?", environment: word(meta, "environment") ?? "*" }
+    let id = word(meta, "id") else fail "fabric.mod.json has no mod id"
+    var r = Report { id: id, environment: word(meta, "environment") ?? "*" }
     if let Json.Array(configs) = meta.get("mixins") ?? Json.Null {
         for c in configs { mixins(zip, c, mut r) }
     }
@@ -223,7 +235,7 @@ fn scan(bytes: own List<u8>) -> Report ! String {
 // the mod runs on.
 fn plumbing(name: String) -> bool {
     if name.starts_with("EnvType.") or name == "FabricLoader.getEnvironmentType" { return true }
-    return name.ends_with(".<init>") or name.ends_with(".register") or name.ends_with(".invoker") or name.ends_with(".getInstance")
+    return name.ends_with(".<init>") or name.ends_with(".invoker") or name.ends_with(".getInstance")
 }
 
 fn word(meta: Json, key: str) -> String? {
@@ -235,12 +247,14 @@ fn word(meta: Json, key: str) -> String? {
 fn mixins(zip: Zip, c: Json, r: mut Report) {
     let name = c.as_str() ?? word(c, "config") else return
     let side = word(c, "environment") ?? "*"
-    let ok(raw) = zip.read_named(name) else return
+    let ok(raw) = metadata(zip, name) else return
     let source = String.from_utf8(raw) else return
     let ok(config) = parse(source) else return
     for key in ["mixins", "server", "client"] {
         let n = if let Json.Array(list) = config.get(key) ?? Json.Null { list.len() } else { 0 }
-        if key == "client" or side == "client" { r.client_mixins += n } else { r.mixins += n }
+        if (side == "client" or r.environment == "client") and key == "server" { continue }
+        if (side == "server" or r.environment == "server") and key == "client" { continue }
+        if key == "client" or side == "client" or r.environment == "client" { r.client_mixins += n } else { r.mixins += n }
     }
 }
 
@@ -340,4 +354,26 @@ fn a_jar_without_a_mod_is_refused() {
     jar.add("plugin.yml", [])
     let err(e) = scan(jar.finish()) else panic("it was read")
     assert(e.contains("fabric.mod.json"))
+}
+
+@test
+fn a_client_mod_has_no_server_mixins() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", #"{"id":"rig","environment":"client","mixins":["m.json"]}"#.to_bytes())
+    jar.add("m.json", #"{"mixins":["A"],"server":["B"],"client":["C"]}"#.to_bytes())
+    let r = scan(jar.finish())!
+    assert(r.mixins == 0 and r.client_mixins == 2)
+}
+
+@test
+fn malformed_metadata_and_truncated_constants_are_refused() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", "[]".to_bytes())
+    let err(e) = scan(jar.finish()) else panic("accepted a mod without an id")
+    assert(e.contains("id"))
+    var b = class_of("a/B", "x")
+    b[9] = 8
+    assert(named(b) == none)
+    b[9] = 0
+    assert(named(b) == none)
 }
