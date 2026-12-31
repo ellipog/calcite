@@ -19,14 +19,13 @@ Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https
 - **账号和聊天：** 支持使用 Mojang 账号的在线模式、签名聊天和 Velocity 代理。
 - **重启：** 在 Linux 和 macOS 上，服务端重启或切换到新版本时，玩家不会断开连接。
 - **崩溃：** 在 Linux 和 macOS 上，服务端会自动重新启动，玩家[约一秒后](https://calcitemc.com/zh/docs/hosting#what-a-crash-costs-a-player)就能回到世界中，无需重新加入。
-- **插件：** 通过 Calcite 自己的 API 支持原生插件，以及在沙盒中运行的 WebAssembly 插件。服务端运行时可以重新加载插件。
+- **插件：** 通过 Calcite 自己的 API 支持原生插件，以及在沙盒中运行的 WebAssembly 插件。插件可以添加方块、物品和世界，也可以[替换地形、生物 AI、战斗等](zh-CN/docs/plugins/providers.md)。服务端运行时可以重新加载插件，为 Calcite 1.0 编写的插件在所有 1.x 版本中都能继续使用。
 - **托管：** 提供 Windows、Linux 和 macOS 版本、Docker 镜像、Pterodactyl 和 Pelican 的 egg、区块预生成和性能分析器。
 
 ## 限制
 
 - **所有实体的 tick 由一个线程执行**，与原版相同。区块的生成、光照计算、加载和保存，以及数据包的编码和压缩，都在其他线程上进行。有三个或更多处理器时，如果玩家相距较远，自然生成、随机刻以及雨雪也在其他线程上进行。设置 [`parallel-regions=false`](https://calcitemc.com/zh/docs/configuration#multithreading) 后，这几项也只用一个线程。
 - **为其他服务端编写的插件和模组无法在 Calcite 上运行。** 这包括 Bukkit、Spigot 和 Paper 插件，以及 Fabric、Forge 和 NeoForge 模组。
-- **插件 API 中有少数事件和函数[还不能使用](https://calcitemc.com/zh/docs/host-api#status)。** 为 Calcite 1.0 编写的插件在所有 1.x 版本中都能继续使用。
 - **在 Windows 上**，重启后所有玩家都需要重新连接；服务端崩溃后会保持停止状态，直到你重新启动它。
 
 ## 运行服务端

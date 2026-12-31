@@ -19,14 +19,13 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 - **Konten und Chat:** Online-Modus mit Mojang-Konten, signierter Chat und Velocity-Proxys.
 - **Neustarts:** Unter Linux und macOS bleiben die Spieler verbunden, während der Server neu startet oder auf einen neuen Build wechselt.
 - **Abstürze:** Unter Linux und macOS startet der Server von selbst neu. Die Spieler sind [etwa eine Sekunde später](https://calcitemc.com/de/docs/hosting#what-a-crash-costs-a-player) wieder in der Welt, ohne sich erneut verbinden zu müssen.
-- **Plugins:** Calcites eigene API unterstützt native Plugins und WebAssembly-Plugins. Letztere laufen in einer Sandbox. Du kannst beide im laufenden Betrieb neu laden.
+- **Plugins:** Calcites eigene API unterstützt native Plugins und WebAssembly-Plugins. Letztere laufen in einer Sandbox. Plugins können Blöcke, Gegenstände und Welten hinzufügen und [Gelände, Mob-KI, Kampf und mehr ersetzen](de/docs/plugins/providers.md). Du kannst sie im laufenden Betrieb neu laden. Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Hosting:** Es gibt Builds für Windows, Linux und macOS, ein Docker-Image und Eggs für Pterodactyl und Pelican. Außerdem kannst du Chunks vorgenerieren und mit dem Profiler die Serverleistung untersuchen.
 
 ## Einschränkungen
 
 - **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee. Mit [`parallel-regions=false`](https://calcitemc.com/de/docs/configuration#multithreading) bleiben auch diese vier auf einem Thread.
 - **Plugins und Mods für andere Server laufen nicht auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge.
-- **Einige Ereignisse und Funktionen der Plugin-API [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status).** Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Unter Windows** müssen sich alle Spieler nach einem Neustart erneut verbinden. Nach einem Absturz musst du den Server selbst wieder starten.
 
 ## Einen Server einrichten

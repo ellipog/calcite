@@ -83,7 +83,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 	const guides = [
 		{ icon: ICONS.world, path: '/docs/vanilla', label: h.worlds },
 		{ icon: ICONS.memory, path: '/benchmarks', label: h.cores },
-		{ icon: ICONS.plugin, path: `${PLUGIN_DOCS}#sdk`, label: h.plugins },
+		{ icon: ICONS.plugin, path: PLUGIN_DOCS, label: h.plugins },
 	];
 
 	return (
@@ -112,7 +112,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 				))}
 			</nav>
 			<ActiveServers locale={locale} />
-			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease}>
+			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease} differences={h.differences}>
 				<div>
 					{guides.map(({ icon, path, label }) => (
 						<Link key={path} href={lp(path)} className="group grid grid-cols-[auto_1fr_auto] items-start gap-4 rule-b py-5 first:pt-0 md:gap-6">

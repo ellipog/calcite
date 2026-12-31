@@ -90,6 +90,27 @@ A world's data packs, in its `datapacks` folder, load as vanilla loads them, wit
 
 ## Deliberate differences
 
+Calcite is meant to play exactly like vanilla. Where it differs on purpose, the difference is on the list below. Most of the list is about security, crashes, saves, logs and the system the server runs on, and nothing on it changes redstone, combat or mob AI. Anything else that differs is a bug, so please [report it](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### What changes in the game
+
+These can change something in the game itself:
+
+| What | By default | To get vanilla's |
+| --- | --- | --- |
+| Natural mob spawning, random ticks such as crops growing, rain and snow run on several threads while players are far apart. The rules are vanilla's, but the random picks differ, and each area counts the mob cap by itself during a tick, so there can be more mobs than it allows. See [spawning](../../rig/differences/split-natural-spawning.md), [random ticks](../../rig/differences/split-random-ticks.md) and [crowded areas](../../rig/differences/split-hot-regions.md) | On with 3 processors or more | `parallel-regions=false` |
+| Chunks [load and are sent faster](../../rig/differences/chunk-sending.md), so one may start ticking earlier or later | On | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` and `chunk-send-batches=1` |
+| `/locate` finds the nearest [structure](../../rig/differences/locate-nearest.md), [biome](../../rig/differences/locate-biome-nearest.md) or [point of interest](../../rig/differences/locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
+| A chest's lid [isn't left the wrong way round](../../rig/differences/container-viewers.md) after a player with it open is teleported away | On | No setting |
+| A fast player, as with riptide, [isn't sent back](../../rig/differences/moves-after-hitch.md) when their moves come together after a hitch, and the log says less of moves that are too quick | On | `late-move-ticks=0` checks moves as vanilla does |
+| Lots of TNT going off at once [can be spread over several ticks](../../rig/differences/tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
+| Piles of minecarts and boats [can push fewer of each other](../../rig/differences/vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
+| Lots of blocks falling at once [can wait for each other](../../rig/differences/falling-block-limit.md) | Off | `falling-block-limit=0`, the default |
+
+The settings are in `calcite.properties`. Restart the server after changing them. Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](../../rig/differences/chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
+
+### The whole list
+
 Each place Calcite means to differ from vanilla is listed, with the rig cases it covers, so a fix never hides a failure and a failure never passes as a fix. Each is a `bug` vanilla has that Calcite fixes, an `exploit` it closes, a `feature` where Calcite does more than vanilla, Calcite saying what it is (`identity`), a shortcut players can't notice but the rig can (`performance`), or vanilla depending on its JVM or system (`platform`).
 
 <!-- differences -->

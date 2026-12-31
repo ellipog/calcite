@@ -19,14 +19,13 @@ Calcite är en server för Minecraft: Java Edition 26.4.1, skriven från grunden
 - **Konton och chatt:** onlineläge med Mojang-konton, signerad chatt och Velocity-proxyer.
 - **Omstarter:** spelarna är kvar medan servern startar om eller byter till en ny version, på Linux och macOS.
 - **Krascher:** servern startar sig själv igen, och spelarna är tillbaka i världen [ungefär en sekund senare](https://calcitemc.com/sv/docs/hosting#what-a-crash-costs-a-player) utan att ansluta på nytt, på Linux och macOS.
-- **Pluginer:** native pluginer (som körs direkt på datorn) och WebAssembly-pluginer i sandlåda, genom Calcites eget API. De kan laddas om medan servern körs.
+- **Pluginer:** native pluginer (som körs direkt på datorn) och WebAssembly-pluginer i sandlåda, genom Calcites eget API. De kan lägga till block, föremål och världar, och [byta ut terräng, mobb-AI, strid och mer](sv/docs/plugins/providers.md). De kan laddas om medan servern körs, och en plugin som gjorts för Calcite 1.0 fortsätter att fungera i alla 1.x-versioner.
 - **Drift:** versioner för Windows, Linux och macOS, en Docker-avbildning, ägg för Pterodactyl och Pelican, förgenerering av chunkar och en profilerare.
 
 ## Begränsningar
 
 - **En enda tråd kör alla entiteters tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Med minst tre processorer gäller det även naturlig spawning, slumpmässiga tick, regn och snö när spelarna är långt ifrån varandra. Med [`parallel-regions=false`](https://calcitemc.com/sv/docs/configuration#multithreading) körs även det på en enda tråd.
 - **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
-- **Några av plugin-API:ts händelser och funktioner [fungerar inte än](https://calcitemc.com/sv/docs/host-api#status).** En plugin som gjorts för Calcite 1.0 fortsätter att fungera i alla 1.x-versioner.
 - **På Windows** måste alla spelare ansluta på nytt efter en omstart, och en server som kraschar ligger nere tills du startar den igen.
 
 ## Kör en server

@@ -19,14 +19,13 @@ Calcite to serwer Minecraft: Java Edition 26.4.1 napisany od podstaw w języku [
 - **Konta i czat.** Działa tryb online z kontami Mojang, podpisywanie wiadomości na czacie i obsługa serwerów proxy Velocity.
 - **Restarty.** W systemach Linux i macOS gracze pozostają połączeni podczas restartu serwera i przejścia na nową wersję.
 - **Awarie.** W systemach Linux i macOS serwer sam uruchamia się ponownie, a gracze wracają do świata [po mniej więcej sekundzie](https://calcitemc.com/pl/docs/hosting#what-a-crash-costs-a-player) bez ponownego łączenia się.
-- **Wtyczki.** Własne API Calcite obsługuje wtyczki natywne i wtyczki WebAssembly działające w piaskownicy. Możesz je przeładować podczas pracy serwera.
+- **Wtyczki.** Własne API Calcite obsługuje wtyczki natywne i wtyczki WebAssembly działające w piaskownicy. Wtyczki mogą dodawać bloki, przedmioty i światy oraz [zastępować teren, AI mobów, walkę i nie tylko](pl/docs/plugins/providers.md). Możesz je przeładować podczas pracy serwera, a wtyczka stworzona dla Calcite 1.0 działa dalej w każdej wersji 1.x.
 - **Hosting.** Dostępne są wersje na Windows, Linux i macOS, obraz Dockera, szablony instalacji (eggs) dla paneli Pterodactyl i Pelican, generowanie chunków z wyprzedzeniem oraz profiler.
 
 ## Ograniczenia
 
 - **Jeden wątek aktualizuje wszystkie byty w każdym ticku**, tak jak w Vanilla. Inne wątki generują, oświetlają, wczytują i zapisują chunki oraz kodują i kompresują pakiety. Gdy serwer ma do dyspozycji co najmniej trzy procesory, a gracze są daleko od siebie, inne wątki obsługują też naturalne pojawianie się mobów, losowe ticki, deszcz i śnieg. Przy ustawieniu [`parallel-regions=false`](https://calcitemc.com/pl/docs/configuration#multithreading) również to wykonuje jeden wątek.
 - **Wtyczki i mody do innych serwerów nie działają w Calcite.** Dotyczy to m.in. wtyczek do Bukkit, Spigot i Paper oraz modów do Fabric, Forge i NeoForge.
-- **Niektóre zdarzenia i funkcje API wtyczek [jeszcze nie działają](https://calcitemc.com/pl/docs/host-api#status).** Wtyczka stworzona dla Calcite 1.0 działa dalej w każdej wersji 1.x.
 - **W systemie Windows** po restarcie wszyscy gracze muszą połączyć się ponownie. Po awarii serwer pozostaje wyłączony, dopóki go nie uruchomisz.
 
 ## Jak uruchomić serwer

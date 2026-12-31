@@ -1,11 +1,24 @@
 ---
 title: API de host para plugins
-description: Como um plugin chama o Calcite pela calcite_v1, o SDK que a envolve e as páginas do guia por área.
+description: O que os plugins do Calcite podem fazer, de blocos e mundos novos à própria IA de mobs e ao próprio combate, e a API e o SDK que eles usam.
 ---
 
 # API de host para plugins
 
 Um plugin do Calcite é uma biblioteca nativa em Calx ou um módulo WebAssembly. Os dois chamam o servidor por uma única ABI plana, a `calcite_v1`, definida em [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml). A [referência](../../../../../docs/plugins/api/README.md) (em inglês) é gerada a partir desse arquivo e lista cada função, evento, provedor, status e layout. Estas páginas explicam como usá-los.
+
+## O que os plugins podem fazer {#what-plugins-can-do}
+
+- **Adicionar coisas ao jogo:** [blocos, itens, mobs, fluidos e receitas](../../docs/plugins/registries.md) próprios.
+- **Criar mundos:** [criar mundos](../../docs/plugins/worlds-and-blocks.md) enquanto o pessoal joga e [gerar o terreno deles](../../docs/plugins/worldgen.md), inteiro ou só uma etapa.
+- **Mudar como o jogo funciona:** [substituir ou ajustar](../../docs/plugins/providers.md) o combate, a IA dos mobs, a busca de caminhos, a geração de mobs, o comportamento dos blocos, os fluidos, os saques, as trocas e as permissões.
+- **Reagir ao que acontece:** os [eventos](../../docs/plugins/events.md) avisam o plugin, e muitos podem ser alterados ou cancelados.
+- **Mostrar coisas só para alguns jogadores:** [hologramas, barras de chefe e blocos falsos](../../docs/plugins/virtual-objects.md) que não estão no mundo.
+- **Conversar com os mods dos jogadores:** com [dados personalizados e pacotes brutos](../../docs/plugins/raw-packets.md).
+- **Servir páginas web:** [no endereço por onde os jogadores entram](../../docs/plugins/web-pages.md).
+- **Recarregar enquanto o pessoal joga:** [a nova versão assume](../../docs/plugins/reloading.md), e o que o plugin salvou continua lá.
+
+O [Create Onward](https://calcitemc.com/pt/plugins/create), com as máquinas, os trens e as engenhocas do Create, e o [Sunstone](https://calcitemc.com/pt/plugins/sunstone), um mapa 3D ao vivo no navegador, são plugins.
 
 ## O SDK {#the-sdk}
 
@@ -104,7 +117,7 @@ A partir do Calcite 1.0, a API de plugins só recebe adições, então um plugin
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.178. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem a ABI 1.178, e o host tem todas as funções e todos os eventos dela. Um plugin ainda não pode assumir [as receitas nem o que é enviado a cada jogador](../../docs/plugins/providers.md#providers): reivindicar qualquer um dos dois falha com `unsupported`.
 
 ## Páginas {#pages}
 
