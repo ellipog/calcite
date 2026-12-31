@@ -99,7 +99,7 @@ Gra do wersji 1.12.2 włącznie, którą wpuszcza plugin taki jak [Refract](olde
 
 | Ustawienie | Domyślnie | Działanie |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Przez ile sekund gra gracza może nie odpowiadać podczas wczytywania zaproponowanej paczki, od 0 do 600. Przy `0` serwer czeka tyle co vanilla |
+| `resource-pack-load-seconds` | `120` | Przez ile sekund Minecraft 1.12.2 i starsze, jeśli wpuszcza je wtyczka, mogą nie odpowiadać podczas wczytywania paczki zasobów, od 0 do 600. Pozostałych dotyczy czas z vanilli, a przy `0` także ich |
 
 Jeśli w tym czasie zerwie się połączenie, gracz może przez tyle sekund nadal wyglądać na obecnego. Od 1.13 dodatkowy czas kończy się, gdy tylko gra zgłosi, że wczytała paczkę.
 

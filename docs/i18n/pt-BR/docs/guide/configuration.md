@@ -99,7 +99,7 @@ Um jogo até a 1.12.2, que um plugin como o [Refract](older-versions.md#calcite)
 
 | Configuração | Padrão | O que define |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Por quantos segundos o jogo de um jogador pode ficar sem responder enquanto carrega um pacote que lhe foi oferecido, de 0 a 600. `0` espera o mesmo que o vanilla |
+| `resource-pack-load-seconds` | `120` | Por quantos segundos o Minecraft 1.12.2 e anteriores, quando um plugin os deixa entrar, podem ficar sem responder enquanto carregam um pacote de recursos, de 0 a 600. Para os demais vale o tempo do vanilla, e com `0` também para eles |
 
 Se a conexão cair nesse meio tempo, o jogador pode continuar aparecendo como online por esse tempo. A partir da 1.13, o tempo extra acaba assim que o jogo diz que carregou o pacote.
 

@@ -99,7 +99,7 @@ Un juego de hasta la 1.12.2, al que deja entrar un plugin como [Refract](older-v
 
 | Ajuste | Por defecto | Qué define |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Cuántos segundos puede estar sin responder el juego de un jugador mientras carga un paquete que se le ha ofrecido, de 0 a 600. Con `0` espera lo mismo que vanilla |
+| `resource-pack-load-seconds` | `120` | Cuántos segundos pueden estar sin responder Minecraft 1.12.2 y anteriores, si un plugin los deja entrar, mientras cargan un paquete de recursos, de 0 a 600. Para los demás vale el tiempo de vanilla, y con `0` también para ellos |
 
 Si la conexión se corta mientras tanto, el jugador puede seguir apareciendo como conectado durante ese tiempo. Desde la 1.13, el tiempo extra acaba en cuanto el juego dice que ha cargado el paquete.
 

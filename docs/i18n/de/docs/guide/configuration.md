@@ -99,7 +99,7 @@ Ein Spiel bis 1.12.2, das ein Plugin wie [Refract](older-versions.md#calcite) he
 
 | Einstellung | Standardwert | Wirkung |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Wie viele Sekunden das Spiel eines Spielers nicht antworten muss, während es ein angebotenes Paket lädt, von 0 bis 600. Bei `0` wartet Calcite so lange wie Vanilla |
+| `resource-pack-load-seconds` | `120` | Wie viele Sekunden Minecraft 1.12.2 und älter, wenn ein Plugin sie hereinlässt, beim Laden eines Ressourcenpakets nicht antworten müssen, von 0 bis 600. Für alle anderen gilt die Zeit von Vanilla, bei `0` auch für sie |
 
 Bricht die Verbindung währenddessen ab, kann der Spieler so lange noch als online erscheinen. Ab 1.13 endet die zusätzliche Zeit, sobald das Spiel meldet, dass es das Paket geladen hat.
 

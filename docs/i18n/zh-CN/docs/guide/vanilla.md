@@ -103,7 +103,7 @@ Calcite 的目标是玩起来与原版完全一样。有意保留的差异都列
 | `/locate` 能在任意距离以及其他维度找到最近的[结构](../../../../../rig/differences/locate-nearest.md)、[生物群系](../../../../../rig/differences/locate-biome-nearest.md)或[兴趣点](../../../../../rig/differences/locate-poi-anywhere.md)。末影之眼和海豚的搜索方式与原版相同 | 开启 | 无对应设置 |
 | 打开着箱子的玩家被传送走后，箱盖[不会停在错误的状态](../../../../../rig/differences/container-viewers.md) | 开启 | 无对应设置 |
 | 高速移动的玩家（例如使用激流）在卡顿后一次性送达多个移动时，[不会被拉回](../../../../../rig/differences/moves-after-hitch.md)，日志中关于移动过快的记录也更少 | 开启 | `late-move-ticks=0` 按原版方式检查移动 |
-| 正在加载服务器所提供资源包的玩家，在被断开之前[有更长的响应时间](../../../../../rig/differences/resource-pack-load-seconds.md) | 开启 | `resource-pack-load-seconds=0` |
+| 由插件放行的 1.12.2 及更早版本的玩家，在加载资源包时，被断开之前[有更长的响应时间](../../../../../rig/differences/resource-pack-load-seconds.md) | 开启 | `resource-pack-load-seconds=0` |
 | 大量 TNT 同时爆炸时，[可以分散到多个刻中处理](../../../../../rig/differences/tnt-max-tick-time.md) | 关闭 | 默认值 `tnt-max-tick-time=0` |
 | 矿车和船成堆时，[可以减少相互推挤的数量](../../../../../rig/differences/vehicle-crowd-limit.md) | 关闭 | 默认值 `vehicle-crowd-limit=0` |
 | 大量方块同时下落时，[可以依次等待](../../../../../rig/differences/falling-block-limit.md) | 关闭 | 默认值 `falling-block-limit=0` |

@@ -516,10 +516,12 @@ fn timeout() {
     other.replays(plain())
 }
 
-// Steve offered the server's pack, 100 ms in, on a server that gives a client `seconds` to load one.
-fn offered_pack(seconds: i32) -> Rig {
+// Steve offered the server's pack, 100 ms in, on a server that gives an older game `seconds` to load
+// one. With `protocol`, a plugin translates for him from that.
+fn offered_pack(seconds: i32, protocol: i32? = none) -> Rig {
     var rig = joined_with(pack(false), 20, seconds)
     opening(mut rig)
+    if let older = protocol { rig.server.set_translated_for_test(older) }
     accept_packs(mut rig)
     check(rig.client.next()[..3], "20:")
     rig.send(config(ServerboundAcceptCodeOfConduct {}))
@@ -534,72 +536,88 @@ fn says(rig: mut Rig, action: ResourcePackAction) {
     rig.tick(50)
 }
 
-// A second of the server's, in which it looks for clients that have gone quiet too.
-fn second(rig: mut Rig) {
-    rig.tick(1000)
-    rig.server.sweep(rig.now)
-    rig.settle()
-}
-
-// How many seconds from now the server lets a client go that answers nothing, up to 700.
-fn lasts(rig: mut Rig) -> i32 {
-    for passed in 1..700 {
-        second(mut rig)
-        if rig.client.closed { return passed }
+// `seconds` of the server's, in steps of five, in each of which it looks for clients that have gone
+// quiet too.
+fn pass(rig: mut Rig, seconds: i32) {
+    for _ in 0..seconds / 5 {
+        rig.tick(5000)
+        rig.server.sweep(rig.now)
+        rig.settle()
     }
-    return 700
 }
 
-// A client may answer nothing while it loads a pack it was offered, for as long as the server's
-// setting says (D3045).
+// How many seconds from now the server lets a client go that answers nothing, to the next five, up to
+// 700.
+fn lasts(rig: mut Rig) -> i32 {
+    var passed = 0
+    while passed < 700 and not rig.client.closed {
+        pass(mut rig, 5)
+        passed += 5
+    }
+    return passed
+}
+
+// A game up to 1.12.2 may answer nothing while it loads a pack it was offered, for as long as the
+// server's setting says. Everyone else is let go when vanilla lets them go (D3045).
 fn loads_pack() {
     // As vanilla without a pack to load, from the last keep-alive it answered or the last it said.
     var silent = offered_pack(120)
     let vanilla = lasts(mut silent)
     assert(vanilla <= 30, "a client that says nothing of its pack lasts {vanilla} seconds")
     silent.replays(pack(false))
-    for (seconds, want) in [(0, vanilla), (60, 60), (120, 120), (600, 600)] {
-        var rig = offered_pack(seconds)
-        says(mut rig, ResourcePackAction.Accepted)
-        let got = lasts(mut rig)
-        assert(got == want, "with {seconds} seconds a client lasts {got}, not {want}")
+    for seconds in [0, 60, 120, 600] {
+        // On the server's own version, with and without the setting.
+        var native = offered_pack(seconds)
+        says(mut native, ResourcePackAction.Accepted)
+        let as_ever = lasts(mut native)
+        assert(as_ever == vanilla, "with {seconds} seconds a client on 26.4.1 lasts {as_ever}, not {vanilla}")
+        if seconds == 120 { native.replays(pack(false)) }
+        // On one that answers while it loads, and on one that stands still.
+        for (protocol, want) in [(393, vanilla), (340, if seconds == 0 { vanilla } else { seconds })] {
+            var rig = offered_pack(seconds, some(protocol))
+            says(mut rig, ResourcePackAction.Accepted)
+            let got = lasts(mut rig)
+            assert(got == want, "with {seconds} seconds a client of protocol {protocol} lasts {got}, not {want}")
+        }
     }
 
     // Its time starts again as it has fetched the pack, and it may say each once: saying it on and on
     // doesn't keep its place.
-    var again = offered_pack(60)
+    var again = offered_pack(60, some(47))
     says(mut again, ResourcePackAction.Accepted)
-    for _ in 0..40 { second(mut again) }
+    pass(mut again, 40)
     says(mut again, ResourcePackAction.Downloaded)
-    for _ in 0..40 { second(mut again) }
-    says(mut again, ResourcePackAction.Downloaded)
-    for _ in 0..40 { second(mut again) }
+    pass(mut again, 40)
+    for action in [ResourcePackAction.Downloaded, ResourcePackAction.Accepted] { says(mut again, action) }
     assert(not again.client.closed)
-    says(mut again, ResourcePackAction.Downloaded)
     let left = lasts(mut again)
     assert(left <= 20, "a client that repeats itself lasts another {left} seconds")
 
-    // One that's done with its pack goes on, and is let go as any other from then on.
-    var done = offered_pack(600)
+    // One that can't use its pack goes on, though its last answer comes some ticks after that, and is
+    // let go as any other from then on.
+    var done = offered_pack(600, some(340))
     says(mut done, ResourcePackAction.Accepted)
-    for _ in 0..100 { second(mut done) }
+    pass(mut done, 100)
     let asked = done.client.next()
     check(asked[..2], "4:")
     check(done.client.next(), "nothing")
+    says(mut done, ResourcePackAction.FailedDownload)
+    pass(mut done, 5)
+    assert(not done.client.closed, "a client is let go as it says it can't get its pack")
     done.send(config(ServerboundKeepAlive { challenge: 15200 }))
-    says(mut done, ResourcePackAction.SuccessfullyLoaded)
     var next = done.client.next()
     while next[..2] == "4:" { next = done.client.next() }
     check(next, "3:")
     let after = lasts(mut done)
-    assert(after <= 30, "a client that loaded its pack lasts {after} seconds")
+    assert(after <= 30, "a client that's done with its pack lasts {after} seconds")
 
     // A pack nobody offered gives no time.
-    var other = offered_pack(120)
+    var other = offered_pack(120, some(340))
     other.send(config(ServerboundResourcePack { pack: Uuid.new(3, 4), action: ResourcePackAction.Accepted }))
     let strange = lasts(mut other)
     assert(strange <= 30, "a client that names another pack lasts {strange} seconds")
     var early = joined(pack(false))
+    early.server.set_translated_for_test(340)
     says(mut early, ResourcePackAction.Accepted)
     let unasked = lasts(mut early)
     assert(unasked <= 31, "a client that was offered no pack lasts {unasked} seconds")

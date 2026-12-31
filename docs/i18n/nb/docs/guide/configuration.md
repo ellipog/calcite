@@ -99,7 +99,7 @@ Et spill til og med 1.12.2, som en plugin som [Refract](older-versions.md#calcit
 
 | Innstilling | Standard | Hva den styrer |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Hvor mange sekunder spillet til en spiller kan la være å svare mens det laster en pakke det ble tilbudt, fra 0 til 600. `0` venter like lenge som vanilla |
+| `resource-pack-load-seconds` | `120` | Hvor mange sekunder Minecraft 1.12.2 og eldre, når en plugin slipper dem inn, kan la være å svare mens de laster en ressurspakke, fra 0 til 600. Alle andre har samme tid som i vanilla, og med `0` har de det også |
 
 Hvis forbindelsen blir brutt imens, kan spilleren se ut til å være pålogget så lenge. Fra 1.13 slutter den ekstra tiden så snart spillet sier at det har lastet pakken.
 

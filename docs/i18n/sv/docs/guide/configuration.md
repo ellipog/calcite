@@ -99,7 +99,7 @@ Ett spel till och med 1.12.2, som ett plugin som [Refract](older-versions.md#cal
 
 | Inställning | Standard | Vad den styr |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | Hur många sekunder en spelares spel får låta bli att svara medan det läser in ett paket det har erbjudits, från 0 till 600. `0` väntar lika länge som vanilla |
+| `resource-pack-load-seconds` | `120` | Hur många sekunder Minecraft 1.12.2 och äldre, när ett plugin släpper in dem, får låta bli att svara medan de läser in ett resurspaket, från 0 till 600. Alla andra har samma tid som i vanilla, och med `0` har de det också |
 
 Om anslutningen bryts under tiden kan spelaren se ut att vara online så länge. Från 1.13 tar den extra tiden slut så snart spelet säger att det har läst in paketet.
 

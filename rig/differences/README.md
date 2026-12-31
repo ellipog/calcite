@@ -60,7 +60,7 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`query-plugins.md`](query-plugins.md) | feature | With `enable-query` on, the full query lists the plugins enabled, where vanilla's list is always empty |
 | [`rcon-client-cap.md`](rcon-client-cap.md) | exploit | Open RCON client connections are capped at 32 instead of growing without bound |
 | [`refused-save-temp-file.md`](refused-save-temp-file.md) | feature | A player's save that's refused leaves no temporary file, as it's tried again |
-| [`resource-pack-load-seconds.md`](resource-pack-load-seconds.md) | feature | A client that loads a resource pack it was offered may be silent for `resource-pack-load-seconds`, 120 by default, before it's let go |
+| [`resource-pack-load-seconds.md`](resource-pack-load-seconds.md) | feature | A game up to 1.12.2, which only a plugin lets in, may be silent for `resource-pack-load-seconds`, 120 by default, while it loads a resource pack |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`split-hot-regions.md`](split-hot-regions.md) | feature | With `parallel-regions`, a crowded region's random ticks and precipitation run by cell while its dimension has players in others too |

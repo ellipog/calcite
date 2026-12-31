@@ -99,7 +99,7 @@ A game up to 1.12.2, let in by a plugin such as [Refract](older-versions.md#calc
 
 | Setting | Default | What it sets |
 | --- | --- | --- |
-| `resource-pack-load-seconds` | `120` | How many seconds a player's game may answer nothing while it loads a pack it was offered, from 0 to 600. `0` waits as long as vanilla does |
+| `resource-pack-load-seconds` | `120` | How many seconds Minecraft 1.12.2 and older, where a plugin lets them in, may answer nothing while they load a resource pack, from 0 to 600. Everyone else has vanilla's time, and with `0` so have they |
 
 If their connection breaks meanwhile, the player can be seen as online for that long. From 1.13 on the extra time ends as soon as the game says it has loaded the pack.
 

@@ -10,7 +10,8 @@
 /// fails, they're closed, and join again with what they had. And where the restart fails, they never
 /// left. What plugins kept for such a connection comes back before its translator is asked, which has
 /// the last word. As they log in again, `unsigned-chat-for-older-versions` applies to them as the new
-/// process has it (D3044).
+/// process has it (D3044). A game that stands still as it loads a resource pack has what's left of its
+/// time there (D3045).
 module test.restart_translated
 
 import chat.language.{Language}
@@ -63,16 +64,18 @@ impl NetPlugins for AllButSecond {
 }
 
 // Claims a connection by the host its client said it connected to, `older` for 1.20.1's protocol,
-// `unsigned` for 1.19.2's, which goes as `older` does, and
+// `unsigned` for 1.19.2's and `loading` for 1.12.2's, which go as `older` does, and
 // `newer`, `orphan` and `faulty` for 1.21.4's, each to be taken up again in play, but for a host in
 // `not_here`. Where it `answers`, it plays the part of an `older` client in configuration, which that
 // game doesn't have, and fails on the first frame for a `faulty` one. Where it doesn't, it has the
 // server move what `newer`'s player steers and compare their clicks by item, and where it does, it
-// only takes the first back.
+// only takes the first back, and says of `loading` that it loads a pack whenever it's sent something in
+// play.
 struct ByHost {
     not_here: List<String> = []
     answers: bool = false
     older: Set<u64> = Set<u64>()
+    loading: Set<u64> = Set<u64>()
     faulty: Set<u64> = Set<u64>()
 }
 
@@ -93,9 +96,10 @@ impl NetPlugins for ByHost {
             let host = ClientIntention.read(mut r)!.host_name
             if self.not_here.contains(host.copy()) { return out }
             out.state_write = some(host.to_bytes())
-            if host == "older" or host == "unsigned" {
+            if host == "older" or host == "unsigned" or host == "loading" {
                 self.older.insert(connection)
-                out.translate_claim = some((if host == "older" { 763 } else { 760 }, TRANSLATE_FLAG_RESUME))
+                if host == "loading" { self.loading.insert(connection) }
+                out.translate_claim = some((if host == "older" { 763 } else if host == "unsigned" { 760 } else { 340 }, TRANSLATE_FLAG_RESUME))
             } else if host == "newer" or host == "orphan" or host == "faulty" {
                 if host == "faulty" { self.faulty.insert(connection) }
                 if host == "newer" {
@@ -107,9 +111,13 @@ impl NetPlugins for ByHost {
             return out
         }
         if self.answers and self.faulty.contains(connection) { return NetActions { failed: true } }
-        if kind != CALL_KIND_FRAME or not self.answers or not self.older.contains(connection) { return out }
+        if kind != CALL_KIND_FRAME or not self.older.contains(connection) { return out }
         if u32.wrap(target >> 8) & 0xFF != DIRECTION_CLIENTBOUND { return out }
         let state = u32.wrap(target & 0xFF)
+        if not self.answers {
+            if state == PROTOCOL_STATE_PLAY and self.loading.contains(connection) { out.loads_pack = some(true) }
+            return out
+        }
         let id = u32.wrap(target >> 16)
         if state == PROTOCOL_STATE_PLAY and id == clientbound(State.Play, "start_configuration") {
             out.cancelled = true
@@ -295,6 +303,62 @@ fn unsigned_chat_changes(v: mut Vanilla, before: bool) {
     println("ok unsigned chat, {before} before the restart")
 }
 
+// How many more seconds each client that answers nothing stays, up to 150.
+fn last(rig: mut Rig, clients: List<usize>) -> List<i32> {
+    var out = clients.map(|_| 150)
+    for passed in 1..150 {
+        rig.tick_n(20)
+        rig.server.sweep(rig.now)
+        rig.settle()
+        for (i, c) in clients.enumerate() {
+            if rig.clients[c].closed and out[i] == 150 { out[i] = passed }
+        }
+        if clients.all(|c| rig.clients[c].closed) { break }
+    }
+    return out
+}
+
+// A game that loads a resource pack as the server restarts has what's left of its time in the new
+// process, of the 120 seconds its plugin gave it. One that has only gone quiet has a client's usual.
+fn loads_through_it(v: Vanilla) {
+    let folder = "restart-loading"
+    var old = served(v, folder, 0, true, ByHost {})
+    let loading = joined(mut old, "Loading", "loading")
+    let older = joined(mut old, "Older", "older")
+    old.tick_n(5)
+    for i in [loading, older] { old.clients[i].stands_still = true }
+    // Its plugin goes on saying so, which counts for nothing while nothing's read from it.
+    old.tick_n(200)
+    check(not old.clients[loading].closed and not old.clients[older].closed, String("a client was let go after 10 seconds"))
+    // Windows has no sockets to hand over.
+    if os() == "windows" {
+        stopped(mut old)
+        println("ok a pack that loads, but for the restart")
+        return
+    }
+    frozen(mut old)
+    var handed = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    let left = handed.players.map(|p| "{p.profile.name} {p.loads.told / 1000000000}")
+    check(handed.players.len() == 2 and handed.players[0].loads.told > 105000000000 and handed.players[0].loads.told < 111000000000 and handed.players[1].loads.is_plain(), "handed over with these seconds left: {left}")
+    let blob = handed.to_blob()
+    check(blob[1 + 15 + 3] == 17, "the handoff is in format {blob[1 + 15 + 3]}")
+    match from_blob(blob) {
+        Received.Handed(read) => handed = read,
+        Received.Refused(why) => panic("the handoff doesn't read: {why.reason}"),
+    }
+    stopped(mut old)
+
+    var rig = served(v, folder, old.now, false, ByHost { answers: true })
+    rig.server.continue_counts(handed)
+    check(taken_over(mut rig, mut handed) == 2, String("Loading and Older weren't taken over"))
+    for i in 0usize..2 { rig.clients[i].stands_still = true }
+    let stayed = last(mut rig, [0, 1])
+    check(stayed[0] >= 105 and stayed[0] <= 111, "Loading stayed {stayed[0]} seconds after the restart, with these left: {left}")
+    check(stayed[1] <= 31, "Older stayed {stayed[1]} seconds after the restart")
+    stopped(mut rig)
+    println("ok a pack that loads")
+}
+
 // Those with a plugin that can begin in play, through a restart: handed over, and joined again in
 // the new process where they were. The old one is a build that hands over in format `from`: 12 is
 // without where anyone connected but for the handshake that those plugins are shown again, and both
@@ -423,6 +487,7 @@ pub fn main() {
     resumed(v, 14)
     resumed(v, 12)
     for before in [false, true] { unsigned_chat_changes(mut v, before) }
+    loads_through_it(v)
     println("ok")
 }
 

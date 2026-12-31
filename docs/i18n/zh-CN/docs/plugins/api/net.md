@@ -664,18 +664,19 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 ## connection_loads_pack
 
-说明一个转译客户端开始加载本插件用自己的数据包向它提供的资源包。1.12.2 及更早版本的游戏在加载资源包时会停住：不读取任何内容，也不回应 keep-alive，因此较慢的电脑会因此被断开。调用成功后，从调用时起，客户端可以在 `calcite.properties` 中 `resource-pack-load-seconds` 规定的秒数内（默认 120）不作任何回应。客户端表示接受资源包时调用一次，表示已下载完时再调用一次，旧游戏正是在这时开始加载。不要为没有提供给客户端的资源包调用，因为已经离开的客户端会因此多占用这么久的位置。对于由 Calcite 提供的资源包，Calcite 会自行读取客户端的回应。在 `PRIORITY_OBSERVE` 中，或本插件没有用 `connection_translate` 接管该连接时返回 `denied`；在配置和游玩状态之外，以及在 `closed`、`accepted` 和认证提供者调用中返回 `wrong_phase`；对其他连接返回 `stale_handle`。
+说明一个转译客户端开始加载资源包；`on` 为关时，说明它又开始回应。适用于所有不是由 Calcite 自己提供的资源包，无论是由本插件提供，还是由其他插件用 `packet_send` 提供。1.12.2 及更早版本的游戏在加载资源包时会停住：不读取任何内容，也不回应 keep-alive，因此较慢的电脑会因此被断开。打开后，从调用时起，客户端可以在 `calcite.properties` 中 `resource-pack-load-seconds` 规定的秒数内（默认 120）不作任何回应。客户端表示接受资源包时打开，表示已下载完时再打开一次，旧游戏正是在这时开始加载。如果自上次以来没有从客户端读到任何内容，再次打开不起作用。客户端一重新回应就应关闭，否则此后离开的客户端会一直占用位置，直到时间结束。关闭会结束它正在加载的所有资源包的时间。对于由 Calcite 提供给 1.12.2 及更早版本游戏的资源包，Calcite 会自行读取客户端的回应。在 `PRIORITY_OBSERVE` 中，或本插件没有用 `connection_translate` 接管该连接时返回 `denied`；在配置和游玩状态之外，以及在 `closed`、`accepted` 和认证提供者调用中返回 `wrong_phase`；对其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 613 | 1.182 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
-int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `on` | `bool` | 客户端是开始加载资源包，还是又开始回应。 |
 
 成功时返回 0。
