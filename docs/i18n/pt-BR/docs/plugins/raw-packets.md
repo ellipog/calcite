@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. Um cliente pode enviar qualquer coisa, então capture esses erros no handler, descarte o payload e retorne 0. Um status negativo conta como falha (fault), e falhas demais desativam o plugin. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. A entrada bruta das chamadas seguintes de uma tarefa de configuração começa com o nome do canal, que `text` lê. `NetPayload.TaskReply` já traz o canal e o conteúdo separados. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
 
+Leia uma tag de rede sem nome com `try r.nbt()` e grave-a com `try w.nbt(value)`. O valor é do tipo `std.nbt.Tag?`. Um zero isolado significa `none`. Cada campo permite 65536 bytes, 4096 tags e 32 contêineres aninhados, incluindo os invólucros de listas mistas. Se a leitura falhar, o cursor não avança. Se a gravação falhar, retorna `bad_argument` e não acrescenta nada.
+
 ## Tarefas de configuração {#configuration-tasks}
 
 `config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.

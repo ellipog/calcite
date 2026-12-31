@@ -9,11 +9,133 @@ module payloads
 
 import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid}
 import std.bytes
+import std.nbt.{Tag, decode_any, encode_any}
+import std.text.mutf8
 
 /// The longest text `readUtf` and `writeUtf` take by default, in UTF-16 units.
 pub const MAX_TEXT: usize = 32767
 
 fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// Bound each unnamed network tag before the standard decoder reserves space for its lists.
+// Count the on-wire wrappers of mixed lists as well as the values they hold.
+const NBT_BYTES: usize = 65536
+const NBT_TAGS: usize = 4096
+const NBT_DEPTH: usize = 32
+
+struct NbtScan {
+    at: usize
+    end: usize
+    left: usize = NBT_TAGS
+}
+
+impl NbtScan {
+    fn take(mut self, n: usize) -> usize ! AbiError {
+        if n > self.end - self.at { fail malformed() }
+        let start = self.at
+        self.at += n
+        return start
+    }
+
+    fn string(mut self, b: List<u8>) ! AbiError {
+        let size = usize(bytes.u16_be(b, try self.take(2)))
+        _ = try self.take(size)
+    }
+
+    fn length(mut self, b: List<u8>) -> usize ! AbiError {
+        let size = bytes.i32_be(b, try self.take(4))
+        if size < 0 { fail malformed() }
+        return usize.wrap(size)
+    }
+
+    fn value(mut self, b: List<u8>, kind: u8, depth: usize) ! AbiError {
+        if self.left == 0 { fail malformed() }
+        self.left -= 1
+        match kind {
+            1 => _ = try self.take(1),
+            2 => _ = try self.take(2),
+            3 | 5 => _ = try self.take(4),
+            4 | 6 => _ = try self.take(8),
+            7 | 11 | 12 => {
+                let width = if kind == 7 { 1usize } else if kind == 11 { 4usize } else { 8usize }
+                let n = try self.length(b)
+                if n > (self.end - self.at) / width { fail malformed() }
+                _ = try self.take(n * width)
+            },
+            8 => try self.string(b),
+            9 => {
+                if depth >= NBT_DEPTH { fail malformed() }
+                let elem = b[try self.take(1)]
+                let n = try self.length(b)
+                if n > self.left { fail malformed() }
+                for _ in 0..n { try self.value(b, elem, depth + 1) }
+            },
+            10 => {
+                if depth >= NBT_DEPTH { fail malformed() }
+                loop {
+                    let child = b[try self.take(1)]
+                    if child == 0 { break }
+                    try self.string(b)
+                    try self.value(b, child, depth + 1)
+                }
+            },
+            _ => fail malformed(),
+        }
+    }
+}
+
+fn nbt_end(b: List<u8>, start: usize) -> usize ! AbiError {
+    let end = if b.len() - start > NBT_BYTES { start + NBT_BYTES } else { b.len() }
+    var scan = NbtScan { at: start, end: end }
+    let kind = b[try scan.take(1)]
+    if kind != 0 { try scan.value(b, kind, 0) }
+    return scan.at
+}
+
+// Check the cases encode_any cannot represent, and bound the temporary output. The final
+// scan accounts for headers and wrappers the encoder adds.
+fn valid_string(s: String, remaining: mut usize) -> bool {
+    if s.len() > remaining { return false }
+    let n = mutf8.encoded_len(s)
+    if n > 65535 or n > remaining { return false }
+    remaining -= n
+    return true
+}
+
+fn writable(t: Tag, depth: usize, left: mut usize, remaining: mut usize) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    match t {
+        End => return false,
+        String(s) => return valid_string(s, mut remaining),
+        List(items) => {
+            if depth >= NBT_DEPTH or items.len() > left { return false }
+            for item in items {
+                if not writable(item, depth + 1, mut left, mut remaining) { return false }
+            }
+        },
+        Compound(m) => {
+            if depth >= NBT_DEPTH or m.len() > left { return false }
+            for (key, item) in m {
+                if not valid_string(key, mut remaining) or not writable(item, depth + 1, mut left, mut remaining) { return false }
+            }
+        },
+        ByteArray(a) => {
+            if a.len() > remaining { return false }
+            remaining -= a.len()
+        },
+        IntArray(a) => {
+            if a.len() > remaining / 4 { return false }
+            remaining -= a.len() * 4
+        },
+        LongArray(a) => {
+            if a.len() > remaining / 8 { return false }
+            remaining -= a.len() * 8
+        },
+        _ => {},
+    }
+    return true
+}
 
 /// The fields of a payload, read one after another.
 pub struct PayloadReader {
@@ -130,6 +252,17 @@ impl PayloadReader {
         return try self.raw(size)
     }
 
+    /// One unnamed network tag, or none for a lone zero. Failure leaves the cursor in place.
+    pub fn nbt(mut self) -> Tag? ! AbiError {
+        let end = try nbt_end(self.data, self.at)
+        var at = self.at
+        let ok(tag) = decode_any(self.data, mut at) else fail malformed()
+        if at != end { fail malformed() }
+        self.at = end
+        if tag == Tag.End { return none }
+        return some(tag)
+    }
+
     /// `readUUID`.
     pub fn uuid(mut self) -> Uuid ! AbiError {
         let at = try self.take(16)
@@ -210,6 +343,23 @@ impl PayloadWriter {
     pub fn byte_array(mut self, data: List<u8>) ! AbiError {
         try self.count(data.len())
         self.bytes.extend(data)
+    }
+
+    /// Writes one unnamed network tag. Use none for null. Failure leaves the payload unchanged.
+    pub fn nbt(mut self, value: Tag?) ! AbiError {
+        let tag = value else {
+            self.bytes.push(0)
+            return
+        }
+        var left = NBT_TAGS
+        var remaining = NBT_BYTES
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        if not writable(tag, 0, mut left, mut remaining) { fail bad }
+        var encoded = List<u8>()
+        encode_any(tag, mut encoded)
+        let ok(end) = nbt_end(encoded, 0) else fail bad
+        if end != encoded.len() { fail bad }
+        self.bytes.extend(encoded)
     }
 
     /// `writeUUID`.
@@ -329,4 +479,75 @@ fn a_malformed_field_fails() {
     assert(text.text(usize.wrap(u64.MAX))! == "a")
     let err(long) = w.text("abc", 2) else panic("wrote text that's too long")
     assert(long.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
+}
+
+@test
+fn network_nbt_preserves_the_surrounding_fields() {
+    var m = LinkedMap<String, Tag>()
+    m.insert("x", Tag.Int(42))
+    let t = Tag.Compound(m)
+    var w = PayloadWriter.new()
+    w.u8(99)
+    w.nbt(some(t.copy()))!
+    w.nbt(none)!
+    w.u8(88)
+    assert(w.bytes == [99, 10, 3, 0, 1, 120, 0, 0, 0, 42, 0, 0, 88])
+    var r = PayloadReader.new(w.bytes)
+    assert(r.u8()! == 99 and r.nbt()! == some(t) and r.nbt()! == none and r.u8()! == 88)
+    r.finish()!
+    let mixed = Tag.List([Tag.String("a\0b"), Tag.ByteArray([-1]), Tag.IntArray([1]), Tag.LongArray([-2])])
+    var more = PayloadWriter.new()
+    more.nbt(some(mixed.copy()))!
+    var read = PayloadReader.new(more.bytes)
+    assert(read.nbt()! == some(mixed))
+    read.finish()!
+}
+
+fn invalid_nbt(data: own List<u8>) {
+    let n = data.len()
+    var r = PayloadReader.new(data)
+    let err(e) = r.nbt() else panic("accepted malformed NBT")
+    assert(e.code == STATUS_BAD_LAYOUT and r.left() == n)
+}
+
+fn unwritable_nbt(t: own Tag) {
+    var w = PayloadWriter.new()
+    w.u8(42)
+    let err(e) = w.nbt(some(t)) else panic("wrote invalid NBT")
+    assert(e.code == STATUS_BAD_ARGUMENT and w.bytes == [42])
+}
+
+@test
+fn network_nbt_checks_bounds_before_allocating() {
+    invalid_nbt([])
+    invalid_nbt([13])
+    invalid_nbt([10, 1, 0, 1, 97, 1])
+    invalid_nbt([8, 0, 1, 255])
+    invalid_nbt([9, 0, 0, 0, 0, 1])
+    invalid_nbt([9, 4, 127, 255, 255, 255])
+    invalid_nbt([11, 255, 255, 255, 255])
+    invalid_nbt([12, 32, 0, 0, 0])
+    invalid_nbt([9, 1, 0, 0, 16, 0])
+    unwritable_nbt(Tag.End)
+    unwritable_nbt(Tag.List([Tag.End]))
+    var m = LinkedMap<String, Tag>()
+    m.insert("x".repeat(65536), Tag.Int(1))
+    unwritable_nbt(Tag.Compound(m))
+    unwritable_nbt(Tag.String("\0".repeat(32768)))
+    var w = PayloadWriter.new()
+    w.nbt(some(Tag.String("a".repeat(65533))))!
+    assert(w.bytes.len() == NBT_BYTES)
+    var r = PayloadReader.new(w.bytes)
+    assert(r.nbt()! != none)
+    unwritable_nbt(Tag.String("a".repeat(65534)))
+    var nested = Tag.Int(7)
+    for _ in 0..NBT_DEPTH { nested = Tag.List([nested]) }
+    var deep = PayloadWriter.new()
+    deep.nbt(some(nested.copy()))!
+    var reader = PayloadReader.new(deep.bytes.copy())
+    assert(reader.nbt()! == some(nested.copy()))
+    unwritable_nbt(Tag.List([nested]))
+    var extra: List<u8> = [9, 9, 0, 0, 0, 1]
+    extra.extend(deep.bytes[1..])
+    invalid_nbt(extra)
 }

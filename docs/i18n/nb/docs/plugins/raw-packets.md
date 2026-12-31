@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 Et felt som mangler eller er ugyldig, gir `bad_layout`, og tekst som ikke er UTF-8, gir `bad_utf8`. En klient kan sende hva som helst, så fang opp disse feilene i behandleren, forkast dataene og returner 0. En negativ status regnes som en krasj, og for mange krasj slår av pluginen. `count` avviser en liste som er lengre enn de gjenværende bytene har plass til. Oppgi det minste antallet byte et element bruker, for eksempel `count(8)` for long-verdier. `finish` feiler hvis det er byte igjen. De rå dataene i senere kall til en konfigurasjonsoppgave starter med navnet på kanalen, som `text` leser. `NetPayload.TaskReply` har allerede skilt kanalen fra innholdet. Det finnes ingen lesing av gjenstandsstabler, tekstkomponenter eller registeroppføringer her.
 
+Les en navnløs nettverkstagg med `try r.nbt()` og skriv den med `try w.nbt(value)`. Verdien har typen `std.nbt.Tag?`. En enkelt null betyr `none`. Hvert felt tillater 65536 byte, 4096 tagger og 32 nivåer med beholdere, inkludert omslagene i blandede lister. Ved lesefeil står markøren stille. Ved skrivefeil returneres `bad_argument` uten at noe legges til.
+
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 
 `config_task_register(name)` registrerer en oppgave ved innlasting. Ved innlogging kjører tilkoblingen alle oppgavene i registreringsrekkefølge etter at registrene er synkronisert, og venter på at hver oppgave blir ferdig.

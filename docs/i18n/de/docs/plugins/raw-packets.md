@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 Ein fehlendes oder fehlerhaftes Feld führt zu `bad_layout`, Text, der kein UTF-8 ist, zu `bad_utf8`. Ein Client kann beliebige Daten senden. Fange diese Fehler deshalb im Handler ab, verwirf die Nutzdaten und gib 0 zurück. Ein negativer Status zählt als Ausführungsfehler, und zu viele davon schalten das Plugin ab. `count` lehnt eine Liste ab, die nicht in die verbleibenden Bytes passt. Übergib die Mindestanzahl an Bytes pro Element, etwa `count(8)` für long-Werte. `finish` schlägt fehl, wenn Bytes übrig sind. Die Rohdaten späterer Aufrufe einer Konfigurationsaufgabe beginnen mit dem Kanalnamen, den `text` liest. `NetPayload.TaskReply` enthält Kanal und Inhalt bereits getrennt. Für Item-Stapel, Textkomponenten und Registry-Einträge gibt es hier keine Lesefunktion.
 
+Lies ein unbenanntes Netzwerk-Tag mit `try r.nbt()` und schreibe es mit `try w.nbt(value)`. Der Wert hat den Typ `std.nbt.Tag?`. Eine einzelne Null bedeutet `none`. Pro Feld sind 65536 Bytes, 4096 Tags und 32 verschachtelte Container erlaubt, einschließlich der Hüllen gemischter Listen. Bei einem Lesefehler bleibt die Position gleich. Ein Schreibfehler liefert `bad_argument` und fügt nichts an.
+
 ## Konfigurationsaufgaben {#configuration-tasks}
 
 `config_task_register(name)` registriert beim Laden eine Aufgabe. Bei der Anmeldung führt die Verbindung nach dem Registry-Abgleich alle Aufgaben in der Reihenfolge ihrer Registrierung aus und wartet jeweils auf den Abschluss.
