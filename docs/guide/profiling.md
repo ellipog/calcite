@@ -39,7 +39,7 @@ The report also has what the server's other threads did. For each group of them,
 
 When stopped:
 
-- The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Beside it, a file with the same name that ends in `.txt` says in plain text what took the time, for an AI agent or anyone who'd rather read than open the viewer.
 - Unless `--local` is passed or `profile-upload=false` is set in `calcite.properties`, Calcite uploads a gzipped copy in the background (never blocking a tick) to `profile-url` (default `https://calcitemc.com`) and prints a clickable link.
 - By default, uploaded profiles are **ephemeral**: anyone with the random URL can read the link while open (up to 2 hours), and the first browser tab that opens it owns the session and deletes it 15 seconds after closing. A link nobody opens is deleted after 15 minutes. Click **Share for 24h** in the viewer (or run `/profile stop --share`) to create a world-readable link that lasts 24 hours.
 - Profiles never include player names, UUIDs, or IP addresses. They do include busy chunk coordinates, dimension IDs, datapack function IDs, OS/CPU/RAM counts, and the server commit.
@@ -73,6 +73,7 @@ The file has:
 - the last three crash reports from the past 30 days
 - the last three snapshots of a long tick from the past 30 days
 - the log's last warnings and errors, up to 500 lines, and those of the log before it if the server started less than half an hour ago
+- what the profile says, in plain text
 - the profile, which opens in the viewer if you save that part as a file of its own
 
 If another profile is running, the file is written at once, without one.

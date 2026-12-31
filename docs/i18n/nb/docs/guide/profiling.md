@@ -39,7 +39,7 @@ Rapporten viser også hva de andre trådene i serveren gjorde. For hver gruppe t
 
 Når du stopper den:
 
-- Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Ved siden av ligger en fil med samme navn som slutter på `.txt`. Den sier i ren tekst hva som tok tid, for en AI-agent eller andre som heller vil lese enn å åpne visningen.
 - Med mindre du bruker `--local` eller har satt `profile-upload=false` i `calcite.properties`, laster Calcite opp en gzip-komprimert kopi i bakgrunnen (uten at det noen gang holder igjen en tick) til `profile-url` (standard er `https://calcitemc.com`), og skriver ut en lenke du kan klikke på.
 - Som standard er profileringer som lastes opp, **midlertidige**. Alle som har den tilfeldige URL-en, kan lese den mens lenken er åpen (opptil 2 timer). Den første nettleserfanen som åpner den, eier økten og sletter den 15 sekunder etter at fanen lukkes. En lenke som ingen åpner, slettes etter 15 minutter. Klikk **Del i 24 timer** i visningen (eller kjør `/profile stop --share`) for å lage en lenke som alle kan lese, og som varer i 24 timer.
 - Profileringene inneholder aldri spillernavn, UUID-er eller IP-adresser. De inneholder koordinatene til travle chunker, ID-er for dimensjoner og datapack-funksjoner, OS, antall CPU-kjerner og mengde RAM, og hvilken commit serveren er bygd fra.
@@ -73,6 +73,7 @@ Filen inneholder:
 - de tre siste krasjrapportene fra de siste 30 dagene
 - de tre siste øyeblikksbildene av en lang tick fra de siste 30 dagene
 - de siste advarslene og feilene i loggen, opptil 500 linjer, og dem fra loggen før hvis serveren startet for under en halvtime siden
+- hva profilen sier, i ren tekst
 - profileringen, som kan åpnes i visningen hvis du lagrer den delen som en egen fil
 
 Kjører det allerede en annen profilering, blir filen skrevet med en gang, uten profilering.

@@ -7,7 +7,8 @@ import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, ready_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
 import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profile_summary.{summary_text}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
@@ -299,6 +300,77 @@ impl Task for Sleeper {
     }
 }
 
+// The mean and p95 of a type's calls, in every level it's in, and the text a profile's summary has
+// (CAL-4082).
+fn spreads_and_summary() {
+    var one = EntryStat()
+    check("{one.mean_ns()} {one.p95_ns()}", "0 0", "no calls")
+    one.add(30)
+    check("{one.mean_ns()} {one.p95_ns()}", "30 30", "a call of less than the first bucket's")
+    // Of 100 calls, p95 is the 95th: with 95 quick ones it's one of those, with 94 it isn't.
+    for (quick, low, high) in [(95, 8750u64, 11250u64), (94, 875000u64, 1000000u64)] {
+        var st = EntryStat()
+        for i in 0..100 { st.add(if i < quick { 10000 } else { 1000000 }) }
+        check("{st.p95_ns() >= low and st.p95_ns() <= high}", "true", "p95 with {quick} quick calls: {st.p95_ns()}")
+    }
+    // Each length of time comes back to within an eighth, and one past the last bucket as the longest.
+    var ns: u64 = 64
+    while ns < 900000000 {
+        var st = EntryStat()
+        st.add(ns)
+        st.add(ns * 2)
+        for _ in 0..98 { st.add(ns) }
+        check("{st.p95_ns() * 8 >= ns * 7 and st.p95_ns() * 8 <= ns * 9}", "true", "p95 of calls of {ns}: {st.p95_ns()}")
+        ns = ns * 9 / 8 + 1
+    }
+    var long = EntryStat()
+    long.add(5000000000)
+    check("{long.p95_ns()}", "5000000000", "a call of 5 s")
+
+    var p = Profiler.new()
+    _ = p.start(0, 1700000000000, 7, ProfileOptions { local_only: true })
+    let zombie = entity_type_index("minecraft:zombie")
+    for k in 0..10 {
+        let slow = k == 9
+        p.begin_tick(7 + k, u64.wrap(k) * 50000000, 1700000000000)
+        p.add_dim_phase(0, PHASE_ENTITIES, if slow { 60000000 } else { 2000000 })
+        p.add_dim_phase(1, PHASE_ENTITIES, 1000000)
+        for _ in 0..10 { p.record_actor(false, 0, zombie, 1, 2, if slow { 5000000 } else { 100000 }) }
+        p.record_actor(false, 1, zombie, 1, 2, 400000)
+        p.record_function(String("pack:tick"), 20000)
+        _ = p.end_tick(if slow { 70000000 } else { 4000000 })
+    }
+    let snap = ServerSnapshot { mc_version: String("26.4"), calcite_commit: String("abc1234"), tick_rate: 20.0, players: 3, dimensions: [DimSnapshot { id: String("minecraft:overworld"), loaded_chunks: 100 }, DimSnapshot { id: String("minecraft:the_nether") }] }
+    let res = p.finish(500000000, snap, none, none) else panic("expected a profile to sum up")
+    let j = parse(res.json.copy())!
+    check("{json_str(j, "/entities/0/dim")} {json_num(j, "/entities/0/mean_ns")} {json_num(j, "/entities/1/mean_ns")}", "minecraft:overworld 590000 400000", "each level's mean")
+    let p95 = json_at(j, "/entities/0/p95_ns").as_u64()!
+    check("{p95 > 4300000 and p95 <= 5000000}", "true", "zombies' p95 {p95}")
+    check("{json_at(j, "/functions/0/p95_ns").as_u64()! <= 20000}", "true", "a function's p95")
+    for line in [
+        "Calcite abc1234, Minecraft 26.4\n",
+        "Players: 3 of 20.",
+        "Recorded: 10 ticks from #7 in 0.5 s\n",
+        "Ticks a second: 20.00 of 20.0, so 50.0 ms for each\n",
+        "A tick took: mean 10.60 ms, median 4.00,",
+        "Ticks of 50 ms or more: 1\n",
+        "- entities: 8.800 ms a tick (83.0%), longest 61.0 ms\n",
+        "- minecraft:zombie in minecraft:overworld: 5.900 ms a tick (55.7%), 0 at the end. One: mean 590.0 us, p95 ",
+        "- minecraft:zombie in minecraft:the_nether: 0.400 ms a tick (3.8%), 0 at the end. One: mean 400.0 us, p95 ",
+        "- pack:tick: 0.020 ms a tick (0.2%), 10 calls. One: mean 20.0 us, p95 ",
+        "- chunk 1, 2 in minecraft:overworld: 5.900 ms a tick",
+        "- #16: 70.0 ms\n  phases: entities 61.0 ms, other 9.000 ms\n",
+        "- minecraft:overworld: 100 chunks loaded",
+    ] {
+        check("{res.summary.contains(line)}", "true", "the summary has `{line}`:\n{res.summary}")
+    }
+    check("{res.summary.contains("Plugins")} {res.summary.contains("\{")}", "false false", "what a summary leaves out")
+    // An older profile has less in it, and what isn't one has no summary.
+    let old = summary_text(String("\{\"format\":\"calcite-profile\",\"version\":1,\"entities\":[\{\"type\":\"a:b\",\"dim\":\"c:d\",\"total_ns\":4000,\"calls\":2,\"max_ns\":3000,\"count\":1\}]\}"))
+    check("{old.contains("One: mean 2.0 us, longest 0.003 ms\n")} {old.contains("Other threads")}", "true false", "an older profile's summary:\n{old}")
+    check("{summary_text(String("\{\}"))}{summary_text(String("no"))}", "", "no profile, no summary")
+}
+
 // The pools' threads and queues, and the timers of what the tick thread waits for (CAL-2870).
 fn pools_and_waits() {
     var pools = String()
@@ -436,6 +508,7 @@ fn chunk_spikes() {
 
 pub fn main() {
     chunk_spikes()
+    spreads_and_summary()
     pools_and_waits()
     says_it_in_every_language()
     // Duration parsing

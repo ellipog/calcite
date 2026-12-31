@@ -39,7 +39,7 @@ Raport pokazuje też pracę pozostałych wątków serwera. Dla każdej grupy, np
 
 Po zakończeniu nagrywania możesz otworzyć raport lokalnie lub w przeglądarce.
 
-- Calcite zapisuje pełny raport lokalnie w pliku `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- Calcite zapisuje pełny raport lokalnie w pliku `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Obok powstaje plik o tej samej nazwie z końcówką `.txt`. Zwykłym tekstem opisuje, co zajęło czas, z myślą o agencie AI lub osobie, która woli czytać, niż otwierać przeglądarkę profili.
 - Jeśli nie podasz `--local` ani nie ustawisz `profile-upload=false` w pliku `calcite.properties`, Calcite w tle przesyła kopię skompresowaną programem gzip na adres podany w `profile-url` (domyślnie `https://calcitemc.com`) i wyświetla link, który możesz kliknąć. Przesyłanie nigdy nie blokuje ticka.
 - Domyślnie przesłane profile są **dostępne tymczasowo**. Każdy, kto zna losowo wygenerowany adres, może przeglądać profil, dopóki sesja jest otwarta, najwyżej przez 2 godziny. Sesja jest przypisana do pierwszej karty przeglądarki, w której otwarto link. Profil znika 15 sekund po zamknięciu tej karty. Jeśli nikt nie otworzy linku, wygaśnie on po 15 minutach. Aby utworzyć publiczny link ważny przez 24 godziny, kliknij w przeglądarce profili **Udostępnij na 24 godziny** lub wpisz `/profile stop --share`.
 - Profile nigdy nie zawierają nazw graczy, ich identyfikatorów UUID ani adresów IP. Zawierają współrzędne najbardziej obciążonych chunków, identyfikatory wymiarów i funkcji z paczek danych, informacje o systemie operacyjnym, procesorze i pamięci RAM oraz identyfikator commitu serwera.
@@ -73,6 +73,7 @@ W pliku znajdziesz następujące informacje.
 - trzy najnowsze raporty o awariach z ostatnich 30 dni
 - trzy najnowsze migawki długich ticków z ostatnich 30 dni
 - ostatnie ostrzeżenia i błędy z dziennika, do 500 wierszy, a jeśli od uruchomienia serwera minęło mniej niż pół godziny, także ostrzeżenia i błędy z poprzedniego dziennika
+- treść profilu opisana zwykłym tekstem
 - profil, który możesz otworzyć w przeglądarce profili, jeśli zapiszesz tę część w osobnym pliku
 
 Jeśli trwa już nagrywanie innego profilu, Calcite od razu zapisuje plik bez profilu.

@@ -39,7 +39,7 @@ El informe también incluye lo que hicieron los demás hilos del servidor. De ca
 
 Al detenerla:
 
-- El informe completo se guarda en local, en `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- El informe completo se guarda en local, en `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Al lado hay un archivo con el mismo nombre que termina en `.txt` y dice en texto plano qué se llevó el tiempo, para un agente de IA o para quien prefiera leer a abrir el visor.
 - Salvo que uses `--local` o `profile-upload=false` en `calcite.properties`, Calcite sube una copia comprimida con gzip en segundo plano (sin bloquear nunca un tick) a `profile-url` (`https://calcitemc.com` por defecto) y muestra un enlace en el que se puede hacer clic.
 - Por defecto, los perfiles subidos son **efímeros**: cualquiera que tenga la URL aleatoria puede leer el enlace mientras está abierto (hasta 2 horas), y la primera pestaña del navegador que lo abre es la dueña de la sesión y elimina el perfil 15 segundos después de cerrarse. Un enlace que nadie abre se elimina a los 15 minutos. Haz clic en **Compartir 24 horas** en el visor (o ejecuta `/profile stop --share`) para crear un enlace que cualquiera puede leer y que dura 24 horas.
 - Los perfiles nunca incluyen nombres de jugadores, UUID ni direcciones IP. Sí incluyen las coordenadas de los chunks con más actividad, los ID de dimensiones y de funciones de datapacks, los datos de sistema operativo, CPU y RAM, y el commit del servidor.
@@ -73,6 +73,7 @@ El archivo contiene:
 - los tres últimos informes de fallo de los últimos 30 días
 - las tres últimas instantáneas de un tick largo de los últimos 30 días
 - los últimos avisos y errores del registro, hasta 500 líneas, y los del registro anterior si el servidor arrancó hace menos de media hora
+- lo que dice el perfil, en texto plano
 - el perfil, que se abre en el visor si guardas esa parte en un archivo aparte
 
 Si ya hay otro perfilado en curso, el archivo se escribe al momento, sin perfil.
