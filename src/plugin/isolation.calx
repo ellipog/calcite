@@ -53,7 +53,7 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 
 /// The most translator connections that have a heap of their own at once, on a server for any number
-/// of players (D3050). The Calx runtime has 1024 heaps for the whole process, so this leaves 256 that
+/// of players (D3048). The Calx runtime has 1024 heaps for the whole process, so this leaves 256 that
 /// connections, whose players may not even have logged in, can never take from worldgen, storage and
 /// plugins that load.
 pub const MAX_CONNECTION_HEAPS: usize = 768
@@ -1158,7 +1158,7 @@ fn run_frame_at(at: u64, call: FrameCall) -> i32 {
 }
 
 /// How many connections may have a heap at once on a server for `max_players`: every one the game
-/// listener lets in, up to `MAX_CONNECTION_HEAPS` (D3050).
+/// listener lets in, up to `MAX_CONNECTION_HEAPS` (D3048).
 pub fn connection_heaps_for(max_players: i32) -> usize {
     return (usize.wrap(max_players.max(0)) + SPARE_CONNECTION_HEAPS).min(MAX_CONNECTION_HEAPS)
 }
@@ -1211,6 +1211,8 @@ impl ConnectionHeap {
 enum PrepareConnection {
     Ready
     LimitExceeded
+    // Only the heaps kept for everything else are left.
+    LastHeapsKept
     HeapUnavailable
 }
 
@@ -1248,7 +1250,8 @@ impl Guard {
         let counted = handle != LIVE_ROOT
         if counted {
             let cap = self.connection_heap_cap()
-            if cap == 0 or not leaves_heaps_free(memory().1) or unsafe { calcite_connection_heap_try_acquire(u64(cap)) } == 0 {
+            if not leaves_heaps_free(memory().1) { return PrepareConnection.LastHeapsKept }
+            if cap == 0 or unsafe { calcite_connection_heap_try_acquire(u64(cap)) } == 0 {
                 return PrepareConnection.LimitExceeded
             }
         }
@@ -2387,6 +2390,10 @@ impl Guard {
                         reject_reason = some("connection heap limit exceeded ({connection_heap_count()} active, at most {self.connection_heap_cap()}); closing connection")
                         stop = some(Stop.Stopped)
                     },
+                    PrepareConnection.LastHeapsKept => {
+                        reject_reason = some("only {RUNTIME_HEAPS - memory().1} of the server's {RUNTIME_HEAPS} plugin heaps are free, and those are kept for worldgen and plugins that load; closing connection")
+                        stop = some(Stop.Stopped)
+                    },
                     PrepareConnection.HeapUnavailable => {
                         reject_reason = some(String("failed to allocate connection heap; closing connection"))
                         stop = some(Stop.Stopped)
@@ -3124,6 +3131,27 @@ fn connection_heaps_follow_max_players_and_leave_others_theirs() {
     // runtime's, and where they have more than that, a connection leaves the last ones to them.
     assert(MAX_CONNECTION_HEAPS + 256 == RUNTIME_HEAPS)
     assert(leaves_heaps_free(0) and leaves_heaps_free(959) and not leaves_heaps_free(960) and not leaves_heaps_free(1024))
+}
+
+// However few of the heaps in use are connections', the last ones aren't for another of them, and the
+// log says that's why.
+@test
+fn a_connection_leaves_the_last_heaps_to_the_others() {
+    var g = Guard.new(String("translator"), Budgets {}, 2, 60)!
+    g.connection_heap_limit = MAX_CONNECTION_HEAPS
+    var held = List<Heap>()
+    while memory().1 + 1 < RUNTIME_HEAPS - HEAPS_LEFT_FREE { held.push(Heap.new(1048576)) }
+    assert(g.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    let refused = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(2, at, 0, 1, 0)))
+    assert(refused.fault == none and not refused.ran and not g.disabled)
+    let reason = refused.reject_reason else panic("a connection took one of the last heaps")
+    assert(reason.contains("only 64 of the server's 1024 plugin heaps are free"), reason)
+    // The one that has a heap goes on with it, and another gets one as soon as others give theirs back.
+    assert(g.prepare_connection(1, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
+    held.clear()
+    assert(g.prepare_connection(2, 1048576, FUEL_PER_MS) == PrepareConnection.Ready)
 }
 
 @test
