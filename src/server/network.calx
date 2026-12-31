@@ -73,6 +73,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{EVENT_PLAYER_BED_ENTER, EVENT_PLAYER_BED_LEAVE, EVENT_PLAYER_BOOK_EDIT, EVENT_PLAYER_CUSTOM_CLICK, EVENT_PLAYER_GAME_MODE_CHANGE, EVENT_PLAYER_SIGN_CHANGE, GAME_MODE_CAUSE_CLIENT, GAME_MODE_CAUSE_COMMAND, GAME_MODE_CAUSE_DEATH, GAME_MODE_CAUSE_FORCED, GAME_MODE_CAUSE_PLUGIN}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, event_info}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
@@ -13141,6 +13142,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // Plugins are being asked about a game mode, so what they change isn't asked about too.
+    asking_mode: bool = false
     // A drop or a list of edits taken out of the host may still own its source.
     item_drop_busy: bool = false
     effect_removals: List<(usize, u64, i32)> = []
@@ -47275,6 +47278,100 @@ impl Network {
         return outcome
     }
 
+    // Tells plugins of `event`, or asks them, with the player of `con` lent back among the others.
+    // It isn't their client that asked, so their budget doesn't pay for it.
+    fn told_player(mut self, con: mut Connection, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        let lent = self.lend_moved(mut con)
+        if not lent { return missed_player_event(event) }
+        var input = fields
+        input.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        let outcome = self.slot_event(con.conn.slot(), event, input)
+        self.take_lent(mut con, lent)
+        return outcome
+    }
+
+    // Whether plugins keep the player of `con` in the mode they have. A change the handlers make
+    // themselves isn't asked about, or two that disagree would never be done.
+    fn mode_refused(mut self, con: mut Connection, mode: GameType, cause: u32) -> bool {
+        // Nobody can be asked about a player who's leaving, and they're saved in the new mode.
+        if self.asking_mode or con.closing or con.gone or not self.plugins_listen(EVENT_PLAYER_GAME_MODE_CHANGE) { return false }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("old"), Tag.Int(con.player.mode.id()))
+        fields.insert(String("new"), Tag.Int(mode.id()))
+        fields.insert(String("cause"), Tag.Int(i32.wrap(cause)))
+        self.asking_mode = true
+        let outcome = if cause == GAME_MODE_CAUSE_CLIENT { self.client_player_event(mut con, EVENT_PLAYER_GAME_MODE_CHANGE, fields) } else { self.told_player(mut con, EVENT_PLAYER_GAME_MODE_CHANGE, fields) }
+        self.asking_mode = false
+        // A handler may have kicked them, or put them in it already.
+        return outcome.cancelled or con.closing or con.gone or con.phase != Phase.Play or con.player.mode == mode
+    }
+
+    fn block_fields(self, dim: usize, at: (i32, i32, i32)) -> JavaHashMap<String, Tag> {
+        let (x, y, z) = at
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(dim))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        return fields
+    }
+
+    // The lines plugins leave of a sign's, or none where they refuse them. Those they changed
+    // aren't filtered.
+    fn sign_lines_asked(mut self, con: mut Connection, d: usize, s: ServerboundSignUpdate, lines: List<FilteredText>) -> List<FilteredText>? {
+        if not self.plugins_listen(EVENT_PLAYER_SIGN_CHANGE) { return some(lines.copy()) }
+        var fields = self.block_fields(d, (s.pos.x, s.pos.y, s.pos.z))
+        fields.insert(String("front"), Tag.Byte(if s.slot == 1 { 1i8 } else { 0i8 }))
+        fields.insert(String("lines"), raw_texts(lines))
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_SIGN_CHANGE, fields)
+        if outcome.cancelled { return none }
+        return some(edited_texts(outcome, "lines", lines))
+    }
+
+    // `edit_book` with what plugins leave of its texts. Where they refuse or change it, the client,
+    // which has changed its own copy already, is sent the slot.
+    fn change_book(mut self, con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>) {
+        if not self.plugins_listen(EVENT_PLAYER_BOOK_EDIT) or not holds_writable_book(con, p.slot, self.packet_items) {
+            edit_book(mut con, p, contents, self.packet_items)
+            return
+        }
+        let titled = p.title != none and not contents.is_empty()
+        let pages = if titled { contents[1..] } else { contents.copy() }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("slot"), Tag.Int(p.slot))
+        fields.insert(String("pages"), raw_texts(pages))
+        if titled { fields.insert(String("title"), Tag.Str(contents[0].raw.copy())) }
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_BOOK_EDIT, fields)
+        if con.closing or con.gone { return }
+        if not outcome.cancelled {
+            var left = List<FilteredText>()
+            if titled {
+                var title = contents[0].copy()
+                if outcome.changed("title") {
+                    if let Tag.Str(now) = outcome.field("title") ?? Tag.End {
+                        if now != title.raw { title = FilteredText.pass_through(now.copy()) }
+                    }
+                }
+                left.push(title)
+            }
+            left.extend(edited_texts(outcome, "pages", pages))
+            edit_book(mut con, p, left, self.packet_items)
+        }
+        if outcome.cancelled or outcome.changed("pages") or outcome.changed("title") {
+            let n = menu_of(usize.wrap(p.slot))
+            let stack = con.player.inventory.menu_slot(n)
+            con.player.menu.set_remote(n, stack.copy())
+            let sent = self.viewer_stack(con, stack)
+            self.send(mut con, ClientboundSetPlayerInventory { slot: p.slot, stack: sent }, State.Play)
+        }
+    }
+
+    fn custom_click(mut self, con: mut Connection, reply: ServerboundCustomClickAction) {
+        if not self.plugins_listen(EVENT_PLAYER_CUSTOM_CLICK) { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("action"), Tag.Str(reply.action.to_string()))
+        if let payload = reply.payload.tag { fields.insert(String("payload"), payload.copy()) }
+        _ = self.client_player_event(mut con, EVENT_PLAYER_CUSTOM_CLICK, fields)
+    }
+
     fn resource_pack_status(mut self, con: mut Connection, pack: Uuid, action: ResourcePackAction, state: u32) {
         if not self.plugins_listen(EVENT_RESOURCE_PACK_STATUS) { return }
         let value = match action {
@@ -52525,7 +52622,7 @@ impl Network {
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
                 let slot = self.plugin_slot(raw, leaving) else return
-                _ = self.change_mode(slot, mode, leaving == some(raw))
+                _ = self.change_mode(slot, mode, leaving == some(raw), GAME_MODE_CAUSE_PLUGIN)
             },
             PlayerChange.MerchantPreview(raw, entity, channel) => {
                 if leaving == some(raw) { return }
@@ -116500,6 +116597,10 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("block.minecraft.bed.not_safe", []), overlay: true }, State.Play)
             return
         }
+        if self.plugins_listen(EVENT_PLAYER_BED_ENTER) {
+            let fields = self.block_fields(d, (x, y, z))
+            if self.client_player_event(mut con, EVENT_PLAYER_BED_ENTER, fields).cancelled { return }
+        }
         if self.start_sleeping(mut con, f, x, y, z) {
             con.player.sleep_counter = 0
             let straw = f.is_a(f.block(state), "StrawBedBlock")
@@ -116630,9 +116731,16 @@ impl Network {
     // they're sent where they are. Put where they get up to, they're there at once, their
     // waypoint with them, as `setPos` puts them, before the level's sleepers are counted.
     fn stop_sleep_in_bed(mut self, con: mut Connection, forceful: bool, update: bool) {
+        let (d, bed) = (con.player.dim, con.player.sleeping)
         self.out_conns.push(conn_address(con))
         self.stop_sleep_out(mut con, forceful, update)
         _ = self.out_conns.pop()
+        if let at = bed {
+            if self.plugins_listen(EVENT_PLAYER_BED_LEAVE) {
+                let fields = self.block_fields(d, at)
+                _ = self.told_player(mut con, EVENT_PLAYER_BED_LEAVE, fields)
+            }
+        }
     }
 
     fn stop_sleep_out(mut self, con: mut Connection, forceful: bool, update: bool) {
@@ -123445,17 +123553,26 @@ impl Network {
             self.levels[d].block_updated(x, y, z)
             return
         }
+        let left = self.sign_lines_asked(mut con, d, s, lines)
+        // A handler may have changed the sign, or taken it away.
+        let Tag.Compound(kept) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End else return
+        if left == none {
+            _ = self.levels[d].sign_editors.remove(k)
+            self.levels[d].block_updated(x, y, z)
+            return
+        }
+        let texts = left!
         let key = if s.slot == 1 { "front_text" } else { "back_text" }
-        let Tag.Compound(side) = m[key].copy() else return
+        let side = if let Tag.Compound(found) = kept.find(key) { found.copy() } else { return }
         let filtering = con.information.text_filtering_enabled
         let original = sign_lines_of(side, filtering)
         var messages = List<Tag>()
         var filtered = List<Tag>()
-        for i in 0..lines.len().min(4) {
+        for i in 0..texts.len().min(4) {
             let style = if i < original.len() { original[i].copy() } else { Tag.Str(String()) }
-            let left = lines[i].filtered_or_empty()
-            messages.push(styled_line(style, if filtering { left.copy() } else { lines[i].raw.copy() }))
-            filtered.push(styled_line(style, left))
+            let clean = texts[i].filtered_or_empty()
+            messages.push(styled_line(style, if filtering { clean.copy() } else { texts[i].raw.copy() }))
+            filtered.push(styled_line(style, clean))
         }
         var now = side.copy()
         now.insert(String("messages"), Tag.List(messages.copy()))
@@ -137225,7 +137342,7 @@ impl Network {
                 self.update_sign_text(mut con, s, results)
                 self.levels[d].end_cause(was)
             },
-            Then.Book(b) => edit_book(mut con, b, results, self.packet_items),
+            Then.Book(b) => self.change_book(mut con, b, results),
             Then.Command(_, _, _) => {},
             Then.Session(_) => {},
         }
@@ -138325,7 +138442,7 @@ impl Network {
                     if slot >= self.connections.len() { continue }
                     self.refresh_commands(slot, some(String("gamemode")))
                     let allowed = if let cx_cb_99886 = self.connections[slot] { let c = cx_cb_99886.value else panic("empty conn"); may_change_mode(c, mode) } else { false }
-                    if allowed and self.change_mode(slot, mode) {
+                    if allowed and self.change_mode(slot, mode, cause: GAME_MODE_CAUSE_CLIENT) {
                         if let source = self.player_source(slot) {
                             self.log_mode_change(source, slot, mode)
                         }
@@ -138378,9 +138495,10 @@ impl Network {
         let slot = conn.slot()
         var con = self.take_conn(slot) else return
         if not con.closing and not con.gone and con.phase == Phase.Play {
-            edit_book(mut con, p, contents, self.packet_items)
+            self.change_book(mut con, p, contents)
         }
         self.put_conn(slot, con)
+        self.flush_effect_writes()
     }
 
     // Whether the server's in its tick, as it last told its levels (D447).
@@ -153247,7 +153365,7 @@ impl Network {
         var count = 0
         if self.world.settings.force_game_mode {
             for slot in self.by_joining() {
-                if self.change_mode(slot, mode) {
+                if self.change_mode(slot, mode, cause: GAME_MODE_CAUSE_FORCED) {
                     count += 1
                 }
             }
@@ -153277,21 +153395,22 @@ impl Network {
     // and the abilities it gives, as `changeGameModeForPlayer` sets them, a flying player near
     // the ground landing but in spectator; then their abilities sent, every player's tab list
     // told, the mode's game event, and the abilities again. Whether it changed.
-    fn change_mode(mut self, slot: usize, mode: GameType, departing: bool = false) -> bool {
+    fn change_mode(mut self, slot: usize, mode: GameType, departing: bool = false, cause: u32 = GAME_MODE_CAUSE_COMMAND) -> bool {
         if slot >= self.connections.len() {
             return false
         }
         var con = self.take_conn(slot) else return false
-        let changed = self.mode_changed(mut con, mode, departing)
+        let changed = self.mode_changed(mut con, mode, departing, cause)
         self.put_conn(slot, con)
         return changed
     }
 
     // The same for the player of `con`, out of the connections.
-    fn mode_changed(mut self, con: mut Connection, mode: GameType, departing: bool = false) -> bool {
+    fn mode_changed(mut self, con: mut Connection, mode: GameType, departing: bool = false, cause: u32 = GAME_MODE_CAUSE_COMMAND) -> bool {
         if con.phase != Phase.Play or con.player.mode == mode {
             return false
         }
+        if not departing and self.mode_refused(mut con, mode, cause) { return false }
         let was_spectator = con.player.mode == GameType.Spectator
         let creative_changed = (con.player.mode == GameType.Creative) != (mode == GameType.Creative)
         con.player.previous_mode = some(con.player.mode)
@@ -167402,6 +167521,10 @@ impl Network {
         // Asleep, they're woken, `stopSleeping`, forcefully (D574).
         if con.player.sleeping != none {
             self.stop_sleep_in_bed(mut con, true, true)
+            // What handlers of that put in their inventory is there before the hit wears it.
+            if self.plugins_listen(EVENT_PLAYER_BED_LEAVE) and not self.consuming {
+                self.give_kept_stacks(mut con)
+            }
         }
         let left = damage
         // `applyItemBlocking` (CAL-214): what they block with takes its share first. What they
@@ -178116,7 +178239,7 @@ impl Network {
             return
         }
         if self.world.settings.hardcore {
-            _ = self.mode_changed(mut con, GameType.Spectator)
+            _ = self.mode_changed(mut con, GameType.Spectator, cause: GAME_MODE_CAUSE_DEATH)
         }
         let client = plugin_player(con)
         self.player_changed_world(mut con, from, client)
@@ -180282,7 +180405,10 @@ impl Network {
     }
 
     fn answer_virtual_dialog(mut self, con: mut Connection, reply: ServerboundCustomClickAction) {
-        if reply.action.namespace != "calcite" { return }
+        if reply.action.namespace != "calcite" {
+            self.custom_click(mut con, reply)
+            return
+        }
         var answered: (u64, usize, LinkedMap<String, PluginTag>)? = none
         if let shown = con.virtual_dialog {
             for index in 0..shown.value.2.buttons.len() {
@@ -183716,6 +183842,8 @@ fn defers_writes(event: u32) -> bool {
     if event == EVENT_PLAYER_BLOCK_CONTACT { return true }
     // A dye, ink sac or honeycomb can still be spent after the sign's commands.
     if event == EVENT_PLAYER_SIGN_COMMAND { return true }
+    // They're still lying down or getting up, or the book isn't saved yet.
+    if event == EVENT_PLAYER_BED_ENTER or event == EVENT_PLAYER_BED_LEAVE or event == EVENT_PLAYER_BOOK_EDIT { return true }
     return event == EVENT_EFFECT_APPLY or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_SULFUR_LAUNCH or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_FISHING_HOOK_PROGRESS or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
@@ -188329,6 +188457,35 @@ fn moded_state(f: Facts, state: u32, mode: String) -> u32? {
     }
 }
 
+fn raw_texts(texts: List<FilteredText>) -> Tag {
+    return Tag.List(texts.map(|t| Tag.Str(t.raw.copy())))
+}
+
+// `texts` as the handlers left the field `name`: each they didn't change with what the text filter
+// made of it, the others as they are.
+fn edited_texts(outcome: EventOutcome, name: str, texts: List<FilteredText>) -> List<FilteredText> {
+    if not outcome.changed(name) { return texts.copy() }
+    let Tag.List(now) = outcome.field(name) ?? Tag.End else return texts.copy()
+    var out = List<FilteredText>()
+    for i in 0..now.len() {
+        let Tag.Str(text) = now[i] else continue
+        if i < texts.len() and texts[i].raw == text {
+            out.push(texts[i].copy())
+        } else {
+            out.push(FilteredText.pass_through(text.copy()))
+        }
+    }
+    return out
+}
+
+// Whether the packet's slot has a book that can still be written in, as `edit_book` looks.
+fn holds_writable_book(con: Connection, slot: i32, codecs: ItemCodecs?) -> bool {
+    let items = codecs else return false
+    let id = if slot == 40 { 99 } else { slot }
+    let held = con.player.inventory.slot(id, con.player.selected) else return false
+    return items.component(held, "minecraft:writable_book_content") != none
+}
+
 // `updateBookContents` and `signBook` check the stack in the slot after filtering (CAL-446).
 // A plugin item can supply writable pages by default, and a stack can remove them.
 fn edit_book(con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>, codecs: ItemCodecs?) {
@@ -189548,7 +189705,7 @@ impl Network {
     // `enforceGameTypeForPlayers`: each player put in `mode`.
     fn enforce_mode(mut self, mode: GameType) {
         for slot in self.by_joining() {
-            _ = self.change_mode(slot, mode)
+            _ = self.change_mode(slot, mode, cause: GAME_MODE_CAUSE_FORCED)
         }
     }
 

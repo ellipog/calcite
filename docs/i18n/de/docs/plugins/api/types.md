@@ -572,6 +572,18 @@ Grund für eine Teleportation außerhalb des Respawns.
 | `ender_pearl` | 3 | Eine Enderperle landet. |
 | `chorus_fruit` | 4 | Verzehr einer Chorusfrucht. |
 
+### GameModeCause
+
+Warum sich der Spielmodus eines Spielers ändern soll.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `command` | 0 | Ein Befehl wie `/gamemode`. |
+| `client` | 1 | Die Spielmodusauswahl des Spielers selbst. |
+| `plugin` | 2 | `player_set_game_mode` eines Plugins. |
+| `forced` | 3 | Der Server versetzt alle in den Standardspielmodus. |
+| `death` | 4 | Der Respawn als Zuschauer in einer Hardcore-Welt. |
+
 ### Adoption
 
 Wie ein Spieler einen Neustart im laufenden Betrieb überbrückt hat.
