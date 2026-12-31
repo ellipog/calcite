@@ -25,7 +25,9 @@
 ///   disable the plugin: its heap is freed and it's called no more. The caller tells the
 ///   terminal, the log and the operators in chat, from the `Fault` it gets back. A limit of 0 never
 ///   disables it. Past the first few faults in a window, such a plugin's are only counted, and a line
-///   a window says how many there were, so it can't fill the log or `crash-reports/`.
+///   a window says how many there were, so it can't fill the log or `crash-reports/`. A translator's
+///   panic or failed status in a connection's own heap is counted apart, as with a limit of 0
+///   (D3042): it ends that connection alone.
 /// - **Attribution.** Each call runs under the context frame `plugin:<id>:<handler>`, so a hard
 ///   crash in a trusted native plugin, which nothing can contain, names the plugin in its crash
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
@@ -920,6 +922,11 @@ pub struct Guard {
     pub unsettled: StageAccount? = none
     // Of its faults, how many have a line of their own or were in a number `take_untold` gave.
     told: u64 = 0
+    // Whether the call that's settled ran in its connection's own heap, those that failed there in the
+    // last window, and how many of them the log hasn't told of (D3042).
+    in_own_heap: bool = false
+    apart: FaultWindow
+    apart_untold: u64 = 0
     // The tick since which it has had faults the log hasn't told of, none where it has told of all.
     untold_since: u64? = none
     pending_report: FaultReport? = none
@@ -1776,6 +1783,7 @@ impl Guard {
             budgets: budgets,
             heap: heap,
             window: FaultWindow.new(limit, seconds),
+            apart: FaultWindow.new(0, seconds),
             epoch: unsafe { Instant.now() },
             stages_ran: Box(StageTally()),
         })
@@ -2473,6 +2481,7 @@ impl Guard {
             self.last_clock = Clocked { ms: ms, fault: CLOCK_NONE, fuel: -1 }
             return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, wall: wall, reject_reason: some(reason) }
         }
+        self.in_own_heap = ran_frame and not live_call and not self.foreign
         let settle_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
         let settled = self.judge(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
@@ -2490,6 +2499,7 @@ impl Guard {
         }
         out.ran = true
         out.wall = wall
+        self.in_own_heap = false
         if trace {
             if let t = mut self.native_timing {
                 if out.fault != none or not t.faulted {
@@ -2701,19 +2711,26 @@ impl Guard {
         if not f.held() { self.told += 1 }
     }
 
-    /// How many faults the log hasn't told of, of a plugin that's never disabled, or none. They
-    /// count as told from here on.
+    // How many faults the log hasn't told of: of a plugin that's never disabled, or of its
+    // connections. None once it's disabled, as the line says that it keeps running.
+    fn untold(self) -> u64 {
+        if self.disabled { return 0 }
+        return if self.window.limit == 0 { self.faults.saturating_sub(self.told) } else { self.apart_untold }
+    }
+
+    /// How many faults that disable nothing the log hasn't told of, or none. They count as told
+    /// from here on.
     pub fn take_untold(mut self) -> u64? {
         self.untold_since = none
-        if self.window.limit != 0 or self.faults <= self.told { return none }
-        let untold = self.faults - self.told
+        let untold = self.untold()
         self.told = self.faults
-        return some(untold)
+        self.apart_untold = 0
+        return if untold == 0 { none } else { some(untold) }
     }
 
     /// `take_untold` once `window` ticks have gone by since there were any. Called each `tick`.
     pub fn due_untold(mut self, tick: u64, window: u64) -> u64? {
-        if self.window.limit != 0 or self.faults <= self.told { return none }
+        if self.untold() == 0 { return none }
         let since = self.untold_since else {
             self.untold_since = some(tick)
             return none
@@ -2775,7 +2792,11 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let (count, trip, deferred) = if self.query {
+        // One that ran out of time held the whole server up, so that counts.
+        let apart = self.in_own_heap and self.window.limit != 0 and (kind == FaultKind.Panicked or kind == FaultKind.Failed)
+        let (count, trip, deferred) = if apart {
+            (self.apart.record(self.fault_time()), false, false)
+        } else if self.query {
             (0usize, false, false)
         } else if self.input_ns != none and self.worker {
             // The recording owner counts these when the whole batch settles.
@@ -2802,8 +2823,9 @@ impl Guard {
             if let stages = self.stages { stages.close() }
         }
         var report: String? = none
-        var fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, report: none, count: count, limit: self.window.limit, disabled: disabled, deferred: deferred }
+        var fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, report: none, count: count, limit: if apart { 0 } else { self.window.limit }, disabled: disabled, deferred: deferred }
         self.count_told(fault)
+        if apart and fault.held() { self.apart_untold += 1 }
         if kind != FaultKind.Failed and not fault.held() and (self.unsettled == none or self.unsettled!.reports_unsettled()) {
             let data = FaultReport { id: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, count: count, disabled: trip, panic: p.copy(), now: unsafe { Timestamp.now() } }
             if self.defer_report {
@@ -3153,6 +3175,38 @@ fn connection_frame_trap_clears_root_preserves_stop_and_releases_only_faulted_co
     assert(f2.kind == FaultKind.Panicked and f2.message == "original frame panic")
     assert(g.connections.is_empty() and g.heap_used() == 0)
     assert(connection_heap_count() == before)
+}
+
+// A connection whose call panics or fails is gone with its heap, and takes no other's translator with
+// it. One that runs out of time holds the server up, which counts.
+@test
+fn a_connections_own_faults_disable_nothing_but_its_time_does() {
+    let second: u64 = 1000000000
+    var g = Guard.new(String("translator"), Budgets {}, 5, 60)!
+    g.defer_report = true
+    g.input_time(second)
+    var cell: [u64; 2] = [0, 0]
+    let at = unsafe { u64(cell.as_mut_ptr().addr()) }
+    for i in 1usize..21 {
+        // By turns a panic and a failed status, each in a connection of its own.
+        let out = g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(u64(i), at, 0, 2 + u32.wrap(i % 2), 0)))
+        let f = out.fault!
+        assert(f.kind == (if i % 2 == 0 { FaultKind.Panicked } else { FaultKind.Failed }) and f.count == i and f.limit == 0 and not f.disabled and f.held() == (i > FAULTS_LOGGED))
+        assert((g.take_report() != none) == (i % 2 == 0 and i <= FAULTS_LOGGED), "only the first few get reports")
+    }
+    assert(not g.disabled and g.faults == 20 and g.connections.is_empty())
+    assert(g.due_untold(10, 1200) == none and g.due_untold(1209, 1200) == none and g.due_untold(1210, 1200) == some(15) and g.due_untold(1211, 1200) == none)
+
+    // One more that has no line yet as the plugin is disabled below.
+    assert(g.run(String("net"), Budget.Frame, true, || 0i32, frame: some(make_test_frame_call(21, at, 0, 2, 0))).fault!.held())
+    assert(g.due_untold(1212, 1200) == none)
+
+    // Its other calls' faults count from one, and so does a connection's call that runs out of time.
+    for i in 1usize..5 { assert(g.run(String("event:test"), Budget.Tick, true, || -1i32).fault!.count == i) }
+    g.in_own_heap = true
+    let slow = g.settle(String("net"), Budget.Frame, true, 20, some(0), none, 21000000).fault!
+    assert(slow.kind == FaultKind.OverBudget and slow.count == 5 and slow.limit == 5 and slow.disabled and g.disabled)
+    assert(g.due_untold(5000, 1200) == none and g.take_untold() == none, "a disabled plugin doesn't keep running")
 }
 
 unsafe fn test_list_at(at: u64) -> Box<List<u8>> {
