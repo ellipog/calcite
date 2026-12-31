@@ -7,6 +7,7 @@ import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
 import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { packetsText } from '@/lib/i18n/profile-packets';
 import { samplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
@@ -115,6 +116,30 @@ test('a profile says how things changed over it, what it did with the disk, and 
 		assert.equal(grew.length, 2);
 		assert.ok(grew[0].title.includes(text.memory));
 		assert.ok(grew[0].detail.includes(text.chunks));
+	}
+});
+
+test('a profile says which packets went and to whom, in every language', async () => {
+	for (const locale of LOCALES) {
+		const text = packetsText(locale);
+		const p = await parseUploadedFile(new File([JSON.stringify({
+			...makeSampleProfile(),
+			packets: {
+				encode_ns: 5e6, compress_ns: 7e6, flush_ns: 3e6, tick_encode_ns: 1e6, players_met: 2,
+				sent: [{ id: 'level_chunk_with_light', count: 441, bytes: 9437184, wire_bytes: 2048 }, { id: 'unknown', count: 3, bytes: 9, wire_bytes: 12 }],
+				read: [{ id: 'client_tick_end', count: 77, bytes: 77 }],
+				players: [{ player: 2, sent: 444, sent_bytes: 9437193, wire_bytes: 2060, read: 77, read_bytes: 77, most: [{ id: 'level_chunk_with_light', count: 441 }] }, 'odd'],
+				others: { sent: 0, read: 0, most: [] },
+			},
+		})], 'p.json'));
+		assert.equal(p.packets?.players.length, 1);
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		for (const said of [text.sent, text.read, text.players, text.time, text.unknown, text.compress, text.player.replace('{number}', '2'), '>441<', 'client_tick_end', text.kilobyte]) assert.ok(html.includes(said), `${locale}: ${said}`);
+		assert.ok(!html.includes(text.others), `${locale}: ${text.others}`);
 	}
 });
 
