@@ -84,7 +84,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
-import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, event_quota, frame_event, log_lines, ordered_players}
+import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
@@ -124,7 +124,7 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_COMPLETE_WORLDGEN, WORLDGEN_STAGE_COMPLETE}
-import plugin.worldgen.{CompleteChunk, Generation}
+import plugin.worldgen.{SectionEdits, CompleteChunk, Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_COMPLETE, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_info.{BlockBook}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
@@ -869,7 +869,7 @@ fn run_ahead(guard: mut Guard, host: mut HostBox, store: mut WasmInstance?, tabl
     let used = timer.cpu_now().saturating_sub(cpu)
     _ = guard.take_clock()
     _ = guard.take_report()
-    let clean = out.fault == none and out.status != none and out.code() >= 0 and out.effects.reserved == 0
+    let clean = out.fault == none and out.status != none and out.code() >= 0 and out.effects.value.reserved == 0
     let ran = host.ahead_run(out.code(), if used < out.nanos { used } else { out.nanos })
     host.end()
     let poisoned = if let s = store { s.poisoned } else { false }
@@ -2011,8 +2011,8 @@ impl TerrainSlot {
         // Move the validated sections straight to the generator instead of copying each
         // through a temporary chunk that would also lose which sections were omitted.
         if let columns = plane {
-            let Outcome { effects: effects, .. } = out
-            let Effects { sections: edits, .. } = effects
+            var edits = SectionEdits()
+            swap_values(mut edits, mut out.effects.value.sections)
             return some((status, candidate, some(CompleteChunk { columns: columns, edits: edits })))
         }
         return some((status, candidate, none))
@@ -2258,7 +2258,7 @@ impl TerrainWorker {
         } else if out.fault == none and out.code() >= 0 {
             let gen = self.host.continued_generation()!
             chunk = gen.value.chunk()
-            gen.value.commit(out.effects.sections, mut chunk)
+            gen.value.commit(out.effects.value.sections, mut chunk)
         }
         self.host.end()
         let logs = self.host.take_logs()
@@ -3240,7 +3240,7 @@ impl Router {
             }
             var resumed = unsafe { services_at(b.services) }
             if kept and lending.act_service {
-                let encoded = encode_act_journal(resumed.value.service_records(token), out.effects.orders, out.effects.reserved)
+                let encoded = encode_act_journal(resumed.value.service_records(token), out.effects.value.orders, out.effects.value.reserved)
                 if encoded.len() > MAX_ACT_JOURNAL {
                     kept = false
                     exhausted = true
@@ -3267,8 +3267,8 @@ impl Router {
         if lending.act_service and ran == none { back.value.act_failed = true }
         if let f = fault { back.value.faults.push((k, f)) }
         if let out = ran {
-            routed.players = ordered_players(out.effects, k)
-            routed.effects = out.effects.copy()
+            routed.players = ordered_players(out.effects.value, k)
+            routed.effects = out.effects.value.copy()
             routed.effects.players = []
             routed.effects.service_players = []
         }
@@ -5356,7 +5356,7 @@ impl PluginHost {
                     err(e) => self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, "resource pack assets: {e}")),
                 }
             }
-            if let registration = out.effects.load.take() {
+            if let registration = out.effects.value.load.take() {
                 p.permission_priority = registration.permission_priority
                 p.storage = registration.storage.copy()
                 p.filters = registration.filters.copy()
@@ -5415,7 +5415,7 @@ impl PluginHost {
                 if registration.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
                 self.bindings.commit(registration)
             }
-            self.posts.extend(out.effects.posts)
+            self.posts.extend(out.effects.value.posts)
             p.enabled = true
             self.brew_policy_epoch += 1
             let total = p.ready_micros + p.load_micros
@@ -5447,9 +5447,9 @@ impl PluginHost {
             }
         }
         self.plugins.push(p)
-        if ok_load and out.effects.pause_hold != none {
+        if ok_load and out.effects.value.pause_hold != none {
             let newest = self.plugins.len() - 1
-            self.set_pause_hold(newest, 0, out.effects.pause_hold!)
+            self.set_pause_hold(newest, 0, out.effects.value.pause_hold!)
         }
         return ok_load
     }
@@ -7036,7 +7036,7 @@ impl PluginHost {
         self.bindings.worlds = previous
         if out.code() < 0 { return out.code() }
         if out.fault != none { return STATUS_BUDGET_EXCEEDED }
-        gen.value.commit(out.effects.sections, mut chunk)
+        gen.value.commit(out.effects.value.sections, mut chunk)
         return out.code()
     }
 
@@ -7185,7 +7185,8 @@ impl PluginHost {
             self.bindings.terrain_held = some(self.held_terrain_requests())
         }
         let id = self.plugins[i].manifest.id.copy()
-        let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND, task_id)
+        // Only a service's call reads its input there, which a translator's packets would be copied for.
+        let token = if kind == CALL_KIND_FRAME { self.begin_service_call(id, scope, false, [], false, task_id) } else { self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND, task_id) }
         let claims = self.worldgen_claim_count()
         // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
         // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
@@ -7321,7 +7322,7 @@ impl PluginHost {
             if power_answer(out.output) == none {
                 out.fault = some(self.plugins[i].guard.bad_answer(handler, "redstone power must be one i32 from 0 to 15"))
                 self.plugins[i].stats.value.refault(slot)
-                out.effects = Effects()
+                out.effects = Box(Effects())
                 out.output = []
             }
         }
@@ -7329,7 +7330,7 @@ impl PluginHost {
         if kind == CALL_KIND_CALLBACK and out.fault == none and out.status != none and out.code() >= 0 and not answer_ok(subject, input, out.output) {
             out.fault = some(self.plugins[i].guard.bad_answer(handler, "answered {out.output.len()} bytes its callback doesn't take"))
             self.plugins[i].stats.value.refault(SLOT_CALLBACK)
-            out.effects = Effects()
+            out.effects = Box(Effects())
             out.output = []
         }
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
@@ -7340,52 +7341,52 @@ impl PluginHost {
         }
         self.end_service_call(token, mut out)
         if out.fault == none and out.status != none and out.code() >= 0 {
-            for change in out.effects.virtual_inventories {
+            for change in out.effects.value.virtual_inventories {
                 if change.failed or change.op == VirtualMenuOp.Open { continue }
                 if let target = change.tracked { self.bindings.pending_views.insert(target.view) }
             }
-            self.virtual_inventory_opens.extend(out.effects.virtual_inventories)
-            for request in out.effects.mines {
+            self.virtual_inventory_opens.extend(out.effects.value.virtual_inventories)
+            for request in out.effects.value.mines {
                 self.mines.push((i, self.plugins[i].reload_epoch, request))
             }
-            for request in out.effects.batch_mines {
+            for request in out.effects.value.batch_mines {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
                 self.batch_mines.push(i, self.plugins[i].reload_epoch, request, self.permission_tick)
             }
-            self.keep_protection(id, out.effects)
-            if not out.effects.trips.is_empty() and out.effects.replies.position(|r| r.1) == none {
-                for (player, to, number) in out.effects.trips {
+            self.keep_protection(id, out.effects.value)
+            if not out.effects.value.trips.is_empty() and out.effects.value.replies.position(|r| r.1) == none {
+                for (player, to, number) in out.effects.value.trips {
                     self.trips.push(Trip { owner: i, epoch: self.plugins[i].reload_epoch, player: player, to: to, request: number })
                     self.trip_count += 1
                 }
             }
-            if not out.effects.profile_queries.is_empty() and
+            if not out.effects.value.profile_queries.is_empty() and
                 not (kind == CALL_KIND_COMMAND and out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN)) and
-                out.effects.replies.position(|r| r.1) == none {
-                for query in out.effects.profile_queries {
+                out.effects.value.replies.position(|r| r.1) == none {
+                for query in out.effects.value.profile_queries {
                     self.profile_queries.push((i, self.plugins[i].reload_epoch, query.copy()))
                     self.profile_owners.push(i)
                 }
             }
-            for request in out.effects.restores {
+            for request in out.effects.value.restores {
                 self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
             }
-            if let answer = out.effects.auth_completion {
+            if let answer = out.effects.value.auth_completion {
                 self.remove_auth_token(answer.token)
                 self.auth_answers.insert(answer.token, answer.copy())
             }
         }
         if out.fault == none and out.status != none and out.code() >= 0 {
-            self.world_changes.extend(out.effects.world_changes)
-            for change in out.effects.ban_changes {
+            self.world_changes.extend(out.effects.value.world_changes)
+            for change in out.effects.value.ban_changes {
                 if let frame = mut self.bindings.bans {
                     frame.pending.insert(change.id.to_string())
                 }
                 self.ban_changes.push(change.copy())
             }
-            if not out.effects.world_unloads.is_empty() {
+            if not out.effects.value.world_unloads.is_empty() {
                 var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
-                for (handle, acknowledge) in out.effects.world_unloads {
+                for (handle, acknowledge) in out.effects.value.world_unloads {
                     if acknowledge { _ = statuses.remove(handle) }
                     else {
                         statuses.insert(handle, STATUS_PENDING)
@@ -7394,9 +7395,9 @@ impl PluginHost {
                 }
                 self.bindings.world_unloads = some(Shared(statuses))
             }
-            if not out.effects.world_lifecycle.is_empty() {
+            if not out.effects.value.world_lifecycle.is_empty() {
                 var statuses = if let active = self.bindings.world_lifecycle { active.value.copy() } else { Map<u64, (u8, i32)>() }
-                for (handle, op, acknowledge) in out.effects.world_lifecycle {
+                for (handle, op, acknowledge) in out.effects.value.world_lifecycle {
                     if acknowledge { _ = statuses.remove(handle) }
                     else {
                         statuses.insert(handle, (op, STATUS_PENDING))
@@ -7407,9 +7408,9 @@ impl PluginHost {
             }
         }
         self.settle_service_faults()
-        if out.effects.invalidate { self.permissions_changed() }
-        if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
-        for placed in out.effects.blocks {
+        if out.effects.value.invalidate { self.permissions_changed() }
+        if not out.effects.value.posts.is_empty() { self.posts.extend(out.effects.value.posts) }
+        for placed in out.effects.value.blocks {
             var owned = placed.copy()
             owned.plugin = id.copy()
             self.block_writes.push(owned)
@@ -7417,22 +7418,22 @@ impl PluginHost {
         // Commit the receipts and their tickets together, including batches
         // for which every ticket was already held.
         if out.fault == none and out.status != none and out.code() >= 0 {
-            if not out.effects.terrain_batches.is_empty() and
-                ((kind == CALL_KIND_COMMAND and out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN)) or out.effects.replies.position(|r| r.1) != none) {
-                out.effects.decline_terrain_batches()
+            if not out.effects.value.terrain_batches.is_empty() and
+                ((kind == CALL_KIND_COMMAND and out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN)) or out.effects.value.replies.position(|r| r.1) != none) {
+                out.effects.value.decline_terrain_batches()
             }
-            if not out.effects.terrain_requests.is_empty() {
-                self.terrain_requests.extend(out.effects.terrain_requests)
+            if not out.effects.value.terrain_requests.is_empty() {
+                self.terrain_requests.extend(out.effects.value.terrain_requests)
                 self.terrain_held_cache = none
             }
-            for (number, targets) in out.effects.terrain_batches {
+            for (number, targets) in out.effects.value.terrain_batches {
                 self.terrain_receipts.add(i, self.plugins[i].reload_epoch, number, targets)
             }
         }
-        if not out.effects.world_opens.is_empty() {
+        if not out.effects.value.world_opens.is_empty() {
             if let active = self.bindings.world_opens.copy() {
                 var opens = active.value.copy()
-                for request in out.effects.world_opens {
+                for request in out.effects.value.world_opens {
                     let committed = opens.request(request.name, request.settings.copy()) else panic("a staged world request conflicts at commit")
                     assert(committed.handle.raw == request.handle.raw)
                     self.world_open_requests.push(committed)
@@ -7442,9 +7443,9 @@ impl PluginHost {
         }
         if whole { self.bindings.online = directory }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
-        for (owner, change) in ordered_players(out.effects, i) {
+        for (owner, change) in ordered_players(out.effects.value, i) {
             // A command can reply with a failure even when its ABI call succeeded.
-            if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.replies.position(|r| r.1) != none) { continue }
+            if paid_travel(change) and (out.fault != none or out.status == none or out.code() < 0 or out.effects.value.replies.position(|r| r.1) != none) { continue }
             // The barrier makes it, and only calls in the server scope see it till then.
             let moves = match change {
                 PlayerChange.Handoff(_, _) => whole,
@@ -7454,11 +7455,11 @@ impl PluginHost {
             if moves { self.waiting_moves.push(change.copy()) } else { self.bindings.project_player(change) }
             self.player_changes.push((owner, change.copy()))
         }
-        if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
+        if not out.effects.value.inventory.is_empty() { self.take_inventory(out.effects.value.inventory) }
         // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
-        if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
-        if not out.effects.entity_orders.is_empty() { self.entity_orders.extend(out.effects.entity_orders) }
+        if let draws = out.effects.value.draws.take() { self.bindings.draws = some(draws) }
+        if not out.effects.value.entity_orders.is_empty() { self.entity_orders.extend(out.effects.value.entity_orders) }
         // In place: taking the plugin out and back moves every plugin after it, twice.
         drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
@@ -8646,45 +8647,45 @@ impl PluginHost {
                     if budget == Budget.Client and info.cancellable and cancellable and not observe and event != EVENT_PLAYER_SWING and event != EVENT_PLAYER_BLOCK_CONTACT { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
-                if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
+                if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.value.actions.copy())) }
                 if event == EVENT_PLUGIN_BROADCAST and out.fault == none and out.code() >= 0 {
                     var changes = List<String>()
-                    if let next = out.effects.cancelled {
+                    if let next = out.effects.value.cancelled {
                         if next != outcome.cancelled { changes.push("cancelled={next}") }
                     }
-                    if not out.effects.event_input.is_empty() and out.effects.event_input != current {
-                        changes.extend(out.effects.touched)
+                    if not out.effects.value.event_input.is_empty() and out.effects.value.event_input != current {
+                        changes.extend(out.effects.value.touched)
                     }
                     if not changes.is_empty() {
                         self.notices.push(Notice.BroadcastFiltered(self.plugins[plugin].manifest.id.copy(), changes.join(", ")))
                     }
                 }
-                outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                outcome.cancelled = out.effects.value.cancelled ?? outcome.cancelled
                 if event == EVENT_PLAYER_USE_ITEM and out.fault == none and out.status != none and out.code() >= 0 {
-                    if let plan = out.effects.grant {
+                    if let plan = out.effects.value.grant {
                         outcome.item_plan = some((plugin, Box(plan.copy())))
                     }
                 }
                 if unjudged and (mining_check(event) or reserved or playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW) { outcome.cancelled = true }
-                if not out.effects.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
+                if not out.effects.value.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
-                    for (slot, stack) in out.effects.container_slots {
+                    for (slot, stack) in out.effects.value.container_slots {
                         shown[slot] = stack.copy()
                         outcome.container_slots.push((slot, stack.copy()))
                     }
                     contents = some(Shared(shown))
                 }
-                if out.effects.event_input.is_empty() { continue }
-                current = out.effects.event_input.copy()
+                if out.effects.value.event_input.is_empty() { continue }
+                current = out.effects.value.event_input.copy()
                 // Explicitly leaving handled false does not claim the click.
-                if event == EVENT_PLAYER_USE_ITEM and not item_claimed and out.effects.touched.contains("handled") {
+                if event == EVENT_PLAYER_USE_ITEM and not item_claimed and out.effects.value.touched.contains("handled") {
                     let values = compound_of(current)
                     item_claimed = values.contains("handled") and values["handled"] == Tag.Byte(1)
                 }
-                frame = out.effects.break_frame.copy()
+                frame = out.effects.value.break_frame.copy()
                 // Do not carry an unclaimed edit into somebody else's use.
                 // The same callback may propose its result before claiming.
-                if event == EVENT_PLAYER_USE_ITEM and (out.effects.touched.contains("after_use") or out.effects.touched.contains("handled")) {
+                if event == EVENT_PLAYER_USE_ITEM and (out.effects.value.touched.contains("after_use") or out.effects.value.touched.contains("handled")) {
                     var claim_fields = compound_of(current)
                     if claim_fields.contains("after_use") and (not claim_fields.contains("handled") or claim_fields["handled"] != Tag.Byte(1)) {
                         _ = claim_fields.remove("after_use")
@@ -8695,7 +8696,7 @@ impl PluginHost {
                         }
                     }
                 }
-                for name in out.effects.touched {
+                for name in out.effects.value.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
                     if name == "suggestions" and event == EVENT_TAB_COMPLETE {
                         outcome.suggestion_plugin = some(self.plugins[plugin].manifest.id.copy())
@@ -9459,7 +9460,7 @@ impl PluginHost {
                 bindings.worlds = worlds.copy()
                 var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
                 self.end_service_call(token, mut out)
-                self.posts.extend(out.effects.posts)
+                self.posts.extend(out.effects.value.posts)
                 if let f = out.fault {
                     if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
                 }
@@ -9861,7 +9862,7 @@ impl PluginHost {
             if not succeeded {
                 s.value.abort(t)
             } else if let call = s.value.end(t) {
-                out.effects.replies = call.replies.copy()
+                out.effects.value.replies = call.replies.copy()
             }
             undos = s.value.take_service_undos(t)
         }
@@ -9935,7 +9936,7 @@ impl PluginHost {
         var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
         if scope == SCOPE_LIVE { self.living_frame = 0 }
         if frame.act_service and (frame.act_failed or frame.exhausted) {
-            out.effects = Effects()
+            out.effects = Box(Effects())
             if out.fault == none and out.code() >= 0 {
                 out.status = some(if frame.exhausted { STATUS_BUDGET_EXCEEDED } else { STATUS_SERVICE_FAILED })
             }
@@ -10671,7 +10672,7 @@ impl PluginHost {
         if scope == SCOPE_GLOBAL { self.bindings.pause_owner = some(u32.wrap(i)) }
         let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue, task_id: f.id)
         self.bindings.pause_owner = none
-        if let ticks = out.effects.pause_hold {
+        if let ticks = out.effects.value.pause_hold {
             if out.fault == none and out.status != none and out.code() >= 0 {
                 let epoch = self.plugins[i].reload_epoch
                 self.set_pause_hold(i, epoch, ticks)
@@ -11161,7 +11162,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
     inst.over_after(0)
     inst.excluded_time(0, 0)
     guard.end_call()
-    let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+    let effects = take_effects(state, stop == none and (returned ?? -1) >= 0)
     let ns = own_ns(guard.took(start), clock, nested)
     pop_context()
     var out = guard.settle(handler, Budget.Worldgen, true, ms, returned, stop, ns, some(start), epoch: epoch, excluded_cpu: clock_ns(cpu_clock).saturating_sub(cpu_before))
@@ -11368,7 +11369,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
             }
             p.guard.end_call()
-            let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+            let effects = take_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
             wasm.limits.began_ns = 0
@@ -11437,7 +11438,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             if out.fault == none and out.code() >= 0 {
                 out.effects = effects
             } else {
-                out.effects.reload_registration_rejected = effects.reload_registration_rejected
+                out.effects.value.reload_registration_rejected = effects.value.reload_registration_rejected
             }
             out.ran = true
             out.wall = wall
@@ -12159,7 +12160,7 @@ impl PluginHost {
         if let f = out.fault {
             self.notices.push(Notice.Faulted(f.copy()))
             problem = some(newer(fresh.manifest, Problem.OnLoadFault(f.message.copy())))
-        } else if out.effects.reload_registration_rejected {
+        } else if out.effects.value.reload_registration_rejected {
             problem = some(Problem.ReloadRegistries)
         } else if out.code() < 0 {
             problem = some(newer(fresh.manifest, Problem.OnLoad(out.code())))
@@ -12171,7 +12172,7 @@ impl PluginHost {
                 if let name = s.value.changed_event(id.copy()) { problem = some(Problem.ReloadEventChanged(name)) }
             }
         }
-        var registration = out.effects.load.take()
+        var registration = out.effects.value.load.take()
         if problem == none {
             let owner = u32.wrap(i)
             // Removing the last recipe or reloadable item can leave on_load
@@ -12350,7 +12351,7 @@ impl PluginHost {
             if had_brains { self.brain_version += 1 }
             if had_paths { self.path_version += 1 }
         }
-        self.posts.extend(out.effects.posts)
+        self.posts.extend(out.effects.value.posts)
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
@@ -12368,7 +12369,7 @@ impl PluginHost {
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
         let epoch = self.plugins[i].reload_epoch
-        self.set_pause_hold(i, epoch, out.effects.pause_hold ?? PAUSE_HOLD_RELEASE)
+        self.set_pause_hold(i, epoch, out.effects.value.pause_hold ?? PAUSE_HOLD_RELEASE)
         if let s = mut self.services { s.value.plugin_started(self.plugins[i].manifest) }
         self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
@@ -12531,7 +12532,7 @@ impl PluginHost {
         if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }
         var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
-        self.posts.extend(out.effects.posts)
+        self.posts.extend(out.effects.value.posts)
         if let f = out.fault {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
         }
@@ -12655,7 +12656,7 @@ impl NetPlugins for Driver {
             info.translator = con.translator
             info.translate_flags = con.translate_flags
             info.disconnecting = con.disconnecting
-            info.plugin_state = if con.plugin_state.is_empty() { Map<u32, List<u8>>() } else { con.plugin_state.copy() }
+            if info.plugin_state != con.plugin_state { info.plugin_state = con.plugin_state.copy() }
         }
     }
 
@@ -12702,7 +12703,7 @@ impl NetPlugins for Driver {
             let (player, protocol) = if let info = self.host.bindings.net_info { (info.player.copy(), info.protocol) } else { (String(), 0) }
             self.host.plugins[usize(plugin)].guard.about = some(FrameAbout { target: target, len: input.len(), player: player, protocol: protocol })
         }
-        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
+        var out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.plugins[usize(plugin)].guard.about = none
         self.host.bindings.net = NetCall()
         if kind == CALL_KIND_FRAME and persistent and (((target >> 8) & 0xFF) == u64(FRAME_DIRECTION_CLOSED) or out.fault != none or out.status == none or out.code() < 0) {
@@ -12717,7 +12718,9 @@ impl NetPlugins for Driver {
             let skipped = outbound and out.fault == none and out.status == none and self.enabled(plugin) and self.host.plugins[usize(plugin)].guard.clock().ms <= 0
             return NetActions { failed: true, skipped: skipped }
         }
-        return out.effects.actions
+        var actions = NetActions()
+        swap_values(mut actions, mut out.effects.value.actions)
+        return actions
     }
 }
 

@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_PL: ServerDict = {
 	site: {
-		title: 'Calcite – serwer Minecraft Java z szybkim generowaniem świata',
-		description: 'Serwer Minecraft: Java Edition na Windows, Linux i macOS. Skonfiguruj go i porównaj szybkość generowania świata z wynikami Pumpkin, Vanilla, Paper i C2ME.',
+		title: 'Calcite – serwer Minecraft Java z rozgrywką vanilla i wtyczkami',
+		description: 'Serwer Minecraft: Java Edition na Windows, Linux i macOS, z rozgrywką vanilla i wtyczkami. W systemach Linux i macOS awaria nie rozłącza graczy.',
+		phrase: 'Śmiało, niech padnie.',
 		lead: 'Serwer Minecraft: Java Edition napisany od podstaw w języku Calx.',
 		suffix: ' · serwer Minecraft Calcite',
 		notMojang: 'To nie jest oficjalny produkt Minecrafta. Projekt nie jest powiązany z firmami Mojang ani Microsoft i nie uzyskał ich aprobaty.',
@@ -25,8 +26,8 @@ export const SERVER_PL: ServerDict = {
 			description: 'Porównaj generowanie świata w Calcite, SteelMC, Pumpkin, Vanilla, Paper i C2ME. Zobacz wyniki testów oświetlenia, dołączania i latania.',
 		},
 		plugins: {
-			title: 'Wtyczki',
-			description: 'API natywnych wtyczek w języku Calx i wtyczek WASM działających w piaskownicy.',
+			title: 'API wtyczek',
+			description: 'Co potrafią wtyczki w Calcite: dodają bloki, przedmioty i światy, zastępują teren, AI mobów i walkę oraz przeładowują się w trakcie gry. Natywne lub w piaskownicy WASM.',
 		},
 		download: {
 			title: 'Pobierz',
@@ -100,6 +101,7 @@ export const SERVER_PL: ServerDict = {
 		benchmarks: 'Testy wydajności',
 		preRelease: 'Pełne informacje o zgodności',
 		whatWorksToday: 'Co już działa',
+		differences: { text: 'Żadna z różnic nie zmienia redstone’u, walki ani AI mobów.', link: 'Co zmienia się w grze' },
 		setup: 'Skonfiguruj serwer',
 		start: 'Instrukcja instalacji',
 		warning: 'Przed otwarciem świata zrób jego kopię zapasową.',
@@ -114,7 +116,7 @@ export const SERVER_PL: ServerDict = {
 		},
 		plugins: {
 			title: 'Obsługa wtyczek',
-			text: 'Calcite obsługuje natywne wtyczki w języku Calx i moduły WebAssembly. Wtyczki Bukkit nie są obsługiwane. Wypróbuj polecenie gracza ze sprawdzaniem uprawnień.',
+			text: 'Wtyczki mogą dodawać bloki, przedmioty i światy oraz zastępować teren, AI mobów lub walkę. Są tworzone dla Calcite, więc wtyczki Bukkit nie działają.',
 		},
 		uptime: {
 			lead: 'W systemach Linux i macOS gracze pozostają połączeni nawet podczas restartów i awarii. W systemie Windows po restarcie gracze łączą się ponownie, ale awaria zatrzymuje serwer.',
@@ -309,8 +311,7 @@ export const SERVER_PL: ServerDict = {
 	plugins: {
 		title: 'Wtyczki',
 		lead: 'Calcite obsługuje natywne wtyczki w języku Calx i wtyczki WebAssembly uruchamiane w piaskownicy. Oba rodzaje wtyczek korzystają z tego samego API.',
-		notBuiltTitle: 'API 1.0 nie jest jeszcze ostateczne',
-		notBuiltBody: 'Do czasu wydania mogą pojawić się nowe funkcje. Na każdej stronie poradnika znajdziesz informację, które wywołania, zdarzenia i dostawcy jeszcze nie działają.',
+		canTitle: 'Co potrafią wtyczki',
 		nativeTitle: 'Natywne wtyczki w języku Calx',
 		nativePoints: [
 			'Każda wtyczka jest kompilowana do biblioteki współdzielonej korzystającej z API hosta. Przy starcie serwer przygotowuje wtyczki równolegle, a następnie wczytuje je po kolei.',

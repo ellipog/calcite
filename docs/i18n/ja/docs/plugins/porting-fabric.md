@@ -109,7 +109,7 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 | `AttachmentRegistry`、`SavedData` | プレイヤー、エンティティ、チャンク、ワールド、プラグインごとの [`@save` と `@session`](data-and-config.md) |
 | 独自のブロックエンティティのデータ | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity)、または live インスタンスでの `live_block_entity_write` |
 | 設定ファイルや設定用ライブラリ | [`@config`](data-and-config.md#config)。設定は `plugins/<id>/config.toml` に保存されます。 |
-| Transfer API の `Storage<T>` | live インスタンスで、ほかのプラグインのストレージにアクセスするには [`calcite.transfer`](live-instance.md#containers-and-stacks) を使い、自分のストレージを提供するには `storage_read` と `storage_move` に応答します。 |
+| Transfer API の `Storage<T>` | live インスタンスで、ほかのプラグインのストレージにアクセスするには [`calcite.transfer`](live-instance.md#containers-and-stacks) を使い、自分のストレージを提供するには `storage_read` と `storage_move` に応答します。[単位とほかのローダーでの名前](porting-neoforge.md#items-fluids-and-energy) |
 | ほかの MOD 向けの API | [サービス](services.md) |
 
 既定では、プラグインの `data/` はワールドのデータパックの後に読み込まれ、ワールドのデータパックより優先されます。Fabric MOD のファイルはワールドのデータパックより優先度が低くなります。Fabric と同じ優先順位にするには、プラグインの `pack.mcmeta` で [`below_world`](registries.md#in-a-data-pack) を設定してください。

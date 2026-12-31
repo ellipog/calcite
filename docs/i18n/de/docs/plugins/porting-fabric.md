@@ -109,7 +109,7 @@ Für `ServerEntityEvents.ENTITY_LOAD` gibt es keine genaue Entsprechung. `"entit
 | `AttachmentRegistry`, `SavedData` | [`@save` und `@session`](data-and-config.md) für einen Spieler, eine Entität, einen Chunk, eine Welt oder das Plugin |
 | Daten einer eigenen Blockentität | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity) oder `live_block_entity_write` in einer Live-Instanz |
 | Konfigurationsdatei oder -bibliothek | [`@config`](data-and-config.md#config) mit Einstellungen in `plugins/<id>/config.toml` |
-| `Storage<T>` aus der Transfer API | In einer Live-Instanz greifst du mit [`calcite.transfer`](live-instance.md#containers-and-stacks) auf den Ressourcenspeicher eines anderen Plugins zu. Deinen eigenen stellst du bereit, indem du auf `storage_read` und `storage_move` antwortest. |
+| `Storage<T>` aus der Transfer API | In einer Live-Instanz greifst du mit [`calcite.transfer`](live-instance.md#containers-and-stacks) auf den Ressourcenspeicher eines anderen Plugins zu. Deinen eigenen stellst du bereit, indem du auf `storage_read` und `storage_move` antwortest. [Einheiten und die Namen der anderen Loader](porting-neoforge.md#items-fluids-and-energy) |
 | Eine API für andere Mods | [Dienste](services.md) |
 
 Standardmäßig lädt Calcite den Ordner `data/` eines Plugins nach den Datenpaketen der Welt. Damit haben die Dateien des Plugins Vorrang. Bei einer Fabric-Mod haben die Dateien der Mod eine niedrigere Priorität. Um das beizubehalten, setze [`below_world`](registries.md#in-a-data-pack) in der Datei `pack.mcmeta` des Plugins.
