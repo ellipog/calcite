@@ -1,0 +1,107 @@
+/// What a mob drops can ask about the player who killed it, though they're out of the level's
+/// players as it dies: a text names them by `@s` and `@p`, a condition reads their hand, and
+/// another reads the player riding the mob. A shorn mob's wool can name the nearest player too. They
+/// have all they had after, and a mob whose table asks nothing drops as it should.
+module test.loot_killer_name
+
+import pack.repository.{Setup as PackSetup}
+import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, packet, stopped}
+import world.modes.{Difficulty, GameType}
+
+fn put(dir: String, name: str, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+// The ID of a `mob` summoned beside the player.
+fn summoned(rig: mut Rig, mob: str, data: str) -> i32 {
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(2)
+    rig.clients[0].seen.clear()
+    rig.console("summon {mob} 2.0 -60 0.5 {data}")
+    rig.tick_n(2)
+    assert(not rig.clients[0].seen.is_empty(), "the {mob} wasn't seen")
+    return rig.clients[0].seen[0]
+}
+
+fn dropped(rig: mut Rig) -> String {
+    rig.settle()
+    rig.tick()
+    return answer(mut rig, "execute as @e[type=item] run data get entity @s Item")
+}
+
+// What the mob `id` drops as the player kills it.
+fn killed(rig: mut Rig, id: i32) -> String {
+    rig.clients[0].send(rig.net, packet(ServerboundAttack { entity_id: id }, State.Play))
+    return dropped(mut rig)
+}
+
+pub fn main() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-loot-killer-name-packs")
+    if is_dir(packs.copy()) { remove_dir_all(packs.copy())! }
+    let root = join(packs.copy(), "on")
+    put(root.copy(), "pack.mcmeta", String(#"{"pack":{"description":"killer name","min_format":129,"max_format":129}}"#))
+    let entities = join(root.copy(), "data/minecraft/loot_table/entities")
+    put(entities.copy(), "cow.json", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:poppy","modifier":[{"type":"minecraft:set_name","entity":"attacker","name":{"selector":"@s"}},{"type":"minecraft:set_lore","entity":"attacker","mode":"append","lore":[{"selector":"@p"}]}]}]}]}"#))
+    put(entities.copy(), "chicken.json", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}],"condition":{"type":"minecraft:entity_properties","entity":"attacker","predicate":{"minecraft:slots":{"weapon.offhand":{"items":"minecraft:stone"}}}}}]}"#))
+    put(entities, "pig.json", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}],"condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:passenger":{"minecraft:slots":{"weapon.offhand":{"items":"minecraft:stone"}}}}}}]}"#))
+    put(join(root, "data/minecraft/loot_table/shearing"), "sheep.json", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:string","modifier":[{"type":"minecraft:set_name","entity":"this","name":{"selector":"@p"}}]}]}]}"#))
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("loot-killer-name"), String("Slayer"), true)
+    var rig = made
+    var data = LevelData.new_world(String("loot"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("loot"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console("reload")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp @a 0.5 -60 0.5")
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    rig.console("gamemode survival @a")
+    rig.console("item replace entity @a weapon.mainhand with netherite_sword")
+    rig.console("item replace entity @a weapon.offhand with stone 7")
+    rig.tick_n(25)
+
+    let weak = "\{NoAI:1b,Health:1f\}"
+    let cow = summoned(mut rig, "cow", weak)
+    let named = killed(mut rig, cow)
+    assert(named.contains("minecraft:poppy") and named.split("Slayer").len() - 1 >= 2, "the cow's drop isn't named after who killed it, name and lore: {named}")
+    let chicken = summoned(mut rig, "chicken", weak)
+    let held = killed(mut rig, chicken)
+    assert(held.contains("minecraft:diamond"), "the chicken's table didn't find the stone in its killer's hand: {held}")
+    let pig = summoned(mut rig, "pig", weak)
+    rig.console("ride Slayer mount @n[type=pig]")
+    rig.tick_n(2)
+    let ridden = killed(mut rig, pig)
+    assert(ridden.contains("minecraft:emerald"), "the pig's table didn't find the stone in its rider's hand: {ridden}")
+    rig.console("tp @a 0.5 -60 0.5")
+    rig.tick_n(3)
+    rig.accept_pending(0)
+    let slime = summoned(mut rig, "slime", "\{NoAI:1b,Health:1f,Size:0\}")
+    let plain = killed(mut rig, slime)
+    assert(not plain.contains("Slayer") and not plain.contains("diamond"), "the slime's drop: {plain}")
+
+    rig.console("item replace entity @a weapon.mainhand with shears")
+    let sheep = summoned(mut rig, "sheep", "\{NoAI:1b\}")
+    rig.clients[0].send(rig.net, packet(ServerboundInteract { entity_id: sheep, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    let wool = dropped(mut rig)
+    assert(wool.contains("minecraft:string") and wool.contains("Slayer"), "the sheep's string isn't named after the nearest player: {wool}")
+    let kept = answer(mut rig, "data get entity Slayer equipment.offhand.count")
+    assert(kept.contains("7"), "what the player held is gone: {kept}")
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("ok")
+}

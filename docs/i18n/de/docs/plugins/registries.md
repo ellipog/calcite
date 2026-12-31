@@ -682,6 +682,27 @@ Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollst
 
 Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte großen Definition sowie bei einem Namen mit mehr als 256 Byte oder einem fremden Namensraum. Ein bereits vergebener Name führt zu `conflict`. Bei mehr als 256 Rezepten für ein Plugin oder insgesamt mehr als 1.024 Rezepten folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
 
+## Vanilla-Rezepte ändern {#changing-vanilla-recipes}
+
+Das [Datenpaket](#in-a-data-pack) eines Plugins kann Vanilla-Rezepte ganz ohne Code ändern oder entfernen. Um eines zu ändern, liefere eine Datei unter demselben Pfad mit. So ersetzt `data/minecraft/recipe/torch.json` das Rezept der Fackel, und Spieler schalten es weiterhin wie gewohnt frei.
+
+Um eines zu entfernen, ergänze die `pack.mcmeta` neben `data/` um einen `filter`. Blende auch den Fortschritt aus, der das Rezept freischaltet. Er nennt das Rezept, und der Server startet nicht, wenn ein Fortschritt ein fehlendes Rezept nennt.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` und `path` sind reguläre Ausdrücke, die auf jeden Teil des Textes passen können. `^` und `$` verhindern daher, dass sie andere Dateien ausblenden. Der Filter blendet passende Dateien in allen Paketen aus, die vor dem des Plugins laden. Mit `below_world` laden die Pakete der Welt danach, sodass ein Serverbetreiber das Rezept mit einem Datenpaket zurückholen kann. Der Server liest `pack.mcmeta` nur, wenn das Plugin einen Ordner `data/` hat.
+
 ## Beutetabellen {#loot-tables}
 
 `loot_table_add(table, definition, flags)` fügt einer Beutetabelle beim Laden des Plugins Pools hinzu. Die Tabelle kann aus Vanilla, einem Datenpaket oder dem Plugin selbst stammen. Der Aufruf benötigt `registries` und API 1.157.
