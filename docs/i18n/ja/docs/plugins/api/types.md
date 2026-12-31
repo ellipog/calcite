@@ -572,6 +572,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `ender_pearl` | 3 | エンダーパールの着地。 |
 | `chorus_fruit` | 4 | コーラスフルーツを食べる。 |
 
+### GameModeCause
+
+プレイヤーのゲームモードが変わろうとしている理由。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `command` | 0 | `/gamemode` などのコマンド。 |
+| `client` | 1 | プレイヤー自身のゲームモード切り替え画面。 |
+| `plugin` | 2 | プラグインの `player_set_game_mode`。 |
+| `forced` | 3 | サーバーが全員をデフォルトのゲームモードにする場合。 |
+| `death` | 4 | ハードコアのワールドでスペクテイターとしてリスポーンする場合。 |
+
 ### Adoption
 
 ホット再起動がプレイヤーを引き継いだ方法。
