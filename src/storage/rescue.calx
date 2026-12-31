@@ -229,7 +229,7 @@ import storage.pin.{pin_read}
 import storage.region.{External, Stored, file_name as region_file, index_of, saved_times, unpack, write_chunks_again}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, decode_section_entry, validate_section_entry, validate_zstd_frame, wire_section_revision}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
-import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, SectionJournalItem, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
+import storage.store.{BatchSync, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, SectionJournalItem, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
 import storage.world.{LEVEL_QUOTA, join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -6850,6 +6850,28 @@ impl Task for JournalStart {
     }
 }
 
+// A batch as a journal's file is to have it, and what's noted of it once that has.
+struct JournalBatch {
+    size: u64
+    seq: u64
+    first_provider: usize
+    new: List<String>
+    meta: Map<String, LatestMeta>
+    oldest: u64?
+    sections: SectionJournalIo
+}
+
+// A batch that a journal's file has, but maybe not yet the disk, with the journal, which nothing else gets
+// till `JournalReplay.end_mutation_batch`.
+struct UnsyncedBatch {
+    journal: Journal
+    batch: JournalBatch
+    id: StoreId
+    kind: RecordKind
+    items: List<(ChunkPos, List<u8>?, ProviderRevision)>
+    synced: Receiver<(File?, String?)>
+}
+
 pub struct LiveProviderJournal {
     live: LiveJournal
     journal: Shared<Receiver<Journal>>
@@ -6857,9 +6879,41 @@ pub struct LiveProviderJournal {
     sections: Shared<Receiver<Journal?>>
     // What `JournalStart` has for the log.
     said: Shared<Receiver<Entry>>? = none
+    begun: Shared<Receiver<UnsyncedBatch>>
+}
+
+// What the journal's last batch, of `items`, has the provider get, none where it couldn't be synced.
+fn mutation_writes(journal: Journal, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite>? {
+    if not journal.took() { return none }
+    var out = List<JournalWrite>()
+    out.reserve(items.len())
+    for i in 0..items.len() {
+        let (pos, nbt, revision) = items[i]
+        let order = JournalRevision { tick: 0, saver: false, prefix: journal.setup.prefix.copy(), file: journal.number, batch: journal.seq, index: i }
+        out.push(JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) })
+    }
+    return some(out)
 }
 
 impl LiveProviderJournal {
+    fn mutation_entries(self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> (List<(String, u64, List<u8>)>, List<bool>) ! String {
+        if id.world != self.live.world or id.dimension != self.dimension { fail "the journal belongs to another store" }
+        let names = id.dimension.split(":")
+        if names.len() != 2 { fail "invalid provider dimension" }
+        let folder = "dimensions/{names[0]}/{names[1]}/{kind.folder()}"
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        entries.reserve(items.len())
+        force.reserve(items.len())
+        for (pos, nbt, revision) in items {
+            let key = spatial_key(folder.copy(), pos)
+            let record = try provider_record(key.copy(), 0, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
+            entries.push((key, 0u64, record.payload))
+            force.push(true)
+        }
+        return (entries, force)
+    }
+
     pub fn open(setup: own JournalSetup, folder: String, dimension: String, live: own LiveJournal, lines: mut List<Entry>) -> LiveProviderJournal ! String {
         if not setup.provider_records or setup.level != live.level {
             fail "the journal setup does not match the provider world"
@@ -6873,7 +6927,7 @@ impl LiveProviderJournal {
         let sections = Receiver<Journal?>()
         var put_section = sections.sender()
         put_section.send(none)
-        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy(), sections: Shared(sections) }
+        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy(), sections: Shared(sections), begun: Shared(Receiver<UnsyncedBatch>()) }
     }
 
     /// `open`, but its first file is started once `first` ends, on a thread of its own, so that a start
@@ -6889,7 +6943,7 @@ impl LiveProviderJournal {
         let sections = Receiver<Journal?>()
         var put_section = sections.sender()
         put_section.send(none)
-        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy(), sections: Shared(sections), said: some(Shared(said)) }
+        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy(), sections: Shared(sections), said: some(Shared(said)), begun: Shared(Receiver<UnsyncedBatch>()) }
     }
 
     pub fn fail_next_sync(self) { self.fail_syncs(1) }
@@ -7248,41 +7302,76 @@ impl JournalReplay for LiveProviderJournal {
 
     fn sync_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite> ! String {
         if items.is_empty() { return List<JournalWrite>() }
-        if id.world != self.live.world or id.dimension != self.dimension {
-            fail "the journal belongs to another store"
-        }
-        let names = id.dimension.split(":")
-        if names.len() != 2 { fail "invalid provider dimension" }
-        let folder = "dimensions/{names[0]}/{names[1]}/{kind.folder()}"
-        let tick = 0u64
-        var entries = List<(String, u64, List<u8>)>()
-        var force = List<bool>()
-        entries.reserve(items.len())
-        force.reserve(items.len())
-        for (pos, nbt, revision) in items {
-            let key = spatial_key(folder.copy(), pos)
-            let record = try provider_record(key.copy(), tick, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
-            entries.push((key, tick, record.payload))
-            force.push(true)
-        }
+        let (entries, force) = try self.mutation_entries(id, kind, items)
         var lines = List<Entry>()
         var from = self.journal.value.share()
         var put = from.sender()
         var journal = from.wait()!
-        journal.add(tick, entries, mut lines, force, validated: true)
-        let synced = journal.took()
-        let prefix = journal.setup.prefix.copy()
-        let file = journal.number
-        let batch = journal.seq
+        journal.add(0, entries, mut lines, force, validated: true)
+        let given = mutation_writes(journal, id, kind, items)
         put.send(journal)
-        if not synced { fail "the provider journal mutation could not be synced" }
-        var out = List<JournalWrite>()
-        out.reserve(items.len())
-        for i in 0..items.len() {
-            let (pos, nbt, revision) = items[i]
-            let order = JournalRevision { tick: tick, saver: false, prefix: prefix.copy(), file: file, batch: batch, index: i }
-            out.push(JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) })
+        let out = given else fail "the provider journal mutation could not be synced"
+        return out
+    }
+
+    fn begin_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, List<u8>?, ProviderRevision)>) -> BatchSync? ! String {
+        if items.is_empty() { return none }
+        let (entries, force) = try self.mutation_entries(id, kind, items)
+        // The journal of the chunks by section is opened with what this one has, so it can't be while this
+        // one is away.
+        var section_from = self.sections.value.share()
+        var section_put = section_from.sender()
+        let sections = section_from.wait()!
+        let opened = sections != none
+        section_put.send(sections)
+        if not opened { return none }
+        var lines = List<Entry>()
+        var from = self.journal.value.share()
+        var put = from.sender()
+        var journal = from.wait()!
+        let framed = journal.frame_batch(0, entries, mut lines, force, [], [], [], true)
+        let (batch, bytes) = framed else {
+            put.send(journal)
+            fail "the provider journal mutation could not be synced"
         }
+        if let why = journal.write_batch(bytes, false) {
+            var orders = List<JournalRevision>()
+            journal.end_batch(batch, some(why), [], mut lines, mut orders)
+            put.send(journal)
+            fail "the provider journal mutation could not be synced"
+        }
+        let file = journal.file.take() else panic("missing journal file")
+        let fails = journal.sync_to_fail()
+        let synced = Receiver<(File?, String?)>()
+        let sync = BatchSync { file: file, fails: fails, done: synced.sender() }
+        var sent = List<(ChunkPos, List<u8>?, ProviderRevision)>()
+        sent.reserve(items.len())
+        items.reverse()
+        while let item = items.pop() { sent.push(item) }
+        var to = self.begun.value.share().sender()
+        to.send(UnsyncedBatch { journal: journal, batch: batch, id: id.copy(), kind: kind, items: sent, synced: synced })
+        return some(sync)
+    }
+
+    fn end_mutation_batch(mut self) -> List<JournalWrite> ! String {
+        var begun = self.begun.value.share()
+        let unsynced = begun.next() else fail "the journal began no batch"
+        var synced = unsynced.synced
+        var file: File? = none
+        var refused: String? = some(String(NO_FILE))
+        if let (back, why) = synced.wait() {
+            file = back
+            refused = why
+        }
+        var journal = unsynced.journal
+        journal.file = file
+        var lines = List<Entry>()
+        var orders = List<JournalRevision>()
+        journal.end_batch(unsynced.batch, refused, [], mut lines, mut orders)
+        let given = mutation_writes(journal, unsynced.id, unsynced.kind, unsynced.items)
+        var put = self.journal.value.share().sender()
+        put.send(journal)
+        let out = given else fail "the provider journal mutation could not be synced"
         return out
     }
 }
@@ -8792,11 +8881,19 @@ impl Journal {
     }
 
     fn add_batch(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool>, gens: List<u64>, section_kinds: List<u8>, providers: List<Record>, orders: mut List<JournalRevision>, validated: bool) {
+        let (batch, bytes) = self.frame_batch(tick, entries, mut lines, force, gens, section_kinds, providers, validated) else return
+        let refused = self.write_batch(bytes, true)
+        self.end_batch(batch, refused, providers, mut lines, mut orders)
+    }
+
+    // The batch as its file is to have it, or none where there's none to write: `took` says whether that's as
+    // all of it is there already.
+    fn frame_batch(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool>, gens: List<u64>, section_kinds: List<u8>, providers: List<Record>, validated: bool) -> (JournalBatch, List<u8>)? {
         self.added = false
         var said = List<Entry>()
         if not self.ready_file(mut said) {
             self.not_added(said, mut lines)
-            return
+            return none
         }
         lines.extend(said)
         var keep = List<usize>()
@@ -8815,12 +8912,12 @@ impl Journal {
                 if self.setup.prefix != SAVER {
                     lines.push(Entry.error("Shared provider records must use the saver journal"))
                     self.last_ok = false
-                    return
+                    return none
                 }
                 if let err(why) = decode_provider_record(providers[p].copy(), true, false) {
                     lines.push(Entry.error(why))
                     self.last_ok = false
-                    return
+                    return none
                 }
                 let n = providers[p].payload.len()
                 (providers[p].key.copy(), providers[p].tick, 0u32, n, providers[p].kind)
@@ -8829,7 +8926,7 @@ impl Journal {
                 if section_records and i >= section_kinds.len() {
                     lines.push(Entry.error("missing section record kind"))
                     self.last_ok = false
-                    return
+                    return none
                 }
                 let kind = if section_records { section_kinds[i] } else { self.record_kind() }
                 if not validated and (section_records or self.setup.provider_records) {
@@ -8848,7 +8945,7 @@ impl Journal {
                     if let why = problem {
                         lines.push(Entry.error(why))
                         self.last_ok = false
-                        return
+                        return none
                     }
                 }
                 let is_forced = i < force.len() and force[i]
@@ -8892,7 +8989,7 @@ impl Journal {
         if keep.is_empty() and not self.tail {
             self.last_ok = true
             self.now_added(mut lines)
-            return
+            return none
         }
         // Before the batch, not after it, as the files of the one before are in the world by now,
         // `level.dat` as its header has it among them.
@@ -8906,7 +9003,7 @@ impl Journal {
                 if let gone = self.astray.copy() {
                     let line = Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), gone))
                     self.not_added([line], mut lines)
-                    return
+                    return none
                 }
                 let again = name and not self.put_off_name()
                 if full or not again { self.notes.push(Entry.warn(why)) }
@@ -8917,7 +9014,7 @@ impl Journal {
             var also = List<Entry>()
             if self.passed_by != 0 and not self.ready_file(mut also) {
                 self.not_added(also, mut lines)
-                return
+                return none
             }
             lines.extend(also)
         }
@@ -8925,15 +9022,17 @@ impl Journal {
         let first_provider = keep.len() - providers.len()
         let framed = frame_selected(next_seq, tick, self.record_kind(), entries, section_kinds, providers, keep)
         let framed_len = u64(framed.len())
-        let count_sections = section_io.encoded != 0
-        if count_sections {
-            section_io.copied += framed_len - u64(FRAME_HEAD)
-        }
-        let inject_sync_fail = self.sync_to_fail()
+        if section_io.encoded != 0 { section_io.copied += framed_len - u64(FRAME_HEAD) }
+        return some((JournalBatch { size: framed_len, seq: next_seq, first_provider: first_provider, new: batch_new_order, meta: batch_meta, oldest: batch_oldest, sections: section_io }, framed))
+    }
+
+    // Why the file didn't take the batch, if it didn't. It's then done with, as what's there of it isn't known.
+    fn write_batch(mut self, framed: own List<u8>, synced: bool) -> String? {
+        let inject_sync_fail = synced and self.sync_to_fail()
         var refused: String? = some(String(NO_FILE))
         if let f = self.file.take() {
             let held = f
-            refused = match held.write_parts([(self.size, framed)], not inject_sync_fail) {
+            refused = match held.write_parts([(self.size, framed)], synced and not inject_sync_fail) {
                 ok => if inject_sync_fail { some(String(FAILED_FOR_TEST)) } else { none },
                 err(e) => some("{e}"),
             }
@@ -8943,32 +9042,38 @@ impl Journal {
                 close_quietly(held)
             }
         }
+        return refused
+    }
+
+    // Notes the batch once its file has it, or says why it doesn't.
+    fn end_batch(mut self, batch: JournalBatch, refused: String?, providers: List<Record>, lines: mut List<Entry>, orders: mut List<JournalRevision>) {
+        let framed_len = batch.size
         self.tail = refused != none
         if let why = refused {
             let line = Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), why.copy()))
             self.not_added([line], mut lines)
             return
         }
-        for key in batch_new_order {
+        for key in batch.new {
             self.order.push(key.copy())
         }
-        for (key, m) in batch_meta {
+        for (key, m) in batch.meta {
             self.meta.insert(key.copy(), LatestMeta { tick: m.tick, sum: m.sum, len: m.len, gen: m.gen, file: self.number, at: self.size + m.at })
         }
         if not providers.is_empty() { self.shared = true }
-        if let b = batch_oldest {
+        if let b = batch.oldest {
             self.oldest = lower(self.oldest, b)
         }
-        self.seq = next_seq
+        self.seq = batch.seq
         self.size += framed_len
-        if count_sections {
-            self.section_io.encoded += section_io.encoded
-            self.section_io.copied += section_io.copied
+        if batch.sections.encoded != 0 {
+            self.section_io.encoded += batch.sections.encoded
+            self.section_io.copied += batch.sections.copied
             self.section_io.written += framed_len
         }
         self.publish()
         for i in 0..providers.len() {
-            orders.push(JournalRevision { tick: providers[i].tick, saver: true, prefix: self.setup.prefix.copy(), file: self.number, batch: next_seq, index: first_provider + i })
+            orders.push(JournalRevision { tick: providers[i].tick, saver: true, prefix: self.setup.prefix.copy(), file: self.number, batch: batch.seq, index: batch.first_provider + i })
         }
         self.bytes += framed_len
         self.syncs += 1

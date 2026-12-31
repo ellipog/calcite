@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown, resolve } from '@/components/markdown';
 import { docHref, routes } from '@/lib/docs';
 import { DOCS_DIR, localePath, LOCALES } from '@/lib/i18n/config';
-import { docs, ROOT } from '@/lib/repo';
+import { docs, localizedPath, read, ROOT, section } from '@/lib/repo';
 import { PLUGIN_DOCS, PLUGIN_STORE, SITE } from '@/lib/site';
 import { STORE_BASE } from '@/lib/store/config';
 import nextConfig from '../../next.config';
@@ -81,6 +81,17 @@ for (const locale of LOCALES) {
 
 	test(`${locale}: plugin samples resolve to the developer overview`, () => {
 		assert.equal(links['plugins/samples/README.md'], localePath(locale, PLUGIN_DOCS));
+		const path = localizedPath('plugins/samples/README.md', locale);
+		const samples = read(path);
+		const source = ['#web-link', '#servers'].map((id) => section(samples, id, { includeHeading: true })).join('\n\n');
+		const html = renderToStaticMarkup(<Markdown source={source} path={path} routes={links} />);
+		assert.ok(html.includes('id="web-link"'), locale);
+		assert.ok(html.includes(SITE.blob + 'plugins/samples/weblink/weblink.calx'), locale);
+		assert.ok(html.includes(`href="${localePath(locale, '/docs/web-pages')}"`), locale);
+		assert.ok(html.includes('id="servers"'), locale);
+		assert.ok(html.includes(SITE.blob + 'plugins/samples/servers/servers.calx'), locale);
+		assert.ok(html.includes(`href="${localePath(locale, '/docs/network')}"`), locale);
+		assert.ok(!html.includes('modded_showcase.calx'), locale);
 	});
 
 	test(`${locale}: every generated ABI file has its own docs route`, () => {

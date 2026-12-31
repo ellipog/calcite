@@ -1,0 +1,116 @@
+/// A crafter that waits for a plugin's answer about its grid still extends the map in it, though a
+/// dropper fed it that map, made from its loot, in the tick it asked, and only the disk has the map.
+module test.plugin_crafter_maps
+
+import nbt.tag.{Tag}
+import std.env.{variable}
+import std.fs.{make_dir_all, write, write_text}
+import std.path.{join}
+import storage.players.{PlayerFiles}
+import storage.world.{gzipped}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{lines, probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.maps.{MapData}
+
+const ID: str = "refuser"
+
+// Says no to every grid. It mustn't preview one, as that reads the grid's maps by itself.
+const REFUSER: str = #"
+import calcite.{AbiError, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_CRAFT, LOG_LEVEL_INFO, REGISTRY_RECIPE_SERIALIZER}
+import calcite.abi
+import std.nbt.{encode_any, parse_snbt}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    var crafts = List<u8>()
+    encode_any(parse_snbt("\{crafting:1b\}")!, mut crafts)
+    _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "never", crafts)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Refuser {}
+}
+
+struct Refuser {}
+
+impl abi.LiveInstance for Refuser {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        if kind != CALL_KIND_LIVE or target != u64(LIVE_CALL_CRAFT) or input_len == 0 { return 0 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "no")
+    }
+}
+"#
+
+const FILES: [(str, str); 2] = [
+    ("refuser/recipe/never.json", ##"{"type":"refuser:never"}"##),
+    ("refuser/loot_table/map.json", ##"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:filled_map","modifier":{"type":"minecraft:set_components","components":{"minecraft:map_id":7}}}]}]}"##),
+]
+
+fn has(rig: mut Rig, command: String, want: String, what: str) {
+    let got = answer(mut rig, command)
+    assert(got.contains(want), "{what}: {got}, not {want}")
+}
+
+pub fn main() {
+    if variable("CALCITE_CRAFTER_MAPS") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, REFUSER, "\"live\", \"registries\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_crafter_maps", "CALCITE_CRAFTER_MAPS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_CRAFTER_MAPS")!
+    let data = join(join(join(dir.copy(), "plugins"), ID), "data")
+    for (path, text) in FILES {
+        let slash = String(path).find_last("/")!
+        make_dir_all(join(data.copy(), path[..slash]))!
+        write_text(join(data.copy(), path), String(text))!
+    }
+    var rig = probe_server(dir.copy(), ID)
+    let world = join(dir, "world")
+    let maps = join(world.copy(), "data/minecraft/maps")
+    make_dir_all(maps.copy())!
+    let sample = MapData { dimension: String("minecraft:overworld"), center_x: 0, center_z: 0, scale: 0, colors: [4u8; 16384] }
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), sample.pack())
+    write(join(maps, "7.dat"), gzipped(Tag.Compound(root)))!
+    rig.server.open_saving(PlayerFiles { folder: join(world.copy(), "players") }, world)
+    // The rig starts with vanilla's own recipes; the plugin's data pack is read with the others.
+    rig.console(String("reload"))
+    rig.console(String("forceload add 0 0 47 15"))
+    rig.tick_n(40)
+    _ = lines(mut rig)
+
+    var paper = String()
+    for slot in [0, 1, 2, 3, 5, 6, 7, 8] {
+        if not paper.is_empty() { paper.push_str(",") }
+        paper.push_str("\{Slot:{slot}b,id:\"minecraft:paper\",count:1\}")
+    }
+    rig.console(String("setblock 30 -60 4 dropper[facing=east]\{LootTable:\"refuser:map\"\}"))
+    rig.console("setblock 31 -60 4 crafter[orientation=up_north]\{Items:[{paper}]\}")
+    rig.tick_n(2)
+    rig.console(String("setblock 30 -61 4 redstone_block"))
+    rig.console(String("setblock 31 -61 4 redstone_block"))
+    rig.tick_n(12)
+    let said = lines(mut rig)
+    assert(said.contains("no"), "the plugin wasn't asked: {said}")
+    // The map it threw is a new one, twice the scale of map 7, and nothing is left in the crafter.
+    has(mut rig, String("execute if items entity @e[type=item] contents filled_map[map_id=0]"), String("passed"), "the map extended")
+    has(mut rig, String("execute if items block 31 -60 4 container.* *"), String("failed"), "the crafter emptied")
+    assert(rig.server.map_colors_snapshot(0).len() == 16384, "the extended map isn't there")
+    stopped(mut rig)
+    println("ok")
+}

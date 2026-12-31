@@ -2,6 +2,8 @@
 // redirects.
 
 export const STORE_BASE = '/plugins';
+// A separate root leaves every existing plugin ID, including "forums", addressable.
+export const FORUM_BASE = '/forums';
 
 /** The event the language menu sends the page it's on, with the language as its detail. */
 export const LANGUAGE_PICKED = 'calcite:language-picked';

@@ -59,10 +59,10 @@ const ID: str = "runes"
 // Edge hits harder, Leap lengthens the bearer's jump from its boots, and Own goes on Runes' own
 // blade alone. `@LATE@` is what its second version adds.
 const RUNES: str = ##"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_WRONG_PHASE}
 import calcite.attrs.{on, plugin}
-import calcite.enchantments.{Cost, Enchantment, Levels, book, level_on, stored_in}
-import calcite.items.{edit_item}
+import calcite.enchantments.{Cost, Enchantment, Levels, book, conflicts, level_on, preview, stored_in, supports}
+import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, Part, one_tag, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
@@ -81,12 +81,14 @@ fn bytes(snbt: String) -> List<u8> ! AbiError {
 
 impl Part for Start {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        _ = try ctx.registry_register(REGISTRY_ITEM, "blade", try bytes("\{base:'minecraft:iron_sword'\}"))
+        _ = try ctx.registry_register(REGISTRY_ITEM, "relic", try bytes("\{base:'minecraft:iron_sword',max_stack:1,components:\{enchantable:\{value:15\}\}\}"))
+        let blade = try ctx.registry_register(REGISTRY_ITEM, "blade", try bytes("\{base:'minecraft:iron_sword'\}"))
         let ok(effects) = parse_snbt("\{'minecraft:damage':[\{effect:\{type:'minecraft:add',value:\{type:'minecraft:linear',base:5.0f,per_level_above_first:5.0f\}\}\}]\}") else panic("edge")
         let edge = Enchantment {
             id: "runes:edge",
             title: "Edge",
             supported: ["#minecraft:swords"],
+            primary: ["minecraft:iron_sword", "minecraft:diamond_sword"],
             slots: ["mainhand"],
             max_level: 3,
             min_cost: Cost { base: 1, per_level: 10 },
@@ -98,9 +100,82 @@ impl Part for Start {
             fail e
         }
         _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "leap", try bytes("\{description:\{translate:'runes.leap',fallback:'Leap'\},supported_items:'#minecraft:foot_armor',weight:1,max_level:2,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['feet'],effects:\{'minecraft:attributes':[\{id:'runes:leap',attribute:'minecraft:jump_strength',amount:\{type:'minecraft:linear',base:0.25f,per_level_above_first:0.25f\},operation:'add_value'\}]\}\}"))
-        _ = try ctx.registry_register(REGISTRY_ENCHANTMENT, "own", try bytes("\{description:'Own',supported_items:['runes:blade'],exclusive_set:['runes:edge','minecraft:sharpness'],weight:1,max_level:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['any']\}"))
+        let own_entry = try ctx.registry_register(REGISTRY_ENCHANTMENT, "own", try bytes("\{description:'Own',supported_items:['runes:blade'],exclusive_set:['runes:edge','minecraft:sharpness'],weight:1,max_level:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['any']\}"))
+        let err(phase) = ctx.enchantment_supports(own_entry, blade, false) else panic("read rules during load")
+        assert(phase.code == STATUS_WRONG_PHASE)
+        let err(defaults) = ctx.item_defaults(blade) else panic("item defaults during load")
+        assert(defaults.code == STATUS_WRONG_PHASE)
         @LATE@
     }
+}
+
+// Use the rules in this invocation, including the entries of a successful reload.
+fn check_enchantments(ctx: RegionCtx, held: List<u8>, pages: List<u8>, has_late: bool) ! AbiError {
+    assert(try conflicts(ctx, "runes:edge", "runes:own"))
+    assert(try conflicts(ctx, "runes:own", "runes:edge"))
+    assert(try conflicts(ctx, "runes:edge", "runes:edge"))
+    assert(try conflicts(ctx, "sharpness", "smite"))
+    assert(not (try conflicts(ctx, "runes:edge", "unbreaking")))
+
+    var active = try Levels.read(ctx, try edit_item(ctx, held), false)
+    let stored = try Levels.read(ctx, try edit_item(ctx, pages), true)
+    assert(try active.conflicts(ctx, "runes:own"))
+    assert(try stored.conflicts(ctx, "runes:own"))
+    let on_book = try Levels.read(ctx, try edit_item(ctx, pages), false)
+    assert(not (try on_book.conflicts(ctx, "runes:own")))
+    try active.set("runes:missing", 1)
+    let err(absent) = active.conflicts(ctx, "runes:own") else panic("ignored a missing entry after a conflict")
+    assert(absent.code == STATUS_NOT_FOUND)
+    let empty = Levels {}
+    let err(missing) = empty.conflicts(ctx, "runes:missing") else panic("missing candidate")
+    assert(missing.code == STATUS_NOT_FOUND)
+
+    assert(try supports(ctx, "runes:edge", "netherite_sword"))
+    assert(not (try supports(ctx, "runes:edge", "netherite_sword", primary: true)))
+    assert(try supports(ctx, "runes:edge", "runes:relic", primary: true))
+    assert(not (try supports(ctx, "runes:edge", "runes:blade")))
+    assert(try supports(ctx, "runes:own", "runes:blade", primary: true))
+    let err(item) = supports(ctx, "runes:edge", "runes:gone") else panic("missing item")
+    assert(item.code == STATUS_NOT_FOUND)
+    let sword = try ctx.id_resolve(REGISTRY_ITEM, "diamond_sword")
+    let edge = try ctx.id_resolve(REGISTRY_ENCHANTMENT, "runes:edge")
+    let err(wrong) = ctx.enchantment_conflicts(edge, sword) else panic("compared an item")
+    let err(kind) = ctx.enchantment_supports(edge, edge, false) else panic("expected an item")
+    assert(wrong.code == STATUS_BAD_HANDLE and kind.code == STATUS_BAD_HANDLE)
+    if has_late {
+        assert(try supports(ctx, "runes:late", "runes:relic", primary: true))
+    } else {
+        let err(late) = supports(ctx, "runes:late", "diamond_sword") else panic("premature reload")
+        assert(late.code == STATUS_NOT_FOUND)
+    }
+
+    // Only Own names this item. A component patch changes its enchantability without
+    // adding it to the sword tag. Own costs 1 through 9, and these seeds give 9 and 10.
+    var blade = try new_item("runes:blade")
+    let bare = try preview(ctx, blade, 5, 0, "")
+    assert(bare.is_empty())
+    try blade.set("enchantable", parse_snbt("\{value:16\}")!)
+    let before = try blade.build(ctx)
+    let picks = try preview(ctx, blade, 5, 0, "")
+    assert(picks == [(String("runes:own"), 1)])
+    let high = try preview(ctx, blade, 5, 4294967296i64, "")
+    let table = try preview(ctx, blade, 5, 0)
+    assert(high.is_empty() and table.is_empty())
+    assert((try preview(ctx, blade, 5, 0, "")) == picks)
+    assert((try blade.build(ctx)) == before)
+    let plain = try new_item("book")
+    let written = try preview(ctx, plain, 15, -7)
+    assert(not written.is_empty() and plain.item_id() == "minecraft:book")
+    let err(tag) = preview(ctx, plain, 1, 0, "runes:gone") else panic("missing tag")
+    let err(hash) = preview(ctx, plain, 1, 0, "#in_enchanting_table") else panic("bad tag")
+    assert(tag.code == STATUS_NOT_FOUND and hash.code == STATUS_BAD_ARGUMENT)
+    for cost in [0, -1, 238609312] {
+        let err(bad) = preview(ctx, plain, cost, 0) else panic("bad cost")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(air) = ctx.item_enchantment_preview([], 1, 0, "") else panic("empty slot")
+    let err(short) = ctx.item_enchantment_preview([1u8], 1, 0, "") else panic("truncated stack")
+    assert(air.code == STATUS_BAD_ARGUMENT and short.code == STATUS_BAD_LAYOUT)
 }
 
 // A second effect the plugin supplies itself. Practice awards one XP point per level
@@ -114,6 +189,12 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
     if level == 0 { return }
 
     let pages = try book(ctx, "runes:edge", level)
+    let seed = try ctx.player_enchantment_seed(player)
+    let xp = try ctx.player_experience(player)
+    try check_enchantments(ctx, held, pages, @HAS_LATE@)
+    assert((try ctx.player_enchantment_seed(player)) == seed)
+    assert((try ctx.player_experience(player)).encode() == xp.encode())
+    assert((try ctx.inventory_get(try ctx.player_inventory(player), slot)) == held)
     assert((try stored_in(ctx, pages, "runes:edge")) == level)
     assert((try level_on(ctx, pages, "runes:edge")) == 0)
     var item = try edit_item(ctx, pages)
@@ -350,6 +431,11 @@ fn hits(rig: mut Rig, trace: mut List<String>, left: str) {
     let target = rig.clients[0].seen[before]
     rig.send(0, packet(ServerboundAttack { entity_id: target }, State.Play))
     rig.tick()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+        }
+    }
     says(mut rig, mut trace, "data get entity @e[tag=target,limit=1] Health", left)
     rig.console("tp @e[tag=target] 0 -200 0")
     rig.console("kill @e[tag=target]")
@@ -466,7 +552,7 @@ fn put(dir: String, version: str) {
 fn reload(rig: mut Rig, telling: str = "") -> Notice {
     for _ in 0..20 {
         let n = reload_once(mut rig, telling)
-        if let Notice.NotReloaded(_, _, Problem.ReloadBusy) = n { continue }
+        if let Notice.NotReloaded(_, _, Problem.ReloadWorkers) = n { continue }
         return n
     }
     panic("the workers never let go")
@@ -523,6 +609,7 @@ fn unrecorded(dir: String) {
     put(dir.copy(), "broken")
     let broken = reload(mut rig, "runes:broken's definition: its slots: ")
     assert(broken == kept, "{broken}")
+    hits(mut rig, mut seen, "78.0f")
     says(mut rig, mut seen, "enchant Steve runes:edge 1", "")
     put(dir.copy(), "next")
     reloads(mut rig)
@@ -956,6 +1043,7 @@ pub fn main() {
     let publish = "CALCITE_BUILD_ENCHANTMENT_FIXTURES"
     let prebuilt = variable("CALCITE_ENCHANTMENT_FIXTURES")
     if variable(publish) == none { registry_cases() }
+    let current: str = "1.142"
     let api: str = "1.56"
     assert(String(api) == "1.{ENCHANTMENT_STACKS_MINOR}")
     for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, "wrong", "kept"]) {
@@ -967,7 +1055,9 @@ pub fn main() {
             assert(build_plugin(dir.copy(), "kept", String(KEPT), "\"registries\", \"events\", \"world_write\"", runtime == "wasm"), "building kept needs calx")
             for (version, late) in [("", ""), ("next", LATE), ("broken", BROKEN)] {
                 let home = if version == "" { dir.copy() } else { join(dir.copy(), String(version)) }
-                assert(build_plugin(home.copy(), ID, String(RUNES).replace("@API@", api).replace("@LATE@", late).replace("@RUNE_COSTS@", RUNE_COSTS), "\"registries\", \"events\", \"world_write\"", runtime == "wasm", api), "building runes needs calx")
+                let added: str = if version == "next" { "true" } else { "false" }
+                let source = String(RUNES).replace("@API@", current).replace("@HAS_LATE@", added).replace("@LATE@", late).replace("@RUNE_COSTS@", RUNE_COSTS)
+                assert(build_plugin(home.copy(), ID, source, "\"registries\", \"events\", \"world_write\"", runtime == "wasm", current), "building runes needs calx")
                 if version != "" { copy_dir_all(join(home, "plugins"), "{dir}/plugins/{version}")! }
             }
         }

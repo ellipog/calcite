@@ -19,7 +19,7 @@
 /// - **Reloads and hot restarts.** While a new version loads in a live reload, or a new process is on
 ///   probation, changes are kept in memory, where its own calls see them. They're written once it has
 ///   taken over, and dropped if it doesn't, as async I/O is held.
-/// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`off_budget`), so
+/// - **Time and limits.** Time spent in here is kept off the plugin's budgets (`HostWork`), so
 ///   a slow disk holds the tick up, as on Paper, and faults nothing. What a plugin may ask for in a
 ///   tick, or in a load or unload, is limited by calls and bytes instead, and how long a tick may
 ///   wait is limited for all plugins together, with the chunks `chunk_load` waits for. A call past a
@@ -33,6 +33,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
+import plugin.thread_clock.{call_begins_ns, call_time_since, hold_back_for_test}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
@@ -66,29 +67,46 @@ const NEW_FILE: u32 = 0o644
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
 extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
 extern "C" fn calcite_deadline_hold_times(adjusted_ns: u64, raw_ns: u64)
+extern "C" fn cx_clock_ns() -> u64
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
 
-/// Keeps `wall_ns` of the clock and `cpu_ns` of the thread's CPU time, just spent in a data folder
-/// call, off the budgets of every plugin call under way, as if the clocks had stood still. `clocks`
-/// are the service clocks those calls are timed on, whose cells `plugin.isolation` lays out: the
-/// time a caller doesn't pay for, the time a service doesn't, and, two on, the CPU time neither
-/// does. The native watchdog's deadlines may have passed meanwhile, and are moved on.
-pub fn off_budget(clocks: List<u64>, wall_ns: u64, cpu_ns: u64) {
-    for at in clocks {
-        for (cell, ns) in [(at, wall_ns), (at + 8, wall_ns), (at + 32, cpu_ns)] {
-            unsafe { calcite_deadline_clock_store(cell, calcite_deadline_clock_load(cell) + ns) }
-        }
+/// When the server began something for a plugin's call that the call doesn't pay for, as reading its
+/// data folder: on the clock calls are timed on, the thread's CPU clock and the real clock.
+pub struct HostWork {
+    wall: u64
+    cpu: u64
+    real: u64
+}
+
+impl HostWork {
+    /// Something that begins now.
+    pub fn begins() -> HostWork {
+        return HostWork { wall: call_begins_ns(), cpu: unsafe { cx_clock_thread_cpu_ns() }, real: unsafe { cx_clock_ns() } }
     }
-    hold_deadlines(wall_ns)
+
+    /// Keeps the time since it began off the budgets of every plugin call under way, as if the clocks
+    /// had stood still. `clocks` are the service clocks those calls are timed on, whose cells
+    /// `plugin.isolation` lays out: the time a caller doesn't pay for, the time a service doesn't, and,
+    /// two on, the CPU time neither does. The one after has the time on the real clock, as the first
+    /// leaves out what the machine held the thread back for, which Linux now and then says of a sleep
+    /// too (CAL-4046). The native watchdog's deadlines may have passed meanwhile, and are moved on.
+    pub fn off_budget(self, clocks: List<u64>) {
+        let wall_ns = call_time_since(self.wall)
+        let cpu_ns = unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(self.cpu)
+        let real_ns = unsafe { cx_clock_ns() }.saturating_sub(self.real)
+        for at in clocks {
+            for (cell, ns) in [(at, wall_ns), (at + 8, wall_ns), (at + 32, cpu_ns), (at + 40, real_ns)] {
+                unsafe { calcite_deadline_clock_store(cell, calcite_deadline_clock_load(cell) + ns) }
+            }
+        }
+        hold_deadlines_times(wall_ns, real_ns)
+    }
 }
 
 /// Moves the native watchdog's adjusted limits and raw deadline on by their times, without
 /// touching any clock.
 pub fn hold_deadlines_times(adjusted_ns: u64, raw_ns: u64) {
     if adjusted_ns != 0 or raw_ns != 0 { unsafe { calcite_deadline_hold_times(adjusted_ns, raw_ns) } }
-}
-
-pub fn hold_deadlines(wall_ns: u64) {
-    hold_deadlines_times(wall_ns, wall_ns)
 }
 
 /// What a plugin asks of its data folder, each path relative to it.
@@ -879,6 +897,8 @@ pub struct DataFolders {
     pub tape: PlayerFileTape = PlayerFileTape {}
     /// Tests only: how long the disk takes over each call, in nanoseconds.
     pub slow_ns: u64 = 0
+    /// Tests only: whether that's taken for time the machine held the thread back.
+    pub slow_held: bool = false
     /// Tests only: what each call is taken to have waited, in place of what the clock says, or 0.
     pub counted_ns: u64 = 0
 }
@@ -971,6 +991,7 @@ impl DataFolders {
         var view = View { root: join(self.plugins, folder) }
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
+        if self.slow_held { hold_back_for_test(self.slow_ns) }
         let answer = match act(mut view, ask, room) {
             ok(a) => a,
             err(f) => Answer { status: f.status, why: said(folder, f) },

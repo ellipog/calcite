@@ -3074,6 +3074,29 @@ fn villager_inventory(s: Setup) {
     println("villager inventory: {counts[0]}, {counts[1]}, {counts[2]}")
 }
 
+// A villager wants bread only where its inventory has room, `canAddItem`: an empty slot, or bread
+// like it in a stack that isn't full, not one with a name of its own. It's the same before what it
+// saved is read and after.
+fn villager_room(s: Setup) {
+    let gear = Gear {}
+    var lf = LivingFacts.new(s.f)
+    lf.villager_picks_up = [String("minecraft:bread")]
+    let bread = parse(String("\{count:5,id:\"minecraft:bread\"\}"))!
+    let whole = parse(String("\{count:64,id:\"minecraft:bread\"\}"))!
+    let short = parse(String("\{count:63,id:\"minecraft:bread\"\}"))!
+    let named = parse(String("\{count:1,id:\"minecraft:bread\",components:\{\"minecraft:custom_name\":\"mine\"\}\}"))!
+    for (last, wants) in [(some(named), false), (some(whole.copy()), false), (some(short), true), (none, true)] {
+        var jo = animal(s, VILLAGER, "villager", 23, 180)
+        var saved = List<Tag>()
+        for _ in 0..7 { saved.push(whole.copy()) }
+        if let t = last { saved.push(t.copy()) }
+        jo.kept.insert(String("Inventory"), Tag.List(saved))
+        check(jo.villager_wants(lf, s.f, gear, bread) == wants, "a villager's wish for bread before its inventory's read")
+        jo.ready_inventory(s.f)
+        check(jo.villager_wants(lf, s.f, gear, bread) == wants, "a villager's wish for bread")
+    }
+}
+
 // A pillager's inventory, its 5 slots, `SimpleContainer(5)` (CAL-498): what it saved read into
 // them as `fromItemList` reads it, the sixth stack left out; its slot 304 set as `item replace`
 // sets it, `put_own_slot` reading it first, 305 not one of them; and saved as it's left, `storeAsItemList`, not as it was read.
@@ -4893,6 +4916,8 @@ fn spears(s: Setup) {
     zombie.living.start_using_kinetic(0, spear, 0)
     check(zombie.living.using_item(), "a zombie with a spear didn't use it")
     check(zombie.living.updating_using(0) == some(72000) and zombie.living.updating_using(0) == some(71999), "a spear's use isn't 72000 ticks, each seen as it ticks")
+    let charging = zombie.living.item_in_use() else panic("missing spear use")
+    check(charging.hand == 0 and charging.duration == 72000 and charging.remaining == 71998, "a kinetic use takes its duration from the action")
     check(not zombie.living.stabbed_lately(9, 100, 10) and zombie.living.stabbed_lately(9, 109, 10), "an entity a spear hit isn't spared for its contact cooldown")
     check(not zombie.living.stabbed_lately(9, 110, 10) and zombie.living.stabbed_lately(9, 119, 10), "an entity a spear hit isn't hit again after its contact cooldown")
     zombie.living.stop_using(0)
@@ -4915,8 +4940,12 @@ fn use_vibrations(s: Setup) {
     skeleton.living.equipment[0] = some(parse(String("\{id:\"minecraft:bow\",count:1\}"))!)
     skeleton.living.shown.clear()
     skeleton.living.shown_after.clear()
+    check(skeleton.living.item_in_use() == none, "holding a bow is not drawing it")
     skeleton.living.start_using(0, 2)
+    let drawn = skeleton.living.item_in_use() else panic("missing bow use")
+    check(drawn.stack == skeleton.living.equipment[0]! and drawn.duration == 72000 and drawn.remaining == 72000, "the stored bow and its counter")
     skeleton.living.stop_using(5)
+    check(skeleton.living.item_in_use() == none, "the released bow was still active")
     var posted = List<(String, usize)>()
     for i in 0..skeleton.living.shown.len() {
         if let Shown.GameEvent((event, _, _, _, _)) = skeleton.living.shown[i] {
@@ -5405,6 +5434,7 @@ pub fn main() {
     villager_trades(s)
     villager_demand(s)
     villager_prices(s)
+    villager_room(s)
     villager_inventory(s)
     pillager_inventory(s)
     loaded_rotation(s)
@@ -5482,6 +5512,7 @@ pub fn main() {
     projectile_shots(s)
     portal_stuck(s)
     use_events(s)
+    sulfur_picking(s)
     outgrown(s)
     peaceful_anger(s)
     age_locks(s)
@@ -5498,6 +5529,9 @@ pub fn main() {
     grown_room(s)
     brain_fall(s)
     faced_bodies(s)
+    command_turns_skip_look(s)
+    command_turn_keeps_walk_yaw(s)
+    command_turn_slime_flat(s)
     celebrating(s)
     raid_saved(s)
     saddled_first_tick(s)
@@ -5608,6 +5642,97 @@ fn faced_bodies(s: Setup) {
     check((f64(yaw) - 90.0).abs() < 0.01 and c.living.y_head_rot == yaw and c.living.y_head_rot_o == yaw, "a cow turned facing west didn't look west")
     check(c.living.y_body_rot == yaw and c.living.y_body_rot_o == yaw, "a cow turned facing west kept its body's turn")
     println("faced bodies: a cow turned facing somewhere turns its body with its head")
+}
+
+// A command that turns a mob or makes it face somewhere, `/rotate` and `/tp ... facing`, turns off
+// its look control for the rest of its tick, `Mob.forceSetRotation` and `LookAt.perform` through
+// `disableLookControlThisTick`: its head and pitch stay where the command put them while its look
+// control's tick is skipped, and its look control turns it again on the next tick.
+fn command_turns_skip_look(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    // Four mobs whose look controls want south, yaw 0: three zombies turned by `/rotate` or `/tp`
+    // to face west, yaw 90, and a drowned that doesn't walk the ordinary path, turned by `/rotate`.
+    var z1 = animal(s, ZOMBIE, "zombie", 61, 155)
+    z1.look.set_look_at(0.5, 5.0, 10.5, 30.0f32, 30.0f32)
+    var z2 = animal(s, ZOMBIE, "zombie", 62, 156)
+    z2.living.snap_to(4.5, 5.0, 0.5, 0.0f32, 0.0f32)
+    z2.look.set_look_at(4.5, 5.0, 10.5, 30.0f32, 30.0f32)
+    var z3 = animal(s, ZOMBIE, "zombie", 63, 157)
+    z3.living.snap_to(8.5, 5.0, 0.5, 0.0f32, 0.0f32)
+    z3.look.set_look_at(8.5, 5.0, 10.5, 30.0f32, 30.0f32)
+    var d = animal(s, DROWNED, "drowned", 64, 158)
+    d.living.snap_to(12.5, 5.0, 0.5, 0.0f32, 0.0f32)
+    d.look.set_look_at(12.5, 5.0, 10.5, 30.0f32, 30.0f32)
+    store.add_mob(z1)
+    store.add_mob(z2)
+    store.add_mob(z3)
+    store.add_mob(d)
+    check(store.command_turn(61, some((90.0f32, false, 15.0f32, false)), none), "a zombie not turned by rotation")
+    check(store.command_turn(62, none, some((-5.5, 5.0, 0.5, false))), "a zombie not turned to face a place")
+    check(store.command_take(63, 8.5, 5.0, 0.5, 0, 0.0f32, 0.0f32, some((-1.5, 5.0, 0.5, false)), s.f, s.m, w) != none, "a zombie not teleported facing a place")
+    check(store.command_turn(64, some((90.0f32, false, 0.0f32, false)), none), "a drowned not turned by rotation")
+    tick_once(s, mut store, w, List<Follower>())
+    let a = store.mob(61)
+    let b = store.mob(62)
+    let c = store.mob(63)
+    let e = store.mob(64)
+    check((f64(a.living.y_head_rot) - 90.0).abs() < 0.01 and (f64(a.living.body.x_rot) - 15.0).abs() < 0.01, "a zombie's tick changed the turn `/rotate` gave it")
+    check((f64(b.living.y_head_rot) - 90.0).abs() < 0.01, "a zombie's tick changed the face `/rotate` gave it")
+    check((f64(c.living.y_head_rot) - 90.0).abs() < 0.01, "a zombie's tick changed the face `/tp` gave it")
+    check((f64(e.living.y_head_rot) - 90.0).abs() < 0.01, "a drowned's tick changed the turn `/rotate` gave it")
+    tick_once(s, mut store, w, List<Follower>())
+    let a2 = store.mob(61)
+    let b2 = store.mob(62)
+    let c2 = store.mob(63)
+    let e2 = store.mob(64)
+    check((f64(a2.living.y_head_rot) - 60.0).abs() < 0.01, "a zombie's look control didn't turn it on the next tick")
+    check((f64(b2.living.y_head_rot) - 60.0).abs() < 0.01, "a zombie's look control didn't turn it on the next tick after `/rotate facing`")
+    check((f64(c2.living.y_head_rot) - 60.0).abs() < 0.01, "a zombie's look control didn't turn it on the next tick after `/tp facing`")
+    check((f64(e2.living.y_head_rot) - 60.0).abs() < 0.01, "a drowned's look control didn't turn it on the next tick")
+    println("command turns skip look: `/rotate` and `/tp facing` skip a mob's look control for its tick")
+}
+
+// A mob told to walk while a command has turned it this tick keeps its yaw: `MoveControl.tick`
+// skips its turn to face where its path wants, `setYRot(rotlerp(...))`, while `Mob.isLookControlActive`
+// is false, as vanilla does, and still sets its speed.
+fn command_turn_keeps_walk_yaw(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    var z = animal(s, ZOMBIE, "zombie", 65, 159)
+    z.living.snap_to(0.5, 5.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(z)
+    check(store.command_turn(65, some((90.0f32, false, 0.0f32, false)), none), "a zombie not turned by rotation")
+    var walking = store.lend_mob(65) ?? panic("zombie missing")
+    walking.moves.set_wanted(0.5, 5.0, 10.5, 1.0)
+    store.give_back_mob(walking)
+    tick_once(s, mut store, w, List<Follower>())
+    check((f64(store.mob(65).living.body.y_rot) - 90.0).abs() < 0.01, "a walking zombie's move control changed the turn `/rotate` gave it")
+    println("command turn walk: a walking mob keeps the turn a command gave it for its tick")
+}
+
+// A slime on flat ground with a command's turn still takes the ordinary tick, which keeps its
+// pitch and clears the look-control flag; it would otherwise take the fast flat slime tick,
+// which sets its pitch to 0 and skips `Mob.tick_end`.
+fn command_turn_slime_flat(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone"), flat: true }
+    var store = Entities.new()
+    store.fast_slime_enabled = true
+    var slime = animal(s, SLIME, "slime", 66, 160)
+    slime.set_slime_size(2, true)
+    slime.living.snap_to(4.5, 1.0, 4.5, 0.0f32, 0.0f32)
+    store.add_mob(slime)
+    var sounds = List<EntitySound>()
+    // Its first ticks, till it stands on the ground, are always the ordinary one.
+    for _ in 0..5 {
+        store.tick(s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, mut sounds)
+    }
+    check(store.command_turn(66, some((90.0f32, false, 15.0f32, false)), none), "a slime not turned by rotation")
+    store.tick(s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, mut sounds)
+    let after = store.mob(66)
+    check((f64(after.living.body.x_rot) - 15.0).abs() < 0.01, "a flat slime's tick reset the pitch `/rotate` gave it")
+    check(not after.override_look_control, "a flat slime kept the look-control flag after its tick")
+    println("command turn slime: a flat slime keeps a command's pitch and clears the flag after its tick")
 }
 
 // What a lead goes on and what's saddled (CAL-1136): a strider, an axolotl, a hoglin and a zoglin
@@ -6029,6 +6154,24 @@ fn use_events(s: Setup) {
     }
     check(brushed.result == INTERACT_SUCCESS and its_own, "a brushed armadillo didn't show its own ENTITY_INTERACT")
     println("use events: a sulfur cube shorn and swallowing, an armadillo brushed, each showing its own")
+}
+
+// A ray pick along a line only clips boxes, so a line from inside a sulfur cube's box passes
+// through it while one from outside meets it; and its box is its type's 0.49 by 0.49, its eyes
+// 0.175 up, scaled by its size (CAL-402).
+fn sulfur_picking(s: Setup) {
+    let cube = animal(s, SULFUR_CUBE, "sulfur_cube", 45, 406)
+    check(cube.living.body.width == 0.49f32 and cube.living.body.height == 0.49f32 and cube.living.body.eyes == 0.175f32, "a sulfur cube's size isn't 0.49 by 0.49 with eyes 0.175 up")
+    let area = Aabb { min_x: -10.0, min_y: 0.0, min_z: -10.0, max_x: 10.0, max_y: 10.0, max_z: 10.0 }
+    var es = Entities.new()
+    es.add_mob(cube)
+    check(es.picked_along(area, -1, (0.5, 5.2, 0.5), (0.5, 5.2, 10.5)) == none, "a line from inside a sulfur cube's box picked it")
+    let (outside, _) = es.picked_along(area, -1, (0.5, 5.2, -10.5), (0.5, 5.2, 10.5)) else panic("a line through a sulfur cube picked nothing")
+    check(outside == 45, "a line through a sulfur cube picked another")
+    var grown = animal(s, SULFUR_CUBE, "sulfur_cube", 47, 408)
+    grown.set_slime_size(2, false)
+    check(grown.living.body.width == 0.98f32 and grown.living.body.height == 0.98f32 and grown.living.body.eyes == 0.35f32, "a size 2 sulfur cube's size isn't 0.98 by 0.98 with eyes 0.35 up")
+    println("sulfur picking: a line from inside a sulfur cube's box doesn't pick it, and its size scales its box and eyes")
 }
 
 // A calf grown up riding something shows its level what it rides and how wide it is now,

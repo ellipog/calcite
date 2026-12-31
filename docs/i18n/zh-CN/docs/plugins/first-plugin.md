@@ -104,3 +104,5 @@ calx src/try_hello.calx
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+要在真实服务器上测试插件，请从 `plugins/samples/template` 开始，并参阅[测试插件](testing.md)。

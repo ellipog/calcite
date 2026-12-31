@@ -62,7 +62,7 @@ export const STORE_ZH: StoreDict = {
 		browseAll: '浏览全部',
 	},
 	card: { downloads: '下载次数', updated: '{when}更新', save: '收藏', saved: '已收藏', unsave: '取消收藏', saveNamed: '收藏 {name}', more: '还有 {n} 个', less: '收起' },
-	translation: { start: '翻译成中文', rest: '翻译其余内容', loading: '正在准备语言包：{n}', translating: '正在翻译…', done: '由浏览器翻译', original: '显示原文', again: '显示译文', failed: '无法翻译这些文本。' },
+	translation: { start: '翻译成中文', rest: '翻译其余内容', notes: '翻译更新说明', loading: '正在准备语言包：{n}', translating: '正在翻译…', partial: '浏览器已翻译部分内容', done: '由浏览器翻译', original: '显示原文', again: '显示译文', failed: '无法翻译这些文本。' },
 	clients: { vanilla: '原版客户端' },
 	port: { tag: '模组移植', unofficial: '非官方', confirmed: '已确认为官方' },
 	byline: '{name} 发布的插件和模组移植。',
@@ -161,6 +161,7 @@ export const STORE_ZH: StoreDict = {
 		web: '在服务器的地址上提供本机程序的网页',
 		live: '在自己的常驻内存中运行，即时读取和更改世界、实体和玩家',
 		ore_settings: '更改下次启动时生效的服务器矿石隐藏设置',
+		broadcast_filter: '读取并过滤插件广播及其接收者',
 		pause_hold: '在没有玩家时保持服务器运行',
 	},
 	targets: {

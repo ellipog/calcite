@@ -776,3 +776,185 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
 
 Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
+## world_void_damage
+
+Reads the rule with any changes queued by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldVoid`](types.md#worldvoid). Void damage for living entities in one loaded world.
+
+## world_set_void_damage
+
+Queues the rule at the tick barrier until this world unloads. Rejects negative damage and nonfinite values with `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether to apply void damage. |
+| `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+
+Returns 0 on success.
+
+## world_sound_with
+
+Like `world_sound` with optional playback settings. A fixed range, or the one a plugin registered the sound with, replaces the volume-based radius. Only players strictly inside it are sent the sound, and the client still fades it out by its volume.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world, this region's. |
+| `sound` | `str` | The sound's ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
+| `volume` | `f32` | Volume, 1 for normal. Above 1 it carries further. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.
+
+## world_clock
+
+Read a running or paused clock in this world. Includes time changes queued by this call. An invalid key gives `bad_argument` and an unknown key gives `not_found`. `paused` is the clock's own pause and stays false while `/tick freeze` holds the clocks. A world that's gone gives `stale_handle` and one still opening gives `pending`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `name` | `str` | A `world_clock` key or the empty string for the default. |
+
+Result: `bytes`. An NBT compound with `name` (string), `ticks` (long), `fraction` and configured `rate` (floats), and the byte flags `paused`, `advance_time`, `is_default` and `own_clocks`. Empty when the world has no default and none was named.
+
+## terrain_request_batch
+
+Requests temporary loading tickets for all the chunks or none. Loading can generate terrain. Subscribe to `terrain_result` first. Shares the ticket limit of the whole server with `terrain_request`. A ready chunk stays loaded until the result is delivered. A reload of the plugin drops the result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
+| `flags` | `u32` | 0. Other bits return `bad_argument`. |
+
+Result: `i64`. A positive number for this request, which its `terrain_result` repeats.
+
+## region_owns_chunks
+
+Check the current call’s ownership of a rectangle of chunks, including both corners. The bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks. This neither loads chunks nor reserves them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `min_x` | `i32` | Lowest chunk X. |
+| `min_z` | `i32` | Lowest chunk Z. |
+| `max_x` | `i32` | Highest chunk X. |
+| `max_z` | `i32` | Highest chunk Z. |
+
+Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.
+
+## world_drop_item
+
+Queues a supplied stack as an item entity without touching an inventory. Checks bindings inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn` scope, protection and cancellation. No player drop events.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The position in the calling region. |
+| `stack` | `bytes` | A nonempty stack as NBT, at most 262144 bytes. |
+| `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
+
+Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.
+
+## world_set_biome_remap
+
+Shows players other biomes in the selected world by replacing biome IDs in packets only. The table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more than once, the last one counts. A world has one table: a new one replaces the old one, even another plugin's, which isn't told and doesn't get its table back. Saved chunks never change, and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes nothing, clears this plugin's table. Each change sends every player there the biomes of all the chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can keep the biomes they were sent with until they are sent again. Returns `bad_argument` when `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` pairs of runtime biome IDs, at most 8,192. An ID is the low 32 bits of the handle from `id_resolve`. |
+
+Returns 0 on success.
+
+## world_clear_biome_remap
+
+Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table stays.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Returns 0 on success.

@@ -53,14 +53,15 @@ function Tile({ label, value, unit, first }: { label: string; value: string; uni
 
 export async function profileCard(profile: CalciteProfile, headers?: HeadersInit, locale: Locale = 'en') {
 	const ui = profileText(locale);
+	const { milli, percent } = unitsOf(locale);
 	const v = profilePreview(profile, locale);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// the phases come largest first, so the first is the one that took the most time
 	const top = v.phases[0];
 	const tiles = [
-		{ label: ui.cardMean, value: v.mean, unit: 'ms' },
-		{ label: ui.slowTick, value: v.slowest, unit: 'ms' },
-		...(top ? [{ label: top.label.length > LABEL_MAX ? top.short : top.label, value: `${Math.round(top.share * 100)}${unitsOf(locale).percent}`, unit: ui.cardShare }] : []),
+		{ label: ui.cardMean, value: v.mean, unit: milli },
+		{ label: ui.slowTick, value: v.slowest, unit: milli },
+		...(top ? [{ label: top.label.length > LABEL_MAX ? top.short : top.label, value: `${Math.round(top.share * 100)}${percent}`, unit: ui.cardShare }] : []),
 	];
 
 	return new ImageResponse(

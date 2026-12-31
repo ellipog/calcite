@@ -8,6 +8,7 @@ import { COMPARE_JA } from './compare-ja';
 import { COMPARE_NB } from './compare-nb';
 import { COMPARE_PL } from './compare-pl';
 import { COMPARE_PT } from './compare-pt';
+import { COMPARE_RU } from './compare-ru';
 import { COMPARE_SV } from './compare-sv';
 import { COMPARE_ZH } from './compare-zh';
 import type { Locale } from './config';
@@ -168,6 +169,7 @@ const DICTS: Record<Locale, CompareDict> = {
 	sv: COMPARE_SV,
 	de: COMPARE_DE,
 	pl: COMPARE_PL,
+	ru: COMPARE_RU,
 };
 
 export const getCompareDict = (locale: Locale): CompareDict => DICTS[locale];

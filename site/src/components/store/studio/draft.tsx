@@ -7,10 +7,10 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useRef, useState, type FormEvent } from 'react';
 
-import { INTL_LOCALE, LOCALES, type Locale } from '@/lib/i18n/config';
+import { INTL_LOCALE } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { CATEGORIES, DESCRIPTION_MAX, SUMMARY_MAX, TAGS_MAX, TRANSLATED_NAME_MAX, translationsOf } from '@/lib/store/listing';
+import { CATEGORIES, DESCRIPTION_MAX, DIRECTORY_LOCALES, editorLocale, SUMMARY_MAX, TAGS_MAX, TRANSLATED_NAME_MAX, translationsOf, type DirectoryLocale } from '@/lib/store/listing';
 import {
 	canUndo,
 	currentOf,
@@ -46,7 +46,7 @@ export function problemLine(d: StoreDict, p: DraftProblem, language?: string): s
 	return fill(s.problems[p.kind], { field: language ? `${field} (${language})` : field, n: p.max ?? 0 });
 }
 
-const wrongKey = (field: DraftField, translation?: Locale) => (translation ? `${translation}.${field}` : field);
+const wrongKey = (field: DraftField, translation?: DirectoryLocale) => (translation ? `${translation}.${field}` : field);
 
 function Copy({ text }: { text: string }) {
 	const { d } = useStore();
@@ -124,7 +124,7 @@ export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?
 	};
 	const dirty = isDirty(edits);
 	const [wrong, setWrong] = useState<Set<string>>(new Set());
-	const [language, setLanguage] = useState<Locale>(locale);
+	const [language, setLanguage] = useState(() => editorLocale(locale));
 	const translations = useRef<HTMLDetailsElement>(null);
 	const change = (field: string, next: (x: DraftEdit) => DraftEdit) => setEdits((e) => withEdit(e, field, next(currentOf(e))));
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
@@ -132,7 +132,7 @@ export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?
 	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
 	const setMaintainers = (maintainers: string) => change('maintainers', (x) => ({ ...x, maintainers }));
 	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
-	const invalid = (field: DraftField, translation?: Locale) => (wrong.has(wrongKey(field, translation)) ? true : undefined);
+	const invalid = (field: DraftField, translation?: DirectoryLocale) => (wrong.has(wrongKey(field, translation)) ? true : undefined);
 	const setTranslation = (field: 'name' | 'summary' | 'description', value: string) => {
 		change(`translations.${language}.${field}`, (x) => ({
 			...x,
@@ -143,7 +143,7 @@ export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?
 
 	/** Marks the fields that are wrong, showing the first translation among them: only one
 	 *  language's are on screen, and none while the section is closed. */
-	function mark(fields: { field: DraftField; locale?: Locale }[]) {
+	function mark(fields: { field: DraftField; locale?: DirectoryLocale }[]) {
 		setWrong(new Set(fields.map((p) => wrongKey(p.field, p.locale))));
 		const translated = fields.find((p) => p.locale)?.locale;
 		if (translated) {
@@ -273,8 +273,8 @@ export function DraftForm({ initial, fixedId = false, approvedPort }: { initial?
 					</label>
 					<details ref={translations}>
 						<summary>{s.translations}</summary>
-						<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(e.target.value as Locale)}>
-							{LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
+						<select className="field" aria-label={s.translations} value={language} onChange={(e) => setLanguage(editorLocale(e.target.value))}>
+							{DIRECTORY_LOCALES.map((code) => <option key={code} value={code}>{languages.of(code)}</option>)}
 						</select>
 						<label>
 							{f.name} <Requirement required={false} />

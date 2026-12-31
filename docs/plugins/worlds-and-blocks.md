@@ -201,6 +201,29 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_difficulty(world, difficulty)` | 0 peaceful, 1 easy, 2 normal or 3 hard. | `bad_argument` for another number. |
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
+| `world_set_biome_remap(world, pairs)` | Since API 1.178, shows players other biomes without changing saved chunks. `pairs` holds little-endian `u32` pairs, a biome's ID and the one to show for it, up to 65,536 bytes. A new table replaces the world's old one, another plugin's too. Needs `virtual`, not `world_write`. | `bad_argument` for a wrong length, too many bytes or an ID out of range. |
+| `world_clear_biome_remap(world)` | Since API 1.178, brings the real biomes back where this plugin set the table. Needs `virtual`, not `world_write`. | |
+
+### Void damage
+
+API 1.148 adds `world_void_damage(world)` for reads and `world_set_void_damage(world, enabled, amount, offset)` for writes. Only the global or whole-world instance with `world_write` can change it. The change applies at the tick barrier and lasts until unload.
+
+The damage line is the minimum build height plus `offset`. A negative value puts the line below the floor. The default is `-64`. Living entities take 4 damage by default when strictly below the line. An armor stand still dies on a positive hit. Use a finite offset and a finite amount of at least zero. Turning damage off leaves the other values in place. The rule does not change how items or projectiles disappear.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
 
 ### Clocks and timelines
 
@@ -222,6 +245,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock's ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world's default clock. At a repeating marker, `resolve_to` advances a full period.
 
+Once the pack is loaded, pass the second JSON value from `market_day()` as `file`. `Timeline.sample` reads `market:bell` in this world even if another clock is the default. At tick 100 this example returns 1300, the absolute tick of the next opening. Pauses and rate changes affect when it arrives.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+In `RegionCtx`, `ServerCtx`, `GlobalCtx` or `LiveCtx`, `default_clock(ctx, world)` (ABI `world_clock`) returns `none` for a world without a default. `WorldClock.state` and `Timeline.sample` report `not_found` for a missing named clock. `ClockState` gives its `name`, whole `ticks` and `fraction`. `is_default` identifies the default and `own_clocks` means the world has its own set of clocks. `rate` is the configured speed. `shown_rate()` returns zero when `paused` is true or `advance_time` is false.
+
+Use `PlayerSky.read(ctx, player)` (ABI `player_sky`) in `RegionCtx` for a local player, or in `ServerCtx` or `LiveCtx`. It includes committed overrides and edits already queued by this callback. `mode` and `ticks` can hold or offset only the default clock. `clock` gives the values the server would send, or `none` without a default. The client controls rendering. `weather` is the override (`-1` follows the world) and `has_weather` tells you whether the world supports weather.
+
 ## Looking at a place before a teleport
 
 `block_get` sees only the calling region. These see any loaded world, from a region or the global instance, so a plugin can find a safe spot before it teleports someone:
@@ -229,10 +270,26 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Asks the server to load the chunk with block `x`, `z`, once the call succeeds. Nobody moves. Asking for the same chunk again costs nothing. Needs `world_write`. | `budget_exceeded` once plugins hold `plugin-terrain-tickets` chunks between them (16 by default). `wrong_phase` during load or in a service call. |
+| `terrain_request_batch(world, chunks)` | Requests 1 to 16 chunks, counting repeats. The server accepts the whole batch or none of it. Loading can generate terrain. | `bad_argument` for an invalid count or coordinate. `budget_exceeded` if the new tickets or the batch would exceed a limit. |
 | `terrain_top_y(world, x, z, heightmap)` | The Y above the highest block in the column. | `pending` until the chunk is fully loaded. `bad_argument` for the two heightmaps only a generating chunk has. |
 | `terrain_block_get(world, pos)` | The block state there. | `pending` until the chunk is fully loaded. `bad_argument` above or below the world. |
 
 Ask on one tick and read on a later one. Never wait inside a call. The server lets a chunk go `plugin-terrain-ready-ticks` ticks after it's loaded (100 by default). Both settings are in `calcite.properties`. X and Z go from -30,000,000 up to but not including 30,000,000.
+
+With API 1.154, declare `world_write` and `events`. Subscribe to [`"terrain_result"`](events.md#world) first. Make the request in a region, global or server tick call. Use **chunk coordinates** from `-1875000` through `1874999` on both axes. In `calcite.terrain`, `request` takes a list of `TerrainChunk` values. `request_area` includes both corners and visits each row in increasing X before advancing Z. This asks for nine chunks around the origin.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. Asking again uses the time left on the existing ticket. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
+
+Without the subscription you get `wrong_phase`. The same applies during load and shutdown and in live, provider, service and suggestion calls. A command that reports failure discards the batch even if the request returned a number.
 
 ## Blocks
 
@@ -241,6 +298,7 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `block_get(world, pos)` | The block state at a position, from the world as it is while the call runs. In `mob_ai`'s `sense` that's as it was before any entity moved this tick, in `act` as it is when the mob's turn begins, with what earlier turns changed, and in a `combat` call as it is at the hit. Above and below the world it's `minecraft:void_air`. | `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
+| `block_conditions(world, pos)` | The block state, biome, temperature, downfall and suffocation rule at this position. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Sets the block state at a position, as vanilla's `setBlock` does with `flags`, once the call has succeeded. See [When blocks are set](#when-blocks-are-set). | `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag. `out_of_region` for another world or a position outside the calling region. `not_found` where its chunk isn't fully loaded. `budget_exceeded` past 32,768 blocks in one call, its services' included. `stale_handle` for a world that isn't loaded. `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. |
 | `block_decay_leaves(world, pos, state)` | Queues a natural tick for nonpersistent leaves at distance 7. The state must still match when the write runs. Normal guards, tick rules and drops apply. Asked for while the chunks get their random ticks, it runs after them. | The same as `block_set`. |
 | `blocks_read(world, box)` | Every state in a `BlockBox`, both corners included, as little-endian `u32`s in Y, then Z, then X order, so X changes fastest. At most 4,096 blocks, such as a 16 by 16 by 16 cube. Each block as `block_get` reads it. | `bad_argument` for more than 4,096 blocks or a side the wrong way round. `out_of_region` for another world or a box reaching a chunk outside the calling region. `not_found`, with nothing read, where a chunk in the box isn't fully loaded. `stale_handle` for a world that isn't loaded. `wrong_phase` in a permission provider's call. |
@@ -248,6 +306,21 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_read(world, pos)` | A block entity's NBT, as `/data get block` shows it. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
+
+### Biome, climate and suffocation at a block
+
+Since API 1.144, `RegionCtx` and `ServerCtx` can read [`BlockConditions`](api/types.md#blockconditions) from a full chunk. `ChunkView.biome` samples every fourth block on each axis. `block_conditions` reads the resolved biome at the exact coordinates, including changes from `fillbiome`. A region call sees the applied block until its queued writes take effect.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` uses this world's sea level. `downfall` can be zero even when the read succeeds. Missing climate data gives `not_found`. `suffocating` follows the block's current rule, including a shulker box's lid. An entity's position and immunity still determine whether it takes damage. If a server call gets `conflict` after a write, read again once the change has taken effect.
 
 ### Placed banners
 
@@ -307,6 +380,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 
 `pulse_effects()` shows what a pulse would give. It cannot tell whether a beam is clear or who received an effect. Tier zero or a missing primary gives an empty list. Only tier four uses the second choice. Repeating the primary raises its `amplifier` from 0 to 1. A distinct secondary follows the primary. Each effect lasts `ticks` game ticks. `Beacon.decode(bytes)` reads one saved `minecraft:beacon` compound up to 1 MiB. Missing or unsupported powers become `none`. An absent `Levels` means zero and a malformed tier gives `bad_layout`.
 
+## Saved machine state
+
+`Machine.read` reads one saved block entity in this region, or on the server with `whole_world`. It leaves the menu and inventory alone.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` covers furnaces, blast furnaces and smokers. `progress` holds fuel ticks left, cooking ticks spent and both totals. `fuel_speed` belongs to the current fuel. `recipes_used` keeps counts by recipe ID until the result is taken. A stored zero differs from a missing key.
+- `HopperState.cooldown` delays transfers while positive. A new hopper can have −1. `Crafter` gives the remaining animation ticks, the trigger flag and which of the nine slots are disabled in row order. Only a value of 1 sets `triggered`. Repeated or out-of-range indices in `disabled_slots` have no effect. Slots with items stay enabled.
+- `Jukebox` keeps the record ID and playlist position (−1 if absent). `elapsed` is a saved tick count. Zero means the start of a song. A stopped record can have no timer. Without a record, `ticks_since_song_started` is ignored.
+- `Hive` includes every saved occupant of a hive or nest, their entity IDs and timers, and the optional flower position. The minimum stay alone cannot predict when a bee will leave. `flower_pos` accepts a numeric list or array.
+
+`Machine.decode(bytes)` takes one saved NBT compound up to 1 MiB. An unsupported block entity gives `bad_argument`, malformed fields give `bad_layout` and excess size gives `budget_exceeded`. Later versions may add more `Machine` cases.
+
 ## What a block is like
 
 These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.39, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.
@@ -315,8 +409,11 @@ These say what a block state is like wherever it's placed, for vanilla's blocks 
 | --- | --- | --- |
 | `block_info(state)` | A [`BlockInfo`](api/types.md#blockinfo): the block, its hardness and blast resistance, the light it gives off and takes, its fluid and block entity, how it burns, its sturdy faces, what a piston does to it, the item that places it, how slippery it is, its color on a map, and `BLOCK_FLAG_` bits such as solid, replaceable, falling or needing a tool. | `bad_argument` for a number that isn't a state. `wrong_phase` during the load. |
 | `block_shape(state, kind)` | The boxes of its collision, for `BLOCK_SHAPE_KIND_COLLISION`, or of the outline a player points at, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes each, and none for an empty shape. | The same, and `bad_argument` for another kind. |
+| `block_traits(state)` | Since API 1.176, what a block asks of a piston, its sounds, and which faces hold up a lantern or a rail. | The same as `block_info`, and `wrong_phase` until the data packs are read. |
 
 `calcite.blocks` reads the answers for you. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` and `sturdy(info, face)` take a `BlockInfo`. `collision(ctx, state)` and `outline(ctx, state)` give a list of `ShapeBox`es, and `top(boxes)` how high they reach.
+
+Fire and lava are separate questions. `catches_fire(info)` is whether fire can spread to a block, and `burns_away(info)` whether it can destroy it. A waterlogged block does neither. `lit_by_lava(info)` is whether lava nearby can set fire to it. Lava lights a chest, which fire doesn't spread to, but not a hay bale, which burns.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -335,9 +432,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks.
+`BlockTraits.read(ctx, state)` reads `block_info` and `block_traits` together. `reaction` is what the block asks of a piston and `info.push` what a piston does with it. A chest asks for nothing special and still stays put, because of its block entity. `supports(face, support)` says whether a face holds up a lever, a lantern or a rail. `sounds` has the block's sounds as the loaded data packs give them.
+
+The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks. For the shape there, see [A block where it stands](#a-block-where-it-stands).
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
+
+### Block names
+
+`block_name(ctx, state)` in `calcite.item_names` gives what players call a block, as text that each client shows in its own language. It needs API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Don't build the translation key from the block's ID. A torch, sign, head or banner on a wall goes by the name of the standing one, and clients have no text at all for a wall banner. [`id_translation_key`](api/id.md#id_translation_key) gives the right key for a block, an item or an entity type.
+
+A plugin's block gets a key in the plugin's namespace, `block.smith.deco.lamp` for `smith:deco/lamp`, which your resource pack can translate. Without a translation, players see the path in title case, `Deco Lamp`.
 
 ### Points of interest
 
@@ -371,6 +488,62 @@ Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a 
 Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
 
 It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
+### A block where it stands
+
+Since API 1.176, these calls read a block at its position, in a region or the server scope. They never load a chunk or take a missing one for air. In a permission check or a `mob_ai` call they give `wrong_phase`.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | The boxes `state` would have there, as `block_shape` gives them. Flowers are off center, and a shulker box is as open as the one there. | `bad_argument` for a state, kind or height there isn't. `not_found` where the chunk isn't full or is being unloaded. `out_of_region` outside the calling region. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Where a line meets this one block and its fluid, nearer first, and on which side. Blocks in between don't stop it. | The same, and `conflict` for a block this server call has just set. |
+| `block_signals(world, pos)` | The redstone signals on its six sides, as [`BlockSignals`](api/types.md#blocksignals). | `not_found` or `out_of_region` for any chunk within 3 blocks. `conflict` where a plugin's `block_rules` decides the power nearby. |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) bits: whether `state` could stay there, and whether it would suffocate someone. | `not_found` or `out_of_region` for any chunk within 1 block. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` goes by the collision and `bounding_box` by the outline. An open fence gate has a box but stops nobody. `collision_at` and `outline_at` list all boxes in world coordinates.
+
+For each side, `Signals` has what the block there gives this one (`received`), what it powers it with directly (`direct`), what this one gives that side (`given`) and the power of dust there (`dust`). `power()` is the strongest dust that gives it a signal, or 15 if only something else does. Blocks set earlier in the same call don't count yet, for `block_check` either.
+
+`Ray.on_block` tests one block. `Ray.first_loaded` goes through up to `limit` blocks, 256 by default, and fails at the first one it can't read, so a hit is never behind a gap. A line that crosses more than `limit` blocks fails with `bad_argument` before it reads any. Live instances use `Ray.first_block` and `Signals.live` instead. In the server scope the ray passes through blocks this call has removed. A block it has set to a non-air state stops the search with `conflict` until the change takes effect.
+
+## Reading signs
+
+`Sign.read(ctx, world, pos)` reads a loaded sign or hanging sign in this region, or on the server with `whole_world`. `Sign.decode(ctx, bytes)` reads one saved compound up to 1 MiB in any `Ctx`. The snapshot includes `hanging`, `waxed` and `allow_op_features`. Both `front` and `back` give the dye `color`, `glowing`, four `messages` and optional `filtered_messages`. Each line keeps the original `component` and its `plain` text.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+In `player_sign_command`, `SignView.for_command` reads the clicked side again before each command. An earlier command may have changed the sign. If it removed the sign, the call returns `none` and the remaining commands can still run. The event omits the player’s filtering preference. The saved flags grant no rights. Changing the command still requires `console`.
+
+`Sign.filtered_side(front)` gives the same view from a snapshot. `filtered_lines` always has four lines. `has_filtered_copy` is true only when this side has a valid `filtered_messages` list. If the list is missing or malformed, all four lines come from this side’s `messages`.
 
 ## Campfires
 
@@ -653,7 +826,7 @@ Read pages with `read_changes` and store each before you read on from its `next`
 
 Each world has a log of its own, with its own numbers, and it isn't saved. A new one begins when the server starts, a hot restart included, when the world is loaded again, and when a plugin starts watching a world none was watching. A `next` from an earlier log gives a page from the oldest change kept, with `missed` set to `MISSED_UNKNOWN`, even if the plugin had read everything. A plugin reload doesn't begin a new log. `on_unload` can't read the log, and `"server_stopping"` only can for a plugin with `whole_world`, so if nothing may be lost, read to the end in `"tick_end"` and store with each page whether its `waiting` was 0. After a restart, that tells whether the plugin was behind. What changed after its last read, as players left and the server stopped, isn't kept for any plugin.
 
-`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
+`Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. A cell with several biomes gets back only the one in its lowest corner. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
 
@@ -1052,6 +1225,11 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, a section above or below the world, or a block state or biome number that doesn't exist. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
+| `chunk_structure_starts(chunk)` | Indexed structures that start in this chunk. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` above 65536 bytes. |
+
+Import `ChunkStarts` from `calcite.structure_starts`. Pass the handle from `chunk_at` or the current `"chunk_load"` event to `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. The snapshot gives the chunk coordinates `chunk_x` and `chunk_z` and lists `starts` in saved order. Each start has a `structure` ID, a `references` count, inclusive `bounds` and a `pieces` field of type `List<StartPiece>`. Each piece has a `kind`, empty if absent, and inclusive `bounds` as a `BlockBox`. The call skips starts without boxes and never loads chunks or follows references. Pieces can reach into other chunks. The index alone cannot tell you which blocks were placed.
+
+When you write a `ChunkSection`, each block takes its own value from `states`. The 64 entries in `biomes` sample each 4×4×4 cell at its lowest X, Y and Z. `/fillbiome` can change a single block and leave several biomes in one cell. A section write or queued biome edit fills the whole cell only if its sample changes. Each block in an unchanged or protected cell keeps its biome. A queued edit's undo row saves only the old sample and can't restore the mix.
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
 

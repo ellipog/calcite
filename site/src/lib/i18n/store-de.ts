@@ -117,7 +117,7 @@ export const STORE_DE: StoreDict = {
 		more: '+{n} weitere',
 		less: 'Weniger',
 	},
-	translation: { start: 'Ins Deutsche übersetzen', rest: 'Den Rest übersetzen', loading: 'Sprache wird vorbereitet: {n}', translating: 'Wird übersetzt…', done: 'Vom Browser übersetzt', original: 'Original anzeigen', again: 'Übersetzung anzeigen', failed: 'Die Texte konnten nicht übersetzt werden.' },
+	translation: { start: 'Ins Deutsche übersetzen', rest: 'Den Rest übersetzen', notes: 'Versionshinweise übersetzen', loading: 'Sprache wird vorbereitet: {n}', translating: 'Wird übersetzt…', partial: 'Teilweise vom Browser übersetzt', done: 'Vom Browser übersetzt', original: 'Original anzeigen', again: 'Übersetzung anzeigen', failed: 'Die Texte konnten nicht übersetzt werden.' },
 	clients: {
 		vanilla: 'Vanilla-Client',
 	},
@@ -227,6 +227,7 @@ export const STORE_DE: StoreDict = {
 		web: 'Stellt Webseiten eines Programms auf diesem Rechner unter der Adresse des Servers bereit',
 		live: 'Liest und verändert die Welt, ihre Entitäten und Spieler direkt aus dem eigenen Speicher heraus',
 		ore_settings: 'Ändert ab dem nächsten Start, wie der Server Erze verbirgt',
+		broadcast_filter: 'Liest und filtert Mitteilungen von Plugins und deren Empfänger',
 		pause_hold: 'Hält einen leeren Server am Ticken',
 	},
 	targets: {

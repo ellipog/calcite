@@ -178,6 +178,26 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## 调用服务 {#calling}
 
+在插件加载时查找服务。要跟踪之后的变更，请使用 `@on("service_change")`、`GlobalCtx`、`events` 和 `messaging`。同时匹配 `plugin` 和 `name`。通知说明注册情况，不提供句柄。请按所需的版本条件调用 `service_lookup` 查找当前服务。
+
+使用 `calcite.services` 中的 `ServiceChange.read(e)` 获取提供方、名称、版本和原因。调用 `lookup` 前先用 `matches` 检查。重新加载时，即使收到的是旧服务的移除通知，`lookup` 查找的也是新注册的服务。如果提供方不再导出同名服务，或新版本不符合要求，调用会返回 `not_found`。请处理这种情况，避免服务器将其记为一次故障。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` 查找服务，`service_call` 调用其中一个函数，类型化调用在底层也是这样做的。下面的商店在玩家运行 `/sell` 时向上面的银行存入 5 枚金币：
 
 ```calx
