@@ -53,6 +53,8 @@ Siffrorna ovan kommer från ett test med 2 500 bybor i en och samma inhägnad. N
 
 Fynd nämner ett block, till exempel `hopper`. `/profile entities` räknar även dem, under ”Top Block Entities”. Riv dem du inte behöver.
 
+Om gruvvagnar, båtar eller fallande sand sticker ut [begränsar två inställningar dem](configuration.md#lag-machines).
+
 ### Mycket av världen körs samtidigt {#much-of-the-world-running-at-once}
 
 Mobbar, grödor och redstone körs i chunkarna inom `simulation-distance` från varje spelare. Om spelarna är utspridda och ingen enskild mobb eller chunk sticker ut sänker du det i `server.properties`, till exempel från 10 till 5, och kör `/restart`. För en spelare gick testservern då från 441 aktiva chunkar till 121. `/health` visar antalet som ”ticking”. Farmar längre bort än så står stilla tills någon kommer närmare.

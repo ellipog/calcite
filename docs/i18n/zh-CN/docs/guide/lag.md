@@ -53,6 +53,8 @@ MSPT 是一刻所用的毫秒数。
 
 分析结果会给出某种方块，例如 `hopper`。`/profile entities` 也会在“Top Block Entities”下统计它们。请拆掉不需要的。
 
+如果矿车、船或下落的沙子较为突出，可用[两项设置加以限制](configuration.md#lag-machines)。
+
 ### 同时运行的世界范围太大 {#much-of-the-world-running-at-once}
 
 生物、作物和红石会在每个玩家周围 `simulation-distance` 范围内的区块中运行。如果玩家很分散，又没有哪种生物或哪个区块特别突出，请在 `server.properties` 中调低它，例如从 10 改为 5，然后运行 `/restart`。只有一个玩家时，测试服务器正在运算的区块因此从 441 个降到 121 个。`/health` 将这个数字显示为“ticking”。超出这一距离的农场会停下来，直到有人靠近。

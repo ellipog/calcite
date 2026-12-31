@@ -147,6 +147,18 @@ Cuando miles de bloques de TNT explotan a la vez, vanilla calcula cada explosió
 
 Está desactivado por defecto y no hace nada mientras el servidor graba sus entradas.
 
+## Máquinas de lag {#lag-machines}
+
+Algunas máquinas se construyen para ralentizar un servidor, y algunas granjas lo hacen sin querer. Dos ajustes de `calcite.properties` limitan lo que vanilla no limita. Ambos están desactivados por defecto.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | A cuántas otras vagonetas y barcas empuja cada una en un tick. En vanilla, en un montón cada una empuja a todas las demás, así que el doble tarda cuatro veces más. `24` va bien en la mayoría de los servidores. `0` significa sin límite |
+| `falling-block-limit` | `0` | Cuántos bloques, como arena, grava y yunques, pueden estar cayendo a la vez en una dimensión. Los demás se quedan donde están hasta que otros hayan aterrizado. `5000` va bien en la mayoría de los servidores. `0` significa sin límite |
+
+- Con `vehicle-crowd-limit`, las vagonetas y barcas que superan el límite se atraviesan durante ese tick. Si hay menos en un mismo sitio, se comportan como en vanilla.
+- Con `falling-block-limit`, toda la arena acaba cayendo, solo que más tarde. Hasta llegar al límite, los bloques caen como en vanilla.
+
 ## Varios hilos {#multithreading}
 
 Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en hilos propios. Con tres procesadores o más, el servidor también reparte entre varios hilos una parte de cada tick en las dimensiones cuyos jugadores están lejos unos de otros, a unos 30 chunks o más: la aparición natural, los ticks aleatorios, como el crecimiento de los cultivos, la lluvia y la nieve. Las entidades siguen siempre en un solo hilo, así que nada cambia mientras todos estén en el mismo sitio.

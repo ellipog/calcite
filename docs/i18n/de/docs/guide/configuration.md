@@ -147,6 +147,18 @@ Wenn Tausende TNT-Blöcke gleichzeitig explodieren, berechnet Vanilla jede Explo
 
 Die Einstellung ist standardmäßig deaktiviert und hat keine Wirkung, solange der Server seine Eingaben aufzeichnet.
 
+## Lag-Maschinen {#lag-machines}
+
+Manche Maschinen sollen einen Server absichtlich ausbremsen, bei manchen Farmen passiert es aus Versehen. Zwei Einstellungen in `calcite.properties` begrenzen, wofür Vanilla keine Grenze hat. Beide sind standardmäßig deaktiviert.
+
+| Einstellung | Standard | Wirkung |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Wie viele andere Loren und Boote jedes Fahrzeug pro Tick wegschiebt. In Vanilla schiebt in einem Haufen jedes alle anderen, sodass doppelt so viele viermal so lange brauchen. Für die meisten Server eignet sich `24`. `0` hebt das Limit auf |
+| `falling-block-limit` | `0` | Wie viele Blöcke wie Sand, Kies und Ambosse in einer Dimension gleichzeitig fallen können. Weitere bleiben, wo sie sind, bis andere gelandet sind. Für die meisten Server eignet sich `5000`. `0` hebt das Limit auf |
+
+- Mit `vehicle-crowd-limit` bewegen sich Loren und Boote über dem Limit in diesem Tick durcheinander hindurch. Kleinere Ansammlungen verhalten sich wie in Vanilla.
+- Mit `falling-block-limit` fällt der gesamte Sand weiterhin, nur später. Bis zum Limit fallen Blöcke wie in Vanilla.
+
 ## Multithreading {#multithreading}
 
 Eigene Threads generieren, beleuchten, laden und speichern Chunks und kodieren und komprimieren Pakete. Ab drei Prozessoren verteilt der Server außerdem einen Teil jedes Ticks auf mehrere Threads, wenn die Spieler in einer Dimension weit voneinander entfernt sind, etwa 30 Chunks oder mehr. Das betrifft das natürliche Spawnen, zufällige Ticks wie das Wachsen von Feldfrüchten sowie Regen und Schnee. Entitäten laufen in jedem Fall auf einem Thread. Solange alle am selben Ort sind, ändert sich also nichts.

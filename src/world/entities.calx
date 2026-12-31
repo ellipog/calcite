@@ -3422,6 +3422,12 @@ pub struct Entities {
     /// Whether the world's features have `minecart_improvements`, so its minecarts move as
     /// `NewMinecartBehavior` has them, and its game rule `max_minecart_speed` (CAL-315).
     pub carts_experimental: bool = false
+    /// `vehicle-crowd-limit`: the most other minecarts and boats each one pushes, or is held up by,
+    /// in a tick, 0 for no limit (D3037).
+    pub vehicle_crowd: i32 = 0
+    // With it, the sections packed with minecarts and boats, and what else was in each as the tick
+    // began, `note_crowds`.
+    crowds: Map<i64, List<i32>> = Map<i64, List<i32>>()
     pub max_cart_speed: i32 = 8
     pub mob_griefing: bool = true
     /// The kinds of mob in `#wither_friends` as the packs have it now, and whether players are,
@@ -7809,6 +7815,9 @@ impl Entities {
         var others = List<usize>()
         // Where any that one of them holds the leash of may be.
         var leads: Aabb? = none
+        // Projectiles, items and orbs count only as what a leash is tied to, so with none tied to
+        // anything about, a crowd of them that dispensers let go isn't gone through for each.
+        let small_too = if let about = front.reach() { not self.leash_holders(about).is_empty() } else { false }
         for key in front.sections {
             let sec = self.sections.find(key) else continue
             if not self.chunk_accessible(section_chunk(key).pack()) {
@@ -7820,6 +7829,13 @@ impl Entities {
                 }
                 let idx = self.resolve_section_idx(id, cached_idx) else continue
                 let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                if not small_too {
+                    let small = match e.value! {
+                        Entity.Item(_) | Entity.Orb(_) | Entity.Arrow(_) | Entity.Thrown(_) => true,
+                        _ => false,
+                    }
+                    if small { continue }
+                }
                 let bounds = box_of(e.value!)
                 if not front.meets(bounds) {
                     continue
@@ -7852,14 +7868,7 @@ impl Entities {
         var shearables = List<Shearable>()
         let area = leads else return (blockers, wearers, shearables)
         // Looked for once, so many in front of dispensers don't each go through a crowd.
-        var holders = Set<i32>()
-        for id in self.found(area, -1, 8 | BOATS) {
-            let idx = self.at.get(id) else continue
-            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-            if let h = self.leash_held_near(e.value!) {
-                holders.insert(h)
-            }
-        }
+        let holders = self.leash_holders(area)
         if not holders.is_empty() {
             near.extend(others)
         }
@@ -7870,6 +7879,19 @@ impl Entities {
             }
         }
         return (blockers, wearers, shearables)
+    }
+
+    // What holds the leashes of the mobs and boats in `area`, near enough to be cut loose from.
+    fn leash_holders(self, area: Aabb) -> Set<i32> {
+        var holders = Set<i32>()
+        for id in self.found(area, -1, 8 | BOATS) {
+            let idx = self.at.get(id) else continue
+            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+            if let h = self.leash_held_near(e.value!) {
+                holders.insert(h)
+            }
+        }
+        return holders
     }
 
     /// A dispenser's chest put on the donkey or llama `id`, `take_chest` (CAL-378).
@@ -8293,6 +8315,117 @@ impl Entities {
 
     /// Whether the entity `id` is here and a boat or a raft (CAL-315).
     /// Whether the entity `id` is a minecart here (CAL-315).
+    /// Finds the sections packed with minecarts and boats, for `crowd_found` this tick.
+    pub fn note_crowds(mut self) {
+        self.crowds.clear()
+        if self.vehicle_crowd <= 0 { return }
+        for (key, sec) in self.sections {
+            if sec.len() < CROWDED_SECTION { continue }
+            var others = List<i32>()
+            for (id, _) in sec {
+                if id != i32.MIN and not self.is_cart(id) and not self.is_boat(id) { others.push(id) }
+            }
+            if others.len() * 2 < sec.len() { self.crowds.insert(key, others) }
+        }
+    }
+
+    // `found`, as the minecart or boat `except` looks for what it pushes or is held up by, with no
+    // more minecarts and boats than `vehicle_crowd`, where that's set, others for each that looks. In
+    // a section packed with them it stops at the last it wants, and looks at what else was there as
+    // the tick began apart.
+    fn crowd_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        if self.vehicle_crowd <= 0 { return self.found(b, except, kinds) }
+        let (x0, x1, z0, z1) = (section(b.min_x - 2.0), section(b.max_x + 2.0), section(b.min_z - 2.0), section(b.max_z + 2.0))
+        let (y0, y1) = (section(b.min_y - 4.0), section(b.max_y))
+        let plain = (self.running == none or self.commanding) and (self.commanding or (self.at.reader == none and self.shot_cause == none))
+        if self.crowds.is_empty() or not plain or not self.thrown_off.is_empty() or i64(x1) - i64(x0) > 3 or i64(z1) - i64(z0) > 3 or i64(y1) - i64(y0) > 3 {
+            return self.crowd(self.found(b, except, kinds), except)
+        }
+        let most = usize.wrap(self.vehicle_crowd)
+        var out = List<i32>()
+        var vehicles = 0usize
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if not self.chunk_accessible(ChunkPos { x: x, z: z }.pack()) { continue }
+                for y in y0..=y1 {
+                    let key = pack(x, y, z)
+                    let sec = self.sections.find(key) else continue
+                    let packed = self.crowds.contains(key)
+                    let first = if packed { crowd_start(except, sec.len()) } else { 0usize }
+                    for n in 0..sec.len() {
+                        if packed and vehicles == most { break }
+                        let (id, cached) = sec[(first + n) % sec.len()]
+                        if id == i32.MIN or id == except { continue }
+                        if self.players_in.contains(id) {
+                            if not packed and (kinds & PLAYERS) != 0 { out.push(id) }
+                            continue
+                        }
+                        let idx = self.resolve_section_idx(id, cached) else continue
+                        let (kind, box) = self.kind_and_box(idx) else continue
+                        let vehicle = kind == CARTS or kind == BOATS
+                        if (kinds & kind) == 0 or (vehicle and vehicles == most) or (packed and not vehicle) { continue }
+                        if not b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) { continue }
+                        if vehicle { vehicles += 1 }
+                        out.push(id)
+                    }
+                    let apart = self.crowds.find(key) else continue
+                    for id in apart {
+                        if id == except { continue }
+                        if self.players_in.contains(id) {
+                            if (kinds & PLAYERS) != 0 { out.push(id) }
+                            continue
+                        }
+                        let idx = self.at.get(id) else continue
+                        let (kind, box) = self.kind_and_box(idx) else continue
+                        if (kinds & kind) != 0 and b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) { out.push(id) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // The kind of the entity at `idx`, `MOBS`, `BOATS` or `CARTS`, 0 for any other, and its box.
+    fn kind_and_box(self, idx: usize) -> (i32, Aabb)? {
+        if self.reads_hot(idx) and self.hot[idx].valid {
+            let h = self.hot[idx]
+            return some((h.kind_bit, Aabb { min_x: h.min_x, min_y: h.min_y, min_z: h.min_z, max_x: h.max_x, max_y: h.max_y, max_z: h.max_z }))
+        }
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        let kind = match e.value! {
+            Entity.Mob(_) => 8,
+            Entity.Boat(_) => BOATS,
+            Entity.Cart(_) => CARTS,
+            _ => 0,
+        }
+        return some((kind, box_of(e.value!)))
+    }
+
+    // `found` by `except` with no more minecarts and boats than `vehicle_crowd`. What else it found stays.
+    fn crowd(self, found: own List<i32>, except: i32) -> List<i32> {
+        let most = usize.wrap(self.vehicle_crowd.max(0))
+        if most == 0usize or found.len() <= most { return found }
+        var out = List<i32>()
+        var vehicles = 0usize
+        let first = crowd_start(except, found.len())
+        for n in 0..found.len() {
+            let id = found[(first + n) % found.len()]
+            if self.is_cart(id) or self.is_boat(id) {
+                if vehicles == most { continue }
+                vehicles += 1
+            }
+            out.push(id)
+        }
+        return out
+    }
+
+    /// How many blocks are falling.
+    pub fn falling_live(self) -> usize {
+        var n = self.compact_live
+        for h in self.hot { if h.valid and h.kind_bit == FALLING { n += 1 } }
+        return n
+    }
+
     pub fn is_cart(self, id: i32) -> bool {
         let i = self.at.get(id) else return false
         let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
@@ -25825,7 +25958,7 @@ impl Entities {
         }
         let mine = self.thing_team(id)
         if rideable and vx * vx + vz * vz >= 0.01 {
-            for other in self.found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
+            for other in self.crowd_found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
                 if self.players_in.contains(other) {
                     for p in players {
                         if p.id != other {
@@ -25865,7 +25998,7 @@ impl Entities {
             }
             return
         }
-        for other in self.found(hit, id, CARTS) {
+        for other in self.crowd_found(hit, id, CARTS) {
             if self.skip_push(other, x, z, true) { continue }
             if riders.contains(other) {
                 continue
@@ -26607,7 +26740,7 @@ impl Entities {
     fn boat_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, near: Aabb, steered: bool, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
         let mine = self.thing_team(id)
         let here = self.read_at(id, |b| (b.x, b.z))
-        for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
+        for other in self.crowd_found(near, id, 8 | BOATS | CARTS | PLAYERS) {
             if let (x, z) = here {
                 if self.skip_push(other, x, z, false) { continue }
             }
@@ -26983,7 +27116,7 @@ impl Entities {
         let id = b.id
         let root = self.root_vehicle(id)
         var out = List<Aabb>()
-        for other in self.found(area, id, 8 | BOATS | CARTS) {
+        for other in self.crowd_found(area, id, 8 | BOATS | CARTS) {
             let i = self.at.get(other) else continue
             // A boat or minecart that rides nothing, by its hot row alone.
             if self.reads_hot(i) {
@@ -37357,6 +37490,27 @@ impl Entities {
         self.shown_after.push(heard)
     }
 
+    /// The columns the compact falling blocks are in, by `hopper_column_key`, for `piston_meets`.
+    pub fn compact_columns(self) -> OpenHashSet<i64> {
+        var out = OpenHashSet<i64>()
+        if self.compact_live == 0usize { return out }
+        for cf in self.compact_falling {
+            if cf.alive { out.insert(hopper_column_key(cf.bx, cf.bz)) }
+        }
+        return out
+    }
+
+    /// Whether `piston_push` finds anything to push or to carry along, with compact falling blocks in
+    /// the columns `falling`: where it finds nothing it does nothing.
+    pub fn piston_meets(self, p: PistonPush, boxes: List<Aabb>, top: f64, falling: OpenHashSet<i64>) -> bool {
+        if let area = push_area(boxes, p) {
+            if in_columns(area, falling) or not self.found(area, -1, PUSHED | HANGING | KNOTS | PROPS).is_empty() { return true }
+        }
+        if not p.sticky { return false }
+        let area = stuck_area(p, top)
+        return in_columns(area, falling) or not self.found(area, -1, PUSHED).is_empty()
+    }
+
     /// A moving piston's push, `p` (CAL-445), its shape's boxes `boxes` from its block's corner,
     /// the top of the block it moves `top`, in the tick `now`: `moveCollidedEntities`, each entity
     /// in the way, as `getEntities(null, push_area)` finds them, but those a piston ignores, as
@@ -37586,7 +37740,7 @@ impl Entities {
                 let a = unbox_stand(__sb431)
                 var it = a
                 it.level_random = self.level_random.take()
-                it.piston_effects(lf, f, t, blocks, codecs, from, mut sounds)
+                it.piston_effects(lf, f, m, t, blocks, codecs, from, mut sounds)
                 self.level_random = it.level_random.take()
                 let griefing = self.mob_griefing
                 let marker = it.marker()
@@ -37983,7 +38137,7 @@ impl Entities {
                         it.acted = late
                         it.acted_after = late_after
                     }
-                    self.shove_keep_cart_acted(id, bb, cart_riders, lf, f, mut blocks, codecs, it, mut sounds, leave_bed)
+                    self.shove_keep_cart_acted(id, bb, cart_riders, lf, f, m, mut blocks, codecs, it, mut sounds, leave_bed)
                     self.keep_blasts(id, mut it, sounds.len())
                     it.acted.clear()
                     it.acted_after.clear()
@@ -38035,7 +38189,7 @@ impl Entities {
                         it.acted_after.clear()
                         vehicle_removed = some((bb2, true, acted, acted_after, rem))
                     } else {
-                        self.shove_keep_cart_acted(id, bb2, cart_riders, lf, f, mut blocks, codecs, it, mut sounds, leave_bed)
+                        self.shove_keep_cart_acted(id, bb2, cart_riders, lf, f, m, mut blocks, codecs, it, mut sounds, leave_bed)
                         self.keep_blasts(id, mut it, sounds.len())
                         it.acted.clear()
                         it.acted_after.clear()
@@ -38095,7 +38249,7 @@ impl Entities {
     // Flushes a shoved minecart's `acted`, running `PassedFall` synchronously for non-player
     // passengers while they are still at their pre-shove position (before a later iteration of
     // `piston_push`/`lid_push` moves the passenger itself, CAL-1464).
-    fn shove_keep_cart_acted<B: CollisionBlocks + Warding, S: Wearing>(mut self, id: i32, bb: Aabb, riders: List<i32>, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, it: Minecart, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+    fn shove_keep_cart_acted<B: CollisionBlocks + Warding, S: Wearing>(mut self, id: i32, bb: Aabb, riders: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, codecs: S, it: Minecart, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         var kept = List<Acted>()
         var kept_after = List<usize>()
         for k in 0..it.acted.len() {
@@ -38106,7 +38260,7 @@ impl Entities {
                         kept.clear()
                         kept_after.clear()
                     }
-                    self.shove_pass_fall(lf, f, mut blocks, codecs, FallShare.new(riders.copy(), pf, pm, ps), mut sounds, leave_bed)
+                    self.shove_pass_fall(lf, f, m, mut blocks, codecs, FallShare.new(riders.copy(), pf, pm, ps), mut sounds, leave_bed)
                     continue
                 }
             }
@@ -38135,7 +38289,7 @@ impl Entities {
     // (CAL-1464), so fall sounds play at the passenger's pre-shove position before subsequent
     // pushed entities move in the same `piston_push`/`lid_push` loop. What's left is kept in a list, as a
     // call for each on top of the other would run out of stack in a tall group (CAL-3050).
-    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: mut B, codecs: S, share: own FallShare, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+    fn shove_pass_fall<B: CollisionBlocks + Warding, S: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, codecs: S, share: own FallShare, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         var left = List<FallShare>()
         left.push(share)
         while let next = left.pop() {
@@ -38160,7 +38314,7 @@ impl Entities {
                     mob.difficulty = self.difficulty
                     mob.level_random = self.level_random.take()
                     var wake_ctx = self.take_wake_ctx(leave_bed)
-                    mob.passed_fall_in(lf, f, mut blocks, codecs, fell, modifier, stalagmite, mut sounds, mut self, mut wake_ctx)
+                    mob.passed_fall_in(lf, f, m, mut blocks, codecs, fell, modifier, stalagmite, mut sounds, mut self, mut wake_ctx)
                     self.path_types = some(wake_ctx.cache)
                     self.level_random = mob.level_random.take()
                     var kept = List<Shown>()
@@ -43958,7 +44112,37 @@ pub struct DispenserFronts {
     sections: OpenHashSet<i64> = OpenHashSet<i64>()
 }
 
+// Where among `count` the entity `id` starts to look for those it pushes. Were it the first for all, a
+// whole pile would push the same few, and fling them out of the world.
+fn crowd_start(id: i32, count: usize) -> usize {
+    return usize(u32.wrap(id).wrapping_mul(2654435761u32) >> 7) % count.max(1)
+}
+
+// How many entities a section has for it to be one `crowd_found` looks through apart.
+const CROWDED_SECTION: usize = 64
+
+// Whether `b` is over one of `columns`, by `hopper_column_key`.
+fn in_columns(b: Aabb, columns: OpenHashSet<i64>) -> bool {
+    if columns.is_empty() { return false }
+    for x in i32.saturate(b.min_x.floor())..=i32.saturate(b.max_x.floor()) {
+        for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
+            if columns.contains(hopper_column_key(x, z)) { return true }
+        }
+    }
+    return false
+}
+
 impl DispenserFronts {
+    // A box about the `leash_area` of any small entity `meets` may be true of; none with no dispensers.
+    fn reach(self) -> Aabb? {
+        var out: Aabb? = none
+        for p in self.places {
+            let b = Aabb { min_x: f64(p.x) - 20.0, min_y: f64(p.y) - 20.0, min_z: f64(p.z) - 20.0, max_x: f64(p.x) + 21.0, max_y: f64(p.y) + 21.0, max_z: f64(p.z) + 21.0 }
+            out = some(if let had = out { had.minmax(b) } else { b })
+        }
+        return out
+    }
+
     pub fn of(places: List<BlockPos>) -> DispenserFronts {
         var out = DispenserFronts()
         for p in places {
