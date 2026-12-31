@@ -580,28 +580,48 @@ fn capped_replay(dir: String, plugins: String) {
     }
 }
 
+const CAPPED_TRIES: i32 = 5
+
+// The routes and clocks of a recording where the Wasmtime layer `nexts` is stopped at its caller's
+// cap as it stalls. Its stall, 500 ms, is past the 400 ms it may wait, but what the machine held its
+// thread back for is taken off that, and under a processor quota Linux now and then counts a whole
+// sleep as such a wait. Then it has time left and goes on, so it's recorded again. Where the cap
+// doesn't hold, it goes on each time (CAL-3602).
+fn wasm_capped_record(dir: String, folder: String) -> (List<u8>, List<u8>) {
+    var went_on = List<String>()
+    for i in 1..=CAPPED_TRIES {
+        var live = mob_host(dir.copy(), folder.copy(), "wasm-cap-record-{i}", 1000, 1000, false, false, wasm: true)
+        refused(live.take_notices(), "wasm-cap-record")
+        let layers = zombie_layers(live)
+        assert(layers.len() == 3 and live.plugins[layers[1].slot].runtime == "wasm", "expected three layers with a Wasmtime wrap in the middle")
+        live.bindings.stall_ns = 500000000
+        live.record_routes()
+        live.record_clocks()
+        live.new_tick()
+        let out = sense_down(mut live, layers, 2)
+        let notices = live.take_notices()
+        assert(out.fault == none and out.code() == 0 and faults(notices).is_empty(), "the caller cap faulted: {said(notices)}")
+        let stopped_at = logs_of(notices, "nexts")
+        let reached = host_calls(live, "core")
+        let routes = live.take_routes()
+        let clocks = live.take_clocks()
+        live.shutdown()
+        if stopped_at == ["before stall"] and reached == 1 {
+            if not went_on.is_empty() { println("the stalled layer went on {went_on.len()} times first") }
+            return (routes, clocks)
+        }
+        went_on.push(said(notices))
+    }
+    panic("the recording reached the nested handoff each of {CAPPED_TRIES} times: {went_on.join("\n")}")
+}
+
 fn wasm_capped_replay(dir: String, plugins: String) {
     let folder = join(plugins, "capped-wasm")
     if not is_dir(folder.copy()) {
         println("no Wasmtime layer fixture, skipped the caller-capped replay")
         return
     }
-    var live = mob_host(dir.copy(), folder.copy(), "wasm-cap-record", 1000, 1000, false, false, wasm: true)
-    refused(live.take_notices(), "wasm-cap-record")
-    let layers = zombie_layers(live)
-    assert(layers.len() == 3 and live.plugins[layers[1].slot].runtime == "wasm", "expected three layers with a Wasmtime wrap in the middle")
-    live.bindings.stall_ns = 500000000
-    live.record_routes()
-    live.record_clocks()
-    live.new_tick()
-    let out = sense_down(mut live, layers, 2)
-    let notices = live.take_notices()
-    let before = logs_of(notices, "nexts")
-    assert(out.fault == none and out.code() == 0 and faults(notices).is_empty(), "the caller cap faulted: {said(notices)}")
-    assert(before == ["before stall"] and host_calls(live, "core") == 1, "the recording reached the nested handoff: {said(notices)}")
-    let routes = live.take_routes()
-    let clocks = live.take_clocks()
-    live.shutdown()
+    let (routes, clocks) = wasm_capped_record(dir.copy(), folder.copy())
 
     var control = mob_host(dir.copy(), folder.copy(), "wasm-cap-control", 1000, 1000, false, false, wasm: true)
     refused(control.take_notices(), "wasm-cap-control")
@@ -623,7 +643,7 @@ fn wasm_capped_replay(dir: String, plugins: String) {
     let again = zombie_layers(back)
     let replayed = sense_down(mut back, again, 2)
     let replay_notices = back.take_notices()
-    assert(replayed.fault == none and replayed.code() == out.code() and faults(replay_notices).is_empty() and logs_of(replay_notices, "nexts") == before and host_calls(back, "core") == 1,
+    assert(replayed.fault == none and replayed.code() == 0 and faults(replay_notices).is_empty() and logs_of(replay_notices, "nexts") == ["before stall"] and host_calls(back, "core") == 1,
         "the replay did not stop before the nested handoff: {said(replay_notices)}")
     assert(back.routes_unmatched() == (0, 0) and back.clocks_unmatched() == (0, 0), "the layer replay left unmatched verdicts")
     back.shutdown()
