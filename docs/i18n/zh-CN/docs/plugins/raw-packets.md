@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 字段缺失或格式错误时以 `bad_layout` 失败，文本不是 UTF-8 时以 `bad_utf8` 失败。客户端可以发送任何内容，因此请在处理函数中捕获这些错误，丢弃该负载并返回 0。返回负状态会计为一次故障，故障过多时插件会被停用。`count` 会拒绝剩余字节装不下的列表；请传入每个元素最少占用的字节数，例如 long 用 `count(8)`。如果还有剩余字节，`finish` 会失败。配置任务后续调用的原始输入以通道名开头，可用 `text` 读取。`NetPayload.TaskReply` 已经把通道和内容分开。这里没有物品堆、文本组件和注册表条目的读取方法。
 
+用 `try r.nbt()` 读取无名 NBT 标签，用 `try w.nbt(value)` 写入。值的类型为 `std.nbt.Tag?`，`none` 对应单个零。在模组中，`FriendlyByteBuf.readNbt()` 只接受复合标签或 `none`，`ByteBufCodecs.TAG` 接受任何标签，但不接受 `none`。每个字段最多允许 65536 字节、4096 个标签和 32 层嵌套容器，混合列表的包装结构也计入限制。标签格式错误或超出这些限制时，`r.nbt()` 以 `bad_layout` 失败，读取位置不变。标签无法写入时，`w.nbt` 以 `bad_argument` 失败，不追加任何内容。
+
 ## 配置任务 {#configuration-tasks}
 
 `config_task_register(name)` 在加载时注册任务。登录时，连接会在注册表同步后按注册顺序执行所有任务，并等待每个任务完成。

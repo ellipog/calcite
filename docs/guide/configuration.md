@@ -155,6 +155,18 @@ When thousands of TNT go off together, vanilla works out every explosion in the 
 
 It's off by default, and does nothing while the server records its inputs.
 
+## Lag machines
+
+Some machines are built to slow a server down, and some farms do it by accident. Two settings in `calcite.properties` limit what vanilla has no limit for. Both are off by default.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | How many other minecarts and boats each one pushes in a tick. In vanilla, every one in a pile pushes all the others, so twice as many take four times as long. `24` suits most servers. `0` means no limit |
+| `falling-block-limit` | `0` | How many blocks, such as sand, gravel and anvils, can be falling in a dimension at once. More stay where they are until others have landed. `5000` suits most servers. `0` means no limit |
+
+- With `vehicle-crowd-limit`, minecarts and boats past the limit pass through each other for that tick. Fewer in one place act as in vanilla.
+- With `falling-block-limit`, all the sand still falls, only later. Until the limit is reached, blocks fall as in vanilla. A stalactite that falls while the limit is reached may break into pieces, and each drops an item.
+
 ## Multithreading
 
 Chunks are generated, lit, loaded and saved, and packets encoded and compressed, on threads of their own. With three processors or more, the server also spreads part of each tick over several threads in a dimension whose players are far apart, about 30 chunks or more: natural spawning, random ticks such as crops growing, rain and snow. Entities tick on one thread either way, so nothing changes while everyone is in one place.

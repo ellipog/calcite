@@ -301,6 +301,7 @@ import server.ore_settings.{OreJob, write_ores}
 import server.i18n.{ore_settings_failed}
 import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started, stall_kept, stall_not_kept}
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
+import server.profile_summary.{save_summary}
 import server.threads.{FlushSavers, here as thread_plan}
 import server.sending.{ChunkReveal, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, encode_pending, unsaid_reason, written as write_encoded}
 import world.anti_xray.{Scratch as HideScratch}
@@ -16062,9 +16063,11 @@ impl Network {
         let snap = self.profile_snapshot()
         let res = self.profiler.finish(self.now, snap, some(false), some(true)) else return none
         match write_bytes(path.copy(), res.json.to_bytes()) {
-            ok => return some(path),
+            ok => {},
             err(_) => return none,
         }
+        save_summary(path, res.json)
+        return some(path)
     }
 
     /// Whether a restart that was asked for may begin. While players configure again for a plugin's new
@@ -28005,6 +28008,11 @@ impl Network {
             self.levels[d].runs_commands = true
             // As the functions `schedule` had due may have changed them (CAL-802).
             self.relend_world()
+            self.levels[d].falls_left = -1
+            if self.world.settings.falling_block_limit > 0 {
+                let falling = if let held = self.entities[d] { if let es = held.value { es.list.falling_live(self.levels[d]) } else { 0usize } } else { 0usize }
+                self.levels[d].falls_left = i32.wrap(usize.wrap(self.world.settings.falling_block_limit).saturating_sub(falling))
+            }
             self.levels[d].start_block_ticks()
             var due_by_region = List<(u32, u64)>()
             if self.weather_loan_audit { self.count_due(d, self.levels[d].due_block_ticks(), mut due_by_region) }
@@ -39089,7 +39097,7 @@ impl Network {
         self.refresh_entity_place(d)
     }
 
-    /// Count of successful in-place `try_hopper_pull` fast-path transfers on level `d`.
+    /// Count of `try_hopper_pull`s on level `d` done in place, whether or not one moved an item.
     pub fn hopper_pull_fast_hits(self, d: usize) -> u64 {
         return self.levels[d].hopper_pull_fast_hits
     }
@@ -45226,7 +45234,10 @@ impl Network {
             all = self.pass_fall_left(all, d, left)
         } else if let f = self.block_facts(d) {
             let counted = self.levels[d].counted_at(f, ask.state, ask.x, ask.y, ask.z)
-            if let (fell, modifier, stalagmite) = fall_taken(f, MovementStates.new(f), ask.amount, counted) {
+            let m = self.movement.take() ?? MovementStates.new(f)
+            let taken = fall_taken(f, m, ask.amount, counted)
+            self.movement = some(m)
+            if let (fell, modifier, stalagmite) = taken {
                 all = self.pass_fall(all, d, id, fell, modifier, stalagmite)
             }
         }
@@ -57031,6 +57042,56 @@ impl Network {
         return holds
     }
 
+    // `entity_condition_cached` of the player, whose context `given` one trigger's conditions share,
+    // so what they read of the player isn't copied for each of the thousands a data pack may have.
+    // What `condition` asks beyond it is given for its test alone, but for the scores, which stay,
+    // as nothing changes them till the trigger has gone over its criteria.
+    fn held_condition(mut self, con: Connection, d: usize, loot: Loot, f: Facts, condition: Tag, given: mut LootParams, reqs: CondReqs) -> bool {
+        let own_context = reqs.completion != none or reqs.asks.data or reqs.asks.components or reqs.asks.related or reqs.asks.looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty()
+        if own_context or given.this == none {
+            let me = given.this else return false
+            return self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy())
+        }
+        if reqs.scores and not given.scores_given {
+            given.scores_given = true
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    given.scores.push((holder.copy(), objective.copy(), s.value))
+                }
+            }
+        }
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                given.this = some(self.player_asked_of(con, me, reqs.asks))
+            }
+        }
+        var missing = List<String>()
+        var random = self.levels[d].lend_level_random()
+        let holds = condition_holds(loot, f, self.levels[d], mut random, condition, given, mut missing)
+        self.levels[d].give_back_level_random(random)
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                var e = me
+                e.slots = none
+                e.stats = none
+                e.recipes = none
+                e.advancements = none
+                given.this = some(e)
+            }
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return holds
+    }
+
+    // The context `held_condition` tests the player's conditions in, their entity and the clocks as
+    // they are now, or none where the player can't be read.
+    fn held_context(mut self, con: Connection, d: usize) -> LootParams? {
+        let raw = self.looted(con) else return none
+        return some(LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: self.teamed(some(raw)), clocks: self.clock_totals(d) })
+    }
+
     fn simple_trigger_plan(mut self, loot: Loot, trigger: str, entries: JavaHashMap<Listener, Shared<List<u8>>>) -> Shared<SimpleTriggerPlan> {
         self.fit_conditions(loot)
         if let found = self.simple_trigger_plans.find(trigger) {
@@ -57096,9 +57157,8 @@ impl Network {
         struct_checked: mut bool,
         cur_no_structs: mut bool,
         looted_failed: mut bool,
-        cached_me: mut LootEntity?,
+        held: mut LootParams?,
         cached_looked: mut List<LootEntity>?,
-        cached_clocks: mut List<(String, i64)>?,
         matched_ord: mut List<(usize, Listener)>,
     ) {
         for (ord, key, entry) in list {
@@ -57131,33 +57191,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy()) {
                             matched_ord.push((ord, key.copy()))
                         }
-                    } else if self.entity_condition_cached(con, d, loot, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, loot, f, condition, mut given, reqs) {
                         matched_ord.push((ord, key.copy()))
                     }
                 }
@@ -57199,10 +57251,9 @@ impl Network {
                 }
             }
             var matched_ord = List<(usize, Listener)>()
-            var cached_me: LootEntity? = none
+            var held: LootParams? = none
             var looted_failed = false
             var cached_looked: List<LootEntity>? = none
-            var cached_clocks: List<(String, i64)>? = none
             var biome_checked = false
             var cur_loaded = false
             var cur_biome_id = -1
@@ -57275,7 +57326,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, dim_list,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if not plan.value.any_dim_general.is_empty() {
@@ -57283,7 +57334,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, plan.value.any_dim_general,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if matched_ord.is_empty() {
@@ -57319,10 +57370,9 @@ impl Network {
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
         var matched = List<Listener>()
-        var cached_me: LootEntity? = none
+        var held: LootParams? = none
         var looted_failed = false
         var cached_looked: List<LootEntity>? = none
-        var cached_clocks: List<(String, i64)>? = none
         var biome_checked = false
         var cur_loaded = false
         var cur_biome_id = -1
@@ -57391,33 +57441,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, given.clocks.copy()) {
                             matched.push(key.copy())
                         }
-                    } else if self.entity_condition_cached(con, d, shared.value, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, shared.value, f, condition, mut given, reqs) {
                         matched.push(key.copy())
                     }
                 }
@@ -58155,21 +58197,12 @@ impl Network {
             self.award_recipes(mut con, adv.rewards.recipes)
         }
         if let name = adv.rewards.function {
-            for f in self.library_base..self.functions_loaded {
-                if self.functions[f].id.is_named(name) {
+            if let ok(id) = Identifier.parse(name) {
+                if let f = self.library_function(id) {
                     let slot = con.conn.slot()
-                    var lent = false
-                    if slot < self.connections.len() and self.connections[slot] == none {
-                        self.put_conn(slot, con.copy())
-                        lent = true
-                    }
+                    let lent = self.lend_moved(mut con)
                     self.reward_function(slot, f)
-                    if lent {
-                        if let back = self.take_conn(slot) {
-                            con = back
-                        }
-                    }
-                    break
+                    self.take_lent(mut con, lent)
                 }
             }
         }
@@ -68625,6 +68658,8 @@ impl Network {
                 }
             }
             es.list.carts_experimental = self.world_features() & MINECART_IMPROVEMENTS != 0
+            es.list.vehicle_crowd = self.world.settings.vehicle_crowd_limit
+            es.list.note_crowds()
             es.list.max_cart_speed = self.world.game_rules.value_of(String("max_minecart_speed")) ?? 8
             es.list.mob_griefing = self.world.mob_griefing
             es.list.structures = self.structures_on
@@ -69722,6 +69757,11 @@ impl Network {
         }
         let fast = self.levels[d].fast_lava
         let now = self.levels[d].game_time
+        // Where blocks fall as compact ones, which only what meets one makes entities of.
+        var falling = OpenHashSet<i64>()
+        if let held = self.entities[d] {
+            if let es = held.value { falling = es.list.compact_columns() }
+        }
         for push in pushes {
             var lid: (Aabb, (f64, f64, f64))? = none
             var pushed: PistonPush? = none
@@ -69744,6 +69784,17 @@ impl Network {
                 }
                 self.movement = some(states)
                 players = self.piston_players_in(d, p, boxes.copy(), top)
+                // Most moving blocks have nothing in their way.
+                if not players {
+                    var in_way = true
+                    if let held = self.entities[d] {
+                        if let es = held.value { in_way = es.list.piston_meets(p, boxes, top, falling) }
+                    }
+                    if not in_way {
+                        self.send_level_events(d)
+                        continue
+                    }
+                }
             }
             if players {
                 // The players in its way moved first, the level's random and its entities theirs
@@ -69983,7 +70034,7 @@ impl Network {
                         }
                         if cf_ran > 0usize and self.profiler.active and cf_ekind >= 0 {
                             let dt = self.profiler.clock_ns() - p_cf_0
-                            self.profiler.record_actor(false, d, cf_ekind, cf_cx, cf_cz, dt)
+                            self.profiler.record_actors(false, d, cf_ekind, cf_cx, cf_cz, dt, cf_ran)
                         }
                         if let cf = cf_promoted {
                             let tag = self.falling_block_tag_with(codecs, cf.state)
@@ -70044,7 +70095,7 @@ impl Network {
                         if fs_ran > 0usize {
                             if self.profiler.active and fs_ekind >= 0 {
                                 let dt = self.profiler.clock_ns() - p_fs_0
-                                self.profiler.record_actor(false, d, fs_ekind, fs_cx, fs_cz, dt)
+                                self.profiler.record_actors(false, d, fs_ekind, fs_cx, fs_cz, dt, fs_ran)
                             }
                             if fs_dirty or not fast_es.list.is_quiet_after_tick(none) {
                                 pending_ticking = none
@@ -70064,7 +70115,7 @@ impl Network {
                         if is_ran > 0usize {
                             if self.profiler.active and is_ekind >= 0 {
                                 let dt = self.profiler.clock_ns() - p_is_0
-                                self.profiler.record_actor(false, d, is_ekind, is_cx, is_cz, dt)
+                                self.profiler.record_actors(false, d, is_ekind, is_cx, is_cz, dt, is_ran)
                             }
                             if let stop_id = item_stop {
                                 pending_ticking = some(stop_id)
@@ -112943,6 +112994,7 @@ impl Network {
         // `CriteriaTriggers.LOCATION`, every 20 of their ticks (CAL-164).
         if con.player.own_ticks % 20 == 0 {
             self.trigger_simple(mut con, "minecraft:location")
+            self.levels[con.player.dim].expect_map_loot(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
         }
         if self.tracing {
             self.trace_player(con)
@@ -141111,6 +141163,7 @@ impl Network {
                 }
             }
         }
+        for i in 0..out.len() { out[i].index() }
         return out
     }
 
@@ -143514,7 +143567,7 @@ impl Network {
         self.disown_profile()
         let snap = self.profile_snapshot()
         let res = self.profiler.finish(self.now, snap, override_share, override_local) else return
-        let saved = self.save_profile_json(res.json.copy())
+        let saved = self.save_profile(res.json.copy())
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
@@ -143530,7 +143583,8 @@ impl Network {
         }
     }
 
-    fn save_profile_json(self, json: String) -> String? {
+    // Writes the profile `json`, and beside it what it says in plain text.
+    fn save_profile(self, json: String) -> String? {
         let folder = "{self.access.server_folder()}/debug/profiling"
         let stem = "calcite-{file_stamp(self.clock)}"
         var name = "{stem}.calcite-profile.json"
@@ -143545,9 +143599,11 @@ impl Network {
         }
         let full = "{folder}/{name}"
         match write_bytes(full.copy(), json.to_bytes()) {
-            ok => return some("debug/profiling/{name}"),
+            ok => {},
             err(_) => return none,
         }
+        save_summary(full, json)
+        return some("debug/profiling/{name}")
     }
 
     // Delivers completed background profile uploads between ticks without ever blocking a tick.
@@ -166503,6 +166559,7 @@ impl Network {
             self.living_facts = some(lf)
             return none
         }
+        let m = self.movement.take() ?? MovementStates.new(f)
         var sounds = List<EntitySound>()
         var shown = List<Shown>()
         var after = List<usize>()
@@ -166514,7 +166571,7 @@ impl Network {
             // Its hurt by its share, its `combat` calls (CAL-2186).
             let lent_turn = self.lend_goal_turn(d, false, entities: entities_address(all))
             var wake_ctx = all.list.take_wake_ctx(some(write_mob_wake_bed))
-            mob.passed_fall_in(lf, f, mut self.levels[d], items, fell, modifier, stalagmite, mut sounds, mut all.list, mut wake_ctx, on)
+            mob.passed_fall_in(lf, f, m, mut self.levels[d], items, fell, modifier, stalagmite, mut sounds, mut all.list, mut wake_ctx, on)
             all.list.path_types = some(wake_ctx.cache)
             if lent_turn { self.end_goal_turn(d) }
             self.give_back_mob_random(d, mut mob, lent_random)
@@ -166533,6 +166590,7 @@ impl Network {
             mob.living.shown_after = kept_after
             all.list.give_back_mob(mob)
         }
+        self.movement = some(m)
         self.items = some(items)
         self.living_facts = some(lf)
         return some(FallShown { id: id, sounds: sounds, shown: shown, after: after })
@@ -166554,7 +166612,9 @@ impl Network {
             var stand = lent
             let before = stand.living.shown.len()
             if let (state, at) = on {
-                stand.living.held_fall(lf, f, MovementStates.new(f), self.levels[d], state, at, fell, mut sounds)
+                let m = self.movement.take() ?? MovementStates.new(f)
+                stand.living.held_fall(lf, f, m, self.levels[d], state, at, fell, mut sounds)
+                self.movement = some(m)
             } else {
                 _ = stand.living.passed_fall(lf, f, self.levels[d], fell, modifier, stalagmite, mut sounds)
             }
@@ -168520,6 +168580,21 @@ impl Network {
             return false
         }
         self.put_conn(slot, con.copy())
+        return true
+    }
+
+    // `lend_player` with nothing copied: `con` itself put back among the others, and a blank one of
+    // the same slot left in its place until `take_lent` gives it back, closing in case it's never.
+    // Whether it was lent. Until then only its slot and its plugin handle, `plugin_player`, may be
+    // read.
+    fn lend_moved(mut self, con: mut Connection) -> bool {
+        let slot = con.conn.slot()
+        if slot >= self.connections.len() or self.connections[slot] != none {
+            return false
+        }
+        var whole = Connection { conn: con.conn, codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Play, started: true, status_requested: false, last_read: self.now, accepted: con.accepted, closing: true, peer: none, address: String(), ban_ip: String(), ip: String(), login: LoginState.Accepted, login_ticks: 0, transferred: false, query_id: 0, name: none, profile: none, reason: none, tasks: List<Task>(), task: none, information: ClientInformation.default(), keep_alive_time: 0, keep_alive_pending: false, latency: 0, outbound: State.Play, player: Player() }
+        swap_values(mut whole, mut con)
+        self.put_conn(slot, whole)
         return true
     }
 

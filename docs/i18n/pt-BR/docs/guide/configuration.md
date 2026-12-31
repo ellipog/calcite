@@ -155,6 +155,18 @@ Quando milhares de TNTs explodem juntas, o vanilla calcula cada explosão no tic
 
 Vem desativada por padrão e não faz nada enquanto o servidor grava suas entradas.
 
+## Máquinas de lag {#lag-machines}
+
+Algumas máquinas são feitas para deixar o servidor lento, e algumas fazendas fazem isso sem querer. Duas configurações em `calcite.properties` limitam o que o vanilla não limita. As duas vêm desativadas por padrão.
+
+| Configuração | Padrão | O que define |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Quantos outros carrinhos e barcos cada um empurra em um tick. No vanilla, em uma pilha cada um empurra todos os outros, então o dobro leva quatro vezes mais tempo. `24` serve para a maioria dos servidores. `0` significa sem limite |
+| `falling-block-limit` | `0` | Quantos blocos, como areia, cascalho e bigornas, podem estar caindo ao mesmo tempo em uma dimensão. Os demais ficam onde estão até que outros tenham pousado. `5000` serve para a maioria dos servidores. `0` significa sem limite |
+
+- Com `vehicle-crowd-limit`, os carrinhos e barcos acima do limite passam uns pelos outros naquele tick. Em menor número no mesmo lugar, agem como no vanilla.
+- Com `falling-block-limit`, toda a areia ainda cai, só que mais tarde. Até chegar ao limite, os blocos caem como no vanilla. Uma estalactite que cai com o limite atingido pode se partir em pedaços, e cada um solta um item.
+
 ## Várias threads {#multithreading}
 
 Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em threads próprias. Com três processadores ou mais, o servidor também divide entre várias threads uma parte de cada tick nas dimensões em que os jogadores estão longe uns dos outros, a uns 30 chunks ou mais: a geração natural de mobs, os ticks aleatórios, como o crescimento das plantações, a chuva e a neve. As entidades ficam sempre em uma só thread, então nada muda enquanto todos estiverem no mesmo lugar.

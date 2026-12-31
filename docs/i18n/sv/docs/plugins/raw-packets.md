@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 Ett fält som saknas eller är felaktigt misslyckas med `bad_layout`, och text som inte är UTF-8 med `bad_utf8`. En klient kan skicka vad som helst, så fånga felen i hanteraren, släng payloaden och returnera 0. En negativ status räknas som en krasch, och för många krascher stänger av pluginen. `count` avvisar en lista som är längre än vad de återstående byten rymmer. Ange det minsta antalet byte ett element tar, till exempel `count(8)` för long-värden. `finish` misslyckas om det finns byte kvar. Den råa indatan i senare anrop till en konfigurationsuppgift börjar med kanalens namn, som `text` läser. `NetPayload.TaskReply` har redan kanalen och innehållet var för sig. Här finns ingen läsning av föremålstravar, textkomponenter eller registerposter.
 
+Läs en namnlös NBT-tagg med `try r.nbt()` och skriv den med `try w.nbt(value)`. Värdet har typen `std.nbt.Tag?`, och `none` är en ensam nolla. I modden tar `FriendlyByteBuf.readNbt()` bara emot en sammansatt tagg eller `none`, medan `ByteBufCodecs.TAG` tar emot alla taggar men inte `none`. Varje fält tillåter 65536 byte, 4096 taggar och 32 nivåer av behållare, inklusive omslagen i blandade listor. Om en tagg är felaktig eller går över gränserna misslyckas `r.nbt()` med `bad_layout`, och läsaren står kvar där den var. Om en tagg inte kan skrivas misslyckas `w.nbt` med `bad_argument` utan att något läggs till.
+
 ## Konfigurationsuppgifter {#configuration-tasks}
 
 `config_task_register(name)` registrerar en uppgift vid laddningen. Vid inloggning kör anslutningen alla uppgifter i registreringsordning efter registersynkroniseringen och väntar tills var och en är klar.

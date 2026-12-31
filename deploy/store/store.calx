@@ -2,7 +2,7 @@ module deploy.store.store
 
 import std.bytes.{from_hex, hex}
 import std.env.{args, is_elevated, variable}
-import std.fs.{FileLock, Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, read_text, real_path, remove_dir_all, remove_file, rename, set_mode, try_lock, write_text}
+import std.fs.{FileLock, Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, metadata, read_text, real_path, remove_dir_all, remove_file, rename, set_mode, try_lock, write_text}
 import std.hash.{sha256}
 import std.json.{Json}
 import std.process.{Command, Stdio, exit}
@@ -53,6 +53,7 @@ struct Store {
     recipient: String
     target: String
     keep_days: i64
+    keep_local: i64
     disk_mib: i64
     backup_hours: i64
     audience: String
@@ -224,6 +225,7 @@ fn settings(repo: String, state: String) -> Store ! String {
         bundle: try integer(e, "STORE_UPLOAD_BYTES", "134217728", 1, 134217728),
         recipient: get(e, "STORE_BACKUP_RECIPIENT"), target: target,
         keep_days: try integer(e, "STORE_BACKUP_KEEP_DAYS", "14", 1, 3650),
+        keep_local: try integer(e, "STORE_BACKUP_KEEP_LOCAL", "10", 1, 10000),
         disk_mib: try integer(e, "STORE_MIN_DISK_MIB", "10240", 1, 10000000),
         backup_hours: try integer(e, "STORE_BACKUP_MAX_HOURS", "27", 1, 720),
         audience: get(e, "STORE_CI_AUDIENCE"),
@@ -495,6 +497,30 @@ fn backup(s: Store, rev: String) ! String {
         }
     }
     println("Backup shipped: {name}")
+    try trim_local(s, target)
+}
+
+// Keeps the newest STORE_BACKUP_KEEP_LOCAL snapshots here, since a day of updates can make dozens.
+// An older one goes only if the off-host folder has it whole, and otherwise stays until it expires.
+fn trim_local(s: Store, target: String) ! String {
+    let names = match list(target.copy()) { ok(value) => value, err(e) => fail "list backups: {e}" }
+    var stamps: List<i64> = []
+    for name in names {
+        if let t = backup_stamp(name) { stamps.push(t) }
+    }
+    let keep = usize.wrap(s.keep_local)
+    if stamps.len() <= keep { return }
+    stamps.sort()
+    let shipped = try output(rclone(s.copy(), [String("lsf"), String("--files-only"), String("--format"), String("sp"), String("--separator"), String(";"), s.target.copy()]), "list off-host snapshots")
+    for t in stamps[..stamps.len() - keep] {
+        let name = archive_name(t)
+        let size = match metadata("{target}/{name}") { ok(m) => m.size, err(e) => fail "size of {name}: {e}" }
+        if shipped.split("\n").any(|line| line.trim() == "{size};{name}") {
+            try run(cmd("unlink", ["{target}/{name}"]), "remove a local snapshot kept off-host")
+        } else {
+            eprintln("Store: kept {name}: there's no whole copy of it off-host")
+        }
+    }
 }
 
 fn tree(file: String) ! String {

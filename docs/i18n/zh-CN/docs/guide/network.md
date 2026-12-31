@@ -235,11 +235,14 @@ rcon.port = 25576
 | `use network` | 切回群组服 |
 | `start survival`, `stop survival` | 启动或停止一个服务器。你停止的服务器会一直停着，直到你再次启动它 |
 | `restart survival`, `restart` | 重启一个服务器，或依次重启所有服务器。玩家会留在服务器上 |
+| `update` | 安装最新的 Calcite。先由一个服务器运行它，然后其他服务器也依次重启。玩家会留在服务器上 |
 | `stop` | 全部停止 |
 
 要让自己成为 `survival` 的管理员，请先输入 `use survival`，再输入 `op <你的玩家名>`。
 
-`update` 和 `upgrade` 会替换所有服务器共用的程序，但只重启你输入命令的那个服务器。之后请输入 `stop` 并重新启动群组服，让所有服务器都用上新程序。
+在某个服务器上输入 `update`，或在游戏内输入 `/update`，效果相同。如果新构建无法启动，其他服务器会继续使用现有的构建。持有端口的群组服本身最后换用新构建，不会有人断开连接。`update check`、`update rollback` 等其他用法见[更新与跨版本升级](configuration.md#updates-and-upgrades)。
+
+`upgrade`（升级到更新的 Minecraft 版本）和 `update --plugins` 只针对一个服务器，请先用 `use` 选择它。`upgrade` 同样会替换所有服务器的程序：请事先备份其他服务器，之后用 `stop` 停止群组服并重新启动。
 
 ## 修改文件 {#changing-the-file}
 

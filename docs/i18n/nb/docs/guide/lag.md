@@ -53,6 +53,8 @@ Tallene over er fra en test med 2500 landsbyboere i én innhegning. Da de var bo
 
 Funn nevner en blokk, for eksempel `hopper`. `/profile entities` teller også disse, under «Top Block Entities». Riv dem du ikke trenger.
 
+Hvis gruvevogner, båter eller fallende sand skiller seg ut, [begrenser to innstillinger dem](configuration.md#lag-machines).
+
 ### Mye av verdenen kjører samtidig {#much-of-the-world-running-at-once}
 
 Mobs, avlinger og redstone kjører i chunkene innenfor `simulation-distance` fra hver spiller. Er spillerne spredt, og ingen enkelt mob eller chunk skiller seg ut, senker du den i `server.properties`, for eksempel fra 10 til 5, og kjører `/restart`. For én spiller gikk testserveren da fra 441 aktive chunker til 121. `/health` viser tallet som «ticking». Farmer lenger unna enn det står stille til noen kommer nærmere.

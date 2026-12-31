@@ -53,6 +53,8 @@ The numbers above are from a test with 2,500 villagers in one pen. Once they wer
 
 Findings names a block, such as `hopper`. `/profile entities` counts these too, under "Top Block Entities". Take down the ones you don't need.
 
+If minecarts, boats or falling sand stand out, [two settings limit them](configuration.md#lag-machines).
+
 ### Much of the world running at once
 
 Mobs, crops and redstone run in the chunks within `simulation-distance` of each player. If players are spread out and no single mob or chunk stands out, lower it in `server.properties`, for example from 10 to 5, and run `/restart`. For one player, that took the test server from 441 running chunks to 121. `/health` shows the number as "ticking". Farms farther away than that stand still until someone comes closer.
