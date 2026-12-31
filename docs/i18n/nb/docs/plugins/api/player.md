@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | ID for advancementen. Standard navnerom er `minecraft`. |
 
 Resultat: `bytes`. En sammensatt NBT-tagg uten navn med strengen `id`, byteflagget `done` og listen `criteria`. Hvert kriterium er en sammensatt tagg med strengen `name` og, hvis spilleren har det, long-verdien `obtained` i millisekunder siden 1970 UTC. Spillet lagrer hele sekunder, så millisekundene er borte når framgangen er lastet inn på nytt. Senere versjoner kan legge til felt.
+
+## player_send_to
+
+Sender en pålogget spiller en systemmelding eller en linje over hotbaren etter UUID, uansett hvilken verden spilleren er i. Meldingen sendes når kallet lykkes. Returnerer 0 uten feil for en som ikke er pålogget eller er på vei ut, så en spiller som har gått, kan ikke få handleren til å feile. 1 betyr at den er i kø, ikke at spilleren har fått den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.184 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Spillerens UUID. |
+| `text` | `bytes` | Meldingen som en NBT-tekstkomponent. |
+| `overlay` | `bool` | Vis meldingen over hotbaren i stedet for i chatten. |
+
+Returnerer 1 for ja og 0 for nei.

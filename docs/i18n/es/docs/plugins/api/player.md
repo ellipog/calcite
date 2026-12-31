@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
 
 Resultado: `bytes`. Un compuesto NBT sin nombre con la cadena `id`, el indicador de tipo byte `done` y la lista `criteria`. Cada criterio es un compuesto con la cadena `name` y, si el jugador lo tiene, el long `obtained` en milisegundos desde 1970 UTC. El juego guarda segundos enteros, así que los milisegundos se pierden cuando el estado se vuelve a cargar. Las versiones posteriores pueden añadir campos.
+
+## player_send_to
+
+Envía por UUID a un jugador conectado un mensaje del sistema o una línea sobre la barra rápida, esté en el mundo que esté. El mensaje sale cuando la llamada termina bien. Devuelve 0, sin error, si el jugador no está conectado o se está yendo, así que quien se fue no puede hacer fallar el manejador. Un 1 significa que está en cola, no que haya llegado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.184 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID del jugador. |
+| `text` | `bytes` | El mensaje como componente de texto NBT. |
+| `overlay` | `bool` | Si se muestra sobre la barra rápida en lugar de en el chat. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

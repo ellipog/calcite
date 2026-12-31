@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. A partir da API 1.184, `source_area`, um array de inteiros com o menor x e z e o maior x e z em blocos, copia só os arquivos de região do modelo que têm algum bloco dessa área. O resto é gerado. |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -958,3 +958,57 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_feature_preview
+
+Coloca na fila o teste de uma feature, como `minecraft:oak`, em qualquer posição de um mundo, sem mudar o mundo. Carrega os nove chunks ao redor da posição, e cada mundo testa uma feature por tick. Acompanhe-a com `world_edit_read`, que dá os blocos e os dados de entidades de bloco que ela colocaria como linhas que `world_edit` aceita, e esqueça-a com `world_edit_end`. Cada linha espera o bloco que estava ali, então, passadas a `world_edit`, elas respeitam as caixas de outros plugins, podem ser desfeitas e não mexem no que mudou desde então. Features de pacotes de dados e tipos de feature de plugins também funcionam. A mesma semente em um mundo sem mudanças dá as mesmas linhas. As linhas não são tudo o que `/place feature` faz: entidades não entram e são contadas como falhas, e ticks de bloco e atualizações de vizinhos também não entram. Uma feature desconhecida termina parada com 1 falha. Uma que não encontra espaço termina como concluída, geralmente sem linhas. Retorna `bad_argument` para um ID sem namespace ou uma posição fora do mundo, e `budget_exceeded` se não houver mais espaço.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.184 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `feature` | `str` | O ID da feature, como `/place feature` aceita. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Onde testá-la. |
+| `seed` | `i64` | A semente de suas escolhas aleatórias. |
+
+Resultado: `i64`. O número da prévia, como o de uma edição.
+
+## world_template_list
+
+Os modelos de mundo que o dono do servidor colocou em `world-templates`, que `world_create` aceita como `source`. Cada um é uma linha com o nome, um espaço e quando a pasta `region` mudou pela última vez em milissegundos Unix, o mais novo primeiro. O dono pode guardar backups ali para um plugin restaurar. Lê o disco a cada chamada, então não a chame em todo tick. Lista no máximo 4.096 e deixa de fora pastas sem uma pasta `region` ou com um nome que `source` não aceita. Retorna `unsupported` se o dono não configurou uma pasta, `io_error` se ela não puder ser lida e `budget_exceeded` se os plugins esperaram demais por arquivos neste tick.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. As linhas, vazio se não houver nenhuma.
+
+## world_delete_chunks
+
+Pede para apagar para sempre chunks de um mundo que o próprio servidor salva, com suas entidades e pontos de interesse. O próximo início do servidor faz isso, antes de carregar qualquer coisa, então até lá os chunks ficam e ainda podem mudar. Eles são gerados de novo na próxima vez que forem carregados, mas os vizinhos não, então árvores e estruturas podem ficar cortadas na borda. Não dá para desfazer: para devolver uma área a como era, copie por cima um backup ou um mundo aberto com `like`. O log do servidor diz o que foi pedido e que remover `data/calcite/delete-chunks.txt` da pasta do mundo mantém os chunks. Uma reinicialização a quente não apaga nada. Um chunk alcançado por uma caixa de outro plugin que recusa mudanças de plugins fica de fora. No máximo 65.536 chunks esperam ao mesmo tempo, e o que não couber é registrado e fica. Retorna `unsupported` para um mundo que um plugin abriu, que `world_delete` apaga inteiro, e `bad_argument` para nenhum chunk, mais de 4.096 ou um fora do mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.184 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunks` | `bytes` | Pares de `i32` em little-endian, o x e o z de cada chunk em chunks. |
+
+Resultado: `bytes`. Um byte por chunk, na ordem: 0 se será apagado, 1 se a caixa de outro plugin recusou.

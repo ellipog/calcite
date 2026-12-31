@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | Identyfikator postępu. Domyślna przestrzeń nazw to `minecraft`. |
 
 Wynik: `bytes`. Nienazwany tag złożony NBT z ciągiem znaków `id`, flagą bajtową `done` i listą `criteria`. Każde kryterium to tag złożony z ciągiem znaków `name` i, jeśli gracz je ma, wartością long `obtained` w milisekundach od 1970 roku UTC. Gra zapisuje pełne sekundy, więc milisekundy znikają po ponownym wczytaniu stanu. Późniejsze wersje mogą dodać pola.
+
+## player_send_to
+
+Wysyła graczowi online, wskazanemu przez UUID, wiadomość systemową lub wyświetla wiersz tekstu nad paskiem szybkiego dostępu, niezależnie od tego, w którym świecie się znajduje. Wiadomość zostaje wysłana po pomyślnym zakończeniu wywołania. Jeśli gracz nie jest online lub właśnie wychodzi, funkcja zwraca 0 bez błędu, więc gracz, który wyszedł, nie spowoduje niepowodzenia handlera. Wartość 1 oznacza, że wiadomość trafiła do kolejki, a nie że gracz ją otrzymał.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.184 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID gracza. |
+| `text` | `bytes` | Wiadomość jako komponent tekstowy NBT. |
+| `overlay` | `bool` | Czy wyświetlić wiadomość nad paskiem szybkiego dostępu zamiast na czacie. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

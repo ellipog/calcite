@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`，也可以是插件的 `storage_claim` 的名称）和可选字符串 `source`（Anvil 模板名称，仅在使用 `anvil` 且目标不存在时使用）。自 API 1.11 起，可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator` 和 `seed`。新世界会按它的方式生成，但不会把种子告诉插件。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`，也可以是插件的 `storage_claim` 的名称）和可选字符串 `source`（Anvil 模板名称，仅在使用 `anvil` 且目标不存在时使用）。自 API 1.11 起，可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator` 和 `seed`。新世界会按它的方式生成，但不会把种子告诉插件。自 API 1.184 起，`source_area` 是一个整数数组，依次为方块坐标的最小 x、最小 z、最大 x、最大 z，只复制模板中包含该区域方块的区域文件，其余部分会重新生成。 |
 
 结果： [`handle:world`](README.md#handles). 等待中的世界。
 
@@ -958,3 +958,57 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
 
 成功时返回 0。
+
+## world_feature_preview
+
+将在世界任意位置试放一个地物（feature，例如 `minecraft:oak`）的请求加入队列，不会改变世界。它会加载该位置周围的九个区块，每个世界每刻只试放一个地物。用 `world_edit_read` 跟踪进度，可将它本应放置的方块和方块实体数据读取为 `world_edit` 可接受的行，再用 `world_edit_end` 将其丢弃。每一行都预期原来的方块，因此交给 `world_edit` 后会遵守其他插件的保护框，可以撤销，也不会改动此后已变化的位置。数据包的地物和插件的地物类型同样可用。世界未变时，相同的种子会得到相同的行。这些行并不包含 `/place feature` 的全部效果：不含实体（计为失败），也不含方块刻和相邻方块更新。未知的地物会以停止状态结束，并计 1 次失败。找不到放置空间的地物会以完成状态结束，通常没有行。ID 没有命名空间或位置在世界之外时返回 `bad_argument`，没有剩余空间时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.184 | region, global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `feature` | `str` | 地物的 ID，与 `/place feature` 接受的相同。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 试放的位置。 |
+| `seed` | `i64` | 其随机选择所用的种子。 |
+
+结果： `i64`. 预览的编号，用法与编辑的编号相同。
+
+## world_template_list
+
+服务器所有者放在 `world-templates` 中的世界模板，可作为 `world_create` 的 `source`。每行一个，依次为名称、一个空格和其 `region` 文件夹最后更改的时间（Unix 毫秒），最新的在前。所有者可以把备份放在那里，供插件从中恢复。每次调用都会读取磁盘，因此不要每刻调用。最多列出 4,096 个，不包括没有 `region` 文件夹或名称不被 `source` 接受的文件夹。所有者未设置文件夹时返回 `unsupported`，无法读取时返回 `io_error`，插件在本刻等待文件过久时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 各行内容，没有模板时为空。
+
+## world_delete_chunks
+
+请求永久删除服务器自身保存的世界中的区块，连同其中的实体和兴趣点。删除在服务器下次启动时、加载任何内容之前进行，因此在此之前区块仍然存在，也仍可能变化。它们下次加载时会重新生成，但相邻区块不会，因此边缘处的树木和结构可能被截断。此操作无法撤销：要恢复某个区域，请用备份或以 `like` 打开的世界覆盖复制。服务器日志会说明请求的内容，并提示从世界文件夹中删除 `data/calcite/delete-chunks.txt` 即可保留这些区块。热重启不会删除任何内容。如果其他插件的保护框延伸到某个区块并拒绝插件更改，则跳过该区块。最多同时有 65,536 个区块等待删除，放不下的会记录到日志并保留。对插件打开的世界返回 `unsupported`（可用 `world_delete` 整个删除）；没有区块、超过 4,096 个或有区块在世界之外时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.184 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunks` | `bytes` | 小端序的 `i32` 对，依次为每个区块以区块为单位的 x 和 z。 |
+
+结果： `bytes`. 每个区块一个字节，顺序相同：0 表示将被删除，1 表示被其他插件的保护框拒绝。

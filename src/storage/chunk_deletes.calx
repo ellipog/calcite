@@ -1,0 +1,189 @@
+/// Chunks a plugin asked to delete, `world_delete_chunks`, which the next start deletes before it reads
+/// the world. Then nothing of them is loaded, on its way to the disk or in the rescue journal, so
+/// nothing can write them back. They're in `data/calcite/delete-chunks.txt` in the world's folder, a line
+/// each of the dimension and the chunk's x and z, which the owner can read, change or take away.
+module storage.chunk_deletes
+
+import std.fs.{Kind, kind, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.path.{join}
+import server.log.{Entry}
+import storage.pin.{pin_read}
+import storage.region.{RegionFile, file_name}
+import storage.store.{RecordKind}
+import storage.world.{put_whole}
+import world.pos.{ChunkPos}
+
+/// Where the list is in the world's folder, as people are told of it.
+pub const DELETE_FILE: str = "data/calcite/delete-chunks.txt"
+/// The most chunks the list has.
+pub const MAX_DELETES: usize = 65536
+
+fn list_path(world: String) -> String {
+    return join(join(join(world, "data"), "calcite"), "delete-chunks.txt")
+}
+
+// The dimension's folder in the world folder `world`, none for a name that isn't one.
+fn dimension_folder(world: String, dimension: String) -> String? {
+    let (space, path) = dimension.split_once(":") else return none
+    var out = join(join(world, "dimensions"), space.copy())
+    for part in "{space}/{path}".split("/") {
+        if part.is_empty() or part == "." or part == ".." { return none }
+        for c in part.to_bytes() {
+            if not ((c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' or c == b'.') { return none }
+        }
+    }
+    for part in path.split("/") { out = join(out, part.copy()) }
+    return some(out)
+}
+
+/// What the world folder `world` has listed, or why that can't be told. A line that's wrong makes the
+/// whole list so, as nobody knows what it was to say.
+pub fn listed(world: String) -> List<(String, ChunkPos)> ! String {
+    var out = List<(String, ChunkPos)>()
+    let path = list_path(world)
+    match kind(path.copy()) {
+        ok(none) => return out,
+        ok(some(Kind.File)) => {},
+        ok(some(_)) => fail String("it isn't a file"),
+        err(e) => fail "{e}",
+    }
+    let text = match read_text(path) {
+        ok(some(text)) => text,
+        ok(none) => fail String("it isn't text"),
+        err(e) => fail "{e}",
+    }
+    for line in text.replace("\r", "").split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split(" ")
+        if parts.len() != 3 or dimension_folder(world, parts[0]) == none { fail "the line \"{line}\" isn't a dimension and a chunk's x and z" }
+        let x = i32.parse(parts[1]) else fail "{parts[1]} isn't a chunk's x"
+        let z = i32.parse(parts[2]) else fail "{parts[2]} isn't a chunk's z"
+        if out.len() == MAX_DELETES { fail "it has more than {MAX_DELETES} chunks" }
+        out.push((parts[0].copy(), ChunkPos { x: x, z: z }))
+    }
+    return out
+}
+
+/// Adds the chunks `chunks` of `dimension` to the list of the world folder `world`, each once.
+pub fn list_more(world: String, dimension: String, chunks: List<ChunkPos>) ! String {
+    var all = try listed(world)
+    var seen = Set<(i32, i32)>()
+    for (at, pos) in all { if at == dimension { seen.insert((pos.x, pos.z)) } }
+    for pos in chunks {
+        if seen.contains((pos.x, pos.z)) { continue }
+        seen.insert((pos.x, pos.z))
+        all.push((dimension.copy(), pos))
+    }
+    if all.len() > MAX_DELETES { fail "it would have more than {MAX_DELETES} chunks" }
+    let folder = join(join(world, "data"), "calcite")
+    if let err(e) = make_dir_all(folder) { fail "{e}" }
+    if let err(e) = put_whole(list_path(world), "{all.map(|one| "{one.0} {one.1.x} {one.1.z}").join("\n")}\n".to_bytes()) { fail "{e}" }
+}
+
+/// Deletes the chunks listed in the world folder `world`, their entities and points of interest with
+/// them, then the list: how many chunks the list had, and what couldn't be deleted, in words. A start
+/// that ends before the list goes does it all again, and nothing was built there meanwhile. It fails
+/// where the list can't be read or taken away, as a later start would then delete what's new. `now` is
+/// the Unix time in seconds.
+pub fn delete_listed(world: String, now: i32, lines: mut List<Entry>) -> (usize, List<String>) ! String {
+    let all = try listed(world)
+    var problems = List<String>()
+    if all.is_empty() { return (0, problems) }
+    var regions = SortedMap<(String, i32, i32), List<ChunkPos>>()
+    for (dimension, pos) in all {
+        let key = (dimension.copy(), pos.x >> 5, pos.z >> 5)
+        if let some_there = mut regions.find(key) { some_there.push(pos) } else { regions.insert(key, [pos]) }
+    }
+    for ((dimension, _, _), chunks) in regions {
+        let folder = dimension_folder(world, dimension) else continue
+        // A provider's records aren't in region files, whatever is there.
+        match pin_read(folder.copy()) {
+            ok(none) => {},
+            _ => {
+                problems.push("{dimension} is saved by a plugin")
+                continue
+            },
+        }
+        for part in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+            if let err(why) = clear_in(join(folder.copy(), String(part.folder())), chunks, now, mut lines) { problems.push(why) }
+        }
+    }
+    match remove_file(list_path(world)) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+    return (all.len(), problems)
+}
+
+// Takes `chunks`, all of one region, out of its file in `folder`, if there's one.
+fn clear_in(folder: String, chunks: List<ChunkPos>, now: i32, lines: mut List<Entry>) ! String {
+    let path = join(folder.copy(), file_name(chunks[0]))
+    match kind(path.copy()) {
+        ok(none) => return,
+        ok(some(Kind.File)) => {},
+        ok(some(_)) => fail "{path} isn't a file",
+        err(e) => fail "{path}: {e}",
+    }
+    var region = match RegionFile.open(path.copy(), folder.copy(), mut lines) {
+        ok(file) => file,
+        err(e) => fail "{path}: {e}",
+    }
+    var why: String? = none
+    for pos in chunks {
+        if let err(e) = region.clear(pos, now, false) {
+            why = some("{path}: {e}")
+            break
+        }
+    }
+    if why == none {
+        if let err(e) = region.sync() { why = some("{path}: {e}") }
+    }
+    if let err(e) = region.close() {
+        if why == none { why = some("{path}: {e}") }
+    }
+    if let what = why { fail what.copy() }
+}
+
+@test
+fn only_what_is_listed_goes() {
+    let world = temp_dir()!
+    let overworld = join(world.copy(), "dimensions/minecraft/overworld")
+    var lines = List<Entry>()
+    for part in ["region", "entities", "poi"] {
+        let folder = join(overworld.copy(), String(part))
+        make_dir_all(folder.copy())!
+        for x in [0i32, 40] {
+            let pos = ChunkPos { x: x, z: 3 }
+            var file = RegionFile.open(join(folder.copy(), file_name(pos)), folder.copy(), mut lines)!
+            file.write([(ChunkPos { x: x, z: 3 }, [1u8, 2, 3]), (ChunkPos { x: x, z: 4 }, [1u8, 2, 3])], 5, true, mut lines)!
+            file.close()!
+        }
+    }
+    assert(listed(world)!.is_empty() and delete_listed(world, 9, mut lines)!.0 == 0)
+    list_more(world, "minecraft:overworld", [ChunkPos { x: 0, z: 3 }, ChunkPos { x: 0, z: 3 }])!
+    // A chunk nobody has been to, and a dimension nobody has.
+    list_more(world, "minecraft:overworld", [ChunkPos { x: 0, z: 3 }, ChunkPos { x: 40, z: 4 }, ChunkPos { x: -900, z: 7 }])!
+    list_more(world, "minecraft:the_nether", [ChunkPos { x: 1, z: 1 }])!
+    assert(listed(world)!.len() == 4, "each chunk is listed once")
+    let (n, problems) = delete_listed(world, 9, mut lines)!
+    assert(n == 4 and problems.is_empty(), "{n} {problems}")
+    for part in ["region", "entities", "poi"] {
+        let folder = join(overworld.copy(), String(part))
+        for (x, z, kept) in [(0i32, 3i32, false), (0, 4, true), (40, 3, true), (40, 4, false)] {
+            let pos = ChunkPos { x: x, z: z }
+            var file = RegionFile.open(join(folder.copy(), file_name(pos)), folder.copy(), mut lines)!
+            assert(file.has_chunk(pos) == kept, "{part} {x} {z}")
+            file.close()!
+        }
+        assert(kind(join(folder, "r.-29.0.mca"))! == none, "a region file was made")
+    }
+    // Done once.
+    assert(delete_listed(world, 9, mut lines)!.0 == 0)
+    // What can't be read is never guessed at.
+    for wrong in ["minecraft:overworld 1", "minecraft:../../x 1 1", "minecraft:overworld 1 z", "overworld 1 1"] {
+        write_text(list_path(world), String(wrong))!
+        if let ok(_) = delete_listed(world, 9, mut lines) { panic("took {wrong}") }
+        if let ok = list_more(world, "minecraft:overworld", []) { panic("added to {wrong}") }
+    }
+    remove_dir_all(world)!
+}

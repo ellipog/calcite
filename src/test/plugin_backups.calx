@@ -1,0 +1,296 @@
+/// Checks that a plugin can restore an area from the owner's backups in `world-templates`: what
+/// `world_template_list` gives, a world opened from the region files around an area alone, and its
+/// blocks and a chest's items pasted back as an edit that can be undone. Then that chunks it asks to
+/// delete are there till the next start and generated anew after it.
+module test.plugin_backups
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.path.{join}
+import storage.chunk_deletes.{DELETE_FILE, delete_listed}
+import test.support.hostile.{Rig, answer, load_vanilla_data, stopped}
+import test.support.live_probe.{plugin_server}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+
+const CAPABILITIES: str = "\"commands\", \"dynamic_worlds\", \"persistence\", \"world_write\""
+
+const KEEPER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, WORLD_OPEN_STATE_READY, World}
+import calcite.attrs.{Owner, command, plugin, session}
+import calcite.kit.{Text, to_bytes}
+import calcite.world_tools.{copy_area, delete_chunks, open_template_area, queue_rows, read_edit, world_templates}
+import std.nbt.{Tag}
+
+@plugin(id: "keeper", api: "1.184")
+pub struct Keeper {
+    opening: Opening
+    backups: Backups
+    fetch: Fetch
+    refused: Refused
+    ready: Ready
+    lift: Lift
+    place: Place
+    undo: Undo
+    how: How
+    drop: Drop
+    trim: Trim
+}
+
+@session(per: Owner.Global)
+pub struct Opening {
+    pub world: u64 = 0
+}
+
+fn listed(ctx: GlobalCtx) -> String ! AbiError {
+    let all = try world_templates(ctx)
+    for t in all { if t.modified <= 0 { return "{t.name} has no date." } }
+    return "backups {all.map(|t| t.name.copy()).join(",")}."
+}
+
+@command("backups")
+pub fn backups(ctx: GlobalCtx) -> Text { return Text.plain(match listed(ctx) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn opened(ctx: GlobalCtx, name: String) -> String ! AbiError {
+    let w = try open_template_area(ctx, "keeper:restore", "minecraft:overworld", name, BlockPos { x: 0, y: -64, z: 0 }, BlockPos { x: 15, y: 0, z: 15 })
+    try (Opening { world: w.raw }).put(ctx)
+    return "opening."
+}
+
+@command("fetch")
+pub fn fetch(ctx: GlobalCtx, name: String) -> Text { return Text.plain(match opened(ctx, name) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+// Areas `world_create` doesn't take: too short, the wrong way round, outside the world, and one with
+// no template to copy.
+@command("refused")
+pub fn refused(ctx: GlobalCtx) -> Text {
+    var out = List<String>()
+    let areas: List<(List<i32>, bool)> = [([0, 0, 1], true), ([5, 0, 1, 5], true), ([0, 0, 30000000, 5], true), ([0, 0, 1, 1], false)]
+    for (area, source) in areas {
+        var settings = LinkedMap<String, Tag>()
+        settings.insert(String("like"), Tag.String(String("minecraft:overworld")))
+        if source { settings.insert(String("source"), Tag.String(String("daily-2"))) }
+        settings.insert(String("source_area"), Tag.IntArray(area.copy()))
+        out.push(match ctx.world_create(String("keeper:no"), to_bytes(Tag.Compound(settings))) { ok(_) => String("taken"), err(e) => String(e.name()) })
+    }
+    return Text.plain(out.join(" "))
+}
+
+fn state(ctx: GlobalCtx) -> String ! AbiError {
+    let w = World { raw: (try Opening.of(ctx)).world }
+    return if try ctx.world_open_state(w) == WORLD_OPEN_STATE_READY { "ready." } else { "waiting." }
+}
+
+@command("isready")
+pub fn ready(ctx: GlobalCtx) -> Text { return Text.plain(match state(ctx) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn lifted(ctx: GlobalCtx) -> String ! AbiError {
+    let w = try ctx.world_by_name(String("keeper:restore"))
+    return "copy {try copy_area(ctx, w, BlockPos { x: 0, y: -63, z: 0 }, BlockPos { x: 15, y: -50, z: 15 })}."
+}
+
+@command("lift")
+pub fn lift(ctx: GlobalCtx) -> Text { return Text.plain(match lifted(ctx) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn moved(ctx: GlobalCtx, from: String, number: i64) -> String ! AbiError {
+    let page = try read_edit(ctx, try ctx.world_by_name(from), number, 0, 65536)
+    return "queued {try queue_rows(ctx, try ctx.world_by_name(String("minecraft:overworld")), page.undo)}."
+}
+
+@command("putin")
+pub fn place(ctx: GlobalCtx, number: i32) -> Text { return Text.plain(match moved(ctx, String("keeper:restore"), i64(number)) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+@command("takeback")
+pub fn undo(ctx: GlobalCtx, number: i32) -> Text { return Text.plain(match moved(ctx, String("minecraft:overworld"), i64(number)) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn progress(ctx: GlobalCtx, copy: bool, number: i64) -> String ! AbiError {
+    let s = try read_edit(ctx, try ctx.world_by_name(if copy { String("keeper:restore") } else { String("minecraft:overworld") }), number)
+    return "phase {s.phase} changed {s.changed} conflicts {s.conflicts} failed {s.failed}."
+}
+
+@command("how")
+pub fn how(ctx: GlobalCtx, copy: bool, number: i32) -> Text { return Text.plain(match progress(ctx, copy, i64(number)) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn trimmed(ctx: GlobalCtx, way: i32) -> String ! AbiError {
+    let world = try ctx.world_by_name(String(if way == 3 { "keeper:restore" } else { "minecraft:overworld" }))
+    let chunks: List<(i32, i32)> = match way {
+        0 => [(0, 0), (-900, 7)],
+        1 => [],
+        2 => [(1875000, 0)],
+        _ => [(0, 0)],
+    }
+    let kept = try delete_chunks(ctx, world, chunks)
+    return "asked, {kept.len()} refused."
+}
+
+@command("trim")
+pub fn trim(ctx: GlobalCtx, way: i32) -> Text { return Text.plain(match trimmed(ctx, way) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+
+fn dropped(ctx: GlobalCtx) -> String ! AbiError {
+    try ctx.world_delete(try ctx.world_by_name(String("keeper:restore")))
+    return "deleted."
+}
+
+@command("dropcopy")
+pub fn drop(ctx: GlobalCtx) -> Text { return Text.plain(match dropped(ctx) { ok(s) => s, err(e) => "failed {e.name()}." }) }
+"#
+
+fn says(rig: mut Rig, command: String, want: String) -> String {
+    let got = answer(mut rig, command.copy())
+    assert(got.contains(want), "{command}: {got}, not {want}")
+    return got
+}
+
+fn until(rig: mut Rig, command: String, want: String) -> String {
+    var got = String()
+    for _ in 0..4000 {
+        got = answer(mut rig, command.copy())
+        if got.contains(want) { return got }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("{command} never said {want}: {got}")
+}
+
+fn number_after(got: String, word: str) -> i64 {
+    let words = got.replace(".", " ").split(" ")
+    let k = words.position(|w| w == word) else panic("no {word} in {got}")
+    return i64.parse(words[k + 1]) ?? panic("no number after {word} in {got}")
+}
+
+fn holds(rig: mut Rig, command: String) { assert(answer(mut rig, command.copy()).contains("passed"), command) }
+
+fn started(dir: String, wasm: bool, fresh: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("keeper")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.server.server_started()
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    return rig
+}
+
+fn live(dir: String, wasm: bool) {
+    var rig = started(dir, wasm, true)
+
+    // Without the owner's setting there's nothing to list or open.
+    _ = says(mut rig, "backups", "failed unsupported.")
+    let templates = join(dir.copy(), "backups")
+    make_dir_all(templates.copy())!
+    rig.server.set_world_templates(templates.copy())
+    _ = says(mut rig, "backups", "backups .")
+
+    // A house, and something in another region file, saved and backed up.
+    rig.console("forceload add 0 0 15 15")
+    rig.console("forceload add 1000 0")
+    _ = until(mut rig, "execute if loaded 8 0 8 if loaded 1000 0 0", "passed")
+    rig.console("setblock 8 -60 8 gold_block")
+    rig.console(#"setblock 9 -60 8 chest{Items:[{Slot:0b,id:"minecraft:diamond",count:3}]}"#)
+    rig.console("setblock 1000 -60 0 diamond_block")
+    rig.console("save-all flush")
+    rig.finish_saves()
+    // Where this rig keeps the overworld.
+    let source = "{dir}/world/dim0"
+    assert(is_file("{source}/region/r.0.0.mca") and is_file("{source}/region/r.1.0.mca"), "the world wasn't saved")
+    for part in ["region", "entities", "poi"] {
+        if is_dir("{source}/{part}") { copy_dir_all("{source}/{part}", "{templates}/daily-2/{part}")! }
+    }
+    // Neither has a name or the files of a template.
+    make_dir_all("{templates}/Not A Name/region")!
+    make_dir_all("{templates}/empty")!
+    write_text("{templates}/readme", "mine")!
+    _ = says(mut rig, "backups", "backups daily-2.")
+
+    // Griefed since.
+    rig.console("setblock 8 -60 8 air")
+    rig.console("setblock 9 -60 8 stone")
+    _ = says(mut rig, "refused", "bad_argument bad_argument bad_argument bad_argument")
+
+    _ = says(mut rig, "fetch daily-2", "opening.")
+    _ = until(mut rig, "isready", "ready.")
+    let copy = "{dir}/world/dimensions/keeper/restore/region"
+    assert(is_file("{copy}/r.0.0.mca") and not is_file("{copy}/r.1.0.mca"), "it copied other regions than the area's")
+    let lifted = number_after(says(mut rig, "lift", "copy "), "copy")
+    _ = until(mut rig, "how true {lifted}", "phase 2 ")
+    let placed = number_after(says(mut rig, "putin {lifted}", "queued "), "queued")
+    let done = until(mut rig, "how false {placed}", "phase 2 ")
+    assert(done.contains("changed 2 conflicts 0 failed 0"), done.copy())
+    holds(mut rig, "execute if block 8 -60 8 gold_block")
+    holds(mut rig, #"execute if data block 9 -60 8 Items[{id:"minecraft:diamond",count:3}]"#)
+
+    // It's an edit like any other, so it can be taken back.
+    let undone = number_after(says(mut rig, "takeback {placed}", "queued "), "queued")
+    _ = until(mut rig, "how false {undone}", "phase 2 ")
+    holds(mut rig, "execute if block 8 -60 8 air if block 9 -60 8 stone")
+
+    _ = says(mut rig, "trim 3", "failed unsupported.")
+    // The copy goes and the backup stays.
+    _ = until(mut rig, "dropcopy", "failed not_found.")
+    assert(not is_dir(copy) and is_file("{templates}/daily-2/region/r.0.0.mca"), "the wrong world went")
+
+    // Chunks asked for stay as they are till a start deletes them.
+    for wrong in ["trim 1", "trim 2"] { _ = says(mut rig, String(wrong), "failed bad_argument.") }
+    _ = rig.server.keep_generators(join(dir.copy(), "world"), false)
+    _ = says(mut rig, "trim 0", "asked, 0 refused.")
+    rig.console("setblock 8 -60 8 gold_block")
+    rig.tick()
+    let list = "{dir}/world/{DELETE_FILE}"
+    assert(read_text(list.copy())! == some(String("minecraft:overworld 0 0\nminecraft:overworld -900 7\n")), "the list: {read_text(list.copy())!}")
+    assert(rig.server.take_logs().any(|e| e.message.contains("asked to delete 2 chunks of minecraft:overworld") and e.message.contains(DELETE_FILE)), "the owner isn't told")
+    holds(mut rig, "execute if block 8 -60 8 gold_block if block 1000 -60 0 diamond_block")
+    rig.console("save-all flush")
+    rig.finish_saves()
+    stopped(mut rig)
+    // In a copy, as Windows keeps this process's files where they are. A start finds a dimension under
+    // its name, and this rig under its number.
+    let later = "{dir}/later"
+    let named = "{later}/world/dimensions/minecraft/overworld"
+    copy_dir_all("{dir}/plugins", "{later}/plugins")!
+    copy_dir_all(source, named.copy())!
+    make_dir_all("{later}/world/data/calcite")!
+    write_text("{later}/world/{DELETE_FILE}", read_text(list)!!)!
+    var lines = List<Entry>()
+    let (n, problems) = delete_listed("{later}/world", 1800000000, mut lines)!
+    rename(named, "{later}/world/dim0")!
+    assert(n == 2 and problems.is_empty() and not is_file("{later}/world/{DELETE_FILE}"), "{n} {problems}")
+
+    var again = started(later, wasm, false)
+    again.console("forceload add 0 0 15 15")
+    again.console("forceload add 1000 0")
+    _ = until(mut again, "execute if loaded 8 0 8 if loaded 1000 0 0", "passed")
+    holds(mut again, "execute if block 8 -60 8 air if block 8 -61 8 grass_block if block 1000 -60 0 diamond_block")
+    stopped(mut again)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BACKUPS_LIVE") {
+        live(dir.copy(), is_file("{dir}/plugins/keeper.wasm"))
+        return
+    }
+    let prebuilt = variable("CALCITE_BACKUPS_FIXTURES")
+    let publish = "CALCITE_BUILD_BACKUPS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["keeper"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "keeper", String(KEEPER), CAPABILITIES, runtime == "wasm", "1.184"), "building keeper needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_backups", "CALCITE_BACKUPS_LIVE", dir.copy(), true)
+        println("{runtime} restore")
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

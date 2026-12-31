@@ -129,6 +129,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
 
+要从备份恢复，所有者可以在那里存放带日期的维度文件夹副本，例如 `daily-2026-12-30`。自 API 1.184 起，`world_template_list` 会给出它们的名称和时间，设置中的 `source_area` 只复制所需区域的区域文件，因此很大的备份也能很快打开。用 `like` 和 `source` 打开副本，用 `copy_area` 读取该区域，作为可撤销的编辑粘贴到真实世界，再用 `world_delete` 删除副本。备份中没有的区块会重新生成，因此请先确认该区域当时已被探索。仍在复制中的文件夹也会被列出，所以请先用其他名称复制，完成后再改名。
+
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
 对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
@@ -704,7 +706,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 保护、记录和编辑世界 {#protect-log-and-edit-a-world}
 
-API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
+API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_feature_preview`、`world_delete_chunks`、`world_copy`。
 
 `set_guards` 替换本插件在某个世界中保护的区域框。服务器会自行将它们应用于爆炸、火、流体、活塞、生物、生长以及 [`world_guards_set`](api/world.md#world_guards_set) 中的其他原因，不调用插件。使用 `deny_from_outside` 可在边界处阻止水或活塞，而不影响框内的。区域框重叠时，以涉及该原因且优先级最高的为准。重新加载或插件因错误被停用后，区域框仍然保留，因此只需在变化时重新设置。它们随世界一起保存，因此重启后从第一刻起就生效；插件不在时，其区域框会等它回来。如果保存它们的文件（维度文件夹中的 `data/calcite/guards.dat`）损坏，在插件重新设置之前，它们不起保护作用。此时服务器日志会指出是哪个世界，该文件则保留为 `guards.dat_old`。
 
@@ -830,11 +832,15 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
+自 API 1.184 起，`preview_feature` 可在指定位置试放一个地物（例如 `minecraft:oak`）而不改变世界，数据包和插件的地物也可以。随后用 `read_edit` 读取，其中的行就是它会放置的方块，再用 `queue_rows` 放置，或用 `paste` 移动或旋转后放置。它们与其他编辑一样遵守其他插件的保护框，也可以撤销；只要该处世界未变，相同的种子就会得到相同的行。`failed` 是该地物会添加的实体数量，这些实体不在行中，方块刻和相邻方块更新也不在其中。如果预览以 `EDIT_STOPPED` 结束且 `failed` 为 1，则没有这个地物。
+
 对于 `rows_in` 返回的每一行，可以用 `edit.row(row)` 保留，也可以跳过。跳过 `ROW_ADD_ENTITY` 就不会放置所复制的实体。如果一行至少有五个方块，`edit.row(try row.block_span(3, 2))` 会在旋转前从西向东保留第四和第五个方块。用 `edit.row(try row.block_span(3, 1, some(stone)))` 替换第四个方块。单个方块的偏移量为 0。结果会保留 `expect`，只有状态改变时才会丢弃方块实体数据。要转动箱子并保留其中的物品，请用 `data: row.data.copy()` 放回数据。
 
 `calcite.world_tools` 中的 `tree_rows(bytes, origin)` 按顺序读取已有的 `live_tree` 结果，包括空气。将树苗的位置作为 `origin` 传入可得到世界坐标，省略则得到相对偏移。调用 `live_tree` 会推进世界的随机数生成器。读取这些行不会改变它的状态。这些行只包含方块状态，因此蜂巢会是空的。
 
 要将某个区域恢复为最初生成时的样子，请用 `world_like` 打开一个临时世界（它会在上面的设置中使用 `like`），并对其中相同的框使用 `copy_area`。将各行原位粘贴到真实世界，然后用 `world_delete` 删除临时世界。这需要 `dynamic_worlds` 能力。
+
+要精简服务器自身保存的世界，自 API 1.184 起可用 `delete_chunks` 请求永久删除区块，它会返回被其他插件的保护框拒绝的区块。下次启动会在加载任何内容之前删除它们，有人前往时会重新生成。在此之前不会有任何变化，日志会告知所有者，从世界文件夹中删除 `data/calcite/delete-chunks.txt` 即可取消。删除无法撤销，因此要恢复需要保留的区域，请使用 `world_like` 或备份。
 
 ```calx
 import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx}

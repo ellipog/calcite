@@ -4,6 +4,7 @@
 /// server and a frozen one.
 module test.plugin_edits
 
+import auth.profile.{GameProfile}
 import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
@@ -44,10 +45,10 @@ import calcite.abi
 import calcite.attrs.{Owner, command, every, io, plugin, save, session}
 import calcite.kit
 import calcite.kit.{FileOp, IoResult, Text, to_bytes}
-import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, ROW_SLOTS, Turn, copy_area, end_edit, forget_rows, last_first, paste, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, tree_rows, unwatch_changes, watch_changes}
+import calcite.world_tools.{EDIT_DONE, Edit, EditRow, ROW_ADD_ENTITY, ROW_BIOME, ROW_BLOCK, ROW_LINE, ROW_SLOTS, Turn, copy_area, end_edit, forget_rows, last_first, paste, preview_feature, queue_rows, read_changes, read_edit, rows_in, save_rows, saved_rows, states_of, tree_rows, unwatch_changes, watch_changes}
 import std.nbt.{Tag}
 
-@plugin(id: "smith", api: "1.34")
+@plugin(id: "smith", api: "1.184")
 pub struct Smith {
     pages: Pages
     jobs: Jobs
@@ -82,6 +83,9 @@ pub struct Smith {
     turned_page: TurnedPage
     unturn: Unturn
     part_size: PartSize
+    try_feature: TryFeature
+    rows_alike: RowsAlike
+    notify: Notify
     file_written: FileWritten
     file_read: FileRead
 }
@@ -418,6 +422,33 @@ fn put(ctx: GlobalCtx, number: i64, flags: u32 = 2) -> String ! AbiError {
 
 @command("putback")
 pub fn put_back(ctx: GlobalCtx, number: i32) -> Text { return Text.plain(match put(ctx, i64(number)) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+@command("tryfeature")
+pub fn try_feature(ctx: GlobalCtx, name: String, x: i32, y: i32, z: i32, seed: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    let feature = if name == "bare" { name.copy() } else { "minecraft:{name}" }
+    return Text.plain(match preview_feature(ctx, world, feature, at(x, y, z), i64(seed)) { ok(n) => "trying {n}.", err(e) => "failed {e.code}." })
+}
+
+// Whether two previews gave the same rows, and how many of the first's have block entity data.
+fn rows_of_both(ctx: GlobalCtx, a: i64, b: i64) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let first = (try read_edit(ctx, world, a, 0, 65536)).undo
+    let second = (try read_edit(ctx, world, b, 0, 65536)).undo
+    var data = 0
+    for r in try rows_in(first) { if not r.data.is_empty() { data += 1 } }
+    return "alike {if first == second { 1 } else { 0 }} data {data}."
+}
+
+@command("rowsalike")
+pub fn rows_alike(ctx: GlobalCtx, a: i32, b: i32) -> Text { return Text.plain(match rows_of_both(ctx, i64(a), i64(b)) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+// Tells a player by UUID from the global instance, whatever world or region they're in.
+@command("notify")
+pub fn notify(ctx: GlobalCtx, most: String, least: String) -> Text {
+    let id = Uuid { most: u64.parse(most)!, least: u64.parse(least)! }
+    return Text.plain(match kit.tell_uuid(ctx, id, Text.plain("psst {least}")) { ok(told) => "told {told}.", err(e) => "failed {e.code}." })
+}
 
 fn counted(ctx: GlobalCtx, name: String) -> String ! AbiError {
     let pages = try Pages.of(ctx)
@@ -1183,7 +1214,90 @@ fn scene(rig: mut Rig) -> List<String> {
     open_menu(mut rig)
     shapes(mut rig)
     turns(mut rig)
+    previews(mut rig)
     return trace
+}
+
+fn tried(rig: mut Rig, feature: str, at: str, seed: i32 = 7) -> (i64, String) {
+    let number = number_after(says(mut rig, "tryfeature {feature} {at} {seed}", "trying "), "trying")
+    return (number, until_ended(mut rig, number))
+}
+
+// A feature tried changes nothing, and its rows place it through an edit, which another plugin's box
+// refuses, what changed since stops and its own rows undo.
+fn previews(rig: mut Rig) {
+    rig.console("fill 16 -60 16 32 -45 32 air")
+    rig.tick()
+    let before = states(rig)
+    let (oak, got) = tried(mut rig, "oak", "24 -60 24")
+    let rows = number_after(got, "undo")
+    assert(got.contains("phase 2 done 1 of 1 changed 0 conflicts 0 refused 0 failed 0") and rows > 10, got.copy())
+    assert(states(rig) == before, "trying an oak changed {blocks_apart(before, states(rig))} blocks")
+    let (again, _) = tried(mut rig, "oak", "24 -60 24")
+    _ = says(mut rig, "rowsalike {oak} {again}", "alike 1 data 0.")
+    let (other, _) = tried(mut rig, "oak", "24 -60 24", 8)
+    _ = says(mut rig, "rowsalike {oak} {other}", "alike 0 ")
+
+    let placed = number_after(says(mut rig, "putback {oak}", "queued "), "queued")
+    var ended = until_ended(mut rig, placed)
+    assert(ended.contains("conflicts 0 ") and number_after(ended, "changed") > 10, ended.copy())
+    assert(test_passes(mut rig, "execute if block 24 -60 24 oak_log"), "no trunk")
+    assert(test_passes(mut rig, "execute unless blocks 20 -58 20 28 -50 28 20 -40 20 all"), "no leaves")
+    ended = put_back(mut rig, placed)
+    assert(ended.contains("conflicts 0 ") and states(rig) == before, "the undo left {blocks_apart(before, states(rig))} blocks: {ended}")
+
+    // What was built there since stays.
+    rig.console("setblock 24 -60 24 gold_block")
+    ended = put_back(mut rig, oak)
+    assert(ended.contains("conflicts 1 refused 0 ") and test_passes(mut rig, "execute if block 24 -60 24 gold_block"), ended.copy())
+    rig.console("fill 16 -60 16 32 -45 32 air")
+
+    // Another plugin's box.
+    _ = says(mut rig, "guardhere 1", "guarded.")
+    rig.console("fill 0 -60 32 3 -50 35 air")
+    rig.console("setblock 2 -61 34 dirt")
+    rig.tick()
+    let (kept_out, _) = tried(mut rig, "oak", "2 -60 34")
+    ended = put_back(mut rig, kept_out)
+    assert(number_after(ended, "refused") > 5 and test_passes(mut rig, "execute if block 2 -60 34 air"), ended.copy())
+    _ = says(mut rig, "guardhere 0", "guarded.")
+
+    // Block entities come with their data, and chunks nobody is near are loaded.
+    let (chest, _) = tried(mut rig, "bonus_chest", "3000 -60 3000")
+    let data = says(mut rig, "rowsalike {chest} {chest}", "alike 1 ")
+    assert(number_after(data, "data") == 1, "a bonus chest without its loot: {data}")
+
+    let (_, unknown) = tried(mut rig, "no_such_feature", "24 -60 24")
+    assert(unknown.contains("phase 3 ") and unknown.contains("failed 1 undo 0"), unknown.copy())
+    for refused in ["bare 24 -60 24", "oak 24 4000 24", "oak 24 -65 24", "oak 30000000 -60 24"] {
+        _ = says(mut rig, "tryfeature {refused} 7", "failed {STATUS_BAD_ARGUMENT}.")
+    }
+}
+
+fn heard_by(rig: Rig, client: usize, text: String) -> bool {
+    var found = false
+    if let packets = rig.clients[client].command_packets {
+        for (name, body) in packets {
+            if name != "system_chat" { continue }
+            var r = Reader.new(body.copy())
+            if ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()).contains(text) { found = true }
+        }
+    }
+    return found
+}
+
+// Players in two regions told from the global instance, and what one who isn't here answers.
+fn told_by_uuid(rig: mut Rig, steve: usize, alex: usize) {
+    for (client, name) in [(steve, "Steve"), (alex, "Alex")] {
+        let id = GameProfile.offline(name).id
+        let (most, least) = (u64.wrap(id.most), u64.wrap(id.least))
+        rig.clients[client].command_packets = some([])
+        _ = says(mut rig, "notify {most} {least}", "told true.")
+        rig.tick_n(2)
+        assert(heard_by(rig, client, "psst {least}"), "{name} wasn't told")
+        rig.clients[client].command_packets = none
+    }
+    _ = says(mut rig, "notify 1 2", "told false.")
 }
 
 // Queues what an edit left to undo it, and how that ended.
@@ -1873,6 +1987,7 @@ fn unrecorded(dir: String, wasm: bool) {
     rig.accept_pending(steve)
     rig.tick_n(3)
     assert(rig.server.live_actor_count() == 2, "the world didn't split")
+    told_by_uuid(mut rig, steve, alex)
     let further = number_after(says(mut rig, "how {slow}", "phase 1 "), "done")
     assert(further > done, "it stayed at {done} with players on")
     // Slots of a chest in each region.
@@ -2069,7 +2184,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             for (id, code) in [("smith", SMITH), ("warden", WARDEN)] {
-                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.34"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, String(code), CAPABILITIES, runtime == "wasm", "1.184"), "building {id} needs calx")
             }
         }
         if published(dir.copy(), publish, runtime) { continue }

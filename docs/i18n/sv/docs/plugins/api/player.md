@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
 
 Resultat: `bytes`. En sammansatt NBT-tagg utan namn med strängen `id`, byteflaggan `done` och listan `criteria`. Varje kriterium är en sammansatt tagg med strängen `name` och, om spelaren har det, long-värdet `obtained` i millisekunder sedan 1970 UTC. Spelet sparar hela sekunder, så millisekunderna är borta när läget har laddats på nytt. Senare versioner kan lägga till fält.
+
+## player_send_to
+
+Skickar ett systemmeddelande till en inloggad spelare, eller en rad ovanför snabbfältet, efter UUID, vilken värld spelaren än är i. Meddelandet skickas när anropet har lyckats. Returnerar 0 utan fel för någon som inte är inloggad eller är på väg ut, så en spelare som gått kan inte få hanteraren att misslyckas. 1 betyder att det är köat, inte att spelaren har fått det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.184 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Spelarens UUID. |
+| `text` | `bytes` | Meddelandet, som en NBT-textkomponent. |
+| `overlay` | `bool` | Visa det ovanför snabbfältet i stället för i chatten. |
+
+Returnerar 1 för ja och 0 för nej.

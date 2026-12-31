@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
 
 Result: `bytes`. An unnamed NBT compound with the string `id`, the byte flag `done` and the list `criteria`. Each criterion is a compound with the string `name` and, if the player has it, the long `obtained` in milliseconds since 1970 UTC. The game saves whole seconds, so the milliseconds are gone once the progress has been loaded again. Later versions can add fields.
+
+## player_send_to
+
+Sends an online player a system message, or a line over the hotbar, by UUID, whichever world they're in. The message goes out once the call succeeds. Returns 0 without an error for someone who isn't online or is leaving, so a player who left can't fail the handler. A 1 means it's queued, not that they got it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.184 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The player's UUID. |
+| `text` | `bytes` | The message, as an NBT text component. |
+| `overlay` | `bool` | Show it over the hotbar rather than in chat. |
+
+Returns 1 for yes and 0 for no.
