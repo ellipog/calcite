@@ -104,6 +104,14 @@ pub struct Decoration {
     pub counted: bool = false
 }
 
+// An item's map_decorations can use any string, including "plugin:key".
+// Keep the owner separate so vanilla and plugin decorations can share the same ordered list.
+struct DecorationEntry {
+    key: String
+    plugin: String?
+    value: Decoration
+}
+
 // A plugin's mark: the plugin's ID and its key there, its decoration's type by name, the x and z it
 // was put with, its name, and the plugin's own bytes; whether the plugin is loaded, and the
 // type's ID and whether it counts toward the tracked limit, where it's one the server has.
@@ -267,7 +275,7 @@ pub struct MapData {
     banners: JavaHashMap<String, Banner> = JavaHashMap<String, Banner>()
     frames: JavaHashMap<String, Frame> = JavaHashMap<String, Frame>()
     // The decorations it shows, by their keys, in the order first put, a `LinkedHashMap`'s.
-    decorations: List<(String, Decoration)> = List<(String, Decoration)>()
+    decorations: List<DecorationEntry> = List<DecorationEntry>()
     carried: List<Holding> = List<Holding>()
     tracked: i32 = 0
     // Where a drawing stopped for chunks to be read, `update`'s.
@@ -615,7 +623,7 @@ impl MapData {
         let Tag.Compound(named) = components.find("minecraft:map_decorations") else return
         var all = true
         for (key, _) in named {
-            if not self.has_decoration(key) {
+            if self.decoration_at(key) == none {
                 all = false
                 break
             }
@@ -624,7 +632,7 @@ impl MapData {
             return
         }
         for (key, entry) in named {
-            if self.has_decoration(key) {
+            if self.decoration_at(key) != none {
                 continue
             }
             let Tag.Compound(e) = entry else continue
@@ -1372,8 +1380,8 @@ impl MapData {
     /// The decorations it shows, in the order first put.
     pub fn shown(self) -> List<Decoration> {
         var out = List<Decoration>()
-        for (_, d) in self.decorations {
-            out.push(d.copy())
+        for entry in self.decorations {
+            out.push(entry.value.copy())
         }
         return out
     }
@@ -1436,8 +1444,8 @@ impl MapData {
     /// Takes the mark `key` of the plugin `plugin` off it: whether there was one.
     pub fn remove_mark(mut self, plugin: String, key: String) -> bool {
         let i = self.mark_at(plugin, key) else return false
-        _ = self.marks.remove(i)
-        self.remove_decoration(mark_key(plugin, key))
+        let mark = self.marks.remove(i)
+        self.remove_decoration(mark.key, some(mark.plugin))
         self.dirty = true
         return true
     }
@@ -1485,17 +1493,16 @@ impl MapData {
     // it's on.
     fn show_mark(mut self, i: usize) -> bool {
         let m = self.marks[i].copy()
-        let key = mark_key(m.plugin, m.key)
         if let (kind, counted) = m.shows {
             let scaling = f32.nearest(f64(1 << self.scale))
             let dx = f32.nearest(m.x - f64(self.center_x)) / scaling
             let dz = f32.nearest(m.z - f64(self.center_z)) / scaling
             if inside_map(dx, dz) {
-                self.put_decoration(key, Decoration { kind: kind, x: mark_spot(dx), y: mark_spot(dz), rot: 0, name: m.name.copy(), counted: counted })
+                self.put_decoration(m.key, Decoration { kind: kind, x: mark_spot(dx), y: mark_spot(dz), rot: 0, name: m.name, counted: counted }, some(m.plugin))
                 return true
             }
         }
-        self.remove_decoration(key)
+        self.remove_decoration(m.key, some(m.plugin))
         return false
     }
 
@@ -1510,13 +1517,8 @@ impl MapData {
         return self.carried.len() - 1
     }
 
-    fn has_decoration(self, key: String) -> bool {
-        for (k, _) in self.decorations {
-            if k == key {
-                return true
-            }
-        }
-        return false
+    fn decoration_at(self, key: String, plugin: String? = none) -> usize? {
+        return self.decorations.position(|entry| entry.key == key and entry.plugin == plugin)
     }
 
     /// `removedFromFrame` of the frame `entity` on the block `at` (CAL-354): its decoration and its
@@ -1541,14 +1543,11 @@ impl MapData {
 
     // `removeDecoration`: the decoration `key`, if it has one, gone; those carrying it to be sent
     // its decorations either way.
-    fn remove_decoration(mut self, key: String) {
-        for i in 0..self.decorations.len() {
-            if self.decorations[i].0 == key {
-                let (_, d) = self.decorations.remove(i)
-                if d.counted {
-                    self.tracked -= 1
-                }
-                break
+    fn remove_decoration(mut self, key: String, plugin: String? = none) {
+        if let i = self.decoration_at(key, plugin) {
+            let removed = self.decorations.remove(i)
+            if removed.value.counted {
+                self.tracked -= 1
             }
         }
         self.decorations_dirty()
@@ -1585,26 +1584,20 @@ impl MapData {
 
     // The decoration `d` kept as `key` in place of one there, `decorations.put`: changed only where
     // it's different, those carrying it to be sent its decorations then.
-    fn put_decoration(mut self, key: String, d: Decoration) {
-        for i in 0..self.decorations.len() {
-            if self.decorations[i].0 == key {
-                let before = self.decorations[i].1.copy()
-                if same_decoration(before, d) {
-                    return
-                }
-                self.decorations[i] = (key.copy(), d.copy())
-                if before.counted {
-                    self.tracked -= 1
-                }
-                if d.counted {
-                    self.tracked += 1
-                }
-                self.decorations_dirty()
+    fn put_decoration(mut self, key: String, d: own Decoration, plugin: String? = none) {
+        let counted = d.counted
+        if let i = self.decoration_at(key, plugin) {
+            if same_decoration(self.decorations[i].value, d) {
                 return
             }
+            if self.decorations[i].value.counted {
+                self.tracked -= 1
+            }
+            self.decorations[i].value = d
+        } else {
+            self.decorations.push(DecorationEntry { key: key.copy(), plugin: plugin.copy(), value: d })
         }
-        self.decorations.push((key.copy(), d.copy()))
-        if d.counted {
+        if counted {
             self.tracked += 1
         }
         self.decorations_dirty()
@@ -2237,12 +2230,6 @@ fn read_mark(plugin: String, t: Tag) -> Mark? {
         data = bytes.map(|b| u8.wrap(b))
     }
     return some(Mark { plugin: plugin.copy(), key: key.copy(), kind: kind.copy(), x: x, z: z, name: name, data: data })
-}
-
-// What a mark's decoration is kept by among the map's, apart from other plugins' and from players'
-// names, which have no `:`.
-fn mark_key(plugin: String, key: String) -> String {
-    return "{plugin}:{key}"
 }
 
 // Whether the block at the coordinate `at` is among the `scale` from `from` on.
