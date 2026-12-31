@@ -93,6 +93,14 @@ Pro Adresse dürfen außerdem höchstens 32 Verbindungen offen sein, bei denen n
 
 Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.0.0/10` gilt dieses Limit nicht, weil ein eigener Proxy oder Tunnel allen Spielern eine solche Adresse zuweisen kann. Bei aktiviertem `velocity-forwarding` entfällt das Limit für alle Adressen. Wenn ein externer Proxy oder Tunnel alle Spieler unter derselben öffentlichen Adresse erscheinen lässt, erhöhe das Limit.
 
+## Verspätete Bewegungen {#late-moves}
+
+Stockt der Server oder die Verbindung eines Spielers kurz, kommen mehrere seiner Bewegungen auf einmal an. Vanilla setzt dann schnelle Spieler zurück, etwa mit einem Sog-Dreizack oder Elytren. Calcite akzeptiert diese Bewegungen, wenn es nicht mehr sind, als der Spieler in der Zeit machen konnte, und keine länger ist als eine einzelne Bewegung sein darf.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Wie viele Ticks verspäteter Bewegungen auf einmal akzeptiert werden, von 0 bis 20. Ein höherer Wert hilft Spielern mit schlechter Verbindung, lässt aber auch modifizierte Clients weiter auf einmal kommen. Mit `0` werden Bewegungen genau wie in Vanilla geprüft |
+
 ## Anti-Xray {#anti-xray}
 
 Ein Xray-Client blendet das Gestein aus und zeigt so alle Erze und vergrabenen Truhen, die der Server übermittelt. Mit Anti-Xray sendet Calcite nur noch das, was Spieler sehen können. Der Schutz ist standardmäßig deaktiviert. Du kannst die einzelnen Funktionen in `calcite.properties` einschalten. Alle weiteren Funktionen setzen `hide-ores=true` voraus.

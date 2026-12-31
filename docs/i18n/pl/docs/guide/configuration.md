@@ -93,6 +93,14 @@ Z jednego adresu mogą być też otwarte najwyżej 32 połączenia, w ramach kt�
 
 Limit nie obejmuje adresu `127.0.0.1` ani adresów sieci prywatnych, w tym zakresu `100.64.0.0/10` używanego przez Tailscale. Twoje proxy lub tunel mogą bowiem przypisywać wszystkim graczom jeden z tych adresów. Po włączeniu `velocity-forwarding` limit nie obowiązuje dla żadnego adresu. Jeśli zewnętrzne proxy lub tunel przypisuje wszystkim graczom ten sam publiczny adres IP, zwiększ limit.
 
+## Spóźnione ruchy {#late-moves}
+
+Gdy serwer lub połączenie gracza na chwilę się zatnie, kilka ruchów gracza dociera naraz. Vanilla cofa wtedy szybkich graczy, na przykład z trójzębem z torpedą lub z elytrą. Calcite przyjmuje te ruchy, jeśli nie ma ich więcej, niż gracz zdążyłby wykonać, a żaden nie jest dłuższy, niż może być pojedynczy ruch.
+
+| Ustawienie | Domyślnie | Działanie |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Z ilu ticków spóźnione ruchy są przyjmowane naraz, od 0 do 20. Wyższa wartość ułatwia grę osobom ze słabym połączeniem, ale pozwala zmodyfikowanym klientom przemieścić się dalej za jednym razem. Wartość `0` sprawdza ruchy dokładnie tak jak Vanilla |
+
 ## Ochrona przed X-ray {#anti-xray}
 
 Klient z funkcją X-ray nie wyświetla kamienia, więc gracz widzi wszystkie rudy i zakopane skrzynie, o których serwer wysyła informacje. Po włączeniu ochrony przed X-ray Calcite przestaje wysyłać klientowi informacje o blokach, których gracz nie może zobaczyć. Domyślnie jest wyłączona. Każdą warstwę ochrony włączysz osobno w `calcite.properties`. Wszystkie dodatkowe warstwy wymagają ustawienia `hide-ores=true`.
