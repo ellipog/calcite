@@ -15,6 +15,7 @@
 /// - `chunk`: 600 signs with 12 MB of data between them, and a shelf that fits no packet. The chunk
 ///   arrives with each of them in its place, and the data of every sign with it or right after.
 /// - `text`: a message whose hover text has a stack that fits no packet.
+/// - `one_freeze`: as a server freezes, two players share the time their stacks take to be made whole.
 /// - `creative`: on a server, a player in creative mode moves such a stack, and has all of it still, as with
 ///   four they move in one tick, more than one takes, and a replay does the same.
 module test.packet_fit
@@ -30,7 +31,7 @@ import registry.registry.{Registry}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.link.{Link}
-import server.packet_fit.{DRAINED_MOST, Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
+import server.packet_fit.{DRAINED_MOST, Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole, may_have_mark}
 import server.play.{block_states}
 import server.sending.{encode_chunk_packet}
 import std.fs.{read_text}
@@ -256,6 +257,20 @@ fn limits() {
     while known.allows(marked("six"), 1, 10) { times += 1 }
     assert(times == (DRAINED_MOST - 11000000) / 6000000, "{times} are read as the server freezes")
     assert(not known.allows(boxed(nine), 3, 10), "a stack named nine times is read nine times as the server freezes")
+    // Once the time all of them have is over, who had none gets one, and nobody a second.
+    known.late = true
+    assert(not known.allows(marked("part"), 1, 10), "a player who had some gets more once the time's over")
+    for who in 4usize..=5 { assert(known.allows(marked("part"), who, 10) and not known.allows(marked("part"), who, 10), "player {who} doesn't get just one") }
+    assert(known.allows(stack("dirt", []), 1, 10), "an ordinary stack is refused once the time's over")
+    // A mark is found where it is in the bytes, whole.
+    let mark = String(MARK).to_bytes()
+    for before in 0usize..3 {
+        var bytes: List<u8> = [99u8; before]
+        bytes.extend(mark.copy())
+        assert(may_have_mark(bytes), "a mark isn't found after {before} bytes")
+        _ = bytes.pop()
+        assert(not may_have_mark(bytes), "part of a mark is found")
+    }
     println("ok limits")
 }
 
@@ -439,6 +454,31 @@ fn once_there(rig: mut Rig, command: String) -> String {
     panic("nothing's found: {command}")
 }
 
+// How many of the hotbar's first `n` slots `name` has a whole stack in.
+fn whole_ones(rig: mut Rig, name: str, n: i32) -> i32 {
+    var found = 0
+    for slot in 0..n { if not answer(mut rig, "data get entity {name} Inventory[\{Slot:{slot}b\}].components.\"minecraft:custom_data\".a[59]").contains("Found no elements") { found += 1 } }
+    return found
+}
+
+// Ana and Ben each move seven stacks of `back`, 6 MB each, in one tick, and the server freezes with `ns` for
+// those still waiting: how many each had before it, and has after.
+fn frozen(rig: mut Rig, at: List<usize>, back: List<u8>, ns: u64) -> (List<i32>, List<i32>) {
+    rig.console(String("clear @a"))
+    rig.tick()
+    for c in at { puts(mut rig, c, back, 36, 7) }
+    for _ in 0..20 {
+        rig.tick()
+        if whole_ones(mut rig, "Ana", 1) + whole_ones(mut rig, "Ben", 1) == 2 { break }
+    }
+    let before: List<i32> = [whole_ones(mut rig, "Ana", 7), whole_ones(mut rig, "Ben", 7)]
+    assert(before.all(|n| n >= 1 and n <= 5), "{before} stacks don't wait")
+    rig.server.limit_drain_for_test(ns)
+    rig.server.freeze_for_moment(rig.now)
+    let after: List<i32> = [whole_ones(mut rig, "Ana", 7), whole_ones(mut rig, "Ben", 7)]
+    return (before, after)
+}
+
 // The last `container_set_slot` or `container_set_content` the client had, its slot `slot` as sent.
 fn creative(t: Tools) {
     let v = load_vanilla_data()
@@ -525,6 +565,40 @@ fn creative(t: Tools) {
     println("ok creative")
 }
 
+fn one_freeze(t: Tools) {
+    let net = Net.new()!
+    let server = open_server_on(load_vanilla_data(), Link.live(net), "{WORLDS}/packet-fit-freeze", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var at = List<usize>()
+    for name in ["Ana", "Ben"] {
+        let c = rig.join(String(name))
+        rig.console("gamemode creative {name}")
+        rig.tick()
+        rig.accept_pending(c)
+        at.push(c)
+    }
+    rig.clients[at[0]].play_bytes = some(List<(i32, List<u8>)>())
+    var texts = List<String>()
+    for _ in 0..60 { texts.push("\"{"x".repeat(50000)}\"") }
+    rig.console("item replace entity Ana hotbar.0 with minecraft:stone[custom_data=\{a:[{texts.join(",")}]\}] 2")
+    rig.tick()
+    rig.tick()
+    var shown: List<u8>? = none
+    for (id, body) in rig.clients[at[0]].play_bytes! {
+        if id == ClientboundContainerSetSlot.id(State.Play) { shown = some(body.copy()) }
+    }
+    let back = sent_back(t, shown ?? panic("Ana isn't sent the slot"), 2)
+    let (_, all) = frozen(mut rig, at, back, 600000000000)
+    assert(all == [7, 7], "with time enough, Ana and Ben have {all} of 7 stacks")
+    // With none, each still gets one more, whoever comes first.
+    let (before, few) = frozen(mut rig, at, back, 0)
+    assert(few == before.map(|n| n + 1), "with no time left, Ana and Ben have {few} stacks, after {before}")
+    assert(not rig.clients[at[0]].closed and not rig.clients[at[1]].closed, "one's disconnected")
+    stopped(mut rig)
+    println("ok one_freeze")
+}
+
 pub fn main() {
     let registries = Shared(Registries { synced: [], builtin: builtin_registries() })
     var t = Tools { items: ItemCodecs.new(registries.copy()), streams: Streams.new(), registries: registries }
@@ -539,6 +613,7 @@ pub fn main() {
     block_data(fit)
     chunk(fit)
     text(fit)
+    one_freeze(t)
     creative(t)
     println("ok")
 }
