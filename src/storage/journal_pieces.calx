@@ -1,0 +1,205 @@
+/// A large chunk, entity chunk, player's file or saved data in the rescue journal, cut into pieces
+/// (D3040). The journal has whatever changed whole, several times a second, so one chunk with 100 MB in it
+/// would be 100 MB each time a hopper in it moves an item.
+///
+/// A record of `FROM` bytes or more is written as a list of its pieces instead, `Cut.list`, with each piece
+/// in a record of its own beside it, in the same batch. Where a piece ends depends on the bytes just before
+/// it, so a change in one place moves no other piece's ends, and a piece's key has the hash of what's in it.
+/// The journal already leaves out a record it has, so only the pieces that changed are written.
+///
+/// A recovery puts the pieces together again, `Listed.whole`, before it looks at what the record holds.
+module storage.journal_pieces
+
+import std.bytes.{hex, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.hash.{sha256}
+import std.zlib.{Format, compress, decompress_into as inflate}
+import storage.region.{Compression, encode}
+
+/// The least a record has that's cut, as the journal is given it.
+pub const FROM: usize = 262144
+/// The least NBT a chunk has that a journal that cuts it is given as it is, not compressed.
+pub const PLAIN_FROM: usize = 1048576
+
+// The least and the most bytes of a piece, but for the last, which may have fewer; and how many of the
+// highest bits of the rolling hash are 0 where one ends, which comes to about 16 KiB more than the least.
+const LEAST: usize = 4096
+const MOST: usize = 131072
+const ZEROS: u32 = 14
+// What a list starts with. Nothing else in a journal does: a chunk starts with its length, which isn't
+// negative, and a file with gzip's magic.
+const MAGIC: [u8; 4] = [255, 99, 112, 49]
+// A list's magic, how its record was compressed, and how many bytes it has uncompressed.
+const HEAD: usize = 13
+// The bytes of a piece's hash in a list: the first 16 of its SHA-256.
+const HASH: usize = 16
+// How a file was compressed, where a chunk has its `Compression`'s ID.
+const FILE: u8 = 0
+// The bit of a chunk's compression that says it isn't compressed yet.
+const PLAIN: u8 = 64
+// What's between a record's key and the hash of a piece of it. No key has one.
+const MARK: str = "#"
+
+// What each byte adds to the rolling hash.
+fn gear() -> [u64; 256] {
+    var out: [u64; 256] = [0; 256]
+    var x: u64 = 88172645463325252
+    for i in 0..256usize {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out[i] = x
+    }
+    return out
+}
+
+/// The key of the piece of the record `key` whose hash is `hash`, in hex.
+pub fn piece_key(key: String, hash: String) -> String { return "{key}{MARK}{hash}" }
+
+/// The key of the record that `key` is a piece of, none where it's no piece's.
+pub fn piece_of(key: String) -> String? {
+    let at = key.find(MARK) else return none
+    return some(key[..at].copy())
+}
+
+/// Whether a journal's record is a list of pieces.
+pub fn is_list(payload: List<u8>) -> bool {
+    if payload.len() < HEAD { return false }
+    for i in 0..MAGIC.len() { if payload[i] != MAGIC[i] { return false } }
+    return true
+}
+
+/// A record cut into pieces: the list that stands for it, and each piece's key and where it is in `plain`,
+/// one that comes again only once.
+pub struct Cut {
+    pub list: List<u8>
+    pub pieces: List<(String, usize, usize)>
+    pub plain: List<u8>
+}
+
+impl Cut {
+    /// What the piece from `from` to `to` has in its own record.
+    pub fn payload(self, from: usize, to: usize) -> List<u8> {
+        return encode(self.plain[from..to].copy(), Compression.Deflate)
+    }
+}
+
+/// The chunk with the NBT `plain`, to be compressed by `compression`, as the saver gives it to a journal that
+/// cuts it: not compressed, as it would be inflated again to be cut, and marked with how it's to be.
+pub fn given_plain(plain: List<u8>, compression: Compression) -> List<u8> {
+    var out = encode(plain, Compression.Stored)
+    out[4] = PLAIN | compression.id()
+    return out
+}
+
+/// A record as a region file has it, where it's one that `given_plain` made; none for any other.
+pub fn packed(payload: List<u8>) -> List<u8>? {
+    if payload.len() < PLAIN_FROM or payload[0] >= 128u8 or payload[4] & PLAIN == 0u8 { return none }
+    let compression = Compression.from_id(payload[4] & ~PLAIN) else return none
+    return some(encode(payload[5..].copy(), compression))
+}
+
+/// The record `key`, whose bytes are `payload`, cut; none where it's to be written as it is, as it's small
+/// or doesn't read.
+pub fn cut(key: String, payload: List<u8>, file: bool) -> Cut? {
+    if payload.len() < FROM { return none }
+    var plain = List<u8>()
+    var how = FILE
+    if file {
+        if not inflated(payload, 0, Format.Gzip, mut plain) { return none }
+    } else {
+        let marked = payload[4] & PLAIN != 0u8
+        how = payload[4] & ~PLAIN
+        match if marked { some(Compression.Stored) } else { Compression.from_id(how) } {
+            some(Compression.Stored) => plain = payload[5..].copy(),
+            some(Compression.Deflate) => if not inflated(payload, 5, Format.Zlib, mut plain) { return none },
+            some(Compression.Gzip) => if not inflated(payload, 5, Format.Gzip, mut plain) { return none },
+            _ => return none,
+        }
+    }
+    var list = MAGIC.to_list()
+    list.push(how)
+    put_u64_le(mut list, u64(plain.len()))
+    var pieces = List<(String, usize, usize)>()
+    var had = Set<String>()
+    let table = gear()
+    var from: usize = 0
+    while from < plain.len() {
+        let to = end_of(plain, from, table)
+        let hash = sha256(plain[from..to].copy())
+        list.extend(hash[..HASH].copy())
+        put_u32_le(mut list, u32.wrap(to - from))
+        let its = piece_key(key, hex(hash[..HASH].copy()))
+        if not had.contains(its) {
+            had.insert(its.copy())
+            pieces.push((its, from, to))
+        }
+        from = to
+    }
+    return some(Cut { list: list, pieces: pieces, plain: plain })
+}
+
+// Where the piece that starts at `from` ends.
+fn end_of(plain: List<u8>, from: usize, table: [u64; 256]) -> usize {
+    let last = plain.len().min(from + MOST)
+    var at = from + LEAST
+    if at >= last { return last }
+    // Each byte is shifted out of the hash after 64 more.
+    var h: u64 = 0
+    for i in at - 64..at { h = (h << 1).wrapping_add(table[usize(plain[i])]) }
+    while at < last {
+        if h >> (64u32 - ZEROS) == 0 { return at }
+        h = (h << 1).wrapping_add(table[usize(plain[at])])
+        at += 1
+    }
+    return last
+}
+
+fn inflated(bytes: List<u8>, from: usize, format: Format, out: mut List<u8>) -> bool {
+    return match inflate(bytes, from, bytes.len(), format, 4294967295, mut out) {
+        ok(ended) => ended,
+        err(_) => false,
+    }
+}
+
+/// A list of pieces read.
+pub struct Listed {
+    how: u8
+    /// How many bytes the record has uncompressed.
+    pub size: u64
+    pieces: List<(String, usize)>
+}
+
+/// The list `payload` of the record `key`, or none where it doesn't read as one.
+pub fn read_list(key: String, payload: List<u8>) -> Listed? {
+    if not is_list(payload) or (payload.len() - HEAD) % (HASH + 4) != 0 { return none }
+    var out = Listed { how: payload[4], size: u64_le(payload, 5), pieces: [] }
+    var at = HEAD
+    var size: u64 = 0
+    while at < payload.len() {
+        let n = usize(u32_le(payload, at + HASH))
+        out.pieces.push((piece_key(key, hex(payload[at..at + HASH].copy())), n))
+        size += u64(n)
+        at += HASH + 4
+    }
+    return if size == out.size { some(out) } else { none }
+}
+
+impl Listed {
+    /// The keys of its pieces.
+    pub fn keys(self) -> List<String> { return self.pieces.map(|p| p.0.copy()) }
+
+    /// The record as the journal was given it, compressed again, from the records of its pieces in
+    /// `pieces`; none where one isn't there or isn't what its key says.
+    pub fn whole(self, pieces: Map<String, List<u8>>) -> List<u8>? {
+        var plain = List<u8>()
+        for (key, n) in self.pieces {
+            let its = pieces.find(key) else return none
+            let from = plain.len()
+            if its.len() < 5 or not inflated(its, 5, Format.Zlib, mut plain) or plain.len() - from != n { return none }
+            if not key.ends_with(hex(sha256(plain[from..].copy())[..HASH].copy())) { return none }
+        }
+        if self.how == FILE { return some(compress(plain, Format.Gzip, 6)) }
+        let compression = Compression.from_id(self.how) else return none
+        return some(encode(plain, compression))
+    }
+}
