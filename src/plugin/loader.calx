@@ -63,7 +63,7 @@ import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
-import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
+import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, unread_names, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, Pack as AssetPack, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
 import plugin.host.{this_build}
@@ -96,7 +96,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
-import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times, owner_of}
+import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -494,8 +494,8 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
-    /// A plugin was given a data folder it hadn't had (CAL-2955): its ID, the folder in `plugins/` and the
-    /// plugin that had it before, if one did.
+    /// A plugin has a data folder it hadn't had (CAL-2955): its ID, the folder in `plugins/` and the plugin
+    /// that had it before, if one did.
     DataFolder(String, String, String?)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
     /// stops it.
@@ -5056,12 +5056,16 @@ impl PluginHost {
     fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize, peek_native: bool = true) -> List<Candidate> {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
+        // The plugins that can't be read, by the names an install would have given their files.
+        var broken = Set<String>()
+        for name in unread_names(self.settings.dir.copy(), found) { broken.insert(id_from_file(name).to_lower_root()) }
         for a in found {
             var m = match a.manifest.copy() {
                 some(text) => match Manifest.parse(text) {
                     ok(m) => m,
                     err(e) => {
                         self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(e)))
+                        broken.insert(id_from_file(a.path.copy()).to_lower_root())
                         refused += 1
                         continue
                     },
@@ -5129,7 +5133,7 @@ impl PluginHost {
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
         for i in 0..out.len() {
-            if let p = folder_problem(i, out, seen, found, self.settings.dir) { out[i].problem = some(p) }
+            if let p = folder_problem(i, out, seen, broken, found) { out[i].problem = some(p) }
         }
         if peek_native {
             for id in self.settings.wasm_only {
@@ -5327,17 +5331,17 @@ impl PluginHost {
         }
         if attached {
             if self.services == none { self.open_services(mut tape) }
+            // One that's denied the capability has no folder.
+            let folder = if c.granted & (1u64 << u64(CAP_DATA_FOLDER)) != 0 { c.manifest.data_folder.copy() } else { none }
             if let s = mut self.services {
+                if let other = s.value.folders.left_by(id, folder) {
+                    self.notices.push(Notice.Refused(id.copy(), Problem.FolderLeft(id.copy(), other)))
+                    return false
+                }
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
-                // One that's denied the capability has no folder, so none gets its name.
-                if let folder = c.manifest.data_folder {
-                    if c.granted & (1u64 << u64(CAP_DATA_FOLDER)) != 0 {
-                        let (first, was) = s.value.folders.open(id, folder)
-                        if first { self.notices.push(Notice.DataFolder(id.copy(), folder.copy(), was)) }
-                    }
-                }
+                if let f = folder { s.value.folders.open(id, f) }
                 s.value.io.comes_from(id, some(c.artifact.copy()))
             }
         }
@@ -5445,7 +5449,10 @@ impl PluginHost {
             }
             self.fold_carried(id)
             self.load_order.push(id.copy())
-            if let s = mut self.services { s.value.plugin_started(p.manifest) }
+            if let s = mut self.services {
+                s.value.plugin_started(p.manifest)
+                s.value.folders.loaded(id)
+            }
         } else {
             p.guard.disable()
             self.drop_services(id)
@@ -5458,12 +5465,20 @@ impl PluginHost {
                 _ => {},
             }
         }
+        self.tell_folders()
         self.plugins.push(p)
         if ok_load and out.effects.value.pause_hold != none {
             let newest = self.plugins.len() - 1
             self.set_pause_hold(newest, 0, out.effects.value.pause_hold!)
         }
         return ok_load
+    }
+
+    // Says which plugins got a data folder.
+    fn tell_folders(mut self) {
+        if let s = mut self.services {
+            for (id, folder, was) in s.value.folders.take_told() { self.notices.push(Notice.DataFolder(id.copy(), folder.copy(), was.copy())) }
+        }
     }
 
     fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
@@ -9167,6 +9182,7 @@ impl PluginHost {
         }
         self.waiting_clients.clear()
         self.tell_held()
+        self.tell_folders()
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
@@ -9525,6 +9541,7 @@ impl PluginHost {
 
     pub fn shutdown(mut self) {
         self.run_unloads(true)
+        self.tell_folders()
         self.pause_holds.clear()
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
         // a replay settles nothing past its log's last tick (CAL-1689).
@@ -11549,21 +11566,14 @@ fn no_live(native: bool) -> Problem {
 // in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
 // take one for the other. Two plugins that name one folder are both refused, since which was first
 // would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
-// has no folder, so an operator settles it with `deny`. A plugin whose own folder in `plugins` another
-// one had for its data isn't loaded either, as it would take the config and the data pack there for
-// its own (CAL-2954), unless it names the folder itself to go on with the files in it.
-fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>, plugins: String) -> Problem? {
+// has no folder, so an operator settles it with `deny`. One that can't be read has the folder its file
+// is named after, as that's its config and data once the file is right again.
+fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, broken: Set<String>, found: List<Artifact>) -> Problem? {
     let mask = 1u64 << u64(CAP_DATA_FOLDER)
-    let id = all[i].manifest.id.copy()
-    if all[i].granted & mask == 0 or not all[i].manifest.writes_own_folder() {
-        if let other = owner_of(join(plugins, id)) {
-            if other != id { return some(Problem.FolderLeft(id, other)) }
-        }
-    }
     let mine = all[i].manifest.data_folder else return none
     if all[i].granted & mask == 0 { return none }
     let folded = mine.to_lower_root()
-    if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+    if folded != all[i].manifest.id and (ids.contains(folded) or broken.contains(folded)) { return some(Problem.FolderTaken(mine.copy(), folded)) }
     for a in found {
         if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
     }

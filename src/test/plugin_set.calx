@@ -9,7 +9,9 @@ import plugin.capabilities.{Budgets, Policy}
 import plugin.data_folder.{OWNER}
 import plugin.local_sql.{Database, use_wal}
 import plugin.manifest.{Manifest}
+import server.i18n.{Locale}
 import server.plugin_set.{
+    Keeps, Removed,
     InstallProblem, PluginPaths, RECORD, RESTORE_PENDING, Release, RemoveProblem, Restored, RestoreProblem, SetProblem,
     ROLLBACK_POINT, check_snapshot, install, mark_restore, note_build, note_newer_build, probe_of, remove, restore_at_boot, restore_pending, rollback_plugins_only, rollback_point, snapshot, unmark_restore, update_rollback_point,
 }
@@ -17,7 +19,7 @@ import std.bytes.{hex}
 import std.env.{os}
 import std.fs.{Kind, copy_dir_all, exists, is_file, kind, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, set_modified, temp_dir, write, write_text}
 import std.hash.{sha256}
-import std.path.{join}
+import std.path.{file_name, join}
 import std.sqlite.{Database as Connection, Value}
 import std.time.{Timestamp}
 import std.zip.{Writer}
@@ -469,7 +471,7 @@ fn remove_name(e: RemoveProblem) -> String {
         RemoveProblem.NotThere => "not there",
         RemoveProblem.Several(_) => "several",
         RemoveProblem.ByHand(_) => "by hand",
-        RemoveProblem.InUse(_, _) => "in use",
+        RemoveProblem.InUse(_) => "in use",
         RemoveProblem.Set(s) => match s {
             SetProblem.Injected(_) => "injected",
             _ => "set",
@@ -577,8 +579,24 @@ fn given(f: Fixture, name: str, owner: str) -> String {
     let at = join(f.paths.plugins.copy(), String(name))
     make_dir_all(join(at.copy(), "homes"))!
     write_text(join(at.copy(), "homes/ann.yml"), "x: 1")!
-    if owner != "" { write_text(join(at.copy(), String(OWNER)), "{owner}\n")! }
+    if owner != "" { write_text(join(at.copy(), String(OWNER)), "{owner}\n{name}\n")! }
     return at
+}
+
+// The folders a removal left, each by its name with why.
+fn stays(done: Removed) -> String {
+    var out = List<String>()
+    for k in done.kept {
+        let why = match k.why {
+            Keeps.Uses(o) => "is {o}'s",
+            Keeps.Had(o) => "was {o}'s",
+            Keeps.Found(id) => "from before {id}",
+            Keeps.Unread(f) => "maybe {f}'s",
+        }
+        out.push("{file_name(k.at) ?? ""} {why}")
+    }
+    out.sort()
+    return out.join(", ")
 }
 
 // The folder a plugin was given goes with its data, on a disk that takes `Alpha` and `alpha` for one
@@ -590,9 +608,9 @@ fn removes_data_folders() {
         let at = given(f, name, "alpha")
         let other = given(f, "Else", "beta")
         let loose = given(f, "Old", "")
-        let was = state(f.paths.copy())
         let first = remove(f.paths.copy(), f.backups.copy(), String("alpha"), false)!
         check(first.kept.is_empty() and is_file(join(at.copy(), "homes/ann.yml")), "{name}: went without --data")
+        let was = state(f.paths.copy())
         let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
         check(not done.plugin and done.data and done.kept.is_empty() and done.left == none, "{name}: what went")
         check(not exists(at.copy()), "{name}: is still there")
@@ -601,7 +619,7 @@ fn removes_data_folders() {
         check(snapshot_state(done.snapshot).contains("{name}/homes/ann.yml"), "{name}: isn't in the backup")
         check(mark_restore(f.backups.copy())! != none, "{name}: marked the rollback")
         _ = booted(f.paths.copy(), f.backups.copy())
-        check(state(f.paths.copy()) != was and is_file(join(at, "homes/ann.yml")), "{name}: the rollback")
+        same(state(f.paths.copy()), was, "{name}: the rollback")
         remove_dir_all(f.root)!
     }
     // Two folders of one plugin, and a failure as each is moved.
@@ -627,11 +645,7 @@ fn keeps_folders_of_others() {
     let lent = given(f, "alpha", "gone")
     let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
     check(done.plugin and done.data and exists(shared.copy()) and exists(lent.copy()), "a folder another plugin has went")
-    var kept = done.kept.map(|k| "{k.0} {k.1}")
-    kept.sort()
-    var want: List<String> = ["{shared} wants", "{lent} gone"]
-    want.sort()
-    check(kept == want, "what's said to stay: {kept}")
+    same(stays(done), "Shared is wants's, alpha was gone's", "what's said to stay")
     // With nothing else to take, it says so and backs up nothing.
     let was = state(f.paths.copy())
     let backups = list(f.backups.copy())!.len()
@@ -657,6 +671,47 @@ fn keeps_folders_of_others() {
         same(failure(f, "gone"), "not there", "a link")
         check(exists(join(outside, String(OWNER))), "what a link names went")
     }
+    remove_dir_all(f.root)!
+}
+
+// What may be somebody else's stays: a copy the owner made, a folder they moved, files from before the
+// plugin, and any other folder while a plugin can't be read.
+fn keeps_what_may_be_others() {
+    let f = owned()
+    let p = f.paths.plugins.copy()
+    let home = given(f, "AlphaHome", "alpha")
+    let copied = join(p.copy(), "AlphaHome-backup")
+    copy_dir_all(home.copy(), copied.copy())!
+    let moved = given(f, "Taken", "alpha")
+    rename(moved, join(p.copy(), "taken-out"))!
+    let older = given(f, "foo", "alpha")
+    write_text(join(older.copy(), String(OWNER)), "alpha\nfoo\nfound\n")!
+    // The sources of another plugin, in a folder alpha had.
+    let sources = given(f, "Shop", "alpha")
+    write_text(join(sources.copy(), "plugin.toml"), "id = 'store'\nversion = '1.0.0'\napi_version = '1.0'\n")!
+    let broken = join(p.copy(), "broken.calcite")
+    write_text(broken.copy(), "not a zip")!
+    let named = join(p.copy(), "alpha")
+    let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    check(done.plugin and done.data and not exists(named), "its own folder is still there")
+    same(stays(done), "AlphaHome maybe broken.calcite's, Shop is store's, foo from before alpha", "with one that can't be read")
+    for loc in Locale.all() {
+        for k in done.kept {
+            let words = k.describe(loc)
+            check(words.contains(k.at) and (words.contains("store") or words.contains("broken.calcite") or words.contains("alpha")), "why it stays: {words}")
+        }
+    }
+    remove_file(broken)!
+    // A manifest nobody can read is no better.
+    write(join(p.copy(), "odd.calcite"), bundle("odd", "1.0.0", "odd one", "data_folder = 5\n"))!
+    match remove(f.paths.copy(), f.backups.copy(), String("alpha"), true) {
+        ok(_) => panic("it went beside a manifest that can't be read"),
+        err(e) => same(remove_name(e), "in use", "with a manifest that can't be read"),
+    }
+    remove_file(join(p.copy(), "odd.calcite"))!
+    let rest = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    same(stays(rest), "Shop is store's, foo from before alpha", "with all of them read")
+    check(not exists(home) and exists(join(copied, "homes/ann.yml")) and exists(join(p, "taken-out/homes/ann.yml")) and exists(join(older, "homes/ann.yml")), "what's the owner's went")
     remove_dir_all(f.root)!
 }
 
@@ -1076,6 +1131,7 @@ pub fn main() {
     removals()
     removes_data_folders()
     keeps_folders_of_others()
+    keeps_what_may_be_others()
     removal_faults()
     stuck_leftover()
     removes_unreadable()

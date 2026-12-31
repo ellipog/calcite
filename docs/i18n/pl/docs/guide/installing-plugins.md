@@ -52,7 +52,7 @@ Gdy pobieranie trwa dłużej, konsola co 10 sekund pokazuje postęp, a gracz, kt
 
 Jeśli od wtyczki, którą chcesz usunąć, zależy inna wtyczka, najpierw usuń tę drugą.
 
-`/plugin remove <id>` zachowuje ustawienia wtyczki w `plugins/<id>/` i jej dane w `plugins-data/<id>/`, dzięki czemu możesz z nich skorzystać po ponownej instalacji. Dodaj `--data`, aby usunąć jedno i drugie. Jeśli wtyczka nadal działa, znów zapisze swoje dane. W takim przypadku po restarcie serwera powtórz polecenie z `--data`. Niektóre wtyczki, na przykład przekonwertowane z Javy, mają też inny katalog w `plugins/`. Konsola podaje jego nazwę, gdy wtyczka go otrzyma. `--data` usuwa również ten katalog, chyba że korzysta z niego inna wtyczka.
+`/plugin remove <id>` zachowuje ustawienia wtyczki w `plugins/<id>/` i jej dane w `plugins-data/<id>/`, dzięki czemu możesz z nich skorzystać po ponownej instalacji. Dodaj `--data`, aby usunąć jedno i drugie. Jeśli wtyczka nadal działa, znów zapisze swoje dane. W takim przypadku po restarcie serwera powtórz polecenie z `--data`. Niektóre wtyczki, na przykład przekonwertowane z Javy, mają też inny katalog w `plugins/`. Konsola podaje jego nazwę, gdy wtyczka go otrzyma. `--data` usuwa również ten katalog, chyba że korzysta z niego inna wtyczka lub były w nim już wcześniej pliki.
 
 `/plugin` usuwa pliki `.calcite`. Jeśli wtyczka ma postać folderu, dowiązania lub osobnej biblioteki, usuń ją ręcznie.
 
