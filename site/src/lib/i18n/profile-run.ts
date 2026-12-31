@@ -45,6 +45,20 @@ const EN = {
 	wait_region_read: 'Something read from a region file',
 	wait_region_sync: 'Region files written to the disk',
 	wait_save_writers: 'Player data and other files written',
+	chunksDone: 'What was done with chunks',
+	chunksLeft: 'Chunk work left as a tick ended',
+	inAll: 'In all',
+	mostTick: 'Most in a tick',
+	meanMost: 'Mean / most',
+	chunk_read: 'Read from the disk',
+	chunk_made: 'Generated',
+	chunk_lit: 'Lit',
+	chunk_saved: 'Saved',
+	chunk_sent: 'Sent to players',
+	chunk_asked: 'Asked for and not ready',
+	chunk_light: 'Light work not started',
+	chunk_saving: 'Being saved',
+	chunk_unsent: 'In view and not sent',
 };
 
 export type RunText = Record<keyof typeof EN, string>;
@@ -93,6 +107,20 @@ const NB: RunText = {
 	wait_region_read: 'Lesing fra en regionfil',
 	wait_region_sync: 'Skriving av regionfiler til disk',
 	wait_save_writers: 'Skriving av spillerdata og andre filer på disk',
+	chunksDone: 'Hva som ble gjort med chunker',
+	chunksLeft: 'Chunkarbeid igjen etter en tick',
+	inAll: 'Totalt',
+	mostTick: 'Mest i én tick',
+	meanMost: 'Snitt / maks.',
+	chunk_read: 'Lest fra disken',
+	chunk_made: 'Generert',
+	chunk_lit: 'Lyssatt',
+	chunk_saved: 'Lagret',
+	chunk_sent: 'Sendt til spillere',
+	chunk_asked: 'Bestilt, men ikke klare',
+	chunk_light: 'Lysarbeid som ikke er startet',
+	chunk_saving: 'Under lagring',
+	chunk_unsent: 'Synlige, men ikke sendt',
 };
 
 const PL: RunText = {
@@ -139,6 +167,20 @@ const PL: RunText = {
 	wait_region_read: 'Odczyt danych z pliku regionu',
 	wait_region_sync: 'Zapis plików regionów na dysku',
 	wait_save_writers: 'Zapis danych graczy i innych plików',
+	chunksDone: 'Co zrobiono z chunkami',
+	chunksLeft: 'Praca z chunkami pozostała po ticku',
+	inAll: 'Łącznie',
+	mostTick: 'Najwięcej w ticku',
+	meanMost: 'Średnio / maks.',
+	chunk_read: 'Wczytane z dysku',
+	chunk_made: 'Wygenerowane',
+	chunk_lit: 'Oświetlone',
+	chunk_saved: 'Zapisane',
+	chunk_sent: 'Wysłane do graczy',
+	chunk_asked: 'Zamówione, niegotowe',
+	chunk_light: 'Nierozpoczęte obliczenia światła',
+	chunk_saving: 'W trakcie zapisu',
+	chunk_unsent: 'W zasięgu widzenia, niewysłane',
 };
 
 const RU: RunText = {
@@ -185,6 +227,20 @@ const RU: RunText = {
 	wait_region_read: 'Чтение из файла региона',
 	wait_region_sync: 'Запись файлов регионов на диск',
 	wait_save_writers: 'Запись данных игроков и других файлов',
+	chunksDone: 'Что сделано с чанками',
+	chunksLeft: 'Работа с чанками, оставшаяся после тика',
+	inAll: 'Всего',
+	mostTick: 'Больше всего за тик',
+	meanMost: 'Среднее / максимум',
+	chunk_read: 'Прочитано с диска',
+	chunk_made: 'Сгенерировано',
+	chunk_lit: 'Освещено',
+	chunk_saved: 'Сохранено',
+	chunk_sent: 'Отправлено игрокам',
+	chunk_asked: 'Запрошено, но не готово',
+	chunk_light: 'Не начатые расчёты света',
+	chunk_saving: 'Сохраняются',
+	chunk_unsent: 'В зоне видимости, но не отправлены',
 };
 
 const DE: RunText = {
@@ -231,6 +287,20 @@ const DE: RunText = {
 	wait_region_read: 'Lesen aus einer Regionsdatei',
 	wait_region_sync: 'Schreiben von Regionsdateien auf den Datenträger',
 	wait_save_writers: 'Schreiben von Spielerdaten und anderen Dateien',
+	chunksDone: 'Was mit Chunks geschah',
+	chunksLeft: 'Offene Chunk-Arbeit am Ende eines Ticks',
+	inAll: 'Insgesamt',
+	mostTick: 'Höchstens in einem Tick',
+	meanMost: 'Mittelwert / Maximum',
+	chunk_read: 'Vom Datenträger gelesen',
+	chunk_made: 'Generiert',
+	chunk_lit: 'Beleuchtet',
+	chunk_saved: 'Gespeichert',
+	chunk_sent: 'An Spieler gesendet',
+	chunk_asked: 'Angefordert und noch ausstehend',
+	chunk_light: 'Noch nicht begonnene Lichtberechnungen',
+	chunk_saving: 'Werden gespeichert',
+	chunk_unsent: 'In Sichtweite und nicht gesendet',
 };
 
 const SV: RunText = {
@@ -277,6 +347,20 @@ const SV: RunText = {
 	wait_region_read: 'Något som lästes från en regionfil',
 	wait_region_sync: 'Regionfiler som skrevs till disken',
 	wait_save_writers: 'Spelardata och andra filer som skrevs',
+	chunksDone: 'Vad som gjordes med chunkar',
+	chunksLeft: 'Chunkarbete kvar efter en tick',
+	inAll: 'Totalt',
+	mostTick: 'Mest i en tick',
+	meanMost: 'Snitt / mest',
+	chunk_read: 'Lästa från disken',
+	chunk_made: 'Genererade',
+	chunk_lit: 'Ljussatta',
+	chunk_saved: 'Sparade',
+	chunk_sent: 'Skickade till spelare',
+	chunk_asked: 'Begärda men inte klara',
+	chunk_light: 'Ljusarbete som inte har börjat',
+	chunk_saving: 'Sparas just då',
+	chunk_unsent: 'Inom synhåll men inte skickade',
 };
 
 const ES: RunText = {
@@ -323,6 +407,20 @@ const ES: RunText = {
 	wait_region_read: 'La lectura de un archivo de región',
 	wait_region_sync: 'La escritura de archivos de región en el disco',
 	wait_save_writers: 'La escritura de datos de jugadores y otros archivos',
+	chunksDone: 'Qué se hizo con los chunks',
+	chunksLeft: 'Trabajo de chunks pendiente al acabar un tick',
+	inAll: 'En total',
+	mostTick: 'Máximo en un tick',
+	meanMost: 'Media / máximo',
+	chunk_read: 'Leídos del disco',
+	chunk_made: 'Generados',
+	chunk_lit: 'Iluminados',
+	chunk_saved: 'Guardados',
+	chunk_sent: 'Enviados a jugadores',
+	chunk_asked: 'Pedidos y sin terminar',
+	chunk_light: 'Cálculos de luz sin empezar',
+	chunk_saving: 'Guardándose',
+	chunk_unsent: 'A la vista y sin enviar',
 };
 
 const PT: RunText = {
@@ -369,6 +467,20 @@ const PT: RunText = {
 	wait_region_read: 'A leitura de um arquivo de região',
 	wait_region_sync: 'A gravação de arquivos de região no disco',
 	wait_save_writers: 'A gravação de dados de jogadores e outros arquivos',
+	chunksDone: 'O que foi feito com os chunks',
+	chunksLeft: 'Trabalho de chunks restante ao fim de um tick',
+	inAll: 'No total',
+	mostTick: 'Máximo em um tick',
+	meanMost: 'Média / máximo',
+	chunk_read: 'Lidos do disco',
+	chunk_made: 'Gerados',
+	chunk_lit: 'Iluminados',
+	chunk_saved: 'Salvos',
+	chunk_sent: 'Enviados a jogadores',
+	chunk_asked: 'Pedidos e ainda não prontos',
+	chunk_light: 'Cálculos de luz não iniciados',
+	chunk_saving: 'Sendo salvos',
+	chunk_unsent: 'À vista e não enviados',
 };
 
 const JA: RunText = {
@@ -415,6 +527,20 @@ const JA: RunText = {
 	wait_region_read: 'リージョンファイルの読み込み',
 	wait_region_sync: 'リージョンファイルのディスクへの書き込み',
 	wait_save_writers: 'プレイヤーデータなどのファイルの書き込み',
+	chunksDone: 'チャンクの処理',
+	chunksLeft: 'tick 終了時に残ったチャンクの処理',
+	inAll: '合計',
+	mostTick: '1 tick での最多',
+	meanMost: '平均 / 最大',
+	chunk_read: 'ディスクから読み込み',
+	chunk_made: '生成',
+	chunk_lit: '明るさを計算',
+	chunk_saved: '保存',
+	chunk_sent: 'プレイヤーに送信',
+	chunk_asked: '要求済みで準備中',
+	chunk_light: '未着手の明るさの計算',
+	chunk_saving: '保存中',
+	chunk_unsent: '表示範囲内で未送信',
 };
 
 const ZH: RunText = {
@@ -461,6 +587,20 @@ const ZH: RunText = {
 	wait_region_read: '读取区域文件',
 	wait_region_sync: '将区域文件写入磁盘',
 	wait_save_writers: '写入玩家数据等文件',
+	chunksDone: '区块处理情况',
+	chunksLeft: '游戏刻结束时剩余的区块工作',
+	inAll: '总计',
+	mostTick: '单刻最多',
+	meanMost: '平均 / 最多',
+	chunk_read: '从磁盘读取',
+	chunk_made: '生成',
+	chunk_lit: '计算光照',
+	chunk_saved: '保存',
+	chunk_sent: '发送给玩家',
+	chunk_asked: '已请求但未就绪',
+	chunk_light: '尚未开始的光照计算',
+	chunk_saving: '正在保存',
+	chunk_unsent: '视野内尚未发送',
 };
 
 const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL, ru: RU };
@@ -478,4 +618,10 @@ export function waitLabel(locale: Locale, id: string): string {
 /** A pool's name, or its ID where this viewer is older than the server. */
 export function poolLabel(locale: Locale, id: string): string {
 	return Object.hasOwn(EN, id) ? TEXT[locale][id as keyof RunText] : id;
+}
+
+/** What was done with chunks or was left, or its ID where this viewer is older than the server. */
+export function chunkLabel(locale: Locale, id: string): string {
+	const key = `chunk_${id}`;
+	return Object.hasOwn(EN, key) ? TEXT[locale][key as keyof RunText] : id;
 }

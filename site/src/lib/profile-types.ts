@@ -283,6 +283,17 @@ export interface ProfileSpike extends ProfileTickCpu {
 	xray_part_ns?: number;
 	steps?: { id: string; ns: number }[];
 	waits?: { id: string; ns: number }[];
+	/** What it did with chunks and what was left, in `chunk_work`'s order. */
+	c?: number[];
+}
+
+/** What was done with chunks has `total` and `ticks`; what was left as a tick ended has `mean`. */
+export interface ProfileChunkWork {
+	id: string;
+	total?: number;
+	ticks?: number;
+	mean?: number;
+	max?: number;
 }
 
 /** Where an anti-xray part runs: only `tick` holds up a tick. */
@@ -362,6 +373,7 @@ export interface CalciteProfile {
 	pools?: ProfilePoolUse[];
 	/** The chunks asked for and not ready at the end of a tick, in all dimensions. */
 	chunks_away?: { mean: number; max: number };
+	chunk_work?: ProfileChunkWork[];
 	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
@@ -592,6 +604,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
 			...(Array.isArray(sp.steps) && { steps: namedTimes(sp.steps) }),
 			...(Array.isArray(sp.waits) && { waits: namedTimes(sp.waits) }),
+			...(Array.isArray(sp.c) && { c: sp.c.slice(0, 32).map((n) => Math.max(0, num(n))) }),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -674,6 +687,9 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			pools: raw.pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), ...optionalNumbers(p, ['threads', 'run_ns', 'wait_ns', 'idle_ns', 'queue_mean', 'queue_max']) })),
 		}),
 		...(isObj(raw.chunks_away) && { chunks_away: { mean: Math.max(0, num(raw.chunks_away.mean)), max: Math.max(0, num(raw.chunks_away.max)) } }),
+		...(Array.isArray(raw.chunk_work) && {
+			chunk_work: raw.chunk_work.slice(0, 32).filter(isObj).map((c) => ({ id: str(c.id, 'other', 48), ...optionalNumbers(c, ['total', 'ticks', 'mean', 'max']) })),
+		}),
 		...(Array.isArray(raw.waits) && {
 			waits: raw.waits.slice(0, 32).filter(isObj).map((w) => ({ id: str(w.id, 'other', 48), total_ns: Math.max(0, num(w.total_ns)), max_ns: Math.max(0, num(w.max_ns)), times: Math.max(0, Math.floor(num(w.times))) })),
 		}),

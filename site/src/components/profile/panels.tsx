@@ -10,7 +10,7 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNoun, profileNumbers, profileText, profileTickTotal, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 
 import { cn } from '@/lib/cn';
@@ -634,6 +634,8 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 					const cause = tickCause(sp, profile.cpu?.processors);
 					const steps = sp.steps?.slice(0, 3) ?? [];
 					const waits = sp.waits?.filter((w) => w.ns * 10 >= sp.ns) ?? [];
+					// What it did with chunks, not what was left.
+					const chunks = profile.chunk_work?.flatMap((c, at) => (c.total !== undefined && sp.c?.[at] ? [`${chunkLabel(locale, c.id)}: ${fixed(sp.c[at])}`] : [])) ?? [];
 					return {
 						key: `${sp.t}-${i}`,
 						cells: [
@@ -647,7 +649,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 ? (
+								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 || chunks.length > 0 ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
 										{cause && <b className="text-[12px] font-medium">{stepText(locale)[cause]}</b>}
@@ -661,6 +663,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 												{tpl(runText(locale).waitedFor, { what: waitLabel(locale, w.id) })}: {fmtMs(w.ns, locale)}
 											</span>
 										))}
+										{chunks.length > 0 && <span className="text-[12px] tabular-nums">{chunks.join(' · ')}</span>}
 										{sp.plugin && (
 											<span className="font-mono text-[11px]">
 												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
@@ -871,7 +874,9 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
 		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
 	].filter((l) => l.facts.length > 0);
-	if (profile.chunks_away) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	const work = profile.chunk_work ?? [];
+	const chunksDone = work.filter((c) => c.total !== undefined), chunksLeft = work.filter((c) => c.mean !== undefined);
+	if (profile.chunks_away && work.length === 0) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
 	// A pool's threads as the server is set up, and what they did.
 	const uses = profile.pools ?? [], waits = profile.waits ?? [];
 	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
@@ -906,7 +911,26 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 				</section>
 			)}
 
-			<section>
+			{work.length > 0 && (
+				<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+					<section className="min-w-0">
+						<Head level={3} title={run.chunksDone} />
+						<DataTable
+							cols={[{ label: '' }, { label: run.inAll, num: true }, { label: run.mostTick, num: true }]}
+							rows={chunksDone.map((c) => ({ key: c.id, cells: [chunkLabel(locale, c.id), fixed(c.total ?? 0), fixed(c.max ?? 0)] }))}
+						/>
+					</section>
+					<section className="min-w-0">
+						<Head level={3} title={run.chunksLeft} />
+						<DataTable
+							cols={[{ label: '' }, { label: run.meanMost, num: true }]}
+							rows={chunksLeft.map((c) => ({ key: c.id, cells: [chunkLabel(locale, c.id), `${fixed(c.mean ?? 0, 1)} / ${fixed(c.max ?? 0)}`] }))}
+						/>
+					</section>
+				</div>
+			)}
+
+			{(work.length === 0 || wgTotal > 0) && <section>
 				<Head level={3} title={ui.worldgen} note={wgTotal > 0 ? `${(wgTotal / 1e6).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ${ui.workerTime}` : undefined} />
 				{wgTotal === 0 ? (
 					<Empty>{ui.noneGenerated}</Empty>
@@ -924,7 +948,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 						))}
 					</div>
 				)}
-			</section>
+			</section>}
 
 			<section>
 				<Head level={3} title={ui.environment} className="mb-0" />

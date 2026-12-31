@@ -6,7 +6,7 @@ import java.text.{format_fixed}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, ready_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
-import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
+import server.pool_use.{CHUNKS_LIT, POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
 import server.profile_summary.{summary_text}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
@@ -448,6 +448,21 @@ fn pools_and_waits() {
     var after = wait_rows()
     w.take_into(mut after, false)
     check("{after[WAIT_LIGHT].times} {after[WAIT_LIGHT].ns} {w.start() == none}", "0 0 true", "a tick's waits are given once")
+
+    // Chunks are counted only while a profile is taken, and given once (CAL-4083).
+    var chunks = [0u64; 9]
+    w.count(CHUNKS_LIT, 7)
+    w.take_into(mut after, true)
+    w.count(CHUNKS_LIT, 2)
+    w.count(CHUNKS_LIT, 3)
+    w.take_chunks(mut chunks)
+    w.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "5", "the chunks counted")
+    w.count(CHUNKS_LIT, 4)
+    w.take_into(mut after, false)
+    w.take_into(mut after, true)
+    w.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "5", "what one profile left isn't the next one's")
 
     // When a thread started, whatever its name has in it.
     let numbers = "S 1 2 3 0 -1 4194304 5 0 0 0 1 2 0 0 20 0 9 0 32800123 7 8"
@@ -1061,7 +1076,7 @@ pub fn main() {
         var held = List<usize>()
         for _ in 0..POOL_COUNT { held.push(0) }
         held[POOL_PACKETS] = 1
-        stp.pools_ticked(waited, held, [40usize, 5, 0][usize.wrap(i)])
+        stp.pools_ticked(waited, held, [[3u64, 1, 4, 0, 6, 40, 2, 0, 90], [0u64, 0, 0, 0, 0, 5, 0, 0, 0], [0u64, 0, 2, 0, 0, 0, 0, 0, 0]][usize.wrap(i)])
         _ = stp.end_tick(wall)
         snow += 50000000
     }
@@ -1077,7 +1092,19 @@ pub fn main() {
         ok(j) => j,
         err(e) => panic("steps profile JSON invalid: {e}"),
     }
-    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 5", "the format's version and revision")
+    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 6", "the format's version and revision")
+    // What was done with chunks, in all, in a tick and in a slow one (CAL-4083).
+    let Json.Array(work) = json_at(sjson, "/chunk_work") else panic("chunk_work isn't a list")
+    var figures = String()
+    for f in work { figures.push_str("{f} ") }
+    for want in ["\"id\":\"read\",\"total\":3,\"ticks\":1,\"max\":3", "\"id\":\"lit\",\"total\":6,\"ticks\":2,\"max\":4", "\"id\":\"asked\",\"mean\":15.0,\"max\":40", "\"id\":\"unsent\",\"mean\":30.0,\"max\":90"] {
+        check("{figures.contains(want)}", "true", "the chunk figures have {want}: {figures}")
+    }
+    check("{json_at(sjson, "/ticks/0/c")} {json_at(sjson, "/ticks/1/c")} {json_at(sjson, "/spikes/0/c")}", "[3,1,4,0,6,40,2,0,90] [0,0,0,0,0,5,0,0,0] [3,1,4,0,6,40,2,0,90]", "the ticks' own")
+    let summed = summary_text(sres.json)
+    for line in ["- lit: 6 in 2 ticks, at most 4 in one\n", "- not sent yet, as a tick ended: 30.0 on average, 90 at most\n", "  chunks: read 3, made 1, lit 4, sent 6, asked for 40, light to take 2, not sent yet 90\n"] {
+        check("{summed.contains(line)}", "true", "the summary has `{line}`:\n{summed}")
+    }
     var waits = String()
     let Json.Array(wait_list) = json_at(sjson, "/waits") else panic("waits isn't a list")
     for row in wait_list {
