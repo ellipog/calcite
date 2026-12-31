@@ -664,7 +664,7 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 ## frame_next
 
-同じ `frame` 呼び出しの中で、トランスレーターを待っている次のパケットへ進みます。Calcite は変換対象のクライアントへ送るプレイパケットをためておき、遅くともティックの終わりにまとめて渡すため、1 回の呼び出しで多くのパケットに答えられます。前のパケットに対して行ったことは、そのままそのパケットへの答えになります。以後の `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace`、`frame_emit` は次のパケットに対するもので、変更上限の 8 MiB も改めて全部使えます。この呼び出しで取れるものがなければ 0 を返します。まだ待っているものは別の呼び出しで届きます。ステータスはパケット本体の長さです。SDK の `connection_frames` は自動でこれを呼びます。serverbound または clientbound の `frame` 呼び出しの外では `wrong_phase` を返します。
+同じ `frame` 呼び出しの中で、トランスレーターを待っている次のパケットへ進みます。Calcite は `batch_frames` で取得されたクライアントへ送るプレイパケットをためておき、遅くともティックの終わりにまとめて渡すため、1 回の呼び出しで多くのパケットに答えられます。前のパケットに対して行ったことは、そのままそのパケットへの答えになります。以後の `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace`、`frame_emit` は次のパケットに対するもので、変更上限の 8 MiB も改めて全部使えます。この呼び出しで取れるものがなければ 0 を返します。まだ待っているものは別の呼び出しで届きます。ステータスはパケット本体の長さです。SDK の `connection_frames` は自動でこれを呼びます。serverbound または clientbound の `frame` 呼び出しの外では `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

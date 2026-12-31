@@ -36,7 +36,7 @@ import world.effects.{BENEFICIAL, HARMFUL, contents_color, contents_effects, eff
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_DROP_RESULT, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_BROADCAST_FILTER, CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, EVENT_PLUGIN_BROADCAST, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_BATCH_FRAMES, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState, WorldVoid}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
@@ -3059,11 +3059,8 @@ pub struct Bindings {
     pub filters: Shared<Map<u32, List<HeldFilter>>> = Shared(Map<u32, List<HeldFilter>>())
     pub plugin: u32
     pub net: NetCall = NetCall()
-    /// The packets a translator's call can answer, `frame_next`, where among them the next one is,
-    /// and when on the clock it gets no more.
-    pub frames: List<WaitingFrame> = List<WaitingFrame>()
-    pub frames_at: usize = 0
-    pub frames_until_ns: u64 = 0
+    /// The address of the `LentFrames` a translator's call can go on to, 0 for none.
+    pub frames: u64 = 0
     pub active_translators: Set<u32> = Set<u32>()
     pub net_info: ConnSnapshot? = none
     pub conn_snapshots: Shared<Map<u64, ConnSnapshot>>? = none
@@ -3120,6 +3117,14 @@ pub struct Bindings {
     /// host's thread held up inside a plugin's call, which the call's wall time counts and its CPU
     /// time doesn't (CAL-1967).
     pub stall_ns: u64 = 0
+}
+
+/// The packets a translator's call can answer, `frame_next`, lent to it for the call: where among them
+/// the next one is, and when on the clock it gets no more.
+pub struct LentFrames {
+    pub frames: List<WaitingFrame>
+    pub at: usize
+    pub until_ns: u64
 }
 
 /// What the bindings hold for one call alone, put aside while calls of other plugins run in the
@@ -3789,7 +3794,13 @@ impl CoreState {
         target = 0
         if let b = mut self.bindings {
             if not b.net.is_packet_frame() { return STATUS_WRONG_PHASE }
-            if b.frames_at >= b.frames.len() or e.actions.disconnects() or unsafe { cx_clock_ns() } >= b.frames_until_ns { return STATUS_OK }
+            if b.frames == 0 or e.actions.disconnects() { return STATUS_OK }
+            var lent = unsafe { lent_frames_at(b.frames) }
+            let at = lent.value.at
+            if at >= lent.value.frames.len() or unsafe { cx_clock_ns() } >= lent.value.until_ns {
+                unsafe { _ = lent.into_ptr() }
+                return STATUS_OK
+            }
             // What the calls after it would be shown of these.
             if let info = mut b.net_info {
                 if let protocol = e.actions.protocol_override { info.protocol = protocol }
@@ -3798,11 +3809,12 @@ impl CoreState {
             var answer = NetActions()
             swap_values(mut answer, mut e.actions)
             e.answered.push(answer)
-            target = frame_target(b.net.state, FRAME_DIRECTION_CLIENTBOUND, b.frames[b.frames_at].id)
+            target = frame_target(b.net.state, FRAME_DIRECTION_CLIENTBOUND, lent.value.frames[at].id)
             b.net.target = target
             self.input.clear()
-            self.input.extend(b.frames[b.frames_at].packet[b.frames[b.frames_at].body_at..])
-            b.frames_at += 1
+            self.input.extend(lent.value.frames[at].packet[lent.value.frames[at].body_at..])
+            lent.value.at += 1
+            unsafe { _ = lent.into_ptr() }
             self.effect_left = self.effect_most
             self.log_bytes = 0
             self.log_lines = 0
@@ -4219,6 +4231,12 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
 pub unsafe fn services_at(addr: u64) -> Box<ServiceHost> {
     let cell: [u64; 1] = [addr]
     return unsafe { cell.as_ptr().cast<*ServiceHost>().read().to_box() }
+}
+
+// The packets at `addr`, borrowed from the driver, which the caller hands back with `into_ptr`.
+unsafe fn lent_frames_at(addr: u64) -> Box<LentFrames> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*LentFrames>().read().to_box() }
 }
 
 /// What a call that changed nothing has reserved for changes, or none where it made some for
@@ -12459,7 +12477,7 @@ impl HostV1 for CoreHost {
     fn connection_translate(mut self, ctx: CtxToken, connection: AbiHandle, client_protocol: i32, flags: u32) -> i32 {
         let legacy = (flags & TRANSLATE_FLAG_LEGACY_LOGIN) != 0
         if client_protocol <= 0 or
-            (flags & ~(TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_NOTIFY_ACCEPTED | TRANSLATE_FLAG_LEGACY_LOGIN | TRANSLATE_FLAG_RESUME)) != 0 or
+            (flags & ~(TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_CONNECTION_HEAP | TRANSLATE_FLAG_NOTIFY_ACCEPTED | TRANSLATE_FLAG_LEGACY_LOGIN | TRANSLATE_FLAG_RESUME | TRANSLATE_FLAG_BATCH_FRAMES)) != 0 or
             ((flags & TRANSLATE_FLAG_NOTIFY_ACCEPTED) != 0 and (flags & TRANSLATE_FLAG_OWN_LOGIN) == 0) or
             (legacy and ((flags & TRANSLATE_FLAG_OWN_LOGIN) != 0 or not legacy_protocol(client_protocol))) {
             return STATUS_BAD_ARGUMENT

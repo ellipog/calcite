@@ -41020,6 +41020,8 @@ impl Network {
         let packet = u32.wrap(id)
         let canonical = r.position() - at == (if packet < 128 { 1usize } else { 2usize })
         var current = r.rest()
+        self.translate_waiting(mut con)
+        if con.closing or con.gone { return false }
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         let prev_info = self.bind_net_conn(con)
@@ -43081,6 +43083,8 @@ impl Network {
             if let fence = level.pause_terrain(true) { fences.push(fence) }
         }
         for fence in mut fences { _ = fence.wait() }
+        // A translator is handed what still waits for it while it runs.
+        self.translate_listed(false)
         if let driver = mut self.driver.value {
             if stays { driver.host.rest_for_moment() } else if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
         }
@@ -53787,6 +53791,7 @@ impl Network {
     }
 
     fn notify_translator_closed(mut self, con: mut Connection) {
+        self.translate_waiting(mut con)
         if con.hooks.translator == none or con.hooks.close_notified {
             con.hooks.plugin_state.clear()
             return
@@ -53828,13 +53833,15 @@ impl Network {
         if not self.plugin_enabled(usize(plugin)) { return }
         let slot = usize(AbiHandle { raw: connection }.index())
         if slot >= self.connections.len() { return }
-        if let cx_cb = mut self.connections[slot] {
-            if let con = mut cx_cb.value {
-                if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
-                    con.hooks.set_state(plugin, data)
-                }
+        var held = self.take_conn(slot)
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection {
+                // What was sent before it is translated with the state from before it.
+                self.translate_waiting(mut con)
+                if not con.closing and not con.gone { con.hooks.set_state(plugin, data) }
             }
         }
+        if let h = held { self.put_conn(slot, h) }
     }
 
     fn post_disconnect(mut self, plugin: u32, connection: u64, reason: List<u8>) {
@@ -53872,6 +53879,7 @@ impl Network {
         if slot >= self.connections.len() { return }
         var held = self.take_conn(slot)
         if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection { self.translate_waiting(mut con) }
             if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and con.hooks.translator == some(plugin) {
                 con.codec.start_compression(threshold)
                 con.out.start_compression(threshold)
@@ -179945,7 +179953,21 @@ impl Network {
         let (hooked, unhooked) = if self.net_hooks.out_version == 0 or translated or plugins_own or unreplayed or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
             (shown, untouched)
         } else {
-            match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
+            // What an interception does to the connection comes after the packets sent before this one.
+            // Its translator's own may change what they're translated with, so it runs after them.
+            if not con.hooks.waiting.is_empty() and self.net_hooks.translator_hooks(con.hooks, sent_now.1) {
+                self.translate_waiting(mut con)
+                if con.closing or con.gone { return }
+            }
+            let intercepted = self.intercept_out(mut con, sent_now.1, shown, client_ids)
+            if not con.hooks.waiting.is_empty() and not con.hooks.frame_ops.is_empty() {
+                let (ops, sends) = (con.hooks.take_frame_ops(), con.hooks.take_outbox())
+                self.translate_waiting(mut con)
+                if con.closing or con.gone { return }
+                con.hooks.frame_ops = ops
+                con.hooks.outbox.extend(sends)
+            }
+            match intercepted {
                 some(kept) => kept,
                 none => {
                     // What the plugins sent goes in its place, after any frame ops.
@@ -180039,11 +180061,12 @@ impl Network {
         var wire_out = outgoing
         var translated_drop = false
         var ran_translator = false
-        // In play they wait for each other, and go to the translator together. One that ends play, or
-        // that goes past the translator, is behind those before it.
+        // For a translator that asked for it they wait for each other in play, and go to it together. One
+        // that ends play, that an interception did more with, or that goes past the translator, is
+        // behind those before it.
         var waits = false
-        if con.hooks.translator != none {
-            if con.outbound == State.Play and not unreplayed {
+        if con.hooks.batches_frames() {
+            if con.outbound == State.Play and not unreplayed and con.hooks.frame_ops.is_empty() {
                 if let (id, body_at) = varint_at_start(wire_out) {
                     waits = true
                     con.hooks.waiting.push(WaitingFrame { packet: wire_out, id: u32.wrap(id), body_at: body_at, replay_check: replay_check })
@@ -180055,7 +180078,7 @@ impl Network {
                     }
                     self.frames_wait = true
                     self.list(mut con)
-                    if sent_now.1 == ClientboundStartConfiguration.id(State.Play) or not con.hooks.frame_ops.is_empty() {
+                    if sent_now.1 == ClientboundStartConfiguration.id(State.Play) and not plugins_own {
                         self.translate_waiting(mut con)
                         if con.closing or con.gone { return }
                         Network.gate_records(mut con)
@@ -180140,8 +180163,11 @@ impl Network {
     }
 
     // Hands `con`'s translator the packets waiting for it, in as few calls as it takes, and queues what
-    // it makes of each. What it sends by other means than `frame_emit` goes behind them.
+    // it makes of each. What it sends by other means than `frame_emit` goes behind them, and to it as
+    // well, so as in `flush_hooks` that ends after 16 rounds, and the rest waits for the next flush.
     fn translate_waiting(mut self, con: mut Connection) {
+        var rounds: usize = 0
+        var left = con.hooks.waiting.len() - con.hooks.waiting_at
         while not con.hooks.waiting.is_empty() {
             let plugin = con.hooks.translator ?? u32.MAX
             if con.gone or con.closing or con.hooks.translator == none {
@@ -180172,6 +180198,7 @@ impl Network {
                 swap_values(mut took[i - at].packet, mut con.hooks.waiting[i].packet)
             }
             con.hooks.waiting_at += took.len()
+            left -= left.min(took.len())
             if con.hooks.waiting_at == con.hooks.waiting.len() { con.hooks.drop_waiting() }
             for i in 0..answers.len() {
                 self.net_hooks.frame_answered(mut con.hooks, plugin, PROTOCOL_STATE_PLAY, answers[i])
@@ -180196,8 +180223,13 @@ impl Network {
                     self.close(mut con)
                     return
                 }
-                if not con.hooks.outbox.is_empty() { self.flush_hooks(mut con) }
+                if rounds < 16 and not con.hooks.outbox.is_empty() { self.flush_hooks(mut con) }
                 if con.closing or con.gone { return }
+            }
+            if left == 0 {
+                if rounds == 16 { return }
+                rounds += 1
+                left = con.hooks.waiting.len() - con.hooks.waiting_at
             }
         }
     }

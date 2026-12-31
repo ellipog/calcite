@@ -664,7 +664,7 @@ Result: [`enum:NetPayloadKind`](types.md#netpayloadkind). The kind of input for 
 
 ## frame_next
 
-Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps the play packets it sends a translated client and hands them over together, at the latest as the tick ends, so one call can answer many of them. What the call did for the packet before stays that packet's answer. From then on `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this call: what still waits comes in a call of its own. The status is the length of the packet's body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or clientbound `frame` call.
+Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps the play packets it sends a client claimed with `batch_frames` and hands them over together, at the latest as the tick ends, so one call can answer many of them. What the call did for the packet before stays that packet's answer. From then on `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this call: what still waits comes in a call of its own. The status is the length of the packet's body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or clientbound `frame` call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
