@@ -323,6 +323,74 @@ pub struct ResourceNames {
     pub registry: String
     pub names: List<Identifier>
     pub tags: List<Identifier> = List<Identifier>()
+    // Each name's place plus one, by its hash, 0 for none, once `index` has run.
+    slots: List<u32> = List<u32>()
+    // How many names there were when `index` ran.
+    indexed: usize = 0
+}
+
+impl ResourceNames {
+    /// Has `has` look names up by their hash, as a data pack may give a registry hundreds of
+    /// thousands and name one on each line of its functions. Run once the names are all there,
+    /// and again if one is replaced.
+    pub fn index(mut self) {
+        self.slots.clear()
+        self.indexed = 0
+        let count = self.names.len()
+        if count < 16 { return }
+        var cap: usize = 32
+        while cap < count * 2 {
+            cap *= 2
+        }
+        self.slots.reserve(cap)
+        for _ in 0usize..cap {
+            self.slots.push(0u32)
+        }
+        let mask = cap - 1
+        for i in 0..count {
+            var slot = name_hash(self.names[i]) & mask
+            while self.slots[slot] != 0 {
+                slot = (slot + 1) & mask
+            }
+            self.slots[slot] = u32.wrap(i + 1)
+        }
+        self.indexed = count
+    }
+
+    /// Whether `id` is one of the names.
+    pub fn has(self, id: Identifier) -> bool {
+        // Not indexed, or names were added since.
+        if self.indexed == 0 or self.indexed != self.names.len() {
+            return one_of(self.names, id)
+        }
+        let mask = self.slots.len() - 1
+        var slot = name_hash(id) & mask
+        while self.slots[slot] != 0 {
+            let at = usize(self.slots[slot]) - 1
+            if self.names[at].path == id.path and self.names[at].namespace == id.namespace { return true }
+            slot = (slot + 1) & mask
+        }
+        return false
+    }
+}
+
+fn name_hash(id: Identifier) -> usize {
+    var h: u64 = 0xcbf29ce484222325u64
+    for i in 0..id.namespace.len() {
+        h = (h ^ u64(id.namespace.byte_at(i))).wrapping_mul(0x100000001b3u64)
+    }
+    h = (h ^ 58u64).wrapping_mul(0x100000001b3u64)
+    for i in 0..id.path.len() {
+        h = (h ^ u64(id.path.byte_at(i))).wrapping_mul(0x100000001b3u64)
+    }
+    return usize.wrap(h)
+}
+
+fn one_of(names: List<Identifier>, id: Identifier) -> bool {
+    for n in names {
+        if n.namespace == id.namespace and n.path == id.path { return true }
+    }
+    return false
 }
 
 fn fnv_str(s: String) -> usize {
@@ -2557,13 +2625,9 @@ fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32
     }
 }
 
-fn read_resource(r: mut Reader, registry: String, names: List<Identifier>) -> Value ! SyntaxError {
-    let id = try r.read_identifier()
-    for n in names {
-        if n.namespace == id.namespace and n.path == id.path {
-            return Value.Id(id)
-        }
-    }
+// The identifier `id` just read, which names an entry of `registry` where `there`.
+fn read_resource(r: Reader, registry: String, id: own Identifier, there: bool) -> Value ! SyntaxError {
+    if there { return Value.Id(id) }
     fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
 }
 
@@ -2737,13 +2801,17 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             // `ResourceArgument.parse`: an identifier, then the entry of that name, or why not
             // after it. A registry the tree wasn't given doesn't read yet.
             if let names = bound {
-                return try read_resource(mut r, registry, names.value)
+                let id = try r.read_identifier()
+                let there = one_of(names.value, id)
+                return try read_resource(r, registry, id, there)
             }
             var i = resources.len()
             while i > 0 {
                 i -= 1
                 if resources[i].registry == registry {
-                    return try read_resource(mut r, registry, resources[i].names)
+                    let id = try r.read_identifier()
+                    let there = resources[i].has(id)
+                    return try read_resource(r, registry, id, there)
                 }
             }
             fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.value.copy(), cursor: r.at }
@@ -3018,11 +3086,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 }
                 fail r.error_here("argument.resource_tag.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
             }
-            for n in resources[ridx].names {
-                if n.namespace == id.namespace and n.path == id.path {
-                    return Value.Key(id, tag)
-                }
-            }
+            if resources[ridx].has(id) { return Value.Key(id, tag) }
             fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
         },
         ArgType.SlotSource(_) => {
@@ -3750,11 +3814,7 @@ fn read_loot(registry: String, r: mut Reader, resources: List<ResourceNames>, lo
     let ridx = found_idx else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
     let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
     if let id = loot_identifier(mut r) {
-        for n in resources[ridx].names {
-            if n.namespace == id.namespace and n.path == id.path {
-                return Tag.Str(id.to_string())
-            }
-        }
+        if resources[ridx].has(id) { return Tag.Str(id.to_string()) }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }
     let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
@@ -3793,13 +3853,7 @@ fn read_feature_arg(r: mut Reader, resources: List<ResourceNames>, features: Sha
     let registry = "minecraft:worldgen/feature"
     if let id = loot_identifier(mut r) {
         for n in resources {
-            if n.registry == registry {
-                for e in n.names {
-                    if e.namespace == id.namespace and e.path == id.path {
-                        return Tag.Str(id.to_string())
-                    }
-                }
-            }
+            if n.registry == registry and n.has(id) { return Tag.Str(id.to_string()) }
         }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }

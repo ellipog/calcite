@@ -40,6 +40,9 @@
 /// - **A network's supervisors** (`server.network_host`) come to the same local socket. What one says
 ///   first is `Supervises`, with the key it was started with, which is good once. Its connection is the
 ///   network's from then on, and what comes after isn't records.
+/// - **An update of the network's own process** puts another program in its place, which goes on with
+///   every socket. What the gate knows of each connection is written down for it (`Proxy.write_to`),
+///   and read there (`GateState`). What no socket holds goes too: bytes nobody has taken yet.
 module server.proxy
 
 import auth.profile.{GameProfile}
@@ -732,6 +735,50 @@ impl Inbound {
         }
     }
 
+    // Writes it down, but for the answers it noted, which are looked at as they come.
+    fn write_to(self, w: mut Writer) {
+        w.byte_array(self.decoder.handed())
+        w.u8(phase_byte(self.state))
+        if let i = self.intention {
+            w.bool(true)
+            w.i32(i.protocol_version)
+            w.string(i.host_name.copy(), 32767)
+            w.u16(i.port)
+            w.i32(i32(i.intention))
+        } else {
+            w.bool(false)
+        }
+        w.i32(self.pending_threshold)
+        for b in [self.key_sent, self.keyed, self.legacy, self.broken, self.translated, self.started] { w.bool(b) }
+    }
+
+    fn read_from(r: mut Reader) -> Inbound ! DecodeError {
+        let handed = try r.byte_array_in_left()
+        let decoder = Decoder.from_handed(handed) else fail DecodeError { message: "a client's stream" }
+        var into = Inbound { decoder: decoder }
+        into.state = phase_of(try r.u8())
+        if try r.bool() {
+            let protocol = try r.i32()
+            let host = try r.string(32767)
+            let port = try r.u16()
+            let intent = match try r.i32() {
+                1 => ClientIntent.Status,
+                2 => ClientIntent.Login,
+                3 => ClientIntent.Transfer,
+                n => fail DecodeError { message: "a handshake for {n}" },
+            }
+            into.intention = some(ClientIntention { protocol_version: protocol, host_name: host, port: port, intention: intent })
+        }
+        into.pending_threshold = try r.i32()
+        into.key_sent = try r.bool()
+        into.keyed = try r.bool()
+        into.legacy = try r.bool()
+        into.broken = try r.bool()
+        into.translated = try r.bool()
+        into.started = try r.bool()
+        return into
+    }
+
     /// Whether the gate can say where the client's stream is: it read every packet so far.
     pub fn sound(self) -> bool {
         return not self.legacy and not self.broken and not self.translated and (not self.key_sent or self.keyed)
@@ -873,6 +920,21 @@ impl Outbound {
             r.extend(bytes)
             self.register = r
         }
+    }
+
+    fn write_to(self, w: mut Writer) {
+        w.bool(self.encrypted)
+        w.byte_array(self.key)
+        w.byte_array(self.register)
+        w.i32(self.threshold)
+    }
+
+    fn read_from(r: mut Reader) -> Outbound ! DecodeError {
+        let encrypted = try r.bool()
+        let key = try r.byte_array(16)
+        let register = try r.byte_array(16)
+        if encrypted and (key.len() != 16 or register.len() != 16) { fail DecodeError { message: "a cipher's state" } }
+        return Outbound { encrypted: encrypted, key: key, register: register, threshold: try r.i32() }
     }
 
     /// The stream as `Encoder.handed` writes it.
@@ -2984,4 +3046,344 @@ pub fn split_offers(buf: mut List<u8>) -> List<Offer> {
     kept.extend(buf[from..])
     buf = kept
     return out
+}
+
+/// What a process writes down for the program that takes its place in it, which gets the sockets named in
+/// it with it (`Command.pass`).
+pub struct Parting {
+    pub w: Writer
+    net: Net
+    // Whether it's for that program to go on from, and not only to say whether it can: only then are the
+    // connections' bytes and sockets taken.
+    real: bool
+    pub sockets: List<i64> = List<i64>()
+    // What was queued on each connection, which is in what's written, to queue again where this process goes
+    // on after all.
+    unsent: List<(Conn, List<u8>)> = List<(Conn, List<u8>)>()
+}
+
+impl Parting {
+    pub fn new(net: Net, real: bool) -> Parting {
+        return Parting { w: Writer.new(), net: net, real: real }
+    }
+
+    /// Writes down `c`, a connection that's open, and what's queued on it.
+    pub fn conn(mut self, c: Conn) {
+        var socket: i64 = -1
+        var left = List<u8>()
+        if self.real {
+            socket = self.net.socket(c) ?? -1
+            if socket >= 0 {
+                self.sockets.push(socket)
+                left = self.net.unsent(c)
+                if not left.is_empty() { self.unsent.push((c, left.copy())) }
+            }
+        }
+        self.w.i64(socket)
+        self.w.byte_array(left)
+    }
+
+    /// All that was written down.
+    pub fn bytes(self) -> List<u8> {
+        return self.w.copy().into_bytes()
+    }
+
+    /// This process goes on after all, with what each connection had queued.
+    pub fn undo(own self) {
+        for (c, bytes) in self.unsent { self.net.write(c, bytes) }
+    }
+}
+
+/// A connection as `Parting.conn` wrote it down.
+pub struct Line {
+    socket: i64
+    unsent: List<u8>
+}
+
+impl Line {
+    pub fn read_from(r: mut Reader) -> Line ! DecodeError {
+        let socket = try r.i64()
+        return Line { socket: socket, unsent: try r.byte_array_in_left() }
+    }
+
+    /// It as a connection of `net`'s, which goes on with what was queued, or none where it can't be had.
+    pub fn taken(self, net: Net) -> Conn? {
+        if self.socket < 0 { return none }
+        let c = match net.adopt(self.socket) {
+            ok(c) => c,
+            err(_) => {
+                close_socket(self.socket)
+                return none
+            },
+        }
+        if not self.unsent.is_empty() { net.write(c, self.unsent) }
+        return some(c)
+    }
+}
+
+// A client as it was written down, with its server's connection, where it had one, and what had come of a
+// record there.
+struct Written {
+    client: Line
+    g: Gated
+    server: (Line, List<u8>)?
+}
+
+/// A gate as the program before this one in the process wrote it down.
+pub struct GateState {
+    listener: i64
+    local: String
+    challenge: i64
+    pages: (u32, List<u8>)
+    members: List<Member>
+    clients: List<Written>
+}
+
+// The stages a client can be written down in. One that was offered to a server is held again, as the server
+// can't come for it any more, and one that's sent a file or being closed isn't written down.
+fn stage_byte(s: Stage) -> u8? {
+    return match s {
+        Stage.Waiting => some(0),
+        Stage.Bound => some(1),
+        Stage.Acking => some(2),
+        Stage.Held => some(3),
+        Stage.Resuming => some(3),
+        Stage.Answering => some(4),
+        Stage.Sending => none,
+        Stage.Closing => none,
+    }
+}
+
+fn stage_of(b: u8) -> Stage ! DecodeError {
+    return match b {
+        0 => Stage.Waiting,
+        1 => Stage.Bound,
+        2 => Stage.Acking,
+        3 => Stage.Held,
+        4 => Stage.Answering,
+        _ => fail DecodeError { message: "a client's stage {b}" },
+    }
+}
+
+impl Gated {
+    fn write_to(self, w: mut Writer) {
+        w.count(self.member)
+        w.string(self.peer.copy(), 255)
+        w.byte_array(if self.stage == Stage.Resuming { List<u8>() } else { self.waiting.copy() })
+        w.byte_array(self.given)
+        for b in [self.replayable, self.answered, self.clean, self.linger, self.listed, self.arriving] { w.bool(b) }
+        self.out.write_to(mut w)
+        self.inbound.write_to(mut w)
+        w.u8(phase_byte(self.phase))
+        w.byte_array(self.profile)
+        w.byte_array(self.information)
+        w.bool(self.keep_alive != none)
+        w.i64(self.keep_alive ?? 0)
+        w.i32(i32.wrap(self.tries))
+        w.i32(i32.wrap(self.resumes))
+        if let m = self.moving {
+            w.bool(true)
+            w.count(m.to)
+            w.byte_array(m.ticket)
+            w.bool(m.asked)
+            w.bool(m.granted)
+            w.i32(i32.wrap(m.told))
+        } else {
+            w.bool(false)
+        }
+        if let (from, why) = self.back {
+            w.bool(true)
+            w.count(from)
+            w.byte_array(why.to_bytes())
+        } else {
+            w.bool(false)
+        }
+        if let (_, told) = self.replaced {
+            w.bool(true)
+            w.i32(i32.wrap(told))
+        } else {
+            w.bool(false)
+        }
+    }
+
+    // One of `members` servers' clients. Its connections aren't known yet, and what it waits for is waited
+    // for from now on.
+    fn read_from(r: mut Reader, stage: Stage, members: usize) -> Gated ! DecodeError {
+        let now = unsafe { Instant.now() }
+        let nobody = Conn.from_id(0)
+        let member = try member_in(mut r, members)
+        let peer = try r.string(255)
+        var g = Gated { client: nobody, member: member, token: random_bytes(16), peer: peer, stage: stage, records: Records.new(), inbound: Inbound.new(), since: now }
+        g.waiting = try r.byte_array_in_left()
+        g.given = try r.byte_array_in_left()
+        g.replayable = try r.bool()
+        g.answered = try r.bool()
+        g.clean = try r.bool()
+        g.linger = try r.bool()
+        g.listed = try r.bool()
+        g.arriving = try r.bool()
+        g.out = try Outbound.read_from(mut r)
+        g.inbound = try Inbound.read_from(mut r)
+        g.phase = phase_of(try r.u8())
+        g.profile = try r.byte_array_in_left()
+        g.information = try r.byte_array_in_left()
+        let asked = try r.bool()
+        let challenge = try r.i64()
+        if asked {
+            g.keep_alive = some(challenge)
+            g.keep_alive_at = some(now)
+        }
+        g.tries = u32.wrap(try r.i32())
+        g.resumes = u32.wrap(try r.i32())
+        if try r.bool() {
+            let to = try member_in(mut r, members)
+            let ticket = try r.byte_array_in_left()
+            let was_asked = try r.bool()
+            let granted = try r.bool()
+            g.moving = some(Moving { to: to, ticket: ticket, asked: was_asked, granted: granted, since: now, told: u32.wrap(try r.i32()) })
+        }
+        if try r.bool() {
+            let from = try member_in(mut r, members)
+            g.back = some((from, String.from_utf8(try r.byte_array_in_left()) ?? String()))
+        }
+        if try r.bool() { g.replaced = some((now, u32.wrap(try r.i32()))) }
+        return g
+    }
+}
+
+fn member_in(r: mut Reader, members: usize) -> usize ! DecodeError {
+    let at = usize.wrap(try r.varint())
+    if at >= members { fail DecodeError { message: "a server that isn't there" } }
+    return at
+}
+
+impl Proxy {
+    /// Whether something goes on that the next program in this process couldn't go on with: a file being
+    /// sent, or a closed connection whose client is still to take the last it was sent.
+    pub fn busy(self) -> bool {
+        for each in self.gated {
+            if let g = each {
+                if g.stage == Stage.Closing { return true }
+            }
+        }
+        return self.sending() or not self.ending.is_empty()
+    }
+
+    /// Writes down all it has for the next program in this process, for `GateState.read_from`.
+    pub fn write_to(self, to: mut Parting) {
+        var listener: i64 = -1
+        if to.real {
+            listener = self.net.listen_socket(self.port) ?? -1
+            if listener >= 0 { to.sockets.push(listener) }
+        }
+        to.w.i64(listener)
+        to.w.string(self.local.copy(), 255)
+        to.w.i64(self.challenge)
+        to.w.i64(i64(self.pages_pid))
+        to.w.byte_array(self.table.encode())
+        to.w.count(self.members.len())
+        for m in self.members {
+            to.w.string(m.id.copy(), 32767)
+            for b in [m.up, m.asleep, m.gone, m.status != none] { to.w.bool(b) }
+            to.w.byte_array((m.status.copy() ?? String()).to_bytes())
+        }
+        for each in self.gated {
+            let g = each else continue
+            let stage = stage_byte(g.stage) else continue
+            to.w.u8(1)
+            to.w.u8(stage)
+            to.conn(g.client)
+            g.write_to(mut to.w)
+            var server: (Conn, List<u8>)? = none
+            if let c = g.server {
+                if self.is_local(c) {
+                    if let (_, _, records) = self.locals[c.slot()] { server = some((c, records.data[records.at..])) }
+                }
+            }
+            if let (c, came) = server {
+                to.w.bool(true)
+                to.conn(c)
+                to.w.byte_array(came)
+            } else {
+                to.w.bool(false)
+            }
+        }
+        to.w.u8(0)
+    }
+
+    /// The gate `state` says, which the program before this one in the process had, on `net`. A client whose
+    /// connection can't be had is left out.
+    pub fn from_state(net: Net, state: own GateState) -> Proxy ! String {
+        let bound = match net.adopt_listener(state.listener) {
+            ok(p) => p,
+            err(e) => fail "{e}",
+        }
+        var gate = try Proxy.behind(net, bound, state.local)
+        gate.challenge = state.challenge
+        gate.members = state.members
+        var clients = state.clients
+        while let each = clients.pop() {
+            let c = each.client.taken(net) else {
+                if let (line, _) = each.server { close_socket(line.socket) }
+                continue
+            }
+            var g = each.g
+            g.client = c
+            if let (line, came) = each.server {
+                if let s = line.taken(net) {
+                    var records = Records.new()
+                    records.push(came)
+                    while gate.locals.len() <= s.slot() { gate.locals.push(none) }
+                    gate.locals[s.slot()] = some((s, some(c.id()), records))
+                    g.server = some(s)
+                }
+            }
+            while gate.gated.len() <= c.slot() { gate.gated.push(none) }
+            gate.gated[c.slot()] = some(g)
+        }
+        let (pid, table) = state.pages
+        if pid != 0 { gate.tell_pages(pid, hex(table)) }
+        return gate
+    }
+}
+
+impl GateState {
+    pub fn read_from(r: mut Reader) -> GateState ! DecodeError {
+        let listener = try r.i64()
+        let local = try r.string(255)
+        let challenge = try r.i64()
+        let pid = u32.wrap(try r.i64())
+        let table = try r.byte_array_in_left()
+        var members = List<Member>()
+        for _ in 0..try r.count(65536) {
+            var m = Member { id: try r.string(32767) }
+            m.up = try r.bool()
+            m.asleep = try r.bool()
+            m.gone = try r.bool()
+            let has_status = try r.bool()
+            let status = String.from_utf8(try r.byte_array_in_left())
+            if has_status { m.status = status }
+            members.push(m)
+        }
+        var clients = List<Written>()
+        while try r.u8() == 1 {
+            let stage = try stage_of(try r.u8())
+            let client = try Line.read_from(mut r)
+            let g = try Gated.read_from(mut r, stage, members.len())
+            var server: (Line, List<u8>)? = none
+            if try r.bool() {
+                let line = try Line.read_from(mut r)
+                server = some((line, try r.byte_array_in_left()))
+            }
+            clients.push(Written { client: client, g: g, server: server })
+        }
+        return GateState { listener: listener, local: local, challenge: challenge, pages: (pid, table), members: members, clients: clients }
+    }
+
+    /// The IDs of its servers.
+    pub fn ids(self) -> List<String> {
+        var out = List<String>()
+        for m in self.members { out.push(m.id.copy()) }
+        return out
+    }
 }

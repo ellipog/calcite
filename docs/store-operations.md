@@ -127,7 +127,9 @@ Use only an archive from the trusted backup destination. Stop the old stack, kee
 sudo /usr/local/sbin/calcite-store /opt/calcite-store /var/lib/calcite-store restore /absolute/backup.tar.gz.age /absolute/age-identity
 ~~~
 
-Reinstall the separately stored monitor and transport credentials, run deploy and health, and verify a known release by digest. Retention defaults to 14 days locally and at the configured destination. Use a dedicated destination; the timer prunes its matching expired archives.
+Reinstall the separately stored monitor and transport credentials, run deploy and health, and verify a known release by digest. Use a dedicated destination: each backup deletes the matching archives there that are older than `STORE_BACKUP_KEEP_DAYS`, 14 by default.
+
+The host keeps the newest 10 archives, or as many as `STORE_BACKUP_KEEP_LOCAL` says. After shipping a backup, the tool deletes each older local one whose off-host copy has the same name and size. It keeps the others until they're older than `STORE_BACKUP_KEEP_DAYS`, and names them in the log. To free space on the host, lower `STORE_BACKUP_KEEP_LOCAL`: a lower `STORE_BACKUP_KEEP_DAYS` deletes off-host copies too.
 
 ## Signing keys
 

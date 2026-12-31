@@ -293,6 +293,8 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 
 Brakujące lub nieprawidłowe pole powoduje błąd `bad_layout`, a tekst niebędący UTF-8 błąd `bad_utf8`. Klient może wysłać cokolwiek, więc przechwyć te błędy w funkcji obsługi, odrzuć dane i zwróć 0. Ujemny status liczy się jako awaria, a zbyt wiele awarii wyłącza wtyczkę. `count` odrzuca listę, która nie zmieściłaby się w pozostałych bajtach. Podaj najmniejszą liczbę bajtów zajmowaną przez element, np. `count(8)` dla wartości long. `finish` zgłasza błąd, jeśli pozostały jakieś bajty. Surowe dane późniejszych wywołań zadania konfiguracyjnego zaczynają się od nazwy kanału, którą odczytuje `text`. `NetPayload.TaskReply` ma już oddzielony kanał od treści. Nie ma tu odczytu stosów przedmiotów, komponentów tekstowych ani wpisów rejestru.
 
+Odczytaj nienazwany znacznik NBT za pomocą `try r.nbt()`, a zapisz go za pomocą `try w.nbt(value)`. Wartość ma typ `std.nbt.Tag?`, a `none` to pojedyncze zero. W modzie `FriendlyByteBuf.readNbt()` przyjmuje tylko znacznik złożony lub `none`, a `ByteBufCodecs.TAG` przyjmuje każdy znacznik, ale nie `none`. Każde pole może zawierać 65536 bajtów, 4096 znaczników i 32 poziomy zagnieżdżenia kontenerów, wliczając opakowania elementów list mieszanych. Jeśli znacznik jest nieprawidłowy lub przekracza te limity, `r.nbt()` zgłasza błąd `bad_layout`, a pozycja odczytu się nie zmienia. Jeśli znacznika nie da się zapisać, `w.nbt` zgłasza błąd `bad_argument` i niczego nie dopisuje.
+
 ## Zadania konfiguracyjne {#configuration-tasks}
 
 Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Podczas logowania połączenie uruchamia wszystkie zadania w kolejności ich rejestracji po synchronizacji rejestrów i czeka na zakończenie każdego z nich.

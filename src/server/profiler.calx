@@ -78,6 +78,8 @@ const SECOND_NS: u64 = 1000000000
 const HISTORY_CAP: usize = 18000
 const DETAIL_CAP: usize = 600
 const SPIKE_CAP: usize = 32
+// The most slow ticks a session keeps.
+const SESSION_SPIKES: usize = 128
 const MAX_TIMELINE: usize = 6000
 const MAX_UPLOAD_RESPONSE: usize = 65536
 const HIST_BUCKETS: usize = 256
@@ -122,9 +124,10 @@ const CHUNK_SUB_IDS: [str; 8] = [
 ]
 
 /// What the JSON has beyond version 1's first fields, each of which a reader may go without: 2 with
-/// the steps and the CPU readings (CAL-2866), 3 with what the server ran with (CAL-2869), and 4 with
-/// what the pools did and what the tick thread waited for (CAL-2870).
-const REVISION: i32 = 4
+/// the steps and the CPU readings (CAL-2866), 3 with what the server ran with (CAL-2869), 4 with
+/// what the pools did and what the tick thread waited for (CAL-2870), and 5 with the mean and p95 of
+/// a type's calls (CAL-4082).
+const REVISION: i32 = 5
 
 /// The steps a session times (CAL-2866). First those of `other`, the parts of a tick no phase
 /// covers, in the order they come in it.
@@ -857,11 +860,70 @@ pub fn plugins_since(end: List<PluginRow>, start: List<PluginRow>) -> List<Plugi
     return out
 }
 
+// How many buckets the times of a type's calls are counted in: four for each doubling, from 64 ns to
+// about a second. The first has all the shorter ones too, and the last all the longer.
+const CALL_BUCKETS: usize = 96
+
 /// Aggregated timing for an entity type, block entity type, or datapack function.
 pub struct EntryStat {
     pub total_ns: u64 = 0
     pub max_ns: u64 = 0
     pub calls: u64 = 0
+    // The calls by how long they took, `call_bucket`.
+    spread: [u64; 96] = [0u64; 96]
+}
+
+impl EntryStat {
+    /// Counts a call that took `ns`.
+    pub fn add(mut self, ns: u64) {
+        self.add_run(ns, 1)
+    }
+
+    // Counts `calls` made one after the other and timed as one, `ns` in all. Each counts as the mean,
+    // so a slow one among them doesn't show in the p95 or the longest.
+    fn add_run(mut self, ns: u64, calls: u64) {
+        let each = ns / calls.max(1)
+        self.total_ns += ns
+        self.max_ns = self.max_ns.max(each)
+        self.calls += calls
+        self.spread[call_bucket(each)] += calls
+    }
+
+    fn merge(mut self, other: EntryStat) {
+        self.total_ns += other.total_ns
+        self.max_ns = self.max_ns.max(other.max_ns)
+        self.calls += other.calls
+        for i in 0..CALL_BUCKETS { self.spread[i] += other.spread[i] }
+    }
+
+    /// The mean of its calls, 0 without any.
+    pub fn mean_ns(self) -> u64 {
+        return if self.calls > 0 { self.total_ns / self.calls } else { 0 }
+    }
+
+    /// What 95 of 100 of its calls took at most, 0 without any (CAL-4082). It's to within an eighth
+    /// from 80 ns to 900 ms. Under that it's 72 ns or the longest call, over it the longest.
+    pub fn p95_ns(self) -> u64 {
+        let want = (self.calls * 95 + 99) / 100
+        var seen: u64 = 0
+        for i in 0..CALL_BUCKETS - 1 {
+            seen += self.spread[i]
+            if seen >= want { return call_bucket_ns(i).min(self.max_ns) }
+        }
+        return self.max_ns
+    }
+}
+
+fn call_bucket(ns: u64) -> usize {
+    if ns < 64 { return 0 }
+    let top = 63 - usize.wrap(ns.leading_zeros())
+    return ((top - 6) * 4 + usize.wrap((ns >> (top - 2)) & 3)).min(CALL_BUCKETS - 1)
+}
+
+// The middle of bucket `i`.
+fn call_bucket_ns(i: usize) -> u64 {
+    let low = 64u64 << (i / 4)
+    return low + (low / 4) * u64(i % 4) + low / 8
 }
 
 struct ChunkAcc {
@@ -1514,28 +1576,24 @@ fn add_plugins(s: mut ActiveSession, inside: u64, outside: u64) {
     s.plugin_ns += inside - early
 }
 
-fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64) {
+fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64, calls: u64) {
     if let cur = mut m.find(key) {
-        cur.total_ns += ns
-        if ns > cur.max_ns {
-            cur.max_ns = ns
-        }
-        cur.calls += 1
+        cur.add_run(ns, calls)
         return
     }
-    m.insert(key, EntryStat { total_ns: ns, max_ns: ns, calls: 1 })
+    var fresh = EntryStat()
+    fresh.add_run(ns, calls)
+    m.insert(key, fresh)
 }
 
 fn add_entry_str(m: mut Map<String, EntryStat>, key: String, ns: u64) {
     if let cur = mut m.find(key.copy()) {
-        cur.total_ns += ns
-        if ns > cur.max_ns {
-            cur.max_ns = ns
-        }
-        cur.calls += 1
+        cur.add(ns)
         return
     }
-    m.insert(key.copy(), EntryStat { total_ns: ns, max_ns: ns, calls: 1 })
+    var fresh = EntryStat()
+    fresh.add(ns)
+    m.insert(key.copy(), fresh)
 }
 
 fn add_chunk_acc(m: mut Map<i64, ChunkAcc>, dim_idx: usize, cx: i32, cz: i32, kind: u8, ns: u64) {
@@ -1953,16 +2011,21 @@ impl Profiler {
 
     /// Records one entity or block-entity tick (`is_be`: false=entity, true=block entity).
     pub fn record_actor(mut self, is_be: bool, dim_idx: usize, kind_id: i32, cx: i32, cz: i32, ns: u64) {
+        self.record_actors(is_be, dim_idx, kind_id, cx, cz, ns, 1)
+    }
+
+    /// `record_actor` for `count` of one kind that ticked one after the other and were timed as one.
+    pub fn record_actors(mut self, is_be: bool, dim_idx: usize, kind_id: i32, cx: i32, cz: i32, ns: u64, count: usize) {
         if not self.active {
             return
         }
         if let s = mut self.session {
             let key = pack_pair(dim_idx, kind_id)
             if is_be {
-                add_entry_i64(mut s.block_entities, key, ns)
+                add_entry_i64(mut s.block_entities, key, ns, u64(count))
                 add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 1, ns)
             } else {
-                add_entry_i64(mut s.entities, key, ns)
+                add_entry_i64(mut s.entities, key, ns, u64(count))
                 add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 0, ns)
             }
         }
@@ -2084,7 +2147,15 @@ impl Profiler {
             }
             if is_spike {
                 s.total_spikes += 1
-                if s.spikes.len() < 128 {
+                // The slowest are kept, in the order they came.
+                if s.spikes.len() == SESSION_SPIKES {
+                    var least = 0usize
+                    for i in 1..s.spikes.len() {
+                        if s.spikes[i].total_ns < s.spikes[least].total_ns { least = i }
+                    }
+                    if s.spikes[least].total_ns < total_ns { _ = s.spikes.remove(least) }
+                }
+                if s.spikes.len() < SESSION_SPIKES {
                     s.spikes.push(with_xray(with_plugins(SpikeEntry {
                         tick: self.cur.tick_num,
                         at_ms: self.cur.at_ms,
@@ -2340,11 +2411,7 @@ fn resolve_actor_map(raw: Map<i64, EntryStat>, dim_names: List<String>, is_be: b
         }
         let full = "{dim}|{name}"
         if let cur = mut out.find(full.copy()) {
-            cur.total_ns += st.total_ns
-            if st.max_ns > cur.max_ns {
-                cur.max_ns = st.max_ns
-            }
-            cur.calls += st.calls
+            cur.merge(st)
         } else {
             out.insert(full, st)
         }
@@ -2619,11 +2686,21 @@ fn write_actor_array(w: mut JsonWriter, key: str, timed: Map<String, EntryStat>,
         jf_str(mut w, "dim", dim)
         jf_u64(mut w, "total_ns", st.total_ns)
         jf_u64(mut w, "calls", st.calls)
-        jf_u64(mut w, "max_ns", st.max_ns)
+        write_spread(mut w, st)
         jf_i64(mut w, "count", cnt)
         w.end_object()
     }
     w.end_array()
+}
+
+// How long the calls of a type or a function took: the longest, and where any was timed, the mean and
+// what 95 of 100 took at most (CAL-4082).
+fn write_spread(w: mut JsonWriter, st: EntryStat) {
+    jf_u64(mut w, "max_ns", st.max_ns)
+    if st.calls > 0 {
+        jf_u64(mut w, "mean_ns", st.mean_ns())
+        jf_u64(mut w, "p95_ns", st.p95_ns())
+    }
 }
 
 // `ns` as a share of `of`, in percent to two places, at most 100; 0 of nothing.
@@ -3051,7 +3128,7 @@ fn build_profile_json(
         jf_str(mut w, "id", fid.copy())
         jf_u64(mut w, "total_ns", st.total_ns)
         jf_u64(mut w, "calls", st.calls)
-        jf_u64(mut w, "max_ns", st.max_ns)
+        write_spread(mut w, st)
         w.end_object()
     }
     w.end_array()
