@@ -258,6 +258,7 @@ _ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(
 - `min_y` and `height` have to be multiples of 16, and the world has to be between -2032 and 2032. Otherwise the world doesn't open.
 - Vanilla's generators don't place a plugin's biome. What puts it in a world is the plugin.
 - Without the plugin, a chunk saved with its biome has `minecraft:plains` there.
+- Don't name one in a data pack's tag. The tags load before these entries, so the server doesn't start.
 
 ### Blocks that turn
 
