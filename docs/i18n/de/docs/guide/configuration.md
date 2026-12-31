@@ -311,6 +311,8 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Vorschläge zu einem Befehl, wenn es keine gibt | Eine leere Antwort | Keine Antwort |
 | Ein Spieler, der tot ist und noch keinen Respawn hatte | Kann chatten und Befehle ausführen | Kann es nicht |
 | Was zuerst in die Welt kommt, wenn ein Mob stirbt | Seine Gegenstände | Seine Erfahrung |
+| Was zuerst kommt, wenn ein Spieler stirbt | Die Nachricht, dann seine Gegenstände | Seine Gegenstände, dann die Nachricht |
+| Ein offenes Menü, wenn sein Spieler stirbt | Bleibt offen, bis der Körper eine Sekunde später verschwindet | Schließt sofort, und was am Mauszeiger oder im Handwerksfeld ist, wird geworfen |
 | Der Schaden eines geworfenen Dreizacks, der einen eigenen Wert `damage` gespeichert hat | 8, vor Verzauberungen | Der gespeicherte Wert, vor Verzauberungen |
 | Wer die Rechte bekommt, wenn `/op` jemanden nennt, der noch nie da war, auf einem Server ohne Kontoprüfung | Wer diesen Namen in Kleinbuchstaben hat | Wer den Namen genau so geschrieben hat |
 | Wo andere hören, dass ein Block platziert wird | Beim neuen Block | Beim angeklickten Block |

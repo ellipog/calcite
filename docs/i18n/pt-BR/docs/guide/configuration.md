@@ -311,6 +311,8 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | As sugestões para um comando quando não há nenhuma | Uma resposta vazia | Nenhuma resposta |
 | Um jogador morto que ainda não renasceu | Pode usar o chat e executar comandos | Não pode |
 | O que surge primeiro no mundo quando um mob morre | Os itens dele | A experiência dele |
+| O que vem primeiro quando um jogador morre | A mensagem, e depois os itens dele | Os itens dele, e depois a mensagem |
+| Um menu aberto quando o jogador morre | Fica aberto até o corpo sumir, um segundo depois | Fecha na hora, e o que está no cursor ou em uma grade de criação é jogado fora |
 | O dano de um tridente arremessado que tem um `damage` próprio salvo | 8, antes dos encantamentos | O valor salvo, antes dos encantamentos |
 | Quem recebe as permissões quando `/op` cita alguém que ainda não entrou, em um servidor que não verifica contas | Quem tem esse nome em letras minúsculas | Quem tem o nome exatamente como foi digitado |
 | Onde os outros ouvem um bloco ser colocado | No bloco novo | No bloco clicado |

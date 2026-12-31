@@ -18,6 +18,7 @@ import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
+import world.added_stacks.{surely_added}
 import world.menu.{transfer_crafting}
 
 import server.address_limit.{LatelyNamed, is_public, origin_key}
@@ -2667,12 +2668,13 @@ fn is_empty_compound(tag: Tag) -> bool {
 
 // What plugins left a player who died of what they had, for their respawn (CAL-2835): their experience as it
 // was, where `level`, else the level `at_level` and `total` in all, with `xp` points more given then. Saved with
-// them, as they may leave before.
+// them, as they may leave before. Whether what they carried fell, `is_bare`, isn't, as it only matters while their body lies there.
 struct DeathKept {
     level: bool = true
     xp: i32 = 0
     at_level: i32 = 0
     total: i32 = 0
+    is_bare: bool = false
 }
 
 impl DeathKept {
@@ -15573,6 +15575,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // What `applying_menus` was before `still_open`.
+    shows_closed: bool = false
     // Whether what a call did is being done, after which `send_told` sends what changed in the inventories of the
     // players it told of slots, each with what they were told of last in a slot (CAL-2839).
     telling: bool = false
@@ -53695,8 +53699,10 @@ impl Network {
         // Closed as they die, what's in the menu and on their cursor falls. It isn't among the drops.
         self.closing_dead = not outcome.cancelled and not lives
         if con.player.container != none { self.apply_closing(plugin_player(con)) }
-        self.closing_dead = false
         self.take_lent(mut con, lent)
+        // For plugins made for Paper it closes as they die, also where the server goes by the game (D3139).
+        if con.player.container != none and not outcome.cancelled and not self.follows_paper() and self.papers_hear_closing() { self.close_for_plugin(mut con, true) }
+        self.closing_dead = false
         return outcome
     }
 
@@ -53781,6 +53787,7 @@ impl Network {
             kept: DeathKept {
                 level: event_flag(outcome, "keep_level", keeps), xp: event_number(outcome, "respawn_xp", 0),
                 at_level: event_number(outcome, "respawn_level", 0).max(0), total: event_number(outcome, "respawn_total_xp", 0).max(0),
+                is_bare: not event_flag(outcome, "keep_inventory", keeps),
             },
             cry: cry_left(cry, outcome, at),
         }
@@ -53814,10 +53821,10 @@ impl Network {
     fn left_bare(self, con: Connection) -> Inventory {
         var left = con.player.inventory.copy()
         for i in 0..con.player.inventory.items.len() {
-            if let s = con.player.inventory.items[i] { if (self.vanishes(s) and not soulbound(s)) or self.can_drop(s) { left.set_item_raw(i, none) } }
+            if let s = con.player.inventory.items[i] { if self.goes_at_death(s) { left.set_item_raw(i, none) } }
         }
         for i in 0..con.player.inventory.equipment.len() {
-            if let s = con.player.inventory.equipment[i] { if (self.vanishes(s) and not soulbound(s)) or self.can_drop(s) { left.set_equip_raw(i, none) } }
+            if let s = con.player.inventory.equipment[i] { if self.goes_at_death(s) { left.set_equip_raw(i, none) } }
         }
         return left
     }
@@ -54867,7 +54874,8 @@ impl Network {
         // A dead player's is as they go 20 ticks later: what the cursor carries drops, and isn't
         // put in an inventory that's gone.
         let was_removed = con.player.removed
-        let dead = not player_alive(con)
+        // As on Paper a plugin that closes it as it hears of the death is why it closes, and their client is shown what's thrown (D3139).
+        let dead = not player_alive(con) and not (self.closing_dead and self.follows_paper())
         // One that their client isn't told of makes room for another, which is why it closes then.
         if open != 0 { con.close_reason = if dead { "death" } else if tells { "plugin" } else { "open_new" } }
         con.player.removed = was_removed or dead
@@ -78287,6 +78295,11 @@ impl Network {
         return self.plugins_listen(EVENT_CONTAINER_CLOSE) or self.plugins_listen(EVENT_CONTAINER_CLOSING)
     }
 
+    // Whether a plugin made for Paper hears of a menu that closes.
+    fn papers_hear_closing(self) -> bool {
+        return if let d = self.driver.value { d.host.papers_listen(EVENT_CONTAINER_CLOSING) } else { false }
+    }
+
     // Whether plugins are still to hear that the menu the player has open is closing.
     fn asks_closing(self, con: Connection) -> bool {
         return con.player.container != none and not con.menu_told and self.plugins_listen(EVENT_CONTAINER_CLOSING)
@@ -78524,12 +78537,16 @@ impl Network {
         let open = con.player.container.take() else return
         if let top = open.virtual_slots.copy() {
             let moves = open.moves_items()
-            var menu = open.menu
+            var menu = open.menu.copy()
             let carried = menu.take_carried_marked()
             con.player.menu.transfer_from(menu, top.value.len())
-            if con.player.removed and not con.player.removed_changing {
+            if self.closing_dead or (con.player.removed and not con.player.removed_changing) {
                 // The dead player's inventory is dropped by now, so what the cursor carries is as well.
-                if let c = carried { self.drop_item(mut con, c, false, true) }
+                if let c = carried {
+                    let shown = self.still_open(mut con, open, menu, [])
+                    self.drop_item(mut con, c, false, true)
+                    if shown { self.gone_after_all(mut con) }
+                }
             } else {
                 con.player.menu.set_carried_marked(carried)
                 let playing = not con.closing and player_alive(con)
@@ -78608,7 +78625,9 @@ impl Network {
             self.stop_trading(con.player.dim, trader)
         }
         self.closes_menu = not con.closing and not con.gone and player_alive(con)
+        let shown = self.still_open(mut con, open, menu, slots.container)
         self.menu_effects(mut con, fx)
+        if shown { self.gone_after_all(mut con) }
         if con.player.mode != GameType.Spectator {
             let d = con.player.dim
             self.refresh_entity_place(d)
@@ -78616,7 +78635,9 @@ impl Network {
                 let Env { facts: f, .. } = shared.value
                 let lent_maps = self.maps_acquire(d)
                 self.out_conns.push(conn_address(con))
-                match stop_open(f, mut self.levels[d], open.opening, event_source_of(con)) {
+                // As they die a chest or a barrel stays open on Paper till it's counted again who has it open, within 5 ticks (D3139).
+                let recounts = self.closing_dead and self.follows_paper()
+                match stop_open(f, mut self.levels[d], open.opening, event_source_of(con), recounts: recounts) {
                     ok => {},
                     err(thrown) => self.levels[d].unimplemented(thrown.message),
                 }
@@ -78631,6 +78652,24 @@ impl Network {
         }
         let first = open.opening.slots()
         con.player.menu.transfer_from(menu, first)
+    }
+
+    // On a server that does as Paper, the menu `open` that closes as its player dies is still the one they have as plugins hear of what's thrown
+    // out of it, `menu` and `held` as they are without that, as recorded on Paper 26.4.1 (round 201, D3139). What plugins do to menus then waits.
+    fn still_open(mut self, con: mut Connection, open: OpenContainer, menu: Menu, held: List<Tag?>) -> bool {
+        if not self.closing_dead or con.player.container != none or not self.follows_paper() { return false }
+        var still = open.copy()
+        still.menu = menu.copy()
+        if open.virtual_slots == none { still.held = held.copy() }
+        con.player.container = some(still)
+        self.shows_closed = self.applying_menus
+        self.applying_menus = true
+        return true
+    }
+
+    fn gone_after_all(mut self, con: mut Connection) {
+        con.player.container = none
+        self.applying_menus = self.shows_closed
     }
 
     // Gives each level the world's jukebox songs, from the item codecs, once there are some
@@ -117688,7 +117727,8 @@ impl Network {
         }
         // What a dead player's cursor and crafting grid had.
         if (con.player.removed or self.closing_dead) and not thrown and kind == DROP_ANY and swing != none {
-            let left = self.spill_let(mut con, e) else return
+            let is_papers = self.follows_paper()
+            let left = self.spill_let(mut con, e, falls: is_papers) else return
             e = left
         }
         let id = e.body.id
@@ -199162,6 +199202,9 @@ impl Network {
             self.death_sounds(con, thorny)
         }
         self.send_level_events_with(d, mut con)
+        // On Paper what they carried lies there and their menu is closed before anybody's told (D3139).
+        let drops_first = self.follows_paper()
+        if drops_first { self.drop_and_close(mut con, d, blow, left) }
         if let l = left {
             self.tell_death(mut con, l.message, l.screen, l.shows, victim)
         } else {
@@ -199184,14 +199227,8 @@ impl Network {
             }
         }
         if con.player.mode != GameType.Spectator {
-            // Their death loot table first, `dropAllDeathLoot`, where mobs drop loot (CAL-1353).
-            if self.world.mob_drops {
-                self.player_death_loot(mut con, d, blow.copy())
-            }
+            if not drops_first { self.death_drops(mut con, d, blow, left) }
             let base = if self.world.keep_inventory { 0 } else { (con.player.status.xp_level * 7).min(100) }
-            let keeps = if let l = left { l.keeps } else { self.world.keep_inventory }
-            let drops: List<(Tag, bool)>? = if let l = left { l.drops.copy() } else { none }
-            if not keeps { self.drop_all(mut con, drops) } else if let extra = drops { self.drop_around(mut con, extra) }
             let reward = if let l = left { l.xp } else if caught { 0 } else { self.player_experience(mut con, d, base) }
             if reward > 0 {
                 let (x, y, z) = (con.player.x, con.player.y, con.player.z)
@@ -199207,7 +199244,7 @@ impl Network {
         let lives = left != none and player_alive(con)
         if let l = left {
             self.keep_items(mut con, l.items)
-            if not lives { con.player.death_kept = some(l.kept) }
+            con.player.death_kept = if lives { none } else { some(l.kept) }
         }
         // Their scores of `deathCount` one more (CAL-164).
         self.score_criteria(mut con, String("deathCount"), 1, none)
@@ -199253,6 +199290,77 @@ impl Network {
         con.player.waiting_for_respawn = not lives
         if lives { con.player.status.sent_health = -1.0f32 }
         return true
+    }
+
+    // What the player `con` drops as they die, but for their experience: their death loot table first,
+    // `dropAllDeathLoot`, where mobs drop loot (CAL-1353), then what they carry, or what plugins `left` of that.
+    fn death_drops(mut self, con: mut Connection, d: usize, blow: Blow, left: DeathLeft?) {
+        if con.player.mode == GameType.Spectator { return }
+        if self.world.mob_drops { self.player_death_loot(mut con, d, blow.copy()) }
+        let keeps = if let l = left { l.keeps } else { self.world.keep_inventory }
+        let drops: List<(Tag, bool)>? = if let l = left { l.drops.copy() } else { none }
+        if not keeps { self.drop_all(mut con, drops) } else if let extra = drops { self.drop_around(mut con, extra) }
+    }
+
+    // `death_drops`, then the menu they have open closes, in the order recorded on Paper 26.4.1 (round 201, D3139). Who hears of the menu finds
+    // all of it still in there, on the cursor and in the inventory, though that lies on the ground by now: Paper empties it last. A plugin of
+    // Calcite's own finds only what's left to them, as in `player_death`. What was on the cursor or in the menu's grid is thrown then.
+    fn drop_and_close(mut self, con: mut Connection, d: usize, blow: Blow, left: DeathLeft?) {
+        let was = con.player.inventory.copy()
+        self.death_drops(mut con, d, blow, left)
+        if con.player.container == none { return }
+        // For a throw that's refused, which goes by whether they keep what they have.
+        if let l = left { con.player.death_kept = some(l.kept) }
+        let is_bare = if let l = left { l.kept.is_bare } else { not self.world.keep_inventory and con.player.mode != GameType.Spectator }
+        if is_bare {
+            self.dying = some((plugin_player(con), false, con.player.inventory.copy()))
+            if let h = mut self.driver.value { h.host.is_dying = true }
+            con.player.inventory = was.copy()
+        }
+        con.close_reason = "death"
+        self.closing_dead = true
+        self.close_and_tell(mut con)
+        self.closing_dead = false
+        if not is_bare { return }
+        if let h = mut self.driver.value {
+            h.host.is_dying = false
+            h.host.settle_bare(false)
+        }
+        if let (_, _, left_over) = self.dying.take() { self.empty_again(mut con, was, left_over) }
+    }
+
+    // Whether `stack` leaves its holder as they die, to fall or, with the curse of vanishing, to be gone.
+    fn goes_at_death(self, stack: Tag) -> bool {
+        return (self.vanishes(stack) and not soulbound(stack)) or self.can_drop(stack)
+    }
+
+    // Leaves the dying player `con` the inventory `bare` again, as what they carried, `was`, lies on the ground already. What plugins put there as the
+    // menu closed is gone on Paper. Here what's `surely_added` falls as well. All else is gone, as it may be what fell in another shape, and
+    // nothing's to be there twice (D3139). What can't fall stays theirs.
+    fn empty_again(mut self, con: mut Connection, was: Inventory, bare: Inventory) {
+        let now = con.player.inventory.copy()
+        con.player.inventory = bare.copy()
+        for i in 0..now.items.len() {
+            let stays = self.stays_at_death(now.items[i], bare.items[i])
+            if stays != bare.items[i] { con.player.inventory.set_item_raw(i, stays) }
+        }
+        for i in 0..now.equipment.len() {
+            let stays = self.stays_at_death(now.equipment[i], bare.equipment[i])
+            if stays != bare.equipment[i] { con.player.inventory.set_equip_raw(i, stays) }
+        }
+        var before = was.items.copy()
+        before.extend(was.equipment)
+        var after = now.items.copy()
+        after.extend(now.equipment)
+        var falls = List<(Tag, bool)>()
+        for stack in surely_added(before, after) { if self.can_drop(stack) and not self.vanishes(stack) { falls.push((stack.copy(), false)) } }
+        if not falls.is_empty() { self.drop_around(mut con, falls) }
+    }
+
+    // What a dying player has in a slot that has `now` once plugins have heard, where `bare` was left of it as the rest fell.
+    fn stays_at_death(self, now: Tag?, bare: Tag?) -> Tag? {
+        let held = now else return none
+        return if self.goes_at_death(held) { bare.copy() } else { now.copy() }
     }
 
     // Leaves a dead player `items`, with what they've kept.
@@ -200863,8 +200971,9 @@ impl Network {
     }
 
     // Asks plugins about `e`, which falls from the dead player `con` without them throwing it (CAL-2835): as
-    // they leave it, or none where it doesn't come. What one keeps from falling is the player's again.
-    fn spill_let(mut self, con: mut Connection, e: ItemEntity) -> ItemEntity? {
+    // they leave it, or none where it doesn't come. What one keeps from falling is the player's again. But of one who respawns without what
+    // they carry Paper loses it, and where that `falls`, another falls in its place, so it isn't lost (D3139).
+    fn spill_let(mut self, con: mut Connection, e: ItemEntity, falls: bool = false) -> ItemEntity? {
         if self.dry != none or not self.plugins_listen(EVENT_ITEM_SPILL) { return some(e.copy()) }
         let (item, _) = bundle_unmarked(e.stack)
         var fields = JavaHashMap<String, Tag>()
@@ -200873,8 +200982,17 @@ impl Network {
         fields.insert(String("entity_id"), Tag.Int(e.body.id))
         fields.insert(String("nbt"), without_stack(e.saved()))
         fields.insert(String("spawns"), Tag.Byte(1))
+        // Kicked as the menu closed they're still there on Paper till the next tick, so plugins hear of this one as well (D3139).
+        let is_kicked = con.closing and falls and self.closing_dead
+        if is_kicked { con.closing = false }
         let outcome = self.client_player_event(mut con, EVENT_ITEM_SPILL, fields)
+        if is_kicked { con.closing = true }
         if outcome.cancelled {
+            let is_bare = if let kept = con.player.death_kept { kept.is_bare } else { not self.world.keep_inventory }
+            if falls and is_bare {
+                let (stack, pick) = bundle_unmarked(e.stack)
+                return self.player_drop_entity(mut con, stack, pick, false, false)
+            }
             // Where they respawn without what they carry, it waits for them.
             if self.world.keep_inventory or con.player.death_kept != none {
                 self.keep_items(mut con, [item])

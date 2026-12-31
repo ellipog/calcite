@@ -311,6 +311,8 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Forslag til en kommando når det ikke finnes noen | Et tomt svar | Ikke noe svar |
 | En spiller som er død og ikke har kommet tilbake ennå | Kan chatte og kjøre kommandoer | Kan ikke |
 | Det som kommer først inn i verdenen når en mob dør | Gjenstandene | Erfaringen |
+| Det som kommer først når en spiller dør | Meldingen, og så gjenstandene | Gjenstandene, og så meldingen |
+| En meny som er åpen når spilleren dør | Er åpen til kroppen forsvinner, et sekund senere | Lukkes med en gang, og det som er på pekeren eller i et arbeidsrutenett, blir kastet |
 | Skaden fra en kastet trefork som har lagret en egen `damage` | 8, før fortryllelser | Det som er lagret, før fortryllelser |
 | Hvem som får rettighetene når `/op` nevner noen som ikke har vært inne ennå, på en server som ikke sjekker kontoer | Den som har navnet med små bokstaver | Den som har navnet slik det er skrevet |
 | Hvor andre hører at en blokk plasseres | Ved den nye blokken | Ved blokken som ble klikket på |

@@ -311,6 +311,8 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Podpowiedzi do polecenia, gdy żadnych nie ma | Pusta odpowiedź | Brak odpowiedzi |
 | Gracz, który zginął i jeszcze się nie odrodził | Może pisać na czacie i używać poleceń | Nie może |
 | Co najpierw pojawia się w świecie, gdy ginie mob | Jego przedmioty | Jego doświadczenie |
+| Co następuje najpierw, gdy ginie gracz | Wiadomość, a potem wypadają jego przedmioty | Wypadają jego przedmioty, a potem wiadomość |
+| Menu otwarte w chwili śmierci gracza | Pozostaje otwarte, dopóki sekundę później nie zniknie ciało | Zamyka się od razu, a to, co jest na kursorze lub w siatce wytwarzania, zostaje wyrzucone |
 | Obrażenia rzuconego trójzębu z zapisaną własną wartością `damage` | 8, przed zaklęciami | Zapisana wartość, przed zaklęciami |
 | Kto dostaje uprawnienia, gdy `/op` wskazuje kogoś, kto jeszcze nie dołączył, na serwerze bez sprawdzania kont | Osoba o tej nazwie zapisanej małymi literami | Osoba o nazwie zapisanej dokładnie tak, jak ją wpisano |
 | Gdzie inni słyszą stawianie bloku | Przy nowym bloku | Przy klikniętym bloku |

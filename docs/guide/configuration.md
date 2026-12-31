@@ -311,6 +311,8 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | Suggestions for a command when there are none | An empty answer | No answer |
 | A player who's dead and hasn't respawned | Can chat and run commands | Can't |
 | What comes into the world first when a mob dies | Its items | Its experience |
+| What comes first when a player dies | The message, then what they drop | What they drop, then the message |
+| A menu that's open as its player dies | It stays open until their body goes, a second later | It closes at once, and what's on the cursor or in a crafting grid is thrown |
 | The damage of a thrown trident with a `damage` of its own saved | 8, before enchantments | What's saved, before enchantments |
 | Who gets the rights when `/op` names somebody who hasn't joined yet, on a server that checks no accounts | Whoever has that name in small letters | Whoever has the name as it's typed |
 | Where others hear a block being placed | At the new block | At the block that was clicked |
