@@ -668,7 +668,7 @@ Indica que un cliente traducido empieza a cargar un paquete de recursos que este
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.181 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+| 613 | 1.182 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);

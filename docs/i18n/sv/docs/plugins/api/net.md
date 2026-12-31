@@ -668,7 +668,7 @@ Säger att en översatt klient börjar läsa in ett resurspaket som det här plu
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollbunden |
+| 613 | 1.182 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);

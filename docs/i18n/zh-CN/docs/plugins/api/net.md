@@ -668,7 +668,7 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.181 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 613 | 1.182 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);

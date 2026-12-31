@@ -668,7 +668,7 @@ Sagt, dass ein Client mit Protokollübersetzung beginnt, ein Ressourcenpaket zu 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+| 613 | 1.182 | net | `raw_packets` | `raw_packets` | protokollgebunden |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
