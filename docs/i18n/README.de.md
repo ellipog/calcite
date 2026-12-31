@@ -140,7 +140,7 @@ Weitere Messungen auf demselben Rechner:
 | Mojangs Client betritt mit einer Sichtweite von 32 Chunks eine neue Welt (Minecraft 26.4) | Alle 3.725 Chunks sind nach 3,2 s geladen |
 | Derselbe Client fliegt mit 269 Blöcken pro Sekunde, also mit 25-facher Normalgeschwindigkeit | Im Schnitt hat er 98,4 % der Chunks in Sichtweite empfangen, mindestens aber 93,6 % |
 | Speicherbedarf des Servers ohne Spieler, mit einem stillstehenden Spieler und als Spitzenwert während des Flugs | 176 MiB, 791 MiB und 1.365 MiB |
-| Beleuchtung des Geländes im Vergleich zur Lichtberechnung von Vanilla (Minecraft 26.4.1) | 2,4- bis 3,7-mal so schnell bei gleicher Beleuchtung |
+| Beleuchtung des Geländes im Vergleich zur Lichtberechnung von Vanilla (Minecraft 26.4.1) | 4,6-mal so schnell bei gleicher Beleuchtung |
 
 Die Dauer eines Ticks wurde bisher nicht mit anderen Servern verglichen. Auf der [Benchmark-Seite](../../bench/README.md) (auf Englisch) findest du alle Ergebnisse und Anleitungen, um die Messungen selbst durchzuführen.
 

@@ -140,7 +140,7 @@ More from the same machine:
 | Mojang's client joins a new world at render distance 32 (Minecraft 26.4) | It has all 3,725 chunks after 3.2 s |
 | That client flies at 269 blocks a second, 25 times the normal speed | It has 98.4% of the chunks in view on average, and never less than 93.6% |
 | The server's memory with nobody online, with that player standing still, and at most while they fly | 176 MiB, 791 MiB and 1,365 MiB |
-| Lighting terrain, against vanilla's light engine (Minecraft 26.4.1) | 2.4 to 3.7 times as fast, with the same light |
+| Lighting terrain, against vanilla's light engine (Minecraft 26.4.1) | 4.6 times as fast, with the same light |
 
 How long a tick takes hasn't been compared with other servers yet. [The benchmarks page](bench/README.md) has the full results and how to run each one.
 
