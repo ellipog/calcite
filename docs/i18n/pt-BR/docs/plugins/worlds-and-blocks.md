@@ -64,7 +64,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 
 | Chave | Contém |
 | --- | --- |
-| `dimension_type` | O ID de um tipo de dimensão, como `minecraft:overworld`. |
+| `dimension_type` | O ID de um tipo de dimensão, como `minecraft:overworld` ou [um do próprio plugin](registries.md#biomes-and-dimension-types). |
 | `generator` | O ID de configurações de ruído, como `minecraft:overworld`. |
 | `seed` | Um long. |
 | `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |

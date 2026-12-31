@@ -7,6 +7,8 @@ description: Where NeoForge's and Forge's events, registries and capabilities ha
 
 Read [Porting a Fabric mod](porting-fabric.md) first. How to pick a kind of plugin, networking, mixins and what has no counterpart are the same here. This page has the names that differ, and [storage](#items-fluids-and-energy) for all three loaders. The names are those for Minecraft 26.4.
 
+The [scanner](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) lists the NeoForge or Forge classes a mod uses and their Calcite counterparts.
+
 ## Events
 
 A handler that cancels becomes one that calls `Event.cancel`, where the [event](events.md) can be cancelled. Forge's name is in brackets where it differs.

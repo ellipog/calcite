@@ -7,6 +7,8 @@ description: Welche Entsprechungen es in der Plugin-API von Calcite für Ereigni
 
 Lies zuerst [Eine Fabric-Mod portieren](porting-fabric.md). Die Wahl des Plugin-Typs, das Netzwerk, Mixins und alles ohne Entsprechung sind hier gleich. Auf dieser Seite stehen die Namen, die abweichen, und der [Speicher](#items-fluids-and-energy) für alle drei Loader. Die Namen gelten für Minecraft 26.4.
 
+Der [Scanner](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) zeigt die Klassen von NeoForge oder Forge, die eine Mod verwendet, und ihre Entsprechungen in Calcite.
+
 ## Ereignisse {#events}
 
 Aus einem Handler, der abbricht, wird einer, der `Event.cancel` aufruft, sofern sich das [Ereignis](events.md) abbrechen lässt. Weicht der Name in Forge ab, steht er in Klammern.

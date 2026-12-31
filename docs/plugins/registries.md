@@ -236,7 +236,7 @@ To show a list with [`dialog_show`](virtual-objects.md#pause-screen-dialogs) or 
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`; `modifiers`, a list of what it changes while it lasts, each with `attribute`, one of vanilla's and in the list once, `amount`, how much for each level, and `operation`, `add_value` (default), `add_multiplied_base` or `add_multiplied_total`. Anything else it does is up to the plugin. Players and mobs keep it when they're saved, and `/effect` gives it by its ID. A client is only told of it where a remapping gives it. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
-Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
+Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes, dimension types and damage types keep the definition as given, which is the entry's data pack contents. Give all the keys vanilla's file has that clients read, or a client can't join. The host checks [enchantments](#enchantments) with the same codec as a data pack.
 
 A plugin's damage types follow the selected packs' types. A pack can include `frost:chill` in `data/minecraft/tags/damage_type/is_freezing.json`. Combat uses that tag and the registered definition from the first hit. A pack and a plugin can't both define the same type.
 
@@ -245,6 +245,20 @@ A block whose definition has `container` is also reachable by another plugin's l
 A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories. A plugin on the calling side can use the typed storages in [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 An item's definition can have `storage: 1b` too. Other plugins' live instances can then read and change what it holds through `live_item_storage_read` and `live_item_storage_move`. See [Live instances](live-instance.md#containers-and-stacks).
+
+### Biomes and dimension types
+
+The worlds know a plugin's `REGISTRY_BIOME` and `REGISTRY_DIMENSION_TYPE` entries as they know vanilla's. [`world_create`](worlds-and-blocks.md) takes a dimension type of the plugin's. Section writes, edits, world generation providers, `/fillbiome` and `/locate biome` take its biomes, and they're saved with the chunks by name.
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` and `height` have to be multiples of 16, and the world has to be between -2032 and 2032. Otherwise the world doesn't open.
+- Vanilla's generators don't place a plugin's biome. What puts it in a world is the plugin.
+- Without the plugin, a chunk saved with its biome has `minecraft:plains` there.
+- Don't name one in a data pack's tag. The tags load before these entries, so the server doesn't start.
 
 ### Blocks that turn
 

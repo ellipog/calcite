@@ -64,7 +64,7 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 
 | Schlüssel | Inhalt |
 | --- | --- |
-| `dimension_type` | Die ID eines Dimensionstyps, etwa `minecraft:overworld`. |
+| `dimension_type` | Die ID eines Dimensionstyps, etwa `minecraft:overworld` oder [ein eigener des Plugins](registries.md#biomes-and-dimension-types). |
 | `generator` | Die ID der Rauscheinstellungen für die Geländegenerierung, etwa `minecraft:overworld`. |
 | `seed` | Ein Wert vom Typ Long. |
 | `like` | Ab API 1.11 kannst du anstelle der drei vorigen Angaben den Namen einer geladenen Welt verwenden. Die neue Welt wird genauso generiert, ohne dass dein Plugin den Seed erfährt. |

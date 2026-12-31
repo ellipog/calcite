@@ -236,7 +236,7 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。`modifiers` は効果が続く間の変更のリストです。各項目の `attribute` はバニラの属性で、同じものは一度しか指定できません。`amount` はレベルごとの量、`operation` は `add_value`（既定）、`add_multiplied_base`、`add_multiplied_total` のいずれかです。それ以外の働きはプラグインが行います。プレイヤーとモブは保存後も効果を保ち、`/effect` では ID で付与できます。クライアントには、再マッピングに含まれる場合だけ伝えられます。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
-エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、ディメンションの種類、ダメージの種類の定義はそのまま保持されます。内容はデータパックのエントリと同じです。クライアントが読むバニラのファイルのキーはすべて指定してください。足りないとクライアントが参加できません。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
 
@@ -245,6 +245,20 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
 アイテムの定義にも `storage: 1b` を入れられます。ほかのプラグインのライブインスタンスは、`live_item_storage_read` と `live_item_storage_move` でその中身を読み取り、変更できます。[ライブインスタンス](live-instance.md#containers-and-stacks)を参照してください。
+
+### バイオームとディメンションの種類 {#biomes-and-dimension-types}
+
+ワールドは、プラグインの `REGISTRY_BIOME` と `REGISTRY_DIMENSION_TYPE` のエントリをバニラのものと同じように扱います。[`world_create`](worlds-and-blocks.md) にはプラグインのディメンションの種類を渡せます。セクションの書き込み、編集、ワールド生成のプロバイダー、`/fillbiome`、`/locate biome` ではプラグインのバイオームを使え、チャンクには名前で保存されます。
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` と `height` は 16 の倍数で、ワールドは -2032 から 2032 の間に収まる必要があります。そうでないとワールドは開きません。
+- バニラのジェネレーターはプラグインのバイオームを配置しません。ワールドに置くのはプラグイン自身です。
+- プラグインがない場合、そのバイオームで保存されたチャンクの該当部分は `minecraft:plains` になります。
+- データパックのタグには含めないでください。タグはこれらのエントリより先に読み込まれるため、サーバーが起動しなくなります。
 
 ### 回転するブロック {#blocks-that-turn}
 

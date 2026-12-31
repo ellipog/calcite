@@ -64,7 +64,7 @@ Parametr `settings` to tag złożony NBT o następujących kluczach.
 
 | Klucz | Zawartość |
 | --- | --- |
-| `dimension_type` | Identyfikator typu wymiaru, np. `minecraft:overworld`. |
+| `dimension_type` | Identyfikator typu wymiaru, np. `minecraft:overworld` lub [własnego typu wtyczki](registries.md#biomes-and-dimension-types). |
 | `generator` | Identyfikator ustawień szumu, np. `minecraft:overworld`. |
 | `seed` | Ziarno typu Long. |
 | `like` | Od wersji 1.11 API możesz zamiast trzech powyższych kluczy podać nazwę wczytanego świata. Serwer wygeneruje nowy świat w taki sam sposób, nie ujawniając wtyczce ziarna. |

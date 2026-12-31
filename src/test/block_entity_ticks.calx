@@ -27,7 +27,10 @@ import server.regions.{Owners}
 import storage.region.{External, Stored}
 import storage.regions.{ChunkRead}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import world.callbacks.{BLOCK_CONTAINER, BLOCK_HOLDS}
 import world.chunk.{BlockStates}
+import world.state_shapes.{StateRow}
+import world.states.{ExtraBlock}
 import world.entities.{Entities}
 import world.event_source.{EventSource}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -48,7 +51,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.tickets.{TicketType}
 import world.game_events.{tick_vibration}
 import world.vibrations.{Carried, EntityListener, Vibration}
-import worldgen.facts.{EAST, Facts}
+import worldgen.facts.{EAST, ExtraBlockFacts, ExtraStateFacts, Facts}
 import worldgen.providers.{GenContext}
 import worldgen.survive.{Env, collision_full_at, suffocating_at}
 
@@ -2057,6 +2060,99 @@ fn hopper_paused_group() {
     check(field(level, 3, -60, 4, "TransferCooldown") == 6 and field(level, 8, -60, 4, "TransferCooldown") == 5, "paused turns changed")
     check(field(level, 9, -60, 4, "TransferCooldown") == 10, "lost the replacement")
     println("ok hopper_paused_group")
+}
+
+// A hopper pushing into a large chest with no room for what it holds, though not every stack is
+// full: refused without walking the slots, and only while no slot has room.
+fn large_chest_refuses() {
+    let f = facts()
+    var level = flat_level(f)
+    level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    let chest = with(f, named(f, "chest"), "facing", "south")
+    set(mut level, 4, -60, 4, with(f, chest, "type", "right"), "first half")
+    set(mut level, 5, -60, 4, with(f, chest, "type", "left"), "second half")
+    set(mut level, 4, -59, 4, named(f, "hopper"), "hopper")
+    var few = List<Tag>()
+    for i in 0..27 { few.push(hopper_slot(i, "minecraft:stone", if i == 5 { 3 } else { 64 })) }
+    let from = BlockPos { x: 4, y: -59, z: 4 }
+    let into = BlockPos { x: 4, y: -60, z: 4 }
+    let dirt: List<Tag> = [hopper_slot(0, "minecraft:dirt", 1), hopper_slot(3, "minecraft:cobblestone", 2)]
+    let stone: List<Tag> = [hopper_slot(0, "minecraft:dirt", 1), hopper_slot(3, "minecraft:stone", 2)]
+    var gap = few.copy()
+    _ = gap.remove(20)
+    var out_of_order = few.copy()
+    out_of_order[26] = hopper_slot(3, "minecraft:stone", 64)
+    let named_stone = parse("\{Slot:5b,id:\"minecraft:stone\",count:3,components:\{\"minecraft:custom_name\":\"a\"\}\}")!
+    var other = few.copy()
+    other[5] = named_stone
+    let limited = parse("\{Slot:0b,id:\"minecraft:stone\",count:3,components:\{\"minecraft:max_stack_size\":3\}\}")!
+    var at_limit = few.copy()
+    at_limit[0] = limited.copy()
+    // What the hopper holds, the two halves, whether it's refused at once, and whether a stack
+    // goes in when the hopper takes its turn.
+    let cases: List<(str, List<Tag>, List<Tag>, List<Tag>, bool, bool)> = [
+        ("no room", dirt.copy(), few.copy(), few.copy(), true, false),
+        ("room for its second stack", stone.copy(), few.copy(), few.copy(), false, true),
+        ("a stack with other components", stone.copy(), other.copy(), other.copy(), true, false),
+        ("full by component", [limited.copy()], at_limit.copy(), at_limit.copy(), true, false),
+        ("room in the second half only", stone.copy(), other.copy(), few.copy(), false, true),
+        ("an empty slot in the first half", dirt.copy(), gap.copy(), few.copy(), false, true),
+        ("an empty slot in the second half", dirt.copy(), few.copy(), gap.copy(), false, true),
+        ("slots out of order", dirt.copy(), out_of_order.copy(), few.copy(), false, true),
+    ]
+    for (what, held, one, two, refused, moves) in cases {
+        level.set_block_entity_value(4, -59, 4, "Items", Tag.List(held.copy()))
+        level.set_block_entity_value(4, -59, 4, "TransferCooldown", Tag.Int(0))
+        level.set_block_entity_value(4, -60, 4, "Items", Tag.List(one.copy()))
+        level.set_block_entity_value(5, -60, 4, "Items", Tag.List(two.copy()))
+        let pushed = level.try_hopper_push(f, from, into, false)!
+        assert(pushed == (if refused { some(false) } else { none }), "{what}: refused at once")
+        run(mut level, 1)
+        let Tag.Compound(after) = level.block_entity_tag(4, -59, 4) ?? Tag.End else panic("missing hopper")
+        assert(after["Items"].java_equals(Tag.List(held.copy())) != moves, "{what}: the hopper's stacks")
+        if not moves {
+            for (x, was) in [(4, one.copy()), (5, two.copy())] {
+                let Tag.Compound(half) = level.block_entity_tag(x, -60, 4) ?? Tag.End else panic("missing half")
+                assert(half["Items"].java_equals(Tag.List(was.copy())), "{what}: a chest's stacks changed")
+            }
+        }
+    }
+    // The ordinary walk can number an adventure predicate even if it puts the stack back.
+    level.set_block_entity_value(4, -60, 4, "Items", Tag.List(few.copy()))
+    level.set_block_entity_value(5, -60, 4, "Items", Tag.List(few.copy()))
+    let marked = parse("\{Slot:0b,id:\"minecraft:dirt\",count:1,components:\{\"minecraft:can_break\":\{blocks:\"minecraft:chest\",nbt:\{\}\}\}\}")!
+    level.set_block_entity_value(4, -59, 4, "Items", Tag.List([marked]))
+    assert(level.try_hopper_push(f, from, into, false)! == none, "skipped marking a block predicate")
+    level.set_block_entity_value(4, -59, 4, "Items", Tag.List(dirt.copy()))
+    assert(level.try_hopper_push(f, from, into, false)! == some(false), "plain stack should be refused")
+    // Either callback registered by a plugin leaves the push to the ordinary walk.
+    for bit in [0u32, BLOCK_CONTAINER, BLOCK_HOLDS] {
+        let codec = f.codec.with_blocks([ExtraBlock { name: String("test:chest"), properties: List<(String, List<String>)>(), default_offset: 0 }])
+        let table = f.table.with_states([f.codec.total()], [f.table.flags(chest)], [true], [StateRow { template: chest, collision: none, outline: none }])
+        let listening = f.with_blocks(codec, table, [ExtraBlockFacts { template: f.block(chest), callbacks: bit, states: [ExtraStateFacts { template: chest }] }])
+        let expected = if bit == 0 { some(false) } else { none }
+        assert(level.try_hopper_push(listening, from, into, false)! == expected, "chest callback {bit}")
+    }
+    // A trapped chest's the same, and a chest across a chunk edge is walked.
+    let trapped = with(f, named(f, "trapped_chest"), "facing", "south")
+    set(mut level, 4, -60, 7, with(f, trapped, "type", "right"), "first trapped half")
+    set(mut level, 5, -60, 7, with(f, trapped, "type", "left"), "second trapped half")
+    set(mut level, 4, -59, 7, named(f, "hopper"), "hopper over the trapped chest")
+    set(mut level, 15, -60, 10, with(f, chest, "type", "right"), "half at the edge")
+    set(mut level, 16, -60, 10, with(f, chest, "type", "left"), "half past the edge")
+    set(mut level, 15, -59, 10, named(f, "hopper"), "hopper at the edge")
+    for (x, z, refused) in [(4, 7, true), (15, 10, false)] {
+        level.set_block_entity_value(x, -59, z, "Items", Tag.List(dirt.copy()))
+        level.set_block_entity_value(x, -59, z, "TransferCooldown", Tag.Int(0))
+        level.set_block_entity_value(x, -60, z, "Items", Tag.List(few.copy()))
+        level.set_block_entity_value(x + 1, -60, z, "Items", Tag.List(few.copy()))
+        let pushed = level.try_hopper_push(f, BlockPos { x: x, y: -59, z: z }, BlockPos { x: x, y: -60, z: z }, false)!
+        assert(pushed == (if refused { some(false) } else { none }), "chest at {x} {z}: refused at once")
+        run(mut level, 1)
+        let Tag.Compound(after) = level.block_entity_tag(x, -59, z) ?? Tag.End else panic("missing hopper")
+        assert(after["Items"].java_equals(Tag.List(dirt.copy())), "chest at {x} {z}: the hopper's stacks")
+    }
+    println("ok large_chest_refuses")
 }
 
 // An item falls into the sender during the entity pass, before block entities.
@@ -4959,6 +5055,7 @@ pub fn main() {
     gateway_counts_as_exit_portal()
     loaded_ticker_reads()
     golem_double_chest()
+    large_chest_refuses()
     spawner_holds()
     spawner_player_range()
     spawner_range_changes()

@@ -7,6 +7,8 @@ description: NeoForge 和 Forge 的事件、注册表与 capability 在 Calcite 
 
 请先阅读[移植 Fabric 模组](porting-fabric.md)。如何选择插件类型、网络通信、mixin 以及没有对应功能的内容，在这里都一样。本页列出不同的名称，以及三种加载器的[存储](#items-fluids-and-energy)。名称以 Minecraft 26.4 的版本为准。
 
+[扫描工具](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx)会列出模组使用的 NeoForge 或 Forge 类及其在 Calcite 中对应的功能。
+
 ## 事件 {#events}
 
 取消事件的处理函数要改写为调用 `Event.cancel`，前提是该[事件](events.md)可以取消。Forge 的名称不同时，写在括号中。

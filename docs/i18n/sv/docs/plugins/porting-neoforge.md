@@ -7,6 +7,8 @@ description: Vad händelser, register och capabilities i NeoForge och Forge mots
 
 Läs [Porta en Fabric-modd](porting-fabric.md) först. Valet av plugintyp, nätverk, mixins och det som saknar motsvarighet är likadant här. Den här sidan har namnen som skiljer sig och [lagring](#items-fluids-and-energy) för alla tre laddarna. Namnen gäller Minecraft 26.4.
 
+[Skannern](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) visar vilka NeoForge- eller Forge-klasser en modd använder och vad de motsvarar i Calcite.
+
 ## Händelser {#events}
 
 En hanterare som avbryter blir en som anropar `Event.cancel`, när [händelsen](events.md) går att avbryta. Namnet i Forge står inom parentes där det är ett annat.
