@@ -50,6 +50,7 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | spark | Built in: [`/profile`](profiling.md) | Shows what takes the time when the server lags |
 | Paper's anti-xray, Orebfuscator | Built in: [`hide-ores`](configuration.md#anti-xray) | Hides ores and chests from players until they can see them |
 | EssentialsX | [`calcentials`](https://calcitemc.com/plugins/calcentials) | Homes, warps, spawn, `/back`, teleport requests, mail, money, kits, jails, mutes and AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/plugins/luxperms) | Ranks, permissions, prefixes and suffixes, in game or in a web editor. It can import what LuckPerms exports. It needs Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/plugins/caledit) | Selects, sets, replaces, copies, pastes and undoes, with brushes and WorldEdit's `.schem` files. Commands have one slash: `/set`, not `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/plugins/refract) | Lets players with Java Edition 1.8 and newer join |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/plugins/bedrock_identity) | Lets Bedrock players join. The server needs Java 21 for it, on Windows or Linux with an x86-64 processor. It's a preview, and needs `hot-restart=false` in `calcite.properties` |
@@ -65,7 +66,7 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/plugins/invseeplusplus) | Opens another player's inventory and ender chest. Windows only |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/plugins/tabmotd) | Text above and below the player list, and the server's text in the server list. Windows only |
 
-The store has no plugin for permission groups (as LuckPerms has), protected regions (WorldGuard), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
+The store has no plugin for protected regions (as WorldGuard has), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
 
 [Minecraft server software](https://calcitemc.com/minecraft-server-software) compares Calcite with Paper and other servers.
 
