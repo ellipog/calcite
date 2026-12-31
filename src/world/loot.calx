@@ -23,7 +23,7 @@ import command.item_test.{ALWAYS, COUNT_IN, HAS, HOLDS, ITEM_IN, ITEM_IS, ItemTe
 import java.fraction.{Fraction, ONE, ZERO}
 import java.number.{parse_int}
 import java.uuid.{Uuid}
-import nbt.path.{compare_nbt, parse as parse_path}
+import nbt.path.{NbtPath, compare_nbt, parse as parse_path}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Accounter, FLIGHT, HIDDEN, Tag, calcite_mark, calcite_mark_of, flight_duration, is_calcite_mark, read_any}
 import math.mth.{round_float, table_cos, table_sin}
@@ -41,6 +41,7 @@ import world.block_level.{BlockLevel}
 import world.body.{Body}
 import world.lent_world.{LentBoard, LentWorld}
 import world.collision.{Aabb}
+import world.command_storage.{CommandStorage}
 import world.crafting.{dye_name, mixed_dyes, pending_after_patch}
 import world.damage.{damage_tag_names}
 import world.adventure_marks.{kept_tag}
@@ -627,6 +628,9 @@ pub struct LootParams {
     /// The command storages a provider reads, by their IDs, as `getCommandStorage` holds them
     /// (CAL-364).
     pub storages: List<(String, Tag)> = List<(String, Tag)>()
+    /// Numeric providers can be given just the result of their path. A miss is a result too:
+    /// the provider must take its fallback even if the level still has an older value.
+    pub storage_numbers: List<(String, String, Tag?)> = List<(String, String, Tag?)>()
     /// The environment attributes a provider or a condition reads, as its caller worked them out
     /// where the roll is, `environmentAttributes().getValue(context, attribute)` (CAL-375, CAL-849).
     pub attributes: List<Reading> = List<Reading>()
@@ -7950,27 +7954,25 @@ fn weighted_pick<R: RandomSource>(random: mut R, m: JavaHashMap<String, Tag>) ->
 fn stored_number(params: LootParams, lent: Shared<LentWorld>?, m: JavaHashMap<String, Tag>) -> Tag? {
     let id = text_of(m, "storage")
     let written = text_of(m, "path")
+    for (name, key, value) in params.storage_numbers {
+        if name == id and key == written { return value.copy() }
+    }
     let path = match parse_path(written) {
         ok(p) => p,
         err(_) => return none,
     }
-    let data = storage_of(params, lent, id) ?? Tag.Compound(JavaHashMap<String, Tag>())
-    let found = match path.get(data) {
-        ok(list) => list,
-        err(_) => return none,
-    }
-    if found.len() != 1 {
-        return none
-    }
-    return match found[0] {
-        Tag.Byte(_) => some(found[0].copy()),
-        Tag.Short(_) => some(found[0].copy()),
-        Tag.Int(_) => some(found[0].copy()),
-        Tag.Long(_) => some(found[0].copy()),
-        Tag.Float(_) => some(found[0].copy()),
-        Tag.Double(_) => some(found[0].copy()),
-        _ => none,
-    }
+    return storage_of(params, lent, id, some(path))
+}
+
+// Keep the tag's numeric type until the provider asks for its int or float value. A
+// non-number still counts as a match, but never requires a copy of a list or compound.
+fn number_tag(t: Tag) -> Tag {
+    return if t.number_int() != none { t.copy() } else { Tag.End }
+}
+
+fn one_number(found: List<Tag>) -> Tag? {
+    if found.len() != 1 or found[0] == Tag.End { return none }
+    return some(found[0].copy())
 }
 
 // `Math.max(float, float)`: NaN where either is, and 0 over -0 (CAL-364).
@@ -8062,7 +8064,7 @@ fn custom_source(lent: Shared<LentWorld>?, roll: mut Roll, params: LootParams, s
                 // `StorageNbtProvider`: the command storage `source`, as its caller gave it, empty
                 // where it's never been written (CAL-494).
                 let id = text_of(p, "source")
-                if let held = storage_of(params, lent, id) {
+                if let held = storage_of(params, lent, id, none) {
                     return some(held)
                 }
                 roll.miss(String("A command storage in loot where its caller didn't give it"))
@@ -9279,35 +9281,39 @@ fn score_of(params: LootParams, lent: Shared<LentWorld>?, holder: String, object
 // level was lent, given the roll or via `BlockLevel.roll_world` (CAL-29), an empty compound where
 // nothing's stored as it, as `CommandStorage.get` gives it. None where neither has it: its caller
 // didn't give it, or its namespace wasn't read when the level was lent the storage.
-fn storage_of(params: LootParams, lent: Shared<LentWorld>?, id: String) -> Tag? {
-    var found: Tag? = none
-    for (name, held) in params.storages {
-        if name == id {
-            found = some(held.copy())
-        }
-    }
-    if found != none {
-        return found
+fn storage_of(params: LootParams, lent: Shared<LentWorld>?, id: String, number: NbtPath?) -> Tag? {
+    // The last caller-supplied entry wins, even if its path has no numeric match.
+    var at = params.storages.len()
+    while at > 0 {
+        at -= 1
+        let (name, held) = params.storages[at]
+        if name == id { return storage_value(held, number) }
     }
     let w = params.world.copy() ?? lent.copy() else return none
     let parsed = match Identifier.parse(id) {
         ok(i) => i,
         err(_) => return none,
     }
-    let namespace = parsed.namespace.copy()
-    let path = parsed.path.copy()
     for (n, contents) in w.value.storages {
-        if n == namespace {
-            if contents.value.contains(path) {
-                return some(contents.value[path].copy())
+        if n == parsed.namespace {
+            if let held = contents.value.find(parsed.path) {
+                return storage_value(held, number)
             }
-            return some(Tag.Compound(JavaHashMap<String, Tag>()))
+            return storage_value(Tag.Compound(JavaHashMap<String, Tag>()), number)
         }
     }
-    if w.value.looked.contains(namespace) {
-        return some(Tag.Compound(JavaHashMap<String, Tag>()))
+    if w.value.looked.contains(parsed.namespace) {
+        return storage_value(Tag.Compound(JavaHashMap<String, Tag>()), number)
     }
     return none
+}
+
+fn storage_value(data: Tag, number: NbtPath?) -> Tag? {
+    let path = number else return some(data.copy())
+    return match path.get(data, some(number_tag)) {
+        ok(found) => one_number(found),
+        err(_) => none,
+    }
 }
 
 // The score holder's name of the context's entity `target` names (CAL-364), as the caller gave
@@ -9346,8 +9352,6 @@ pub fn context_float_exact<R: RandomSource, B: BlockAccess + BlockLevel>(loot: L
     return got
 }
 
-/// The command storages the provider `t` reads (CAL-364), `storage` providers' IDs, through the
-/// named providers it names, each once, so `compute` can give them their contents.
 /// The environment attributes the provider or condition `t` reads, `environment_attribute` and
 /// `environment_attribute_check`, by their full names, through the providers it names, as
 /// `provider_storages` finds the storages (CAL-375).
@@ -9655,12 +9659,64 @@ fn player_asks(p: Tag, asks: mut Asks) {
     }
 }
 
-pub fn provider_storages(loot: Loot, t: Tag, out: mut List<String>) {
-    var seen = List<String>()
-    storages_in(loot, t, mut out, mut seen)
+/// What to read from one command storage. Only the request, never its values, is
+/// cached with the condition. An NBT source needs the entire compound.
+pub struct StorageRead {
+    pub written: String
+    whole: bool = false
+    paths: List<(String, NbtPath)> = List<(String, NbtPath)>()
 }
 
-fn storages_in(loot: Loot, t: Tag, out: mut List<String>, seen: mut List<String>) {
+impl StorageRead {
+    fn add(mut self, m: JavaHashMap<String, Tag>) {
+        if self.whole { return }
+        if m.contains("storage") and not m.contains("source") {
+            let key = text_of(m, "path")
+            for (name, _) in self.paths {
+                if name == key { return }
+            }
+            if let ok(path) = parse_path(key.copy()) {
+                self.paths.push((key, path))
+                return
+            }
+        }
+        self.whole = true
+        self.paths.clear()
+    }
+
+    /// Resolve paths after the namespace has loaded. Keep missing and multiple matches
+    /// distinct from a numeric zero so the provider's fallback and draws stay lazy.
+    pub fn give(self, storage: CommandStorage, id: Identifier, storages: mut List<(String, Tag)>, numbers: mut List<(String, String, Tag?)>) {
+        if self.whole {
+            storages.push((self.written.copy(), storage.get(id)))
+            return
+        }
+        for (key, path) in self.paths {
+            let value = match storage.found(id, path, some(number_tag)) {
+                ok(found) => one_number(found),
+                err(_) => none,
+            }
+            numbers.push((self.written.copy(), key.copy(), value))
+        }
+    }
+}
+
+/// The storage requirements of a roll, including the named providers it references.
+pub fn storage_reads(loot: Loot, t: Tag) -> List<StorageRead> {
+    var seen = List<String>()
+    var out = List<StorageRead>()
+    storages_in(loot, t, mut out, mut seen)
+    return out
+}
+
+/// The command storage IDs the provider `t` reads (CAL-364), each once in encounter order.
+pub fn provider_storages(loot: Loot, t: Tag, out: mut List<String>) {
+    for read in storage_reads(loot, t) {
+        if not out.contains(read.written) { out.push(read.written.copy()) }
+    }
+}
+
+fn storages_in(loot: Loot, t: Tag, out: mut List<StorageRead>, seen: mut List<String>) {
     match t {
         Tag.Str(id) => {
             if seen.contains(id) {
@@ -9684,8 +9740,11 @@ fn storages_in(loot: Loot, t: Tag, out: mut List<String>, seen: mut List<String>
             if text_of(m, "type") == "minecraft:storage" {
                 // A number provider's `storage`, or an NBT provider's `source` (CAL-494).
                 let id = if m.contains("storage") { text_of(m, "storage") } else { text_of(m, "source") }
-                if not id.is_empty() and not out.contains(id) {
-                    out.push(id)
+                if not id.is_empty() {
+                    var index = 0usize
+                    while index < out.len() and out[index].written != id { index += 1 }
+                    if index == out.len() { out.push(StorageRead { written: id }) }
+                    out[index].add(m)
                 }
             }
             for (_, v) in m {

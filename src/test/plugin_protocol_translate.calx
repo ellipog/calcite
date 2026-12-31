@@ -2227,8 +2227,6 @@ fn native_plugin_sdk_e2e() {
     write_text(join(src.copy(), "refract_e2e.calx"), NATIVE_TRANSLATOR_SRC)!
     write_text(join(plugins.copy(), "refract_e2e.toml"), "id = \"refract_e2e\"\nversion = \"1.0.0\"\napi_version = \"1.16\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
     write_text(join(cfg_dir, "config.toml"), "greeting = \"hello_net\"\n")!
-    // Never disabled for its faults, as 7h3 has more of them than the default allows.
-    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.refract_e2e]\nfault-limit = 0\n")!
     let ext = native_ext()
     let built = Command.new(calx.copy()).args([String("build"), String("--plugin"), String("refract_e2e.calx"), String("-o"), join(plugins.copy(), "refract_e2e.{ext}")]).dir(src).env_remove(String("CALX_CC")).output()!
     assert(built.status.success(), "{built.text()}{built.error_text()}")
@@ -2611,8 +2609,8 @@ fn exercise_native_translator(dir: String) {
     yes(rig.server.driver.value!.host.plugins[0].guard.heap_used() == 0, "heap_used == 0 after closing all connections")
     yes(connection_heap_count() == 0, "connection_heap_count == 0 after closing all connections")
 
-    // 7h3. With a fault limit of 0, each connection the translator faults on closes, and the next
-    //      client is still translated.
+    // 7h3. Each connection the translator panics on closes, more of them than `plugin-fault-limit`,
+    //      and the next client is still translated.
     for i in 0..7 {
         let c = rig.connect()
         rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c)
@@ -2621,7 +2619,7 @@ fn exercise_native_translator(dir: String) {
         rig.settle()
         rig.tick(50)
     }
-    yes(rig.server.driver.value!.host.plugins[0].enabled, "a plugin with a fault limit of 0 stays on")
+    yes(rig.server.driver.value!.host.plugins[0].enabled, "a translator that panics on some connections stays on")
     let c_next = rig.connect()
     rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c_next)
     rig.send(packet_bytes(0x56, [0xCCu8]), c_next)
@@ -2629,6 +2627,34 @@ fn exercise_native_translator(dir: String) {
     rig.close(c_next)
     rig.settle()
     rig.tick(50)
+    _ = plugin_logs(mut rig)
+
+    // Of twenty clients five have theirs panic in the same tick, which the fifteen others don't notice.
+    let here = rig.clients.len()
+    for i in 0..20usize {
+        // No more than `NET_EVENTS_PER_TICK` handshakes start in a tick.
+        if i % 10 == 0 { rig.tick(50) }
+        let c = rig.connect()
+        rig.send(packet(ClientIntention { protocol_version: 777, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake), c)
+        rig.send(packet_bytes(0x56, [u8.wrap(i)]), c)
+        yes(rig.took(c, 0x79), "client {i} is translated")
+    }
+    rig.tick(50)
+    for i in 0..5usize { rig.send(packet_bytes(0x57, []), here + i * 4) }
+    rig.tick(50)
+    for i in 0..20usize {
+        let c = here + i
+        if i % 4 == 0 {
+            yes(rig.clients[c].closed, "client {i} is disconnected")
+            continue
+        }
+        rig.send(packet_bytes(0x56, [0u8]), c)
+        yes(not rig.clients[c].closed and rig.took(c, 0x79), "client {i} is still translated")
+        rig.close(c)
+    }
+    rig.settle()
+    rig.tick(50)
+    yes(rig.server.driver.value!.host.plugins[0].enabled and connection_heap_count() == 0, "five faults in one tick turn it off for nobody")
     _ = plugin_logs(mut rig)
 
     // 7h4. Connection heap cap rejects excess connections cleanly without faulting or disabling the plugin.
