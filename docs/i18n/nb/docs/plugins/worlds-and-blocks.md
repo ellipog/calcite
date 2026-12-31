@@ -59,7 +59,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 
 | Nøkkel | Inneholder |
 | --- | --- |
-| `dimension_type` | ID-en til en dimensjonstype, for eksempel `minecraft:overworld`. |
+| `dimension_type` | ID-en til en dimensjonstype, for eksempel `minecraft:overworld` eller [pluginens egen](registries.md#biomes-and-dimension-types). |
 | `generator` | En ID for støyinnstillinger, for eksempel `minecraft:overworld`. |
 | `seed` | En Long. |
 | `like` | Fra API 1.11, i stedet for de tre over. Navnet på en lastet verden. Den nye genereres som den, uten at pluginen får vite seedet. |
