@@ -53501,11 +53501,51 @@ impl Network {
         }
         let queued = self.levels[d].queue.len()
         let outcome = self.located_region_event(d, EVENT_PROJECTILE_HIT, fields, mth_floor(px), mth_floor(pz), none, 0, chunks)
+        if self.follows_paper() { self.orders_before_hit(d, queued, mob_handle(id)) }
         self.keep_orders(d, queued, sent)
         var all = self.take_entities(d)
         // For a plugin made for Paper it comes to nothing only for the block. The projectile does there what it always does (CAL-2839).
         if outcome.cancelled and outcome.refused_by_paper and pos != none and self.follows_paper() { all.list.spare_block() }
         return (all, not outcome.cancelled)
+    }
+
+    // What plugins made for Paper asked of entities and players as they heard of the hit of `projectile`,
+    // past the first `queued` of the queue of the level `d`, done before it's dealt. On Paper each is done as
+    // it's asked, so the hit finds its target as they left it, or not at all (round 216, CAL-2839). What they
+    // ask of the projectile waits all the same, as its own end doesn't stop its hit there either. What any
+    // other plugin asked waits too, as the guide has it, and with it all that was changed of players.
+    fn orders_before_hit(mut self, d: usize, queued: usize, projectile: u64) {
+        var rest = List<LateOrder>()
+        for q in self.levels[d].queue.take_past(queued) {
+            let LevelEntry.Entity(order) = q.entry else {
+                rest.push(q.copy())
+                continue
+            }
+            if order.target == projectile or not self.made_for_paper(order.plugin) {
+                rest.push(q.copy())
+                continue
+            }
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = q.generation + 1
+            self.plugin_entity_order(d, order)
+            self.levels[d].queue.generation = outer
+        }
+        self.levels[d].queue.put_back(mut rest)
+        if let driver = mut self.driver.value {
+            let theirs = driver.host.plugins.map(|p| p.manifest.follows_paper)
+            var waiting = driver.host.player_changes.copy()
+            waiting.extend(self.deferred_effect_writes.players)
+            if waiting.any(|c| c.0 >= theirs.len() or not theirs[c.0]) { return }
+            // With nothing but those of players waiting, the flush would leave them for the barrier.
+            driver.host.player_changes.clear()
+            self.deferred_effect_writes.players = waiting
+        }
+        self.flush_effect_writes()
+    }
+
+    fn made_for_paper(self, plugin: String) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.plugins.any(|p| p.manifest.id == plugin and p.manifest.follows_paper)
     }
 
     // What the queue of the level `d` has past its first `queued`, which plugins asked for as they
@@ -190209,10 +190249,20 @@ impl Network {
         if self.player_immune(con, types, source) or self.world.damage_rules.spare(types, source.kind) {
             return true
         }
-        if con.player.changing_dimension and source.kind != types.id("ender_pearl") {
+        if (con.player.changing_dimension or self.sent_away(con)) and source.kind != types.id("ender_pearl") {
             return true
         }
         return not client_loaded(con)
+    }
+
+    // Whether a plugin made for Paper has sent the player `con` to another world, where they get once the
+    // tick's moves are made. On Paper they're on their way at once (round 216, CAL-2839).
+    fn sent_away(self, con: Connection) -> bool {
+        let driver = self.driver.value else return false
+        if (driver.handoffs.is_empty() and self.entity_player_handoffs.is_empty()) or not self.follows_paper() { return false }
+        let (player, here) = (plugin_player(con), self.plugin_world_handle(con.player.dim))
+        return driver.handoffs.any(|h| h.1 == player and h.2.world != here and self.made_for_paper(self.plugin_named(h.0))) or
+            self.entity_player_handoffs.any(|h| h.0 == player and h.2.world != here and self.made_for_paper(h.3))
     }
 
     // An entity of `source` for a player's ward context, with what enchantments' requirements ask
