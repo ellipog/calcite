@@ -463,6 +463,80 @@ fn journal_hopper_transfers(v: Vanilla, rsa: RsaKey) {
     println("ok journal_hopper_transfers")
 }
 
+// Alice leaves before the second batch. The drops and collectors stay loaded, away from
+// players and outside the next sweep, so each pickup has to save both sides together.
+fn journal_pickups(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/journal-pickups"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.journal_budget_by_chunks_for_test()
+    let alice = rig.join("Alice")
+    let emeralds = ChunkPos { x: 11, z: 0 }
+    let diamonds = ChunkPos { x: 12, z: 0 }
+    let husk = ChunkPos { x: 13, z: 0 }
+    for pos in [emeralds, diamonds, husk] {
+        assert(journal_entity_share(pos.pack(), SHARES) >= 2, "chunk must be outside the first two shares")
+    }
+    rig.console("forceload add 168 8 224 8")
+    rig.console("gamemode survival Alice")
+    rig.console("tp Alice 200.5 -60 8.5")
+    rig.accept_pending(alice)
+    rig.console("give Alice diamond 60")
+    rig.console("give Alice stone 2240")
+    rig.tick_n(30)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("pickup"), started_ms: 0, prefix: String("journal") }, 5)
+    // The first batch saves both piles on the ground and the husk empty-handed.
+    rig.console(#"summon item 200.5 -60 8.5 {PickupDelay:6s,Item:{id:"minecraft:diamond",count:16}}"#)
+    rig.console(#"summon item 176.2 -60 8.5 {Item:{id:"minecraft:emerald",count:16}}"#)
+    rig.console("summon husk 223.8 -60 8.5 \{NoAI:1b,CanPickUpLoot:1b,PersistenceRequired:1b\}")
+    rig.tick_n(5)
+    wait_saves(mut rig)
+    // The cart and sword each arrive across a chunk boundary from what they change.
+    rig.console(#"summon hopper_minecart 175.8 -60 8.5 {Items:[{Slot:0b,id:"minecraft:emerald",count:60},{Slot:1b,id:"minecraft:stone",count:64},{Slot:2b,id:"minecraft:stone",count:64},{Slot:3b,id:"minecraft:stone",count:64},{Slot:4b,id:"minecraft:stone",count:64}]}"#)
+    rig.console(#"summon item 224.2 -60 8.5 {Item:{id:"minecraft:iron_sword",count:1}}"#)
+    rig.tick_n(2)
+    assert(answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:12}}]"#).contains("Test passed"), "Alice didn't pick up four diamonds")
+    assert(answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:emerald",count:12}}]"#).contains("Test passed"), "cart didn't pick up four emeralds")
+    assert(answer(mut rig, "execute if items entity @e[type=husk,limit=1] weapon.mainhand iron_sword").contains("Test passed"), "husk didn't pick up the sword")
+    rig.console("tp Alice 0.5 -60 0.5")
+    rig.accept_pending(alice)
+    rig.tick_n(3)
+    wait_saves(mut rig)
+    copy_main_journals(rescue, "{base}/crashed")
+    stop_rig(mut rig)
+    fresh(restored.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover("{base}/crashed", restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("pickup recovery refused: {why}"),
+        _ => panic("pickup recovery returned nothing"),
+    }
+    let uuid = Uuid.name_based("OfflinePlayer:Alice".to_bytes()).to_string()
+    let player = read_nbt_snbt("{restored}/players/data/{uuid}.dat")
+    let cart = saved_snbt("{restored}/{ENTITIES}", ChunkPos { x: 10, z: 0 })
+    let loose_diamonds = saved_snbt("{restored}/{ENTITIES}", diamonds)
+    let loose_emeralds = saved_snbt("{restored}/{ENTITIES}", emeralds)
+    let mob = saved_snbt("{restored}/{ENTITIES}", husk)
+    let sword = saved_snbt("{restored}/{ENTITIES}", ChunkPos { x: 14, z: 0 })
+    assert(player.contains(#"count:64,id:"minecraft:diamond""#), "missing diamonds in Alice's inventory: {player}")
+    assert(cart.contains(#"count:64,id:"minecraft:emerald""#), "missing emeralds in the cart: {cart}")
+    let alice_ok = loose_diamonds.contains(#"count:12,id:"minecraft:diamond""#)
+    let cart_ok = loose_emeralds.contains(#"count:12,id:"minecraft:emerald""#)
+    let husk_ok = mob.contains("minecraft:iron_sword") and not sword.contains("minecraft:iron_sword")
+    assert(alice_ok and cart_ok and husk_ok, "recovered twelve loose diamonds: {alice_ok}, twelve loose emeralds: {cart_ok}, sword only on the husk: {husk_ok}")
+    println("ok journal_pickups")
+}
+
 // Atomic crash recovery of a batch copied over several ticks, 16 chunks in each (CAL-1761): moving
 // a diamond out of a chest in the 20th dirty chunk into Alice's inventory in the same tick must
 // never commit Alice's new inventory without the 20th chunk. Recovering after the first partial
@@ -3063,6 +3137,7 @@ pub fn main() {
     saver_writes_what_waits_before_it_forgets_a_world()
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
+    journal_pickups(v, rsa)
     journal_hopper_transfers(v, rsa)
     saver_coalesced_failure_does_not_advance_chunk_or_entity_gate(v, rsa)
     journal_spreads_and_restores(v, rsa)
