@@ -3,6 +3,9 @@
 // Keeps each server's random install id and when it was last seen, for 24 hours, and the most
 // servers active at once on each day (UTC), for good. Never logs or stores IPs. README.md has how
 // it's installed.
+//
+// Anyone can send an id, so a new one waits until it reports again, and only a few new ones are
+// taken a minute (CAL-4105). heartbeat_check.calx tests it.
 
 import std.env.{variable}
 import std.fs.{make_dir_all}
@@ -12,7 +15,7 @@ import std.json.{Json, parse}
 import std.path
 import std.process.{exit}
 import std.signal
-import std.sqlite.{Database, Value}
+import std.sqlite.{Database, SqliteError, Value}
 import std.time.{Timestamp}
 import std.uuid.{Uuid}
 
@@ -20,6 +23,10 @@ const DEFAULT_PORT: u16 = 4695
 const ACTIVE_WINDOW_SECS: i64 = 5400
 const RETAIN_SECS: i64 = 86400
 const PRUNE_EVERY_SECS: i64 = 600
+// How long after its first report a new id has to report again to count. A server reports hourly.
+const PROVE_AFTER_SECS: i64 = 1800
+// How many new ids are taken in any 60 seconds. About 200 servers are new in a day.
+const NEW_PER_MINUTE: i64 = 5
 // How many days a GET answers with.
 const DAYS: i64 = 90
 
@@ -34,6 +41,35 @@ fn count_since(db: Database, cutoff: i64) -> i64 {
         ok(some(row)) => row[0].as_int() ?? 0,
         _ => 0,
     }
+}
+
+enum Report {
+    Counted
+    Waiting
+    Full
+}
+
+fn only_int(db: Database, sql: str, values: List<Value>) -> i64? ! SqliteError {
+    let row = try db.query_one(String(sql), values) else return none
+    return row[0].as_int()
+}
+
+// Takes a report from id. One that isn't counted yet is kept in waiting with its first report, and
+// moves to servers with a report PROVE_AFTER_SECS or more after that.
+fn take(db: Database, id: String, now: i64) -> Report ! SqliteError {
+    if try db.execute(String("UPDATE servers SET last_seen = ? WHERE id = ?"), [Value.Int(now), Value.Text(id.copy())]) > 0 {
+        return Report.Counted
+    }
+    if let first = try only_int(db, "SELECT first_seen FROM waiting WHERE id = ?", [Value.Text(id.copy())]) {
+        if now - first < PROVE_AFTER_SECS { return Report.Waiting }
+        _ = try db.execute(String("INSERT INTO servers (id, last_seen) VALUES (?, ?)"), [Value.Text(id.copy()), Value.Int(now)])
+        _ = try db.execute(String("DELETE FROM waiting WHERE id = ?"), [Value.Text(id.copy())])
+        return Report.Counted
+    }
+    let fresh = try only_int(db, "SELECT COUNT(*) FROM waiting WHERE first_seen > ?", [Value.Int(now - 60)])
+    if (fresh ?? 0) >= NEW_PER_MINUTE { return Report.Full }
+    _ = try db.execute(String("INSERT INTO waiting (id, first_seen) VALUES (?, ?)"), [Value.Text(id.copy()), Value.Int(now)])
+    return Report.Waiting
 }
 
 // Raises the day's highest count to the active servers now. Reports are what raises the count, so
@@ -87,7 +123,7 @@ fn main() {
         ok(d) => d,
         err(e) => die("can't open {db_path}: {e}"),
     }
-    match db.execute_script(String("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_servers_last_seen ON servers(last_seen); CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, most INTEGER NOT NULL);")) {
+    match db.execute_script(String("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_servers_last_seen ON servers(last_seen); CREATE TABLE IF NOT EXISTS waiting (id TEXT PRIMARY KEY, first_seen INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_waiting_first_seen ON waiting(first_seen); CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, most INTEGER NOT NULL);")) {
         ok => {},
         err(e) => die("init db: {e}"),
     }
@@ -115,9 +151,11 @@ fn main() {
         let now = unsafe { Timestamp.now() }.unix_ms / 1000
 
         if now - last_prune >= PRUNE_EVERY_SECS {
-            match db.execute(String("DELETE FROM servers WHERE last_seen < ?"), [Value.Int(now - RETAIN_SECS)]) {
-                ok(_) => {},
-                err(_) => {},
+            for sql in ["DELETE FROM servers WHERE last_seen < ?", "DELETE FROM waiting WHERE first_seen < ?"] {
+                match db.execute(String(sql), [Value.Int(now - RETAIN_SECS)]) {
+                    ok(_) => {},
+                    err(_) => {},
+                }
             }
             last_prune = now
         }
@@ -136,17 +174,18 @@ fn main() {
                     continue
                 },
             }
-            match db.execute(
-                String("INSERT INTO servers (id, last_seen) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen"),
-                [Value.Text(id), Value.Int(now)],
-            ) {
-                ok(_) => {},
+            match take(db, id, now) {
+                ok(Report.Counted) => note_day(db, now),
+                ok(Report.Waiting) => {},
+                ok(Report.Full) => {
+                    server.respond(req, Response.text(String("too many new servers, try again later\n"), 429).with_header(String("Cache-Control"), String("no-store")))
+                    continue
+                },
                 err(_) => {
                     server.respond(req, Response.text(String("error\n"), 500).with_header(String("Cache-Control"), String("no-store")))
                     continue
                 },
             }
-            note_day(db, now)
             server.respond(req, Response.new(204, String("text/plain"), List<u8>()).with_header(String("Cache-Control"), String("no-store")))
         } else if req.method == "GET" {
             let active = count_since(db, now - ACTIVE_WINDOW_SECS)
