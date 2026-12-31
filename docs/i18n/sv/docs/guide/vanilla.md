@@ -50,6 +50,7 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | spark | Inbyggt: [`/profile`](profiling.md) | Visar vad som tar tid när servern laggar |
 | Papers anti-xray, Orebfuscator | Inbyggt: [`hide-ores`](configuration.md#anti-xray) | Döljer malm och kistor för spelarna tills de kan se dem |
 | EssentialsX | [`calcentials`](https://calcitemc.com/sv/plugins/calcentials) | Hem, warps, spawn, `/back`, teleportförfrågningar, post, pengar, kits, fängelser, mutning och AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/sv/plugins/luxperms) | Ranger, behörigheter, prefix och suffix, i spelet eller i en redigerare i webbläsaren. Kan importera det LuckPerms exporterar. Kräver Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/sv/plugins/caledit) | Markerar, sätter, ersätter, kopierar, klistrar in och ångrar, med penslar och WorldEdits `.schem`-filer. Kommandona har ett snedstreck: `/set`, inte `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/sv/plugins/refract) | Låter spelare med Java Edition 1.8 och senare ansluta |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/sv/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/sv/plugins/bedrock_identity) | Låter Bedrock-spelare ansluta. Servern behöver Java 21 för det, på Windows eller Linux med en x86-64-processor. Den är en förhandsversion och kräver `hot-restart=false` i `calcite.properties` |
@@ -65,7 +66,7 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/sv/plugins/invseeplusplus) | Öppnar en annan spelares inventarie och enderkista. Bara Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/sv/plugins/tabmotd) | Text ovanför och under spelarlistan och serverns text i serverlistan. Bara Windows |
 
-Butiken har ingen plugin för behörighetsgrupper (som LuckPerms), skyddade områden (WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
+Butiken har ingen plugin för skyddade områden (som WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
 
 [Programvara för Minecraft-servrar](https://calcitemc.com/sv/minecraft-server-software) jämför Calcite med Paper och andra servrar.
 
@@ -88,6 +89,27 @@ Hur riggen fungerar, och hur du kör den, står i [dess README](../../../../../r
 En världs datapaket, i dess mapp `datapacks`, läses in som vanilla läser in dem, med sina overlays och filter, och datapaket för världsgenerering som Terralith och Terratonic genererar som de gör i vanilla. Vanillas egen data kommer från Mojangs klient-jar, läst från ett installerat spel eller nedladdad första gången. Calcite innehåller ingen kod eller några resurser från Mojang.
 
 ## Avsiktliga skillnader {#deliberate-differences}
+
+Calcite ska spelas precis som vanilla. Det som skiljer sig med avsikt finns i listan nedan. Det mesta handlar om säkerhet, krascher, sparande, loggar och systemet som servern körs på, och inget i listan ändrar redstone, strid eller mobbarnas AI. Allt annat som skiljer sig är en bugg, så [rapportera det gärna](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### Vad som ändras i spelet {#what-changes-in-the-game}
+
+De här kan ändra något i själva spelet:
+
+| Vad | Som standard | Så får du det som i vanilla |
+| --- | --- | --- |
+| Naturlig spawning av mobbar, slumpmässiga ticks (som att grödor växer), regn och snö körs på flera trådar när spelarna är långt ifrån varandra. Reglerna är vanillas, men slumpen faller ut annorlunda, och varje område räknar mobbgränsen för sig under en tick, så det kan bli fler mobbar än gränsen tillåter. Se [spawning](../../../../../rig/differences/split-natural-spawning.md), [slumpmässiga ticks](../../../../../rig/differences/split-random-ticks.md) och [trånga områden](../../../../../rig/differences/split-hot-regions.md) | På med 3 processorer eller fler | `parallel-regions=false` |
+| Chunkar [laddas och skickas snabbare](../../../../../rig/differences/chunk-sending.md), så en chunk kan börja ticka tidigare eller senare | På | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` och `chunk-send-batches=1` |
+| `/locate` hittar närmaste [struktur](../../../../../rig/differences/locate-nearest.md), [biom](../../../../../rig/differences/locate-biome-nearest.md) eller [intressepunkt](../../../../../rig/differences/locate-poi-anywhere.md) på vilket avstånd som helst, och i andra dimensioner. Enderögon och delfiner letar som i vanilla | På | Ingen inställning |
+| Locket på en kista [blir inte stående åt fel håll](../../../../../rig/differences/container-viewers.md) när en spelare som har den öppen teleporteras bort | På | Ingen inställning |
+| En snabb spelare, till exempel med riptide, [skickas inte tillbaka](../../../../../rig/differences/moves-after-hitch.md) när rörelserna kommer samlade efter ett hack, och loggen säger mindre om för snabba rörelser | På | `late-move-ticks=0` kontrollerar rörelser som vanilla |
+| Mycket TNT som exploderar samtidigt [kan spridas över flera ticks](../../../../../rig/differences/tnt-max-tick-time.md) | Av | `tnt-max-tick-time=0`, som är standard |
+| I högar av gruvvagnar och båtar [kan var och en knuffa färre andra](../../../../../rig/differences/vehicle-crowd-limit.md) | Av | `vehicle-crowd-limit=0`, som är standard |
+| Många block som faller samtidigt [kan vänta på varandra](../../../../../rig/differences/falling-block-limit.md) | Av | `falling-block-limit=0`, som är standard |
+
+Inställningarna finns i `calcite.properties`. Starta om servern när du har ändrat dem. Där träd, malm eller strukturer från angränsande chunkar överlappar [kan blocken också skilja sig](../../../../../rig/differences/chunk-generation-pipeline.md), precis som mellan två vanillaservrar med samma seed.
+
+### Hela listan {#the-whole-list}
 
 Varje ställe där Calcite avsiktligt skiljer sig från vanilla finns listat, med de riggfall det täcker, så att en rättning aldrig döljer ett fel och ett fel aldrig går igenom som en rättning. Var och en är en bugg i vanilla som Calcite rättar (`bug`), en exploit som stängs (`exploit`), något där Calcite gör mer än vanilla (`feature`), Calcite som säger vad det är (`identity`), en genväg som spelare inte kan märka men riggen kan (`performance`), eller vanilla som beror på sin JVM eller sitt system (`platform`).
 

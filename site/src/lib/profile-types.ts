@@ -213,6 +213,8 @@ export interface ProfileEntityRow {
 	total_ns: number;
 	calls: number;
 	max_ns: number;
+	/** What 95 of 100 of its ticks took at most, from revision 5 on. */
+	p95_ns?: number;
 	count: number;
 }
 
@@ -221,6 +223,7 @@ export interface ProfileFunctionRow {
 	total_ns: number;
 	calls: number;
 	max_ns: number;
+	p95_ns?: number;
 }
 
 export interface ProfileChunkRow {
@@ -523,6 +526,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			total_ns: Math.max(0, num(e.total_ns)),
 			calls: Math.max(0, Math.floor(num(e.calls))),
 			max_ns: Math.max(0, num(e.max_ns)),
+			...optionalNumbers(e, ['p95_ns']),
 			count: Math.max(0, Math.floor(num(e.count))),
 		}));
 
@@ -533,6 +537,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			total_ns: Math.max(0, num(f.total_ns)),
 			calls: Math.max(0, Math.floor(num(f.calls))),
 			max_ns: Math.max(0, num(f.max_ns)),
+			...optionalNumbers(f, ['p95_ns']),
 		}));
 
 	const chunks: ProfileChunkRow[] = (Array.isArray(raw.chunks) ? raw.chunks.slice(0, 400) : [])

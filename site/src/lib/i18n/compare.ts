@@ -114,7 +114,7 @@ export const COMPARE_EN: CompareDict = {
 			['NeoForge', 'No', 'NeoForge', 'Depends on the mods', 'Beta builds','Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Its own, and some Paper plugins', 'No', 'Not finished', 'Yes', 'No', 'GPL-3.0'],
 			['Basalt', 'Lua, Wasm, some Bukkit, Spigot and Paper plugins via Shim', 'Fabric, NeoForge, Forge (server mods)', 'Not finished', 'Yes', 'No', 'GPL-3.0'],
-			['Calcite', 'Its own', 'Ports, such as Create', 'Yes', 'Yes', 'No', 'MIT'],
+			['Calcite', 'Its own, native or Wasm', 'Ports, such as Create', 'Yes', 'Yes', 'No', 'MIT'],
 		],
 	},
 	speed: {
@@ -130,6 +130,10 @@ export const COMPARE_EN: CompareDict = {
 			{
 				q: 'Can Calcite run Paper plugins?',
 				a: "Not yet. We're making a converter for plugins made for Paper, Spigot and Bukkit, but it isn't out. If your server needs them today, use Paper. Calcite has [its own plugins](/plugins), which you install with `/plugin install`.",
+			},
+			{
+				q: 'How do Calcite’s plugins differ from Paper’s?',
+				a: 'Calcite’s plugins can add blocks, items and mobs of their own, and [replace vanilla’s combat, spawning, loot and trades](/docs/providers) as well as terrain and mob AI. All of that is in the plugin API, and a plugin made for 1.0 works in every 1.x. A Paper plugin that needs more than Paper’s API uses Minecraft’s internal code, and [Paper’s docs say](https://docs.papermc.io/paper/dev/internals/) that may break with a new Minecraft version. Calcite [swaps in a plugin’s new version while people play](/docs/reloading). [Paper’s docs say](https://docs.papermc.io/paper/reference/commands/) to restart the server instead. Paper has far more plugins to choose from.',
 			},
 			{
 				q: 'Can a Minecraft server restart without kicking players?',

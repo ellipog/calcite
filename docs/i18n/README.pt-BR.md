@@ -19,14 +19,13 @@ O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em
 - **Contas e chat:** modo online com contas da Mojang, chat assinado e proxies Velocity.
 - **Reinícios:** os jogadores continuam conectados enquanto o servidor reinicia ou passa para uma build nova, no Linux e no macOS.
 - **Crashes:** o servidor volta a iniciar sozinho, e os jogadores estão de volta no mundo [cerca de um segundo depois](https://calcitemc.com/pt/docs/hosting#what-a-crash-costs-a-player), sem precisar entrar de novo, no Linux e no macOS.
-- **Plugins:** plugins nativos e plugins WebAssembly em sandbox, pela API do próprio Calcite. Eles podem ser recarregados com o servidor rodando.
+- **Plugins:** plugins nativos e plugins WebAssembly em sandbox, pela API do próprio Calcite. Eles podem adicionar blocos, itens e mundos, e [substituir o terreno, a IA dos mobs, o combate e mais](pt-BR/docs/plugins/providers.md). Podem ser recarregados com o servidor rodando, e um plugin feito para o Calcite 1.0 continua funcionando em todas as versões 1.x.
 - **Hospedagem:** builds para Windows, Linux e macOS, uma imagem Docker, eggs para Pterodactyl e Pelican, pré-geração de chunks e um profiler.
 
 ## Limites
 
 - **Uma única thread executa o tick de todas as entidades**, como no vanilla. Gerar, iluminar, carregar e salvar chunks, e codificar e comprimir pacotes, acontece em outras threads. Com três processadores ou mais, também a geração natural de mobs, os ticks aleatórios, a chuva e a neve, se os jogadores estiverem longe uns dos outros. Com [`parallel-regions=false`](https://calcitemc.com/pt/docs/configuration#multithreading), isso também fica em uma única thread.
 - **Plugins e mods de outros servidores não funcionam no Calcite.** Isso inclui plugins de Bukkit, Spigot e Paper, e mods de Fabric, Forge e NeoForge.
-- **Alguns eventos e funções da API de plugins [ainda não funcionam](https://calcitemc.com/pt/docs/host-api#status).** Um plugin feito para o Calcite 1.0 continua funcionando em todas as versões 1.x.
 - **No Windows**, um reinício faz todos os jogadores se reconectarem, e um servidor que sofre um crash fica fora do ar até você iniciá-lo de novo.
 
 ## Rode um servidor
@@ -141,7 +140,7 @@ Mais medições da mesma máquina:
 | O cliente da Mojang entra em um mundo novo com distância de renderização 32 (Minecraft 26.4) | Ele tem todos os 3.725 chunks depois de 3,2 s |
 | Esse cliente voa a 269 blocos por segundo, 25 vezes a velocidade normal | Ele tem em média 98,4% dos chunks à vista, e nunca menos de 93,6% |
 | Memória do servidor sem ninguém online, com esse jogador parado e, no máximo, enquanto ele voa | 176 MiB, 791 MiB e 1.365 MiB |
-| Iluminar terreno, em comparação com o motor de luz do vanilla (Minecraft 26.4.1) | De 2,4 a 3,7 vezes mais rápido, com a mesma luz |
+| Iluminar terreno, em comparação com o motor de luz do vanilla (Minecraft 26.4.1) | 4,6 vezes mais rápido, com a mesma luz |
 
 O tempo que um tick leva ainda não foi comparado com o de outros servidores. [A página de benchmarks](../../bench/README.md) tem todos os resultados e explica como rodar cada um.
 

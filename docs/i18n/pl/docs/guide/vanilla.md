@@ -50,6 +50,7 @@ Wtyczki do serwerów Bukkit, Spigot i Paper nie działają w Calcite. Wtyczki z 
 | spark | Wbudowane: [`/profile`](profiling.md) | Pokazuje, co zajmuje czas, gdy serwer laguje |
 | Ochrona przed X-ray w Paper, Orebfuscator | Wbudowane: [`hide-ores`](configuration.md#anti-xray) | Ukrywa rudy i skrzynie przed graczami, dopóki nie mogą ich zobaczyć |
 | EssentialsX | [`calcentials`](https://calcitemc.com/pl/plugins/calcentials) | Domy, warpy, spawn, `/back`, prośby o teleportację, poczta, pieniądze, zestawy, więzienia, wyciszanie i AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/pl/plugins/luxperms) | Rangi, uprawnienia, prefiksy i sufiksy, w grze lub w edytorze w przeglądarce. Importuje dane wyeksportowane z LuckPerms. Wymaga Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/pl/plugins/caledit) | Zaznacza, ustawia, zamienia, kopiuje, wkleja i cofa zmiany, ma pędzle i obsługuje pliki `.schem` z WorldEdit. Polecenia mają jeden ukośnik: `/set`, a nie `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/pl/plugins/refract) | Pozwala dołączyć graczom z Java Edition 1.8 i nowszą |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/pl/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/pl/plugins/bedrock_identity) | Pozwala dołączyć graczom Bedrock. Serwer wymaga do tego Javy 21 oraz systemu Windows lub Linux z procesorem x86-64. To wersja zapoznawcza, która wymaga `hot-restart=false` w `calcite.properties` |
@@ -65,7 +66,7 @@ Wtyczki do serwerów Bukkit, Spigot i Paper nie działają w Calcite. Wtyczki z 
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/pl/plugins/invseeplusplus) | Otwiera ekwipunek i skrzynię Endu innego gracza. Tylko Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/pl/plugins/tabmotd) | Tekst nad listą graczy i pod nią oraz opis serwera na liście serwerów. Tylko Windows |
 
-W sklepie nie ma wtyczki do grup uprawnień (jak LuckPerms), chronionych obszarów (WorldGuard), dziennika zmian bloków z możliwością ich cofnięcia (CoreProtect) ani dodatkowych światów (Multiverse).
+W sklepie nie ma wtyczki do chronionych obszarów (jak WorldGuard), dziennika zmian bloków z możliwością ich cofnięcia (CoreProtect) ani dodatkowych światów (Multiverse).
 
 [Silniki serwera Minecraft](https://calcitemc.com/pl/minecraft-server-software) to porównanie Calcite z Paper i innymi serwerami.
 
@@ -88,6 +89,27 @@ W [pliku README systemu testowego](../../../../../rig/README.md) znajdziesz opis
 Paczki danych znajdują się w folderze `datapacks` w katalogu świata. Calcite wczytuje je wraz z nakładkami i filtrami tak samo jak serwer vanilla. Paczki do generowania świata, takie jak Terralith i Terratonic, również generują taki sam teren jak w wersji vanilla. Dane z oryginalnej gry pochodzą z pliku JAR klienta Minecrafta. Calcite odczytuje je z zainstalowanej gry lub pobiera przy pierwszym uruchomieniu. Sam Calcite nie zawiera kodu ani zasobów firmy Mojang.
 
 ## Celowe różnice {#deliberate-differences}
+
+Calcite ma działać w grze dokładnie tak jak vanilla. To, co celowo działa inaczej, jest na poniższej liście. Większość z niej dotyczy bezpieczeństwa, awarii, zapisu, logów i systemu, na którym działa serwer. Nic na niej nie zmienia redstone’u, walki ani AI mobów. Każda inna różnica to błąd, więc [zgłoś ją](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### Co zmienia się w grze {#what-changes-in-the-game}
+
+Te różnice mogą zmienić coś w samej grze:
+
+| Co | Domyślnie | Jak w vanilla |
+| --- | --- | --- |
+| Naturalne pojawianie się mobów, losowe ticki (np. wzrost upraw), deszcz i śnieg działają na kilku wątkach, gdy gracze są daleko od siebie. Zasady są takie jak w vanilla, ale losowanie daje inne wyniki, a każdy obszar w trakcie ticku sam liczy limit mobów, więc może ich być więcej, niż limit pozwala. Zobacz [pojawianie się mobów](../../../../../rig/differences/split-natural-spawning.md), [losowe ticki](../../../../../rig/differences/split-random-ticks.md) i [zatłoczone obszary](../../../../../rig/differences/split-hot-regions.md) | Włączone od 3 procesorów | `parallel-regions=false` |
+| Chunki [wczytują się i są wysyłane szybciej](../../../../../rig/differences/chunk-sending.md), więc któryś może zacząć działać wcześniej lub później | Włączone | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` i `chunk-send-batches=1` |
+| `/locate` znajduje najbliższą [strukturę](../../../../../rig/differences/locate-nearest.md), najbliższy [biom](../../../../../rig/differences/locate-biome-nearest.md) lub [punkt zainteresowania](../../../../../rig/differences/locate-poi-anywhere.md) w dowolnej odległości, także w innych wymiarach. Oczy Endera i delfiny szukają jak w vanilla | Włączone | Brak ustawienia |
+| Pokrywa skrzyni [nie zostaje w złym położeniu](../../../../../rig/differences/container-viewers.md), gdy gracz, który ma ją otwartą, zostanie przeteleportowany | Włączone | Brak ustawienia |
+| Szybki gracz, np. z zaklęciem Riptide, [nie jest cofany](../../../../../rig/differences/moves-after-hitch.md), gdy jego ruchy docierają razem po przycięciu, a w logu jest mniej wpisów o zbyt szybkich ruchach | Włączone | `late-move-ticks=0` sprawdza ruchy jak vanilla |
+| Gdy naraz wybucha dużo TNT, [można to rozłożyć na kilka ticków](../../../../../rig/differences/tnt-max-tick-time.md) | Wyłączone | `tnt-max-tick-time=0`, wartość domyślna |
+| W stosach wagoników i łodzi [każdy pojazd może popychać mniej innych](../../../../../rig/differences/vehicle-crowd-limit.md) | Wyłączone | `vehicle-crowd-limit=0`, wartość domyślna |
+| Gdy naraz spada dużo bloków, [mogą na siebie czekać](../../../../../rig/differences/falling-block-limit.md) | Wyłączone | `falling-block-limit=0`, wartość domyślna |
+
+Ustawienia są w pliku `calcite.properties`. Po ich zmianie uruchom serwer ponownie. Tam, gdzie nakładają się drzewa, rudy lub struktury sąsiednich chunków, [bloki też mogą się różnić](../../../../../rig/differences/chunk-generation-pipeline.md), tak jak między dwoma serwerami vanilla z tym samym ziarnem.
+
+### Cała lista {#the-whole-list}
 
 Każdą celową różnicę względem wersji vanilla dokumentujemy wraz z przypadkami testowymi, których dotyczy. Dzięki temu poprawka nie ukryje błędu, a błędu nie uznamy za poprawkę. Każda różnica ma swoją kategorię. Calcite naprawia błąd wersji vanilla (`bug`), usuwa lukę, którą można wykorzystać w grze (`exploit`), oferuje dodatkową funkcję (`feature`), przedstawia się jako Calcite (`identity`) lub stosuje optymalizację zauważalną tylko dla systemu testowego (`performance`). Do kategorii `platform` należą przypadki, w których działanie serwera vanilla zależy od maszyny wirtualnej Javy lub systemu operacyjnego.
 

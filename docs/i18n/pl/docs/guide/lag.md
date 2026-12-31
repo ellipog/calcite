@@ -53,6 +53,8 @@ Powyższe liczby pochodzą z testu z 2500 osadników w jednej zagrodzie. Po ich 
 
 W sekcji „Wnioski” pojawia się blok, na przykład `hopper`. `/profile entities` liczy również takie bloki, w części „Top Block Entities”. Rozbierz te, których nie potrzebujesz.
 
+Jeśli wyróżniają się wagoniki, łodzie lub spadający piasek, [ograniczą je dwa ustawienia](configuration.md#lag-machines).
+
 ### Duża część świata działa naraz {#much-of-the-world-running-at-once}
 
 Moby, uprawy i redstone działają w chunkach w zasięgu `simulation-distance` od każdego gracza. Jeśli gracze są rozproszeni, a żaden mob ani chunk się nie wyróżnia, zmniejsz tę wartość w `server.properties`, na przykład z 10 do 5, i użyj `/restart`. Dla jednego gracza liczba aktywnych chunków na serwerze testowym spadła wtedy z 441 do 121. `/health` pokazuje ją jako „ticking”. Farmy położone dalej stoją, dopóki ktoś się do nich nie zbliży.

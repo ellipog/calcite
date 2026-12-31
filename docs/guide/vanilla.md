@@ -50,6 +50,7 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | spark | Built in: [`/profile`](profiling.md) | Shows what takes the time when the server lags |
 | Paper's anti-xray, Orebfuscator | Built in: [`hide-ores`](configuration.md#anti-xray) | Hides ores and chests from players until they can see them |
 | EssentialsX | [`calcentials`](https://calcitemc.com/plugins/calcentials) | Homes, warps, spawn, `/back`, teleport requests, mail, money, kits, jails, mutes and AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/plugins/luxperms) | Ranks, permissions, prefixes and suffixes, in game or in a web editor. It can import what LuckPerms exports. It needs Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/plugins/caledit) | Selects, sets, replaces, copies, pastes and undoes, with brushes and WorldEdit's `.schem` files. Commands have one slash: `/set`, not `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/plugins/refract) | Lets players with Java Edition 1.8 and newer join |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/plugins/bedrock_identity) | Lets Bedrock players join. The server needs Java 21 for it, on Windows or Linux with an x86-64 processor. It's a preview, and needs `hot-restart=false` in `calcite.properties` |
@@ -65,7 +66,7 @@ Plugins for Bukkit, Spigot and Paper don't run on Calcite. The ones here do the 
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/plugins/invseeplusplus) | Opens another player's inventory and ender chest. Windows only |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/plugins/tabmotd) | Text above and below the player list, and the server's text in the server list. Windows only |
 
-The store has no plugin for permission groups (as LuckPerms has), protected regions (WorldGuard), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
+The store has no plugin for protected regions (as WorldGuard has), a log of block changes to roll back (CoreProtect) or more worlds (Multiverse).
 
 [Minecraft server software](https://calcitemc.com/minecraft-server-software) compares Calcite with Paper and other servers.
 
@@ -88,6 +89,27 @@ How the rig works, and how to run it, is in [its README](../../rig/README.md).
 A world's data packs, in its `datapacks` folder, load as vanilla loads them, with their overlays and filters, and worldgen packs such as Terralith and Terratonic generate as they do in vanilla. Vanilla's own data comes from Mojang's client jar, read from an installed game or downloaded the first time; Calcite contains no Mojang code or assets.
 
 ## Deliberate differences
+
+Calcite is meant to play exactly like vanilla. Where it differs on purpose, the difference is on the list below. Most of the list is about security, crashes, saves, logs and the system the server runs on, and nothing on it changes redstone, combat or mob AI. Anything else that differs is a bug, so please [report it](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### What changes in the game
+
+These can change something in the game itself:
+
+| What | By default | To get vanilla's |
+| --- | --- | --- |
+| Natural mob spawning, random ticks such as crops growing, rain and snow run on several threads while players are far apart. The rules are vanilla's, but the random picks differ, and each area counts the mob cap by itself during a tick, so there can be more mobs than it allows. See [spawning](../../rig/differences/split-natural-spawning.md), [random ticks](../../rig/differences/split-random-ticks.md) and [crowded areas](../../rig/differences/split-hot-regions.md) | On with 3 processors or more | `parallel-regions=false` |
+| Chunks [load and are sent faster](../../rig/differences/chunk-sending.md), so one may start ticking earlier or later | On | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` and `chunk-send-batches=1` |
+| `/locate` finds the nearest [structure](../../rig/differences/locate-nearest.md), [biome](../../rig/differences/locate-biome-nearest.md) or [point of interest](../../rig/differences/locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
+| A chest's lid [isn't left the wrong way round](../../rig/differences/container-viewers.md) after a player with it open is teleported away | On | No setting |
+| A fast player, as with riptide, [isn't sent back](../../rig/differences/moves-after-hitch.md) when their moves come together after a hitch, and the log says less of moves that are too quick | On | `late-move-ticks=0` checks moves as vanilla does |
+| Lots of TNT going off at once [can be spread over several ticks](../../rig/differences/tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
+| Piles of minecarts and boats [can push fewer of each other](../../rig/differences/vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
+| Lots of blocks falling at once [can wait for each other](../../rig/differences/falling-block-limit.md) | Off | `falling-block-limit=0`, the default |
+
+The settings are in `calcite.properties`. Restart the server after changing them. Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](../../rig/differences/chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
+
+### The whole list
 
 Each place Calcite means to differ from vanilla is listed, with the rig cases it covers, so a fix never hides a failure and a failure never passes as a fix. Each is a `bug` vanilla has that Calcite fixes, an `exploit` it closes, a `feature` where Calcite does more than vanilla, Calcite saying what it is (`identity`), a shortcut players can't notice but the rig can (`performance`), or vanilla depending on its JVM or system (`platform`).
 

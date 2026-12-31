@@ -7,7 +7,7 @@ description: Guias para rodar um servidor de Minecraft com o Calcite. Instalaç�
 
 ## O que funciona hoje {#what-works-today}
 
-O Calcite passou pelos gates das fases 0 a 6 do seu [plano](../../../../PLAN.md). Na fase 7, plugins, faltam dois gates: ports de mods de servidor listados no diretório de plugins e plugins que armazenam mundos por conta própria. Um cliente de Minecraft: Java Edition consegue:
+Um cliente de Minecraft: Java Edition consegue:
 
 - encontrá-lo na lista de servidores e entrar, em modo online com contas da Mojang ou em modo offline, direto ou por um proxy Velocity;
 - conversar no chat assinado, que é verificado como o vanilla verifica;

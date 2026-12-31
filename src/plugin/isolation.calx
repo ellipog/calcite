@@ -34,7 +34,7 @@ module plugin.isolation
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline, reserved_only}
+import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, disarm_native_deadline, reserved_only, take_effects}
 import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
@@ -295,7 +295,8 @@ pub struct WasmTiming {
 
 /// What a call came to.
 pub struct Outcome {
-    pub effects: Effects = Effects()
+    /// In a box, as they're some 3 KB and an outcome is handed on several times for each call.
+    pub effects: Box<Effects> = Box(Effects())
     /// What the plugin returned, or none where it didn't: it faulted, was disabled already, or its
     /// tick budget was spent.
     pub status: i32?
@@ -322,6 +323,19 @@ impl Outcome {
     /// The status the host goes on with: what the plugin returned, or `STATUS_BUDGET_EXCEEDED`.
     pub fn code(self) -> i32 {
         return self.status ?? STATUS_BUDGET_EXCEEDED
+    }
+}
+
+// How a call ended, as its guard judges it: an `Outcome` without its effects.
+struct Settled {
+    status: i32?
+    fault: Fault?
+    nanos: u64
+}
+
+impl Settled {
+    fn outcome(own self, effects: own Box<Effects>) -> Outcome {
+        return Outcome { effects: effects, status: self.status, fault: self.fault, micros: self.nanos / 1000, nanos: self.nanos }
     }
 }
 
@@ -2442,7 +2456,7 @@ impl Guard {
         self.call_clock.end()
         let kept = stop == none and (returned ?? -1) >= 0
         let reserved = reserved_only(state)
-        var effects: Effects? = if reserved == none { some(collect_effects(state, kept)) } else { none }
+        var effects: Box<Effects>? = if reserved == none { some(take_effects(state, kept)) } else { none }
         let wall = self.took(start)
         let ns = own_ns(wall, clock, nested)
         pop_context()
@@ -2461,12 +2475,18 @@ impl Guard {
         }
         let settle_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
-        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
-        if out.fault == none and out.code() >= 0 {
-            if let made = effects.take() { out.effects = made } else if kept { out.effects.reserved = reserved ?? 0 }
+        let settled = self.judge(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
+        let good = settled.fault == none and (settled.status ?? STATUS_BUDGET_EXCEEDED) >= 0
+        var rejected = false
+        if not good {
+            if let made = effects.take() { rejected = made.value.reload_registration_rejected }
+        }
+        var out = settled.outcome(effects ?? Box(Effects()))
+        if good {
+            if kept { if let bytes = reserved { out.effects.value.reserved = bytes } }
             if loading { self.slots = fresh }
-        } else if let made = effects {
-            out.effects.reload_registration_rejected = made.reload_registration_rejected
+        } else {
+            out.effects.value.reload_registration_rejected = rejected
         }
         out.ran = true
         out.wall = wall
@@ -2541,6 +2561,11 @@ impl Guard {
     /// settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its
     /// call settled with this.
     pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none, stopped_at: i64 = -1, epoch: bool = false, late_fuel: bool = false, excluded_cpu: u64 = 0, cutoff: bool = false) -> Outcome {
+        return self.judge(handler, budget, status_faults, ms, returned, stop, ns, start, stopped_at, epoch, late_fuel, excluded_cpu, cutoff).outcome(Box(Effects()))
+    }
+
+    // `settle`, but for the call's effects.
+    fn judge(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none, stopped_at: i64 = -1, epoch: bool = false, late_fuel: bool = false, excluded_cpu: u64 = 0, cutoff: bool = false) -> Settled {
         self.calls += 1
         self.busy_ns += ns
         let micros = ns / 1000
@@ -2576,15 +2601,15 @@ impl Guard {
         if budget == Budget.Outbound and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.outbound.spend(limit_ns) }
         if budget == Budget.Live and (verdict == CLOCK_OVER or verdict == CLOCK_FUEL or verdict == CLOCK_EPOCH) { self.live_spent = true }
         let status = returned ?? 0
-        var out = if verdict == CLOCK_CUTOFF {
-            Outcome { status: none, fault: none, micros: micros }
+        return if verdict == CLOCK_CUTOFF {
+            Settled { status: none, fault: none, nanos: ns }
         } else if verdict == CLOCK_OVER {
             // A call held up past the backstop says so where the watchdog stopped it too, not that
             // it spent a budget it had most of left.
             let stopped = stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false })
             let message = if stopped or (held and spent <= limit_ns) { self.stopped_words(spent + unseen, limit_ns, wall + unseen, backstop) } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
-            Outcome { status: some(status), fault: some(fault), micros: micros }
+            Settled { status: some(status), fault: some(fault), nanos: ns }
         } else if verdict == CLOCK_EPOCH {
             // A replay's own clock saw none of the time that stopped the call in the recording.
             let message = if replayed { "ran past its {limit} ms budget" } else { self.stopped_words(spent + unseen, limit_ns, wall + unseen, backstop) }
@@ -2595,37 +2620,35 @@ impl Guard {
                 detail = some(told)
             }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, detail)
-            Outcome { status: none, fault: some(fault), micros: micros }
+            Settled { status: none, fault: some(fault), nanos: ns }
         } else if verdict == CLOCK_FUEL {
             let p = match stop {
                 some(Stop.OutOfFuel(p)) => some(p.copy()),
                 _ => none,
             }
             let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, p)
-            Outcome { status: none, fault: some(fault), micros: micros }
+            Settled { status: none, fault: some(fault), nanos: ns }
         } else {
             match stop {
                 none => {
                     if status_faults and status < 0 {
                         let fault = self.fault(handler, FaultKind.Failed, "returned {status} ({status_name(status)})", micros, none)
-                        Outcome { status: some(status), fault: some(fault), micros: micros }
+                        Settled { status: some(status), fault: some(fault), nanos: ns }
                     } else {
-                        Outcome { status: some(status), fault: none, micros: micros }
+                        Settled { status: some(status), fault: none, nanos: ns }
                     }
                 },
                 some(Stop.Panicked(p)) => {
                     let fault = self.fault(handler, FaultKind.Panicked, p.message.copy(), micros, some(p.copy()))
-                    Outcome { status: none, fault: some(fault), micros: micros }
+                    Settled { status: none, fault: some(fault), nanos: ns }
                 },
                 some(Stop.OutOfFuel(p)) => {
                     let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, some(p.copy()))
-                    Outcome { status: none, fault: some(fault), micros: micros }
+                    Settled { status: none, fault: some(fault), nanos: ns }
                 },
-                some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
+                some(Stop.Stopped) => Settled { status: none, fault: none, nanos: ns },
             }
         }
-        out.nanos = ns
-        return out
     }
 
     // How much longer than `ns`, its own wall time, a call that `begin_call` began at `start` was on the

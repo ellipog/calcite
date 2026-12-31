@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'Calcite: ワールド生成が速い Minecraft Java サーバー',
-		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。設定方法を確認し、ワールド生成速度を Pumpkin、バニラ、Paper、C2ME と比較できます。',
+		title: 'Calcite: バニラと同じように遊べてプラグインも使える Minecraft Java サーバー',
+		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。バニラと同じように遊べて、プラグインも使えます。Linux と macOS では、サーバーがクラッシュしてもプレイヤーは切断されません。',
+		phrase: 'どうぞ、落としてみて。',
 		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
@@ -25,8 +26,8 @@ export const SERVER_JA: ServerDict = {
 			description: 'Calcite、SteelMC、Pumpkin、バニラ、Paper、C2ME のワールド生成速度を比較。光源処理、ログイン時間、飛行テストの結果も掲載しています。',
 		},
 		plugins: {
-			title: 'プラグイン',
-			description: 'ネイティブ Calx およびサンドボックス化 WASM プラグイン API。',
+			title: 'プラグイン API',
+			description: 'Calcite のプラグインでできること。ブロック、アイテム、ワールドの追加、地形、モブの AI、戦闘の置き換え、プレイ中の再読み込み。ネイティブでも WASM サンドボックスでも動きます。',
 		},
 		download: {
 			title: 'ダウンロード',
@@ -96,13 +97,14 @@ export const SERVER_JA: ServerDict = {
 		benchmarks: 'ベンチマーク',
 		preRelease: '互換性の詳細',
 		whatWorksToday: '現在動作する機能',
+		differences: { text: 'レッドストーン、戦闘、モブの AI を変える相違点はありません。', link: 'ゲーム内で変わること' },
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
 		warning: '開く前にワールドをバックアップしてください。',
 		activeServers: { words: { one: '台のサーバーが稼働中', other: '台のサーバーが稼働中' }, caption: '1 日の最大同時稼働数' },
 		worlds: { title: 'バニラからの移行', text: 'ワールドフォルダーのコピーを使ってください。データパック、ホワイトリスト、server.properties は変換不要です。' },
 		cores: { title: 'マルチスレッド処理', text: '地形生成、照明計算、保存は並列処理します。プレイヤー同士が離れていれば、スポーン、作物の成長、天候も並列処理します。エンティティは単一スレッドで動作します。' },
-		plugins: { title: 'プラグイン', text: 'Calcite は Calx ネイティブプラグインと WebAssembly プラグインを読み込みます。Bukkit には非対応です。権限チェック付きのプレイヤーコマンドを試せます。' },
+		plugins: { title: 'プラグイン', text: 'プラグインでブロック、アイテム、ワールドを追加したり、地形、モブの AI、戦闘を置き換えたりできます。Calcite 専用なので、Bukkit のプラグインは読み込めません。' },
 		uptime: {
 			lead: 'Linux と macOS では再起動やクラッシュ時も接続を維持します。Windows では再起動後に自動で再接続しますが、クラッシュするとサーバーは停止します。',
 			title: '再起動とクラッシュ復帰',
@@ -281,8 +283,7 @@ export const SERVER_JA: ServerDict = {
 	plugins: {
 		title: 'プラグイン',
 		lead: 'Calcite は Calx ネイティブプラグインと、サンドボックスで動く WebAssembly プラグインを読み込みます。どちらも同じ API を使います。',
-		notBuiltTitle: 'API 1.0 は未確定です',
-		notBuiltBody: 'リリースまでは追加が入ることがあります。まだ動作しない呼び出し、イベント、プロバイダーは各ガイドページに記載しています。',
+		canTitle: 'プラグインでできること',
 		nativeTitle: 'ネイティブ Calx プラグイン',
 		nativePoints: [
 			'それぞれホスト API に対して共有ライブラリへコンパイルされます。サーバーは起動時に並列で準備し、その後順番に読み込みます。',

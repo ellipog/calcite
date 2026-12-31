@@ -4,7 +4,6 @@ import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { Markdown } from '@/components/markdown';
 import { PluginPreview } from '@/components/site/plugin-preview';
-import { Callout } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Tabs } from '@/components/ui/tabs';
 import { cn } from '@/lib/cn';
@@ -16,7 +15,7 @@ import { getStoreDict } from '@/lib/i18n/store';
 import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
-import { localizedPath, phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
+import { localizedPath, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
 import { PLUGIN_DOCS, PLUGIN_STORE, SITE } from '@/lib/site';
 import { STUDIO } from '@/lib/store/config';
 
@@ -81,12 +80,12 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 	const drafts = readLocalized(SAMPLES, locale);
 	const samplesPath = localizedPath(SAMPLES, locale);
 	const r = routes(locale);
-	const p7 = phases().phases.find((p) => p.n === 7);
 	const guides = pluginGuides(locale);
 	const first = guides.find((g) => g.slug === 'first-plugin');
 	const draftsBody = section(drafts, '#what-the-drafts-found').replace(/^[^\n#\-*|>].*\n+/, '');
 	const aria = dp.sectionLinkAria;
 	const toc: [string, string][] = [
+		['what-plugins-can-do', pl.canTitle],
 		['sdk', tools.sdk],
 		['native', pl.nativeTitle],
 		['wasm', pl.wasmTitle],
@@ -117,7 +116,10 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 					</Link>
 				</div>
 
-				<Heading id="sdk" aria={aria} top>{tools.sdk}</Heading>
+				<Heading id="what-plugins-can-do" aria={aria} top>{pl.canTitle}</Heading>
+				<Markdown source={section(host, '#what-plugins-can-do')} path={localizedPath(API, locale)} routes={r} sectionLinkAria={aria} />
+
+				<Heading id="sdk" aria={aria}>{tools.sdk}</Heading>
 				<Lead>{tools.simulation}</Lead>
 				<PluginPreview docs />
 
@@ -151,11 +153,6 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 
 				<Heading id="samples" aria={aria}>{pl.samplesTitle}</Heading>
 				<Lead>{pl.samplesLead}</Lead>
-				{p7?.state !== 'done' && (
-					<div className="mb-6 max-w-[68ch]">
-						<Callout title={pl.notBuiltTitle} strong>{pl.notBuiltBody}</Callout>
-					</div>
-				)}
 				<Tabs
 					label={pl.samplesTabLabel}
 					className="mb-5"

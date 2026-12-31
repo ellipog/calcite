@@ -39,7 +39,7 @@ Rapporten visar också vad serverns andra trådar gjorde. För varje grupp av tr
 
 När den stoppas:
 
-- Hela rapporten sparas lokalt under `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- Hela rapporten sparas lokalt under `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Bredvid ligger en fil med samma namn som slutar på `.txt`. Den säger i ren text vad som tog tid, för en AI-agent eller den som hellre läser än öppnar visaren.
 - Om inte `--local` anges eller `profile-upload=false` är satt i `calcite.properties` laddar Calcite upp en gzippad kopia i bakgrunden (som aldrig blockerar en tick) till `profile-url` (standard `https://calcitemc.com`) och skriver ut en klickbar länk.
 - Som standard är uppladdade profiler **tillfälliga**: vem som helst med den slumpmässiga URL:en kan läsa länken medan den är öppen (upp till 2 timmar), och den första webbläsarfliken som öppnar den äger sessionen och raderar den 15 sekunder efter att fliken stängts. En länk som ingen öppnar raderas efter 15 minuter. Klicka på **Dela i 24 timmar** i visaren (eller kör `/profile stop --share`) för att skapa en länk som alla kan läsa och som gäller i 24 timmar.
 - Profiler innehåller aldrig spelarnamn, UUID:n eller IP-adresser. De innehåller koordinater för upptagna chunkar, dimensions-id:n, id:n för funktioner från datapaket, antal för OS, CPU och RAM, och serverns commit.
@@ -73,6 +73,7 @@ Filen innehåller:
 - de tre senaste kraschrapporterna från de senaste 30 dagarna
 - de tre senaste ögonblicksbilderna av en lång tick från de senaste 30 dagarna
 - loggens senaste varningar och fel, högst 500 rader, och de från loggen innan om servern startade för mindre än en halvtimme sedan
+- vad profilen säger, i ren text
 - profilen, som går att öppna i visaren om du sparar den delen som en egen fil
 
 Om en annan profilering redan pågår skrivs filen direkt, utan profil.
@@ -123,7 +124,7 @@ Calcites deterministiska uppspelningsläge kan köras under den inbyggda profile
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på **Jämför med fil** med `after.calcite-profile.json` för att granska exakta skillnader per fas och per entitet med identiska indata.
+Släpp `before.calcite-profile.json` på `calcitemc.com/profile` och klicka på **Jämför med fil** med `after.calcite-profile.json` för att granska exakta skillnader per fas och per entitet med identiska indata. Innehållet i ren text ligger bredvid, i `before.calcite-profile.txt` och `after.calcite-profile.txt`.
 
 ## Varningar om överbelastning {#overload-warnings}
 

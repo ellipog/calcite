@@ -9,19 +9,7 @@ Calcite matches vanilla bit for bit, except where it means not to: a vanilla bug
 
 ## What changes in the game
 
-Most of the list is about security, crashes, saves, logs and the system the server runs on. These are the ones that can change something in the game itself:
-
-| What | By default | To get vanilla's |
-| --- | --- | --- |
-| Natural mob spawning, random ticks such as crops growing, rain and snow run on several threads while players are far apart. The rules are vanilla's, but the random picks differ, and each area counts the mob cap by itself during a tick, so there can be more mobs than it allows. See [spawning](split-natural-spawning.md), [random ticks](split-random-ticks.md) and [crowded areas](split-hot-regions.md) | On with 3 processors or more | `parallel-regions=false` |
-| Chunks [load and are sent faster](chunk-sending.md), so one may start ticking earlier or later | On | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` and `chunk-send-batches=1` |
-| `/locate` finds the nearest [structure](locate-nearest.md), [biome](locate-biome-nearest.md) or [point of interest](locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
-| A chest's lid [isn't left the wrong way round](container-viewers.md) after a player with it open is teleported away | On | No setting |
-| Lots of TNT going off at once [can be spread over several ticks](tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
-
-Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
-
-The settings are in `calcite.properties`. Restart the server after changing them.
+Most of the list is about security, crashes, saves, logs and the system the server runs on. The ones that can change something in the game itself are in [the guide](../../docs/guide/vanilla.md#what-changes-in-the-game), with what they do by default and how to get vanilla's behavior. A new difference that changes the game gets a row there.
 
 No entry changes redstone, combat or mob AI. The `exploit` entries are about attacks on the server, such as too many connections or files made to fill its memory, not about farms or glitches in the game.
 
@@ -33,7 +21,7 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | --- | --- | --- |
 | [`ban-ended.md`](ban-ended.md) | bug | A ban that has ended lets the player in, where vanilla's login throws once |
 | [`brand.md`](brand.md) | identity | The server's brand, which a client shows, is `calcite` |
-| [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 32 MiB to stop zip-bomb `.mca` files from exhausting memory |
+| [`chunk-decompression-cap.md`](chunk-decompression-cap.md) | exploit | Region chunk decompression is capped at 128 MiB to stop zip-bomb `.mca` files from exhausting memory |
 | [`chunk-generation-pipeline.md`](chunk-generation-pipeline.md) | performance | Cell-based chunk generation saves fewer intermediate and unused spawn-search chunks on disk |
 | [`chunk-sending.md`](chunk-sending.md) | feature | Chunks load and are sent to players faster than vanilla's limits let them be |
 | [`container-viewers.md`](container-viewers.md) | bug | A chest whose viewer is teleported away counts them out once, so its lid isn't left the wrong way round |
@@ -56,10 +44,12 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`management-server-tls.md`](management-server-tls.md) | platform | Management server TLS is TLS 1.3-only (P-256, RSA 2048-4096, Ed25519) and rejects certificate-only keystores at startup |
 | [`management-waiting-request-cap.md`](management-waiting-request-cap.md) | exploit | A management client that sends more than 128 KiB while its request waits is closed |
 | [`max-tick-time-behind.md`](max-tick-time-behind.md) | bug | The watchdog stops a server for one tick that takes too long, not for being behind |
+| [`moves-after-hitch.md`](moves-after-hitch.md) | bug | A fast player's moves that come together after a hitch each count, and `moved too quickly!` is logged at most once in 30 seconds |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` and `--jfrProfile` fail as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
 | [`pack-overlay-parent-dir.md`](pack-overlay-parent-dir.md) | exploit | Pack overlays reject `".."` as a directory name so folder packs cannot read outside their directory |
+| [`packets-too-large.md`](packets-too-large.md) | bug | A chunk, item or entity with too much data for a packet doesn't disconnect players |
 | [`paper-world-settings.md`](paper-world-settings.md) | feature | A world from Paper keeps its seed, game rules, weather, time and scheduled functions, which Paper has in the Overworld's folder |
 | [`pending-connections-per-address.md`](pending-connections-per-address.md) | exploit | One address may have 32 connections open whose players haven't joined, and more are closed at once |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
@@ -78,6 +68,8 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`text-filter-pending-cap.md`](text-filter-pending-cap.md) | exploit | Per-player pending text-filter requests are capped at 256 and overflow messages are marked fully filtered |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
+| [`vehicle-crowd-limit.md`](vehicle-crowd-limit.md) | feature | With `vehicle-crowd-limit`, a minecart or boat pushes only so many others. Off by default |
+| [`falling-block-limit.md`](falling-block-limit.md) | feature | With `falling-block-limit`, blocks wait to fall while that many do. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |
 

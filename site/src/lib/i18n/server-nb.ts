@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_NB: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft Java-server med rask verdensgenerering',
-		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS. Sett den opp, og sammenlign verdensgenereringen med Pumpkin, vanilla, Paper og C2ME.',
+		title: 'Calcite: Minecraft Java-server med vanilla-gameplay og plugins',
+		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS, med vanilla-gameplay og plugins. På Linux og macOS blir spillerne værende selv om den krasjer.',
+		phrase: 'Bare krasj den.',
 		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
@@ -25,8 +26,8 @@ export const SERVER_NB: ServerDict = {
 			description: 'Sammenlign verdensgenerering i Calcite, SteelMC, Pumpkin, vanilla, Paper og C2ME. Se tester av lys, innlogging og flyging.',
 		},
 		plugins: {
-			title: 'Plugins',
-			description: 'Plugin-API for native Calx-plugins og WASM-plugins i sandbox.',
+			title: 'Plugin-API',
+			description: 'Hva plugins kan gjøre på Calcite: legge til blokker, items og verdener, bytte ut terreng, mob-AI og kamp, og lastes inn på nytt mens folk spiller. Native eller i en WASM-sandbox.',
 		},
 		download: {
 			title: 'Last ned',
@@ -96,13 +97,14 @@ export const SERVER_NB: ServerDict = {
 		benchmarks: 'Benchmarks',
 		preRelease: 'Alt om kompatibilitet',
 		whatWorksToday: 'Hva som virker i dag',
+		differences: { text: 'Ingen av forskjellene endrer redstone, kamp eller mob-AI.', link: 'Hva som endres i spillet' },
 		setup: 'Sett opp en server',
 		start: 'Installasjonsguide',
 		warning: 'Ta sikkerhetskopi av verdenen før du åpner den.',
 		activeServers: { words: { one: 'aktiv server', other: 'aktive servere' }, caption: 'Flest samtidig, hver dag' },
 		worlds: { title: 'Flytt en vanilla-verden', text: 'Bruk en kopi av verdensmappen. Datapackene, hvitelisten og server.properties virker som de er, uten konvertering.' },
 		cores: { title: 'Flere tråder', text: 'Verdensgenerering, lysberegning og lagring kjører på egne arbeidstråder. Det gjør også spawning, vekst og vær når spillerne er langt fra hverandre. Entitetene går på én tråd.' },
-		plugins: { title: 'Støtte for plugins', text: 'Calcite laster native Calx-plugins og WebAssembly-plugins, ikke Bukkit-plugins. Prøv en spillerkommando med en tilgangssjekk.' },
+		plugins: { title: 'Støtte for plugins', text: 'Plugins kan legge til blokker, items og verdener, og bytte ut terreng, mob-AI eller kamp. De er laget for Calcite, så Bukkit-plugins virker ikke.' },
 		uptime: {
 			lead: 'På Linux og macOS forblir spillerne tilkoblet gjennom omstarter og krasj. På Windows kobles spillerne til igjen etter en omstart, men et krasj stopper serveren.',
 			title: 'Omstarter og krasj',
@@ -281,8 +283,7 @@ export const SERVER_NB: ServerDict = {
 	plugins: {
 		title: 'Plugins',
 		lead: 'Calcite laster native Calx-plugins (de kjører direkte på maskinen) og WebAssembly-plugins i sandbox. Begge bruker det samme API-et.',
-		notBuiltTitle: 'API 1.0 er ikke endelig',
-		notBuiltBody: 'Det kan fortsatt få tillegg før det blir utgitt. Hver side i guiden sier hvilke av kallene, hendelsene og leverandørene på siden som ikke virker ennå.',
+		canTitle: 'Hva plugins kan gjøre',
 		nativeTitle: 'Native Calx-plugins',
 		nativePoints: [
 			'Hver plugin kompileres til et delt bibliotek mot host-API-et. Serveren gjør dem klare parallelt mens den starter, og laster dem så inn i rekkefølge.',

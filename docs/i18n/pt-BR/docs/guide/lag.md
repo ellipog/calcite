@@ -53,6 +53,8 @@ Os números acima são de um teste com 2.500 aldeões em um cercado. Depois que 
 
 Descobertas mostra o nome de um bloco, como `hopper`. `/profile entities` também conta esses blocos, em “Top Block Entities”. Desmonte os que você não precisa.
 
+Se carrinhos, barcos ou areia caindo se destacarem, [duas configurações os limitam](configuration.md#lag-machines).
+
 ### Boa parte do mundo rodando ao mesmo tempo {#much-of-the-world-running-at-once}
 
 Mobs, plantações e redstone rodam nos chunks dentro da `simulation-distance` de cada jogador. Se os jogadores estão espalhados e nenhum mob ou chunk se destaca, diminua esse valor em `server.properties`, por exemplo de 10 para 5, e use `/restart`. Com um jogador, o servidor de teste foi assim de 441 chunks em tick para 121. `/health` mostra o número como “ticking”. Farms mais distantes do que isso ficam paradas até alguém chegar mais perto.

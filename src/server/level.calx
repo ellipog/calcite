@@ -4722,6 +4722,9 @@ struct ReadySlot {
 // How many far chunks' biomes are kept before those no player has any more are looked for.
 const FAR_BIOMES: usize = 2048
 
+// How many ticks a block that `falling-block-limit` keeps from falling waits to try again.
+const FALL_WAIT: i32 = 10
+
 pub struct Level {
     /// Applied at the barrier. Goes away when this level unloads.
     pub void_rule: VoidRule = VoidRule()
@@ -5731,6 +5734,9 @@ pub struct Level {
     update_count: i32 = 0
     /// `max-chained-neighbor-updates`: how many updates a chain may run, or no end if below 0.
     pub max_chained: i32 = 1000000
+    /// `falling-block-limit`: how many more blocks may start to fall in this tick, below 0 for any
+    /// number (D3037).
+    pub falls_left: i32 = -1
     /// Whether the world has `redstone_experiments` on, so its redstone runs as
     /// `ExperimentalRedstoneWireEvaluator` and its updates carry orientations (CAL-704).
     pub experimental_redstone: bool = false
@@ -5955,6 +5961,10 @@ pub struct Level {
     /// ticks included, are dropped, as they crashed the server: `calcite-quarantine.json`'s for
     /// this level (CAL-1045).
     pub quarantined: Set<i64> = Set<i64>()
+    // The chunks that aren't written while the server runs, as the ones saved are to stay (D3039), and those
+    // of them the journal is still to be told it has nothing of.
+    unwritten: Set<i64> = Set<i64>()
+    untold: Set<i64> = Set<i64>()
     bindings: OpenHashMap<i64, TickerBinding> = OpenHashMap<i64, TickerBinding>()
     next_ticker: u64 = 1
     // Packed positions of verified-idle vibration/catalyst/beehive/crafter tickers skipped in O(1) until
@@ -30737,12 +30747,12 @@ impl Level {
                     // With the light its read found saved, its light not on, as the engine never
                     // lit it: vanilla's `copyOf` saves what light its engine holds (CAL-2643).
                     let light = s.held_light()
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
                     let part = part_way != none or init_only
                     if not part and self.saves_waiting.contains(k) { self.finished_before_light.insert(k) }
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
                         jobs.init_only(unpacked(k), INIT_GONE, handed)
@@ -31787,6 +31797,8 @@ impl Level {
     // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017); one
     // held decorated and no further goes by the IO thread there, `queue_checkpoint`.
     fn journal_gone(mut self, k: i64, whole: Whole) {
+        // One shown in place of a chunk that's too large. What's kept here may be that chunk itself (D3039).
+        if self.unwritten.contains(k) { return }
         if self.chunks_checkpointed and whole.half_made() { return }
         self.journal_unloaded.insert(k, whole.copy())
         self.hold_unstored(k, whole, true, false)
@@ -31883,6 +31895,8 @@ impl Level {
     // Whether the chunk at `k` is saved as it changes: one held whole, or a flat one with blocks
     // set in it, which Calcite holds all of (CAL-145).
     fn saves_whole(self, k: i64) -> bool {
+        // Not one shown in place of the chunk that's saved.
+        if not self.unwritten.is_empty() and self.unwritten.contains(k) { return false }
         if not self.columns.slots.contains(k) {
             return false
         }
@@ -33020,6 +33034,23 @@ impl Level {
         return self.journal_snapshots_inner(max_chunks, max_ns)
     }
 
+    /// The chunk at `pos` isn't written while the server runs, and the journal's next batch says it has
+    /// nothing of it, whatever it had before this was known.
+    pub fn never_saved(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        self.unwritten.insert(k)
+        self.untold.insert(k)
+        if self.journaling and not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+    }
+
+    /// The chunk at `pos` had too much data to be read, so another is shown in its place, which is neither
+    /// saved nor journaled. What the journal has of it, or is to have, is the chunk itself, so that stays: its
+    /// save may still be on its way to the world's files.
+    pub fn shown_instead(mut self, pos: ChunkPos) { self.unwritten.insert(pos.pack()) }
+
     fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
         if self.journal_order.is_empty() {
@@ -33030,7 +33061,14 @@ impl Level {
         while max_chunks == 0 or out.len() < max_chunks {
             let k = self.journal_order.pop_first() else break
             processed += 1
-            if not self.saves_whole(k) {
+            if self.untold.contains(k) {
+                self.untold.remove(k)
+                // What's shown in place of a chunk that couldn't be read. The journal is told it has
+                // nothing of it, so a recovery leaves the one saved as it is.
+                self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
+                out.push((unpacked(k), none))
+            } else if not self.saves_whole(k) {
                 // Unloaded while dirty: emit its preserved unload snapshot so recovery stays
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)
@@ -37895,6 +37933,32 @@ fn a_late_piece_is_journaled_again() {
         assert(level.journal_dirty.contains(k) == provider and level.journal_unloaded.contains(k) == provider)
         if provider { assert(level.journal_unloaded[k].rest.unpack().structures.java_equals(level.saving[0].1.rest.unpack().structures) and "{level.journal_unloaded[k].rest.unpack().structures}".contains("hps")) }
     }
+}
+
+// A chunk saved at the game time `time`.
+fn shown_test_chunk(time: i64) -> Whole {
+    return Whole { chunk: Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0).into_shared(), rest: PackedRest.of(override_test_rest(JavaHashMap<String, Tag>(), JavaHashMap<String, Tag>())), last_update: time }
+}
+
+// D3039: a chunk that's too large to read is loaded again before the journal's batch, and what's shown in its
+// place unloads as well. The batch has the chunk itself.
+@test
+fn a_chunk_shown_instead_stays_out_of_the_journal() {
+    let pos = ChunkPos { x: 3, z: 5 }
+    let k = pos.pack()
+    var level = Level.new(0, 0)
+    level.journaling = true
+    level.journal_dirty.insert(k)
+    level.journal_order.push_last(k)
+    level.journal_gone(k, shown_test_chunk(1))
+    level.shown_instead(pos)
+    level.journal_gone(k, shown_test_chunk(2))
+    let batch = level.journal_snapshots()
+    assert(batch.len() == 1 and batch[0].0 == pos)
+    let had = batch[0].1 else panic("the journal has nothing of the chunk")
+    assert(had.last_update == 1, "the journal has the chunk shown instead")
+    level.journal_gone(k, shown_test_chunk(2))
+    assert(level.journal_snapshots().is_empty())
 }
 
 // CAL-2560: a block entity led with values it already holds, to the bit and in its order, keeps
@@ -43460,6 +43524,11 @@ impl BlockLevel for Level {
     }
 
     fn begin_fall(mut self, x: i32, y: i32, z: i32, state: u32, hurts: (f32, i32)?) -> bool {
+        if self.falls_left == 0 {
+            // It stays where it is and tries again.
+            if let shared = self.shared_env() { self.schedule_block_tick(shared.value.facts.block(state), x, y, z, FALL_WAIT, 0) }
+            return false
+        }
         var given: (i32, i64)? = none
         if self.spawn_events {
             match self.ask_make(x, y, z, BlockMakes.Falling(state, hurts)) {
@@ -43468,6 +43537,7 @@ impl BlockLevel for Level {
                 MakeAnswer.Unasked => {},
             }
         }
+        if self.falls_left > 0 { self.falls_left -= 1 }
         self.dropped.push(Dropped.ReserveFalling(given))
         self.dropped_heard.push(self.events.len())
         return true
@@ -45146,6 +45216,7 @@ impl BlockLevel for Level {
         }
         // Scan source halves in vanilla slot order for the first item that fits into the hopper.
         var found_mode = -1
+        var refused = List<BlockPos>()
         var chosen_part = 0usize
         var chosen_src_i = 0usize
         var chosen_src_cnt = 0
@@ -45246,15 +45317,20 @@ impl BlockLevel for Level {
                         chosen_dst_slot = s
                         break
                     }
-                    // A failed attempt still removes and restores the source item.
-                    // Preserve its notifications even if a later slot would fit.
-                    if found_mode < 0 { return none }
-                    break
+                    if found_mode >= 0 { break }
+                    // A failed attempt still removes and restores the source item. Nothing
+                    // listens to these parts, so all it leaves is their `setChanged`: one as
+                    // it's removed, and one as the last of a stack is set back.
+                    if kind != "minecraft:hopper" {
+                        refused.push(p)
+                        if cnt == 1 { refused.push(p) }
+                    }
                 }
             }
         }
         if found_mode < 0 {
-            return some((false, List<BlockPos>()))
+            self.hopper_pull_fast_hits += 1
+            return some((false, refused))
         }
         if cache_limit > 0 {
             self.last_max_stack_id = cache_id
@@ -45312,7 +45388,7 @@ impl BlockLevel for Level {
             self.mark_terrain_dirty(dst_chunk_k)
             self.touched(dst_chunk_k)
         }
-        var to_touch = List<BlockPos>()
+        var to_touch = refused
         if kind != "minecraft:hopper" {
             to_touch.push(from_pos)
         }
@@ -45322,6 +45398,24 @@ impl BlockLevel for Level {
         }
         self.hopper_pull_fast_hits += 1
         return some((true, to_touch))
+    }
+
+    fn touch_settled(self, f: Facts, pos: BlockPos) -> bool {
+        let k = pos.chunk().pack()
+        return not self.mining_view and self.read_cache_hit(k, READ_FULL, true) and self.signal_reads_quiet(f, k, pos)
+    }
+
+    fn pull_unwatched(self, f: Facts, pos: BlockPos, slots: usize) -> bool {
+        if self.replay_old_saves or self.mining_view or self.changes.data or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        if self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking { return false }
+        let k = pos.chunk().pack()
+        if self.waits(k, pos) or self.hopper_pull_observed(f, pos) { return false }
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(tags) = chunk.find(pos) else return false
+        if tags.contains("LootTable") { return false }
+        // The first save would put slots that are out of order right.
+        let Tag.List(items) = tags.find("Items") else return false
+        return ordered_slot_indices(items, i32.wrap(slots))
     }
 
     fn hopper_pull_blocked(self, f: Facts, pos: BlockPos) -> bool ! Thrown {

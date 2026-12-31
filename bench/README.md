@@ -306,15 +306,15 @@ calx rig/runner/light_timing.calx    # Calcite's light engine against vanilla's,
 
 ### Results
 
-On the reference machine, Linux, Minecraft 26.4.1, at commit 65e0d92 with Calx `0.1.0-nightly.202612191518` (`b90ad439cc8a`), the median of 15 runs each; the light is the run with it less the run without:
+On the reference machine, Linux, Minecraft 26.4.1, at commit a26b892 with Calx `0.1.0-nightly.202612302102` (`6b62d71dd9d1`), the median of 15 runs each; the light is the run with it less the run without:
 
 | Workload | Vanilla | Calcite | Calcite is |
 | --- | --- | --- | --- |
-| Flat, 9×9 chunks | 3.34 ms | 3.33 ms | 1.00× as fast |
-| Terrain, 7×7 chunks | 186.62 ms | 50.42 ms | 3.70× as fast |
-| Terrain, 7×7 chunks, 5,000 edits relit | 252.26 ms | 104.46 ms | 2.41× as fast |
+| Flat, 9×9 chunks | 3.30 ms | 2.86 ms | 1.15× as fast |
+| Terrain, 7×7 chunks | 185.87 ms | 40.32 ms | 4.61× as fast |
+| Terrain, 7×7 chunks, 5,000 edits relit | 238.44 ms | 52.33 ms | 4.56× as fast |
 
-Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Earlier at commit 101d1ef (26.4), the terrain workloads measured 200.55 / 127.04 ms (1.58×) and 259.85 / 182.74 ms (1.42×); at commit 565d961 (26.3), they measured 252.4 / 141.7 ms (1.78×) and 311.1 / 194.7 ms (1.60×). Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
+Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way, and its ratio moves between runs. Two more passes straight after gave 1.27× and 1.03× on the flat world, 4.70× and 4.78× on terrain, and 4.63× and 4.59× with the edits. Earlier at commit 65e0d92 (26.4.1), the terrain workloads measured 186.62 / 50.42 ms (3.70×) and 252.26 / 104.46 ms (2.41×); at commit 101d1ef (26.4), the terrain workloads measured 200.55 / 127.04 ms (1.58×) and 259.85 / 182.74 ms (1.42×); at commit 565d961 (26.3), they measured 252.4 / 141.7 ms (1.78×) and 311.1 / 194.7 ms (1.60×). Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
 
 ## Regions
 

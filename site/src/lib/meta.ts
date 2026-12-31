@@ -52,7 +52,7 @@ export function meta({
 	const languages: Record<string, string> = { 'x-default': localePath(DEFAULT_LOCALE, path) };
 	for (const l of LOCALES) languages[HREFLANG[l]] = localePath(l, path);
 	const name = whole ?? title;
-	const alt = name ? `${name}${locale === 'zh' || locale === 'ja' ? '：' : ': '}${about}` : d.site.title;
+	const alt = `${name ?? 'Calcite'}${locale === 'zh' || locale === 'ja' ? '：' : ': '}${name ? about : d.site.phrase}`;
 	const og = {
 		images: [cardImage(locale, path, alt)],
 		siteName: 'calcite',
