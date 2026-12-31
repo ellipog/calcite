@@ -1,0 +1,116 @@
+/// What clients get of an entity that a converted plugin spawns and hides, or takes away again, in the same call (CAL-2839). On Paper 26.4.1 a client is
+/// told of a new entity as the tick ends (round 196), so it gets nothing of one it isn't to see. Here it came and went at once.
+module test.plugin_java_unseen
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const SPAWNS: str = #"
+field boolean refuses
+field Location at
+field Entity last
+on CreatureSpawnEvent
+  if refuses
+    e.setCancelled(true)
+  end
+command ready
+  at = new Location(Bukkit.getWorld("world"), 4.5, -60.0, 4.5)
+  refuses = false
+command plain
+  last = at.getWorld().spawn(at, ArmorStand.class)
+command quiet
+  last = at.getWorld().spawn(at, ArmorStand.class, ((Entity s) -> s.setVisibleByDefault(false)) as Consumer)
+  Bukkit.getPlayerExact("Ann").showEntity(this, last)
+command later
+  last = at.getWorld().spawn(at, ArmorStand.class)
+  last.setVisibleByDefault(false)
+command hides
+  last = at.getWorld().spawn(at, ArmorStand.class)
+  Bukkit.getPlayerExact("Bob").hideEntity(this, last)
+command refused
+  refuses = true
+  last = at.getWorld().spawn(at, ArmorStand.class)
+  refuses = false
+command gone
+  last = at.getWorld().spawn(at, ArmorStand.class)
+  last.remove()
+command rides
+  last = at.getWorld().spawn(at, ArmorStand.class)
+  last.addPassenger(at.getWorld().spawn(at, Cow.class))
+command shows
+  last.setVisibleByDefault(true)
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    bob: usize = 0
+}
+
+impl Scene {
+    // How many entities the client `at` was told of and how many of them went since.
+    fn told(mut self, at: usize) -> (usize, usize) {
+        let names = self.s.sent(at).map(|p| p.0.copy())
+        return (names.count(|n| n == "add_entity"), names.count(|n| n == "remove_entities"))
+    }
+
+    // `/line` has Ann's client get and lose as many as `ann` says, and Bob's as many as `bob`.
+    fn does(mut self, line: str, ann: (usize, usize), bob: (usize, usize)) {
+        self.s.rig.console("kill @e[type=!player]")
+        // What dies stays for 20 ticks.
+        self.s.rig.tick_n(25)
+        let (hers, his) = (self.ann, self.bob)
+        _ = self.told(hers)
+        _ = self.told(his)
+        self.s.rig.console(line)
+        self.s.rig.tick_n(3)
+        let got = (self.told(hers), self.told(his))
+        self.s.want(got == (ann, bob), "/{line}: Ann's client got and lost {got.0}, Bob's {got.1}, not {ann} and {bob}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Spawns.jar")
+    write(jar.copy(), plugin_jar("Spawns", SPAWNS))!
+    let report = convert(calx, [jar], join(folder, "Spawns.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var h = Scene { s: Server.start(dir.copy(), saves: true) }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { h.s.rig.console(l) }
+    h.ann = h.s.join("Ann")
+    h.s.rig.accept_pending(h.ann)
+    h.bob = h.s.join("Bob")
+    h.s.rig.accept_pending(h.bob)
+    for l in ["tp Ann 0.5 -60 0.5", "tp Bob 1.5 -60 0.5", "ready"] { h.s.rig.console(l) }
+    h.s.rig.tick_n(3)
+    h.s.rig.accept_pending(h.ann)
+    h.s.rig.accept_pending(h.bob)
+    h.s.rig.tick_n(20)
+    h.does("plain", (1, 0), (1, 0))
+    h.does("quiet", (1, 0), (0, 0))
+    h.does("later", (0, 0), (0, 0))
+    // It's there all the same, for whoever is to see it later.
+    h.s.rig.console("shows")
+    h.s.rig.tick_n(3)
+    let (hers, his) = (h.ann, h.bob)
+    let shown = (h.told(hers), h.told(his))
+    h.s.want(shown == ((1, 0), (1, 0)), "shown to everybody then: {shown}")
+    h.does("hides", (1, 0), (0, 0))
+    h.does("refused", (0, 0), (0, 0))
+    h.does("gone", (0, 0), (0, 0))
+    h.does("rides", (2, 0), (2, 0))
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

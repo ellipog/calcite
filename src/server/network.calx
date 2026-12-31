@@ -15832,6 +15832,10 @@ pub struct Network {
     // The world that's closing without what changed in it being saved.
     leaving_unsaved: usize? = none
     kept_away: Everyone = Everyone()
+    // The entities plugins spawned in this tick while the server follows Paper, by their IDs, which no client is told of before it ends, and whether
+    // what's made now is one of them.
+    held_back: Set<i32> = Set<i32>()
+    holds_new: bool = false
     // Where each boat and minecart was as the last tick ended, with its level and how it was turned, while
     // plugins hear of those that move; and whether they hear of what comes and goes (CAL-2835).
     vehicles_at: Map<i32, (usize, Traveler)> = Map<i32, (usize, Traveler)>()
@@ -28621,6 +28625,7 @@ impl Network {
         let p_flush_0 = self.profiler.clock_ns()
         self.profiler.parts()
         self.sync_ranks()
+        self.show_held_back()
         self.sync_hiding()
         self.sync_goals()
         self.tell_chunks()
@@ -59563,8 +59568,10 @@ impl Network {
         if let EntityAction.Spawn(spawn) = order.action {
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
             self.plugin_spawns = true
+            self.holds_new = self.follows_paper()
             self.spawned([spawn.copy()])
             self.plugin_spawns = false
+            self.holds_new = false
             self.levels[d].end_cause(was)
             // In the middle of a call nobody can hear of it. They do once that's over.
             if self.loading_for_plugin and self.subscribed(EVENT_ENTITY_COMING) {
@@ -63846,6 +63853,28 @@ impl Network {
             }
         }
         self.goal_holders = left
+    }
+
+    // What plugins spawned in this tick is shown to those who see it now. On Paper a client isn't told of it any sooner either (round 196), so it gets nothing
+    // of what a plugin hides as it spawns it, or of what a listener keeps from coming (CAL-2839).
+    fn show_held_back(mut self) {
+        if self.held_back.is_empty() { return }
+        var ids = List<i32>()
+        for id in self.held_back { ids.push(id) }
+        ids.sort()
+        self.held_back.clear()
+        for d in 0..self.levels.len() {
+            var there = List<i32>()
+            if let bx = self.entities[d] {
+                if let es = bx.value { for id in ids { if es.trackers.contains(id) { there.push(id) } } }
+            }
+            if there.is_empty() { continue }
+            for slot in self.level_slots(d) {
+                var viewer = self.take_tracking_viewer(slot) else continue
+                if let con = mut viewer.value { for id in there { self.item_sees(d, id, mut con) } }
+                self.put_tracking_viewer(slot, viewer)
+            }
+        }
     }
 
     // At the end of a tick, plugins hear what was hidden in it, what plugins that went or were loaded
@@ -115102,6 +115131,7 @@ impl Network {
         let has = tr.seen_set.contains(pid)
         if visible {
             if not has {
+                if not self.held_back.is_empty() and self.held_back.contains(b.id) { return false }
                 // Plugins are asked at the tick's end, and it's looked at again then (CAL-2835).
                 if self.asks_sights {
                     var s = con.sight.take() ?? Box(Sight())
@@ -117856,11 +117886,15 @@ impl Network {
     // region holding everything, every phase draws from it, as it holds the counter alone
     // (CAL-1578). A plugin's spawn, as it's added, takes the IDs its call drew (CAL-1592).
     fn take_entity_id(mut self) -> i32 {
-        if let id = self.given_ids.pop() {
-            return id
+        var id = 0
+        if let given = self.given_ids.pop() {
+            id = given
+        } else {
+            let k = self.regions.drawer()
+            id = self.regions.actors[k].lent.ids.take()
         }
-        let k = self.regions.drawer()
-        return self.regions.actors[k].lent.ids.take()
+        if self.holds_new { self.held_back.insert(id) }
+        return id
     }
 
     // `n` entity IDs taken and not used, as what vanilla makes of data Calcite keeps as it is
