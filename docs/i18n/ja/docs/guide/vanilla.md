@@ -107,6 +107,7 @@ Calcite はバニラとまったく同じように遊べることを目指して
 | 大量の TNT が同時に爆発するとき、[複数のティックに分けられます](../../../../../rig/differences/tnt-max-tick-time.md) | オフ | 初期値の `tnt-max-tick-time=0` |
 | トロッコやボートが積み重なったとき、[押し合う数を減らせます](../../../../../rig/differences/vehicle-crowd-limit.md) | オフ | 初期値の `vehicle-crowd-limit=0` |
 | 大量のブロックが同時に落下するとき、[順番に待たせられます](../../../../../rig/differences/falling-block-limit.md) | オフ | 初期値の `falling-block-limit=0` |
+| セキュアチャットが必須でも、プラグインで参加した 1.19.2 以前のプレイヤーが[署名なしでチャットできます](../../../../../rig/differences/unsigned-chat-for-older-versions.md) | オフ | 初期値の `unsigned-chat-for-older-versions=false` |
 
 設定は `calcite.properties` にあります。変更したらサーバーを再起動してください。隣り合うチャンクの木、鉱石、構造物が重なる場所では、ブロックが[異なることもあります](../../../../../rig/differences/chunk-generation-pipeline.md)。これは、同じシードのバニラサーバー同士でも起こります。
 

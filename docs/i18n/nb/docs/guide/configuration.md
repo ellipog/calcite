@@ -111,6 +111,22 @@ Når serveren eller tilkoblingen til en spiller hakker et øyeblikk, kommer fler
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Hvor mange ticks med forsinkede bevegelser som godtas på en gang, fra 0 til 20. Et høyere tall gjør det lettere for spillere med dårlig tilkobling, men lar modifiserte klienter flytte seg lenger på en gang. `0` sjekker bevegelser akkurat som vanilla |
 
+## Usignert chat {#unsigned-chat}
+
+Med `enforce-secure-profile=true` må alle chatmeldinger være signert av spillet til den som skriver. Spillere på 1.19.2 og eldre, som en plugin som [Refract](older-versions.md#calcite) slipper inn, kan ikke signere på en måte som kan sjekkes, så meldingene deres blir avvist.
+
+| Innstilling | Standard | Hva den styrer |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Lar spillere på 1.19.2 og eldre chatte uten å signere. Alle andre må fortsatt signere |
+
+Dette gir du avkall på:
+
+- Alle spillere kan få dette ved å koble til med en eldre versjon, eller med et endret spill som sier at det er en. Med dette på er det opp til hver spiller om de vil signere.
+- Meldingene deres kan ikke rapporteres til Mojang, og spillere kan ikke skjule dem under «Samspill» i spillet. De vises også for spillere som har valgt «Vis kun sikker nettprat», eller som har en konto som bare tillater chat med venner. Utestengelser, `/msg` og chatplugins virker som for alle andre.
+- Bare serverens egen innlogging viser hvem som skrev dem. Loggen merker chatten deres og `/me` med `[Not Secure]`. Hviskemeldinger og lagmeldinger logges ikke.
+
+Med `enforce-secure-profile=false` eller `online-mode=false` trenger ingen å signere, og innstillingen gjør ingenting.
+
 ## Anti-xray {#anti-xray}
 
 En klient med x-ray tegner verdenen uten stein. Da ser spilleren all malm og alle nedgravde kister som serveren sender. Med anti-xray lar Calcite være å sende det ingen kan se. Funksjonen er av som standard. Du slår på hvert lag for seg i `calcite.properties`. De andre lagene krever `hide-ores=true`.

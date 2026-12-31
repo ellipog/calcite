@@ -111,6 +111,22 @@ Cuando el servidor o la conexión de un jugador se atasca un momento, varios de 
 | --- | --- | --- |
 | `late-move-ticks` | `10` | Cuántos ticks de movimientos con retraso se aceptan a la vez, de 0 a 20. Un número mayor ayuda a los jugadores con mala conexión, pero permite a los clientes modificados avanzar más de una vez. `0` comprueba los movimientos exactamente como vanilla |
 
+## Chat sin firmar {#unsigned-chat}
+
+Con `enforce-secure-profile=true`, el juego de cada jugador tiene que firmar todos sus mensajes de chat. Los jugadores con 1.19.2 y anteriores, a los que deja entrar un plugin como [Refract](older-versions.md#calcite), no pueden firmar de una forma que se pueda comprobar, así que sus mensajes se rechazan.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `unsigned-chat-for-older-versions` | `false` | Permite chatear sin firmar a los jugadores con 1.19.2 y anteriores. Los demás tienen que seguir firmando |
+
+A qué renuncias:
+
+- Cualquier jugador puede conseguirlo si entra con una versión anterior, o con un juego modificado que diga serlo. Con esto activado, firmar es decisión de cada jugador.
+- Sus mensajes no se pueden denunciar a Mojang, ni ocultar en la pantalla de interacciones sociales del juego. También les llegan a quienes eligieron «Solo mensajes seguros» o tienen una cuenta que solo permite chatear con amigos. Los baneos, `/msg` y los plugins de chat funcionan como con los demás.
+- Solo el inicio de sesión del propio servidor muestra quién los escribió. El registro marca su chat y `/me` con `[Not Secure]`. Los susurros y los mensajes de equipo no se registran.
+
+Con `enforce-secure-profile=false` u `online-mode=false`, nadie tiene que firmar y este ajuste no hace nada.
+
 ## Anti-xray {#anti-xray}
 
 Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.

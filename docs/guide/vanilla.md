@@ -107,6 +107,7 @@ These can change something in the game itself:
 | Lots of TNT going off at once [can be spread over several ticks](../../rig/differences/tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
 | Piles of minecarts and boats [can push fewer of each other](../../rig/differences/vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
 | Lots of blocks falling at once [can wait for each other](../../rig/differences/falling-block-limit.md) | Off | `falling-block-limit=0`, the default |
+| Players on 1.19.2 and older, let in by a plugin, [can chat without signing](../../rig/differences/unsigned-chat-for-older-versions.md) while secure chat is enforced | Off | `unsigned-chat-for-older-versions=false`, the default |
 
 The settings are in `calcite.properties`. Restart the server after changing them. Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](../../rig/differences/chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
 
