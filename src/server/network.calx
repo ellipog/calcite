@@ -137216,7 +137216,7 @@ impl Network {
                 self.update_sign_text(mut con, s, results)
                 self.levels[d].end_cause(was)
             },
-            Then.Book(b) => edit_book(mut con, b, results, self.items.copy()),
+            Then.Book(b) => edit_book(mut con, b, results, self.packet_items),
             Then.Command(_, _, _) => {},
             Then.Session(_) => {},
         }
@@ -138369,7 +138369,7 @@ impl Network {
         let slot = conn.slot()
         var con = self.take_conn(slot) else return
         if not con.closing and not con.gone and con.phase == Phase.Play {
-            edit_book(mut con, p, contents, self.items.copy())
+            edit_book(mut con, p, contents, self.packet_items)
         }
         self.put_conn(slot, con)
     }
@@ -188286,65 +188286,41 @@ fn moded_state(f: Facts, state: u32, mode: String) -> u32? {
     }
 }
 
-// `updateBookContents` or `signBook` of the book in the packet's slot, with its title, where
-// it's signed, and its pages as the text filter left them, `contents` (CAL-446): the book there,
-// where it has `writable_book_content`, each text as `filterableFromOutgoing` keeps it: without a
-// title, its pages set, none the item's own default; with one, signed: made a written book with
-// the rest of what it had, `transmuteCopy`, without `writable_book_content`, and
-// `written_book_content` its title, the player's name its author, its pages as text and resolved.
-fn edit_book(con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>, items: ItemCodecs?) {
+// `updateBookContents` and `signBook` check the stack in the slot after filtering (CAL-446).
+// A plugin item can supply writable pages by default, and a stack can remove them.
+fn edit_book(con: mut Connection, p: ServerboundEditBook, contents: List<FilteredText>, codecs: ItemCodecs?) {
+    let items = codecs else return
     let id = if p.slot == 40 { 99 } else { p.slot }
     let held = con.player.inventory.slot(id, con.player.selected) else return
-    let Tag.Compound(m) = held else return
-    let item = match (if m.contains("id") { m["id"].copy() } else { Tag.End }) {
-        Tag.Str(s) => s.copy(),
-        _ => String(),
-    }
-    var components = match (if m.contains("components") { m["components"].copy() } else { Tag.End }) {
-        Tag.Compound(c) => c.copy(),
-        _ => JavaHashMap<String, Tag>(),
-    }
-    let writable = components.contains("minecraft:writable_book_content") or (item == "minecraft:writable_book" and not components.contains("!minecraft:writable_book_content"))
-    if not writable {
+    if items.component(held, "minecraft:writable_book_content") == none {
         return
     }
-    let titled = p.title != none
+    // The title, if supplied, is the first filtered text. Only the rest are pages.
+    let signing = p.title != none and not contents.is_empty()
     let filtering = con.information.text_filtering_enabled
+    var content = JavaHashMap<String, Tag>()
+    if signing {
+        content.insert(String("title"), filterable_tag(contents[0], filtering))
+        content.insert(String("author"), Tag.Str(player_name(con)))
+    }
     var pages = List<Tag>()
     for i in 0..contents.len() {
-        if not titled or i > 0 {
+        if not signing or i > 0 {
             pages.push(filterable_tag(contents[i], filtering))
         }
     }
-    var top = m.copy()
-    if titled and not contents.is_empty() {
-        _ = components.remove("minecraft:writable_book_content")
-        var content = JavaHashMap<String, Tag>()
-        content.insert(String("title"), filterable_tag(contents[0], filtering))
-        content.insert(String("author"), Tag.Str(player_name(con)))
-        if not pages.is_empty() {
-            content.insert(String("pages"), Tag.List(pages))
-        }
+    if not pages.is_empty() {
+        content.insert(String("pages"), Tag.List(pages))
+    }
+    let made = if signing {
+        // `transmuteCopy` carries the stack's patch over to a written book before the two edits.
+        let book = with_item(held, "minecraft:written_book", items)
+        let bound = remove_component_named(book, "minecraft:writable_book_content", items)
         content.insert(String("resolved"), Tag.Byte(1i8))
-        components.insert(String("minecraft:written_book_content"), Tag.Compound(content))
-        top.insert(String("id"), Tag.Str(String("minecraft:written_book")))
-    } else if pages.is_empty() and item == "minecraft:writable_book" {
-        _ = components.remove("minecraft:writable_book_content")
+        set_component(bound, "minecraft:written_book_content", Tag.Compound(content), items)
     } else {
-        var content = JavaHashMap<String, Tag>()
-        if not pages.is_empty() {
-            content.insert(String("pages"), Tag.List(pages))
-        }
-        components.insert(String("minecraft:writable_book_content"), Tag.Compound(content))
-    }
-    if components.is_empty() {
-        _ = top.remove("components")
-    } else {
-        top.insert(String("components"), Tag.Compound(components))
-    }
-    var made = Tag.Compound(top)
-    if titled and not contents.is_empty() {
-        if let codecs = items { made = with_item(made, "minecraft:written_book", codecs) }
+        // Even a blank book needs an override when the item starts with pages.
+        set_component(held, "minecraft:writable_book_content", Tag.Compound(content), items)
     }
     con.player.inventory.set_slot(id, con.player.selected, some(made))
 }
