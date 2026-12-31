@@ -25,6 +25,7 @@ import plugin.stats.{HandlerStat, PluginRow, handlers_since, slot_name}
 import server.cpu_probe.{CgroupStat, CpuLimit, STEAL_STEP_US, ThreadSched, allowed_processors, cpu_limit, probes, process_threads, stolen_us, thread_age, thread_sched}
 import server.pool_use.{CHUNKS_ASKED, CHUNK_FIGURES, CHUNK_WORK, POOL_COUNT, PoolUse, chunk_id, WAIT_COUNT, WaitTimes, has_queue, pool_id, wait_id, wait_rows}
 import server.profile_facts.{RunFacts, write_facts}
+import server.profile_samples.{Sample, Samples, WorldSize, faster_than_the_world, mapped_bytes, process_use, write_samples}
 import json.gson.{JsonWriter}
 import std.env.{arch, os}
 import std.http.{Header, Version, post}
@@ -34,6 +35,7 @@ import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
 import std.zlib.{Format, compress}
+import storage.sync_times.{counted, start_counting, stop_counting}
 import world.entity_classes.{entity_type_by_index}
 
 /// Number of top-level tick phases tracked per tick.
@@ -126,8 +128,9 @@ const CHUNK_SUB_IDS: [str; 8] = [
 /// What the JSON has beyond version 1's first fields, each of which a reader may go without: 2 with
 /// the steps and the CPU readings (CAL-2866), 3 with what the server ran with (CAL-2869), 4 with
 /// what the pools did and what the tick thread waited for (CAL-2870), 5 with the mean and p95 of
-/// a type's calls (CAL-4082), and 6 with what was done with chunks (CAL-4083).
-const REVISION: i32 = 6
+/// a type's calls (CAL-4082), 6 with what was done with chunks (CAL-4083), and 7 with samples of
+/// the world, the memory and the disk, and what grew faster than the world (CAL-4085).
+const REVISION: i32 = 7
 
 /// The steps a session times (CAL-2866). First those of `other`, the parts of a tick no phase
 /// covers, in the order they come in it.
@@ -992,6 +995,8 @@ pub struct ServerSnapshot {
     pub xray: XrayReport = XrayReport()
     /// What the server ran with (CAL-2869).
     pub run: RunFacts = RunFacts()
+    /// The world as it ends, for the last of the session's samples (CAL-4085).
+    pub size: WorldSize = WorldSize()
 }
 
 /// Options when starting a deep profiling session.
@@ -1456,6 +1461,23 @@ struct ActiveSession {
     wait_max: List<u64>
     // What was done with chunks and what was left, by `CHUNKS_*`.
     chunk_work: List<ChunkFigure>
+    // How the world and the memory changed, and when the profiler's clock had it start (CAL-4085).
+    samples: Samples = Samples()
+    clock_start: u64 = 0
+}
+
+// Takes a sample of how things are at `now`, with the world as `world`.
+fn take_sample(s: mut ActiveSession, now: u64, world: WorldSize) {
+    s.samples.add(Sample {
+        at_ns: now.saturating_sub(s.clock_start),
+        ticks: u64.wrap(s.ticks_total),
+        world: world,
+        memory: unsafe { memory() },
+        mapped: mapped_bytes(),
+        process: process_use(),
+        syncs: counted(),
+        phases: s.phase_totals.copy(),
+    })
 }
 
 // The tick's steps in `cur` added to session `s`, and its CPU readings, none where the system has
@@ -1724,7 +1746,9 @@ impl Profiler {
             waits: wait_rows(),
             wait_max: zeros(WAIT_COUNT),
             chunk_work: chunk_figures(),
+            clock_start: now,
         })
+        start_counting()
         self.cur.stepping = false
         self.active = true
         return true
@@ -1842,6 +1866,18 @@ impl Profiler {
         self.cur.chunks = chunks
     }
 
+    /// Whether a session runs and it's time for a sample of how things are (CAL-4085).
+    pub fn sample_due(self) -> bool {
+        let s = self.session else return false
+        return s.samples.is_due(self.clock_ns().saturating_sub(s.clock_start))
+    }
+
+    /// Takes a sample of the session with the world as `world`.
+    pub fn sample(mut self, world: WorldSize) {
+        let now = self.clock_ns()
+        if let s = mut self.session { take_sample(mut s, now, world) }
+    }
+
     // Reads the threads again where it's time, once a tick's own time on a CPU has been taken (CAL-2870).
     fn read_threads_due(mut self) {
         if not self.active { return }
@@ -1860,6 +1896,7 @@ impl Profiler {
             return false
         }
         self.session = none
+        stop_counting()
         self.active = false
         return true
     }
@@ -2278,6 +2315,8 @@ impl Profiler {
         add_plugins(mut s, 0, snap.plugin_pending)
         self.active = false
         read_threads(mut s, self.clock_ns())
+        take_sample(mut s, self.clock_ns(), snap.size)
+        stop_counting()
         let cpu_pct = self.sample_cpu()
         let rss = unsafe { memory() }
         let mem_limit = unsafe { memory_limit() }
@@ -3020,6 +3059,14 @@ fn write_pools(w: mut JsonWriter, s: ActiveSession) {
     w.end_array()
 }
 
+// The phases a sample's counts say what they're for.
+const GROWS_WITH: [(usize, str, str); 4] = [
+    (PHASE_ENTITIES, "entities", "entities"),
+    (PHASE_BLOCK_ENTITIES, "block_entities", "block_entities"),
+    (PHASE_CHUNKS, "chunks", "ticking"),
+    (PHASE_NETWORK, "network", "players"),
+]
+
 // One of `CHUNKS_*` over a session: its sum over the ticks, the most in one, and the ticks it's from:
 // those with any for what was done, and all of them for what was left.
 struct ChunkFigure {
@@ -3244,6 +3291,7 @@ fn build_profile_json(
     w.end_array()
 
     write_chunk_work(mut w, s)
+    write_samples(mut w, s.samples.list, faster_than_the_world(s.samples.list, GROWS_WITH))
 
     // Older viewers need it.
     w.name(String("worldgen"))
