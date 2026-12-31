@@ -7,8 +7,10 @@ module test.plugin_seamless_world
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
-import protocol.state.{State}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundUseItemOn}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import std.env.{variable}
 import std.path.{join}
@@ -16,6 +18,7 @@ import test.support.hostile.{Rig, answer, chunks_received, load_nether, load_van
 import test.support.live_probe.{plugin_server, probe}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
 import world.weather.{START_RAINING, STOP_RAINING}
 
 const ID: str = "probe"
@@ -122,7 +125,30 @@ fn waits(rig: mut Rig, at: usize) {
 fn heard(rig: mut Rig, at: usize) -> String {
     waits(mut rig, at)
     let got = rig.clients[at].heard.copy()
-    return "respawn {got.count(|n| n == "respawn")} forget {got.contains("forget_level_chunk")} remove {got.contains("remove_entities")} center {got.contains("set_chunk_cache_center")} chunks {got.contains("level_chunk_with_light")}"
+    return "respawn {got.count(|n| n == "respawn")} forget {got.contains("forget_level_chunk")} remove {got.contains("remove_entities")} center {got.contains("set_chunk_cache_center")} close {got.count(|n| n == "container_close")} chunks {got.contains("level_chunk_with_light")}"
+}
+
+// The numbers of the windows in the packets `what` that the client got since `play_bytes` was emptied.
+fn windows(rig: Rig, at: usize, what: str) -> List<i32> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<i32>()
+    let all = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for (id, body) in all {
+        if names[usize.wrap(id)] != what { continue }
+        var r = Reader.new(body.copy())
+        out.push(r.varint()!)
+    }
+    return out
+}
+
+// Opens the barrel two blocks from Steve, and gives the numbers of the windows their client was told to open.
+fn opens(rig: mut Rig, at: usize, sequence: i32) -> List<i32> {
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 5 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(2)
+    let shown = windows(rig, at, "open_screen")
+    rig.clients[at].play_bytes = some([])
+    return shown
 }
 
 fn same(what: str, got: String, want: str) {
@@ -141,8 +167,8 @@ fn sky_of(rig: mut Rig, at: usize, world: str) -> String {
     return said
 }
 
-const TOLD: str = "respawn 1 forget false remove true center true chunks true"
-const UNTOLD: str = "respawn 0 forget true remove true center true chunks true"
+const TOLD: str = "respawn 1 forget false remove true center true close 0 chunks true"
+const UNTOLD: str = "respawn 0 forget true remove true center true close 0 chunks true"
 
 fn scene(dir: String) {
     var rig = both(dir)
@@ -178,6 +204,25 @@ fn scene(dir: String) {
     same("to the overworld", goes(mut rig, steve, "minecraft:the_nether").replace("remove false", "remove true"), TOLD)
     same("and the overworld", goes(mut rig, steve, "minecraft:overworld").replace("remove false", "remove true"), TOLD)
     same("in once more", goes(mut rig, steve, "seams:a"), UNTOLD)
+    // A menu that's open closes, and its client is told, as it would go on showing it.
+    let barrel = answer(mut rig, String("execute in seams:a run setblock 2 -60 5 minecraft:barrel"))
+    assert(barrel.starts_with("Changed"), "a barrel: {barrel}")
+    let shown = opens(mut rig, steve, 1)
+    rig.console(String("execute in minecraft:overworld run tp Steve 2 -60 3"))
+    waits(mut rig, steve)
+    let closed = windows(rig, steve, "container_close")
+    assert(shown.len() == 1 and closed == shown, "out of it with the menu {shown} open, the client is told of {closed}")
+    same("back into it", goes(mut rig, steve, "seams:a"), UNTOLD)
+    // A client that's told of another world takes the menu away by itself.
+    let shown_again = opens(mut rig, steve, 2)
+    rig.console(String("execute in minecraft:the_nether run tp Steve 2 90 3"))
+    waits(mut rig, steve)
+    let told = windows(rig, steve, "container_close")
+    assert(shown_again.len() == 1 and told.is_empty(), "to another type with the menu {shown_again} open, the client is told of {told}")
+    rig.clients[steve].play_bytes = none
+    let home = goes(mut rig, steve, "minecraft:overworld")
+    assert(home.starts_with("respawn 1 forget false"), "and back from there: {home}")
+    same("into it after that", goes(mut rig, steve, "seams:a"), UNTOLD)
     // The rain stays behind, both ways: a client that keeps its level keeps what it showed there.
     same("rain in it", answer(mut rig, String("seams:sky a 1")), "set")
     rig.tick_n(120)
