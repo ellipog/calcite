@@ -2,20 +2,20 @@ module jrt.image_readers
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{Coding, decode_as, new_byte_array, signed, unsigned}
-import jrt.classes.{FILE, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IMAGE_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INPUT_STREAM, MEMORY_CACHE_IMAGE_INPUT_STREAM, METADATA_NODE, PNG_METADATA, PNG_READER, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, XML_ATTR}
+import jrt.classes.{FILE, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IMAGE_INPUT_STREAM, INDEX_OUT_OF_BOUNDS_EXCEPTION, INPUT_STREAM, JPEG_READER, MEMORY_CACHE_IMAGE_INPUT_STREAM, METADATA_NODE, PNG_METADATA, PNG_READER, STRING_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, XML_ATTR}
 import jrt.data.{Data}
 import jrt.files.{file_path, read_path}
-import jrt.images.{read_bytes}
+import jrt.images.{is_jpeg, read_bytes}
 import jrt.lists.{iterator}
 import jrt.streams_io.{drain}
 import jrt.vm.{Vm}
 import jrt.xml_dom.{link, new_node, put_attributes}
+import std.image.jpeg
 import std.zlib
 import std.zlib.{Format}
 
-// `ImageReader` and what it says of a picture besides its pixels, for the one kind that has one here: PNG. `ImageIO.read`
-// reads a JPEG too, in `jrt.images`. The tree `getAsTree` gives is by "PNG Metadata Format Specification" in Java's
-// documentation.
+// `ImageReader` for PNG and JPEG, and what a PNG says besides its pixels. The tree `getAsTree` gives is by "PNG Metadata
+// Format Specification" in Java's documentation. What a JPEG says besides isn't read.
 
 const NATIVE: str = "javax_imageio_png_1.0"
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
@@ -133,10 +133,19 @@ fn is_png(bytes: List<u8>) -> bool {
     return bytes.len() >= 33 and bytes[..8] == SIGNATURE.to_list()
 }
 
-fn some_readers(vm: mut Vm, there_is_one: bool) -> Ref ! Thrown {
+enum Kind {
+    Png
+    Jpeg
+}
+
+// The one reader for pictures of `kind`, or none.
+fn some_readers(vm: mut Vm, kind: Kind?) -> Ref ! Thrown {
     var all: List<Ref> = []
-    if there_is_one {
-        all.push(vm.new_object(PNG_READER))
+    if let k = kind {
+        all.push(vm.new_object(match k {
+            Kind.Png => PNG_READER,
+            Kind.Jpeg => JPEG_READER,
+        }))
     }
     let list = vm.new_list(all)
     return try iterator(mut vm, list)
@@ -149,33 +158,33 @@ pub fn readers_of(vm: mut Vm, from: Ref) -> Ref ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "input == null!")
     }
     if not vm.is_a(from, IMAGE_INPUT_STREAM) {
-        return try some_readers(mut vm, false)
+        return try some_readers(mut vm, none)
     }
     let bytes = try rest_of(mut vm, from)
-    return try some_readers(mut vm, is_png(bytes))
+    return try some_readers(mut vm, if is_png(bytes) { some(Kind.Png) } else if is_jpeg(bytes) { some(Kind.Jpeg) } else { none })
 }
 
-fn readers_named(vm: mut Vm, name: Ref, what: str, known: str) -> Ref ! Thrown {
+fn readers_named(vm: mut Vm, name: Ref, what: str, png_: str, jpegs: List<str>) -> Ref ! Thrown {
     if name == NULL {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} == null!")
     }
     let given = (try vm.text(name)).to_lower_root()
-    return try some_readers(mut vm, given == known)
+    return try some_readers(mut vm, if given == png_ { some(Kind.Png) } else if jpegs.any(|k| given == k) { some(Kind.Jpeg) } else { none })
 }
 
 //@ javax/imageio/ImageIO.getImageReadersByFormatName(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_format(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "formatName", "png")
+    return try readers_named(mut vm, name, "formatName", "png", ["jpg", "jpeg"])
 }
 
 //@ javax/imageio/ImageIO.getImageReadersBySuffix(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_suffix(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "fileSuffix", "png")
+    return try readers_named(mut vm, name, "fileSuffix", "png", ["jpg", "jpeg"])
 }
 
 //@ javax/imageio/ImageIO.getImageReadersByMIMEType(Ljava/lang/String;)Ljava/util/Iterator;
 pub fn readers_by_type(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    return try readers_named(mut vm, name, "MIMEType", "image/png")
+    return try readers_named(mut vm, name, "MIMEType", "image/png", ["image/jpeg"])
 }
 
 //@ javax/imageio/ImageReader.setInput(Ljava/lang/Object;)V
@@ -216,7 +225,8 @@ pub fn reset(vm: mut Vm, this: Ref) ! Thrown {
 //@ javax/imageio/ImageReader.getFormatName()Ljava/lang/String;
 pub fn format_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    return vm.new_text("png")
+    let name = String(if vm.is_a(this, JPEG_READER) { "JPEG" } else { "png" })
+    return vm.new_text(name)
 }
 
 // The bytes of the picture a reader is asked about, of which there's one.
@@ -229,10 +239,28 @@ fn picture(vm: mut Vm, this: Ref, index: i32) -> List<u8> ! Thrown {
         fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "imageIndex != 0!")
     }
     let bytes = try rest_of(mut vm, from)
+    if vm.is_a(this, JPEG_READER) {
+        if not is_jpeg(bytes) {
+            fail vm.raise(IIOEXCEPTION, "Not a JPEG file")
+        }
+        return bytes
+    }
     if not is_png(bytes) {
         fail vm.raise(IIOEXCEPTION, "Bad PNG signature!")
     }
     return bytes
+}
+
+// How wide and high the picture is, by its header.
+fn size_of(vm: mut Vm, this: Ref, index: i32) -> (u32, u32) ! Thrown {
+    let bytes = try picture(mut vm, this, index)
+    if not vm.is_a(this, JPEG_READER) {
+        return (four(bytes, 16), four(bytes, 20))
+    }
+    match jpeg.header_size(bytes) {
+        ok(found) => return (u32.wrap(found.0), u32.wrap(found.1)),
+        err(why) => fail vm.raise(IIOEXCEPTION, "Error reading JPEG image data: {why}"),
+    }
 }
 
 //@ javax/imageio/ImageReader.getNumImages(Z)I
@@ -249,18 +277,18 @@ pub fn least_index(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 //@ javax/imageio/ImageReader.getWidth(I)I
 pub fn width(vm: mut Vm, this: Ref, index: i32) -> i32 ! Thrown {
-    return i32.wrap(four(try picture(mut vm, this, index), 16))
+    return i32.wrap((try size_of(mut vm, this, index)).0)
 }
 
 //@ javax/imageio/ImageReader.getHeight(I)I
 pub fn height(vm: mut Vm, this: Ref, index: i32) -> i32 ! Thrown {
-    return i32.wrap(four(try picture(mut vm, this, index), 20))
+    return i32.wrap((try size_of(mut vm, this, index)).1)
 }
 
 //@ javax/imageio/ImageReader.getAspectRatio(I)F
 pub fn aspect(vm: mut Vm, this: Ref, index: i32) -> f32 ! Thrown {
-    let bytes = try picture(mut vm, this, index)
-    return f32.nearest(four(bytes, 16)) / f32.nearest(four(bytes, 20))
+    let (w, h) = try size_of(mut vm, this, index)
+    return f32.nearest(w) / f32.nearest(h)
 }
 
 //@ javax/imageio/ImageReader.read(I)Ljava/awt/image/BufferedImage;
@@ -269,9 +297,13 @@ pub fn read(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     return try read_bytes(mut vm, bytes)
 }
 
+/// Null for a JPEG, as Java's documentation has it for a reader that doesn't read any.
 //@ javax/imageio/ImageReader.getImageMetadata(I)Ljavax/imageio/metadata/IIOMetadata;
 pub fn metadata(vm: mut Vm, this: Ref, index: i32) -> Ref ! Thrown {
     let bytes = try picture(mut vm, this, index)
+    if vm.is_a(this, JPEG_READER) {
+        return NULL
+    }
     let made = vm.new_object(PNG_METADATA)
     let without_more = vm.peek_i(this, 0) != 0
     vm.set_data(made, Data.Bytes(signed(if without_more { bytes[..33].copy() } else { bytes })))
